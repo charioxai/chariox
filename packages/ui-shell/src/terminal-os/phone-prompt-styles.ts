@@ -4,22 +4,30 @@
 // phone needs on top of them: the folded "Show prompt" pill and touch-sized attachment removal.
 export const phonePromptStyles = `
 @media (max-width: 700px) {
-  .terminal-os .shell {
-    --phone-prompt-bottom: calc(var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius));
-    --phone-prompt-reserve: calc(var(--phone-prompt-bottom) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
+  .terminal-os .shell > .desktop {
+    --phone-prompt-reserve: calc(var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
   }
-  .terminal-os .shell[data-phone-window="true"] { --phone-prompt-bottom: calc(env(safe-area-inset-bottom) + var(--density-radius)); }
-  .terminal-os .shell[data-phone-typing="true"] {
-    --phone-prompt-bottom: calc(max(env(safe-area-inset-bottom), var(--phone-keyboard-inset, 0px)) + var(--density-radius));
+  .terminal-os .shell[data-phone-window="true"] > .desktop > .window-layer {
+    --phone-prompt-reserve: calc(env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
   }
-  .terminal-os .shell[data-phone-typing="true"] .dock { transform: translateY(110%); visibility: hidden; transition: none; }
-  .terminal-os .shell .prompt-bar {
+  .terminal-os .shell > .dock[data-phone-typing="true"] { transform: translateY(110%); visibility: hidden; transition: none; }
+  .terminal-os .shell > .prompt-bar {
     position: fixed; grid-area: auto; top: auto; bottom: 0;
     left: max(var(--density-gap), env(safe-area-inset-left)); right: max(var(--density-gap), env(safe-area-inset-right)); width: auto; height: auto;
-    padding: 0; transform: translate3d(0, calc(-1 * var(--phone-prompt-bottom)), 0);
+    padding: 0; transform: translate3d(0, calc(-1 * (var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius))), 0);
+    will-change: transform; contain: layout style;
     transition: transform calc(var(--desk-slide-duration) * 0.75) cubic-bezier(.22, 1, .36, 1);
   }
-  .terminal-os .shell .prompt-bar[data-phone-typing="true"] { transition: none; }
+  .terminal-os .shell[data-phone-window="true"] > .prompt-bar {
+    transform: translate3d(0, calc(-1 * (env(safe-area-inset-bottom) + var(--density-radius))), 0);
+  }
+  .terminal-os .shell > .prompt-bar[data-phone-typing="true"] {
+    transform: translate3d(0, calc(-1 * (max(env(safe-area-inset-bottom), var(--phone-keyboard-inset, 0px)) + var(--density-radius))), 0);
+    transition: none;
+  }
+  .terminal-os .shell > .prompt-bar[data-phone-typing="true"][data-inapp-keyboard="true"] {
+    transform: translate3d(0, calc(-1 * (var(--px) * 284 + env(safe-area-inset-bottom) + var(--density-radius))), 0);
+  }
   /* Row 1070: typing above the keyboard, row 2 is + and the provider icon with the model name on the left, the three
      action buttons on the right; the model's access and effort summary stays in its sheet so the name fits. */
   .terminal-os .shell .prompt-bar[data-phone-typing="true"] .phone-model-summary { display: none; }

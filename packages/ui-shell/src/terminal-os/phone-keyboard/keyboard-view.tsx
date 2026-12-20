@@ -3,7 +3,7 @@
 // Renders as a fixed GPU-composited bottom overlay, updates --phone-keyboard-inset directly on .shell
 // (zero Wayland/phoc compositor resize), and commits key -> glyph synchronously in the same frame.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
+import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 import { createPortal } from "react-dom"
 import { ensureHeadStyle, warmHeadStyle } from "../head-style.js"
 import { Icon } from "../icon.js"
@@ -145,6 +145,69 @@ export function isInAppKeyboardEnabled(view: Window | null): boolean {
   }
 }
 
+const KeyboardKeyRows = memo(function KeyboardKeyRows({
+  mode,
+  lang,
+  shift,
+  enterLabel,
+  standalone,
+  isBrowserTarget,
+}: {
+  readonly mode: KeyboardMode
+  readonly lang: KeyboardLang
+  readonly shift: ShiftState
+  readonly enterLabel: string
+  readonly standalone: boolean
+  readonly isBrowserTarget: boolean
+}) {
+  const rows = getLayoutRows(mode, lang)
+  const upperAlpha = mode === "alpha" && shift !== "off"
+  return (
+    <>
+      {rows.map((row, rowIdx) => (
+        <div key={rowIdx} className="phone-inapp-kbd-row" data-kbd-row={rowIdx}>
+          {row.map(key => {
+            const leftPct = (key.col / key.rowUnits) * 100
+            const widthPct = (key.span / key.rowUnits) * 100
+            const isFn = key.action !== "char" && key.action !== "space" && key.action !== "enter"
+            const isEnter = key.action === "enter"
+            const isActive = key.action === "shift" && shift !== "off"
+            // The Shift and Backspace glyphs can each load a fallback font on the first tap.
+            const icon = key.action === "shift" ? (shift === "caps" ? "caps-lock" : "shift")
+              : key.action === "backspace" ? "backspace" : null
+            const label = isEnter ? enterLabel : upperAlpha && key.letter ? key.label.toUpperCase() : key.label
+            return (
+              <div
+                key={key.id}
+                className="phone-inapp-kbd-key"
+                role={icon ? "img" : undefined}
+                aria-label={icon ? keyIconLabels[icon] : undefined}
+                data-key-id={key.id}
+                data-key-action={key.action}
+                data-key-value={key.value}
+                data-kind={isEnter ? "enter" : isFn ? "fn" : "char"}
+                data-active={isActive ? "true" : undefined}
+                style={{
+                  left: `calc(${leftPct}% + 2px)`,
+                  width: `calc(${widthPct}% - 4px)`,
+                }}
+              >
+                {icon ? <Icon name={icon} /> : key.action === "dictate" ? (
+                  standalone || isBrowserTarget ? "@" : <Icon name="mic" />
+                ) : key.action === "space" || key.action === "lang" || key.action === "mode-symbols" || key.action === "mode-symbols2" || key.action === "mode-alpha" ? (
+                  <small>{label}</small>
+                ) : (
+                  label
+                )}
+              </div>
+            )
+          })}
+        </div>
+      ))}
+    </>
+  )
+})
+
 export interface PhoneKeyboardHostProps {
   /** Force enable/disable (primarily for tests); defaults to kioskPhone / ?inapp_kbd=1 detection. */
   readonly enabled?: boolean
@@ -157,6 +220,9 @@ export interface PhoneKeyboardHostProps {
 export default function PhoneKeyboardHost({ enabled, initialLang, standalone = false }: PhoneKeyboardHostProps = {}) {
   const rootRef = useRef<HTMLDivElement>(null)
   const gridRef = useRef<HTMLDivElement>(null)
+  const cachedGridRectRef = useRef<KeyboardGridRect | null>(null)
+  const keyElsRef = useRef<Map<string, HTMLElement>>(new Map())
+  const insetTargetRef = useRef<HTMLElement | null>(null)
   const activeTargetRef = useRef<ActiveTarget | null>(null)
   const suppressedFieldsRef = useRef<Set<EditableField>>(new Set())
   const rejectedWordsRef = useRef<Set<string>>(new Set())
@@ -196,13 +262,22 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
   langRef.current = lang
 
   const applyShellInset = useCallback((container: HTMLElement | null, scope: "prompt" | "window" | "browser" | "terminal" | null) => {
+    const prev = insetTargetRef.current
+    if (prev && prev !== container) {
+      delete prev.dataset.inappKeyboard
+      delete prev.dataset.inappKeyboardScope
+      insetTargetRef.current = null
+    }
     if (!container) return
     if (scope) {
       container.dataset.inappKeyboard = "true"
-      container.dataset.inappKeyboardScope = scope
+      if (scope !== "prompt") container.dataset.inappKeyboardScope = scope
+      else delete container.dataset.inappKeyboardScope
+      insetTargetRef.current = container
     } else {
       delete container.dataset.inappKeyboard
       delete container.dataset.inappKeyboardScope
+      if (insetTargetRef.current === container) insetTargetRef.current = null
     }
   }, [])
 
@@ -217,11 +292,11 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
   const refreshSuggestions = useCallback((target: ActiveTarget | null, activeLang: KeyboardLang) => {
     const ctx = readTargetContext(target)
     if (!ctx || ctx.smartTextDisabled || ctx.caret !== ctx.selectionEnd) {
-      setSuggestions([])
+      startTransition(() => setSuggestions(prev => (prev.length === 0 ? prev : [])))
       return
     }
     const { word } = extractWordBeforeCaret(ctx.value, ctx.caret)
-    setSuggestions(suggestWords(word, activeLang, 3))
+    startTransition(() => setSuggestions(suggestWords(word, activeLang, 3)))
   }, [])
 
   const openForTarget = useCallback((target: ActiveTarget) => {
@@ -295,29 +370,66 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     ensureHeadStyle(rootRef.current?.ownerDocument, "phone-inapp-keyboard", phoneKeyboardStyles)
   }, [])
 
-  // Keep .shell (or body in standalone sign-in mode) --phone-keyboard-inset synchronized (zero Wayland resize).
+  // Keep prompt bar (for prompt focus) or .shell (for window/browser/terminal inputs) synchronized without mutating .shell on prompt typing.
   useLayoutEffect(() => {
-    const container = insetContainer()
-    if (!container) return
     if (visible && activeTarget) {
+      const promptBar = activeTarget.kind === "field" ? activeTarget.field.closest<HTMLElement>(".prompt-bar") : null
+      if (promptBar) {
+        applyShellInset(promptBar, "prompt")
+        return () => applyShellInset(promptBar, null)
+      }
+      const container = insetContainer()
+      if (!container) return
       const scope = activeTarget.kind === "browser"
         ? activeTarget.target.element.closest("[data-room-terminal-screen]") ? "terminal" : "browser"
-        : activeTarget.field.closest(".prompt-bar") ? "prompt" : "window"
+        : "window"
       applyShellInset(container, scope)
-    } else {
-      applyShellInset(container, null)
+      return () => applyShellInset(container, null)
     }
-    return () => applyShellInset(container, null)
+    applyShellInset(insetTargetRef.current, null)
+    return undefined
   }, [visible, activeTarget, applyShellInset, insetContainer])
+
+  // Cache key elements per layout mode/lang so pointerdown avoids querySelector on every tap.
+  useLayoutEffect(() => {
+    const map = new Map<string, HTMLElement>()
+    const grid = gridRef.current
+    if (grid) {
+      for (const el of grid.querySelectorAll<HTMLElement>("[data-key-id]")) {
+        const id = el.dataset.keyId
+        if (id) map.set(id, el)
+      }
+    }
+    keyElsRef.current = map
+  }, [mode, lang, modalHost])
+
+  // Invalidate cached grid geometry on viewport/grid resize or keyboard open.
+  useLayoutEffect(() => {
+    cachedGridRectRef.current = null
+    const grid = gridRef.current
+    const view = grid?.ownerDocument.defaultView
+    if (!grid || !view || !visible) return
+    const invalidate = () => { cachedGridRectRef.current = null }
+    const ro = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(invalidate) : null
+    ro?.observe(grid)
+    view.addEventListener("resize", invalidate)
+    view.visualViewport?.addEventListener("resize", invalidate)
+    return () => {
+      ro?.disconnect()
+      view.removeEventListener("resize", invalidate)
+      view.visualViewport?.removeEventListener("resize", invalidate)
+    }
+  }, [visible, modalHost])
 
   // If the focused target is removed from the DOM without firing focusout, close cleanly.
   useEffect(() => {
     if (!visible || !activeTarget) return
-    const doc = activeTarget.kind === "field"
-      ? activeTarget.field.ownerDocument
-      : activeTarget.target.element.ownerDocument
+    const targetEl = activeTarget.kind === "field" ? activeTarget.field : activeTarget.target.element
+    const doc = targetEl.ownerDocument
     const Observer = doc.defaultView?.MutationObserver
     if (!Observer || !doc.body) return
+    // Observe the nearest containing subtree (e.g. .prompt-bar) instead of the entire document body.
+    const scopeRoot = targetEl.closest<HTMLElement>(".prompt-bar, dialog, .shell-overlay, .window-frame") ?? doc.body
     const observer = new Observer(() => {
       if (!isTargetConnected(activeTarget)) {
         activeTargetRef.current = null
@@ -325,7 +437,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
         closeKeyboard(false)
       }
     })
-    observer.observe(doc.body, { childList: true, subtree: true })
+    observer.observe(scopeRoot, { childList: true, subtree: true })
     return () => observer.disconnect()
   }, [visible, activeTarget, closeKeyboard])
 
@@ -515,7 +627,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
   const setPressedVisual = useCallback((keyId: string | null) => {
     clearPressedVisual()
     if (!keyId || !gridRef.current) return
-    const el = gridRef.current.querySelector<HTMLElement>(`[data-key-id="${keyId}"]`)
+    const el = keyElsRef.current.get(keyId) ?? gridRef.current.querySelector<HTMLElement>(`[data-key-id="${keyId}"]`)
     if (el) {
       el.dataset.pressed = "true"
       pressedKeyElRef.current = el
@@ -564,10 +676,10 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
       if (ch === " " || ch === "." || ch === "?" || ch === "!") {
         const afterCtx = readTargetContext(target)
         if (afterCtx && shouldAutoCapitalizeContext(afterCtx)) setShift("once")
-        setSuggestions([])
+        startTransition(() => setSuggestions(prev => (prev.length === 0 ? prev : [])))
       } else if (!smartDisabled) {
         const { word } = extractWordBeforeCaret(value, caret)
-        setSuggestions(suggestWords(word, lang, 3))
+        startTransition(() => setSuggestions(suggestWords(word, lang, 3)))
       }
       return
     }
@@ -578,12 +690,12 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     if (ch === " " || ch === "." || ch === "?" || ch === "!") {
       const afterCtx = readTargetContext(target)
       if (afterCtx && shouldAutoCapitalizeContext(afterCtx)) setShift("once")
-      setSuggestions([])
+      startTransition(() => setSuggestions(prev => (prev.length === 0 ? prev : [])))
     } else if (!smartDisabled) {
       const afterCtx = readTargetContext(target)
       if (afterCtx && !afterCtx.smartTextDisabled) {
         const { word } = extractWordBeforeCaret(afterCtx.value, afterCtx.caret)
-        setSuggestions(suggestWords(word, lang, 3))
+        startTransition(() => setSuggestions(suggestWords(word, lang, 3)))
       }
     }
   }, [lang, mode, shift])
@@ -763,14 +875,17 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
   }, [])
 
   const readGridRect = useCallback((): KeyboardGridRect | null => {
+    const cached = cachedGridRectRef.current
+    if (cached && cached.width > 0 && cached.height > 0) return cached
     const grid = gridRef.current
     if (!grid) return null
     const rect = grid.getBoundingClientRect()
-    return { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+    const next = { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+    if (next.width > 0 && next.height > 0) cachedGridRectRef.current = next
+    return next
   }, [])
 
-  const resolveCurrentTap = useCallback((clientX: number, clientY: number): KeySpec | null => {
-    const gridRect = readGridRect()
+  const resolveCurrentTap = useCallback((clientX: number, clientY: number, gridRect: KeyboardGridRect | null): KeySpec | null => {
     if (!gridRect) return null
     const ctx = readTargetContext(activeTargetRef.current)
     const prefix = ctx && !ctx.smartTextDisabled ? extractWordBeforeCaret(ctx.value, ctx.caret).word : ""
@@ -781,7 +896,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
       disableLanguageModel: !ctx || ctx.smartTextDisabled,
     })
     return hit?.key ?? null
-  }, [readGridRect, mode, lang])
+  }, [mode, lang])
 
   const onGridPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault()
@@ -797,7 +912,8 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
         setAccentPopup(null)
       }
     }
-    const key = resolveCurrentTap(event.clientX, event.clientY)
+    const gridRect = readGridRect()
+    const key = resolveCurrentTap(event.clientX, event.clientY, gridRect)
     if (!key) return
 
     try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* jsdom */ }
@@ -831,7 +947,6 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
         }, BACKSPACE_REPEAT_INTERVAL_MS)
       }, BACKSPACE_REPEAT_DELAY_MS)
     } else if (key.accents && key.accents.length > 0 && view) {
-      const gridRect = readGridRect()
       state.longPressTimer = view.setTimeout(() => {
         if (activePointerRef.current !== state || !gridRect) return
         state.accentShown = true
@@ -888,6 +1003,10 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     event.preventDefault()
     cancelPointerTimers()
     activePointerRef.current = null
+    // Read release geometry before removing the pressed style to avoid a synchronous style update.
+    const releasedKey = p.accentShown || p.didSpaceDrag || p.didRepeatBackspace
+      ? null
+      : resolveCurrentTap(event.clientX, event.clientY, readGridRect()) ?? p.key
     clearPressedVisual()
 
     if (p.accentShown) {
@@ -901,8 +1020,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     if (p.didSpaceDrag || p.didRepeatBackspace) return
 
     // Resolve at release coordinates (matches where the thumb settled, with offset + probability hit zones).
-    const resolved = resolveCurrentTap(event.clientX, event.clientY) ?? p.key
-    executeKeyAction(resolved)
+    executeKeyAction(releasedKey ?? p.key)
   }
 
   const onGridPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -913,9 +1031,6 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     clearPressedVisual()
     setAccentPopup(null)
   }
-
-  const rows = getLayoutRows(mode, lang)
-  const upperAlpha = mode === "alpha" && shift !== "off"
 
   const keyboardEl = (
     <div
@@ -964,6 +1079,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
           className="phone-inapp-kbd-dismiss"
           data-action="kbd-dismiss"
           aria-label="Hide keyboard"
+          tabIndex={visible ? undefined : -1}
           onPointerDown={event => event.preventDefault()}
           onClick={() => closeKeyboard(true)}
         >
@@ -998,46 +1114,14 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
           </div>
         ) : null}
 
-        {rows.map((row, rowIdx) => (
-          <div key={rowIdx} className="phone-inapp-kbd-row" data-kbd-row={rowIdx}>
-            {row.map(key => {
-              const leftPct = (key.col / key.rowUnits) * 100
-              const widthPct = (key.span / key.rowUnits) * 100
-              const isFn = key.action !== "char" && key.action !== "space" && key.action !== "enter"
-              const isEnter = key.action === "enter"
-              const isActive = key.action === "shift" && shift !== "off"
-              // The Shift and Backspace glyphs can each load a fallback font on the first tap.
-              const icon = key.action === "shift" ? (shift === "caps" ? "caps-lock" : "shift")
-                : key.action === "backspace" ? "backspace" : null
-              const label = isEnter ? enterLabel : upperAlpha && key.letter ? key.label.toUpperCase() : key.label
-              return (
-                <div
-                  key={key.id}
-                  className="phone-inapp-kbd-key"
-                  role={icon ? "img" : undefined}
-                  aria-label={icon ? keyIconLabels[icon] : undefined}
-                  data-key-id={key.id}
-                  data-key-action={key.action}
-                  data-key-value={key.value}
-                  data-kind={isEnter ? "enter" : isFn ? "fn" : "char"}
-                  data-active={isActive ? "true" : undefined}
-                  style={{
-                    left: `calc(${leftPct}% + 2px)`,
-                    width: `calc(${widthPct}% - 4px)`,
-                  }}
-                >
-                  {icon ? <Icon name={icon} /> : key.action === "dictate" ? (
-                    standalone || activeTarget?.kind === "browser" ? "@" : <Icon name="mic" />
-                  ) : key.action === "space" || key.action === "lang" || key.action === "mode-symbols" || key.action === "mode-symbols2" || key.action === "mode-alpha" ? (
-                    <small>{label}</small>
-                  ) : (
-                    label
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        ))}
+        <KeyboardKeyRows
+          mode={mode}
+          lang={lang}
+          shift={shift}
+          enterLabel={enterLabel}
+          standalone={standalone}
+          isBrowserTarget={activeTarget?.kind === "browser"}
+        />
       </div>
     </div>
   )

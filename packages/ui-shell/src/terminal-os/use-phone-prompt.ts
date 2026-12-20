@@ -16,6 +16,8 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
   const bar = useRef<HTMLDivElement>(null)
   const phone = useCompact()
   const [focused, setFocused] = useState(false)
+  const focusedRef = useRef(false)
+  focusedRef.current = focused
   const visibility = clientStorageChoiceKey(`chariox.os.v1.phone-prompt.${principal}`, ["shown", "folded"])
   const [folded, setFolded] = useState(() => storage.read(visibility) === "folded")
 
@@ -23,23 +25,39 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     const element = bar.current, view = element?.ownerDocument.defaultView
     const shell = element?.closest<HTMLElement>(".shell")
     if (!phone || !element || !view || !shell) return
+    const target = shell.querySelector<HTMLElement>(":scope > .desktop") ?? shell
     let lastHeight = ""
+    let pendingFrame = 0
     const applyHeight = (px: number) => {
+      // Avoid mutating inherited --phone-prompt-height while typing/keyboard is up;
+      // background scroll reserve stays at its resting height so focus/blur never invalidates all descendants.
+      if (focusedRef.current) return
       const next = Math.round(px) + "px"
       if (next === lastHeight) return
       lastHeight = next
-      shell.style.setProperty("--phone-prompt-height", next)
+      target.style.setProperty("--phone-prompt-height", next)
     }
     const measure = () => applyHeight(element.offsetHeight)
     measure()
     const observer = view.ResizeObserver && new view.ResizeObserver(entries => {
+      if (focusedRef.current) return
       const box = entries?.[entries.length - 1]?.borderBoxSize
       const block = Array.isArray(box) ? box[0]?.blockSize : (box as unknown as ResizeObserverSize | undefined)?.blockSize
-      if (typeof block === "number" && block > 0) applyHeight(block)
-      else measure()
+      // Coalesce collapse/expand transitions into the next frame so intermediate expanded heights during blur are skipped.
+      if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
+      pendingFrame = view.requestAnimationFrame(() => {
+        pendingFrame = 0
+        if (focusedRef.current) return
+        if (typeof block === "number" && block > 0) applyHeight(block)
+        else measure()
+      })
     })
     observer?.observe(element)
-    return () => { observer?.disconnect(); if (lastHeight) shell.style.removeProperty("--phone-prompt-height") }
+    return () => {
+      if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
+      observer?.disconnect()
+      if (lastHeight) target.style.removeProperty("--phone-prompt-height")
+    }
   }, [phone])
 
   useLayoutEffect(() => {
@@ -49,34 +67,56 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     return () => { delete shell.dataset.phonePromptFolded }
   }, [phone, folded])
 
+  const winHeightRef = useRef<number>(0)
+
   useLayoutEffect(() => {
     const view = bar.current?.ownerDocument.defaultView
-    const viewport = view?.visualViewport, shell = bar.current?.closest<HTMLElement>(".shell")
-    if (!phone || !focused || !view || !shell) return
-    const root = shell.closest<HTMLElement>(".terminal-os")
-    shell.dataset.phoneTyping = "true"
-    if (root) root.dataset.phoneTyping = "true"
-    if (!viewport) return () => { delete shell.dataset.phoneTyping; if (root) delete root.dataset.phoneTyping }
+    if (!phone || !view) return
+    winHeightRef.current = view.innerHeight
+    const onResize = () => { winHeightRef.current = view.innerHeight }
+    view.addEventListener("resize", onResize)
+    return () => view.removeEventListener("resize", onResize)
+  }, [phone])
+
+  useLayoutEffect(() => {
+    const element = bar.current
+    const view = element?.ownerDocument.defaultView
+    const viewport = view?.visualViewport, shell = element?.closest<HTMLElement>(".shell")
+    if (!phone || !focused || !view || !shell || !element) return
+    // Mutate only the directly affected sibling/edge nodes (.dock, .phone-home-edge) rather than .shell/.terminal-os
+    // so prompt focus/blur never triggers a full-DOM style recalculation.
+    const dock = shell.querySelector<HTMLElement>(":scope > .dock")
+    const homeEdge = shell.parentElement?.querySelector<HTMLElement>(":scope > .phone-home-edge") ?? null
+    if (dock) dock.dataset.phoneTyping = "true"
+    if (homeEdge) homeEdge.dataset.phoneTyping = "true"
+    if (!viewport) return () => {
+      if (dock) delete dock.dataset.phoneTyping
+      if (homeEdge) delete homeEdge.dataset.phoneTyping
+    }
     let lastInset = ""
-    const update = () => {
-      const px = Math.max(0, view.innerHeight - viewport.offsetTop - viewport.height)
+    const update = (readWindowHeight = false) => {
+      const winH = readWindowHeight || winHeightRef.current <= 0 ? (winHeightRef.current = view.innerHeight) : winHeightRef.current
+      const px = Math.max(0, winH - viewport.offsetTop - viewport.height)
       const next = px > 0 ? px + "px" : ""
       if (next === lastInset) return
       lastInset = next
-      if (next) shell.style.setProperty("--phone-keyboard-inset", next)
-      else shell.style.removeProperty("--phone-keyboard-inset")
+      if (next) element.style.setProperty("--phone-keyboard-inset", next)
+      else element.style.removeProperty("--phone-keyboard-inset")
     }
-    update()
-    viewport.addEventListener("resize", update)
-    viewport.addEventListener("scroll", update)
-    view.addEventListener("resize", update)
+    const onViewport = () => update(false)
+    const onViewResize = () => update(true)
+    // Skip synchronous layout-forcing inset reads on initial focus when the in-app keyboard owns positioning.
+    if (element.dataset.inappKeyboard !== "true") update(false)
+    viewport.addEventListener("resize", onViewport)
+    viewport.addEventListener("scroll", onViewport)
+    view.addEventListener("resize", onViewResize)
     return () => {
-      delete shell.dataset.phoneTyping
-      if (root) delete root.dataset.phoneTyping
-      viewport.removeEventListener("resize", update)
-      viewport.removeEventListener("scroll", update)
-      view.removeEventListener("resize", update)
-      if (lastInset) shell.style.removeProperty("--phone-keyboard-inset")
+      if (dock) delete dock.dataset.phoneTyping
+      if (homeEdge) delete homeEdge.dataset.phoneTyping
+      viewport.removeEventListener("resize", onViewport)
+      viewport.removeEventListener("scroll", onViewport)
+      view.removeEventListener("resize", onViewResize)
+      if (lastInset) element.style.removeProperty("--phone-keyboard-inset")
     }
   }, [phone, focused])
 

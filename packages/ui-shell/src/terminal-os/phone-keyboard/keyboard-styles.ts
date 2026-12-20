@@ -4,27 +4,24 @@
 // (inherits --ui-text and uses <small> for --ui-text-small), and zero backdrop-filter.
 
 export const phoneKeyboardStyles = `
-.terminal-os .shell[data-inapp-keyboard="true"] {
-  --phone-keyboard-inset: calc(var(--px) * 284 + env(safe-area-inset-bottom)) !important;
-}
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="window"] > .desktop > .window-layer,
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="window"] > .desktop > .desktop-home {
-  bottom: var(--phone-keyboard-inset, 0px);
+  bottom: calc(var(--px) * 284 + env(safe-area-inset-bottom));
 }
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="window"] .shell-overlay,
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="browser"] .shell-overlay,
 .terminal-os .shell.variant-a[data-inapp-keyboard="true"][data-inapp-keyboard-scope="window"] .agents-panel[data-phone-start-panel] {
-  bottom: var(--phone-keyboard-inset, 0px);
+  bottom: calc(var(--px) * 284 + env(safe-area-inset-bottom));
 }
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="window"] .shell-overlay > [data-phone-sheet],
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="browser"] .shell-overlay > [data-phone-sheet],
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="window"] :is(.provider-menu, .session-flyout-panel)[data-phone-sheet]:not(.provider-menu[role="menu"]) {
-  bottom: var(--phone-keyboard-inset, 0px) !important;
+  bottom: calc(var(--px) * 284 + env(safe-area-inset-bottom)) !important;
   height: auto !important;
-  max-height: calc(100dvh - var(--phone-keyboard-inset, 0px)) !important;
+  max-height: calc(100dvh - (var(--px) * 284 + env(safe-area-inset-bottom))) !important;
 }
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="window"] .provider-menu[role="menu"][data-phone-sheet] {
-  max-height: calc(100dvh - var(--phone-keyboard-inset, 0px)) !important;
+  max-height: calc(100dvh - (var(--px) * 284 + env(safe-area-inset-bottom))) !important;
 }
 dialog.ds-modal:has(> .phone-inapp-kbd:popover-open) > .ds-modal-inner[data-phone-sheet] {
   align-self: start;
@@ -32,10 +29,10 @@ dialog.ds-modal:has(> .phone-inapp-kbd:popover-open) > .ds-modal-inner[data-phon
   max-height: calc(100% - calc(var(--px) * 284 + env(safe-area-inset-bottom)));
 }
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="terminal"] .phone-terminal-keys {
-  bottom: var(--phone-keyboard-inset, 0px);
+  bottom: calc(var(--px) * 284 + env(safe-area-inset-bottom));
 }
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="terminal"] .terminal-screen:not([hidden]):focus-within > .room-terminal-surface {
-  bottom: calc(var(--touch-target) + var(--phone-keyboard-inset, 0px));
+  bottom: calc(var(--touch-target) + var(--px) * 284 + env(safe-area-inset-bottom));
 }
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="window"] .messages-composer {
   padding-bottom: var(--density-gap);
@@ -60,11 +57,15 @@ dialog.ds-modal:has(> .phone-inapp-kbd:popover-open) > .ds-modal-inner[data-phon
   user-select: none;
   -webkit-user-select: none;
   touch-action: none;
-  contain: layout paint style;
+  contain: strict;
+  will-change: transform, opacity;
   transform: translate3d(0, 0, 0);
 }
 .phone-inapp-kbd[hidden] {
-  display: none;
+  display: flex;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(0, 100%, 0);
 }
 .phone-inapp-kbd-strip {
   display: flex;

@@ -304,7 +304,9 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
       for (const frame of frames) frame.removeEventListener("load", loaded)
       for (const copy of videoNodes.values()) copy.srcObject = null
       nodes.clear(); formNodes.clear(); canvasNodes.clear(); videoNodes.clear(); styleNodes.clear(); styleCache.clear(); scrolledNodes.clear()
-      documents.clear(); roots.clear(); frames.clear(); sheets.clear(); surface.replaceChildren()
+      documents.clear(); roots.clear(); frames.clear(); sheets.clear()
+      // Skip live-DOM teardown when the preview host has already been detached by React unmount.
+      if (surface.isConnected) surface.replaceChildren()
     },
   }
 }

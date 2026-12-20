@@ -111,7 +111,7 @@ function trySpaceSplitRecovery(lower: string, lang: KeyboardLang): string | null
     const wl = model.words.get(left) ?? model.words.get(model.folded.get(left) ?? "")
     const wr = model.words.get(right) ?? model.words.get(model.folded.get(right) ?? "")
     if (!wl || !wr) continue
-    const score = wl + wr
+    const score = wl.weight + wr.weight
     if (score > bestScore) {
       bestScore = score
       const leftCanon = model.folded.get(left) ?? left
@@ -172,9 +172,8 @@ export function resolveAutocorrect(
   let bestWord: string | null = null
   let bestRankScore = Infinity
 
-  for (const [candidate, freq] of model.words) {
+  for (const { word: candidate, keys: foldedCand, weight: freq } of model.words.values()) {
     if (Math.abs(candidate.length - lower.length) > 1) continue
-    const foldedCand = foldAccents(candidate)
     if (foldedCand[0] !== foldedLower[0] && keyDistance(foldedCand[0]!, foldedLower[0]!) > 1.25) continue
     const dist = qwertyEditDistance(foldedLower, foldedCand, maxCost)
     if (dist <= maxCost) {
@@ -211,10 +210,9 @@ export function suggestWords(prefix: string, lang: KeyboardLang, limit = 3): rea
   }
 
   // Exact prefix completions ordered by corpus frequency.
-  for (const word of model.wordList) {
+  for (const { word, keys } of model.wordList) {
     if (results.length >= limit) break
-    const f = foldAccents(word)
-    if (f.startsWith(folded) && word !== lower && !seen.has(word)) {
+    if (keys.startsWith(folded) && word !== lower && !seen.has(word)) {
       results.push(matchCase(prefix, word))
       seen.add(word)
     }

@@ -5,7 +5,7 @@ import { createWorktreeValue, kernelEntrySupportsServiceTier, kernelEntrySupport
 import { createPortal, flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react"
+import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react"
 import type { VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
 import { keyboardWasLast, watchInputModality } from "../kernel-browser/input-modality.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
@@ -548,9 +548,43 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
     if (!result.saved) reportUiError("prompt-bar.draft-save", result.reason)
     return result.saved
   }
+  const pendingPersist = useRef<{ key: string; draft: PromptDraft; timer: ReturnType<typeof setTimeout> | null } | null>(null)
+  const flushPersist = () => {
+    const pending = pendingPersist.current
+    if (!pending) return
+    pendingPersist.current = null
+    if (pending.timer !== null) clearTimeout(pending.timer)
+    persist(pending.key, pending.draft)
+  }
+  const flushPersistRef = useRef(flushPersist)
+  flushPersistRef.current = flushPersist
+  useEffect(() => {
+    const flush = () => flushPersistRef.current()
+    const doc = phone.bar.current?.ownerDocument
+    const view = doc?.defaultView
+    view?.addEventListener("pagehide", flush)
+    doc?.addEventListener("visibilitychange", flush)
+    return () => {
+      view?.removeEventListener("pagehide", flush)
+      doc?.removeEventListener("visibilitychange", flush)
+      flush()
+    }
+  }, [storage, principal])
+  const schedulePersist = (key: string, draft: PromptDraft) => {
+    const prev = pendingPersist.current
+    if (prev && prev.key !== key) flushPersist()
+    else if (prev?.timer !== null && prev?.timer !== undefined) clearTimeout(prev.timer)
+    const timer = setTimeout(() => {
+      if (pendingPersist.current?.key === key) {
+        pendingPersist.current = null
+        persist(key, draft)
+      }
+    }, 180)
+    pendingPersist.current = { key, draft, timer }
+  }
   const rememberedCreations = useRef(new Set<string>())
   useEffect(() => { rememberedCreations.current.clear() }, [storage, principal])
-  const put = (key: string, draft: PromptDraft, persistDraft = true) => {
+  const put = (key: string, draft: PromptDraft, persistDraft = true, deferRender = false) => {
     const previous = drafts.current.get(key)
     drafts.current.set(key, draft)
     draftEdits.current.set(key, (draftEdits.current.get(key) ?? 0) + 1)
@@ -564,8 +598,20 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
         else reportUiError("prompt-bar.draft-index", indexed.reason)
       }
     }
-    const saved = !persistDraft || persist(key, draft)
-    redraw(value => value + 1)
+    let saved = true
+    if (persistDraft) {
+      if (deferRender) {
+        schedulePersist(key, draft)
+      } else {
+        if (pendingPersist.current?.key === key) {
+          if (pendingPersist.current.timer !== null) clearTimeout(pendingPersist.current.timer)
+          pendingPersist.current = null
+        }
+        saved = persist(key, draft)
+      }
+    }
+    if (deferRender) startTransition(() => redraw(value => value + 1))
+    else redraw(value => value + 1)
     return saved
   }
   const recoverDraft = (key: string) => {
@@ -609,7 +655,17 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
     }
     dictationAnchor.current = null
     setDictationProblem(null)
-    skills.edited(current.text, value); setCursor(position); put(id, { ...current, text: value }); historyIndex.current = -1
+    const hasSkillContext = current.text.includes("$") || value.includes("$") || skills.chips.length > 0
+    if (hasSkillContext) {
+      skills.edited(current.text, value)
+      setCursor(position)
+    }
+    const prevEmpty = current.text.trim().length === 0
+    const nextEmpty = value.trim().length === 0
+    // On mid-word phone typing where sendability and skill context are unchanged, avoid blocking key-to-echo paint on a synchronous PromptBar re-render and localStorage write.
+    const deferTyping = phone.active && !prevEmpty && !nextEmpty && !hasSkillContext && !value.includes("\n")
+    put(id, { ...current, text: value }, true, deferTyping)
+    historyIndex.current = -1
     if (value === "/" && !phone.active) { setPlusOrigin("slash"); setPanel("plus") }
     else if (panel === "plus" && plusOrigin === "slash") setPanel(null)
   }
@@ -1374,7 +1430,7 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
         if (phone.active && (event.target as Element | null)?.closest?.(".prompt-plus") && !keyboardWasLast(event.currentTarget.ownerDocument)) return
         setPromptFocused(true)
       }}
-      onBlur={event => { if (!pointerInPromptBox.current && !event.currentTarget.contains(event.relatedTarget as Node | null)) setPromptFocused(false) }}
+      onBlur={event => { flushPersist(); if (!pointerInPromptBox.current && !event.currentTarget.contains(event.relatedTarget as Node | null)) setPromptFocused(false) }}
     >
       {current.attachments.length > 0 ? <PromptAttachmentTiles attachments={current.attachments} onEdit={capture || notes ? (index, tile) => { void editAttachment(index, tile).catch(error => reportUiError("prompt-bar.edit-attachment", error)) } : undefined} onRemove={index => put(id, { ...current, attachments: current.attachments.filter((_, i) => i !== index) })} /> : null}
       <SkillChips chips={skills.chips} />

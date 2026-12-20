@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useLayoutEffect, type RefObject } from "react"
+import { useEffect, useLayoutEffect, type RefObject } from "react"
 import { windowPreview } from "./window-preview.js"
 
 const sourceWindowBody = (doc: Document, id: string) =>
@@ -25,7 +25,7 @@ function cssDurationMs(value: string | undefined): number {
  */
 export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: unknown, options?: { readonly defer?: boolean }) {
   const defer = options?.defer ?? false
-  useLayoutEffect(() => {
+  const mountPreviews = () => {
     const root = grid.current, view = root?.ownerDocument.defaultView
     if (!root || !view) return
     const surfaces = [...root.querySelectorAll<HTMLElement>("[data-preview-window]")]
@@ -152,8 +152,11 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
       if (paintFrame) view.cancelAnimationFrame(paintFrame)
       previews.forEach(({ preview, card }) => {
         preview.close()
-        if (card) delete card.dataset.hasPreview
+        if (card?.isConnected) delete card.dataset.hasPreview
       })
     }
-  }, [state, defer])
+  }
+  useLayoutEffect(() => (defer ? undefined : mountPreviews()), [state, defer])
+  // Run deferred (phone switcher) previews in useEffect so unmount teardown runs after React detaches the overlay in one shot.
+  useEffect(() => (defer ? mountPreviews() : undefined), [state, defer])
 }

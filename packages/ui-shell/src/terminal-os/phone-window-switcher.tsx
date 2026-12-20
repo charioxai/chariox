@@ -48,17 +48,23 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
   useLayoutEffect(() => {
     const shell = surface.current?.closest<HTMLElement>(".shell")
     if (!shell) return
-    shell.setAttribute("data-phone-switcher", "true")
+    // Mark only the directly hidden shell children rather than .shell so opening/closing the switcher never invalidates all descendants.
+    const hidden: HTMLElement[] = []
     const marked: HTMLElement[] = []
     for (const child of shell.children) {
       const el = child as HTMLElement
-      if ((el.classList.contains("prompt-bar") || el.classList.contains("dock")) && !el.inert) {
+      const isChrome = el.classList.contains("prompt-bar") || el.classList.contains("dock")
+      if (isChrome || el.classList.contains("desktop")) {
+        el.setAttribute("data-phone-switcher", "true")
+        hidden.push(el)
+      }
+      if (isChrome && !el.inert) {
         el.inert = true
         marked.push(el)
       }
     }
     return () => {
-      shell.removeAttribute("data-phone-switcher")
+      for (const el of hidden) el.removeAttribute("data-phone-switcher")
       for (const el of marked) el.inert = false
     }
   }, [])

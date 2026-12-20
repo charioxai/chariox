@@ -21,7 +21,7 @@ export const phoneWorkSheetStyles = `
     position: fixed; inset: var(--phone-sheet-top, 0px) 0 auto !important; z-index: calc(var(--z-toast) * 7 + var(--z-sidebar) + var(--phone-sheet-level, 1));
     box-sizing: border-box; display: block; width: 100% !important; height: var(--phone-sheet-height, calc(100dvh - var(--phone-status-height, 0px)));
     max-width: none; max-height: var(--phone-sheet-height, calc(100dvh - var(--phone-status-height, 0px))) !important; margin: 0; border: 0; border-top: var(--rule); border-radius: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) 0 0;
-    background: var(--panel); color: var(--ink); overflow: auto; overscroll-behavior: contain; box-shadow: var(--window-shadow) !important;
+    background: var(--panel); color: var(--ink); overflow: auto; overscroll-behavior: contain; box-shadow: none !important;
     padding: env(safe-area-inset-top) max(0.625rem,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.625rem,env(safe-area-inset-left));
     transform: translateZ(0); contain: layout style paint;
   }
@@ -33,9 +33,9 @@ export const phoneWorkSheetStyles = `
   }
   /* Even a one-action sheet covers a window's reply row above the floating prompt. */
   .terminal-os .shell[data-phone-window="true"] :is(.short-sheet,.provider-menu[role=menu])[data-phone-sheet] {
-    min-height: min(var(--phone-sheet-height, 100dvh), calc(var(--phone-prompt-reserve) + var(--touch-target) + 3 * var(--density-gap)));
+    min-height: min(var(--phone-sheet-height, 100dvh), calc(var(--phone-prompt-reserve, 4.5rem) + var(--touch-target) + 3 * var(--density-gap)));
   }
-  .terminal-os .shell .provider-menu[role=menu][data-phone-sheet] { box-shadow: var(--lift) !important; }
+  .terminal-os .shell .provider-menu[role=menu][data-phone-sheet] { box-shadow: none !important; }
   .terminal-os .shell .provider-menu[role=menu][data-phone-sheet][data-sheet-dragging], .terminal-os[data-look] .shell .shell-overlay > [data-phone-sheet][data-sheet-dragging], .terminal-os[data-look] .shell :is(.provider-menu,.session-flyout-panel)[data-phone-sheet][data-sheet-dragging], .terminal-os .shell [data-phone-sheet][data-sheet-dragging] { box-shadow: none !important; }
   .terminal-os .shell .phone-menu-scrim { position: fixed; inset: 0; pointer-events: auto; background: var(--sheet-shade); transform: translateZ(0); contain: strict; }
   .terminal-os .shell-overlay:has(> :is(.short-sheet,.phone-machine-detail)[data-phone-sheet]) { background: var(--sheet-shade); }

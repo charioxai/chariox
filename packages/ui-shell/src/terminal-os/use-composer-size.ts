@@ -75,7 +75,9 @@ export function useComposerSize(
       if (expanded) {
         // Keep the touch target while typing. Empty prompts need no viewport measurement.
         if (hasValue) {
-          const viewportHeight = view.visualViewport?.height ?? view.innerHeight
+          const viewportHeight = cache.phoneViewportHeight > 0 && !forceMeasure
+            ? cache.phoneViewportHeight
+            : (view.visualViewport?.height ?? view.innerHeight)
           const maximum = Math.max(minHeight, viewportHeight * .28)
           const viewportChanged = viewportHeight !== cache.phoneViewportHeight
           const prevHeight = cache.phoneHeight
@@ -97,7 +99,8 @@ export function useComposerSize(
       } else {
         const collapsedHeight = `${height}px`
         if (element.style.height !== collapsedHeight) element.style.height = collapsedHeight
-        if (hasValue) {
+        // Collapsed phone prompt is single-line nowrap; skip forced scrollHeight layout unless multi-line text is present.
+        if (hasValue && element.value.includes("\n")) {
           measuredScrollHeight = element.scrollHeight
           scrollable = measuredScrollHeight > height
         }

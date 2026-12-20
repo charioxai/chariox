@@ -120,10 +120,15 @@ export const EN_DIRECT_FIX: Readonly<Record<string, string>> = {
   heres: "here's",
 }
 
+interface DictionaryWord {
+  readonly word: string
+  readonly keys: string
+  readonly weight: number
+}
+
 export interface LangModel {
   readonly lang: KeyboardLang
-  /** Word -> rank weight (higher = more frequent). */
-  readonly words: ReadonlyMap<string, number>
+  readonly words: ReadonlyMap<string, DictionaryWord>
   /** Normalized ASCII fold -> canonical accented word(s). */
   readonly folded: ReadonlyMap<string, string>
   /** Character 1-gram, 2-gram, and 3-gram continuation maps (context -> nextChar -> log-weight). */
@@ -133,7 +138,7 @@ export interface LangModel {
   /** Word-prefix -> probability that the word ends right here (Space prior). */
   readonly wordEndCounts: ReadonlyMap<string, { readonly end: number; readonly cont: number }>
   /** Sorted word list for fast prefix lookup. */
-  readonly wordList: readonly string[]
+  readonly wordList: readonly DictionaryWord[]
 }
 
 export function foldAccents(word: string): string {
@@ -170,7 +175,7 @@ function normalizeRows(raw: Map<string, Map<string, number>>): Map<string, Map<s
 
 function buildModel(lang: KeyboardLang): LangModel {
   const tokens = (lang === "es" ? ES_WORDS_RAW : EN_WORDS_RAW).split(/\s+/).filter(Boolean)
-  const words = new Map<string, number>()
+  const weights = new Map<string, number>()
   const folded = new Map<string, string>()
   const raw2 = new Map<string, Map<string, number>>()
   const raw1 = new Map<string, Map<string, number>>()
@@ -181,8 +186,8 @@ function buildModel(lang: KeyboardLang): LangModel {
     const w = rawWord.toLowerCase()
     // Zipf-like decaying frequency weight by position so top everyday words dominate hit zones.
     const weight = 100 / (idx + 8)
-    const prev = words.get(w) ?? 0
-    words.set(w, prev + weight)
+    const prev = weights.get(w) ?? 0
+    weights.set(w, prev + weight)
     const f = foldAccents(w)
     if (!folded.has(f)) folded.set(f, w)
   })
@@ -190,21 +195,23 @@ function buildModel(lang: KeyboardLang): LangModel {
   // Also ensure direct-fix targets are in the vocabulary.
   if (lang === "es") {
     for (const target of Object.values(ES_ACCENT_RESTORE)) {
-      if (!words.has(target)) words.set(target, 0.8)
+      if (!weights.has(target)) weights.set(target, 0.8)
       const f = foldAccents(target)
       if (!folded.has(f)) folded.set(f, target)
     }
   } else {
     for (const target of Object.values(EN_DIRECT_FIX)) {
       const lower = target.toLowerCase()
-      if (!words.has(lower)) words.set(lower, 0.8)
+      if (!weights.has(lower)) weights.set(lower, 0.8)
     }
   }
 
+  const words = new Map<string, DictionaryWord>()
   let startTotal = 0
-  for (const [word, weight] of words) {
+  for (const [word, weight] of weights) {
     // Use keyboard-key characters (strip accents to base letter except ñ in ES).
     const keys = foldAccents(word)
+    words.set(word, { word, keys, weight })
     if (!keys.length) continue
     rawStart.set(keys[0]!, (rawStart.get(keys[0]!) ?? 0) + weight)
     startTotal += weight
@@ -226,7 +233,7 @@ function buildModel(lang: KeyboardLang): LangModel {
   const startFreq = new Map<string, number>()
   for (const [ch, v] of rawStart) startFreq.set(ch, v / Math.max(1, startTotal))
 
-  const wordList = [...words.entries()].sort((a, b) => b[1] - a[1]).map(([w]) => w)
+  const wordList = [...words.values()].sort((a, b) => b.weight - a.weight)
 
   return {
     lang,

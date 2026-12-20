@@ -78,10 +78,21 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
     let lastTop = "", lastHeight = ""
     const resize = () => {
       if (!viewport) return
-      const nextTop = viewport.offsetTop + "px"
-      const nextHeight = `calc(${viewport.height}px - var(--phone-status-height, 0px))`
-      if (nextTop !== lastTop) { lastTop = nextTop; sheet.style.setProperty("--phone-sheet-top", nextTop) }
-      if (nextHeight !== lastHeight) { lastHeight = nextHeight; sheet.style.setProperty("--phone-sheet-height", nextHeight) }
+      // Only mutate custom properties when visualViewport differs from the CSS 100dvh default (e.g. OS soft keyboard open),
+      // avoiding redundant Frame-2 inline style invalidations in the middle of the slide-up animation.
+      const nextTop = viewport.offsetTop > 0 ? viewport.offsetTop + "px" : ""
+      const viewH = view?.innerHeight ?? viewport.height
+      const nextHeight = Math.abs(viewport.height - viewH) > 1 ? `calc(${viewport.height}px - var(--phone-status-height, 0px))` : ""
+      if (nextTop !== lastTop) {
+        lastTop = nextTop
+        if (nextTop) sheet.style.setProperty("--phone-sheet-top", nextTop)
+        else sheet.style.removeProperty("--phone-sheet-top")
+      }
+      if (nextHeight !== lastHeight) {
+        lastHeight = nextHeight
+        if (nextHeight) sheet.style.setProperty("--phone-sheet-height", nextHeight)
+        else sheet.style.removeProperty("--phone-sheet-height")
+      }
     }
     sheets.push(sheet)
     coverBackground()

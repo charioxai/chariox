@@ -11,9 +11,10 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
     const menu = panel.current, view = anchor?.ownerDocument.defaultView
     if (!anchor || !menu || !view) return
     const scrollOptions = { capture: true, passive: true } as const
+    const isPhoneSheet = () => menu.hasAttribute("data-phone-sheet") || (menu.matches(".provider-menu[role=menu]") && (view.matchMedia?.("(max-width: 700px)")?.matches ?? false))
     const position = () => {
       // On phone, [data-phone-sheet] pins fixed bottom-sheet geometry via CSS; skip desktop anchor measurements and forced layouts.
-      if (menu.hasAttribute("data-phone-sheet")) return
+      if (isPhoneSheet()) return
       const rect = anchor.getBoundingClientRect(), edge = 8, gap = 5
       // A kiosk shell contains fixed descendants below its status bar. Anchor rectangles are viewport-relative.
       const vw = view.innerWidth, vh = view.innerHeight
@@ -42,7 +43,7 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
     }
     position()
     // On phone, PhoneSheetControls owns initial focus in a passive effect so opening a sheet never forces layout inside click.
-    if (takeFocus && !menu.hasAttribute("data-phone-sheet") && (!menu.contains(anchor.ownerDocument.activeElement) || menu === anchor.ownerDocument.activeElement)) {
+    if (takeFocus && !isPhoneSheet() && (!menu.contains(anchor.ownerDocument.activeElement) || menu === anchor.ownerDocument.activeElement)) {
       const current = menu.querySelector<HTMLElement>('[aria-checked="true"]:not(:disabled)') ?? menu.querySelector<HTMLElement>("button:not(:disabled)")
       ;(current ?? menu).focus()
     }
