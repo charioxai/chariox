@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Cloud presence publication: one request at a time, newest intent wins.
 //!
 //! A blocking HTTP request cannot be cancelled once sent, so overlapping
@@ -6,7 +8,7 @@
 //! failure, and drops intents a newer one has replaced.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use chariox_relay::protocol::DaemonRegistration;
 use std::time::Duration;
@@ -25,19 +27,60 @@ const CLOUD_PRESENCE_SHUTDOWN_TIMEOUT: Duration =
 const CLOUD_PRESENCE_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const CLOUD_PRESENCE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PresenceIntent {
     online: bool,
+    screens: usize,
     reason: String,
 }
 
 pub(super) struct CloudPresencePublisher {
-    intent: watch::Sender<Option<PresenceIntent>>,
+    intent: Arc<watch::Sender<PresenceIntent>>,
     worker: JoinHandle<()>,
     registration: Arc<Mutex<Option<Arc<DaemonRegistration>>>>,
 }
 
+/// Only admitted sessions count. A suspended handshake cannot keep a machine online.
+pub(super) struct DirectPresence(Weak<watch::Sender<PresenceIntent>>);
+
+pub(super) struct ActiveScreen(Weak<watch::Sender<PresenceIntent>>);
+
+impl DirectPresence {
+    pub(super) fn connected(&self) -> ActiveScreen {
+        if let Some(intent) = self.0.upgrade() {
+            intent.send_if_modified(|state| {
+                state.screens += 1;
+                if !state.online && state.screens == 1 {
+                    state.reason = "direct screen connected".into();
+                    return true;
+                }
+                false
+            });
+        }
+        ActiveScreen(self.0.clone())
+    }
+}
+
+impl Drop for ActiveScreen {
+    fn drop(&mut self) {
+        if let Some(intent) = self.0.upgrade() {
+            intent.send_if_modified(|state| {
+                state.screens -= 1;
+                if !state.online && state.screens == 0 {
+                    state.reason = "last direct screen disconnected".into();
+                    return true;
+                }
+                false
+            });
+        }
+    }
+}
+
 impl CloudPresencePublisher {
+    pub(super) fn direct(&self) -> DirectPresence {
+        DirectPresence(Arc::downgrade(&self.intent))
+    }
+
     pub(super) fn start(router: Arc<CommandRouter>) -> Self {
         Self::start_with(move |online, reason, registration| {
             let router = Arc::clone(&router);
@@ -69,7 +112,7 @@ impl CloudPresencePublisher {
         P: Fn(bool, String, Option<Arc<DaemonRegistration>>) -> F + Send + Sync + 'static,
         F: Future<Output = Result<(), String>> + Send + 'static,
     {
-        let (intent, intents) = watch::channel(None);
+        let (intent, intents) = watch::channel(PresenceIntent::default());
         let registration = Arc::new(Mutex::new(None::<Arc<DaemonRegistration>>));
         let latest = Arc::clone(&registration);
         let worker = tokio::spawn(run_presence_worker(intents, move |online, reason| {
@@ -77,7 +120,7 @@ impl CloudPresencePublisher {
             publish(online, reason, registration)
         }));
         Self {
-            intent,
+            intent: Arc::new(intent),
             worker,
             registration,
         }
@@ -85,10 +128,10 @@ impl CloudPresencePublisher {
 
     /// Replace whatever is pending with this state; it is sent next.
     pub(super) fn publish(&self, online: bool, reason: impl Into<String>) {
-        self.intent.send_replace(Some(PresenceIntent {
-            online,
-            reason: reason.into(),
-        }));
+        self.intent.send_modify(|intent| {
+            intent.online = online;
+            intent.reason = reason.into();
+        });
     }
 
     /// Drain the final intent before the runtime drops its tasks on shutdown.
@@ -119,17 +162,27 @@ impl CloudPresencePublisher {
     }
 }
 
-async fn run_presence_worker<P, F>(mut intents: watch::Receiver<Option<PresenceIntent>>, publish: P)
+async fn run_presence_worker<P, F>(mut intents: watch::Receiver<PresenceIntent>, publish: P)
 where
     P: Fn(bool, String) -> F,
     F: Future<Output = Result<(), String>>,
 {
-    // An intent sent just before the publisher drops (shutdown) still goes
-    // out once; retries end with the publisher.
-    while intents.changed().await.is_ok() {
-        let Some(intent) = intents.borrow_and_update().clone() else {
-            continue;
-        };
+    // A direct session still needs fresh HTTP presence to renew after the
+    // relay stops sending heartbeats. Keep both paths on the same writer.
+    let mut refresh_direct = false;
+    loop {
+        tokio::select! {
+            changed = intents.changed() => {
+                if changed.is_err() { break; }
+            }
+            _ = tokio::time::sleep(super::CLOUD_RELAY_PRESENCE_REFRESH_INTERVAL), if refresh_direct => {}
+        }
+        let mut intent = intents.borrow_and_update().clone();
+        refresh_direct = !intent.online && intent.screens > 0;
+        if refresh_direct {
+            intent.online = true;
+            intent.reason = "active direct screen".into();
+        }
         let mut attempt = 0_u32;
         while publish_once(&publish, &intent, attempt).await.is_err() {
             let delay = presence_retry_delay(attempt);
@@ -139,13 +192,20 @@ where
                     if changed.is_err() {
                         return;
                     }
-                    // A newer intent replaces this one; the outer loop takes it.
                     intents.mark_changed();
                     break;
                 }
                 _ = tokio::time::sleep(delay) => {}
             }
         }
+    }
+    // A session task may still be closing when its connector shuts down.
+    if refresh_direct {
+        let offline = PresenceIntent {
+            reason: "direct service stopped".into(),
+            ..Default::default()
+        };
+        let _ = publish_once(&publish, &offline, 0).await;
     }
 }
 

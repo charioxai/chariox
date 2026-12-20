@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-11: same-machine carrier for the paired web terminal.
 //!
 //! A relay-authenticated browser mints a short single-use grant over its
@@ -83,6 +85,7 @@ pub(crate) struct LocalBrowserDirect {
     leases: std::sync::Mutex<BTreeMap<String, leases::LocalBrowserLease>>,
     authority: watch::Sender<Option<LocalBrowserAuthority>>,
     authority_watch: std::sync::Once,
+    pub(super) presence: std::sync::OnceLock<super::cloud_presence::DirectPresence>,
     /// Start gates of the requests every session has running; revocation cancels the ones that have not begun.
     start_gates: std::sync::Mutex<StartGateRegistry>,
     next_gate_session: std::sync::atomic::AtomicU64,
@@ -169,6 +172,7 @@ impl LocalBrowserDirect {
             leases: std::sync::Mutex::new(BTreeMap::new()),
             authority: watch::channel(authority.clone()).0,
             authority_watch: std::sync::Once::new(),
+            presence: std::sync::OnceLock::new(),
             start_gates: std::sync::Mutex::new(StartGateRegistry {
                 authority,
                 gates: Vec::new(),

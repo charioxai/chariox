@@ -784,6 +784,9 @@ async fn run_daemon_relay_connector_inner(
         Arc::clone(&command_result_cache),
         shutdown.clone(),
     );
+    if let Some(presence) = presence {
+        local_browser.presence.get_or_init(|| presence.direct());
+    }
     state.write().await.router_weak = Some(Arc::downgrade(&router));
     if static_relay.is_none() {
         tokio::spawn(direct_signal::serve(

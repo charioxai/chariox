@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! An admitted direct session: relay client frames in, relay client frames out.
 
 use tokio::task::JoinSet;
@@ -24,6 +26,11 @@ pub(super) async fn run<S, E>(
     let mut identity = grant.identity.clone();
     let lease_id = grant.lease_id.clone();
     let mut lease = direct.activate_lease(&lease_id, &grant);
+    let presence = direct
+        .presence
+        .get()
+        .filter(|_| grant.client == LocalDirectClient::Browser)
+        .map(|publisher| publisher.connected());
     let (outgoing_tx, mut priority_rx, mut event_rx) =
         RelayOutgoingSender::channel(SESSION_QUEUE_LIMIT);
     let subscription_tasks: RelaySubscriptionTasks = Arc::new(Mutex::new(BTreeMap::new()));
@@ -134,6 +141,7 @@ pub(super) async fn run<S, E>(
         }
     };
     direct.retire_lease(&lease_id);
+    drop(presence);
     // This session lost its authority: a mutation of its own still waiting in a command lane never begins. A begun one
     // settles below. A pairing change already cancelled every session's waiting mutations when it was published.
     if close_reason == "local browser authority revoked" {
