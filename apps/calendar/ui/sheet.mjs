@@ -6,6 +6,24 @@ const zones = new Set([systemZone, 'UTC', ...Intl.supportedValuesOf('timeZone')]
 for (const zone of zones) el('zone').add(new Option(zone.replaceAll('_', ' '), zone));
 for (const option of el('reminder').options) el('second').add(option.cloneNode(true));
 
+let durationMs = 3600000;
+function safeHttpUrl(value) {
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+function alertLabel(minutes) {
+  if (minutes == null || minutes < 0) return '';
+  if (minutes === 0) return 'At start';
+  if (minutes === 60) return '1 hour before';
+  if (minutes === 1440) return '1 day before';
+  return minutes + ' minutes before';
+}
+
 function dateInputs() {
   const all = el('allDay').checked;
   for (const name of ['start', 'end']) {
@@ -19,6 +37,7 @@ function dateInputs() {
         : value;
   }
   el('zone').parentElement.hidden = all;
+  durationMs = all ? 86400000 : 3600000;
 }
 function options() {
   const remote = el('calendar').value !== 'local';
@@ -37,6 +56,41 @@ export function eventSheet(invoke, refresh) {
   const original = {};
   let editing,
     saving = false;
+  function parseField(id) {
+    const raw = el(id).value;
+    if (!raw) return NaN;
+    try {
+      return el('allDay').checked ? Date.parse(raw) : instant(raw, el('zone').value, original[id]);
+    } catch {
+      return NaN;
+    }
+  }
+  function formatField(ms) {
+    return el('allDay').checked ? new Date(ms).toISOString().slice(0, 10) : wall(ms, el('zone').value);
+  }
+  function shiftEnd() {
+    const startMs = parseField('start');
+    if (!Number.isFinite(startMs) || durationMs <= 0) return;
+    const endMs = parseField('end');
+    if (editing || !Number.isFinite(endMs) || startMs >= endMs) {
+      const nextEnd = startMs + durationMs;
+      el('end').value = formatField(nextEnd);
+      original.end = nextEnd;
+    }
+    original.start = startMs;
+  }
+  function trackDuration() {
+    const startMs = parseField('start');
+    const endMs = parseField('end');
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+      durationMs = endMs - startMs;
+      original.end = endMs;
+    }
+  }
+  el('start').addEventListener('change', shiftEnd);
+  el('start').addEventListener('input', shiftEnd);
+  el('end').addEventListener('change', trackDuration);
+  el('end').addEventListener('input', trackDuration);
   async function submit(action, fields = {}) {
     if (saving) return;
     saving = true;
@@ -73,6 +127,7 @@ export function eventSheet(invoke, refresh) {
       original[id] = ms;
       el(id).value = event?.allDay ? new Date(ms).toISOString().slice(0, 10) : wall(ms, zone);
     }
+    durationMs = Math.max(event?.allDay ? 86400000 : 60000, original.end - original.start);
     for (const field of ['title', 'location', 'notes', 'url', 'repeat'])
       el(field).value = event?.[field] ?? '';
     el('until').value = event?.until || '';
@@ -106,17 +161,22 @@ export function eventSheet(invoke, refresh) {
     summary.replaceChildren();
     const date = (ms) =>
       event.allDay ? new Date(ms).toISOString().slice(0, 10) : new Date(ms).toLocaleString();
+    const laterSeries = Boolean(event.seriesId && event.seriesId !== event.id);
+    const alerts = [alertLabel(event.reminderMinutes), alertLabel(event.secondReminderMinutes)].filter(Boolean);
     for (const text of [
       event.title,
       event.location,
       date(event.startMs) + ' – ' + date(event.endMs - (event.allDay ? 86400000 : 0)),
       calendar?.name,
+      event.travelMinutes > 0 && event.travelMinutes + ' min travel',
+      alerts.length && 'Alert · ' + alerts.join(', '),
+      event.free && 'Show as · Free',
       event.organizer && 'Organizer · ' + event.organizer,
       event.guests.join(', '),
       event.response,
       event.repeat,
       event.readOnly && 'Change this recurring event in its source calendar.',
-      event.url,
+      laterSeries && 'Edit the first event to change this series.',
       event.notes,
     ]) {
       if (!text) continue;
@@ -124,8 +184,23 @@ export function eventSheet(invoke, refresh) {
       line.textContent = text;
       summary.append(line);
     }
+    if (event.url) {
+      const line = document.createElement('p');
+      const safe = safeHttpUrl(event.url);
+      if (safe) {
+        const anchor = document.createElement('a');
+        anchor.href = safe;
+        anchor.target = '_blank';
+        anchor.rel = 'noopener noreferrer';
+        anchor.textContent = event.url;
+        line.append(anchor);
+      } else {
+        line.textContent = event.url;
+      }
+      summary.append(line);
+    }
     el('responses').hidden = !event.invited || event.readOnly || calendar?.readOnly;
-    el('edit').hidden = event.invited || event.readOnly || calendar?.readOnly;
+    el('edit').hidden = event.invited || event.readOnly || laterSeries || calendar?.readOnly;
     el('edit').onclick = () => {
       detail.close();
       editor(null, calendars, event);

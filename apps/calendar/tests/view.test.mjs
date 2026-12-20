@@ -796,3 +796,115 @@ test('packaged view color-codes calendars and supports desktop keyboard shortcut
   assert.equal(await page.locator('#agenda .event', { hasText: 'Personal Errand' }).count(), 0);
   await page.close();
 });
+
+test('editor preserves event duration when moving Start, detail sheet renders safe URLs/alerts/travel, and later recurring occurrence hides Edit', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = Date.UTC(2030, 0, 2, 8, 0);
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+
+  // 1. Event with travel time, two alerts, free status, and https URL
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Client Sync',
+    startMs: Date.UTC(2030, 0, 2, 9, 0),
+    endMs: Date.UTC(2030, 0, 2, 9, 45),
+    travelMinutes: 30,
+    reminderMinutes: 15,
+    secondReminderMinutes: 60,
+    free: true,
+    url: 'https://meet.example.org/sync',
+  });
+  // 2. Local weekly recurring series (two occurrences: Jan 2 and Jan 9)
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Weekly Checkin',
+    startMs: Date.UTC(2030, 0, 2, 11, 0),
+    endMs: Date.UTC(2030, 0, 2, 12, 0),
+    repeat: 'WEEKLY',
+    until: '2030-01-09',
+    url: 'javascript:alert(1)',
+  });
+
+  const page = await browser.newPage({
+    timezoneId: 'UTC',
+    locale: 'en-US',
+    viewport: { width: 1280, height: 800 },
+  });
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(2500);
+  await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.locator('#grid.month').waitFor();
+
+  // Detail sheet shows travel time, alerts, Free, and safe https link
+  await page.locator('#agenda .event', { hasText: 'Client Sync' }).click();
+  await page.locator('#detail').waitFor({ state: 'visible' });
+  const summaryText = await page.locator('#summary').innerText();
+  assert.match(summaryText, /30 min travel/);
+  assert.match(summaryText, /15 minutes before/);
+  assert.match(summaryText, /1 hour before/);
+  assert.match(summaryText, /Free/);
+  const link = page.locator('#summary a');
+  assert.equal(await link.count(), 1);
+  assert.equal(await link.getAttribute('href'), 'https://meet.example.org/sync');
+  assert.equal(await link.getAttribute('rel'), 'noopener noreferrer');
+
+  // Edit Client Sync (45 min): changing Start from 09:00 to 14:00 auto-shifts End to 14:45
+  await page.click('#edit');
+  await page.locator('#editor').waitFor({ state: 'visible' });
+  await page.fill('#start', '2030-01-02T14:00');
+  assert.equal(await page.inputValue('#end'), '2030-01-02T14:45');
+  await page.click('#save');
+  await page.locator('#editor').waitFor({ state: 'hidden' });
+  const [moved] = app.tools.calendar_events({
+    startMs: Date.UTC(2030, 0, 2, 13, 0),
+    endMs: Date.UTC(2030, 0, 2, 16, 0),
+  }).events;
+  assert.equal(moved.startMs, Date.UTC(2030, 0, 2, 14, 0));
+  assert.equal(moved.endMs, Date.UTC(2030, 0, 2, 14, 45));
+
+  // All-day duration preservation: 2-day event moved +3 days preserves 2-day span
+  await page.click('#add');
+  await page.fill('#title', 'Retreat');
+  await page.check('#allDay');
+  await page.fill('#start', '2030-01-10');
+  await page.fill('#end', '2030-01-12');
+  await page.fill('#start', '2030-01-13');
+  assert.equal(await page.inputValue('#end'), '2030-01-15');
+  await page.click('#cancel');
+
+  // Second occurrence of Weekly Checkin (Jan 9) hides Edit and shows series guidance
+  await page.locator('.date:not(.outside)', { hasText: /^9/ }).click();
+  await page.locator('#grid.day').waitFor();
+  await page.locator('#grid .event', { hasText: 'Weekly Checkin' }).click();
+  await page.locator('#detail').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#edit').isHidden(), true);
+  assert.match(await page.locator('#summary').innerText(), /Edit the first event to change this series/);
+  assert.equal(await page.locator('#summary a').count(), 0);
+  await page.click('#close');
+  await page.close();
+});
