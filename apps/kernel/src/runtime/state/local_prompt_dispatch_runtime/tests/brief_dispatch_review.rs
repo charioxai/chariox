@@ -948,7 +948,7 @@ async fn goal_objective_survives_registered_room_values() {
         refresh_projection: true,
     };
     runtime.owned.admit_agent_task(&prepared).unwrap();
-    runtime.owned.admit_goal_prompt(&mut prepared).unwrap();
+    runtime.owned.admit_goal_prompt(&mut prepared, false).unwrap();
     let goals: Vec<_> = runtime
         .owned
         .durable_state_store

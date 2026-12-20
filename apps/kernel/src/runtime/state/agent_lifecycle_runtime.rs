@@ -161,6 +161,7 @@ impl KernelRuntimeOwnedState {
             run: Some(run.into()),
             now: crate::session::unix_epoch_ms(),
         })?;
+        self.start_pending_goal(room, agent, prompt);
         Ok(())
     }
     /// The provider-visible task identity and retained task context, shared by

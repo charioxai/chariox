@@ -114,32 +114,129 @@ impl KernelRuntimeOwnedState {
                 "this agent already has an unfinished goal; resume, edit or cancel it",
             ));
         }
+        let queued_goal = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent.id())
+            .into_iter()
+            .chain(
+                session
+                    .queued_prompts_for_agent(agent.id())
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            )
+            .any(|p| p.id() != prepared.prompt.id() && p.pending_goal().is_some());
+        if queued_goal {
+            return Err(ledger::error(
+                "this agent already has a goal waiting in its queue; remove it from the queue first",
+            ));
+        }
         Ok(())
     }
 
+    /// Admits the goal a `/goal` prompt names. A prompt that will wait in its agent's queue keeps
+    /// the goal on the prompt and starts it when its turn starts (`start_pending_goal`): until
+    /// then the agent shows only the queued prompt, never a working goal (Row 1465).
     pub(super) fn admit_goal_prompt(
         &self,
         prepared: &mut crate::app::KernelPreparedPromptSubmission,
+        waits_in_queue: bool,
     ) -> Result<(), DaemonError> {
         let Some(goal) = parse_goal_prompt(prepared.prompt.prompt())? else {
             return Ok(());
         };
         self.validate_goal_prompt(prepared)?;
+        if waits_in_queue {
+            prepared.prompt = prepared
+                .prompt
+                .clone()
+                .with_prompt_text(goal.objective.clone());
+            prepared
+                .prompt
+                .set_pending_goal(crate::session::PendingGoal {
+                    objective: goal.objective,
+                    minutes: goal.minutes,
+                });
+            return Ok(());
+        }
+        self.start_goal(
+            &prepared.session_id,
+            prepared.prompt.id(),
+            goal.objective.clone(),
+            goal.minutes,
+        )?;
+        prepared.prompt = prepared.prompt.clone().with_prompt_text(goal.objective);
+        Ok(())
+    }
+
+    /// Whether a `/goal` prompt for a local agent waits behind other work: the agent runs or
+    /// queues a turn, or the prompt itself queues (forced, provider launch or Vault unlock).
+    /// A remote agent's goal starts at admission as before; its worker owns the queue.
+    pub(super) fn goal_prompt_waits_in_queue(
+        &self,
+        prepared: &crate::app::KernelPreparedPromptSubmission,
+        queued_for_launch: bool,
+    ) -> Result<bool, DaemonError> {
+        if parse_goal_prompt(prepared.prompt.prompt())?.is_none() {
+            return Ok(false);
+        }
+        let agent_id = prepared.prompt.target_agent_id();
+        if self
+            .agent_store
+            .get_agent(agent_id)?
+            .remote_execution()
+            .is_some()
+        {
+            return Ok(false);
+        }
+        if prepared.force_queue || queued_for_launch {
+            return Ok(true);
+        }
+        let session = self.session_store.get_session(&prepared.session_id)?;
+        Ok(self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .is_some()
+            || session
+                .queued_prompts_for_agent(agent_id)
+                .is_some_and(|queue| !queue.is_empty()))
+    }
+
+    /// Starts the goal a queued `/goal` prompt carries once its turn binds its provider run.
+    /// A goal that cannot start leaves the turn running as ordinary work, with a log line.
+    pub(super) fn start_pending_goal(&self, room: &str, agent: &str, prompt: &str) {
+        let pending = self
+            .session_store
+            .get_session(room)
+            .ok()
+            .and_then(|session| self.prompt_state_owner.active_prompt_for_agent(&session, agent))
+            .filter(|active| active.id() == prompt)
+            .and_then(|active| active.pending_goal().cloned());
+        let Some(goal) = pending else {
+            return;
+        };
+        if let Err(error) = self.start_goal(room, prompt, goal.objective, goal.minutes) {
+            tracing::warn!(%error, room, agent, prompt, "MP-08/MP-10/MP-11: a queued goal did not start with its turn");
+        }
+    }
+
+    fn start_goal(
+        &self,
+        room: &str,
+        task: &str,
+        objective: String,
+        minutes: u32,
+    ) -> Result<(), DaemonError> {
         self.durable_state_store
             .agent_lifecycle(Operation::StartGoal {
-                task: prepared.prompt.id().into(),
-                owner: self
-                    .session_store
-                    .get_session(&prepared.session_id)?
-                    .owner_user_id()
-                    .into(),
+                task: task.into(),
+                owner: self.session_store.get_session(room)?.owner_user_id().into(),
                 // The owner typed the objective; Room protection covers values
                 // the product holds, never the owner's own text.
-                objective: goal.objective.clone(),
-                minutes: goal.minutes,
+                objective,
+                minutes,
                 now: crate::session::unix_epoch_ms(),
             })?;
-        prepared.prompt = prepared.prompt.clone().with_prompt_text(goal.objective);
         Ok(())
     }
 }
