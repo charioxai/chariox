@@ -27,10 +27,11 @@ type EditableField = HTMLInputElement | HTMLTextAreaElement | HTMLElement
 
 const TEXT_INPUT_TYPES = new Set(["", "text", "search", "email", "url"])
 
-function isDictatableField(node: EventTarget | null): node is EditableField {
+export function isDictatableField(node: EventTarget | null): node is EditableField {
   if (!node || typeof node !== "object" || !("tagName" in node)) return false
   const el = node as HTMLElement
-  if (el.closest("[data-prompt-bar], [data-phone-field-dictation]")) return false
+  if (el.closest("[data-prompt-bar], [data-phone-field-dictation], .terminal-screen, [data-room-terminal-screen], .xterm")) return false
+  if (el.classList?.contains("xterm-helper-textarea")) return false
   if (el.hasAttribute("data-prompt-input") || el.hasAttribute("data-messages-reply-input") || el.hasAttribute("data-messages-compose-body") || el.hasAttribute("data-dictation-own") || el.hasAttribute("data-voice-key") || el.hasAttribute("data-dictation-key")) {
     return false
   }
@@ -109,6 +110,17 @@ const fieldDictationStyles = `
 .terminal-os .phone-field-dictation-pill .icon { width: calc(var(--px) * 18); height: calc(var(--px) * 18); }
 `
 
+const FALLBACK_NAVIGATOR = {
+  openViewLink: () => () => {},
+  dictation: {
+    status: () => Promise.reject(new Error("Dictation unavailable")),
+    transcribe: () => Promise.reject(new Error("Dictation unavailable")),
+    setService: () => Promise.reject(new Error("Dictation unavailable")),
+    downloadModel: () => Promise.reject(new Error("Dictation unavailable")),
+    setKey: () => Promise.reject(new Error("Dictation unavailable")),
+  },
+} as unknown as Pick<Navigator, "dictation" | "openViewLink">
+
 export function PhoneFieldDictation({
   navigator,
   kernelId = null,
@@ -137,16 +149,7 @@ export function PhoneFieldDictation({
   const dictation = useDictation(
     {
       recorder: navigator ? dictationRecorder : undefined,
-      navigator: (navigator ?? {
-        openViewLink: () => () => {},
-        dictation: {
-          status: () => Promise.reject(new Error("Dictation unavailable")),
-          transcribe: () => Promise.reject(new Error("Dictation unavailable")),
-          setService: () => Promise.reject(new Error("Dictation unavailable")),
-          downloadModel: () => Promise.reject(new Error("Dictation unavailable")),
-          setKey: () => Promise.reject(new Error("Dictation unavailable")),
-        },
-      }) as Pick<Navigator, "dictation" | "openViewLink">,
+      navigator: navigator ?? FALLBACK_NAVIGATOR,
       kernelId,
     },
     words => {
