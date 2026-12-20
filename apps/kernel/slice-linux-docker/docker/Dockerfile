@@ -70,12 +70,27 @@ ARG CHARIOX_PREBUILT_RUNTIME=0
 ARG CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 ARG CHARIOX_RUNTIME_BUILD_PROFILE=release
 ARG CHARIOX_CARGO_BUILD_JOBS=1
+ARG CHARIOX_SOURCE_COMMIT=""
 RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-codecs \
   && case "$CHARIOX_CARGO_BUILD_JOBS" in 1|2) ;; *) echo "Cargo jobs must be 1 or 2" >&2; exit 2 ;; esac \
+  && if [ -n "$CHARIOX_SOURCE_COMMIT" ]; then \
+      case "$CHARIOX_SOURCE_COMMIT" in \
+        *[!0-9a-f]*) echo "CHARIOX_SOURCE_COMMIT must be a 40-character lowercase hex commit" >&2; exit 2 ;; \
+      esac; \
+      [ "${#CHARIOX_SOURCE_COMMIT}" -eq 40 ] || { echo "CHARIOX_SOURCE_COMMIT must be a 40-character lowercase hex commit" >&2; exit 2; }; \
+      export CHARIOX_SOURCE_COMMIT; \
+    else \
+      unset CHARIOX_SOURCE_COMMIT; \
+    fi \
   && if [ "$CHARIOX_PREBUILT_RUNTIME" = "1" ]; then \
       test -x /opt/chariox-prebuilt/chariox-kernel \
       && test -x /opt/chariox-prebuilt/chariox-relay \
       && bash apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh /opt/chariox-prebuilt/chariox-kernel /opt/chariox-prebuilt/chariox-relay \
+      && if [ -n "${CHARIOX_SOURCE_COMMIT:-}" ]; then \
+        actual_commit="$(/opt/chariox-prebuilt/chariox-kernel --source-commit)" \
+        && [ "$actual_commit" = "$CHARIOX_SOURCE_COMMIT" ] \
+        || { echo "prebuilt chariox-kernel --source-commit ($actual_commit) did not match CHARIOX_SOURCE_COMMIT ($CHARIOX_SOURCE_COMMIT)" >&2; exit 2; }; \
+      fi \
       && install -m 0755 /opt/chariox-prebuilt/chariox-kernel /opt/chariox-runtime-bin/chariox-kernel \
       && install -m 0755 /opt/chariox-prebuilt/chariox-relay /opt/chariox-runtime-bin/chariox-relay \
       && if [ -e /opt/chariox-prebuilt/chariox ]; then \
@@ -121,6 +136,11 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
           ;; \
         *) echo "unsupported runtime build profile: $CHARIOX_RUNTIME_BUILD_PROFILE" >&2; exit 2 ;; \
       esac \
+      && if [ -n "${CHARIOX_SOURCE_COMMIT:-}" ]; then \
+        actual_commit="$("target/$profile_dir/chariox-kernel" --source-commit)" \
+        && [ "$actual_commit" = "$CHARIOX_SOURCE_COMMIT" ] \
+        || { echo "built chariox-kernel --source-commit ($actual_commit) did not match CHARIOX_SOURCE_COMMIT ($CHARIOX_SOURCE_COMMIT)" >&2; exit 2; }; \
+      fi \
       && install -m 0755 "target/$profile_dir/chariox-kernel" /opt/chariox-runtime-bin/chariox-kernel \
       && install -m 0755 "target/$profile_dir/chariox-relay" /opt/chariox-runtime-bin/chariox-relay \
       && install -m 0644 /opt/chariox-display-codecs/lib/libavcodec.so.61 /opt/chariox-runtime-lib/chariox/display-codecs/libavcodec.so.61 \

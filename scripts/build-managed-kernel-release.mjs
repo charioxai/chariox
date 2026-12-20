@@ -66,6 +66,31 @@ const MAX_BUILDKIT_MEMORY_WITH_SWAP_BYTES = 32 * 1024 ** 3
 const MIN_BUILDKIT_MEMORY_BYTES = 4 * 1024 ** 3
 const BUILD_CANCELLATION_GRACE_MS = 15_000
 const BUILD_HISTORY_READ_TIMEOUT_MS = 15_000
+const KERNEL_SOURCE_COMMIT_CHECK_TIMEOUT_MS = 10_000
+
+async function verifyExportedKernelSourceCommit(kernelPath, expectedCommit) {
+  const result = await runCommand(kernelPath, ["--source-commit"], {
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    timeoutMs: KERNEL_SOURCE_COMMIT_CHECK_TIMEOUT_MS,
+    captureOutput: true,
+  })
+  if (
+    result.timedOut
+    || result.spawnError
+    || result.interruptedSignal
+    || result.stdioStalled
+    || result.status !== 0
+  ) {
+    const detail = result.stderr.trim() || result.spawnError?.message || `status ${result.status ?? "unknown"}`
+    throw new Error(`exported chariox-kernel failed --source-commit verification (${detail})`)
+  }
+  const actualCommit = result.stdout.trim()
+  if (actualCommit !== expectedCommit) {
+    throw new Error(
+      `exported chariox-kernel --source-commit (${actualCommit || "empty"}) does not match expected source commit (${expectedCommit})`,
+    )
+  }
+}
 
 function usage() {
   return "usage: build-managed-kernel-release --source-repository <git-worktree> --source-commit <40-hex-commit> --builder-signing-key <ed25519-key> --builtin-apps-dir <directory> --builder <name> --output <new-directory> [--preflight-timeout-seconds <1-60>] [--build-timeout-seconds <1-14400>] [--cargo-jobs <1|2>]"
@@ -810,6 +835,7 @@ export async function runManagedKernelReleaseBuild(options, {
         "--metadata-file", metadataPath,
         "--build-context", `cli-source=${source}`,
         "--build-arg", `CHARIOX_CARGO_BUILD_JOBS=${cargoJobs}`,
+        "--build-arg", `CHARIOX_SOURCE_COMMIT=${commit}`,
         "--file", join(source, BUILDER_DOCKERFILE),
         "--output", `type=local,dest=${exported}`,
         source,
@@ -881,6 +907,7 @@ export async function runManagedKernelReleaseBuild(options, {
       await copyFile(exportedBinary, sourceBinary, constants.COPYFILE_EXCL)
       await chmod(sourceBinary, LIBRARY_ARTIFACTS.has(name) ? 0o644 : 0o755)
     }
+    await verifyExportedKernelSourceCommit(join(pending, "chariox-kernel"), commit)
     const builtinAppEntries = await validateBuiltinAppsDirectory(options["builtin-apps-dir"])
     const stagedBuiltinApps = join(pending, "builtin-apps")
     await mkdir(stagedBuiltinApps, { mode: 0o755 })

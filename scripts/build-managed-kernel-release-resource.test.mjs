@@ -224,16 +224,35 @@ if [ "$1" = buildx ] && [ "$2" = build ]; then
     ;;
   esac
   destination=
+  source_commit_arg=
   previous=
   for argument do
     if [ "$previous" = --output ]; then
       case "$argument" in type=local,dest=*) destination=\${argument#type=local,dest=} ;; *) exit 96 ;; esac
     fi
+    if [ "$previous" = --build-arg ]; then
+      case "$argument" in CHARIOX_SOURCE_COMMIT=*) source_commit_arg=\${argument#CHARIOX_SOURCE_COMMIT=} ;; esac
+    fi
     previous=$argument
   done
   [ -n "$destination" ] || exit 97
   mkdir "$destination"
-  printf 'kernel\\n' > "$destination/chariox-kernel"
+  case "$scenario" in
+    source-commit-empty)
+      printf '#!/bin/sh\nif [ "$1" = --source-commit ]; then echo "error: this binary has no recorded source commit" >&2; exit 1; fi\n' > "$destination/chariox-kernel"
+      ;;
+    source-commit-mismatch)
+      printf '#!/bin/sh\nif [ "$1" = --source-commit ]; then printf "%s\\n" "0000000000000000000000000000000000000000"; exit 0; fi\n' > "$destination/chariox-kernel"
+      ;;
+    *)
+      if [ -n "$source_commit_arg" ]; then
+        printf '#!/bin/sh\nif [ "$1" = --source-commit ]; then printf "%s\\n" "%s"; exit 0; fi\n' "$source_commit_arg" > "$destination/chariox-kernel"
+      else
+        printf '#!/bin/sh\nif [ "$1" = --source-commit ]; then echo "error: this binary has no recorded source commit" >&2; exit 1; fi\n' > "$destination/chariox-kernel"
+      fi
+      ;;
+  esac
+  chmod 0755 "$destination/chariox-kernel"
   printf 'bootstrap\\n' > "$destination/chariox-managed-bootstrap"
   printf 'relay\\n' > "$destination/chariox-relay"
   printf 'app package\\n' > "$destination/chariox-app-package"
@@ -582,6 +601,7 @@ test("managed release build requires a bounded, already-running Buildx builder b
   assert.equal(trace[2], `buildx history ls --builder ${builderName} --format json --no-trunc`)
   assert.ok(trace[3].startsWith(`buildx build --builder ${builderName} --pull --platform linux/amd64 --target managed-release-artifacts --metadata-file `), trace[3])
   assert.match(trace[3], /--build-arg CHARIOX_CARGO_BUILD_JOBS=1/)
+  assert.match(trace[3], new RegExp(`--build-arg CHARIOX_SOURCE_COMMIT=${fixture.options()["source-commit"]}`))
   assert.ok(trace[4].startsWith(`buildx history inspect --builder ${builderName} --format json `), trace[4])
   assert.equal(trace[4].slice(`buildx history inspect --builder ${builderName} --format json `.length), historyBuildId)
   assert.equal(trace[5], `buildx inspect ${builderName}`)
@@ -992,6 +1012,46 @@ test("managed release build withholds signing if its inspected builder changes d
     assert.match(result.stderr, /identity or resource limits changed during the release build/)
     const trace = (await readFile(fixture.trace, "utf8")).trim().split("\n")
     assert.ok(trace[3].startsWith(`buildx build --builder ${builderName}`))
+    assert.equal(await readdir(root).then((entries) => entries.includes("output")), false)
+    assert.deepEqual((await readdir(root)).filter((name) => name.startsWith(".new-output-")), [])
+    assert.deepEqual(await readdir(fixture.temp), [])
+  }
+})
+
+test("Row 1451: managed release build embeds CHARIOX_SOURCE_COMMIT and verifies --source-commit before signing", async (context) => {
+  const dockerfile = await readFile(join(repositoryRoot, "apps/kernel/slice-linux-docker/docker/Dockerfile"), "utf8")
+  assert.match(dockerfile, /^ARG CHARIOX_SOURCE_COMMIT=""$/m)
+  const commitGuard = dockerfile.match(/if \[ -n "\$CHARIOX_SOURCE_COMMIT" \]; then[\s\S]*?unset CHARIOX_SOURCE_COMMIT;\s*\\?\n\s*fi/)?.[0]?.replace(/\\\n/g, "\n")
+  assert.ok(commitGuard, "Dockerfile must validate CHARIOX_SOURCE_COMMIT and unset when empty")
+  for (const [value, expectedStatus, expectedExported] of [
+    ["", 0, "unset"],
+    ["b8f9cdc9e0185a973a92d72155dd618e4e628013", 0, "b8f9cdc9e0185a973a92d72155dd618e4e628013"],
+    ["b8f9cdc9e0", 2, null],
+    ["B8F9CDC9E0185A973A92D72155DD618E4E628013", 2, null],
+    ["b8f9cdc9e0185a973a92d72155dd618e4e62801g", 2, null],
+  ]) {
+    const check = spawnSync(
+      "sh",
+      ["-c", `${commitGuard}; if [ "\${CHARIOX_SOURCE_COMMIT+set}" = set ]; then printf '%s' "$CHARIOX_SOURCE_COMMIT"; else printf 'unset'; fi`],
+      { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", CHARIOX_SOURCE_COMMIT: value } },
+    )
+    assert.equal(check.status, expectedStatus, `guard status for ${JSON.stringify(value)}: ${check.stderr}`)
+    if (expectedStatus === 0) assert.equal(check.stdout, expectedExported)
+  }
+  assert.match(dockerfile, /"target\/\$profile_dir\/chariox-kernel" --source-commit/)
+  assert.match(dockerfile, /\/opt\/chariox-prebuilt\/chariox-kernel --source-commit/)
+
+  for (const [scenario, pattern] of [
+    ["source-commit-empty", /failed --source-commit verification/],
+    ["source-commit-mismatch", /does not match expected source commit/],
+  ]) {
+    const root = await mkdtemp(join(tmpdir(), `chariox-managed-build-${scenario}-`))
+    context.after(() => rm(root, { recursive: true, force: true }))
+    const fixture = await makeFixture(root)
+    await fixture.configure({ scenario })
+    const result = fixture.run()
+    assert.equal(result.status, 1, result.stderr)
+    assert.match(result.stderr, pattern)
     assert.equal(await readdir(root).then((entries) => entries.includes("output")), false)
     assert.deepEqual((await readdir(root)).filter((name) => name.startsWith(".new-output-")), [])
     assert.deepEqual(await readdir(fixture.temp), [])
