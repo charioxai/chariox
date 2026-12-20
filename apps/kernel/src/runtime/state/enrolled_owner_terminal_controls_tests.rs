@@ -271,10 +271,10 @@ fn row_1455_owner_authorized_agents_can_start_and_control_goals() {
         room.harness.dispatch_with_caller(request, caller)
     };
 
-    // Host connection class must still be refused.
+    // Host connection class must still be refused by the /goal dispatch gate.
     let host_err = dispatch_goal(
         crate::local::KernelConnectionClass::Host,
-        "kernel-owner",
+        crate::session::DEFAULT_LOCAL_USER_ID,
         "/goal pause missing-goal 1",
     )
     .expect_err("Host must not control goals");
@@ -289,8 +289,12 @@ fn row_1455_owner_authorized_agents_can_start_and_control_goals() {
         crate::local::KernelConnectionClass::ExternalAgent,
         crate::local::KernelConnectionClass::KernelAgent,
     ] {
-        let err = dispatch_goal(class, "kernel-owner", "/goal cancel missing-goal 1")
-            .expect_err("missing goal should reach goal lookup");
+        let err = dispatch_goal(
+            class,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            "/goal cancel missing-goal 1",
+        )
+        .expect_err("missing goal should reach goal lookup");
         assert!(
             err.to_string().contains("goal unavailable in this room"),
             "{class:?} owner caller must not be blocked by Terminal-only check; got: {err}"

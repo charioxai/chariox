@@ -9,7 +9,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         examples: &["archived-rooms list", r#"archived-rooms list '{"limit":50,"offset":0}'"#, r#"archived-rooms restore '{"session_id":"18f0aa"}'"#],
         tags: &["rooms", "archived", "ended", "restore"], intents: &["list archived rooms", "restore an ended room"],
         scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
-        description: "Ended Rooms outside archived Projects: list {limit?, offset?, machine?} (paginated, default limit 50, max 200; returns rooms, total, offset, limit, has_more, next_offset); restore {session_id, machine?} (a Room of an archived Project comes back with its Project).",
+        description: "Ended Rooms outside archived Projects: list {limit?, offset?} (paginated, default limit 50, max 200; returns rooms, total, offset, limit, has_more, next_offset); restore {session_id} (a Room of an archived Project comes back with its Project). Each takes machine?.",
     },
     MetaCommandDoc {
         name: "files", aliases: &[], usage: "files <mkdir|move|empty_trash|sync_create|sync_list|sync_status|sync_pause|sync_resume|sync_remove> ['<json>']",
