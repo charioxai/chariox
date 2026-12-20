@@ -237,6 +237,23 @@ pub(super) fn worker_presence(
     }
 }
 
+/// Discovery may continue on the configured relay, but retrying an absent
+/// relay after a failed private route only hides the actionable error.
+pub(crate) async fn discover_paired_worker(
+    config: &DaemonConfig,
+    state: &Arc<RwLock<RelayClientState>>,
+    id: &str,
+) -> Result<Option<chariox_relay::protocol::RelayKernelPresence>, crate::DaemonError> {
+    let worker = paired_worker(config, state, id).await;
+    if worker.is_none() && config.relay_url.is_none() && address(id).is_some() {
+        return Err(crate::DaemonError::LocalTransport {
+            operation: "connect paired machine",
+            message: "Direct connection unavailable. Check the pairing and address, try the same network or a private network, or configure a relay.".into(),
+        });
+    }
+    Ok(worker)
+}
+
 /// A direct address never resolves a relay alias or a managed slice.
 pub(crate) async fn paired_worker(
     config: &DaemonConfig,

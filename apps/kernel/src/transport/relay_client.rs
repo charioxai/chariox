@@ -85,7 +85,8 @@ pub(crate) use connected_relays::{
 use connection_config::{relay_config_continuity, RelayConfigContinuity};
 use connection_state::{publish_offline_and_set_disconnected, set_connected};
 use daemon_requests::{handle_prepared_daemon_request, prepare_daemon_request};
-pub(crate) use direct_signal::paired_worker;
+pub(crate) use direct_signal::discover_paired_worker;
+use direct_signal::paired_worker;
 use display_tunnel::handle_display_tunnel_open;
 use envelope_io::{
     encrypt_json_response, encrypt_peer_payload, send_outgoing_envelope,

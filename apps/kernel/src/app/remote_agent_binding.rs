@@ -9,7 +9,7 @@ use crate::app::DaemonApp;
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use crate::transport::relay_client::{
-    paired_worker, send_peer_request_via_connected_relay_authorized,
+    discover_paired_worker, send_peer_request_via_connected_relay_authorized,
     send_peer_request_via_temporary_connection_authorized, RelayClientState,
 };
 use crate::transport::relay_discovery;
@@ -59,7 +59,7 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
         .as_ref()
         .is_some_and(|recovery| recovery.uses_connected_relay(&plan.config));
     let direct = if plan.slice_recovery.is_none() {
-        paired_worker(&plan.relay_config, &plan.relay_state, &old_worker_ref).await
+        discover_paired_worker(&plan.relay_config, &plan.relay_state, &old_worker_ref).await?
     } else {
         None
     };
@@ -1644,7 +1644,11 @@ impl DaemonApp {
             let ordinary =
                 slice_recovery::recorded_slice_worker_id(&self.slices, kernel_ref)?.is_none();
             return self.block_on_relay_future(async move {
-                if ordinary && paired_worker(&config, &state, kernel_ref).await.is_some() {
+                if ordinary
+                    && discover_paired_worker(&config, &state, kernel_ref)
+                        .await?
+                        .is_some()
+                {
                     return Ok(config);
                 }
                 crate::runtime::cloud_api_client::relay_metadata_discovery_config(&config).await
@@ -2973,6 +2977,30 @@ mod tests {
             app.worker_worktree_id_for_kernel_ref(&worker.kernel_id, None),
             Some("/workspace".to_string())
         );
+    }
+
+    #[test]
+    fn direct_signal_unavailable_without_a_relay_ends_before_inventory_retries() {
+        crate::test_support::isolated_env_test!();
+        let config = DaemonConfig::for_tests();
+        let app = DaemonApp::bootstrap(config.clone()).unwrap();
+        unsafe { std::env::set_var("CHARIOX_DIRECT_PEERS", "worker=127.0.0.1:9") };
+        // An address alone does not grant access. In this case discovery must
+        // finish without trying the relay inventory or waiting for it.
+        let result = app.remote_worker_discovery_config("worker", config.clone());
+        assert!(matches!(
+            result,
+            Err(crate::DaemonError::LocalTransport {
+                operation: "connect paired machine",
+                ..
+            })
+        ));
+        let mut fallback = config;
+        fallback.relay_url = Some("ws://127.0.0.1:9".into());
+        let next = app
+            .remote_worker_discovery_config("worker", fallback.clone())
+            .unwrap();
+        assert_eq!(next.relay_url, fallback.relay_url);
     }
 
     #[test]
