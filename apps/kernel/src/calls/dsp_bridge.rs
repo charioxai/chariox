@@ -650,8 +650,7 @@ impl CallAudioBridge for DspCallBridge {
                 // silences agent uplink playback at the DSP while pre-arming handset mute for
                 // Take Over.
                 self.set_microphone(current, true)?;
-                self.mixer
-                    .set(PLAYBACK_MIXER, if muted { OFF } else { ON })
+                self.mixer.set(PLAYBACK_MIXER, if muted { OFF } else { ON })
             } else {
                 // If the shell did mute, both paths must be open before we report an unmute.
                 if !muted && previous.muted && daemon_muted {

@@ -1157,11 +1157,8 @@ async fn call_unmute_opens_persisted_pipewire_mute_and_refuses_clearly_if_still_
 async fn agent_call_mute_silences_playback_mixer_and_pre_arms_handset_mute_for_take_over() {
     let phone = Phone::new("calls-dsp-agent-mute", PATCHED_CARD, "b true\n");
     let before = phone.mixer();
-    let mut bridge = DspCallBridge::with_binaries(
-        phone.bin("amixer"),
-        phone.bin("busctl"),
-        phone.bin("pactl"),
-    );
+    let mut bridge =
+        DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
     bridge.voice_socket = phone.socket.clone();
 
     bridge
@@ -1205,8 +1202,6 @@ async fn agent_call_mute_silences_playback_mixer_and_pre_arms_handset_mute_for_t
         "ZERO",
         "take over after muting an agent call must keep the handset mic muted"
     );
-    bridge
-        .stop_bridge("call-agent-mute")
-        .expect("stop bridge");
+    bridge.stop_bridge("call-agent-mute").expect("stop bridge");
     assert_eq!(phone.mixer(), before);
 }

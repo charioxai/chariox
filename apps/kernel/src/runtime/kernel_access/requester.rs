@@ -289,7 +289,8 @@ mod tests {
         );
         let durable_claude = access_popup_copy(Some("claude"), 42, None, None, true, true, 0).1;
         assert!(
-            durable_claude.starts_with("Claude Code (PID 42) wants durable access to all your machines")
+            durable_claude
+                .starts_with("Claude Code (PID 42) wants durable access to all your machines")
                 && durable_claude.contains("re-attach after restarts and reboots")
                 && !durable_claude.to_ascii_lowercase().contains("kernel"),
             "{durable_claude}"

@@ -139,8 +139,7 @@ impl KernelRuntimeState {
     }
 
     fn task_is_settling(&self, task_id: &str) -> bool {
-        self.task_work
-            .is_held(&format!("{SETTLING_TASK}{task_id}"))
+        self.task_work.is_held(&format!("{SETTLING_TASK}{task_id}"))
     }
 
     /// Publishes a finished task that has not published yet, with the answer from its own
