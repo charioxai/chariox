@@ -133,7 +133,7 @@ export class BrowserKernelLocalDirect {
     readonly userAgent?: () => string
     readonly nowMs?: () => number
     readonly openRelaySocket?: typeof openBrowserKernelWebSocket
-    readonly createDataChannelOffer?: (iceServers: readonly RTCIceServer[]) => Promise<DataChannelOffer>
+    readonly createDataChannelOffer?: (iceServers: readonly RTCIceServer[], gatherMs?: number) => Promise<DataChannelOffer>
     readonly setTimeout?: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout> | number
     readonly clearTimeout?: (handle: ReturnType<typeof setTimeout> | number) => void
     /** Whether the person can see the page (default: the document's visibility). */
