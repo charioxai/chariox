@@ -4368,7 +4368,8 @@ test('MP-08/MP-10/MP-11: decoded same-origin Shadow DOM <img> falls back to elem
   };
   const adPng = rgba(32, 32, 0x22, 0x88, 0xee);
   const crossPng = rgba(32, 32, 0xee, 0x22, 0x44);
-  let adHits = 0, crossHits = 0;
+  const retinaPng = rgba(200, 100, 0x33, 0xaa, 0x55);
+  let adHits = 0, crossHits = 0, retinaHits = 0;
   const routes = {
     '/pimg/ad.png': {
       type: 'image/png',
@@ -4384,9 +4385,17 @@ test('MP-08/MP-10/MP-11: decoded same-origin Shadow DOM <img> falls back to elem
       denied: { type: 'text/html', body: '<p>forbidden</p>' },
       get binary() { crossHits++; return crossHits === 1 ? crossPng : Buffer.from('gone'); },
     },
+    '/pimg/retina.png': {
+      type: 'image/png',
+      headers: { 'Cache-Control': 'no-store' },
+      referer: '/',
+      denied: { type: 'text/html', body: '<p>forbidden</p>' },
+      get binary() { retinaHits++; return retinaHits === 1 ? retinaPng : Buffer.from('gone'); },
+    },
   };
   await mirrored(
     `<div id="host"></div>
+    <img id="retina-2x" srcset="/pimg/retina.png 2x">
     <script>
       const root = document.getElementById('host').attachShadow({ mode: 'open' });
       const ad = document.createElement('img');
@@ -4401,12 +4410,14 @@ test('MP-08/MP-10/MP-11: decoded same-origin Shadow DOM <img> falls back to elem
         bothLoaded = await evaluate(`(() => {
           const r = document.getElementById('host').shadowRoot;
           const imgs = [...r.querySelectorAll('img')];
-          return imgs.length === 2 && imgs.every(im => im.complete && im.naturalWidth === 32);
+          const ret = document.getElementById('retina-2x');
+          return imgs.length === 2 && imgs.every(im => im.complete && im.naturalWidth === 32)
+            && ret && ret.complete && ret.naturalWidth === 100 && ret.naturalHeight === 50;
         })()`);
         if (bothLoaded) break;
         await settle(25);
       }
-      assert.equal(bothLoaded, true, 'both fixture Shadow DOM images must decode in Chrome');
+      assert.equal(bothLoaded, true, 'fixture Shadow DOM images and 2x srcset image must decode in Chrome');
       // Simulate 8 MB BrowserResponseBodies eviction AND Page.getResourceContent miss on a fresh viewer subscription.
       host.browser.responseBodies.clear();
       const origSend = host.browser.connection.send.bind(host.browser.connection);
@@ -4419,11 +4430,14 @@ test('MP-08/MP-10/MP-11: decoded same-origin Shadow DOM <img> falls back to elem
       const decodedNodes = rows(snap.nodes);
       const shadowAdNode = decodedNodes.find(n => n.attrs?.id === 'shadow-ad');
       const crossNode = decodedNodes.find(n => n.attrs?.id === 'cross-tainted');
+      const retinaNode = decodedNodes.find(n => n.attrs?.id === 'retina-2x');
       assert.ok(shadowAdNode?.res, 'shadow DOM same-origin <img> must carry resource key');
       assert.ok(crossNode?.res, 'shadow DOM cross-origin <img> must carry resource key');
+      assert.ok(retinaNode?.res, '2x srcset <img> must carry resource key');
+      assert.equal(retinaNode.attrs?.['chariox-density'], '2', '2x srcset <img> must preserve chariox-density=2');
       const received = new Map();
       for (const r of snap.resources ?? []) received.set(r.key, r);
-      for (let i = 0; i < 10 && !received.has(shadowAdNode.res); i++) {
+      for (let i = 0; i < 10 && (!received.has(shadowAdNode.res) || !received.has(retinaNode.res)); i++) {
         const pkt = await viewer.next(300);
         for (const r of pkt.resources ?? []) received.set(r.key, r);
       }
@@ -4432,6 +4446,15 @@ test('MP-08/MP-10/MP-11: decoded same-origin Shadow DOM <img> falls back to elem
       assert.equal(adRes.mime_type, 'image/webp', 'pixel readback must travel as wire-safe image/webp');
       assert.ok(Buffer.from(adRes.data_base64, 'base64').length > 32, 'materialized webp bytes must be non-empty');
       assert.equal(received.has(crossNode.res), false, 'tainted cross-origin <img> must never leak pixels via canvas readback');
+      const retinaRes = received.get(retinaNode.res);
+      assert.ok(retinaRes, 'evicted 2x srcset <img> must materialize via decoded pixel readback');
+      assert.equal(retinaRes.mime_type, 'image/webp');
+      const dims = await evaluate(`(async b64 => {
+        const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+        const bm = await createImageBitmap(new Blob([bytes], { type: 'image/webp' }));
+        const out = [bm.width, bm.height]; bm.close(); return out;
+      })(${JSON.stringify(retinaRes.data_base64)})`);
+      assert.deepEqual(dims, [200, 100], 'evicted 2x srcset <img> must encode raw 200x100 bitmap pixels, not density-halved 100x50');
     },
     routes,
   );

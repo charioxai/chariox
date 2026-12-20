@@ -2816,25 +2816,31 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           const cur = node.currentSrc ? unhashed(node.currentSrc) : '';
           if (cur !== target && unhashed(resolved) !== target) continue;
         }
-        const W = source.naturalWidth, H = source.naturalHeight;
-        if (W > 16384 || H > 16384 || W * H > 33_554_432) continue;
+        // Decode via createImageBitmap so srcset density-selected images (e.g. 2x) keep raw bitmap
+        // dimensions rather than density-corrected naturalWidth/naturalHeight, matching chariox-density.
+        let bitmap = null;
         try {
+          if (typeof createImageBitmap === 'function') bitmap = await createImageBitmap(source);
+          const draw = bitmap ?? source;
+          const W = bitmap ? bitmap.width : source.naturalWidth;
+          const H = bitmap ? bitmap.height : source.naturalHeight;
+          if (!W || !H || W > 16384 || H > 16384 || W * H > 33_554_432) continue;
           if (typeof document?.createElement === 'function') {
             const canvas = document.createElement('canvas');
             canvas.width = W; canvas.height = H;
             const ctx = canvas.getContext('2d');
             if (!ctx) return null;
-            ctx.drawImage(source, 0, 0, W, H);
+            ctx.drawImage(draw, 0, 0, W, H);
             const url = canvas.toDataURL('image/webp', 0.92);
             if (url.startsWith('data:image/webp;base64,')) return url.slice(23);
           }
           const canvas = new OffscreenCanvas(W, H), ctx = canvas.getContext('2d');
           if (!ctx) return null;
-          ctx.drawImage(source, 0, 0, W, H);
+          ctx.drawImage(draw, 0, 0, W, H);
           const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/webp', quality: 0.92 })).arrayBuffer());
           let binary = ''; for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
           return btoa(binary);
-        } catch { return null; }
+        } catch { return null; } finally { bitmap?.close?.(); }
       }
       return null;
     };
