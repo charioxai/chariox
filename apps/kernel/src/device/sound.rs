@@ -3,7 +3,7 @@
 //! shell's volume slider and this one are the same slider.
 use super::{log_warn, Tell};
 use crate::error::DaemonError;
-use crate::local::{SoundCommand, SoundDevice, SoundState, SoundTarget};
+use crate::local::{RingerState, SoundCommand, SoundDevice, SoundState, SoundTarget};
 use crate::runtime::bounded_process::AsyncBoundedCommandExt as _;
 use futures_util::future::join_all;
 use std::collections::{HashMap, HashSet};
@@ -15,6 +15,8 @@ use std::time::Duration;
 const NODE: &str = "PipeWire:Interface:Node";
 const DEVICE: &str = "PipeWire:Interface:Device";
 const METADATA: &str = "PipeWire:Interface:Metadata";
+
+mod ringer;
 
 /// What a machine without sound control is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +105,7 @@ fn devices(state: &SoundState, target: SoundTarget) -> &[SoundDevice] {
     match target {
         SoundTarget::Output => &state.outputs,
         SoundTarget::Input => &state.inputs,
+        SoundTarget::Ringer => &[],
     }
 }
 
@@ -110,6 +113,7 @@ fn kind(target: SoundTarget) -> &'static str {
     match target {
         SoundTarget::Output => "sound output",
         SoundTarget::Input => "sound input",
+        SoundTarget::Ringer => "ringer",
     }
 }
 
@@ -117,6 +121,7 @@ pub(super) struct Sound {
     runtime_dir: PathBuf,
     pw_dump: PathBuf,
     wpctl: PathBuf,
+    ringer_volume_path: Option<PathBuf>,
     /// How long one run of a tool may take.
     call: Duration,
 }
@@ -128,6 +133,7 @@ impl Sound {
         runtime_dir: Option<&Path>,
         tool_path: Option<&OsStr>,
         call: Duration,
+        ringer_volume_path: Option<&Path>,
     ) -> Result<Self, Missing> {
         let runtime_dir = runtime_dir
             .filter(|dir| dir.join("pipewire-0").exists())
@@ -141,6 +147,7 @@ impl Sound {
             runtime_dir: runtime_dir.to_owned(),
             pw_dump: tool("pw-dump").ok_or(Missing::Tools)?,
             wpctl: tool("wpctl").ok_or(Missing::Tools)?,
+            ringer_volume_path: ringer_volume_path.map(Path::to_path_buf),
             call,
         })
     }
@@ -189,6 +196,7 @@ impl Sound {
         let mut state = SoundState {
             outputs: Vec::new(),
             inputs: Vec::new(),
+            ringer: self.read_ringer().await?,
         };
         for (node, volume) in nodes.into_iter().zip(volumes) {
             let (volume_percent, muted) = volume?;
@@ -202,6 +210,7 @@ impl Sound {
             match node.target {
                 SoundTarget::Output => state.outputs.push(device),
                 SoundTarget::Input => state.inputs.push(device),
+                SoundTarget::Ringer => {}
             }
         }
         for devices in [&mut state.outputs, &mut state.inputs] {
@@ -240,6 +249,10 @@ impl Sound {
                 "Volume is 0 to 100 percent. Send a percent in that range.".to_owned(),
             ));
         }
+        if target == SoundTarget::Ringer {
+            self.write_ringer(Some(percent), None).await?;
+            return self.status().await;
+        }
         let id = self.default_device(target).await?.to_string();
         let volume = format!("{:.2}", f64::from(percent) / 100.0);
         self.change(&["set-volume", &id, &volume]).await?;
@@ -247,6 +260,10 @@ impl Sound {
     }
 
     async fn set_muted(&self, target: SoundTarget, muted: bool) -> Result<SoundState, DaemonError> {
+        if target == SoundTarget::Ringer {
+            self.write_ringer(None, Some(muted)).await?;
+            return self.status().await;
+        }
         let id = self.default_device(target).await?.to_string();
         self.change(&["set-mute", &id, if muted { "1" } else { "0" }])
             .await?;
@@ -254,6 +271,13 @@ impl Sound {
     }
 
     async fn set_default(&self, target: SoundTarget, id: u32) -> Result<SoundState, DaemonError> {
+        if target == SoundTarget::Ringer {
+            return Err(failure(
+                "sound_target_unsupported",
+                "Ringer volume has no selectable device. Choose an output or input device instead."
+                    .to_owned(),
+            ));
+        }
         let state = self.status().await?;
         if !devices(&state, target).iter().any(|device| device.id == id) {
             let kind = kind(target);
@@ -264,6 +288,34 @@ impl Sound {
         }
         self.change(&["set-default", &id.to_string()]).await?;
         self.status().await
+    }
+
+    async fn read_ringer(&self) -> Result<Option<RingerState>, DaemonError> {
+        let Some(path) = self.ringer_volume_path.clone() else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || ringer::read(&path))
+            .await
+            .map_err(ringer::unavailable)?
+            .map(Some)
+            .map_err(ringer::unavailable)
+    }
+
+    async fn write_ringer(
+        &self,
+        percent: Option<u8>,
+        muted: Option<bool>,
+    ) -> Result<(), DaemonError> {
+        let Some(path) = self.ringer_volume_path.clone() else {
+            return Err(failure(
+                "sound_target_unsupported",
+                "This machine has no ringtone service.".to_owned(),
+            ));
+        };
+        tokio::task::spawn_blocking(move || ringer::write(&path, percent, muted))
+            .await
+            .map_err(ringer::unavailable)?
+            .map_err(ringer::unavailable)
     }
 
     /// The device volume and mute commands change: the one sound plays through or is recorded
@@ -358,12 +410,38 @@ pub(super) async fn follow(
     runtime_dir: Option<&Path>,
     tool_path: Option<&OsStr>,
     call: Duration,
+    ringer_volume_path: Option<&Path>,
     tell: &Tell,
 ) {
     use notify::{EventKind, RecursiveMode, Watcher as _};
     let Some(runtime_dir) = runtime_dir else {
         return;
     };
+    let _ringer_watcher = ringer_volume_path.and_then(|path| {
+        let parent = path.parent()?.to_path_buf();
+        if !parent.is_dir() && std::fs::create_dir_all(&parent).is_err() {
+            return None;
+        }
+        let file_name = path.file_name()?.to_os_string();
+        let notify_tell = tell.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                let relevant = event.is_ok_and(|ev| {
+                    !matches!(ev.kind, EventKind::Access(_))
+                        && (ev.paths.is_empty()
+                            || ev
+                                .paths
+                                .iter()
+                                .any(|p| p.file_name() == Some(file_name.as_os_str())))
+                });
+                if relevant {
+                    notify_tell.changed();
+                }
+            })
+            .ok()?;
+        watcher.watch(&parent, RecursiveMode::NonRecursive).ok()?;
+        Some(watcher)
+    });
     let (socket_changed, mut socket_changes) = tokio::sync::mpsc::channel(1);
     let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let socket = event.is_ok_and(|event| {
@@ -388,7 +466,7 @@ pub(super) async fn follow(
     let mut backoff: Option<Duration> = None;
     loop {
         while socket_changes.try_recv().is_ok() {}
-        match Sound::find(Some(runtime_dir), tool_path, call) {
+        match Sound::find(Some(runtime_dir), tool_path, call, ringer_volume_path) {
             Ok(sound) => {
                 let started = tokio::time::Instant::now();
                 let mut filter = SoundMonitorFilter::default();

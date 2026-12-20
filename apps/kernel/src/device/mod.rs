@@ -105,6 +105,8 @@ pub struct DeviceEnvironment {
     pub rfkill_dir: PathBuf,
     /// Durable state file for Chariox's screen-lock PIN, lock state, and known screen identities.
     pub lock_state_path: PathBuf,
+    /// Shared persisted call/ringer volume state file (`~/.config/chariox/call-volume.json`).
+    pub ringer_volume_path: Option<PathBuf>,
     pub waits: DeviceWaits,
 }
 
@@ -168,6 +170,7 @@ impl DeviceEnvironment {
             rfkill: PathBuf::from("/dev/rfkill"),
             rfkill_dir: PathBuf::from("/sys/class/rfkill"),
             lock_state_path: crate::config::default_state_dir().join("device-lock.json"),
+            ringer_volume_path: default_ringer_volume_path(),
             waits: DeviceWaits::default(),
         }
     }
@@ -189,9 +192,25 @@ impl DeviceEnvironment {
             rfkill: dir.join("no-rfkill"),
             rfkill_dir: dir.join("no-rfkill-state"),
             lock_state_path: dir.join("device-lock.json"),
+            ringer_volume_path: Some(dir.join("call-volume.json")),
             waits: DeviceWaits::default(),
         }
     }
+}
+
+fn default_ringer_volume_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    ringer_volume_path(
+        std::path::Path::new(&home),
+        std::path::Path::new("/usr/local/libexec/chariox/chariox-ringd"),
+    )
+}
+
+fn ringer_volume_path(home: &std::path::Path, daemon: &std::path::Path) -> Option<PathBuf> {
+    // Match ringd's expanduser path even when XDG_CONFIG_HOME is set.
+    daemon
+        .is_file()
+        .then(|| home.join(".config/chariox/call-volume.json"))
 }
 
 #[derive(Clone, Copy)]
@@ -697,6 +716,7 @@ impl DeviceServices {
             self.environment.runtime_dir.as_deref(),
             self.environment.tool_path.as_deref(),
             self.environment.waits.call,
+            self.environment.ringer_volume_path.as_deref(),
         )
     }
 
@@ -707,6 +727,7 @@ impl DeviceServices {
             self.environment.runtime_dir.as_deref(),
             self.environment.tool_path.as_deref(),
             self.environment.waits.call.min(Duration::from_secs(2)),
+            None,
         )
         .ok()?;
         sound.default_input_muted().await.ok().flatten()
@@ -766,6 +787,7 @@ async fn follow_source(
                 environment.runtime_dir.as_deref(),
                 environment.tool_path.as_deref(),
                 environment.waits.call,
+                environment.ringer_volume_path.as_deref(),
                 tell,
             )
             .await;

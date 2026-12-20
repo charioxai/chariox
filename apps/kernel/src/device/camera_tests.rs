@@ -1518,6 +1518,7 @@ async fn viewfinder_idle_watchdog_clears_in_use_and_notifies_panel_without_stop_
         rfkill: temp.path().join("rfkill"),
         rfkill_dir: temp.path().join("rfkill_dir"),
         lock_state_path: temp.path().join("device-lock.json"),
+        ringer_volume_path: Some(temp.path().join("call-volume.json")),
         waits: super::DeviceWaits::default(),
     };
     let services =
