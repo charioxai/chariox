@@ -200,6 +200,28 @@ impl DaemonConfigProjectionStore {
         Ok(())
     }
 
+    pub(crate) fn set_cloud_store_url(
+        &self,
+        expected: &crate::config::PersistedCloudRelayProfile,
+        store_url: Option<String>,
+    ) {
+        let updated = {
+            let mut config = self
+                .config
+                .lock()
+                .expect("daemon config projection lock should not be poisoned");
+            let matches = config.cloud_relay.as_ref().is_some_and(|current| {
+                !current.kernel_unlinked && same_cloud_enrollment(current, expected)
+            });
+            if !matches || config.cloud_store_url == store_url {
+                return;
+            }
+            config.cloud_store_url = store_url;
+            config.clone()
+        };
+        self.notify_observers(&updated);
+    }
+
     /// The removal mark the app and the disk still carry while renewals are unsaved: a save is
     /// accepted against that, not against the projected profile that already shows the renewal.
     pub(crate) fn unsaved_renewal_removal_baseline(&self) -> Option<bool> {

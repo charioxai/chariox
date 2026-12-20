@@ -36,7 +36,7 @@ mod room_environment;
 mod secret_link;
 mod skills;
 mod slices;
-mod store;
+pub(crate) mod store;
 pub use skills::{SkillMetadataBudgetPercent, UserSkillsConfig};
 mod socket_path;
 mod system_directories;
@@ -180,6 +180,9 @@ pub struct DaemonConfig {
     pub managed_slice_relay_recovery_token: Option<String>,
     pub managed_slice_relay_owner_public_key: Option<String>,
     pub cloud_relay: Option<PersistedCloudRelayProfile>,
+    /// Optional Store URL advertised by the linked Cloud (used only when `[store] url` and
+    /// `CHARIOX_STORE_URL` are unset and the linked Cloud transport is active).
+    pub cloud_store_url: Option<String>,
     // Enrollment identity remains visible when a private relay suppresses the Cloud profile.
     persisted_cloud_kernel_id: Option<String>,
     pub(crate) former_cloud_kernel_id: Option<String>,
@@ -260,6 +263,7 @@ impl DaemonConfig {
         self.relay_url = Some(relay_url);
         self.relay_token = Some(relay_token);
         self.cloud_relay = None;
+        self.cloud_store_url = None;
     }
 
     pub(crate) fn apply_missing_remote_relay_override(
@@ -280,6 +284,7 @@ impl DaemonConfig {
             self.relay_token = Some(relay_token);
         }
         self.cloud_relay = None;
+        self.cloud_store_url = None;
     }
 
     pub fn new(
@@ -324,6 +329,7 @@ impl DaemonConfig {
             managed_slice_relay_recovery_token: None,
             managed_slice_relay_owner_public_key: None,
             cloud_relay: None,
+            cloud_store_url: None,
             persisted_cloud_kernel_id: None,
             former_cloud_kernel_id: None,
             relay_public_key,

@@ -193,6 +193,7 @@ impl DaemonConfig {
             } else {
                 env_cloud_relay.or(persisted_cloud_relay)
             },
+            cloud_store_url: None,
             persisted_cloud_kernel_id: None,
             former_cloud_kernel_id: None,
             relay_public_key: runtime_identity.relay_public_key,
