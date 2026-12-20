@@ -2,7 +2,7 @@
 // Searchable unified Provider + Model menu, shared by Room and New Room prompt footers.
 import { useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import { normalizeBackendProviderId, providerModelChoices, type BackendProviderId, type KernelLaunch, type ProviderModelChoice } from "@chariox/terminal-domain"
+import { launchCatalogScopeKey, normalizeBackendProviderId, providerExecutionModeOptions, providerModelChoices, type BackendProviderId, type KernelLaunch, type ProviderExecutionModeOption, type ProviderModelChoice } from "@chariox/terminal-domain"
 
 import { Icon } from "./icon.js"
 import { ProviderIcon } from "./provider-icon.js"
@@ -25,6 +25,7 @@ export function ModelChooser({
   takeFocus = true,
   onClose,
   onChoose,
+  onChooseExecutionMode,
   onPointerEnter,
   onPointerLeave,
 }: {
@@ -39,6 +40,7 @@ export function ModelChooser({
   readonly takeFocus?: boolean
   readonly onClose: () => void
   readonly onChoose: (choice: { readonly provider: BackendProviderId; readonly model: string; readonly catalogId: string }) => void
+  readonly onChooseExecutionMode?: (provider: BackendProviderId) => void
   readonly onPointerEnter?: () => void
   readonly onPointerLeave?: (to: EventTarget | null) => void
 }) {
@@ -53,6 +55,13 @@ export function ModelChooser({
     },
     [launch, selectedProvider, selectedAccount, selectedModel, workerKernelId, providerRegistry],
   )
+  const executionModes = useMemo(() => {
+    void providerRegistry
+    const catalog = workerKernelId
+      ? launch.accountCatalogs?.[launchCatalogScopeKey({ provider: "", account: "", workerKernelId })]?.catalog ?? null
+      : launch.catalog?.catalog ?? null
+    return providerExecutionModeOptions(catalog, selectedProvider)
+  }, [launch, selectedProvider, workerKernelId, providerRegistry])
   const tokens = useMemo(() => query.trim().toLowerCase().split(/\s+/).filter(Boolean), [query])
   const filtered = useMemo(() => tokens.length ? choices.filter(choice => matchesQuery(choice, tokens)) : choices, [choices, tokens])
   const groups = useMemo(() => {
@@ -79,6 +88,11 @@ export function ModelChooser({
   const selectedBackend = normalizeBackendProviderId(selectedProvider)
   const select = (choice: ProviderModelChoice) => {
     onChoose({ provider: choice.provider, model: choice.model, catalogId: choice.catalogId })
+    anchor.focus()
+  }
+  const selectMode = (mode: ProviderExecutionModeOption) => {
+    if (!onChooseExecutionMode || mode.id === selectedBackend) return
+    onChooseExecutionMode(mode.id)
     anchor.focus()
   }
   const showGroups = groups.length > 1 || groups.some(group => Boolean(group.serviceLabel))
@@ -163,6 +177,27 @@ export function ModelChooser({
             </div>
           ))}
       </div>
+      {executionModes.length > 1 && onChooseExecutionMode ? (
+        <div className="model-chooser-mode-bar" data-model-execution-mode role="group" aria-label="Execution mode">
+          <small className="model-chooser-mode-label">Execution mode</small>
+          <div className="model-chooser-mode-choices">
+            {executionModes.map(mode => (
+              <button
+                key={mode.id}
+                type="button"
+                className={`model-chooser-mode-btn${mode.id === selectedBackend ? " selected" : ""}`}
+                aria-pressed={mode.id === selectedBackend}
+                data-execution-mode-choice={mode.id}
+                data-tooltip={mode.caption}
+                disabled={busy}
+                onClick={() => selectMode(mode)}
+              >
+                {mode.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
     </div>,
     host,
   )

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { providerCatalogBackendOptions, formatBackendProviderLabel, formatModelServiceGroupLabel, modelOptionServiceLabel, normalizeBackendProviderId, catalogModelOptions, modelIdForBackend, modelDisplayName, modelServiceTiers, providerHostsThirdPartyModels, type BackendProviderId, type ProviderModelServiceTier } from "../launch/provider-catalog.js"
+import { providerCatalogBackendOptions, providerFamilyId, isAlternateBackendProvider, formatBackendProviderLabel, formatModelServiceGroupLabel, modelOptionServiceLabel, normalizeBackendProviderId, catalogModelOptions, modelIdForBackend, modelDisplayName, modelServiceTiers, providerHostsThirdPartyModels, type BackendProviderId, type ProviderModelServiceTier } from "../launch/provider-catalog.js"
 import { providerAccountOptionLabel, providerAccountProfilesForProvider } from "../launch/account-options.js"
 import { launchCatalogScopeKey } from "../launch/launch-data.js"
 import { createWorktreeValue } from "../launch/new-room-form.js"
@@ -74,14 +74,35 @@ function scopedAccountCatalog(
   return null
 }
 
-/** Combined list of all models across all connected providers, using the active account's catalog for the current provider. */
+/** Combined list of models across connected provider families (one active backend per family so alternate execution modes never mix into the model picker). */
 export function providerModelChoices(
   launch: KernelLaunch,
   current: { readonly provider: string; readonly accountProfile?: string; readonly model?: string; readonly workerKernelId?: string },
 ): readonly ProviderModelChoice[] {
   const base = baseCatalog(launch, current.workerKernelId)
-  const providers = base ? providerCatalogBackendOptions(base.catalog) : []
+  const allProviders = base ? providerCatalogBackendOptions(base.catalog) : []
   const currentBackend = normalizeBackendProviderId(current.provider)
+  const currentFamily = providerFamilyId(currentBackend)
+  // Pick at most one backend per provider family: preserve the agent's active backend for its own family
+  // and offer only the default (non-alternate) backend for every other family. Switching execution mode
+  // (e.g. Standard vs Headless) lives in its own explicit control, never as a silent model-picker flip.
+  const providers: BackendProviderId[] = []
+  const seenFamilies = new Set<string>()
+  const offeredSet = new Set(allProviders)
+  for (const provider of allProviders) {
+    const family = providerFamilyId(provider) ?? provider
+    if (seenFamilies.has(family)) continue
+    seenFamilies.add(family)
+    if (currentFamily && family === currentFamily) {
+      if (offeredSet.has(currentBackend)) {
+        providers.push(currentBackend)
+      } else if (!isAlternateBackendProvider(currentBackend) && !isAlternateBackendProvider(provider)) {
+        providers.push(provider)
+      }
+    } else if (!isAlternateBackendProvider(provider)) {
+      providers.push(provider)
+    }
+  }
   const activeScope = scopedAccountCatalog(launch, current)
   const out: ProviderModelChoice[] = []
   for (const provider of providers) {

@@ -416,6 +416,88 @@ export function formatBackendProviderLabel(providerId: string): string {
   return label ? label.replace(/\s+-p$/i, "") : "No provider selected"
 }
 
+export interface ProviderExecutionModeOption {
+  readonly id: BackendProviderId
+  readonly label: string
+  readonly caption: string
+  readonly isDefault: boolean
+}
+
+/** True when a provider backend is a non-default execution mode of a multi-backend provider family (e.g. interactive PTY headless mode). */
+export function isAlternateBackendProvider(providerId: string): boolean {
+  const backendId = canonicalCatalogBackendProviderId(providerId).trim()
+  if (!backendId) return false
+  const entry = entryByBackend.get(backendId)
+  if (entry && entry.backends.length > 1) return entry.backends[0]?.id !== backendId
+  return backendId.toLowerCase().endsWith("-headless")
+}
+
+function capitalizeModeLabel(value: string): string {
+  const trimmed = value.trim()
+  if (!trimmed) return ""
+  return `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`
+}
+
+/** Short human-readable mode badge for a non-default execution backend (e.g. `Interactive`), or null for the default mode. */
+export function backendExecutionModeLabel(providerId: string): string | null {
+  const backendId = canonicalCatalogBackendProviderId(providerId).trim()
+  if (!backendId) return null
+  const entry = entryByBackend.get(backendId)
+  if (entry && entry.backends.length > 1) {
+    if (entry.backends[0]?.id === backendId) return null
+    const formatted = formatBackendProviderLabel(backendId)
+    const familyPrefix = entry.display_name.trim()
+    if (familyPrefix && formatted.toLowerCase().startsWith(familyPrefix.toLowerCase())) {
+      const suffix = formatted.slice(familyPrefix.length).replace(/^[\s·:-]+/, "").trim()
+      if (suffix) return capitalizeModeLabel(suffix)
+    }
+    const idPrefix = `${entry.id}-`
+    if (backendId.startsWith(idPrefix)) {
+      const suffix = backendId.slice(idPrefix.length).replace(/[-_]+/g, " ").trim()
+      if (suffix) return capitalizeModeLabel(suffix)
+    }
+    return formatted || backendId
+  }
+  if (backendId.toLowerCase().endsWith("-headless")) return "Interactive"
+  return null
+}
+
+/** Preferred default backend from a catalog when no explicit provider is configured: never silently picks an alternate execution mode while a default backend is offered. */
+export function defaultCatalogBackendProvider(catalog: ProviderCatalog | null): BackendProviderId | null {
+  if (!catalog) return null
+  const offered = providerCatalogBackendOptions(catalog)
+  const standardOffered = offered.find((id) => !isAlternateBackendProvider(id))
+  if (standardOffered) return standardOffered
+  if (offered[0]) return offered[0]
+  const standardConnected = catalog.connected.find((id) => !isAlternateBackendProvider(id))
+  return standardConnected ?? catalog.connected[0] ?? null
+}
+
+/** Execution modes offered for a provider family when the catalog exposes more than one backend for it. */
+export function providerExecutionModeOptions(
+  catalog: ProviderCatalog | null,
+  providerId: string,
+): readonly ProviderExecutionModeOption[] {
+  if (!catalog) return []
+  const backendId = canonicalCatalogBackendProviderId(providerId)
+  const entry = entryByBackend.get(backendId) ?? entryByIdOrBackend.get(providerId.trim().toLowerCase())
+  if (!entry || entry.backends.length <= 1) return []
+  const offered = new Set(providerCatalogBackendOptions(catalog))
+  const modes: ProviderExecutionModeOption[] = []
+  for (let index = 0; index < entry.backends.length; index += 1) {
+    const backend = entry.backends[index]!
+    if (!offered.has(backend.id)) continue
+    const isDefault = index === 0
+    modes.push({
+      id: backend.id,
+      label: isDefault ? "Standard" : (backendExecutionModeLabel(backend.id) ?? formatBackendProviderLabel(backend.id)),
+      caption: isDefault ? "Fast direct mode (recommended)" : "Interactive terminal mode (slower)",
+      isDefault,
+    })
+  }
+  return modes.length > 1 ? modes : []
+}
+
 export function providerDisplayName(provider: ProviderInfo): string {
   const remoteAliases = (provider.remote_machine_aliases ?? [])
     .map((alias) => alias.trim())

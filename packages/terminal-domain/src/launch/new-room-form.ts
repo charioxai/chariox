@@ -6,7 +6,7 @@ import type { KernelLaunch } from "../navigator/launch-store.js"
 import type { KernelId } from "../platform/kernel-link.js"
 import type { Collaborator, CollaborationLevel } from "../control-plane/control-plane.js"
 import { FREE_OPENCODE_ACCOUNT_LABEL, isFreeOpenCodeModel, providerAccountOptionLabel, providerAccountProfilesForProvider, type ProviderAccountProfile } from "./account-options.js"
-import { catalogModelNamedBy, catalogModelOptions, formatBackendProviderLabel, modelIdForBackend, modelOptionServiceLabel, modelVariants, providerCatalogBackendOptions, providerHostsThirdPartyModels, recognizedBackendProviderId, selectConfiguredModel, selectConfiguredVariant, type BackendProviderId } from "./provider-catalog.js"
+import { catalogModelNamedBy, catalogModelOptions, formatBackendProviderLabel, isAlternateBackendProvider, modelIdForBackend, modelOptionServiceLabel, modelVariants, providerCatalogBackendOptions, providerHostsThirdPartyModels, recognizedBackendProviderId, selectConfiguredModel, selectConfiguredVariant, type BackendProviderId } from "./provider-catalog.js"
 import { launchCatalogScopeKey, type LaunchWorktree } from "./launch-data.js"
 
 export type RoomMode = "build" | "plan"
@@ -136,7 +136,9 @@ export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
   const configuredProvider = defaults?.provider ? recognizedBackendProviderId(defaults.provider) : null
 
   const providerOptions = providerCatalogBackendOptions(catalog)
-  const signedIn = accounts ? providerOptions.find(option => accounts.some(profile => profile.auth_state === "authenticated" && providerAccountProfilesForProvider(option, [profile]).length > 0)) : undefined
+  const standardProviderOptions = providerOptions.filter(option => !isAlternateBackendProvider(option))
+  const defaultProviderOptions = standardProviderOptions.length > 0 ? standardProviderOptions : providerOptions
+  const signedIn = accounts ? defaultProviderOptions.find(option => accounts.some(profile => profile.auth_state === "authenticated" && providerAccountProfilesForProvider(option, [profile]).length > 0)) : undefined
   const pickedKnownProvider = Boolean(picks.provider && providerOptions.includes(picks.provider as BackendProviderId))
   const knownProvider = catalog !== null && (
     defaults !== null
@@ -145,8 +147,8 @@ export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
   )
   const provider: BackendProviderId | null = !knownProvider ? null
     : picks.provider && providerOptions.includes(picks.provider as BackendProviderId) ? picks.provider as BackendProviderId
-    : configuredProvider ? (providerOptions.includes(configuredProvider) ? configuredProvider : providerOptions[0] ?? null)
-    : signedIn ?? providerOptions[0] ?? null
+    : configuredProvider ? (providerOptions.includes(configuredProvider) ? configuredProvider : defaultProviderOptions[0] ?? null)
+    : signedIn ?? defaultProviderOptions[0] ?? null
 
   const profiles: readonly ProviderAccountProfile[] = provider && accounts ? providerAccountProfilesForProvider(provider, accounts) : []
   // A kernel that reports no accounts with its catalog (before protocol 534) takes the account `default` it names itself.

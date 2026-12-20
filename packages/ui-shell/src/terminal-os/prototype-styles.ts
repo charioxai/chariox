@@ -216,6 +216,11 @@ export const prototypeStyles = `
 .terminal-os .model-chooser-list .choice-section-label { position: sticky; top: 0; z-index: var(--z-raised); background: var(--panel); margin-inline: calc(var(--density-pad-block) * -1); padding: calc(var(--density-pad-block) * 1.5) calc(var(--density-pad-inline) + var(--density-pad-block)) calc(var(--density-pad-block) * 1.25); }
 .terminal-os .model-chooser-service { margin-left: auto; flex: 0 1 auto; max-width: 44%; overflow: hidden; color: var(--muted); font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .model-chooser-empty { padding: 6px var(--density-pad-inline); color: var(--muted); }
+.terminal-os .model-chooser-mode-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-pad-block) var(--density-pad-inline); border-top: var(--rule); background: var(--chrome); }
+.terminal-os .model-chooser-mode-label { color: var(--muted); white-space: nowrap; }
+.terminal-os .model-chooser-mode-choices { display: inline-flex; gap: var(--density-pad-block); }
+.terminal-os .model-chooser-mode-btn { min-height: var(--density-row-compact); padding: 0 var(--density-pad-inline); border: var(--rule); border-radius: var(--tooltip-radius); background: var(--panel); color: var(--muted); font: inherit; }
+.terminal-os .model-chooser-mode-btn.selected { border-color: var(--accent); background: var(--surface-selected); color: var(--ink); font-weight: 500; }
 .terminal-os .prompt-speed-bolt { color: var(--accent); }
 .terminal-os .pane-status { display: grid; width: 15px; height: 21px; flex: 0 0 15px; place-items: center; }
 .terminal-os .pane-status:has(> .agent-dot.idle) { display: none; }
