@@ -172,6 +172,8 @@ importers:
         specifier: ^8.18.1
         version: 8.18.1
 
+  packages/time: {}
+
   packages/tool-display: {}
 
   packages/transcript-view:
