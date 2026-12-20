@@ -140,7 +140,8 @@ export function davProvider(account, request, clock = Date.now) {
     });
     if (XMLValidator.validate(result.text) !== true) throw Error('Invalid CalDAV response.');
     const multi = xml.parse(result.text).multistatus;
-    if (!multi) throw Error('Expected CalDAV multistatus.');
+    if (multi == null || (typeof multi !== 'object' && multi !== ''))
+      throw Error('Expected CalDAV multistatus.');
     const entries = array(multi.response).map((item) => {
       const prop = Object.assign(
         {},

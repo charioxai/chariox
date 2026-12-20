@@ -326,3 +326,23 @@ test('CalDAV recurring wall time crosses DST and the rolling window renews witho
   assert.ok(next.events.at(-1).startMs > first.events.at(-1).startMs);
   assert.equal(next.events[0].id, first.events[0].id);
 });
+
+test('empty CalDAV report removes the last item, missing multistatus is still invalid', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.db.close());
+  const cal = { id: 'home', account: 'work', remoteId: 'https://dav.example.org/home/' };
+  store.replace(cal, {
+    events: [{ id: 'existing', calendarId: 'home', title: 'Only item', startMs: 1, endMs: 2 }],
+    full: true,
+    cursor: null,
+  });
+  let text = '<d:multistatus xmlns:d="DAV:"/>';
+  const api = davProvider({ host: 'dav.example.org' }, async () => ({ text }));
+  const page = await api.read(cal);
+  assert.equal(page.full, true);
+  assert.deepEqual(page.events, []);
+  store.replace(cal, page);
+  assert.deepEqual(store.range({ startMs: 0, endMs: 10 }), []);
+  text = '<d:error xmlns:d="DAV:"/>';
+  await assert.rejects(api.read(cal), /multistatus/);
+});
