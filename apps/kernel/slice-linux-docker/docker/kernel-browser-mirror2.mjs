@@ -1424,6 +1424,19 @@ export class Mirror2 {
             }
           }
         }
+        // Fallback for decoded same-origin/CORS <img> elements whose response body was evicted
+        // and whose uncacheable/no-store fallback fetch failed; cross-origin tainted images return null.
+        // Accept only wire-safe raster image/webp from canvas readback (never raw SVG).
+        if (!mime_type && entry.kind === 'image') {
+          const localKey = slot ? `r${Number(entry.key.slice(1)) - slot * 1e6}` : entry.key;
+          const encoded = await this.evaluate(world, `${world.ref}.imagePixels(${JSON.stringify(localKey)},${JSON.stringify(entry.url)})`, true).catch(() => null);
+          if (typeof encoded === 'string' && encoded.length && encoded.length <= Math.ceil(RESOURCE_BYTES / 3) * 4) {
+            const pixels = Buffer.from(encoded, 'base64');
+            if (pixels.length <= RESOURCE_BYTES && mirrorResourceType(pixels, 'image') === 'image/webp') {
+              body = pixels; mime_type = 'image/webp';
+            }
+          }
+        }
         // Protocol 501: a sprite travels as its sanitized symbols (the viewer validates them again).
         if (entry.kind === 'sprite') { const clean = mime_type === 'image/svg+xml' ? await this.evaluate(world, `${world.ref}.sprite(${JSON.stringify(body.toString('utf8'))})`).catch(() => null) : null; body = typeof clean === 'string' ? Buffer.from(clean, 'utf8') : null; if (!body) mime_type = null; }
         if (!mime_type) { entry.tries++; entry.state = entry.tries >= 3 ? 'failed' : 'waiting'; continue; }

@@ -2799,6 +2799,45 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       let binary = ''; for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
       return btoa(binary);
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, loaded, loadedCount, nearImages, preview, transcode, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
+    // Read back pixels from a connected, already-decoded same-origin/CORS <img> (including open Shadow DOM)
+    // when Chromium evicted its response body and uncacheable/no-store fallback fetches fail. Cross-origin
+    // tainted images throw SecurityError inside convertToBlob and return null cleanly.
+    const imagePixels = async (key, expectedUrl) => {
+      const target = typeof expectedUrl === 'string' ? unhashed(expectedUrl) : null;
+      for (const [id, node] of imageNodes) {
+        if (resOf.get(id) !== key || !node?.isConnected) continue;
+        const candidate = viewerLoads.get(node);
+        const source = candidate && target && unhashed(candidate.url) === target && candidate.image.complete && candidate.image.naturalWidth > 0
+          ? candidate.image
+          : node;
+        if (!source.complete || !(source.naturalWidth > 0) || !(source.naturalHeight > 0)) continue;
+        if (source === node && target) {
+          const resolved = (() => { try { return new URL(imageSource(node), node.baseURI).href; } catch { return ''; } })();
+          const cur = node.currentSrc ? unhashed(node.currentSrc) : '';
+          if (cur !== target && unhashed(resolved) !== target) continue;
+        }
+        const W = source.naturalWidth, H = source.naturalHeight;
+        if (W > 16384 || H > 16384 || W * H > 33_554_432) continue;
+        try {
+          if (typeof document?.createElement === 'function') {
+            const canvas = document.createElement('canvas');
+            canvas.width = W; canvas.height = H;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return null;
+            ctx.drawImage(source, 0, 0, W, H);
+            const url = canvas.toDataURL('image/webp', 0.92);
+            if (url.startsWith('data:image/webp;base64,')) return url.slice(23);
+          }
+          const canvas = new OffscreenCanvas(W, H), ctx = canvas.getContext('2d');
+          if (!ctx) return null;
+          ctx.drawImage(source, 0, 0, W, H);
+          const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/webp', quality: 0.92 })).arrayBuffer());
+          let binary = ''; for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+          return btoa(binary);
+        } catch { return null; }
+      }
+      return null;
+    };
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, loaded, loadedCount, nearImages, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
   }
 }

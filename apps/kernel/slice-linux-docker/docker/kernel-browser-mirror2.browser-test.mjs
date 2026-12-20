@@ -4359,3 +4359,80 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10/MP-11: decoded same-origin Shadow DOM <img> falls back to element pixel readback when response body is evicted and uncacheable, without leaking tainted cross-origin pixels', async () => {
+  const rgba = (w, h, r, g, b) => {
+    const buf = Buffer.alloc(w * h * 4);
+    for (let i = 0; i < buf.length; i += 4) { buf[i] = r; buf[i + 1] = g; buf[i + 2] = b; buf[i + 3] = 255; }
+    return Buffer.from(encodePng(w, h, buf), 'base64');
+  };
+  const adPng = rgba(32, 32, 0x22, 0x88, 0xee);
+  const crossPng = rgba(32, 32, 0xee, 0x22, 0x44);
+  let adHits = 0, crossHits = 0;
+  const routes = {
+    '/pimg/ad.png': {
+      type: 'image/png',
+      headers: { 'Cache-Control': 'no-store' },
+      referer: '/',
+      denied: { type: 'text/html', body: '<p>forbidden</p>' },
+      get binary() { adHits++; return adHits === 1 ? adPng : Buffer.from('gone'); },
+    },
+    '/cross-ad.png': {
+      type: 'image/png',
+      headers: { 'Cache-Control': 'no-store' },
+      referer: '/',
+      denied: { type: 'text/html', body: '<p>forbidden</p>' },
+      get binary() { crossHits++; return crossHits === 1 ? crossPng : Buffer.from('gone'); },
+    },
+  };
+  await mirrored(
+    `<div id="host"></div>
+    <script>
+      const root = document.getElementById('host').attachShadow({ mode: 'open' });
+      const ad = document.createElement('img');
+      ad.id = 'shadow-ad'; ad.width = 176; ad.height = 176; ad.src = '/pimg/ad.png';
+      const cross = document.createElement('img');
+      cross.id = 'cross-tainted'; cross.width = 64; cross.height = 64; cross.src = 'http://localhost:PORT/cross-ad.png';
+      root.append(ad, cross);
+    </script>`,
+    async ({ evaluate, host, subscribe }) => {
+      let bothLoaded = false;
+      for (let i = 0; i < 80; i++) {
+        bothLoaded = await evaluate(`(() => {
+          const r = document.getElementById('host').shadowRoot;
+          const imgs = [...r.querySelectorAll('img')];
+          return imgs.length === 2 && imgs.every(im => im.complete && im.naturalWidth === 32);
+        })()`);
+        if (bothLoaded) break;
+        await settle(25);
+      }
+      assert.equal(bothLoaded, true, 'both fixture Shadow DOM images must decode in Chrome');
+      // Simulate 8 MB BrowserResponseBodies eviction AND Page.getResourceContent miss on a fresh viewer subscription.
+      host.browser.responseBodies.clear();
+      const origSend = host.browser.connection.send.bind(host.browser.connection);
+      host.browser.connection.send = async (method, params, sessionId, opts) => {
+        if (method === 'Page.getResourceContent') throw Object.assign(new Error('No resource with given URL found'), { code: -32000 });
+        return origSend(method, params, sessionId, opts);
+      };
+      const viewer = await subscribe();
+      const snap = await viewer.next();
+      const decodedNodes = rows(snap.nodes);
+      const shadowAdNode = decodedNodes.find(n => n.attrs?.id === 'shadow-ad');
+      const crossNode = decodedNodes.find(n => n.attrs?.id === 'cross-tainted');
+      assert.ok(shadowAdNode?.res, 'shadow DOM same-origin <img> must carry resource key');
+      assert.ok(crossNode?.res, 'shadow DOM cross-origin <img> must carry resource key');
+      const received = new Map();
+      for (const r of snap.resources ?? []) received.set(r.key, r);
+      for (let i = 0; i < 10 && !received.has(shadowAdNode.res); i++) {
+        const pkt = await viewer.next(300);
+        for (const r of pkt.resources ?? []) received.set(r.key, r);
+      }
+      const adRes = received.get(shadowAdNode.res);
+      assert.ok(adRes, 'evicted same-origin Shadow DOM <img> must materialize via decoded pixel readback');
+      assert.equal(adRes.mime_type, 'image/webp', 'pixel readback must travel as wire-safe image/webp');
+      assert.ok(Buffer.from(adRes.data_base64, 'base64').length > 32, 'materialized webp bytes must be non-empty');
+      assert.equal(received.has(crossNode.res), false, 'tainted cross-origin <img> must never leak pixels via canvas readback');
+    },
+    routes,
+  );
+});

@@ -184,3 +184,49 @@ test('MP-08/MP-10 JPEG XL images are detected and transcoded to WebP during mate
  assert.equal(badOut.length,0,'non-image transcode output must be refused');
  assert.equal(badEntry.state,'waiting');
 });
+
+test('MP-08/MP-10/MP-11 evicted uncacheable image falls back to observer imagePixels (including child frame slot rebasing) and rejects non-image output',async()=>{
+ const webpBytes=Buffer.concat([Buffer.from('RIFF'),Buffer.from([16,0,0,0]),Buffer.from('WEBPVP8 '),Buffer.alloc(16)]);
+ const evals=[];
+ const world={ref:'m',frame:{id:'f1'},sessionId:'s1',connection:{send:async method=>{if(method==='Page.getResourceTree')return {frameTree:{frame:{id:'f1'},resources:[]}};throw Error('miss')}}};
+ const mirror=new Mirror2({host:{browser:{responseBodies:{read:async()=>null}}}});
+ mirror.cached=async()=>null;
+ mirror.evaluate=async(_world,expression)=>{
+  evals.push(expression);
+  if(expression.includes('.loaded()'))return ['r42'];
+  if(expression.includes('.imagePixels('))return webpBytes.toString('base64');
+  if(expression.includes('nearImages'))return {near:[['r42',176,176]],all:['r42']};
+  return [];
+ };
+ const entry={key:'r42',kind:'image',url:'https://developer.mozilla.org/pimg/ad.png',state:'new',tries:0};
+ const out=await mirror.materializeWorld(world,[entry],0,256*1024,{issued:1,movedAt:0,loadedCount:1,resources:new Map([['r42',entry]])});
+ assert.equal(out.length,1,'evicted same-origin image must materialize via imagePixels');
+ assert.equal(out[0].mime_type,'image/webp');
+ assert.equal(out[0].data_base64,webpBytes.toString('base64'));
+ assert.ok(evals.some(expr=>expr.includes('m.imagePixels("r42","https://developer.mozilla.org/pimg/ad.png")')));
+
+ // Child frame slot key rebasing (slot 2: r2000042 -> local key r42).
+ const childEvals=[];
+ mirror.evaluate=async(_world,expression)=>{
+  childEvals.push(expression);
+  if(expression.includes('.loaded()'))return ['r42'];
+  if(expression.includes('.imagePixels('))return webpBytes.toString('base64');
+  return [];
+ };
+ const childEntry={key:'r2000042',slot:2,kind:'image',url:'https://child.example/img.png',state:'new',tries:0};
+ const childOut=await mirror.materializeWorld(world,[childEntry],2,256*1024,{issued:1,movedAt:0,loadedCount:1,resources:new Map([['r2000042',childEntry]])});
+ assert.equal(childOut.length,1);
+ assert.ok(childEvals.some(expr=>expr.includes('m.imagePixels("r42","https://child.example/img.png")')));
+
+ // Corrupt or non-image fallback bytes must be refused after re-sniffing.
+ mirror.evaluate=async(_world,expression)=>{
+  if(expression.includes('.loaded()'))return ['r9'];
+  if(expression.includes('.imagePixels('))return Buffer.from('<svg onload=alert(1)>').toString('base64');
+  if(expression.includes('nearImages'))return {near:[['r9',64,64]],all:['r9']};
+  return [];
+ };
+ const bad={key:'r9',kind:'image',url:'https://developer.mozilla.org/pimg/bad.png',state:'new',tries:0};
+ const badOut=await mirror.materializeWorld(world,[bad],0,256*1024,{issued:1,movedAt:0,loadedCount:1,resources:new Map([['r9',bad]])});
+ assert.equal(badOut.length,0,'non-image imagePixels output must be refused');
+ assert.equal(bad.state,'waiting');
+});
