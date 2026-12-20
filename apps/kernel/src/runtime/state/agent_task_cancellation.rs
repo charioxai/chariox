@@ -7,6 +7,8 @@ use crate::durable_state::agent_lifecycle::{
 thread_local! {
     /// Runs once on a Stop's thread after it found the agent's work parked, before it cancels it.
     pub(super) static AFTER_PARKED_STOP_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+    /// Runs once on the delegate cascade thread after reading the child task, before cancelling it.
+    pub(super) static AFTER_DELEGATE_CASCADE_TASK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
 }
 impl KernelRuntimeOwnedState {
     /// Commits `cancellation`, which ends a task of `room`'s `agent`, under the prompt-owner
@@ -529,14 +531,22 @@ impl KernelRuntimeState {
                                 .find(|t| &t.task_id == id)
                             {
                                 // A Done child that retains work is ended too; with none, this changes nothing.
-                                if let Outcome::Task(cancelled) = self
-                                    .owned
-                                    .durable_state_store
-                                    .agent_lifecycle(Operation::CancelTask {
-                                        task: id.clone(),
-                                        owner: session.owner_user_id().into(),
-                                        revision: child_task.revision,
-                                    })?
+                                #[cfg(test)]
+                                AFTER_DELEGATE_CASCADE_TASK_READ.with(|hook| {
+                                    if let Some(hook) = hook.borrow_mut().take() {
+                                        hook();
+                                    }
+                                });
+                                if let Outcome::Task(cancelled) =
+                                    self.owned.commit_task_cancellation(
+                                        child_room,
+                                        resource,
+                                        Operation::CancelTask {
+                                            task: id.clone(),
+                                            owner: session.owner_user_id().into(),
+                                            revision: child_task.revision,
+                                        },
+                                    )?
                                 {
                                     pending.push(cancelled);
                                 }

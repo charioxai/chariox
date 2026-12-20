@@ -2317,6 +2317,248 @@ async fn row664_an_owner_task_cancellation_racing_readiness_commits_after_the_ac
     runtime.shutdown_cleanup().await.unwrap();
 }
 
+/// Row 922: the owner cancels a parent task that delegated to a restarted loader child while the
+/// child's provider readiness is deciding to activate its queued catalog continuation. The
+/// delegate cascade must serialize under the prompt-owner activation lock so it never commits
+/// between readiness reading the child task and activating its turn.
+#[tokio::test]
+async fn row922_delegate_cascade_cancellation_racing_readiness_commits_after_the_activation_decision(
+) {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = loader_turn_before_a_restart(
+        "row922-delegate-cascade-races-readiness",
+        &config,
+        StoppedAt::TaskBound,
+    )
+    .await;
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+    let runtime = router.runtime_state();
+    runtime.recover_durable_runtime_after_restart().await;
+    await_the_continuation_in_the_room(&runtime, &turn).await;
+    runtime
+        .owned
+        .finish_provider_launch_success(&started, None)
+        .unwrap();
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    let owner = session.owner_user_id().to_owned();
+    let store = &runtime.owned.durable_state_store;
+    let parent = runtime
+        .spawn_agent(crate::agent::CreateAgentRequest::new(
+            &turn.session_id,
+            "dev-stub",
+        ))
+        .await
+        .unwrap();
+    let parent_id = parent.id().to_owned();
+    runtime
+        .owned
+        .agent_store
+        .set_parent_agent(
+            &turn.agent_id,
+            Some(crate::agent::AgentRef::local(&parent_id)),
+        )
+        .unwrap();
+    let parent_task_id = "row922-parent-task";
+    store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+            owner: owner.clone(),
+            room: turn.session_id.clone(),
+            agent: parent_id.clone(),
+            prompt: parent_task_id.into(),
+            run: None,
+            now: 1,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::RegisterObligation {
+                owner: owner.clone(),
+                room: turn.session_id.clone(),
+                agent: parent_id,
+                prompt: parent_task_id.into(),
+                run: None,
+                id: "row922-delegate".into(),
+                kind: "delegate".into(),
+                resource: Some(turn.agent_id.clone()),
+                now: 1,
+            },
+        )
+        .unwrap();
+    store
+        .agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::DispatchReceipt {
+                id: "row922-delegate".into(),
+                accepted: true,
+                resource: Some(turn.agent_id.clone()),
+            },
+        )
+        .unwrap();
+    store
+        .agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::BindCrossRoomDelegate {
+                parent_task: parent_task_id.into(),
+                child_task: turn.prompt_id.clone(),
+            },
+        )
+        .unwrap();
+
+    let race = Arc::new(std::sync::Mutex::new(None));
+    let hook_race = Arc::clone(&race);
+    let racer = ReadinessRacer::of(&runtime, &turn, &started);
+    super::super::agent_task_cancellation::AFTER_DELEGATE_CASCADE_TASK_READ.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            *hook_race.lock().unwrap() = Some(racer.pause_after_the_task_read());
+        }));
+    });
+    let owner_terminal = runtime
+        .owned
+        .attach(crate::attachment::AttachRequest::new(
+            &turn.session_id,
+            "owner-terminal",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let request = crate::local::CancelAgentTaskRequest {
+        session_id: turn.session_id.clone(),
+        attachment_id: owner_terminal.id().to_owned(),
+        task_id: parent_task_id.into(),
+        revision: store
+            .agent_task(parent_task_id)
+            .unwrap()
+            .expect("parent task")
+            .revision,
+    };
+    let mut command = crate::runtime::command::KernelCommand::from_local_request(
+        "row922-parent-cancel",
+        None,
+        None,
+        &crate::local::LocalDaemonRequest::CancelAgentTask(request.clone()),
+    );
+    command.caller.user_id = Some(owner);
+    command.caller.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+    let cancellation = runtime.cancel_owner_agent_task(&command, request).await;
+    let (readiness, watcher) = race
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or_else(|| panic!("delegate cascade read child task: {cancellation:?}"));
+    let cancelled_inside_the_decision = watcher.join().unwrap();
+    let activated = readiness.join().unwrap().expect("readiness ends");
+    assert!(
+        !cancelled_inside_the_decision,
+        "delegate cascade cancellation never commits between readiness reading the child task and activating its turn"
+    );
+    assert!(
+        activated,
+        "readiness, which read the child task Working, starts the continuation"
+    );
+    cancellation.expect("parent cancellation succeeds");
+    let child_task = store
+        .agent_task(&turn.prompt_id)
+        .unwrap()
+        .expect("child task");
+    assert_eq!(
+        child_task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+        "{child_task:?}"
+    );
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    assert!(
+        !session
+            .queued_prompts_for_agent(&turn.agent_id)
+            .is_some_and(|queued| queued.iter().any(|prompt| prompt.id() == continuation_id)),
+        "the child continuation is not left queued"
+    );
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
+/// Row 922: the deadline sweep's task cancellation (`cancel_deadline_agent_wakes`) must also
+/// serialize under the prompt-owner activation lock so it never commits between readiness
+/// reading the task as Working and activating the queued continuation.
+#[tokio::test]
+async fn row922_deadline_sweep_cancellation_racing_readiness_commits_after_the_activation_decision()
+{
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = loader_turn_before_a_restart(
+        "row922-deadline-sweep-races-readiness",
+        &config,
+        StoppedAt::TaskBound,
+    )
+    .await;
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+    let runtime = router.runtime_state();
+    runtime.recover_durable_runtime_after_restart().await;
+    await_the_continuation_in_the_room(&runtime, &turn).await;
+    runtime
+        .owned
+        .finish_provider_launch_success(&started, None)
+        .unwrap();
+    let race = Arc::new(std::sync::Mutex::new(None));
+    let hook_race = Arc::clone(&race);
+    let racer = ReadinessRacer::of(&runtime, &turn, &started);
+    super::super::agent_wake_cancellation::BEFORE_DEADLINE_TASK_CANCEL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            *hook_race.lock().unwrap() = Some(racer.pause_after_the_task_read());
+        }));
+    });
+    let cancellation = runtime
+        .owned
+        .cancel_deadline_agent_wakes(&turn.session_id, &turn.agent_id);
+    let (readiness, watcher) = race
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or_else(|| panic!("deadline cancellation reached hook: {cancellation:?}"));
+    let cancelled_inside_the_decision = watcher.join().unwrap();
+    let activated = readiness.join().unwrap().expect("readiness ends");
+    assert!(
+        !cancelled_inside_the_decision,
+        "deadline cancellation never commits between readiness reading the task and activating its turn"
+    );
+    assert!(
+        activated,
+        "readiness, which read the task Working, starts the continuation"
+    );
+    cancellation.expect("deadline wake/task cancellation succeeds");
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_task(&turn.prompt_id)
+        .unwrap()
+        .expect("the loader turn's task");
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+        "{task:?}"
+    );
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    assert!(
+        !session
+            .queued_prompts_for_agent(&turn.agent_id)
+            .is_some_and(|queued| queued.iter().any(|prompt| prompt.id() == continuation_id)),
+        "the continuation is not left queued"
+    );
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
 /// The restarted provider's readiness to start `turn`'s queued continuation, raced against a
 /// cancellation of the continuation's task.
 struct ReadinessRacer {
