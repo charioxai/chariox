@@ -16,6 +16,9 @@ pub(super) const MAX_BYTES: usize = 16 * 1024;
 const OFFER: &[u8] = b"direct-signal-offer-v1";
 const ANSWER: &[u8] = b"direct-signal-answer-v1";
 const LIFETIME_MS: u64 = 10_000;
+// A slow sender already spends part of its lifetime in transit. A fast
+// sender may appear to have issued the offer this far in the future.
+const MAX_CLOCK_SKEW_MS: u64 = 5_000;
 const MAX_RECENT: usize = 512;
 
 #[derive(Deserialize, Serialize)]
@@ -98,12 +101,16 @@ impl Offer {
             || offer.target_id != config.daemon_id
             || offer.sender_id.is_empty()
             || offer.sender_id == config.daemon_id
-            || offer.expires_at_ms <= now
-            || offer.expires_at_ms > now.saturating_add(LIFETIME_MS)
+            || !offer.live_at(now)
         {
             return None;
         }
         Some((offer, key))
+    }
+
+    fn live_at(&self, now: u64) -> bool {
+        self.expires_at_ms > now
+            && self.expires_at_ms <= now.saturating_add(LIFETIME_MS + MAX_CLOCK_SKEW_MS)
     }
 
     pub(super) fn answer(
@@ -153,10 +160,7 @@ impl RecentOffers {
     pub(super) fn reserve(&self, offer: &Offer, now: u64) -> bool {
         let mut recent = self.0.lock().expect("direct offer history poisoned");
         recent.retain(|_, expiry| *expiry > now);
-        if recent.len() >= MAX_RECENT
-            || offer.expires_at_ms <= now
-            || recent.contains_key(&offer.nonce)
-        {
+        if recent.len() >= MAX_RECENT || !offer.live_at(now) || recent.contains_key(&offer.nonce) {
             return false;
         }
         recent.insert(offer.nonce, offer.expires_at_ms);
@@ -207,6 +211,50 @@ mod tests {
         assert!(Offer::open(&b, &reply, 102).is_none());
         b.daemon_id = "different".into();
         assert!(Offer::open(&b, &wire, 101).is_none());
+    }
+
+    #[test]
+    fn direct_signal_accepts_clock_skew_without_extending_expired_offers() {
+        let mut sender = DaemonConfig::for_tests();
+        sender.daemon_id = "sender".into();
+        let mut receiver = DaemonConfig::for_tests();
+        receiver.daemon_id = "receiver".into();
+        let sent = 30_000;
+        let offer = Offer::new(&sender, &receiver.daemon_id, "offer", sent);
+        let wire = offer.seal(&sender, &receiver.relay_public_key).unwrap();
+        let receive = |now| Offer::open(&receiver, &wire, now);
+        assert!(receive(sent - 1).is_some());
+        assert!(receive(sent - 5_000).is_some());
+        assert!(receive(sent - 5_001).is_none());
+        assert!(receive(sent + 5_000).is_some());
+        assert!(receive(sent + LIFETIME_MS - 1).is_some());
+        assert!(receive(sent + LIFETIME_MS).is_none());
+
+        // The faster sender's nonce must stay reserved for the whole time
+        // the receiver could accept the same sealed offer.
+        let recent = RecentOffers::default();
+        let (received, _) = receive(sent - 5_000).unwrap();
+        assert!(!recent.reserve(&received, sent - 5_001));
+        assert!(recent.reserve(&received, sent - 5_000));
+        assert!(!recent.reserve(&received, sent + LIFETIME_MS - 1));
+        assert!(!recent.reserve(&received, sent + LIFETIME_MS));
+        assert!(recent.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn direct_signal_skew_does_not_evict_live_offers_for_space() {
+        let sender = DaemonConfig::for_tests();
+        let recent = RecentOffers::default();
+        for n in 0..MAX_RECENT {
+            let mut offer = Offer::new(&sender, "receiver", "offer", 5_000);
+            offer.nonce = (n as u128).to_be_bytes();
+            assert!(recent.reserve(&offer, 0));
+        }
+        let mut next = Offer::new(&sender, "receiver", "offer", 15_000);
+        next.nonce = [255; 16];
+        assert!(!recent.reserve(&next, 14_999));
+        assert!(recent.reserve(&next, 15_000));
+        assert_eq!(recent.0.lock().unwrap().len(), 1);
     }
 
     #[test]
