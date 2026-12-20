@@ -715,3 +715,57 @@ fn unified_mode_a_rpc_and_subscription_succeed_with_self_hosted_relay_configured
         );
     });
 }
+
+#[test]
+fn phone_timing_requires_opt_in_and_an_authenticated_local_session() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().unwrap();
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .unwrap();
+        let port = handle.port();
+        let get = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        let post = |cookie: &str, body: &str| {
+            format!(
+                "POST /local-ui/v1/phone-timing HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+        };
+        let (cookie, _) =
+            redeem_ticket(port, &mint_ticket(port, handle.owner_secret()).await).await;
+        let sample = r#"{"origin_ms":100,"start_ms":42,"first_frame_ms":51,"frame_gaps_us":[16700,33000],"events":[{"kind":"pointerup","start_ms":42,"duration_ms":32}],"long_tasks":0,"layout_shifts":1}"#;
+        let set_enabled = |enabled| {
+            let mut slot = kernel.direct.local_ui.lock().unwrap();
+            Arc::get_mut(slot.as_mut().unwrap()).unwrap().phone_timing = enabled;
+        };
+        set_enabled(false);
+        assert!(!raw_http(port, &get).await.contains("phone-timing"));
+        assert_ne!(
+            parse_http_status(&raw_http(port, &post(&cookie, sample)).await),
+            200
+        );
+        set_enabled(true);
+        assert!(raw_http(port, &get).await.contains("phone-timing"));
+        assert_eq!(
+            parse_http_status(&raw_http(port, &post("", sample)).await),
+            403
+        );
+        assert_eq!(
+            parse_http_status(
+                &raw_http(port, &post(&cookie, &sample.replace("pointerup", "text"))).await
+            ),
+            400
+        );
+        assert_eq!(
+            parse_http_status(&raw_http(port, &post(&cookie, sample)).await),
+            200
+        );
+    });
+}
