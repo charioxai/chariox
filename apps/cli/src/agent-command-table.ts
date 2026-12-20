@@ -204,6 +204,11 @@ export const COMMANDS: readonly CommandSpec[] = [
     args: ["PROVIDER", "ACCOUNT_PROFILE"],
     summary: "copy PROVIDER/ACCOUNT_PROFILE from --from SOURCE_KERNEL (kernel ID or label) onto this kernel or --to TARGET_KERNEL using verified account transfer; pass --replace to overwrite an existing profile ID; status waiting_for_unlock (exit 6) means the target's Vault is locked: its owner unlocks it and the copy completes",
   },
+  {
+    name: "skills list", brief: "List installed skills, versions and file manifests",
+    flags: [{ name: "--project", value: "PROJECT_ID" }, KERNEL, TIMEOUT, SOCKET],
+    summary: "list installed skills on this kernel or --kernel NAME with names, declared versions, digests, file counts and bundled file manifests (no file contents); pass --project PROJECT_ID to include Project-scoped skills",
+  },
 
 ]
 
@@ -323,6 +328,7 @@ function hasBriefGuideEntry(spec: CommandSpec): boolean {
     || spec.name.startsWith("events ")
     || spec.name.startsWith("assistant ")
     || spec.name.startsWith("notifications ")
+    || spec.name.startsWith("skills ")
 }
 
 export function usageOf(command: string): string {

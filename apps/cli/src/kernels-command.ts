@@ -43,13 +43,29 @@ export function kernelTargetOf(named: readonly string[]): KernelTarget | undefin
   return [...new Set(named)]
 }
 
+const RETIRED_SKILL_REQUEST_REPLACEMENTS: Readonly<Record<string, string>> = {
+  ListSkills: "chariox skills list or {\"SkillsV2\":{\"action\":\"catalog\",\"project_id\":null,\"agent_id\":null}}",
+  GetSkill: "{\"SkillsV2\":{\"action\":\"get\",\"skill_id\":\"...\",\"project_id\":null}}",
+  UpsertSkill: "SkillsV2 preview/mutate requests (run chariox guide)",
+  InstallSkill: "SkillsV2 preview/mutate requests (run chariox guide)",
+  UpdateSkill: "SkillsV2 preview/mutate requests (run chariox guide)",
+  UninstallSkill: "SkillsV2 preview/mutate requests (run chariox guide)",
+  ImportSkills: "SkillsV2 preview/mutate requests (run chariox guide)",
+}
+
 export function parseRequestBody(text: string): Record<string, unknown> {
   let body: unknown
   try { body = JSON.parse(text) } catch { throw new CommandFailure("usage", "chariox request reads one JSON request object on stdin") }
   if (!body || typeof body !== "object" || Array.isArray(body) || "__kernel_transport" in body) {
     throw new CommandFailure("usage", "chariox request reads one JSON request object on stdin; subscriptions are not supported")
   }
-  return body as Record<string, unknown>
+  const record = body as Record<string, unknown>
+  const keys = Object.keys(record)
+  if (keys.length === 1) {
+    const replacement = RETIRED_SKILL_REQUEST_REPLACEMENTS[keys[0]!]
+    if (replacement) throw new CommandFailure("usage", `${keys[0]} was retired; use ${replacement}`)
+  }
+  return record
 }
 
 function parseTimeout(value: string | true | undefined): number {
