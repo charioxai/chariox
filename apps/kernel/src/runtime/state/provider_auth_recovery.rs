@@ -181,6 +181,20 @@ impl KernelRuntimeState {
     {
         Box::pin(async move {
             if !crate::provider::renewal_failure::renewal_failed(run.adapter_key(), message) {
+                if crate::provider::renewal_failure::account_verification_required(
+                    run.adapter_key(),
+                    message,
+                ) {
+                    return self
+                        .start_provider_verification_recovery(
+                            run,
+                            message,
+                            failure,
+                            expected_prompt_id,
+                            failed_launch,
+                        )
+                        .await;
+                }
                 return Ok(false);
             }
             let owner = self.resolved_provider_account_owner_for_run(run).await?;
@@ -362,6 +376,185 @@ impl KernelRuntimeState {
             });
             Ok(true)
         })
+    }
+
+    /// Row 1184: surface a kernel-owned session interaction card when a provider refuses a turn
+    /// with "Verification Required", naming the exact account, showing the verification link /
+    /// steps, and letting the owner retry after verifying or dismiss to switch provider/account.
+    async fn start_provider_verification_recovery(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+        message: &str,
+        failure: crate::provider::TurnOutcome,
+        expected_prompt_id: Option<&str>,
+        failed_launch: Option<crate::app::StartedProviderLaunch>,
+    ) -> Result<bool, DaemonError> {
+        let Some(agent_id) = run.agent_instance_id() else {
+            return Ok(false);
+        };
+        if self
+            .owned
+            .calls
+            .active_agent_call_of(run.session_id(), agent_id)
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let account_display = self
+            .resolved_provider_account_owner_for_run(run)
+            .await
+            .ok()
+            .and_then(|owner| {
+                self.owned
+                    .provider_account_profiles
+                    .get(&owner, run.adapter_key(), run.account_profile())
+                    .ok()
+            })
+            .map(|account| {
+                format_account_display(
+                    &account.label,
+                    account.identity_summary.as_deref(),
+                    run.account_profile(),
+                )
+            })
+            .unwrap_or_else(|| run.account_profile().to_string());
+
+        let claims = Arc::clone(&self.owned.provider_auth_recovery_runs);
+        if !claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run.id().into())
+        {
+            return Ok(true);
+        }
+        let claim = RecoveryClaim {
+            run_id: run.id().into(),
+            claims,
+        };
+        let session = self.owned.session_store.get_session(run.session_id())?;
+        let prompt = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id);
+        if expected_prompt_id
+            .is_some_and(|id| prompt.as_ref().is_none_or(|prompt| id != prompt.id()))
+            || (prompt.is_none() && failed_launch.is_none())
+        {
+            return Ok(false);
+        }
+        let id = format!("provider-auth-recovery:{}", run.id());
+        if session
+            .active_interactions()
+            .iter()
+            .any(|interaction| interaction.id().starts_with(&id))
+        {
+            return Ok(true);
+        }
+        if session.active_interaction_for_agent(agent_id).is_some() {
+            return Ok(false);
+        }
+        let provider = provider_label(run.adapter_key()).to_string();
+        let machine = machine_label(&self.owned.config_projection.snapshot());
+        let verification_url = crate::provider::renewal_failure::extract_verification_url(message);
+        let card_body = build_verification_card_message(
+            &provider,
+            &account_display,
+            &machine,
+            verification_url.as_deref(),
+        );
+        let receiver = self
+            .create_runtime_interaction(
+                crate::runtime::state::InteractionSurface::named("provider_auth_recovery"),
+                run.session_id(),
+                RuntimeInteraction::new(
+                    &id,
+                    agent_id,
+                    RuntimeInteractionKind::Choice,
+                    RuntimeInteractionLevel::Warning,
+                    Some(format!("Verify {provider} account ({account_display})")),
+                    card_body,
+                    vec![
+                        choice(
+                            "retry",
+                            "Retry after verifying",
+                            RuntimeInteractionChoiceStyle::Primary,
+                        ),
+                        choice(
+                            "cancel",
+                            "Dismiss (switch provider)",
+                            RuntimeInteractionChoiceStyle::Secondary,
+                        ),
+                    ],
+                    None,
+                    Some(600),
+                    None,
+                ),
+            )
+            .await?;
+        self.owned.clear_prompt_activity(run.id());
+        let state = self.clone();
+        let run = run.clone();
+        tokio::spawn(async move {
+            let _claim = claim;
+            let resolution = tokio::time::timeout(Duration::from_secs(600), receiver).await;
+            let _ = state
+                .timeout_runtime_interaction(run.session_id(), &id)
+                .await;
+            let retry_chosen = resolution.is_ok_and(|reply| {
+                reply.is_ok_and(|reply| reply.choice_id.as_deref() == Some("retry"))
+            });
+            if retry_chosen {
+                let _permit = state.provider_runtime_lanes.acquire(run.id()).await;
+                let current = state
+                    .owned
+                    .provider_store
+                    .get_run_for_agent(run.session_id(), agent_id_for(&run));
+                if current
+                    .as_ref()
+                    .is_none_or(|current| current.id() != run.id())
+                {
+                    return;
+                }
+                if state
+                    .restart_provider_after_login(&run, prompt.as_ref(), _claim)
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            let _permit = state.provider_runtime_lanes.acquire(run.id()).await;
+            let settled_message = format_verification_settled_message(
+                &provider,
+                &account_display,
+                &machine,
+                verification_url.as_deref(),
+            );
+            if let Some(started) = failed_launch.as_ref() {
+                state
+                    .fail_provider_launch_in_lane(
+                        started,
+                        &DaemonError::LocalTransport {
+                            operation: "provider account verification",
+                            message: settled_message,
+                        },
+                    )
+                    .await;
+            } else if let Some(prompt) = prompt.as_ref() {
+                let _ = state
+                    .fail_owned_provider_prompt_with_termination_if_matches(
+                        run.session_id(),
+                        run.id(),
+                        &settled_message,
+                        true,
+                        Some(prompt.id()),
+                        None,
+                        Some(failure),
+                    )
+                    .await;
+            }
+        });
+        Ok(true)
     }
 
     async fn redispatch_after_provider_login(
@@ -669,9 +862,225 @@ pub(super) fn provider_label(provider: &str) -> &str {
 fn choice(id: &str, label: &str, style: RuntimeInteractionChoiceStyle) -> RuntimeInteractionChoice {
     RuntimeInteractionChoice::new(id, label, id, Some(style))
 }
+
+fn format_account_display(label: &str, identity_summary: Option<&str>, profile_id: &str) -> String {
+    let base = if label.trim().is_empty() {
+        profile_id.trim()
+    } else {
+        label.trim()
+    };
+    let identity = identity_summary
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case(base));
+    match identity {
+        Some(identity) => format!("{base} ({identity})"),
+        None => base.to_string(),
+    }
+}
+
+fn build_verification_card_message(
+    provider: &str,
+    account_display: &str,
+    machine: &str,
+    verification_url: Option<&str>,
+) -> String {
+    match verification_url {
+        Some(url) => format!(
+            "{provider} account `{account_display}` on {machine} requires verification before continuing.\n\nOpen {url} in your browser to verify this account, then choose Retry — or dismiss this card to switch the agent to another provider or account."
+        ),
+        None => format!(
+            "{provider} account `{account_display}` on {machine} requires verification before continuing.\n\nComplete account verification in your browser (or Provider Accounts), then choose Retry — or dismiss this card to switch the agent to another provider or account."
+        ),
+    }
+}
+
+fn format_verification_settled_message(
+    provider: &str,
+    account_display: &str,
+    machine: &str,
+    verification_url: Option<&str>,
+) -> String {
+    match verification_url {
+        Some(url) => format!(
+            "{provider} account `{account_display}` on {machine} still requires verification ({url}). Complete verification in your browser or switch this agent to another provider/account, then retry."
+        ),
+        None => format!(
+            "{provider} account `{account_display}` on {machine} still requires verification. Complete verification in your browser or switch this agent to another provider/account, then retry."
+        ),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_1184_verification_card_copy_names_account_link_and_switch_option() {
+        let display =
+            format_account_display("Work Google", Some("alice@example.test"), "antigravity-1");
+        assert_eq!(display, "Work Google (alice@example.test)");
+        let with_url = build_verification_card_message(
+            "Antigravity",
+            &display,
+            "MacBook Pro",
+            Some("https://accounts.example.test/verify"),
+        );
+        assert!(with_url.contains("Work Google (alice@example.test)"));
+        assert!(with_url.contains("https://accounts.example.test/verify"));
+        assert!(with_url.contains("switch the agent to another provider or account"));
+
+        let without_url =
+            build_verification_card_message("Antigravity", "default", "MacBook Pro", None);
+        assert!(without_url.contains("default"));
+        assert!(without_url.contains("Provider Accounts"));
+        assert!(without_url.contains("switch the agent to another provider or account"));
+    }
+
+    #[tokio::test]
+    async fn row_1184_antigravity_verification_required_opens_kernel_owned_session_card() {
+        let worktree = crate::test_support::TestWorktree::new("row-1184-verify-card");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.machine_name_for_tests = Some("Staging Mac".into());
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let profile = app
+            .provider_account_profile_registry()
+            .create_managed("local", "antigravity", "Work Google")
+            .unwrap();
+        let _ = app.provider_account_profile_registry().update_observation(
+            "local",
+            "antigravity",
+            &profile.profile_id,
+            crate::account_profile::ProviderAccountAuthState::Authenticated,
+            Some("alice@example.test".into()),
+            None,
+            None,
+            None,
+        );
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(
+                worktree.session_request().with_agent_defaults(
+                    crate::session::SessionAgentDefaults::new("antigravity")
+                        .with_account_profile(&profile.profile_id),
+                ),
+            )
+            .unwrap();
+        let session_id = session.id().to_string();
+        let agent_id = agent.id().to_string();
+        let launch_request = crate::provider::LaunchProviderRequest::new(
+            &session_id,
+            "antigravity",
+            "antigravity",
+            &profile.profile_id,
+            "gemini-2.5-pro",
+        )
+        .with_agent_id(&agent_id)
+        .with_working_directory(worktree.path().to_path_buf());
+        let run = crate::provider::RuntimeProviderRun::new(
+            "run-verify-1184",
+            &launch_request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                process_label: "run-verify-1184".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: Some(worktree.path().to_path_buf()),
+                structured_endpoint: None,
+            },
+        );
+        let prompt = crate::session::PromptQueueItem::new(
+            "prompt-verify-1184",
+            "att-1",
+            &agent_id,
+            "hello",
+            crate::session::PromptStatus::Running,
+        );
+        let prompt_id = prompt.id().to_string();
+        app.prompt_owner_sync_external_active_prompt(&session_id, &agent_id, Some(prompt))
+            .expect("active prompt should be registered");
+        let app = Arc::new(Mutex::new(app));
+        let state = super::provider_launch_owned_state::owned_runtime_state(&app).await;
+        state
+            .owned
+            .provider_store
+            .write()
+            .insert_run_for_test(run.clone());
+
+        let banner = "Verification Required Please verify your account in your browser to continue: https://accounts.example.test/verify";
+        let failure = crate::provider::TurnOutcome::classify("antigravity", banner);
+        let opened = state
+            .try_provider_auth_recovery(&run, banner, failure, Some(&prompt_id))
+            .await
+            .expect("verification recovery should succeed");
+        assert!(
+            opened,
+            "expected verification recovery to open a session card"
+        );
+
+        let interactions = state
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap()
+            .active_interactions()
+            .to_vec();
+        assert_eq!(
+            interactions.len(),
+            1,
+            "expected exactly 1 active session card"
+        );
+        let card = &interactions[0];
+        assert_eq!(card.id(), "provider-auth-recovery:run-verify-1184");
+        assert_eq!(card.agent_id(), Some(agent_id.as_str()));
+        assert_eq!(card.kind(), RuntimeInteractionKind::Choice);
+        assert!(card.provider_login_is_human_only());
+        assert!(
+            card.title()
+                .unwrap_or_default()
+                .contains("Work Google (alice@example.test)"),
+            "card title must name exact account: {:?}",
+            card.title()
+        );
+        assert!(
+            card.message()
+                .contains("https://accounts.example.test/verify"),
+            "card message must include verification URL: {}",
+            card.message()
+        );
+        assert!(
+            card.message()
+                .contains("switch the agent to another provider or account"),
+            "card message must explain how to switch provider/account: {}",
+            card.message()
+        );
+        assert_eq!(card.choices().len(), 2);
+        assert_eq!(card.choices()[0].id(), "retry");
+        assert_eq!(card.choices()[1].id(), "cancel");
+
+        // Dismissing the card resolves the interaction and settles the turn cleanly.
+        state
+            .resolve_runtime_interaction(&session_id, card.id(), "cancel", None)
+            .await
+            .expect("dismissing verification card should succeed");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let active = state
+                    .owned
+                    .session_store
+                    .get_session(&session_id)
+                    .unwrap()
+                    .active_interactions()
+                    .len();
+                if active == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("dismissed verification card should clear promptly");
+    }
 
     #[test]
     fn completion_notices_expose_public_outcomes_without_login_challenges() {

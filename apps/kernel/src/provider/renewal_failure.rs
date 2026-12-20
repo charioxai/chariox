@@ -57,6 +57,36 @@ pub(crate) fn oauth_renewal_evidence(error: &str) -> bool {
                 || error.contains("revoked")))
 }
 
+/// Official provider account-verification refusal (for example Google/Antigravity
+/// "Verification Required / Please verify your account in your browser to continue").
+pub(crate) fn account_verification_required(provider: &str, error: &str) -> bool {
+    if super::provider_descriptor(provider).is_none() {
+        return false;
+    }
+    let lower = error.to_ascii_lowercase();
+    !lower.contains("workspace service")
+        && (lower.contains("verification required") || lower.contains("verify your account"))
+}
+
+/// Extracts the first `https://` (or loopback `http://`) verification link from a provider error.
+pub(crate) fn extract_verification_url(error: &str) -> Option<String> {
+    error.split_whitespace().find_map(|token| {
+        let candidate = token
+            .trim_matches(|ch: char| matches!(ch, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>'))
+            .trim_end_matches(|ch: char| matches!(ch, '.' | ',' | ';' | ':' | '!' | '?'));
+        let lower = candidate.to_ascii_lowercase();
+        if (lower.starts_with("https://")
+            || lower.starts_with("http://127.0.0.1")
+            || lower.starts_with("http://localhost"))
+            && candidate.len() <= 512
+        {
+            Some(candidate.to_string())
+        } else {
+            None
+        }
+    })
+}
+
 pub(crate) fn renewal_failure_reason(error: &str) -> &'static str {
     let error = error.to_ascii_lowercase();
     if error.contains("reused") || error.contains("already used") {
@@ -145,5 +175,35 @@ mod setup_token_tests {
             "claude",
             "API Error: 403 permission_error: model access denied"
         ));
+    }
+
+    #[test]
+    fn row_1184_account_verification_detection_and_url_extraction() {
+        let banner = "Verification Required Please verify your account in your browser to continue: https://accounts.example.test/verify.";
+        assert!(super::account_verification_required("antigravity", banner));
+        assert_eq!(
+            super::extract_verification_url(banner).as_deref(),
+            Some("https://accounts.example.test/verify")
+        );
+        assert!(super::account_verification_required(
+            "antigravity",
+            "Please verify your account before continuing"
+        ));
+        assert!(!super::account_verification_required(
+            "antigravity",
+            "workspace service: Verification Required"
+        ));
+        assert!(!super::account_verification_required(
+            "dev-stub",
+            "Verification Required"
+        ));
+        assert!(!super::account_verification_required(
+            "antigravity",
+            "network timeout"
+        ));
+        assert_eq!(
+            super::extract_verification_url("Verification Required without a link"),
+            None
+        );
     }
 }
