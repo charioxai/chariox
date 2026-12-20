@@ -1753,10 +1753,7 @@ impl KernelRuntimeState {
             });
         }
         for (settlement, prompt) in dispatches.stopped_task_settlements {
-            let state = self.clone();
-            tokio::spawn(async move {
-                state.finish_stopped_agent_task(settlement, &prompt).await;
-            });
+            self.spawn_stopped_task_settlement(settlement, prompt, None);
         }
         for task in dispatches.starting_metaagent_tasks {
             let state = self.clone();

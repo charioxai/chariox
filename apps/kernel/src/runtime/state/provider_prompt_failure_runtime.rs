@@ -316,11 +316,18 @@ impl KernelRuntimeState {
         // cleared `active_prompt`, before any `.await` (such as run retirement) can yield
         // to a concurrent `deliver_agent_inbox` that would otherwise observe an idle agent
         // with a still-`Working` task and orphan the task into a duplicate turn.
+        let mut settlement_guard = None;
         let task_settlement = if !failure.is_error() {
             // A stop the person made (from Health) ends the task as a Stop does.
+            settlement_guard = owned
+                .durable_state_store
+                .agent_turn_task(session_id, &agent_id, active_prompt.id())
+                .ok()
+                .flatten()
+                .and_then(|task| self.hold_task_settlement(&task.task_id));
             owned.settle_stopped_agent_task(session_id, &agent_id, &active_prompt, provider_run_id)
         } else if owned.config_projection.snapshot().room_agent_tools {
-            let settle = || -> Result<Option<(crate::durable_state::agent_lifecycle::AgentTaskExecution, bool)>, DaemonError> {
+            let mut settle = || -> Result<Option<(crate::durable_state::agent_lifecycle::AgentTaskExecution, bool)>, DaemonError> {
                 let prepared = crate::app::KernelPreparedPromptSubmission {
                     session_id: session_id.into(),
                     prompt: active_prompt.clone(),
@@ -361,6 +368,7 @@ impl KernelRuntimeState {
                     };
                     return Ok(Some((settled, correction)));
                 }
+                settlement_guard = self.hold_task_settlement(&task.task_id);
                 crate::durable_state::agent_lifecycle::end_failed_turn(
                     &owned.durable_state_store,
                     &task,
@@ -419,6 +427,7 @@ impl KernelRuntimeState {
             Some(&failure),
         ))
         .await?;
+        drop(settlement_guard);
         // Recorded before any queued prompt or substitute is started, so the
         // agent's next turn carries the note (skip when an accepted yield settled cleanly).
         if failure.is_error() && !settled_to_waiting {

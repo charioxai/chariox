@@ -9,6 +9,11 @@ const PUBLISH_WORK: &str = "publish:";
 /// The key of telling a finished task's parent, before its task id: held by the one path that
 /// tells it, so a telling resumed from its claim never runs beside the telling it resumes.
 const TELL_PARENT: &str = "tell-parent:";
+/// The key of an active cancellation/failure settlement, before its task id: held from before
+/// committing `Cancelled` until settlement finishes (arming usage-limit stops, moving decisions
+/// up, retracting interactions, cancelling owned resources, and publishing with the real failure),
+/// so the finished-task publisher never races ahead with an unsettled state.
+const SETTLING_TASK: &str = "settling-task:";
 
 impl KernelRuntimeState {
     /// Row 816: a finished task publishes the moment its last wait ends, not on a later sweep.
@@ -97,9 +102,10 @@ impl KernelRuntimeState {
         }
     }
 
-    /// Whether a finished or cancelled task can publish now: not yet published, nothing the task
-    /// started still running, and (for Done tasks) its agent between turns. A Cancelled task does
-    /// not wait for unrelated later turns once its own prompt and resources have settled.
+    /// Whether a finished or cancelled task can publish now: not yet published, not still in its
+    /// cancellation/failure settlement, nothing the task started still running, and (for Done
+    /// tasks) its agent between turns. A settled Cancelled task does not wait for unrelated later
+    /// turns once its own settlement and resources have finished.
     fn finished_task_ready(
         &self,
         task: &AgentTaskExecution,
@@ -113,12 +119,28 @@ impl KernelRuntimeState {
                 .active_prompt_for_agent(session, &task.agent_id)
                 .is_none();
         Ok(eligible_state
+            && !self.task_is_settling(&task.task_id)
             && !self
                 .owned
                 .durable_state_store
                 .agent_task_terminal_recorded(task)?
             && between_turns_if_done
             && !self.owned.agent_task_resources_unsettled(task)?)
+    }
+
+    /// Holds the finished-task publisher off `task_id` while its settlement runs. When dropped,
+    /// wakes the publisher so any task left unpublished after settlement is picked up promptly.
+    pub(super) fn hold_task_settlement(&self, task_id: &str) -> Option<TaskSettlementGuard> {
+        let hold = self.task_work.hold(&format!("{SETTLING_TASK}{task_id}"))?;
+        Some(TaskSettlementGuard {
+            hold: Some(hold),
+            store: self.owned.durable_state_store.clone(),
+        })
+    }
+
+    fn task_is_settling(&self, task_id: &str) -> bool {
+        self.task_work
+            .is_held(&format!("{SETTLING_TASK}{task_id}"))
     }
 
     /// Publishes a finished task that has not published yet, with the answer from its own
@@ -362,6 +384,20 @@ impl Drop for Telling {
         if !self.ended {
             self.store.reread_finished_tasks();
         }
+    }
+}
+
+/// Keeps the finished-task publisher from racing a task's in-flight cancellation/failure
+/// settlement. Dropping the guard releases the hold and wakes the publisher.
+pub(super) struct TaskSettlementGuard {
+    hold: Option<super::task_work_flight::TaskWorkClaim>,
+    store: crate::durable_state::DurableKernelStateStore,
+}
+
+impl Drop for TaskSettlementGuard {
+    fn drop(&mut self) {
+        drop(self.hold.take());
+        self.store.reread_finished_tasks();
     }
 }
 
