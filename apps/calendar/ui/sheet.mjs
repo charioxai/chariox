@@ -34,6 +34,7 @@ el('calendar').onchange = options;
 el('repeat').onchange = options;
 
 export function eventSheet(invoke, refresh) {
+  const original = {};
   let editing,
     saving = false;
   async function submit(action, fields = {}) {
@@ -69,6 +70,7 @@ export function eventSheet(invoke, refresh) {
       ['start', event?.startMs ?? +start],
       ['end', event?.endMs ?? +start + 3600000],
     ]) {
+      original[id] = ms;
       el(id).value = event?.allDay ? new Date(ms).toISOString().slice(0, 10) : wall(ms, zone);
     }
     for (const field of ['title', 'location', 'notes', 'url', 'repeat'])
@@ -146,7 +148,7 @@ export function eventSheet(invoke, refresh) {
     if (!el('form').reportValidity()) return;
     const allDay = el('allDay').checked;
     const timeZone = el('zone').value;
-    const read = (id) => (allDay ? Date.parse(el(id).value) : instant(el(id).value, timeZone));
+    const read = (id) => (allDay ? Date.parse(el(id).value) : instant(el(id).value, timeZone, original[id]));
     const calendarId = el('calendar').value;
     try {
       const startMs = read('start');

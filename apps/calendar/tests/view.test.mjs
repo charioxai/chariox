@@ -270,3 +270,79 @@ test('all-day dates stay on the selected day east and west of UTC', { skip: !sta
     await page.close();
   }
 });
+
+test(
+  'Day and Week skip the missing hour and preserve the second occurrence on edit',
+  { skip: !stage },
+  async (t) => {
+    const browser = await chromium.launch({
+      executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+      args: ['--no-sandbox'],
+    });
+    t.after(() => browser.close());
+    const html = readFileSync(stage + '/ui/index.html', 'utf8');
+    const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+    for (const date of ['2026-03-08', '2026-11-01']) {
+      const fall = date.endsWith('11-01');
+      const page = await browser.newPage({
+        timezoneId: 'America/New_York',
+        locale: 'en-US',
+        viewport: { width: 360, height: 760 },
+      });
+      page.setDefaultTimeout(2500);
+      await page.clock.setFixedTime(new Date(date + 'T12:00Z'));
+      const app = createCalendar({
+        file: ':memory:',
+        schedule: { set() {}, cancel() {} },
+        notifications: { clear() {}, raise() {} },
+      });
+      t.after(() => app.lifecycle.shutdown());
+      await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+      await page.setContent('<div id="' + source.rootId + '"></div>');
+      await page.addStyleTag({ content: source.style });
+      await page.evaluate(() => {
+        window.chariox = { call: window.invoke };
+      });
+      await page.addScriptTag({ content: source.script });
+      await page.locator('.date[aria-current]').click();
+      for (const mode of ['day', 'week']) {
+        if (mode === 'week') await page.click('[data-mode=week]');
+        const column = page.locator('#grid.' + mode + ' .slots').last();
+        await column.waitFor();
+        assert.equal(await column.locator('.slot:enabled').count(), fall ? 25 : 23);
+        if (fall) {
+          const repeated = column.locator('.slot[aria-label*="01:00"]');
+          assert.equal(await repeated.count(), 2);
+          assert.notEqual(
+            await repeated.first().getAttribute('aria-label'),
+            await repeated.last().getAttribute('aria-label'),
+          );
+          await repeated.last().click();
+          assert.equal(await page.inputValue('#start'), date + 'T01:00');
+          assert.equal(await page.inputValue('#end'), date + 'T02:00');
+          if (mode === 'day') await page.click('#cancel');
+        } else {
+          assert.equal(await column.locator('.slot:enabled[aria-label*="02:00"]').count(), 0);
+        }
+      }
+      if (fall) {
+        await page.fill('#title', 'Late hour');
+        await page.fill('#start', date + 'T01:15');
+        await page.click('#save');
+        await page.click('#grid .event');
+        await page.click('#edit');
+        await page.fill('#title', 'Updated');
+        await page.click('#save');
+        await page.locator('#editor').waitFor({ state: 'hidden' });
+        const [saved] = app.tools.calendar_events({
+          startMs: Date.parse(date + 'T00:00Z'),
+          endMs: Date.parse(date + 'T12:00Z'),
+        }).events;
+        assert.equal(saved.title, 'Updated');
+        assert.equal(saved.startMs, Date.parse(date + 'T01:15-05:00'));
+        assert.equal(saved.endMs, Date.parse(date + 'T02:00-05:00'));
+      }
+      await page.close();
+    }
+  },
+);

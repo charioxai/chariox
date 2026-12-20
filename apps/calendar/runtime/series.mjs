@@ -23,7 +23,7 @@ export function occurrences(event) {
     const date = next.toString().slice(0, 16);
     if (date.slice(0, 10) > event.until) break;
     if (series.length >= 1000) throw Error('Choose an earlier end date for this series.');
-    const startMs = instant(date, zone);
+    const startMs = series.length ? instant(date, zone) : event.startMs;
     series.push({
       ...event,
       seriesId: event.id,

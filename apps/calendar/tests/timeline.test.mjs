@@ -29,3 +29,28 @@ test('overnight appointments are clipped to civil-day edges', () => {
     ],
   );
 });
+
+test('fall-back overlaps use elapsed minutes and spring-forward leaves no phantom hour', (t) => {
+  const prior = process.env.TZ;
+  process.env.TZ = 'America/New_York';
+  t.after(() => {
+    if (prior === undefined) delete process.env.TZ;
+    else process.env.TZ = prior;
+  });
+  const entry = (start, end) => ({ startMs: Date.parse(start), endMs: Date.parse(end) });
+  const fall = positions(new Date(2026, 10, 1), [
+    entry('2026-11-01T01:45-04:00', '2026-11-01T01:15-05:00'),
+    entry('2026-11-01T01:05-05:00', '2026-11-01T01:35-05:00'),
+  ]);
+  assert.deepEqual(
+    fall.map(({ start, end, columns }) => [start, end, columns]),
+    [
+      [105, 135, 2],
+      [125, 155, 2],
+    ],
+  );
+  const [spring] = positions(new Date(2026, 2, 8), [
+    entry('2026-03-08T01:45-05:00', '2026-03-08T03:15-04:00'),
+  ]);
+  assert.deepEqual([spring.start, spring.end], [105, 135]);
+});

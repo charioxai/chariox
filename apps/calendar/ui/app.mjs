@@ -49,9 +49,11 @@ function move(step) {
   last.setDate(Math.min(selected.getDate(), last.getDate()));
   openDate(last);
 }
-function add(hour, date = selected) {
-  const start = day(date);
-  start.setHours(hour ?? (same(date, new Date()) ? Math.min(new Date().getHours() + 1, 23) : 9));
+function add(start) {
+  if (!start) {
+    start = day(selected);
+    start.setHours(same(selected, new Date()) ? Math.min(new Date().getHours() + 1, 23) : 9);
+  }
   sheet.editor(start, visible().some((c) => !c.readOnly) ? visible() : calendars);
 }
 function eventRow(entry) {

@@ -312,7 +312,7 @@ form label > * {
 .hours {
   overflow-y: auto;
   position: relative;
-  grid-template-rows: calc(24 * var(--hour));
+  grid-template-rows: calc(var(--hour-count) * var(--hour));
 }
 .all-day {
   max-height: 25%;
@@ -332,6 +332,13 @@ form label > * {
 .slots {
   position: relative;
   border-left: 1px solid var(--chariox-line);
+}
+.axis small {
+  display: block;
+}
+.gap {
+  height: var(--hour);
+  background: var(--chariox-panel);
 }
 .slot,
 .axis > div {

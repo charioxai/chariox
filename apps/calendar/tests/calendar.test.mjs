@@ -271,3 +271,19 @@ test('calendar visibility survives restart and sync without changing availabilit
     ['local'],
   );
 });
+
+test('first occurrence of a repeating meeting retains its chosen fall-back offset', async (t) => {
+  const { tools } = open(t);
+  const startMs = Date.parse('2026-11-01T01:15-05:00');
+  const endMs = startMs + 1800000;
+  await tools.calendar_create({
+    ...input,
+    startMs,
+    endMs,
+    timeZone: 'America/New_York',
+    repeat: 'WEEKLY',
+    until: '2026-11-08',
+  });
+  const span = { startMs: startMs - 3600000, endMs };
+  assert.equal(tools.calendar_events(span).events[0].startMs, startMs);
+});

@@ -1,12 +1,13 @@
-const minutes = (date) => date.getHours() * 60 + date.getMinutes();
+const minute = 60000;
+const nextDay = (day) => new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
 
-// The axis is local wall time, even on a day when clocks change.
+// Count real elapsed minutes so the two occurrences of 01:15 are distinct.
 export function positions(day, entries) {
-  const tomorrow = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
+  const tomorrow = nextDay(day);
   const items = entries
     .map((event) => {
-      const start = event.startMs <= +day ? 0 : minutes(new Date(event.startMs));
-      const end = event.endMs >= +tomorrow ? 1440 : minutes(new Date(event.endMs));
+      const start = Math.max(0, (event.startMs - day) / minute);
+      const end = (Math.min(+tomorrow, event.endMs) - day) / minute;
       return { event, start, end: Math.max(start + 1, end) };
     })
     .sort((a, b) => a.start - b.start);
@@ -29,36 +30,89 @@ export function positions(day, entries) {
   return items;
 }
 
+// A week shares wall-clock rows. Leave gaps on days without that hour.
+function dayHours(day) {
+  const hours = new Map();
+  const end = +nextDay(day);
+  for (let ms = +day; ms < end; ) {
+    const date = new Date(ms);
+    const key = date.getHours() * 2;
+    const until = Math.min(end, ms + (60 - date.getMinutes()) * minute);
+    hours.set(hours.has(key) ? key + 1 : key, {
+      date,
+      start: (ms - day) / minute,
+      end: (until - day) / minute,
+      label: date.toTimeString().slice(0, 5),
+    });
+    ms = until;
+  }
+  return hours;
+}
+
+// Split across an unavailable row instead of stretching through a clock change.
+function segments(keys, hours, start, end) {
+  const spans = [];
+  for (const [index, key] of keys.entries()) {
+    const hour = hours.get(key);
+    if (!hour || start >= hour.end || end <= hour.start) continue;
+    const top = index * 60 + hour.date.getMinutes() + Math.max(0, start - hour.start);
+    const bottom = top + Math.min(end, hour.end) - Math.max(start, hour.start);
+    if (spans.at(-1)?.bottom === top) spans.at(-1).bottom = bottom;
+    else spans.push({ top, bottom });
+  }
+  return spans;
+}
+
+const zoneLabel = new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' });
+function zone(date) {
+  return zoneLabel.formatToParts(date).find((part) => part.type === 'timeZoneName').value;
+}
+
 export function timeline(grid, days, { element, dateLabel, eventRow, add }) {
   const allDay = element('div', '', 'all-day');
   const hours = element('div', '', 'hours');
   const axis = element('div', '', 'axis');
-  const labels = Array.from({ length: 24 }, (_, h) => String(h).padStart(2, '0') + ':00');
-  for (const label of labels) axis.append(element('div', label));
+  const columns = days.map((day) => ({ ...day, hours: dayHours(day.date) }));
+  const keys = [...new Set(columns.flatMap((column) => [...column.hours.keys()]))].sort((a, b) => a - b);
+  hours.style.setProperty('--hour-count', String(keys.length));
+  for (const key of keys) {
+    const repeated = columns.find((col) => col.hours.has(key | 1));
+    const col = repeated ?? columns.find((col) => col.hours.has(key));
+    const hour = col.hours.get(key);
+    const label = element('div', hour.label);
+    if (repeated) label.append(element('small', zone(hour.date)));
+    axis.append(label);
+  }
   hours.append(axis);
   allDay.append(element('small', 'All day'));
-  for (const { date, entries } of days) {
+  for (const { date, entries, hours: plan } of columns) {
     const banner = element('div', '');
     for (const entry of entries.filter((e) => e.allDay)) banner.append(eventRow(entry));
     allDay.append(banner);
     const slots = element('div', '', 'slots');
     const dayLabel = dateLabel(date);
-    for (const [hour, label] of labels.entries()) {
-      const slot = element('button', '', 'slot');
-      slot.setAttribute('aria-label', 'New event · ' + dayLabel + ' · ' + label);
-      slot.onclick = () => add(hour, date);
+    for (const key of keys) {
+      const hour = plan.get(key);
+      const slot = element(hour ? 'button' : 'div', '', hour ? 'slot' : 'gap');
+      if (hour) {
+        const suffix = plan.has(key | 1) ? ' ' + zone(hour.date) : '';
+        slot.setAttribute('aria-label', 'New event · ' + dayLabel + ' · ' + hour.label + suffix);
+        slot.onclick = () => add(hour.date);
+      }
       slots.append(slot);
     }
     for (const { event, start, end, column, columns } of positions(
       date,
       entries.filter((e) => !e.allDay),
     )) {
-      const row = eventRow(event);
-      row.style.top = (start / 1440) * 100 + '%';
-      row.style.height = ((end - start) / 1440) * 100 + '%';
-      row.style.left = (column / columns) * 100 + '%';
-      row.style.width = 100 / columns + '%';
-      slots.append(row);
+      for (const { top, bottom } of segments(keys, plan, start, end)) {
+        const row = eventRow(event);
+        row.style.top = (top / (keys.length * 60)) * 100 + '%';
+        row.style.height = ((bottom - top) / (keys.length * 60)) * 100 + '%';
+        row.style.left = (column / columns) * 100 + '%';
+        row.style.width = 100 / columns + '%';
+        slots.append(row);
+      }
     }
     hours.append(slots);
   }
