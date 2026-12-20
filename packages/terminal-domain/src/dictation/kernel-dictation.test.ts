@@ -167,3 +167,39 @@ test("the speech request leaves time for both kernel Vault prompts before transc
   assert.equal(await calls.transcribe(new Uint8Array(16_000), { sessionId: "r", agentId: "a" }), "after unlocking")
   assert.ok(timeout >= 2 * 60_000 + 120_000, "two 60-second unlock prompts must not consume the speech request's 120-second budget")
 })
+
+test("row 1430: status and append_audio pass bounded timeouts, replace reconnecting links, and drop links after unreachable failure", async () => {
+  const timeouts: Record<string, number | undefined> = {}
+  const calls = dictationCalls(async (request, options) => {
+    const op = (request.Dictation as { command: { op: string } }).command.op
+    timeouts[op] = options?.timeoutMs
+    if (op === "status") return statusReply({ state: "ready" })
+    if (op === "append_audio") return { Dictation: { result: { event: "audio_accepted" } } }
+    return { Dictation: { result: { event: "transcript", text: "ok" } } }
+  })
+  await calls.status()
+  await calls.transcribe(new Uint8Array(3200))
+  assert.ok(typeof timeouts.status === "number" && timeouts.status > 0 && timeouts.status <= 15_000, `status must use bounded timeout, got ${timeouts.status}`)
+  assert.ok(typeof timeouts.append_audio === "number" && timeouts.append_audio > 0 && timeouts.append_audio <= 30_000, `append_audio must use bounded timeout, got ${timeouts.append_audio}`)
+
+  // Reconnecting link must be replaced instead of reused when starting dictation.
+  let opens = 0
+  const link1 = dictationLink(() => statusReply({ state: "ready" }))
+  const link2 = dictationLink(() => { throw new Error("relay socket disconnected") })
+  const link3 = dictationLink(() => statusReply({ state: "ready" }))
+  const links = [link1, link2, link3]
+  const dictation = startKernelDictation(() => links[opens++]!.link)
+  await dictation.status(kernel)
+  assert.equal(opens, 1)
+
+  link1.link.status = () => ({ state: "reconnecting", reason: "relay dropped" })
+  await assert.rejects(dictation.status(kernel), (error: DictationServiceError) => error.failure === "kernelUnreachable")
+  assert.equal(opens, 2, "reconnecting cached link must be replaced")
+  assert.equal(link1.closed(), true, "replaced reconnecting link must be closed")
+
+  // After link2 failed with kernelUnreachable, link2 must be dropped so the next tap opens link3.
+  const recovered = await dictation.status(kernel)
+  assert.equal(recovered.model.state, "ready")
+  assert.equal(opens, 3, "link that failed with kernelUnreachable must be dropped for next attempt")
+  assert.equal(link2.closed(), true)
+})

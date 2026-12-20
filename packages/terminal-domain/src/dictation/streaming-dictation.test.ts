@@ -346,3 +346,49 @@ test("row 1397 r2: stopPartials prevents large post-Stop tail pushPcm from launc
   assert.equal(await session.finish(), "final words")
   assert.deepEqual(ops, ["append_audio", "transcribe_partial", "append_audio", "transcribe"])
 })
+
+test("row 1430: streaming dictation bounds append_audio/partial timeouts, maps transport failures to kernelUnreachable, and replaces reconnecting links", async () => {
+  const { dictationLink } = await import("./fake-link.test-support.js")
+  const { startKernelStreamingDictation } = await import("./streaming-dictation.js")
+  const seenTimeouts: Record<string, number | undefined> = {}
+  const session = createStreamingDictationSession(
+    async (request, options) => {
+      const cmd = (request as { Dictation: { command: { op: string } } }).Dictation.command
+      seenTimeouts[cmd.op] = options?.timeoutMs
+      if (cmd.op === "append_audio") return { Dictation: { result: { event: "audio_accepted" } } }
+      if (cmd.op === "transcribe_partial") return { Dictation: { result: { event: "partial_transcript", text: "hi", stable_prefix: "", language: "en", processed_bytes: 16_000 } } }
+      throw new Error("relay socket closed before response")
+    },
+    { enablePartials: true },
+  )
+  await session.pushPcm(new Uint8Array(16_000))
+  assert.ok(typeof seenTimeouts.append_audio === "number" && seenTimeouts.append_audio > 0 && seenTimeouts.append_audio <= 30_000, `append_audio timeout must be bounded, got ${seenTimeouts.append_audio}`)
+  assert.ok(typeof seenTimeouts.transcribe_partial === "number" && seenTimeouts.transcribe_partial > 0 && seenTimeouts.transcribe_partial <= 30_000, `transcribe_partial timeout must be bounded, got ${seenTimeouts.transcribe_partial}`)
+  await assert.rejects(
+    () => session.finish(),
+    error => error instanceof DictationServiceError && error.failure === "kernelUnreachable",
+  )
+
+  let opens = 0
+  const k = "kernel-phone" as import("../platform/kernel-link.js").KernelId
+  const l1 = dictationLink(() => ({ Dictation: { result: { event: "audio_accepted" } } }))
+  const l2 = dictationLink(() => { throw new Error("relay socket disconnected") })
+  const l3 = dictationLink(cmd => cmd.op === "transcribe" ? { Dictation: { result: { event: "transcript", text: "recovered" } } } : { Dictation: { result: { event: "audio_accepted" } } })
+  const links = [l1, l2, l3]
+  const streaming = startKernelStreamingDictation(() => links[opens++]!.link)
+  const s1 = streaming.openSession(k, { enablePartials: false })
+  await s1.pushPcm(new Uint8Array(3200))
+  assert.equal(opens, 1)
+
+  l1.link.status = () => ({ state: "reconnecting", reason: "network changed" })
+  const s2 = streaming.openSession(k, { enablePartials: false })
+  await assert.rejects(() => s2.pushPcm(new Uint8Array(3200)), error => error instanceof DictationServiceError && error.failure === "kernelUnreachable")
+  assert.equal(opens, 2, "reconnecting cached streaming link must be replaced")
+  assert.equal(l1.closed(), true)
+
+  const s3 = streaming.openSession(k, { enablePartials: false })
+  await s3.pushPcm(new Uint8Array(3200))
+  assert.equal(await s3.finish(), "recovered")
+  assert.equal(opens, 3, "unreachable streaming link must be dropped for next session")
+  assert.equal(l2.closed(), true)
+})

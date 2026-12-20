@@ -4,7 +4,7 @@ import { kernelRetryPolicy } from "../navigator/kernel-retry-policy.js"
 import { applyDirectory, applyLinkStatus, noKernels } from "../navigator/kernels-store.js"
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { KernelEventRecord, KernelLink, KernelRequest, KernelSendOptions } from "../platform/kernel-link.js"
+import { KernelRefusal, type KernelEventRecord, type KernelLink, type KernelRequest, type KernelSendOptions } from "../platform/kernel-link.js"
 import { FakeLink, kernelId, entry } from "../navigator/test-support.js"
 import { shareKernelLinks } from "../platform/shared-kernel-links.js"
 import { startRoomSession } from "./room-session.js"
@@ -3360,4 +3360,112 @@ test("row 1290 mid-turn steer keeps receiving subsequent tool steps and messages
   assert.match(String((h.room.state.get().transcripts.a1?.blobs["history:13:13"]?.entries?.[0] as { entry?: { text?: string } })?.entry?.text ?? ""), /"status":"completed"/, "post-steer tool step completion appears live")
   assert.equal((h.room.state.get().transcripts.a1?.turns.at(-1)?.summary as { entry?: { text?: string } } | undefined)?.entry?.text, "Logs are all green.", "post-steer message appears live without reload")
   await h.room.close()
+})
+
+test("row 1428: room-session drops a reaped attachment when watchSession rejects with attachment_not_found and re-attaches cleanly", async () => {
+  const link = new FakeLink(kernelId("k1"))
+  link.statusValue = { state: "ready", protocol: 1041 }
+  let attachCount = 0
+  const watchedAttachments: string[] = []
+  link.answer = request => {
+    if ("AttachSessionView" in request) {
+      attachCount += 1
+      return { SessionViewAttached: { attachment: { id: `att-${attachCount}`, session_id: "r1" }, state: state(), history: outline() } }
+    }
+    if ("GetSessionState" in request) return state()
+    if ("GetSessionHistoryOutline" in request) return outline()
+    return {}
+  }
+  const origWatch = link.watchSession.bind(link)
+  link.watchSession = async (roomId: string, attachmentId: string) => {
+    watchedAttachments.push(attachmentId)
+    if (attachmentId === "att-1") {
+      throw Object.assign(new KernelRefusal("attachment `att-1` was not found"), { code: "attachment_not_found", retryable: false })
+    }
+    await origWatch(roomId, attachmentId)
+  }
+  const scheduled: Array<{ run: () => void; delayMs: number }> = []
+  const room = startRoomSession({
+    kernelId: link.kernelId,
+    roomId: "r1",
+    openKernelLink: () => link,
+    acknowledge: async () => ({ acknowledged: true }),
+    schedule: (run, delayMs) => {
+      const item = { run, delayMs }
+      scheduled.push(item)
+      return () => {
+        const idx = scheduled.indexOf(item)
+        if (idx >= 0) scheduled.splice(idx, 1)
+      }
+    },
+  })
+  await settle()
+  // Flush any zero-delay recovery micro-timer.
+  while (scheduled.length > 0 && scheduled[0]!.delayMs === 0) {
+    scheduled.shift()!.run()
+    await settle()
+  }
+  assert.equal(attachCount, 2, "must re-attach with a fresh attachment after attachment_not_found")
+  assert.deepEqual(watchedAttachments, ["att-1", "att-2"], "must never retry watchSession on the dead attachment id")
+  assert.equal(room.attachment(), "att-2")
+  assert.equal(room.state.get().phase, "ready")
+  await room.close()
+})
+
+test("row 1428: consecutive attachment_not_found watch failures still invalidate the dead id and back off cleanly", async () => {
+  const link = new FakeLink(kernelId("k1"))
+  link.statusValue = { state: "ready", protocol: 1041 }
+  let attachCount = 0
+  const watchedAttachments: string[] = []
+  link.answer = request => {
+    if ("AttachSessionView" in request) {
+      attachCount += 1
+      return { SessionViewAttached: { attachment: { id: `att-${attachCount}`, session_id: "r1" }, state: state(), history: outline() } }
+    }
+    if ("GetSessionState" in request) return state()
+    if ("GetSessionHistoryOutline" in request) return outline()
+    return {}
+  }
+  const origWatch = link.watchSession.bind(link)
+  link.watchSession = async (roomId: string, attachmentId: string) => {
+    watchedAttachments.push(attachmentId)
+    if (attachmentId === "att-1" || attachmentId === "att-2") {
+      throw Object.assign(new KernelRefusal(`attachment \`${attachmentId}\` was not found`), { code: "attachment_not_found", retryable: false })
+    }
+    await origWatch(roomId, attachmentId)
+  }
+  const scheduled: Array<{ run: () => void; delayMs: number }> = []
+  let clock = 1_000
+  const room = startRoomSession({
+    kernelId: link.kernelId,
+    roomId: "r1",
+    openKernelLink: () => link,
+    acknowledge: async () => ({ acknowledged: true }),
+    now: () => clock,
+    schedule: (run, delayMs) => {
+      const item = { run, delayMs }
+      scheduled.push(item)
+      return () => {
+        const idx = scheduled.indexOf(item)
+        if (idx >= 0) scheduled.splice(idx, 1)
+      }
+    },
+  })
+  await settle()
+  while (scheduled.length > 0 && scheduled[0]!.delayMs === 0) {
+    scheduled.shift()!.run()
+    await settle()
+  }
+  // Second failure must NOT tight-loop; it backs off and still cleared att-2.
+  assert.deepEqual(watchedAttachments, ["att-1", "att-2"], "each attempt gets a fresh attachment id")
+  assert.equal(scheduled.length, 1, "consecutive stale failure backs off on a timer")
+  assert.ok(scheduled[0]!.delayMs >= 2_000, "backoff delay is bounded")
+  clock += scheduled[0]!.delayMs
+  scheduled.shift()!.run()
+  await settle()
+  assert.equal(attachCount, 3, "backed-off retry creates att-3 instead of retrying dead att-2")
+  assert.deepEqual(watchedAttachments, ["att-1", "att-2", "att-3"])
+  assert.equal(room.attachment(), "att-3")
+  assert.equal(room.state.get().phase, "ready")
+  await room.close()
 })

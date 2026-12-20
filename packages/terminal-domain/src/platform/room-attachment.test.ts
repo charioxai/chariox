@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { FakeLink, kernelId, manualTimers, settle } from "../navigator/test-support.js"
 import { holdRoomAttachment } from "./room-attachment.js"
-import type { KernelEventRecord } from "./kernel-link.js"
+import { KernelRefusal, type KernelEventRecord } from "./kernel-link.js"
 
 for (const message of ["target daemon is not connected to relay", "Reconnecting to the machine…", "invalid attachment response"]) {
   test(`a Room attachment retries and logs only an unexpected failure: ${message}`, async t => {
@@ -74,5 +74,33 @@ test("a Room attachment the kernel refused for good is made again while the cont
   assert.equal(held.attachmentId, "a2", "a definitive rejection makes a replacement")
   assert.equal(watched, 2)
   assert.deepEqual([...link.subscriptions], ["a2"], "the replacement is the watched one")
+  await held.release()
+})
+
+test("row 1428: holdRoomAttachment re-attaches when watchSession rejects with attachment_not_found instead of giving up", async () => {
+  const link = new FakeLink(kernelId("k"))
+  link.statusValue = { state: "ready", protocol: 1041 }
+  const timers = manualTimers()
+  let made = 0
+  const watchedIds: string[] = []
+  link.answer = request => "AttachToSession" in request ? { SessionAttached: { attachment: { id: `a${++made}` } } } : {}
+  const origWatch = link.watchSession.bind(link)
+  link.watchSession = async (roomId: string, attachmentId: string) => {
+    watchedIds.push(attachmentId)
+    if (attachmentId === "a1") {
+      throw Object.assign(new KernelRefusal("attachment `a1` was not found"), { code: "attachment_not_found", retryable: false })
+    }
+    await origWatch(roomId, attachmentId)
+  }
+  let watched = 0
+  const held = holdRoomAttachment(link, "r", { client: "page-terminal", terminalOutput: true, timers: { after: timers.schedule }, watched: () => { watched++ } })
+  await settle()
+  assert.equal(held.attachmentId, null, "stale attachment is cleared after attachment_not_found")
+  assert.ok(timers.delays().length === 1, "re-attach must be scheduled instead of abandoned as a permanent refusal")
+  timers.fire()
+  await settle()
+  assert.equal(held.attachmentId, "a2")
+  assert.equal(watched, 1)
+  assert.deepEqual(watchedIds, ["a1", "a2"])
   await held.release()
 })

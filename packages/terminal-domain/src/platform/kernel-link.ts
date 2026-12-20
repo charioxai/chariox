@@ -69,6 +69,17 @@ export interface KernelLink {
 }
 
 const attachmentNotFound = "attachment_not_found"
+const attachmentGoneCodes = new Set([attachmentNotFound, "attachment_not_in_session"])
+
+/** True when the kernel rejected an operation because its attachment no longer exists on that Room: attach again instead of retrying the dead id. */
+export function isAttachmentGoneError(error: unknown): boolean {
+  if (error && typeof error === "object" && "code" in error) {
+    const code = (error as { readonly code?: unknown }).code
+    if (typeof code === "string" && attachmentGoneCodes.has(code)) return true
+  }
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : ""
+  return /\bcode=(?:attachment_not_found|attachment_not_in_session)\b/i.test(message)
+}
 
 /** Ends an attachment. The kernel answers `attachment_not_found` when it already dropped it (its link was replaced): the attachment is ended as asked, an expected answer and never a failure. */
 export async function detachFromSession(link: KernelLink, attachmentId: string, options: Pick<KernelSendOptions, "timeoutMs"> = {}): Promise<void> {

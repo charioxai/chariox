@@ -4,6 +4,9 @@ import { DictationServiceError, type DictationServiceFailure } from "./dictation
 import type { DictationCalls, DictationStatus } from "./kernel-dictation.js"
 
 const chunkBytes = 256 * 1024
+// Bounded timeouts so a stalled or offline relay never hangs mic startup for 10 minutes (row 1430).
+const statusTimeoutMs = 8_000
+const appendTimeoutMs = 15_000
 // The kernel can ask for a passphrase and a lease (60 seconds each) before transcribing.
 const transcribeTimeoutMs = 120_000 + 2 * 60_000
 let recordings = 0
@@ -23,7 +26,7 @@ const errorCode = (error: unknown): string | null => {
   return /code=([a-z_]+)/.exec(error instanceof Error ? error.message : "")?.[1] ?? null
 }
 
-function failureOf(error: unknown): DictationServiceError {
+export function dictationFailureOf(error: unknown): DictationServiceError {
   if (error instanceof DictationServiceError) return error
   const message = error instanceof Error ? error.message : String(error)
   const code = errorCode(error)
@@ -36,6 +39,8 @@ function failureOf(error: unknown): DictationServiceError {
   if (/unknown variant|Dictation/i.test(message) && !/timed out|unreachable/i.test(message)) return new DictationServiceError("kernelOutdated", message)
   return new DictationServiceError("kernelUnreachable", message)
 }
+
+const failureOf = dictationFailureOf
 
 function statusOf(reply: unknown): DictationStatus {
   const result = (reply as { Dictation?: { result?: { event?: string; status?: Record<string, unknown> } } }).Dictation?.result
@@ -73,9 +78,9 @@ export function dictationCalls(send: Send): DictationCalls {
     try { return await send({ Dictation: { command: body } }, timeoutMs ? { timeoutMs } : undefined) } catch (error) { throw failureOf(error) }
   }
   return {
-    status: async () => statusOf(await command({ op: "status" })),
+    status: async () => statusOf(await command({ op: "status" }, statusTimeoutMs)),
     downloadModel: async () => statusOf(await command({ op: "download_model" })),
-    setService: async service => statusOf(await command(service === null ? { op: "clear_service" } : { op: "set_service", service })),
+    setService: async service => statusOf(await command(service === null ? { op: "clear_service" } : { op: "set_service", service }, statusTimeoutMs)),
     async saveKey(vaultKey, value) {
       if (!vaultKey) throw new DictationServiceError("noKey", "Choose a speech service before saving its API key.")
       try {
@@ -93,7 +98,7 @@ export function dictationCalls(send: Send): DictationCalls {
     async transcribe(pcm, context) {
       const uploadId = `dictation-${Date.now().toString(36)}-${++recordings}`
       for (let offset = 0; offset < pcm.length; offset += chunkBytes) {
-        await command({ op: "append_audio", upload_id: uploadId, offset, pcm_base64: base64(pcm.subarray(offset, offset + chunkBytes)) })
+        await command({ op: "append_audio", upload_id: uploadId, offset, pcm_base64: base64(pcm.subarray(offset, offset + chunkBytes)) }, appendTimeoutMs)
       }
       const reply = await command({ op: "transcribe", upload_id: uploadId, ...(context ? { context: { session_id: context.sessionId, agent_id: context.agentId } } : {}) }, transcribeTimeoutMs) as { Dictation?: { result?: { event?: string; text?: string } } }
       const result = reply.Dictation?.result

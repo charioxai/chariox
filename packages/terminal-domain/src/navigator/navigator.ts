@@ -490,7 +490,14 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       if (worktree.kind === "create") connections.get(agent.kernelId)?.launch.worktreesChanged()
     },
   }
-  const dictation = startKernelDictation(openKernelLink)
+  const dictation = startKernelDictation(kernelId => {
+    const state = observedLinks.get(kernelId)?.state
+    if (state === "reconnecting" || state === "unreachable") {
+      if (kernels.get().byId[kernelId]) navigator.reconnectKernel(kernelId)
+      else openKernelLink.retire(kernelId)
+    }
+    return openKernelLink(kernelId)
+  })
   const connections = new Map<KernelId, KernelConnection>()
   const sendUserConfig = (kernelId: KernelId, request: KernelRequest) => {
     const connection = connections.get(kernelId)
