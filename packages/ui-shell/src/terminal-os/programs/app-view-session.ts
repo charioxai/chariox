@@ -479,6 +479,10 @@ export function startAppViewSession({
           beginPrepare(opened.generation || activeGeneration, null, DEFAULT_PREPARE_DEADLINE_MS)
         } else if (code === "APP_VIEW_STALE") {
           step(async () => { if (!closed && !recoveryActive && view === opened) await replace(checkpoint !== null) })
+        } else if (refusedByKernel(error)) {
+          // A view reaped during a phone sleep/outage refuses calls with user_domain_not_granted;
+          // reconcile immediately via ListUserAppViews instead of waiting up to 15s for the next lease beat.
+          step(async () => { if (!closed && !recoveryActive && view === opened) await reconcile() })
         }
         if (replayStep && checkpoint && isAuthoritativeZeroEffect(code)) {
           checkpoint = advanceInputAttempt(checkpoint, replayStep.seq, code)

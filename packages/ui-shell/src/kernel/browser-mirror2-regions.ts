@@ -46,7 +46,7 @@ type RegionDisplay = {
   readonly region?: Mirror2RegionBinding
   input(input: KernelBrowserInput): Promise<unknown>
   next?(): Promise<unknown>
-  close(): Promise<void>
+  close(options?: { skipRemote?: boolean }): Promise<void>
 }
 /** Row 497: a refusal no retry can change: the kernel's browser has no display of its own, or its native codec library
  * does not load on the kernel's host (an FFmpeg major its build did not use). A failed codec setup
@@ -231,7 +231,7 @@ export class Mirror2RegionConsumer {
         if (current) { entry.retryAt = until; shouldRetry = !this.displayless }
       }
       entry.retired = true
-      releasing = this.release(entry)
+      releasing = this.release(entry, { skipRemote: !attaching && isStaleDisplayReference(error) })
       this.scheduleRetry()
     } finally {
       if (!this.current(entry)) await (releasing ?? this.release(entry))
@@ -255,14 +255,14 @@ export class Mirror2RegionConsumer {
       try { await display.input(local) } catch (error) { if (this.current(entry)) { this.failure(error); this.retire(entry) } throw error }
     }
   }
-  private release(entry: Entry, preserveFrame = false): Promise<void> {
+  private release(entry: Entry, { preserveFrame = false, skipRemote = false }: { preserveFrame?: boolean; skipRemote?: boolean } = {}): Promise<void> {
     const display = entry.display; entry.display = undefined; entry.geometry = undefined
     // Stop presenting immediately, including while unsubscribe is in flight.
     const surface = entry.surface; entry.surface = undefined
     if (!display && !surface) return Promise.resolve()
     const task = (async () => {
       try { surface?.close(preserveFrame && entry.presented) } catch { /* surface teardown errors never block display close */ }
-      await display?.close().catch(() => {})
+      await display?.close(skipRemote ? { skipRemote: true } : undefined).catch(() => {})
     })()
     this.retiring.add(task)
     void task.then(() => { this.retiring.delete(task) }, () => { this.retiring.delete(task) })
@@ -270,7 +270,7 @@ export class Mirror2RegionConsumer {
   }
   private retire(entry: Entry, preserveFrame = false): void {
     entry.retired = true; entry.abort.abort()
-    const done = this.release(entry, preserveFrame).then(() => entry.done).catch(error => this.failure(error))
+    const done = this.release(entry, { preserveFrame }).then(() => entry.done).catch(error => this.failure(error))
     this.retiring.add(done); void done.then(() => this.retiring.delete(done))
   }
   async close(preserveFrame = false): Promise<void> {

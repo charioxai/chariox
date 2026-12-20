@@ -9,6 +9,7 @@ import { browserInputPoint } from "./input.js"
 import { bindBrowserCanvasInput } from "./canvas-text-input.js"
 import { browserFailureReason } from "./diagnostics.js"
 import { abortableWait, isDisplayUnavailableError, waitForReadiness, waitUntilDisplayReady, type DisplayReadiness } from "./display-readiness.js"
+import { isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
 import { browserInputRefused } from "./failure-wording.js"
 import { bindBrowserCanvasWheel } from "./canvas-wheel-input.js"
 
@@ -51,14 +52,15 @@ export async function followPopupDisplay<D extends PopupDisplay>(attach: () => P
       delay = 250
       continue
     }
-    let display: D | undefined, unavailableDisplay = false
+    let display: D | undefined, unavailableDisplay = false, retiredDisplay = false
     try {
       display = await attach()
       if (live()) show(display, false)
       while (live()) if (await display.next() && live()) { show(display, true); delay = 250 }
     } catch (error) {
       unavailableDisplay = (options.ready !== undefined && !options.ready.value) || isDisplayUnavailableError(error)
-    } finally { if (live()) show(undefined, false); await display?.close(unavailableDisplay ? { skipRemote: true } : undefined).catch(() => {}) }
+      retiredDisplay = isRetiredDisplayReference(error)
+    } finally { if (live()) show(undefined, false); await display?.close(unavailableDisplay || retiredDisplay ? { skipRemote: true } : undefined).catch(() => {}) }
     if (!live()) return
     if (unavailableDisplay) {
       if (options.waitUntilReady) await options.waitUntilReady()

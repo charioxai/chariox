@@ -580,6 +580,13 @@ export class BrowserKernelRequestSender {
       return pending.lane === "control" && command?.op === "wifi" && command.action === "connect"
         && (!interruptedIds || interruptedIds.has(pending.commandId ?? pending.requestId))
     }, "The connection changed. Check Wi-Fi status before trying again.")
+    // An in-flight App view lease heartbeat is ephemeral: replaying it after an outage can hit a
+    // reaped view with user_domain_not_granted while AppViewSession reconciles via ListUserAppViews.
+    this.dependencies.pendingRequests.rejectWhere(pending => {
+      const call = (pending.request as { CallUserAppView?: { method?: string } } | undefined)?.CallUserAppView
+      return pending.lane === "control" && call?.method === "chariox.lease"
+        && (!interruptedIds || interruptedIds.has(pending.commandId ?? pending.requestId))
+    }, "Connection changed while renewing App view lease.")
     // Protocol 409 acceptance releases a one-shot payload. A lost reply must
     // never cause a new take, even when other control commands can replay.
     this.dependencies.pendingRequests.rejectWhere(
