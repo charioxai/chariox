@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Remote prompt dispatch coordinator wiring.
 
 use super::remote_prompt_claim_runtime::RemotePromptAgentClaim;
@@ -16,6 +18,14 @@ impl KernelRuntimeState {
         relay_config: &crate::config::DaemonConfig,
     ) -> Option<Arc<tokio::sync::RwLock<crate::transport::relay_client::RelayClientState>>> {
         self.connected_relays().state_for_config(relay_config).await
+    }
+
+    pub(super) async fn transport_for_peer(
+        &self,
+        config: &crate::config::DaemonConfig,
+        target: &chariox_relay::protocol::ClientTarget,
+    ) -> Option<Arc<tokio::sync::RwLock<crate::transport::relay_client::RelayClientState>>> {
+        self.connected_relays().state_for_peer(config, target).await
     }
 
     /// The one route of every home-to-worker request for a leased agent; see

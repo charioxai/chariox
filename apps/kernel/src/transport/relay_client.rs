@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -44,6 +46,7 @@ pub(crate) use connector::relay_refusal;
 mod daemon_requests;
 #[cfg(test)]
 pub(crate) use daemon_requests::MAX_REPLY_BYTES;
+mod direct_signal;
 mod display_admission;
 mod display_delivery;
 mod display_ingress;
@@ -82,6 +85,7 @@ pub(crate) use connected_relays::{
 use connection_config::{relay_config_continuity, RelayConfigContinuity};
 use connection_state::{publish_offline_and_set_disconnected, set_connected};
 use daemon_requests::{handle_prepared_daemon_request, prepare_daemon_request};
+pub(crate) use direct_signal::paired_worker;
 use display_tunnel::handle_display_tunnel_open;
 use envelope_io::{
     encrypt_json_response, encrypt_peer_payload, send_outgoing_envelope,

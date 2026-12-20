@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Remote leased-prompt cancellation and completion runtime.
 //!
 //! This module owns relay calls that settle or cancel an already-admitted remote prompt.
@@ -424,7 +426,7 @@ impl KernelRuntimeState {
             worker_provider_run_id: delivered_run_id.clone(),
         };
         let cancellation_response =
-            if let Some(relay_state) = self.connected_relay_state_for_config(&relay_config).await {
+            if let Some(relay_state) = self.transport_for_peer(&relay_config, &target).await {
                 crate::transport::relay_client::send_peer_request_via_connected_relay(
                     &relay_config,
                     &relay_state,

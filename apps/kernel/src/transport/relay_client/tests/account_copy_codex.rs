@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Native Codex copy follows the public source router and encrypted target transaction.
 use super::*;
 use crate::account_profile::{ProviderAccountAuthState, ProviderAccountProfileRegistry};
@@ -1423,7 +1425,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns"
                 "only the paused real install may own this reply channel"
             );
             let pending = state.pending_peer_requests.values_mut().next().unwrap();
-            std::mem::replace(pending, target_finished)
+            std::mem::replace(&mut pending.sender, target_finished)
         };
         // Receive the real target response without releasing its original source await.
         release.send(()).unwrap();

@@ -1,10 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Kernel-to-kernel direct transport over WebRTC DataChannels.
 //!
 //! Home <-> worker leased agents, cross-kernel Files copies, and Room shared
-//! display RPCs automatically upgrade in the background from the WebSocket
-//! relay to a direct DTLS/SCTP WebRTC DataChannel when direct RTT beats or
-//! matches the relay, with mutual kernel-key proof, relay-renewed 30 s leases,
-//! mid-session speed re-checking, and seamless fallback to the relay.
+//! display RPCs use a mutually authenticated DTLS/SCTP DataChannel. Private
+//! pairings authorize the direct exchange. Relay signalled connections are
+//! instead bound to short relay leases and checked against relay speed.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -34,12 +35,28 @@ use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
 
 use super::daemon_requests::request_limits::MAX_MESSAGE_BYTES;
 use super::daemon_requests::RelayRequestOutcome;
+use super::direct_signal::{self, Pairing};
 use super::local_browser::rtc::{crypto_provider, host_addresses};
 use super::peer_client::RelayPeerResponseEnvelope;
 use super::request_errors::relay_error;
 use super::rtc_dial::{self, RtcDialOptions, RtcDialSender};
 use super::turn_client::TurnClient;
 use super::RelayClientState;
+
+#[derive(Clone)]
+pub(super) enum Admission {
+    Relay(Option<RelayCallerIdentity>),
+    Paired(Pairing),
+}
+
+impl Admission {
+    fn valid(&self, id: &str, key: &str) -> bool {
+        match self {
+            Self::Relay(_) => true,
+            Self::Paired(pairing) => Pairing::current(id, key).as_ref() == Some(pairing),
+        }
+    }
+}
 
 const PEER_DIRECT_GRANT_TTL_MS: u64 = 30_000;
 const PEER_DIRECT_RENEW_INTERVAL: Duration = Duration::from_secs(10);
@@ -107,6 +124,7 @@ struct PeerConnectProof {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PeerConnectedProof {
+    worker: Option<chariox_relay::protocol::RelayKernelPresence>,
     grant: String,
     challenge: String,
 }
@@ -116,7 +134,7 @@ struct PendingPeerGrant {
     grant_id: String,
     peer_daemon_id: String,
     peer_public_key: String,
-    caller_identity: Option<RelayCallerIdentity>,
+    admission: Admission,
     endpoint_epoch: String,
     expires_at_ms: u64,
 }
@@ -130,6 +148,7 @@ struct ActivePeerLease {
 }
 
 struct PeerDirectLink {
+    worker: Option<chariox_relay::protocol::RelayKernelPresence>,
     peer_public_key: String,
     sender: RtcDialSender,
     in_flight_requests: Arc<Mutex<Vec<String>>>,
@@ -177,6 +196,7 @@ struct PeerDirectInner {
 pub(crate) struct PeerDirectManager {
     inner: Mutex<PeerDirectInner>,
     relay_identity_epoch: watch::Sender<u64>,
+    dial_changed: watch::Sender<()>,
 }
 
 impl Default for PeerDirectManager {
@@ -185,6 +205,7 @@ impl Default for PeerDirectManager {
         Self {
             inner: Mutex::new(PeerDirectInner::default()),
             relay_identity_epoch,
+            dial_changed: watch::channel(()).0,
         }
     }
 }
@@ -410,6 +431,7 @@ impl PeerDirectManager {
             peer_daemon_id,
             PeerDirectLink {
                 peer_public_key: peer_public_key.to_string(),
+                worker: None,
                 sender,
                 in_flight_requests: Arc::new(Mutex::new(Vec::new())),
             },
@@ -534,6 +556,66 @@ impl PeerDirectManager {
         });
     }
 
+    pub(super) fn paired_worker(
+        &self,
+        id: &str,
+    ) -> Option<chariox_relay::protocol::RelayKernelPresence> {
+        self.inner.lock().ok()?.links.get(id)?.worker.clone()
+    }
+
+    pub(super) async fn start_paired_link(
+        self: &Arc<Self>,
+        config: &DaemonConfig,
+        state: &Arc<RwLock<RelayClientState>>,
+        id: &str,
+        key: &str,
+    ) {
+        if self.has_active_link(id) {
+            return;
+        }
+        let Some(addr) = direct_signal::address(id) else {
+            return;
+        };
+        let mut changed = self.dial_changed.subscribe();
+        let (router, relay) = {
+            let guard = state.read().await;
+            (
+                guard.router_weak.as_ref().and_then(|r| r.upgrade()),
+                guard.outgoing_tx.is_some(),
+            )
+        };
+        self.ensure_direct_channel_background(
+            router,
+            config.clone(),
+            Arc::clone(state),
+            id.into(),
+            key.into(),
+        );
+        let budget = if !relay {
+            Duration::from_secs(10)
+        } else if matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private() || ip.is_loopback())
+            || matches!(addr.ip(), IpAddr::V6(ip) if ip.is_unique_local() || ip.is_loopback())
+        {
+            Duration::from_millis(400)
+        } else {
+            Duration::from_millis(800)
+        };
+        let _ = timeout(budget, async {
+            while self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dialing
+                .contains_key(id)
+            {
+                if changed.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
     async fn dial_peer_direct(
         self: Arc<Self>,
         router: Option<std::sync::Weak<CommandRouter>>,
@@ -549,6 +631,7 @@ impl PeerDirectManager {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.dialing.remove(&peer_daemon_id);
         }
+        self.dial_changed.send_replace(());
         if let Err((reason, cooldown)) = result {
             self.set_cooldown(&peer_daemon_id, cooldown);
             crate::logging::debug_with_fields(
@@ -570,10 +653,19 @@ impl PeerDirectManager {
         peer_daemon_id: &str,
         peer_public_key: &str,
     ) -> Result<(), (String, Duration)> {
-        let stun_servers = resolve_relay_stun(config).await;
-        let (ice_servers, relay_url) = {
+        let paired = direct_signal::address(peer_daemon_id).and_then(|addr| {
+            Pairing::current(peer_daemon_id, peer_public_key).map(|pairing| (addr, pairing))
+        });
+        let (stun_servers, ice_servers, relay_url) = if paired.is_some() {
+            (vec![], vec![], None)
+        } else {
+            let stun = resolve_relay_stun(config).await;
             let guard = state.read().await;
-            (guard.ice_servers.clone(), guard.connected_relay_url.clone())
+            (
+                stun,
+                guard.ice_servers.clone(),
+                guard.connected_relay_url.clone(),
+            )
         };
         let pending = rtc_dial::create_offer(RtcDialOptions {
             stun_servers,
@@ -590,7 +682,17 @@ impl PeerDirectManager {
             daemon_alias: None,
         };
         let rpc_start = Instant::now();
-        let response =
+        let response = if let Some((addr, _)) = &paired {
+            direct_signal::exchange(
+                *addr,
+                config,
+                peer_daemon_id,
+                peer_public_key,
+                pending.offer_sdp(),
+            )
+            .await
+            .ok_or_else(|| ("direct signalling failed".into(), PEER_DIRECT_COOLDOWN))?
+        } else {
             super::peer_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
                 config,
                 state,
@@ -602,7 +704,8 @@ impl PeerDirectManager {
                 Duration::from_secs(8),
             )
             .await
-            .map_err(|e| (e.to_string(), PEER_DIRECT_COOLDOWN))?;
+            .map_err(|e| (e.to_string(), PEER_DIRECT_COOLDOWN))?
+        };
         let connect_relay_rtt_ms = rpc_start.elapsed().as_secs_f64() * 1000.0;
 
         let RelayPeerResponse::PeerDirectConnectIssued {
@@ -748,47 +851,65 @@ impl PeerDirectManager {
             ));
         }
 
-        // Brief settle window so ICE can finish promoting srflx over relayed when both exist.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        // Speed-based path selection: adopt direct ONLY if at least as fast as relay!
-        let direct_rtt_ms = handle.measure_rtt_ms(3).await;
-        // Measure clean 1-RTT relay speed with PeerDirectRenew(sequence=1) so STUN setup never skews relay RTT.
-        let renew_start = Instant::now();
-        let first_renew =
-            super::peer_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
-                config,
-                state,
-                target.clone(),
-                peer_public_key,
-                RelayPeerRequest::PeerDirectRenew {
-                    grant: grant.clone(),
-                    sequence: 1,
-                },
-                Duration::from_secs(5),
-            )
-            .await;
-        let relay_rtt_ms = match first_renew {
-            Ok(RelayPeerResponse::PeerDirectLeaseRenewed { .. }) => {
-                renew_start.elapsed().as_secs_f64() * 1000.0
-            }
-            _ => connect_relay_rtt_ms,
-        };
-        if let Some(direct_ms) = direct_rtt_ms {
-            if direct_ms > relay_rtt_ms + PEER_DIRECT_PROMOTE_TOLERANCE_MS {
+        let (direct_rtt_ms, relay_rtt_ms) = if let Some((_, pairing)) = &paired {
+            if Pairing::current(peer_daemon_id, peer_public_key).as_ref() != Some(pairing)
+                || !confirmed.worker.as_ref().is_some_and(|worker| {
+                    worker.machine_id == pairing.machine
+                        && worker.public_key == peer_public_key
+                        && worker.kernel_id == peer_daemon_id
+                })
+            {
                 handle.close();
-                return Err((
-                    format!("direct RTT {direct_ms:.1}ms slower than relay {relay_rtt_ms:.1}ms"),
-                    PEER_DIRECT_SPEED_COOLDOWN,
-                ));
+                return Err(("machine pairing changed".into(), PEER_DIRECT_COOLDOWN));
             }
-        }
+            (None, None)
+        } else {
+            // Brief settle window so ICE can finish promoting srflx over relayed when both exist.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // Speed-based path selection: adopt direct ONLY if at least as fast as relay!
+            let direct_rtt_ms = handle.measure_rtt_ms(3).await;
+            // Measure clean 1-RTT relay speed with PeerDirectRenew(sequence=1) so STUN setup never skews relay RTT.
+            let renew_start = Instant::now();
+            let first_renew =
+                super::peer_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
+                    config,
+                    state,
+                    target.clone(),
+                    peer_public_key,
+                    RelayPeerRequest::PeerDirectRenew {
+                        grant: grant.clone(),
+                        sequence: 1,
+                    },
+                    Duration::from_secs(5),
+                )
+                .await;
+            let relay_rtt_ms = match first_renew {
+                Ok(RelayPeerResponse::PeerDirectLeaseRenewed { .. }) => {
+                    renew_start.elapsed().as_secs_f64() * 1000.0
+                }
+                _ => connect_relay_rtt_ms,
+            };
+            if let Some(direct_ms) = direct_rtt_ms {
+                if direct_ms > relay_rtt_ms + PEER_DIRECT_PROMOTE_TOLERANCE_MS {
+                    handle.close();
+                    return Err((
+                        format!(
+                            "direct RTT {direct_ms:.1}ms slower than relay {relay_rtt_ms:.1}ms"
+                        ),
+                        PEER_DIRECT_SPEED_COOLDOWN,
+                    ));
+                }
+            }
 
+            (direct_rtt_ms, Some(relay_rtt_ms))
+        };
         let sender = handle.clone_sender();
         let in_flight = Arc::new(Mutex::new(Vec::new()));
         self.install_link(
             peer_daemon_id,
             PeerDirectLink {
                 peer_public_key: peer_public_key.to_string(),
+                worker: paired.as_ref().and(confirmed.worker),
                 sender: sender.clone(),
                 in_flight_requests: Arc::clone(&in_flight),
             },
@@ -824,6 +945,21 @@ impl PeerDirectManager {
             .await;
         });
 
+        if let Some((_, pairing)) = paired {
+            let id = peer_daemon_id.to_owned();
+            let key = peer_public_key.to_owned();
+            let owner = Arc::downgrade(&in_flight);
+            tokio::spawn(async move {
+                while owner.strong_count() > 0 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if Pairing::current(&id, &key).as_ref() != Some(&pairing) {
+                        sender.close();
+                        break;
+                    }
+                }
+            });
+            return Ok(());
+        }
         let manager_for_renew = Arc::clone(self);
         let mut identity_refresh_rx = self.subscribe_relay_identity_refresh();
         let config_renew = config.clone();
@@ -917,15 +1053,14 @@ impl PeerDirectManager {
         Ok(())
     }
 
-    /// Responder side: handles `RelayPeerRequest::PeerDirectConnect { offer }`
-    /// received over the authenticated relay.
-    pub(crate) fn accept_peer_direct_connect<'a>(
+    /// Only authenticated signalling may allocate an RTC responder.
+    pub(super) fn accept_peer_direct_connect<'a>(
         self: &'a Arc<Self>,
         router: Arc<CommandRouter>,
         state: Arc<RwLock<RelayClientState>>,
         from_daemon_id: &'a str,
         requester_public_key: &'a str,
-        caller_identity: Option<RelayCallerIdentity>,
+        admission: Admission,
         offer_sdp: &'a str,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<RelayPeerResponse, RelayError>> + Send + 'a>,
@@ -967,11 +1102,18 @@ impl PeerDirectManager {
                 ));
             }
             let config = router.relay_config_snapshot();
-            let stun_servers = resolve_relay_stun(&config).await;
-            let (ice_servers, relay_url) = {
-                let guard = state.read().await;
-                (guard.ice_servers.clone(), guard.connected_relay_url.clone())
-            };
+            let (stun_servers, ice_servers, relay_url) =
+                if matches!(admission, Admission::Paired(_)) {
+                    (vec![], vec![], None)
+                } else {
+                    let stun = resolve_relay_stun(&config).await;
+                    let guard = state.read().await;
+                    (
+                        stun,
+                        guard.ice_servers.clone(),
+                        guard.connected_relay_url.clone(),
+                    )
+                };
             let stun_fut = async {
                 let mut out = Vec::new();
                 if !stun_servers.is_empty() {
@@ -1048,7 +1190,7 @@ impl PeerDirectManager {
                 grant_id: grant_id.clone(),
                 peer_daemon_id: from_daemon_id.to_string(),
                 peer_public_key: requester_public_key.to_string(),
-                caller_identity,
+                admission,
                 endpoint_epoch: endpoint_epoch.clone(),
                 expires_at_ms,
             };
@@ -1299,6 +1441,12 @@ async fn run_peer_direct_responder(
         {
             return;
         }
+        if !grant_for_session.admission.valid(
+            &grant_for_session.peer_daemon_id,
+            &grant_for_session.peer_public_key,
+        ) {
+            return;
+        }
         // Redeem single-use grant into active lease
         let redeemed = {
             let now_ms = crate::session::unix_epoch_ms();
@@ -1308,16 +1456,18 @@ async fn run_peer_direct_responder(
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(g) = guard.grants.remove(&grant_for_session.grant_id) {
                 if g.expires_at_ms > now_ms {
-                    guard.leases.insert(
-                        g.grant_id.clone(),
-                        ActivePeerLease {
-                            peer_daemon_id: g.peer_daemon_id.clone(),
-                            peer_public_key: g.peer_public_key.clone(),
-                            caller_identity: g.caller_identity.clone(),
-                            next_sequence: 1,
-                            expires_at_ms: g.expires_at_ms,
-                        },
-                    );
+                    if let Admission::Relay(identity) = &g.admission {
+                        guard.leases.insert(
+                            g.grant_id.clone(),
+                            ActivePeerLease {
+                                peer_daemon_id: g.peer_daemon_id.clone(),
+                                peer_public_key: g.peer_public_key.clone(),
+                                caller_identity: identity.clone(),
+                                next_sequence: 1,
+                                expires_at_ms: g.expires_at_ms,
+                            },
+                        );
+                    }
                     true
                 } else {
                     false
@@ -1329,7 +1479,16 @@ async fn run_peer_direct_responder(
         if !redeemed {
             return;
         }
+        let worker = if matches!(grant_for_session.admission, Admission::Paired(_)) {
+            let Some(router) = router_session.upgrade() else {
+                return;
+            };
+            Some(direct_signal::worker_presence(&router))
+        } else {
+            None
+        };
         let Ok(confirm_bytes) = serde_json::to_vec(&PeerConnectedProof {
+            worker,
             grant: grant_for_session.grant_id.clone(),
             challenge,
         }) else {
@@ -1358,26 +1517,22 @@ async fn run_peer_direct_responder(
             return;
         }
 
-        // Convert send_tx into an RtcDialSender-compatible channel bridge
-        let (dial_cmd_tx, mut dial_cmd_rx) = mpsc::channel::<String>(128);
-        let forward_tx = send_tx_session.clone();
-        let grant_id_check = grant_for_session.grant_id.clone();
-        let mgr_check = Arc::clone(&manager_session);
-        tokio::spawn(async move {
-            while let Some(text) = dial_cmd_rx.recv().await {
-                if mgr_check.lease_expired(&grant_id_check) {
-                    break;
+        let mut recheck = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            let raw = tokio::select! {
+                biased;
+                _ = recheck.tick() => {
+                    if !grant_for_session.admission.valid(&grant_for_session.peer_daemon_id, &grant_for_session.peer_public_key)
+                        || (matches!(grant_for_session.admission, Admission::Relay(_)) && manager_session.lease_expired(&grant_for_session.grant_id)) {
+                        break;
+                    }
+                    continue;
                 }
-                if forward_tx.send(text).await.is_err() {
-                    break;
-                }
-            }
-        });
-        let _ = dial_cmd_tx;
-
-        // Dispatch incoming direct peer frames directly into the normal kernel handlers!
-        while let Some(raw) = recv_rx.recv().await {
-            if manager_session.lease_expired(&grant_for_session.grant_id) {
+                raw = recv_rx.recv() => match raw { Some(raw) => raw, None => break },
+            };
+            if matches!(grant_for_session.admission, Admission::Relay(_))
+                && manager_session.lease_expired(&grant_for_session.grant_id)
+            {
                 break;
             }
             let Ok(frame) = serde_json::from_str::<PeerDirectWireFrame>(&raw) else {
@@ -1388,6 +1543,9 @@ async fn run_peer_direct_responder(
                     request_id,
                     encrypted_request,
                 } => {
+                    if encrypted_request.sender_public_key != grant_for_session.peer_public_key {
+                        break;
+                    }
                     let Some(router) = router_session.upgrade() else {
                         break;
                     };
@@ -1418,6 +1576,9 @@ async fn run_peer_direct_responder(
                     });
                 }
                 PeerDirectWireFrame::PeerEvent { encrypted_event } => {
+                    if encrypted_event.sender_public_key != grant_for_session.peer_public_key {
+                        break;
+                    }
                     let Some(router) = router_session.upgrade() else {
                         break;
                     };
@@ -1436,24 +1597,9 @@ async fn run_peer_direct_responder(
                         .await;
                     });
                 }
-                PeerDirectWireFrame::PeerResponse {
-                    request_id,
-                    encrypted_response,
-                    error,
-                } => {
-                    let waiter = state_session
-                        .write()
-                        .await
-                        .pending_peer_requests
-                        .remove(&request_id);
-                    if let Some(waiter) = waiter {
-                        let _ = waiter.send(RelayPeerResponseEnvelope {
-                            from_daemon_id: grant_for_session.peer_daemon_id.clone(),
-                            encrypted_response,
-                            error,
-                        });
-                    }
-                }
+                // This half only accepts requests. Responses belong to the
+                // dialler that registered the request on its own channel.
+                PeerDirectWireFrame::PeerResponse { .. } => break,
                 PeerDirectWireFrame::Close { .. } => break,
                 _ => {}
             }
@@ -1731,8 +1877,12 @@ async fn run_peer_direct_reader(
                 encrypted_response,
                 error,
             } => {
-                if let Ok(mut list) = in_flight.lock() {
-                    list.retain(|id| id != &request_id);
+                {
+                    let mut list = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(index) = list.iter().position(|id| id == &request_id) else {
+                        continue;
+                    };
+                    list.swap_remove(index);
                 }
                 let waiter = state
                     .write()
@@ -1740,7 +1890,7 @@ async fn run_peer_direct_reader(
                     .pending_peer_requests
                     .remove(&request_id);
                 if let Some(waiter) = waiter {
-                    let _ = waiter.send(RelayPeerResponseEnvelope {
+                    let _ = waiter.sender.send(RelayPeerResponseEnvelope {
                         from_daemon_id: peer_daemon_id.clone(),
                         encrypted_response,
                         error,
@@ -1810,7 +1960,7 @@ async fn run_peer_direct_reader(
         let mut guard = state.write().await;
         for req_id in stranded {
             if let Some(waiter) = guard.pending_peer_requests.remove(&req_id) {
-                let _ = waiter.send(RelayPeerResponseEnvelope {
+                let _ = waiter.sender.send(RelayPeerResponseEnvelope {
                     from_daemon_id: peer_daemon_id.clone(),
                     encrypted_response: None,
                     error: Some(relay_error(

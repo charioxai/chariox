@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 #[cfg(unix)]
 mod account_copy;
 mod browser_peer_version;
 mod client_requests;
 mod cloud_presence;
 mod cloud_terminal_pairing;
+mod direct_signal;
 mod fanout_after_renewal;
 mod idle_traffic;
 mod kernel_protocol;

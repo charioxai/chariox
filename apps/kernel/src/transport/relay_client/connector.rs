@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Relay socket connection lifecycle and heartbeat loop.
 
 use std::future::Future;
@@ -782,6 +784,14 @@ async fn run_daemon_relay_connector_inner(
         Arc::clone(&command_result_cache),
         shutdown.clone(),
     );
+    state.write().await.router_weak = Some(Arc::downgrade(&router));
+    if static_relay.is_none() {
+        tokio::spawn(direct_signal::serve(
+            Arc::clone(&router),
+            Arc::clone(&state),
+            shutdown.clone(),
+        ));
+    }
     let mut missing_relay_config_reported = false;
     let mut reconnect_attempt = 0_u32;
     let mut token_refresh_failures = 0_u32;
@@ -1183,7 +1193,6 @@ async fn run_daemon_relay_connector_inner(
                     }
                     Some(Ok(())) => {
                         registration_backoff = registration::RefusalBackoff::default();
-                        state.write().await.router_weak = Some(Arc::downgrade(&router));
                         local_browser.warm_direct_endpoint(relay_url.clone());
                     }
                 }

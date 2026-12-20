@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 #[path = "room_browser_snapshot_wire.rs"]
 mod snapshot_wire;
 
@@ -282,7 +284,8 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 464 (row 1172, local 1041): generic plain-folder synchronization between paired kernels of
 /// one owner (`JoinFolderSyncPeer`, `GetFolderSyncManifest`, `FolderSyncNotify`).
 /// Peer 464 (local 1041, row 507): `VaultUseTarget::MachineLogin { kernel_id }` carried in home Vault workspace-secret requests.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 464;
+/// Peer 466 (row 1445) binds a sealed direct WebRTC offer to the peer version.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 466;
 /// Protocol 1041 / Peer 464: one file or tombstone entry exchanged in a generic folder-sync
 /// manifest between paired kernels of the same owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2509,7 +2512,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "2b3669ec4a6d3bfb642247296e6da4e095bf51afe7a7b0663b635ddf52394223",
+            "0c58fba696a013b8ea8684628701320416f359ecbceb9344d19446210e4773d7",
         );
     }
 

@@ -1,6 +1,6 @@
 {
   "protocol_version": 1041,
-  "relay_peer_protocol_version": 464,
+  "relay_peer_protocol_version": 466,
   "requests": [
     { "MachineAcquisition": { "action": "options" } },
     { "MachineAcquisition": { "action": "acquire" } },

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Outbound relay peer requests and pending response correlation.
 
 use chariox_relay::protocol::canonical_peer_daemon_id;
@@ -7,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
 
+use super::connection_state::PeerReply;
 use super::*;
 
 static TEMPORARY_PEER_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -246,16 +249,24 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         request,
         RelayPeerRequest::PeerDirectConnect { .. } | RelayPeerRequest::PeerDirectRenew { .. }
     );
-    let (request_id, response_rx, outgoing_tx, encrypted_request, peer_direct, router_opt) = {
+    if !is_peer_direct_signaling {
+        let direct = Arc::clone(&state.read().await.peer_direct);
+        direct
+            .start_paired_link(config, state, &expected_kernel_id, target_public_key)
+            .await;
+    }
+    let (
+        request_id,
+        response_rx,
+        outgoing_tx,
+        encrypted_request,
+        peer_direct,
+        router_opt,
+        sent_direct,
+    ) = {
         let mut guard = state.write().await;
         // No await separates this check from inserting and enqueuing the request.
         authorize()?;
-        let Some(outgoing_tx) = guard.outgoing_tx.clone() else {
-            return Err(DaemonError::LocalTransport {
-                operation: "send relay peer request",
-                message: "relay is not connected".to_string(),
-            });
-        };
         // Sealed only now, so waiting for the state is charged to a forwarded decision.
         request.rebase_decision_budget();
         let plaintext =
@@ -272,10 +283,28 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         )?;
         guard.next_peer_request_id += 1;
         let request_id = format!("daemon-peer-{}", guard.next_peer_request_id);
+        let sent_direct = !is_peer_direct_signaling
+            && guard.peer_direct.try_send_peer_request(
+                &expected_kernel_id,
+                &expected_public_key,
+                &request_id,
+                &encrypted_request,
+            );
+        let outgoing_tx = guard.outgoing_tx.clone();
+        if !sent_direct && outgoing_tx.is_none() {
+            return Err(DaemonError::LocalTransport {
+                operation: "send relay peer request",
+                message: "relay is not connected".to_string(),
+            });
+        }
         let (response_tx, response_rx) = oneshot::channel();
-        guard
-            .pending_peer_requests
-            .insert(request_id.clone(), response_tx);
+        guard.pending_peer_requests.insert(
+            request_id.clone(),
+            PeerReply {
+                direct: sent_direct,
+                sender: response_tx,
+            },
+        );
         (
             request_id,
             response_rx,
@@ -283,6 +312,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
             encrypted_request,
             Arc::clone(&guard.peer_direct),
             guard.router_weak.as_ref().and_then(|w| w.upgrade()),
+            sent_direct,
         )
     };
     let trace = RelayPeerRequestTrace::new(
@@ -294,19 +324,13 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
             .map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0),
     );
-    let sent_direct = !is_peer_direct_signaling
-        && peer_direct.try_send_peer_request(
-            &expected_kernel_id,
-            &expected_public_key,
-            &request_id,
-            &encrypted_request,
-        );
     let relay_fallback = if sent_direct {
         Some((target.clone(), encrypted_request.clone(), Instant::now()))
     } else {
         None
     };
     if !sent_direct {
+        let outgoing_tx = outgoing_tx.expect("relay sender checked at enqueue");
         if !is_peer_direct_signaling && router_opt.is_some() {
             peer_direct.ensure_direct_channel_background(
                 router_opt,
@@ -409,7 +433,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
                             let (new_tx, new_rx) = oneshot::channel();
                             guard
                                 .pending_peer_requests
-                                .insert(fallback_request_id.clone(), new_tx);
+                                .insert(fallback_request_id.clone(), PeerReply {direct: false, sender: new_tx});
                             Some((tx, new_rx))
                         } else {
                             None
@@ -1291,7 +1315,7 @@ pub(super) async fn resolve_pending_peer_response(
         .pending_peer_requests
         .remove(&request_id);
     if let Some(sender) = sender {
-        let _ = sender.send(response);
+        let _ = sender.sender.send(response);
     }
 }
 

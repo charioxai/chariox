@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use chariox_relay::protocol::ClientTarget;
 use std::future::Future;
 
@@ -264,7 +266,7 @@ impl KernelRuntimeState {
             },
             required_mcps,
         };
-        let response = match self.connected_relay_state_for_config(&relay_config).await {
+        let response = match self.transport_for_peer(&relay_config, &target).await {
             Some(relay_state) => {
                 crate::transport::relay_client::send_peer_request_via_connected_relay(
                     &relay_config,

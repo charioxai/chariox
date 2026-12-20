@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::*;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{accept_async, WebSocketStream};
@@ -839,4 +841,57 @@ async fn direct_stale_identity_error_drops_link_and_replays_over_relay() {
             ..
         } if code == "unauthorized"
     ));
+}
+
+#[tokio::test]
+async fn direct_signal_request_survives_absent_and_disconnecting_relay() {
+    let home = crate::config::DaemonConfig::for_tests();
+    let worker = crate::config::DaemonConfig::for_tests();
+    let state = Arc::new(RwLock::new(RelayClientState::default()));
+    let (sender, mut rx) = rtc_dial::RtcDialSender::test_channel();
+    state
+        .read()
+        .await
+        .peer_direct
+        .test_install_link("worker", &worker.relay_public_key, sender);
+    let waiter = enqueue_peer_request_to_known_kernel_via_relay_with_timeout(
+        &home,
+        &state,
+        ClientTarget {
+            daemon_id: Some("worker".into()),
+            daemon_alias: None,
+        },
+        &worker.relay_public_key,
+        RelayPeerRequest::Ping {
+            value: "direct".into(),
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("an authenticated direct link needs no relay sender");
+    let rtc_dial::DialCommand::Send(frame) = rx.try_recv().unwrap() else {
+        panic!("expected direct request");
+    };
+    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+    connection_state::set_disconnected(&state).await;
+    let response = RelayPeerResponse::Pong {
+        value: "direct".into(),
+        daemon_id: "worker".into(),
+        relay_peer_protocol_version: None,
+    };
+    let encrypted = relay_crypto::encrypt_payload_for_peer(
+        &worker.relay_private_key,
+        &home.relay_public_key,
+        &serde_json::to_vec(&response).unwrap(),
+    )
+    .unwrap();
+    resolve_pending_peer_response_for_test(
+        &state,
+        frame["request_id"].as_str().unwrap().into(),
+        "worker".into(),
+        encrypted,
+    )
+    .await;
+    assert_eq!(waiter.wait().await.unwrap(), response);
+    assert!(state.read().await.pending_peer_requests.is_empty());
 }

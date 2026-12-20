@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use chariox_relay::protocol::{ClientTarget, RelayKernelPresence};
@@ -7,7 +9,7 @@ use crate::app::DaemonApp;
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use crate::transport::relay_client::{
-    send_peer_request_via_connected_relay_authorized,
+    paired_worker, send_peer_request_via_connected_relay_authorized,
     send_peer_request_via_temporary_connection_authorized, RelayClientState,
 };
 use crate::transport::relay_discovery;
@@ -56,6 +58,11 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
         .slice_recovery
         .as_ref()
         .is_some_and(|recovery| recovery.uses_connected_relay(&plan.config));
+    let direct = if plan.slice_recovery.is_none() {
+        paired_worker(&plan.relay_config, &plan.relay_state, &old_worker_ref).await
+    } else {
+        None
+    };
     if hosted_shared_slice {
         let profile =
             discovery_config
@@ -74,7 +81,7 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
         )
         .await?;
         discovery_config = relay_discovery::with_metadata_token(&discovery_config, token.token);
-    } else {
+    } else if direct.is_none() {
         discovery_config =
             crate::runtime::cloud_api_client::relay_metadata_discovery_config(&discovery_config)
                 .await?;
@@ -94,6 +101,9 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
         )),
     };
     let worker_kernel = async {
+        if let Some(worker) = direct {
+            return ensure_kernel_can_host_provider(worker, &old_worker_ref, plan.agent.provider());
+        }
         if can_use_connected_inventory {
             if let Some(worker) = select_worker(plan.projected_kernels.clone())? {
                 return Ok(worker);
@@ -124,7 +134,13 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
         })
         .or_else(|| plan.agent.worktree_id().map(ToOwned::to_owned));
     let relay_config = plan.relay_config.clone();
-    let use_connected_relay = hosted_shared_slice;
+    let use_connected_relay = hosted_shared_slice
+        || plan
+            .relay_state
+            .read()
+            .await
+            .direct_worker(&worker_kernel.kernel_id)
+            .is_some();
     remember_remote_worker_public_key_off_lock(&relay_config, &worker_kernel, &plan.relay_state)
         .await?;
     let target = ClientTarget {
@@ -763,8 +779,16 @@ impl DaemonApp {
             daemon_alias: None,
         };
         self.remember_remote_worker_public_key(&relay_config, worker_kernel)?;
-        let use_connected_relay =
-            self.hosted_shared_slice_uses_connected_relay(&worker_kernel.kernel_id);
+        let state = self.relay_client_state();
+        let use_connected_relay = self
+            .hosted_shared_slice_uses_connected_relay(&worker_kernel.kernel_id)
+            || self.block_on_relay_future(async {
+                Ok(state
+                    .read()
+                    .await
+                    .direct_worker(&worker_kernel.kernel_id)
+                    .is_some())
+            })?;
         let lease_request = match context {
             RemoteBindingContext::Move(identity) => RelayPeerRequest::AgentMove {
                 request: crate::agent_move::peer::AgentMovePeerRequest::CreateLease {
@@ -1255,8 +1279,15 @@ impl DaemonApp {
         )?;
         let uses_remote_execution_relay =
             remote_execution.relay_url.is_some() && remote_execution.relay_token.is_some();
-        let worker_kernel = match slice_recovery.as_ref() {
-            Some(recovery) => recovery.require_worker(
+        let state = self.relay_client_state();
+        let direct = self.block_on_relay_future(async {
+            Ok(state
+                .read()
+                .await
+                .direct_worker(&remote_execution.worker_kernel_id))
+        })?;
+        let worker_kernel = match (slice_recovery.as_ref(), direct) {
+            (Some(recovery), _) => recovery.require_worker(
                 self.select_remote_kernel_by_ref_with_config(
                     &remote_execution.worker_kernel_id,
                     agent.provider(),
@@ -1264,7 +1295,12 @@ impl DaemonApp {
                 )?,
                 agent.provider(),
             )?,
-            None => self.select_remote_kernel_for_machine_with_config(
+            (None, Some(worker)) => ensure_kernel_can_host_provider(
+                worker,
+                &remote_execution.worker_kernel_id,
+                agent.provider(),
+            )?,
+            (None, None) => self.select_remote_kernel_for_machine_with_config(
                 &remote_execution.worker_machine_id,
                 agent.provider(),
                 &discovery_config,
@@ -1419,6 +1455,14 @@ impl DaemonApp {
         let kernel_ref = kernel_ref.trim();
         let expected_slice_worker =
             slice_recovery::recorded_slice_worker_id(&self.slices, kernel_ref)?;
+        if expected_slice_worker.is_none() {
+            let state = self.relay_client_state();
+            if let Some(worker) = self
+                .block_on_relay_future(async { Ok(state.read().await.direct_worker(kernel_ref)) })?
+            {
+                return ensure_kernel_can_host_provider(worker, kernel_ref, provider);
+            }
+        }
         if self.can_use_connected_relay_inventory(kernel_ref, relay_config) {
             let (_, projected_kernels) = self.remote_relay_inventory_projection_store().snapshot();
             if let Some(kernel) =
@@ -1596,7 +1640,13 @@ impl DaemonApp {
         config: DaemonConfig,
     ) -> Result<DaemonConfig, DaemonError> {
         if !self.hosted_shared_slice_uses_connected_relay(kernel_ref) {
+            let state = self.relay_client_state();
+            let ordinary =
+                slice_recovery::recorded_slice_worker_id(&self.slices, kernel_ref)?.is_none();
             return self.block_on_relay_future(async move {
+                if ordinary && paired_worker(&config, &state, kernel_ref).await.is_some() {
+                    return Ok(config);
+                }
                 crate::runtime::cloud_api_client::relay_metadata_discovery_config(&config).await
             });
         }

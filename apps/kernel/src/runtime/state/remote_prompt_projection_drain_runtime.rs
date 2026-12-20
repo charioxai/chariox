@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Remote worker projection drains and run-binding recovery.
 
 use super::remote_prompt_claim_runtime::RemotePromptProjectionDrainClaim;
@@ -59,7 +61,7 @@ impl KernelRuntimeState {
                 acknowledged_projection_sequence: acknowledged,
             };
             // Relay I/O runs after relay configuration was copied and the app lock was released.
-            let relay_state = self.connected_relay_state_for_config(&relay_config).await;
+            let relay_state = self.transport_for_peer(&relay_config, &target).await;
             let response = match relay_state {
                 Some(relay_state) => {
                     crate::transport::relay_client::send_peer_request_via_connected_relay_authenticated(
@@ -407,7 +409,7 @@ impl KernelRuntimeState {
             daemon_id: Some(binding.worker_kernel_id.clone()),
             daemon_alias: None,
         };
-        let (response,peer) = match self.connected_relay_state_for_config(&relay_config).await {
+        let (response,peer) = match self.transport_for_peer(&relay_config, &target).await {
             Some(relay) => crate::transport::relay_client::send_peer_request_via_connected_relay_authenticated(&relay_config,&relay,target,request,REMOTE_PROMPT_PROJECTION_RESPONSE_TIMEOUT).await,
             None => crate::transport::relay_client::send_peer_request_via_temporary_connection_authenticated(&relay_config,target,request,REMOTE_PROMPT_PROJECTION_RESPONSE_TIMEOUT).await,
         }?;
@@ -719,7 +721,7 @@ impl KernelRuntimeState {
             pump_output: true,
             acknowledged_projection_sequence: acknowledged,
         };
-        let response = match self.connected_relay_state_for_config(&relay_config).await {
+        let response = match self.transport_for_peer(&relay_config, &target).await {
             Some(relay_state) => {
                 crate::transport::relay_client::send_peer_request_via_connected_relay_authenticated(
                     &relay_config,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::*;
 
 mod app_bindings;
@@ -419,7 +421,7 @@ impl KernelRuntimeState {
             leased_agent_id: remote_execution.leased_agent_id,
             remote_extension_manifest: manifest,
         };
-        let response = match self.connected_relay_state_for_config(&config).await {
+        let response = match self.transport_for_peer(&config, &target).await {
             Some(relay_state) => {
                 crate::transport::relay_client::send_peer_request_via_connected_relay(
                     &config,
@@ -1058,7 +1060,7 @@ impl KernelRuntimeState {
             execution_mode: remote_update.execution_mode,
             permission_level: remote_update.permission_level,
         };
-        let response = match self.connected_relay_state_for_config(&config).await {
+        let response = match self.transport_for_peer(&config, &target).await {
             Some(relay_state) => {
                 crate::transport::relay_client::send_peer_request_via_connected_relay_authorized(
                     &config,
