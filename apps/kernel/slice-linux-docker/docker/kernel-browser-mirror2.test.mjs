@@ -5075,3 +5075,49 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('MP-08/MP-10 Row 1449: clamped root scroll_to keeps ownRootTarget while non-clamped refusal and immediate page scroll back to 0 propagate', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  let scrollResult = { pos: [0, 371], clamped: [true, true] };
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Runtime.evaluate' && params?.expression?.includes('.scrollTo(')) return { result: { value: scrollResult } };
+      return { result: { value: null } };
+    },
+  };
+  const host = {
+    generation: 1,
+    protection: { key: 'p', values: [] },
+    scales: new Map([['t1', 1]]),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]) },
+    pageSize: () => ({ width: 768, height: 842 }),
+  };
+  const service = new MirrorService(host);
+  const stream = service.v2.stream({ id: 'm-clamp', tab_id: 't1', scope: 'owner', audience: 'owner', generation: 1, expires: Date.now() + 60000, document_id: 'D', policy: host.protection, releaseRender: async () => {}, initialDocument: 'D', density: 1, sentScroll: [0, 0], header: { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' } });
+  stream.document_id = 'D'; stream.issued = 1; stream.resetAt = 1;
+  stream.world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  service.streams.set('m-clamp', stream);
+  const tab = { tab_id: 't1', target_id: 'T', document_id: 'D' };
+  const baseSource = scroll => ({ ops: [], sheets: [], snapshot_complete: true, font_failures: [], scroll, focused: null, focus_visible: false, selection: null, fragment: null });
+  try {
+    // 1. Clamped root scroll_to (405.5 clamped to kernel maxY 371): records ownRootTarget [0, 405.5] and keeps emptyDom quiet at [0, 371].
+    const clampedRun = await service.v2.resolveInput(stream, tab, { subscription_id: 'm-clamp', sequence: 1, action: { kind: 'scroll_to', node_id: null, x: 0, y: 405.5 } }, 'owner');
+    await clampedRun.perform();
+    assert.equal(stream.ownScrolls.get(null), '[0,371]');
+    assert.deepEqual(stream.ownRootTarget, [0, 405.5]);
+    assert.equal(service.v2.emptyDom(stream, baseSource([0, 371])), true, 'unchanged clamped own scroll must stay quiet');
+    // Immediate page scroll back to [0, 0] BEFORE any packet was sent must still wake emptyDom!
+    assert.equal(service.v2.emptyDom(stream, baseSource([0, 0])), false, 'page scroll back to [0, 0] away from ownScrolls must wake emptyDom');
+
+    // 2. Non-clamped refusal (page scroll listener reset scrollY to 0 while maxY > 0): clamped=[true, false], so ownRootTarget is NOT set.
+    scrollResult = { pos: [0, 0], clamped: [true, false] };
+    const refusedRun = await service.v2.resolveInput(stream, tab, { subscription_id: 'm-clamp', sequence: 1, action: { kind: 'scroll_to', node_id: null, x: 0, y: 200 } }, 'owner');
+    await refusedRun.perform();
+    assert.equal(stream.ownScrolls.get(null), '[0,0]');
+    assert.equal(stream.ownRootTarget, null, 'non-clamped page refusal must not override kernel scroll position');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});

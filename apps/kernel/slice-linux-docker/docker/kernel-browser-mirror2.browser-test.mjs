@@ -4359,3 +4359,47 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10 Row 1449: clamped root scroll_to preserves viewer target instead of snapping back on later packets, while real page scrolls still apply', () => mirrored(
+  `<style>html,body{margin:0;padding:0}#tall{height:1213px;background:linear-gradient(#eee,#ccc)}</style><div id="tall"></div>`,
+  async ({ next, input, evaluate }) => {
+    const first = await next();
+    assert.deepEqual(first.scroll, [0, 0]);
+    let lastScroll = first.scroll;
+    const take = async () => {
+      const p = await next(2000);
+      if (p.scroll) lastScroll = p.scroll;
+      return p;
+    };
+    const dims = await evaluate(`({ maxY: Math.max(0, document.documentElement.scrollHeight - window.innerHeight) })`);
+    assert.ok(dims.maxY > 100, `expected scrollable document, got maxY=${dims.maxY}`);
+
+    // Viewer at DPR2 or different OS font metrics has a slightly taller bottom (maxY + 34.5px) than the DPR1 kernel.
+    const viewerBottom = dims.maxY + 34.5;
+    await input(first.sequence, { kind: 'scroll_to', node_id: null, x: 0, y: viewerBottom });
+    const kernelAfterClamp = await evaluate(`window.scrollY`);
+    assert.ok(Math.abs(kernelAfterClamp - dims.maxY) <= 1.5, `kernel clamped to maxY=${dims.maxY}, got ${kernelAfterClamp}`);
+
+    // A later unrelated DOM delta must NOT echo the kernel's lower clamped scrollY and snap the viewer backwards.
+    await evaluate(`document.getElementById('tall').setAttribute('data-tick', '1'); true`);
+    const afterDelta = await take();
+    assert.equal(lastScroll[1], viewerBottom, `expected packet scroll[1] to preserve viewer bottom ${viewerBottom}, got ${lastScroll[1]}`);
+
+    // Subsequent unrelated deltas stay at viewerBottom without snapping back.
+    await evaluate(`document.getElementById('tall').setAttribute('data-tick', '2'); true`);
+    const afterSecond = await take();
+    assert.equal(lastScroll[1], viewerBottom, `second delta must keep viewer bottom ${viewerBottom}, got ${lastScroll[1]}`);
+
+    // A genuine page-initiated scroll (e.g. Back to top) still propagates immediately.
+    await evaluate(`window.scrollTo(0, 0); true`);
+    const afterPageScroll = await take();
+    assert.equal(lastScroll[1], 0, `page-initiated scroll back to 0 must propagate, got ${lastScroll[1]}`);
+
+    // Non-clamped scroll_to at a DPR2 half-pixel (e.g. 120.5) also preserves the viewer's half-pixel position.
+    await input(afterPageScroll.sequence, { kind: 'scroll_to', node_id: null, x: 0, y: 120.5 });
+    await evaluate(`document.getElementById('tall').setAttribute('data-tick', '3'); true`);
+    await take();
+    assert.equal(lastScroll[1], 120.5, `expected half-pixel scroll_to 120.5 to be preserved, got ${lastScroll[1]}`);
+  },
+  {},
+));

@@ -2583,18 +2583,28 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // behind it and its start position came back to the viewer as where the page stood.
     const at = (x, y) => ({ left: x, top: y, behavior: 'instant' });
     const scrollTo = request => {
-      let pos;
-      if (!request.node_id) { window.scrollTo(at(request.x, request.y)); pos = (cachedScroll = [scrollX, scrollY]); }
+      let pos, clamped;
+      if (!request.node_id) {
+        window.scrollTo(at(request.x, request.y));
+        pos = (cachedScroll = [scrollX, scrollY]);
+        const se = document.scrollingElement || document.documentElement;
+        const maxX = se ? Math.max(0, se.scrollWidth - window.innerWidth) : 0;
+        const maxY = se ? Math.max(0, se.scrollHeight - window.innerHeight) : 0;
+        clamped = [
+          request.x >= 0 && (Math.abs(request.x - pos[0]) <= 1 || (request.x > pos[0] && maxX > 0 && pos[0] >= maxX - 1.5)),
+          request.y >= 0 && (Math.abs(request.y - pos[1]) <= 1 || (request.y > pos[1] && maxY > 0 && pos[1] >= maxY - 1.5)),
+        ];
+      }
       else {
         const node = nodes.get(request.node_id);
         // A document id scrolls that document's window (same-origin frames too).
         if (node?.nodeType === 9 && node.defaultView) { node.defaultView.scrollTo(at(request.x, request.y)); pos = [node.defaultView.scrollX, node.defaultView.scrollY]; if (node === document) cachedScroll = pos; }
         else { const element = live(request.node_id); if (element.nodeType !== 1) throw new Error('mirror2 element required'); element.scrollTo(at(request.x, request.y)); pos = [element.scrollLeft, element.scrollTop]; }
       }
-      if (!Array.isArray(request.watch) || !request.watch.length) return pos;
+      if (!Array.isArray(request.watch) || !request.watch.length) return clamped ? { pos, clamped } : pos;
       const regions = [];
       for (const id of request.watch) { try { regions.push(regionShape(id)); } catch {} }
-      return { pos, regions };
+      return clamped ? { pos, clamped, regions } : { pos, regions };
     };
     // Trusted-side (DOM.resolveNode): the mirror id of a frame owner element.
     const idOfNode = function () { return this && mirrored(this) || null; };
