@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 const scrollOptions = { capture: true, passive: true } as const
+const formEventOptions = { capture: true, passive: true } as const
 const isFormControl = (tag: string) => tag === "input" || tag === "textarea" || tag === "select" || tag === "option"
-const nonScrollableTag = /^(?:span|small|strong|em|b|i|a|br|hr|img|button|label|time|code|input)$/
+const nonScrollableTag = /^(?:span|small|strong|em|b|i|a|br|hr|img|button|label|time|code|input|h[1-6]|option|optgroup|legend|dt|dd|th|td|tr|thead|tbody|colgroup|col|caption|picture|source|video|audio|canvas|iframe|meta|link|style|script)$/
+const mayHaveScrollOffset = (el: Element) =>
+  el.namespaceURI === "http://www.w3.org/1999/xhtml" &&
+  !nonScrollableTag.test(el.localName) &&
+  (el.childElementCount > 0 || el.localName === "textarea" || el.localName === "pre")
 
 /** Copy only the presented DOM and media. The kernel's admitted mirror remains the sole browser viewer. */
 export function windowPreview(source: HTMLElement, surface: HTMLElement, options?: { readonly onRefresh?: () => void }) {
@@ -39,10 +44,36 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
       else scrolledNodes.delete(element)
     }
   }
+  const syncFormControl = (original: Element) => {
+    const borrowed = formNodes.get(original as HTMLElement)
+    if (!borrowed) return
+    const field = original as HTMLInputElement & HTMLOptionElement, target = borrowed as typeof field
+    if (target.value !== field.value) target.value = field.value
+    if ("checked" in field && target.checked !== field.checked) target.checked = field.checked
+    if ("selected" in field && target.selected !== field.selected) target.selected = field.selected
+  }
+  const onFormEvent = (event: Event) => {
+    if (closed) return
+    const target = event.target as Element | null
+    if (!target || target.nodeType !== 1) return
+    if (target.localName === "select") {
+      syncFormControl(target)
+      for (const option of (target as HTMLSelectElement).options) syncFormControl(option)
+    } else {
+      syncFormControl(target)
+    }
+  }
   const watch = (root: Document | ShadowRoot) => {
-    if (!roots.has(root)) { roots.add(root); root.addEventListener("scroll", scroll, scrollOptions) }
+    if (!roots.has(root)) {
+      roots.add(root)
+      root.addEventListener("scroll", scroll, scrollOptions)
+      root.addEventListener("input", onFormEvent, formEventOptions)
+      root.addEventListener("change", onFormEvent, formEventOptions)
+    }
   }
   source.addEventListener("scroll", scroll, scrollOptions)
+  source.addEventListener("input", onFormEvent, formEventOptions)
+  source.addEventListener("change", onFormEvent, formEventOptions)
   const loaded = () => refresh(true)
   const children = (original: Node, copy: Node, seen: Set<Node>, deferredFrames?: Array<readonly [HTMLIFrameElement, HTMLIFrameElement]>) => {
     let next = copy.firstChild
@@ -255,14 +286,20 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
       nodes.delete(original)
     }
     for (const frame of frames) if (!seen.has(frame)) { frame.removeEventListener("load", loaded); frames.delete(frame); documents.delete(frame) }
-    for (const root of roots) if (!seen.has(root)) { root.removeEventListener("scroll", scroll, scrollOptions); roots.delete(root); sheets.delete(root) }
+    for (const root of roots) if (!seen.has(root)) {
+      root.removeEventListener("scroll", scroll, scrollOptions)
+      root.removeEventListener("input", onFormEvent, formEventOptions)
+      root.removeEventListener("change", onFormEvent, formEventOptions)
+      roots.delete(root)
+      sheets.delete(root)
+    }
     // Read scroll offsets from the clean source tree BEFORE attaching `body` to `surface`,
     // so initial switcher hydration incurs zero forced synchronous layout.
     const pendingScrolls: Array<{ readonly original: Element; readonly copy: Element; readonly top: number; readonly left: number }> = []
     for (const [original, copy] of nodes) {
       if (original.nodeType !== 1) continue
       const el = original as Element
-      if (el.namespaceURI !== "http://www.w3.org/1999/xhtml" || nonScrollableTag.test(el.localName)) continue
+      if (!mayHaveScrollOffset(el)) continue
       const top = el.scrollTop, left = el.scrollLeft
       if (top !== 0 || left !== 0) pendingScrolls.push({ original: el, copy: copy as Element, top, left })
     }
@@ -273,7 +310,7 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
       for (const [original, copy] of nodes) {
         if (beforeFrameNodes.has(original) || original.nodeType !== 1) continue
         const el = original as Element
-        if (el.namespaceURI !== "http://www.w3.org/1999/xhtml" || nonScrollableTag.test(el.localName)) continue
+        if (!mayHaveScrollOffset(el)) continue
         const top = el.scrollTop, left = el.scrollLeft
         if (top !== 0 || left !== 0) pendingScrolls.push({ original: el, copy: copy as Element, top, left })
       }
@@ -290,17 +327,22 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
     if (notify) options?.onRefresh?.()
   }
   refresh()
-  const needsFrameSync = () => {
-    if (canvasNodes.size > 0 || videoNodes.size > 0 || formNodes.size > 0) return true
-    for (const styleNode of styleNodes.keys()) if (!styleNode.textContent) return true
-    return [...roots].some(root => (root.adoptedStyleSheets?.length ?? 0) > 0)
-  }
+  // Only canvas and video paint frames without DOM mutations or form events.
+  // Form controls sync via capture input/change listeners; stylesheets sync on refresh/mutations.
+  const needsFrameSync = () => canvasNodes.size > 0 || videoNodes.size > 0
   return {
     paint: () => paint(false),
     needsFrameSync,
     close() {
-      closed = true; observer.disconnect(); source.removeEventListener("scroll", scroll, scrollOptions)
-      for (const root of roots) root.removeEventListener("scroll", scroll, scrollOptions)
+      closed = true; observer.disconnect()
+      source.removeEventListener("scroll", scroll, scrollOptions)
+      source.removeEventListener("input", onFormEvent, formEventOptions)
+      source.removeEventListener("change", onFormEvent, formEventOptions)
+      for (const root of roots) {
+        root.removeEventListener("scroll", scroll, scrollOptions)
+        root.removeEventListener("input", onFormEvent, formEventOptions)
+        root.removeEventListener("change", onFormEvent, formEventOptions)
+      }
       for (const frame of frames) frame.removeEventListener("load", loaded)
       for (const copy of videoNodes.values()) copy.srcObject = null
       nodes.clear(); formNodes.clear(); canvasNodes.clear(); videoNodes.clear(); styleNodes.clear(); styleCache.clear(); scrolledNodes.clear()

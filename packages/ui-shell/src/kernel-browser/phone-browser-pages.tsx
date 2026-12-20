@@ -277,7 +277,30 @@ export function PhoneBrowserPages({
     const grid = gridRef.current, view = grid?.ownerDocument.defaultView
     const browserWin = anchorRef.current?.closest<HTMLElement>(".kernel-browser-window")
     if (!grid || !view || !browserWin || !view.MutationObserver) return
-    const previews: Array<{ paint(): void; close(): void }> = []
+    const doc = grid.ownerDocument
+    const previews: Array<ReturnType<typeof windowPreview>> = []
+    let frame = 0
+    let closed = false
+    const stopPaint = () => {
+      if (frame && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(frame)
+      frame = 0
+    }
+    const startPaint = () => {
+      if (closed || frame || doc.hidden || typeof view.requestAnimationFrame !== "function") return
+      if (!previews.some(preview => preview.needsFrameSync())) return
+      const paint = () => {
+        if (closed || doc.hidden) { frame = 0; return }
+        let keepRunning = false
+        for (const preview of previews) {
+          if (preview.needsFrameSync()) {
+            preview.paint()
+            keepRunning = true
+          }
+        }
+        frame = keepRunning ? view.requestAnimationFrame(paint) : 0
+      }
+      frame = view.requestAnimationFrame(paint)
+    }
     for (const surface of grid.querySelectorAll<HTMLElement>("[data-preview-tab]")) {
       const tabId = surface.dataset.previewTab
       if (!tabId) continue
@@ -292,17 +315,19 @@ export function PhoneBrowserPages({
       surface.style.width = `${srcW}px`
       surface.style.height = `${srcH}px`
       surface.style.transform = `scale(${scale})`
-      previews.push(windowPreview(source, surface))
+      previews.push(windowPreview(source, surface, { onRefresh: startPaint }))
     }
     if (!previews.length) return
-    let frame = 0
-    const paint = () => {
-      previews.forEach(preview => preview.paint())
-      if (typeof view.requestAnimationFrame === "function") frame = view.requestAnimationFrame(paint)
+    const onVisibilityChange = () => {
+      if (doc.hidden) stopPaint()
+      else startPaint()
     }
-    if (typeof view.requestAnimationFrame === "function") frame = view.requestAnimationFrame(paint)
+    doc.addEventListener("visibilitychange", onVisibilityChange)
+    startPaint()
     return () => {
-      if (frame && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(frame)
+      closed = true
+      doc.removeEventListener("visibilitychange", onVisibilityChange)
+      stopPaint()
       previews.forEach(preview => preview.close())
     }
   }, [open, tabIdsKey])

@@ -16,7 +16,7 @@ export const phonePromptStyles = `
     left: max(var(--density-gap), env(safe-area-inset-left)); right: max(var(--density-gap), env(safe-area-inset-right)); width: auto; height: auto;
     padding: 0; transform: translate3d(0, calc(-1 * (var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius))), 0);
     will-change: transform; contain: layout style;
-    transition: transform calc(var(--desk-slide-duration) * 0.75) cubic-bezier(.22, 1, .36, 1);
+    transition: transform calc(var(--desk-slide-duration) * 0.4) cubic-bezier(.22, 1, .36, 1);
   }
   .terminal-os .shell[data-phone-window="true"] > .prompt-bar {
     transform: translate3d(0, calc(-1 * (env(safe-area-inset-bottom) + var(--density-radius))), 0);

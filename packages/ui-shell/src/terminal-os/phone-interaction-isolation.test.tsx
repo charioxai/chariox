@@ -208,3 +208,45 @@ test("sending via Enter within the phone draft debounce cancels the pending save
   )
   assert.deepEqual(savedDraftEntries, [])
 })
+
+test("windowPreview syncs form controls on demand without requiring 60fps frame polling", () => {
+  const source = document.createElement("div")
+  source.innerHTML = `<input type="text" value="before"><select><option value="a">A</option><option value="b">B</option></select>`
+  const surface = document.createElement("div")
+  document.body.append(source, surface)
+
+  const preview = windowPreview(source, surface)
+  assert.equal(preview.needsFrameSync(), false)
+
+  const srcInput = source.querySelector("input")!
+  const copyInput = surface.querySelector("input")!
+  assert.equal(copyInput.value, "before")
+
+  srcInput.value = "after"
+  srcInput.dispatchEvent(new window.Event("input", { bubbles: true }))
+  assert.equal(copyInput.value, "after")
+
+  const srcSelect = source.querySelector("select")!
+  const copySelect = surface.querySelector("select")!
+  srcSelect.value = "b"
+  srcSelect.dispatchEvent(new window.Event("change", { bubbles: true }))
+  assert.equal(copySelect.value, "b")
+
+  preview.close()
+  source.remove()
+  surface.remove()
+})
+
+test("windowPreview keeps live frame sync enabled for canvas and video", () => {
+  const source = document.createElement("div")
+  source.innerHTML = `<canvas width="10" height="10"></canvas>`
+  const surface = document.createElement("div")
+  document.body.append(source, surface)
+
+  const preview = windowPreview(source, surface)
+  assert.equal(preview.needsFrameSync(), true)
+
+  preview.close()
+  source.remove()
+  surface.remove()
+})
