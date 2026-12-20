@@ -7,10 +7,15 @@ import type { AppWindowMode, KernelId } from "@chariox/terminal-domain"
 import type { AppNavigationRequest } from "../app-deep-links.js"
 import type { WindowPopoutAction } from "../window-popout-actions.js"
 
-export function useAppViews(changeWindows: (action: WindowPopoutAction) => void) {
+export function useAppViews(
+  changeWindows: (action: WindowPopoutAction) => void,
+  selectMachine?: (kernelId: KernelId) => void,
+) {
   return useCallback(
-    (kernelId: KernelId, installationId: string, name: string, windowMode?: AppWindowMode, navigation?: AppNavigationRequest, roomId?: string) =>
-      changeWindows({ kind: "app-view", kernel: kernelId, installationId, name, ...(windowMode ? { windowMode } : {}), ...(navigation ? { navigation } : {}), ...(roomId ? { roomId } : {}) }),
-    [changeWindows],
+    (kernelId: KernelId, installationId: string, name: string, windowMode?: AppWindowMode, navigation?: AppNavigationRequest, roomId?: string) => {
+      selectMachine?.(kernelId)
+      changeWindows({ kind: "app-view", kernel: kernelId, installationId, name, ...(windowMode ? { windowMode } : {}), ...(navigation ? { navigation } : {}), ...(roomId ? { roomId } : {}) })
+    },
+    [changeWindows, selectMachine],
   )
 }
