@@ -57,7 +57,7 @@ export interface UiSurfaceHubDeps {
 
 export interface UiSurfaceHub {
   /** Registers this tab on a kernel until the returned release; several users of one kernel share it. */
-  retain(kernelId: KernelId): () => void
+  retain(kernelId: KernelId, protocol?: number): () => void
   /** The tab's current UI state; every registered kernel gets it (the latest one, after a short delay). */
   setState(state: Readonly<Record<string, unknown>>): void
   /** The page is going away: every surface is unregistered and nothing more is sent. */
@@ -66,9 +66,11 @@ export interface UiSurfaceHub {
 
 const defaultRetryDelaysMs = [2_000, 4_000, 8_000, 15_000] as const
 const defaultStateDelayMs = 150
+const permanentRefusalCodes = new Set(["ui_action_mismatch", "invalid_ui_surface", "ui_surface_unsupported", "ui_surface_relay_only"])
 
 type Surface = {
   readonly kernelId: KernelId
+  readonly protocol: number | null
   readonly link: KernelLink
   users: number
   surfaceId: string | null
@@ -83,6 +85,10 @@ type Surface = {
 
 const refusalCode = (error: unknown): string | undefined => {
   const code = (error as { readonly code?: unknown } | null)?.code
+  if (typeof code === "string" && permanentRefusalCodes.has(code)) return code
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : ""
+  const embedded = /\b(ui_action_mismatch|invalid_ui_surface|ui_surface_unsupported|ui_surface_relay_only|unknown_ui_surface)\b/.exec(message)?.[1]
+  if (embedded) return embedded
   return typeof code === "string" ? code : undefined
 }
 
@@ -107,6 +113,9 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
   const retryDelays = deps.retryDelaysMs ?? defaultRetryDelaysMs
   const log = deps.log ?? (() => {})
   const surfaces = new Map<KernelId, Surface>()
+  // Row 1466: permanent schema/protocol refusals survive release + re-retain for the same (kernelId, protocol)
+  // so outline churn or reconnects against older kernels never spam RegisterUiSurface or console logs.
+  const refusedProtocols = new Map<KernelId, number | null>()
   let state: Readonly<Record<string, unknown>> = {}
   let stopStateSend: (() => void) | null = null
   let closed = false
@@ -150,8 +159,9 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       const code = refusalCode(error)
       log("ui_surface_register_failed", { kernelId: surface.kernelId, code: code ?? null, message: error instanceof Error ? error.message : String(error) })
       // A refused declaration is this build's bug, and a link that cannot carry a surface stays so: registering again cannot change the answer.
-      if (code === "ui_action_mismatch" || code === "invalid_ui_surface" || code === "ui_surface_unsupported" || code === "ui_surface_relay_only") {
+      if (code && permanentRefusalCodes.has(code)) {
         surface.refused = true
+        refusedProtocols.set(surface.kernelId, surface.protocol)
         return
       }
       const delay = retryDelays[Math.min(surface.failures, retryDelays.length - 1)] ?? 15_000
@@ -233,12 +243,18 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
   }
 
   return {
-    retain(kernelId) {
+    retain(kernelId, protocol) {
+      const normalizedProtocol = typeof protocol === "number" ? protocol : null
+      if (refusedProtocols.has(kernelId)) {
+        if (refusedProtocols.get(kernelId) === normalizedProtocol) return () => {}
+        // Kernel upgraded to a different protocol: clear the stale refusal so it can register cleanly.
+        refusedProtocols.delete(kernelId)
+      }
       let surface = surfaces.get(kernelId)
       if (!surface) {
         const link = deps.openLink(kernelId)
         if (!link.openUiSurface) { void link.close().catch(() => {}); return () => {} }
-        const created: Surface = { kernelId, link, users: 0, surfaceId: null, revision: 0, registering: false, refused: false, failures: 0, stopRetry: null, running: new Map(), stopEvents: () => {} }
+        const created: Surface = { kernelId, protocol: normalizedProtocol, link, users: 0, surfaceId: null, revision: 0, registering: false, refused: false, failures: 0, stopRetry: null, running: new Map(), stopEvents: () => {} }
         const stopEvents = link.onEvent(onEvent(created))
         surface = Object.assign(created, { stopEvents })
         surfaces.set(kernelId, surface)
@@ -266,6 +282,7 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       stopStateSend?.()
       for (const surface of surfaces.values()) end(surface)
       surfaces.clear()
+      refusedProtocols.clear()
     },
   }
 }

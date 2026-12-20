@@ -418,3 +418,83 @@ test("FILES-WATCH closing a path frees its place for the first path that waited"
     assert.deepEqual(resynced, ["/tree/64"], "it reads again, as it missed what changed while it was not watched")
   } finally { console.warn = warn; changes.close() }
 })
+
+test("Row 1467: repeated file_changes snapshot.data.error backs off instead of tight-looping warnings and watch registrations", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const links: TestLink[] = []
+  const warnSpy = t.mock.method(console, "warn", () => {})
+  const changes = new FileChanges(() => watchLink("k" as KernelId, links))
+  const stop = changes.watch("/a", () => {})
+  const settle = async () => { for (let turn = 0; turn < 12; turn++) await Promise.resolve() }
+  try {
+    await settle()
+    const initialSets = links[0]!.sets.length
+    assert.equal(initialSets, 1)
+
+    // Simulate 20 rapid native watch error events (e.g. ENOSPC inotify limit).
+    for (let i = 0; i < 20; i += 1) {
+      links[0]!.emit({
+        event: "kernel_resource_changed",
+        resource: "file_changes",
+        body: { snapshot: { data: { error: "inotify watch limit reached" } } },
+      } as unknown as KernelEventRecord)
+      await settle()
+    }
+
+    assert.equal(links[0]!.sets.length, initialSets, "error snapshots must back off via timer instead of immediately re-sending in a tight loop")
+    assert.equal(warnSpy.mock.callCount(), 1, "repeated native watch errors log once per failure streak instead of spamming console.warn")
+
+    // After the first backoff window (~1s with jitter <= 1.25s), retry #1 runs.
+    t.mock.timers.tick(1_300)
+    await settle()
+    assert.equal(links[0]!.sets.length, initialSets + 1, "scheduled backoff retry #1 re-registers the watch set")
+
+    // Consecutive async watch errors must grow backoff exponentially rather than resetting failures on register().
+    links[0]!.emit({
+      event: "kernel_resource_changed",
+      resource: "file_changes",
+      body: { snapshot: { data: { error: "inotify watch limit reached" } } },
+    } as unknown as KernelEventRecord)
+    await settle()
+    // Attempt 2 delay is 2000ms * [0.75..1.25] = [1500..2500]ms, so 1300ms must NOT fire yet!
+    t.mock.timers.tick(1_300)
+    await settle()
+    assert.equal(links[0]!.sets.length, initialSets + 1, "attempt #2 backoff exceeds attempt #1 window (exponential growth preserved)")
+    t.mock.timers.tick(1_300)
+    await settle()
+    assert.equal(links[0]!.sets.length, initialSets + 2, "attempt #2 fires after grown backoff window")
+
+    // Attempt 3 delay is 4000ms * [0.75..1.25] = [3000..5000]ms, so 2600ms must NOT fire yet!
+    links[0]!.emit({
+      event: "kernel_resource_changed",
+      resource: "file_changes",
+      body: { snapshot: { data: { error: "inotify watch limit reached" } } },
+    } as unknown as KernelEventRecord)
+    await settle()
+    t.mock.timers.tick(2_600)
+    await settle()
+    assert.equal(links[0]!.sets.length, initialSets + 2, "attempt #3 backoff grows beyond attempt #2 window")
+    t.mock.timers.tick(2_600)
+    await settle()
+    assert.equal(links[0]!.sets.length, initialSets + 3, "attempt #3 fires after grown backoff window")
+    assert.equal(warnSpy.mock.callCount(), 1, "still only 1 console.warn across the entire failure streak")
+
+    // A healthy snapshot resets the failure streak and backoff counter.
+    links[0]!.emit({
+      event: "kernel_resource_changed",
+      resource: "file_changes",
+      body: { snapshot: { data: {} } },
+    } as unknown as KernelEventRecord)
+    await settle()
+    links[0]!.emit({
+      event: "kernel_resource_changed",
+      resource: "file_changes",
+      body: { snapshot: { data: { error: "inotify watch limit reached" } } },
+    } as unknown as KernelEventRecord)
+    await settle()
+    assert.equal(warnSpy.mock.callCount(), 2, "new error after healthy recovery logs once again")
+    t.mock.timers.tick(1_300)
+    await settle()
+    assert.equal(links[0]!.sets.length, initialSets + 4, "backoff reset back to initial window after healthy snapshot")
+  } finally { stop(); changes.close() }
+})

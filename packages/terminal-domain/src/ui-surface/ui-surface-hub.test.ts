@@ -223,3 +223,48 @@ test("a surface released while its registration is on the way is unregistered on
   assert.equal(baseClosed, 1, "the hub gave its lease back")
   hub.close()
 })
+
+test("Row 1466: permanent refusal persists per (kernelId, protocol) across release/re-retain and clears when protocol upgrades", async () => {
+  let protocol = 1024
+  let rejectMismatch = true
+  const mismatch = fakeLink(request => {
+    if ("RegisterUiSurface" in request && rejectMismatch) {
+      return { code: "local_transport_error", message: "relay transport failed with ui_action_mismatch: app.open (retryable=false)" }
+    }
+    return null
+  })
+  const logs: string[] = []
+  const retries: number[] = []
+  const hub = createUiSurfaceHub({
+    openLink: () => mismatch.link,
+    identity,
+    host: { declarations: async () => [], run: async () => null },
+    schedule: (_run, delay) => { retries.push(delay); return () => {} },
+    log: message => { logs.push(message) },
+  })
+
+  const release1 = hub.retain(kernelId, protocol)
+  await settle(); await settle()
+  assert.equal(retries.length, 0, "wrapped ui_action_mismatch must not schedule a retry")
+  assert.equal(ofKind(mismatch.sent, "RegisterUiSurface").length, 1)
+  assert.equal(logs.length, 1)
+
+  // Release and re-retain at the exact same protocol (e.g. kernel reconnect or outline churn) must NOT re-register or re-log.
+  release1()
+  await settle()
+  const release2 = hub.retain(kernelId, protocol)
+  await settle(); await settle()
+  assert.equal(ofKind(mismatch.sent, "RegisterUiSurface").length, 1, "same (kernelId, protocol) stays refused across release/re-retain")
+  assert.equal(logs.length, 1, "no repeated ui_surface_register_failed log")
+  release2()
+
+  // Upgrading the kernel to a newer protocol clears the stale refusal and registers cleanly.
+  protocol = 1042
+  rejectMismatch = false
+  const release3 = hub.retain(kernelId, protocol)
+  await settle(); await settle()
+  assert.equal(ofKind(mismatch.sent, "RegisterUiSurface").length, 2, "upgraded protocol retries registration")
+  assert.equal(logs.length, 1, "upgraded registration succeeded with no extra error log")
+  release3()
+  hub.close()
+})

@@ -47,6 +47,7 @@ export class FileChanges {
   private sending: Promise<void> = Promise.resolve()
   private revision = 0
   private failures = 0
+  private nativeWatchErrorLogged = false
   private closed = false
   private retry: ReturnType<typeof setTimeout> | undefined
   private link: KernelLink
@@ -56,13 +57,27 @@ export class FileChanges {
     this.stopEvents = this.listen(this.link)
   }
 
+  private scheduleRetry(): void {
+    if (this.closed || this.retry !== undefined) return
+    this.retry = setTimeout(() => { this.retry = undefined; this.replaceLostLink(); this.send() }, withRetryJitter(Math.min(retryDelayAfter(++this.failures), longestPauseMs)))
+  }
+
   private listen(link: KernelLink): () => void {
     return link.onEvent(event => {
       // A new binding of the feed's subscription starts with no watch set: it is sent again.
       if (event.event === "transport_resumed" && (event as { readonly session_id?: unknown }).session_id === kernelResourcesSentinel) { this.send(); return }
       const change = event as unknown as { event: string; resource?: string; revision?: string; body?: { snapshot?: { data?: { error?: string | null } } } }
       if (change.event !== "kernel_resource_changed" || change.resource !== "file_changes") return
-      if (change.body?.snapshot?.data?.error) { console.warn("Files native watch ended", change.body.snapshot.data.error); this.send() }
+      if (change.body?.snapshot?.data?.error) {
+        if (!this.nativeWatchErrorLogged) {
+          this.nativeWatchErrorLogged = true
+          console.warn("Files native watch ended", change.body.snapshot.data.error)
+        }
+        this.scheduleRetry()
+      } else {
+        this.nativeWatchErrorLogged = false
+        this.failures = 0
+      }
       for (const callbacks of this.paths.values()) for (const changed of [...callbacks]) changed()
       if (!this.substituted.size) return
       // The initial event of a registration (sequence 0) reports no change: the registration itself looked for what came back before its watch.
@@ -115,7 +130,7 @@ export class FileChanges {
       const all = [...this.paths.keys()]
       const watched = all.slice(0, watchLimit)
       await this.register(watched, revision)
-      this.failures = 0
+      if (!this.nativeWatchErrorLogged) this.failures = 0
       // A path that waited for a place missed what changed meanwhile: it reads again once it is watched.
       for (const path of watched) if (this.waiting.delete(path)) for (const changed of [...this.paths.get(path) ?? []]) changed()
       for (const path of all.slice(watchLimit)) this.waiting.add(path)
