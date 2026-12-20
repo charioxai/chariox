@@ -16,6 +16,7 @@
     (RX0 Digital Volume / Digital Volume), persists call volume across calls, and shows OSD.
   - Watches PipeWire sink changes during a call so Settings -> Sound (wpctl) also updates hardware gain.
 """
+import fcntl
 import glob
 import json
 import os
@@ -645,60 +646,65 @@ class CallVolumeController:
         self._last_wpctl_write_at = -10.0
         self._expected_call_pct = None
 
-    def _load_state(self):
-        defaults = {
+    def _read_state(self):
+        try:
+            with open(self._state_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict):
+            raise ValueError("expected a volume object")
+        return data
+
+    @staticmethod
+    def _volumes(data):
+        volumes = {
             "earpiece": DEFAULT_CALL_VOLUME_PCT,
             "speaker": DEFAULT_CALL_VOLUME_PCT,
             "ringer": DEFAULT_RINGER_VOLUME_PCT,
         }
-        ringer_muted = False
-        try:
-            with open(self._state_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                for key in ("earpiece", "speaker", "ringer"):
-                    val = data.get(key)
-                    if isinstance(val, (int, float)) and not isinstance(val, bool):
-                        defaults[key] = max(0, min(100, int(round(val))))
-                if isinstance(data.get("ringer_muted"), bool):
-                    ringer_muted = data["ringer_muted"]
-        except (OSError, ValueError):
-            pass
-        return defaults, ringer_muted
+        for key in volumes:
+            val = data.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                volumes[key] = max(0, min(100, int(round(val))))
+        return volumes, data.get("ringer_muted") is True
 
-    def _reload_ringer_from_disk(self):
-        """Pick up ringer updates written to call-volume.json by Settings/kernel without clobbering call routes."""
+    def _load_state(self):
         try:
-            with open(self._state_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return
-        if not isinstance(data, dict):
-            return
-        val = data.get("ringer")
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            self.call_volumes["ringer"] = max(0, min(100, int(round(val))))
-        if isinstance(data.get("ringer_muted"), bool):
-            self.ringer_muted = data["ringer_muted"]
+            return self._volumes(self._read_state())
+        except (OSError, ValueError) as exc:
+            self._log(f"chariox-ringd: failed to load volume state: {exc}")
+            return self._volumes({})
 
-    def _save_state(self):
-        parent = os.path.dirname(self._state_path)
-        payload = {
-            "earpiece": self.call_volumes["earpiece"],
-            "speaker": self.call_volumes["speaker"],
-            "ringer": self.call_volumes["ringer"],
-            "ringer_muted": bool(self.ringer_muted),
-        }
+    def _update_volume(self, route, *, step=None, percent=None):
+        # Settings also replaces the JSON file. Lock a stable sibling through the
+        # whole read/modify/rename so neither writer rolls back the other.
         try:
+            parent = os.path.dirname(self._state_path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            tmp = f"{self._state_path}.tmp.{os.getpid()}"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, sort_keys=True)
-                f.write("\n")
-            os.replace(tmp, self._state_path)
-        except OSError as exc:
-            self._log(f"chariox-ringd: failed to save call volume state: {exc}")
+            with open(f"{self._state_path}.lock", "a", encoding="utf-8") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                data = self._read_state()
+                volumes, muted = self._volumes(data)
+                if step is not None:
+                    ringing = route == "ringer"
+                    base = 0 if ringing and muted and step > 0 else volumes[route]
+                    delta = RINGER_STEP_PCT if ringing else CALL_STEP_PCT
+                    percent = max(0, min(100, base + step * delta))
+                    if ringing:
+                        muted = percent == 0 or (muted and step < 0)
+                volumes[route] = percent
+                tmp = f"{self._state_path}.tmp.{os.getpid()}"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({**data, **volumes, "ringer_muted": muted}, f, sort_keys=True)
+                    f.write("\n")
+                os.replace(tmp, self._state_path)
+                self.call_volumes, self.ringer_muted = volumes, muted
+                return percent
+        except (OSError, ValueError) as exc:
+            self._log(f"chariox-ringd: failed to save volume state: {exc}")
+            return None
 
     def _restore_media_sink(self, saved):
         pct, muted = saved
@@ -723,7 +729,7 @@ class CallVolumeController:
             if self.audio_mode == 1 or self.ringing:
                 return
             self.ringing = True
-            self._reload_ringer_from_disk()
+            self.call_volumes, self.ringer_muted = self._load_state()
             if self._saved_media is None:
                 if self._pending_media_restore is not None:
                     self._saved_media = self._pending_media_restore
@@ -863,27 +869,17 @@ class CallVolumeController:
         if self.audio_mode == 1:
             self._refresh_card_route()
             route = self.active_route()
-            cur = self.call_volumes[route]
-            new_pct = max(0, min(100, cur + step * CALL_STEP_PCT))
-            self.call_volumes[route] = new_pct
-            self._save_state()
+            new_pct = self._update_volume(route, step=step)
+            if new_pct is None:
+                return None
             self._apply_call_pct(route, new_pct, unmute=(step > 0), show_osd=True)
             self._log(f"chariox-ringd: {route} call volume -> {new_pct}%")
             return new_pct
 
         if self.ringing:
-            if step > 0:
-                cur = 0 if self.ringer_muted else self.call_volumes["ringer"]
-                new_pct = max(0, min(100, cur + RINGER_STEP_PCT))
-                self.call_volumes["ringer"] = new_pct
-                self.ringer_muted = new_pct == 0
-            else:
-                cur = self.call_volumes["ringer"]
-                new_pct = max(0, min(100, cur - RINGER_STEP_PCT))
-                self.call_volumes["ringer"] = new_pct
-                # Preserve an existing mute when lowering; only Volume Up unmutes.
-                self.ringer_muted = self.ringer_muted or new_pct == 0
-            self._save_state()
+            new_pct = self._update_volume("ringer", step=step)
+            if new_pct is None:
+                return None
             self._apply_ringer_sink()
             self._show_osd("Ringer volume", 0 if self.ringer_muted else new_pct)
             self._log(f"chariox-ringd: ringer volume -> {new_pct}% (muted={self.ringer_muted})")
@@ -919,9 +915,9 @@ class CallVolumeController:
         route = self.active_route()
         if self.call_volumes[route] == effective and self._expected_call_pct == effective:
             return None
-        self.call_volumes[route] = effective
+        if self._update_volume(route, percent=effective) is None:
+            return None
         self._expected_call_pct = effective
-        self._save_state()
         self._apply_hw(route, effective)
         self._log(f"chariox-ringd: synced {route} call volume from Settings/wpctl -> {effective}%")
         return effective

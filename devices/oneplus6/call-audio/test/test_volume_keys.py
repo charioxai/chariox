@@ -223,6 +223,38 @@ class VolumeKeysTest(unittest.TestCase):
         self.assertEqual(self.hw_calls[-1], ("earpiece", 80))
         self.assertEqual(ctrl.call_volumes["earpiece"], 80)
 
+    def test_key_does_not_replace_unreadable_route_state(self):
+        ctrl = self.make_ctrl()
+        ctrl.on_ringing_changed(True)
+        for broken in ('{"earpiece":30,', '[]'):
+            with open(self.state_path, "w", encoding="utf-8") as f:
+                f.write(broken)
+            self.assertIsNone(ctrl.on_volume_key(-1))
+            with open(self.state_path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), broken)
+
+    def test_call_key_preserves_quieter_ringer_saved_by_settings(self):
+        ctrl = self.make_ctrl()
+        ctrl.on_audio_mode(1)
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"ringer": 10, "ringer_muted": True}, f)
+        ctrl.on_volume_key(-1)
+        with open(self.state_path, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["ringer"], 10)
+        self.assertTrue(saved["ringer_muted"])
+
+    def test_ringing_down_uses_quieter_muted_setting_saved_mid_ring(self):
+        ctrl = self.make_ctrl()
+        ctrl.on_ringing_changed(True)
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"earpiece": 30, "speaker": 40, "ringer": 15, "ringer_muted": True}, f)
+        ctrl.on_volume_key(-1)
+        self.assertTrue(self.wpctl_muted)
+        with open(self.state_path, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved, {"earpiece": 30, "speaker": 40, "ringer": 5, "ringer_muted": True})
+
     def test_row_1437_separate_ringer_volume_keys_and_media_restore_on_missed_call(self):
         # Existing phone state with Miguel's quiet earpiece (30) and speaker (80), no ringer key yet.
         with open(self.state_path, "w", encoding="utf-8") as f:
