@@ -38,7 +38,7 @@ function compactAddress(raw: string): string {
   }
 }
 
-const phoneBrowserStyles = `
+export const phoneBrowserStyles = `
 @media (max-width: 700px) {
   .terminal-os .workspace-browser { padding: 0 0 env(safe-area-inset-bottom, 0); box-sizing: border-box; }
   .terminal-os .shell:not([data-phone-prompt-folded="true"]) .workspace-browser { padding: 0 0 var(--phone-prompt-reserve, calc(var(--px) * 64)); }
@@ -149,7 +149,7 @@ const phoneBrowserStyles = `
   }
   .terminal-os .phone-browser-tile-fallback small { max-width: 100%; }
   .terminal-os .phone-browser-tile-fallback img { width: calc(var(--px) * 28); height: calc(var(--px) * 28); border-radius: calc(var(--px) * 6); }
-  .terminal-os .phone-browser-tile-preview:has(> .phone-browser-tile-surface:not(:empty)) > .phone-browser-tile-fallback { display: none; }
+  .terminal-os .phone-browser-tile-preview[data-has-preview="true"] > .phone-browser-tile-fallback { display: none; }
   .terminal-os .phone-browser-tile-surface {
     position: absolute; inset: 0 auto auto 0; transform-origin: top left; pointer-events: none;
   }
@@ -233,7 +233,7 @@ export function PhoneBrowserPages({
   const anchorRef = useRef<HTMLSpanElement>(null)
   const gridRef = useRef<HTMLDivElement>(null)
   const swallowedSwipe = useRef(false)
-  const tileDrag = useRef<{ id: number; x: number; y: number; tile: HTMLElement; tabId: string; locked: boolean } | null>(null)
+  const tileDrag = useRef<{ id: number; x: number; y: number; tile: HTMLElement; tabId: string; locked: boolean; width: number } | null>(null)
   const [portal, setPortal] = useState<{ target: HTMLElement | null; active: boolean }>({ target: null, active: false })
   useHeadStyle("phone-browser-pages", phoneBrowserStyles)
 
@@ -242,7 +242,9 @@ export function PhoneBrowserPages({
     if (!el) return
     const shell = el.closest<HTMLElement>(".shell")
     const compute = () => {
-      const target = shell ? Array.from(shell.children).find((node): node is HTMLElement => node.classList.contains("phone-controls")) ?? null : null
+      const target = shell
+        ? (shell.querySelector<HTMLElement>(":scope > .phone-bar-host > .phone-controls, :scope > .phone-controls") ?? null)
+        : null
       const hidden = Boolean(el.closest("[hidden]:not([data-phone-service-subtitle]), [inert]"))
       const win = el.closest<HTMLElement>("[data-window-id]")
       const focused = !win || win.dataset.focused === "true"
@@ -256,7 +258,13 @@ export function PhoneBrowserPages({
     const Observer = el.ownerDocument.defaultView?.MutationObserver ?? globalThis.MutationObserver
     if (!Observer) return
     const observer = new Observer(compute)
-    observer.observe(shell, { attributes: true, attributeFilter: ["data-focused", "class", "hidden", "inert"], childList: true, subtree: true })
+    // Observe only direct bar host / shell child changes and our own ancestor chain instead of subtree: true on .shell.
+    const barHost = shell.querySelector<HTMLElement>(":scope > .phone-bar-host")
+    observer.observe(shell, { childList: true })
+    if (barHost) observer.observe(barHost, { childList: true })
+    for (let node: HTMLElement | null = el.parentElement; node && node !== shell; node = node.parentElement) {
+      observer.observe(node, { attributes: true, attributeFilter: ["data-focused", "class", "hidden", "inert"] })
+    }
     return () => observer.disconnect()
   }, [])
 
@@ -304,21 +312,34 @@ export function PhoneBrowserPages({
       }
       frame = view.requestAnimationFrame(paint)
     }
+    // Batch all layout reads before DOM/style writes so N browser tab previews never trigger N forced reflows.
+    const sourcesByTab = new Map<string, HTMLElement>()
+    for (const el of browserWin.querySelectorAll<HTMLElement>(".kernel-browser-page-surface[data-browser-tab]")) {
+      const id = el.dataset.browserTab
+      if (id && !sourcesByTab.has(id) && hasRenderedSurface(el)) sourcesByTab.set(id, el)
+    }
+    const pending: Array<{ surface: HTMLElement; box: HTMLElement | null; source: HTMLElement; srcW: number; srcH: number; scale: number }> = []
     for (const surface of grid.querySelectorAll<HTMLElement>("[data-preview-tab]")) {
       const tabId = surface.dataset.previewTab
-      if (!tabId) continue
-      const source = [...browserWin.querySelectorAll<HTMLElement>(".kernel-browser-page-surface[data-browser-tab]")]
-        .find(el => el.dataset.browserTab === tabId)
-      if (!source || !hasRenderedSurface(source)) continue
+      const source = tabId ? sourcesByTab.get(tabId) : undefined
+      if (!source) continue
       const box = surface.parentElement
       const srcW = source.clientWidth || view.innerWidth || 390
       const srcH = source.clientHeight || Math.round(srcW * 1.45)
       const boxW = box?.clientWidth || 170
       const scale = Math.min(1, boxW / Math.max(srcW, 1))
-      surface.style.width = `${srcW}px`
-      surface.style.height = `${srcH}px`
-      surface.style.transform = `scale(${scale})`
-      previews.push(windowPreview(source, surface, { onRefresh: startPaint }))
+      pending.push({ surface, box, source, srcW, srcH, scale })
+    }
+    const mountedBoxes: HTMLElement[] = []
+    for (const item of pending) {
+      item.surface.style.width = `${item.srcW}px`
+      item.surface.style.height = `${item.srcH}px`
+      item.surface.style.transform = `scale(${item.scale})`
+      previews.push(windowPreview(item.source, item.surface, { onRefresh: startPaint }))
+      if (item.box && item.surface.childNodes.length > 0) {
+        item.box.dataset.hasPreview = "true"
+        mountedBoxes.push(item.box)
+      }
     }
     if (!previews.length) return
     const onVisibilityChange = () => {
@@ -332,6 +353,7 @@ export function PhoneBrowserPages({
       doc.removeEventListener("visibilitychange", onVisibilityChange)
       stopPaint()
       previews.forEach(preview => preview.close())
+      for (const box of mountedBoxes) delete box.dataset.hasPreview
     }
   }, [open, tabIdsKey])
 
@@ -339,7 +361,7 @@ export function PhoneBrowserPages({
     if (!open) return
     const grid = gridRef.current
     if (!grid) return
-    let active: { id: number; x: number; y: number; tile: HTMLElement; tabId: string; locked: boolean } | null = null
+    let active: { id: number; x: number; y: number; tile: HTMLElement; tabId: string; locked: boolean; width: number } | null = null
     const reset = (tile: HTMLElement) => {
       tile.style.removeProperty("translate")
       tile.style.removeProperty("opacity")
@@ -358,7 +380,7 @@ export function PhoneBrowserPages({
       const tabId = tile?.dataset.phoneTabTile
       if (!tile || !tabId) return
       swallowedSwipe.current = false
-      active = { id: touch.identifier, x: touch.clientX, y: touch.clientY, tile, tabId, locked: false }
+      active = { id: touch.identifier, x: touch.clientX, y: touch.clientY, tile, tabId, locked: false, width: 0 }
     }
     const onTouchMove = (event: TouchEvent) => {
       if (!active) return
@@ -371,11 +393,12 @@ export function PhoneBrowserPages({
         }
         if (Math.abs(dx) < TILE_SWIPE_LOCK_PX || Math.abs(dx) <= Math.abs(dy) * TILE_SWIPE_RATIO) return
         active.locked = true
+        active.width = active.tile.offsetWidth
         active.tile.dataset.swiping = "true"
       }
       if (event.cancelable) event.preventDefault()
       active.tile.style.translate = `${dx}px 0`
-      active.tile.style.opacity = String(Math.max(0.2, 1 - Math.abs(dx) / Math.max(active.tile.offsetWidth, 160)))
+      active.tile.style.opacity = String(Math.max(0.2, 1 - Math.abs(dx) / Math.max(active.width, 160)))
     }
     const finishTouch = (event: TouchEvent, cancelled: boolean) => {
       if (!active) return
@@ -388,7 +411,7 @@ export function PhoneBrowserPages({
       swallowedSwipe.current = true
       setTimeout(() => { swallowedSwipe.current = false }, 0)
       const dx = touch.clientX - currentSwipe.x
-      const threshold = Math.max(TILE_SWIPE_DISMISS_PX, currentSwipe.tile.offsetWidth * 0.4)
+      const threshold = Math.max(TILE_SWIPE_DISMISS_PX, currentSwipe.width * 0.4)
       if (!cancelled && Math.abs(dx) >= threshold) closeTabRef.current(currentSwipe.tabId)
     }
     const onTouchEnd = (event: TouchEvent) => finishTouch(event, false)
@@ -418,7 +441,7 @@ export function PhoneBrowserPages({
     swallowedSwipe.current = true
     setTimeout(() => { swallowedSwipe.current = false }, 0)
     const dx = event.clientX - press.x
-    const threshold = Math.max(TILE_SWIPE_DISMISS_PX, press.tile.offsetWidth * 0.4)
+    const threshold = Math.max(TILE_SWIPE_DISMISS_PX, press.width * 0.4)
     if (!cancelled && Math.abs(dx) >= threshold) closeTabTile(press.tabId)
   }
 
@@ -560,7 +583,7 @@ export function PhoneBrowserPages({
           const tabId = tile?.dataset.phoneTabTile
           if (!tile || !tabId) return
           swallowedSwipe.current = false
-          tileDrag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, tile, tabId, locked: false }
+          tileDrag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, tile, tabId, locked: false, width: 0 }
         }}
         onPointerMove={event => {
           if (event.pointerType === "touch") return
@@ -571,11 +594,12 @@ export function PhoneBrowserPages({
             if (Math.abs(dy) >= TILE_SWIPE_LOCK_PX && Math.abs(dy) >= Math.abs(dx)) { tileDrag.current = null; return }
             if (Math.abs(dx) < TILE_SWIPE_LOCK_PX || Math.abs(dx) <= Math.abs(dy) * TILE_SWIPE_RATIO) return
             press.locked = true
+            press.width = press.tile.offsetWidth
             press.tile.dataset.swiping = "true"
             event.currentTarget.setPointerCapture?.(event.pointerId)
           }
           press.tile.style.translate = `${dx}px 0`
-          press.tile.style.opacity = String(Math.max(0.2, 1 - Math.abs(dx) / Math.max(press.tile.offsetWidth, 160)))
+          press.tile.style.opacity = String(Math.max(0.2, 1 - Math.abs(dx) / Math.max(press.width, 160)))
         }}
         onPointerUp={event => finishPointerDrag(event, false)}
         onPointerCancel={event => finishPointerDrag(event, true)}

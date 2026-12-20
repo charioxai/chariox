@@ -530,3 +530,52 @@ test("phoneMaterial beats lazy head-hoisted backdrop-filter rules and avoids roo
   await act(async () => root.unmount())
   assert.equal(host.dataset.hasCallDock, undefined, "CallDock clears data-has-call-dock on .terminal-os on unmount")
 })
+
+test("bindPageGestures caches canvas rect during touch scroll and phoneBrowserStyles avoids :not(:empty) :has()", async () => {
+  if (typeof globalThis.Element === "undefined") {
+    ;(globalThis as unknown as { Element: unknown }).Element = window.Element
+  }
+  const { bindPageGestures } = await import("../kernel-browser/page-gestures.js")
+  const { phoneBrowserStyles } = await import("../kernel-browser/phone-browser-pages.js")
+  assert.doesNotMatch(phoneBrowserStyles, /:has\(>\s*\.phone-browser-tile-surface:not\(:empty\)\)/)
+  assert.match(phoneBrowserStyles, /\.phone-browser-tile-preview\[data-has-preview="true"\]/)
+
+  const handlers = new Map<string, (ev: unknown) => void>()
+  let rectReads = 0
+  const canvas = {
+    addEventListener(type: string, fn: (ev: unknown) => void) { handlers.set(type, fn) },
+    removeEventListener(type: string) { handlers.delete(type) },
+    getBoundingClientRect() {
+      rectReads += 1
+      return { x: 0, y: 0, left: 0, top: 0, width: 400, height: 800, right: 400, bottom: 800, toJSON() {} } as DOMRect
+    },
+  } as unknown as HTMLCanvasElement
+  const sent: unknown[] = []
+  const prevRaf = window.requestAnimationFrame
+  ;(window as unknown as { requestAnimationFrame: unknown }).requestAnimationFrame = undefined
+  const release = bindPageGestures(canvas, input => sent.push(input), () => ({ width: 400, height: 800 }), true)
+  try {
+    const fire = (type: string, y: number) => {
+      const t = { identifier: 1, clientX: 200, clientY: y }
+      handlers.get(type)?.({
+        type,
+        isTrusted: true,
+        cancelable: true,
+        preventDefault() {},
+        touches: type === "touchend" ? [] : [t],
+        changedTouches: [t],
+      })
+    }
+    fire("touchstart", 400)
+    assert.equal(rectReads, 1, "touchstart reads canvas rect once")
+    for (const y of [380, 350, 310, 260, 210]) {
+      fire("touchmove", y)
+    }
+    fire("touchend", 210)
+    assert.equal(rectReads, 1, "touchmove scroll events reuse cached canvas rect without forcing layout")
+    assert.ok(sent.length > 0, "cached touchmove still dispatches scroll input")
+  } finally {
+    release()
+    window.requestAnimationFrame = prevRaf
+  }
+})

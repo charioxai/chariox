@@ -15,7 +15,7 @@ export function bindPageGestures(canvas: HTMLCanvasElement, send: (input: Kernel
   let dragResetTimer: ReturnType<typeof setTimeout> | undefined
   const clearDragReset = () => { if (dragResetTimer !== undefined) { clearTimeout(dragResetTimer); dragResetTimer = undefined } }
   const scheduleDragReset = () => { clearDragReset(); dragResetTimer = setTimeout(() => { dragResetTimer = undefined; dragged = false }, 0) }
-  let touch: { id: number; startX: number; startY: number; lastX: number; lastY: number; x: number; y: number; moved: boolean; wheel: WheelScrollAccumulator; pendingX: number; pendingY: number; page: BrowserViewport | null } | null = null
+  let touch: { id: number; startX: number; startY: number; lastX: number; lastY: number; x: number; y: number; moved: boolean; wheel: WheelScrollAccumulator; pendingX: number; pendingY: number; page: BrowserViewport | null; bounds: DOMRect } | null = null
   let scrollFrame = 0
   const cancelScrollFrame = () => {
     if (!scrollFrame) return
@@ -95,8 +95,9 @@ export function bindPageGestures(canvas: HTMLCanvasElement, send: (input: Kernel
     clearDragReset(); dragged = false
     if (!event.isTrusted || event.touches.length !== 1) { touch = null; return }
     const active = event.touches[0], page = viewport()
-    const at = active && page ? browserInputPoint(canvas.getBoundingClientRect(), active.clientX, active.clientY, page) : null
-    touch = active && at ? { id: active.identifier, startX: active.clientX, startY: active.clientY, lastX: active.clientX, lastY: active.clientY, x: at.x, y: at.y, moved: false, wheel: new WheelScrollAccumulator(), pendingX: 0, pendingY: 0, page } : null
+    const bounds = active && page ? canvas.getBoundingClientRect() : null
+    const at = active && page && bounds ? browserInputPoint(bounds, active.clientX, active.clientY, page) : null
+    touch = active && at && bounds ? { id: active.identifier, startX: active.clientX, startY: active.clientY, lastX: active.clientX, lastY: active.clientY, x: at.x, y: at.y, moved: false, wheel: new WheelScrollAccumulator(), pendingX: 0, pendingY: 0, page, bounds } : null
   }
   const touchmove = (event: TouchEvent) => {
     if (!event.isTrusted || !touch) return
@@ -108,7 +109,9 @@ export function bindPageGestures(canvas: HTMLCanvasElement, send: (input: Kernel
       touch.moved = true; dragged = true
     }
     if (event.cancelable) event.preventDefault()
-    const page = viewport(), bounds = canvas.getBoundingClientRect(), geometry = page ? roomDisplayGeometry(bounds, page, page) : null
+    const page = viewport()
+    if (touch.bounds.width <= 0 || touch.bounds.height <= 0) touch.bounds = canvas.getBoundingClientRect()
+    const geometry = page ? roomDisplayGeometry(touch.bounds, page, page) : null
     const dx = active.clientX - touch.lastX, dy = active.clientY - touch.lastY
     touch.lastX = active.clientX; touch.lastY = active.clientY
     if (!page || !geometry || geometry.width <= 0 || geometry.height <= 0) return

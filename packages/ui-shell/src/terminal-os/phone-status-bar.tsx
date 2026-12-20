@@ -163,7 +163,10 @@ export default function PhoneStatusBar({ navigator, kernel, height, locked = fal
             observer = new ViewObserver(() => {
               if (!tracked?.isConnected) sync()
             })
-            observer.observe(doc.body, { childList: true, subtree: true })
+            // Observe direct childList only along the focused element's ancestor chain instead of subtree: true on doc.body.
+            for (let parent = focused.parentElement; parent; parent = parent.parentElement) {
+              observer.observe(parent, { childList: true })
+            }
           }
         }
       } else {
