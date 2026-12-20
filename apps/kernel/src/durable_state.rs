@@ -560,6 +560,25 @@ impl DurableKernelStateStore {
                 operation: "durable_state.open",
                 message: error.to_string(),
             })?;
+        // Read through SQLite so an uncheckpointed WAL header takes precedence.
+        // Check before changing journal mode or running any schema initialization.
+        const STATE_FORMAT_VERSION: i32 = 1;
+        let version_error = |error: rusqlite::Error| DaemonError::LocalTransport {
+            operation: "durable_state.format_version",
+            message: error.to_string(),
+        };
+        let version: i32 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(version_error)?;
+        if !(0..=STATE_FORMAT_VERSION).contains(&version) {
+            return Err(DaemonError::LocalTransport {
+                operation: "durable_state.format_version",
+                message: format!(
+                    "Unsupported kernel state format {version} at {}. This kernel supports format {STATE_FORMAT_VERSION}. State downgrades are unsupported. Use a kernel that supports this state or restore a compatible backup.",
+                    path.display()
+                ),
+            });
+        }
         if initialize_incremental_vacuum {
             connection
                 .pragma_update(None, "auto_vacuum", "INCREMENTAL")
@@ -723,6 +742,12 @@ impl DurableKernelStateStore {
             operation: "durable_state.acquire_choices",
             message: error.to_string(),
         })?;
+        // Zero is SQLite's default for both new and previously unstamped databases.
+        if version == 0 {
+            connection
+                .pragma_update(None, "user_version", STATE_FORMAT_VERSION)
+                .map_err(version_error)?;
+        }
         let outside_followed = Arc::new(agent_lifecycle::outside::Followed::default());
         let writer = DurableStateWriter::start(&path, Arc::clone(&outside_followed))?;
         connection
@@ -3709,6 +3734,127 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn durable_state_open_stamps_format_version_and_preserves_incremental_vacuum() {
+        let dir = crate::test_support::TestTempDir::new("durable-state-format-stamp");
+        let path = dir.path().join("kernel.db");
+        let store = DurableKernelStateStore::open(path.clone()).expect("fresh store should open");
+        drop(store);
+
+        let connection = Connection::open(&path).expect("sqlite should reopen");
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("user_version should read");
+        let auto_vacuum: i64 = connection
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .expect("auto_vacuum should read");
+        assert_eq!(
+            version, 1,
+            "fresh durable state should stamp format version 1"
+        );
+        assert_eq!(
+            auto_vacuum, 2,
+            "fresh durable state must preserve INCREMENTAL auto_vacuum"
+        );
+    }
+
+    #[test]
+    fn durable_state_open_rejects_newer_format_version_without_mutating_database() {
+        let dir = crate::test_support::TestTempDir::new("durable-state-newer-version");
+        let path = dir.path().join("kernel.db");
+        let store = DurableKernelStateStore::open(path.clone()).expect("initial store should open");
+        drop(store);
+
+        // Keep the last handle open so SQLite cannot checkpoint the WAL on close.
+        let writer = Connection::open(&path).unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer.pragma_update(None, "user_version", 99).unwrap();
+
+        let error = DurableKernelStateStore::open(path.clone())
+            .expect_err("older kernel must refuse state written by a newer format version");
+        let message = error.to_string();
+        assert!(
+            message.contains("state format 99"),
+            "error should name the database state format version: {message}"
+        );
+        assert!(
+            message.contains("supports format 1"),
+            "error should name this kernel's supported format version: {message}"
+        );
+        assert!(
+            message.to_ascii_lowercase().contains("downgrad"),
+            "error should explain that downgrading kernel state is not supported: {message}"
+        );
+
+        let connection = Connection::open(&path).expect("sqlite should still open");
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("user_version should remain intact");
+        assert_eq!(version, 99, "refused open must not overwrite user_version");
+    }
+
+    #[test]
+    fn durable_state_open_rejects_negative_format_version() {
+        let dir = crate::test_support::TestTempDir::new("durable-state-negative-version");
+        let path = dir.path().join("kernel.db");
+        {
+            let connection = Connection::open(&path).expect("sqlite should create db");
+            connection
+                .execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)", [])
+                .expect("probe table should create");
+            connection
+                .pragma_update(None, "user_version", -1_i32)
+                .expect("simulate corrupt negative format version");
+        }
+
+        let error = DurableKernelStateStore::open(path)
+            .expect_err("negative format version must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("-1"),
+            "error should name the invalid format version: {message}"
+        );
+    }
+
+    #[test]
+    fn durable_state_open_upgrades_unversioned_preexisting_database() {
+        let dir = crate::test_support::TestTempDir::new("durable-state-unversioned");
+        let path = dir.path().join("kernel.db");
+        let store = DurableKernelStateStore::open(path.clone()).expect("initial store should open");
+        let event = store
+            .append_event(
+                "session.updated",
+                Some("room-1".into()),
+                serde_json::json!({"id": "room-1"}),
+            )
+            .expect("event should append");
+        drop(store);
+
+        {
+            let connection = Connection::open(&path).expect("sqlite should open");
+            connection
+                .pragma_update(None, "user_version", 0_u32)
+                .expect("simulate pre-versioning database");
+        }
+
+        let reopened =
+            DurableKernelStateStore::open(path.clone()).expect("unversioned DB should open");
+        let loaded = reopened
+            .load_restore_events_after_batch(0, 10)
+            .expect("events should still load");
+        assert!(loaded.iter().any(|e| e.event_id == event.event_id));
+        drop(reopened);
+
+        let connection = Connection::open(&path).expect("sqlite should reopen");
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("user_version should read");
+        assert_eq!(
+            version, 1,
+            "unversioned DB should be stamped with version 1"
+        );
     }
 }
 
