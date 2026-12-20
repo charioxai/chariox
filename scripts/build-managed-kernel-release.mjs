@@ -16,6 +16,7 @@ import {
   reconcileManagedReleaseBuild,
   validateBuildMetadata,
 } from "./managed-release-settlement.mjs"
+import { assertLinuxElfPortability } from "./lib/linux-elf-portability.mjs"
 
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex")
 const BUILD_TARGET = "x86_64-unknown-linux-gnu"
@@ -880,6 +881,13 @@ export async function runManagedKernelReleaseBuild(options, {
       const sourceBinary = join(pending, name)
       await copyFile(exportedBinary, sourceBinary, constants.COPYFILE_EXCL)
       await chmod(sourceBinary, LIBRARY_ARTIFACTS.has(name) ? 0o644 : 0o755)
+      if (!LIBRARY_ARTIFACTS.has(name) || /\.so(?:\.\d+)*$/.test(name)) {
+        await assertLinuxElfPortability(sourceBinary, {
+          platform: "linux-x64",
+          kind: LIBRARY_ARTIFACTS.has(name) ? "codec" : "executable",
+          label: name,
+        })
+      }
     }
     const builtinAppEntries = await validateBuiltinAppsDirectory(options["builtin-apps-dir"])
     const stagedBuiltinApps = join(pending, "builtin-apps")

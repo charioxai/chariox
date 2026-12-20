@@ -162,6 +162,14 @@ jobs:
         run: |
           node scripts/build-chariox-setup.mjs --version "$VERSION" --public-key "$SETUP_PUBLIC_KEY" --target ${{ matrix.platform }} --output "$RUNNER_TEMP/setup"
           cp "$RUNNER_TEMP/setup/chariox-setup" unsigned/bin/
+      - name: Check Linux release ELF portability across distros
+        if: startsWith(matrix.platform, 'linux-')
+        run: |
+          node scripts/lib/linux-elf-portability.mjs \
+            --platform "${{ matrix.platform }}" \
+            --glibc-floor "${{ matrix.glibc_floor }}" \
+            --require-elf \
+            unsigned/bin/* unsigned/lib/chariox/display-codecs/*.so.*
       # A tarball keeps the executable modes that an artifact upload drops.
       - run: tar -czf unsigned-${{ matrix.platform }}.tar.gz -C unsigned .
       - uses: actions/upload-artifact@v4
@@ -238,6 +246,7 @@ jobs:
           out="$RUNNER_TEMP/out"
           node scripts/release-bundle.mjs slice-context --source-commit "$COMMIT" --output "$RUNNER_TEMP/slice-build-context"
           node scripts/release-bundle.mjs assemble --platform linux-x64 --version "$VERSION" --source-commit "$COMMIT" \
+            --glibc-floor 2.35 \
             --executables "$RUNNER_TEMP/executables" \
             --slice-build-context "$RUNNER_TEMP/slice-build-context" \
             --builtin-apps-dir "$RUNNER_TEMP/builtin-apps" \
@@ -324,6 +333,7 @@ jobs:
           out="$RUNNER_TEMP/out"
           node scripts/release-bundle.mjs slice-context --source-commit "$COMMIT" --output "$RUNNER_TEMP/slice-build-context"
           node scripts/release-bundle.mjs assemble --platform linux-arm64 --version "$VERSION" --source-commit "$COMMIT" \
+            --glibc-floor 2.39 \
             --executables "$RUNNER_TEMP/executables" \
             --slice-build-context "$RUNNER_TEMP/slice-build-context" \
             --builtin-apps-dir "$RUNNER_TEMP/builtin-apps" \

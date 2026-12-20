@@ -5,12 +5,20 @@ import { copyFile, chmod, lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/p
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { assertLinuxElfPortability } from "./lib/linux-elf-portability.mjs"
 
 export async function packageSetupLinux(binary, output, version, arch = "amd64") {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version ?? "")) throw new Error("public Setup version required")
   if (!["amd64", "arm64"].includes(arch)) throw new Error(`unsupported Debian package architecture: ${arch}`)
   const meta = await lstat(binary)
   if (!meta.isFile() || meta.isSymbolicLink()) throw new Error("regular unsigned Setup executable required")
+  await assertLinuxElfPortability(binary, {
+    platform: arch === "arm64" ? "linux-arm64" : "linux-x64",
+    glibcFloor: process.env.CHARIOX_GLIBC_FLOOR || undefined,
+    glibcxxFloor: process.env.CHARIOX_GLIBCXX_FLOOR || undefined,
+    kind: "executable",
+    label: "chariox-setup",
+  })
   const scratch = await mkdtemp(join(tmpdir(), "chariox-setup-deb-"))
   try {
     await mkdir(join(scratch, "DEBIAN")); await mkdir(join(scratch, "usr/bin"), { recursive: true })
