@@ -7,8 +7,9 @@ import type { SendRequest } from "./kernel-files.js"
 
 export const MAX_INLINE_STDIN_BYTES = 64 * 1024
 export const EXEC_REQUEST_MARGIN_SECONDS = 30
+export type KernelExecInput = ProgramInput | { kind: "stream"; stream: Readable }
 export type KernelExecOptions = {
-  command: readonly string[]; directory?: string | undefined; timeoutSeconds: number; stdin?: ProgramInput | undefined; signals?: NodeJS.Process
+  command: readonly string[]; directory?: string | undefined; timeoutSeconds: number; stdin?: KernelExecInput | undefined; signals?: NodeJS.Process
 }
 
 const STDIN_PROBE_MS = 250
@@ -125,7 +126,9 @@ function showsDataOrEnd(input: Readable, ms: number): Promise<boolean> {
 export function runKernelExec(options: KernelExecOptions, send: SendRequest, stdout: Writable): Promise<number> {
   const stdin = options.stdin?.kind === "inline"
     ? Readable.from([Buffer.from(options.stdin.data_base64, "base64")])
-    : undefined
+    : options.stdin?.kind === "stream"
+      ? options.stdin.stream
+      : undefined
   return runExec({
     command: options.command, directory: options.directory, timeoutSeconds: options.timeoutSeconds,
     stdinFile: options.stdin?.kind === "file" ? options.stdin.path : undefined,
