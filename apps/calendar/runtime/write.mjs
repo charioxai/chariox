@@ -33,9 +33,7 @@ export async function writeRemote(store, remote, calendar, action, event, undoin
       }
       if (current?.matched) {
         const updated = store.event(current.matched);
-        if (updated && signatureFor(updated, 'create', null) === signature) {
-          return { updated, signature, recovered: true };
-        }
+        if (updated) return { updated, signature, recovered: true };
         store.finishWrite(signature);
         current = null;
       }

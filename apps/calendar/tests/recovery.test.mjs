@@ -599,6 +599,112 @@ test('CalDAV edit and respond PUT without ETag followed by readback 404 stay unc
   }
 });
 
+test('lost create/invite reconciles even when provider augments attendees or normalizes notes', async (t) => {
+  // Google returns organizer/self in attendees on invite create
+  {
+    const items = new Map();
+    let epoch = 1;
+    let loss = false;
+    let posts = 0;
+    const remote = remoteCalendars(
+      async () => [{ account: 'Work', bindingId: 'g', authKind: 'oauth2', host: 'www.googleapis.com' }],
+      async (_, url, { method = 'GET', body } = {}) => {
+        if (url.endsWith('calendarList'))
+          return asJson({ items: [{ id: 'one', summary: 'Work', accessRole: 'owner' }] });
+        if (method === 'GET') return asJson({ items: [...items.values()], nextSyncToken: String(epoch) });
+        posts++;
+        epoch++;
+        const data = JSON.parse(body);
+        const attendees = [
+          { email: me, self: true, organizer: true, responseStatus: 'accepted' },
+          ...(data.attendees ?? []),
+        ];
+        items.set(data.id, { ...data, attendees, id: data.id, etag: 'v' + epoch });
+        if (loss) {
+          loss = false;
+          throw Error('RESPONSE_LOST');
+        }
+        return asJson(items.get(data.id));
+      },
+    );
+    const app = createCalendar({
+      file: ':memory:',
+      remote,
+      now: () => startMs - day,
+      schedule: { set() {}, cancel() {} },
+      notifications: { clear() {}, raise() {} },
+    });
+    t.after(() => app.lifecycle.shutdown());
+    await app.tools.calendar_sync();
+    const calId = app.tools.calendar_list().calendars[1].id;
+    const input = { calendarId: calId, title: 'Syncup', startMs, endMs, guests: [guest] };
+    loss = true;
+    await assert.rejects(app.tools.calendar_invite(input), /RESPONSE_LOST/);
+    const recovered = await app.tools.calendar_invite(input);
+    assert.equal(posts, 1);
+    assert.equal(items.size, 1);
+    assert.equal(app.tools.calendar_events(span).events.length, 1);
+    assert.equal(app.tools.calendar_events(span).events[0].id, recovered.id);
+    assert.equal(app.tools.view_state().uncertain, false);
+  }
+
+  // Microsoft Graph normalizes \n to \r\n in plain-text body.content
+  {
+    const items = new Map();
+    let epoch = 1;
+    let loss = false;
+    let posts = 0;
+    const remote = remoteCalendars(
+      async () => [{ account: 'Work', bindingId: 'm', authKind: 'oauth2', host: 'graph.microsoft.com' }],
+      async (_, url, { method = 'GET', body } = {}) => {
+        if (url.endsWith('/calendars'))
+          return asJson({ value: [{ id: 'one', name: 'Work', canEdit: true, isDefaultCalendar: true }] });
+        if (method === 'GET')
+          return asJson({
+            value: [...items.values()],
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/calendarView/delta?delta=' + epoch,
+          });
+        posts++;
+        epoch++;
+        const data = JSON.parse(body);
+        const id = 'evt-' + epoch;
+        const normalized = {
+          ...data,
+          id,
+          '@odata.etag': 'v' + epoch,
+          isOrganizer: true,
+          body: { contentType: 'text', content: data.body.content.replaceAll('\n', '\r\n') },
+        };
+        items.set(id, normalized);
+        if (loss) {
+          loss = false;
+          throw Error('RESPONSE_LOST');
+        }
+        return asJson(normalized);
+      },
+    );
+    const app = createCalendar({
+      file: ':memory:',
+      remote,
+      now: () => startMs - day,
+      schedule: { set() {}, cancel() {} },
+      notifications: { clear() {}, raise() {} },
+    });
+    t.after(() => app.lifecycle.shutdown());
+    await app.tools.calendar_sync();
+    const calId = app.tools.calendar_list().calendars[1].id;
+    const input = { calendarId: calId, title: 'Notes', startMs, endMs, notes: 'Line 1\nLine 2' };
+    loss = true;
+    await assert.rejects(app.tools.calendar_create(input), /RESPONSE_LOST/);
+    const recovered = await app.tools.calendar_create(input);
+    assert.equal(posts, 1);
+    assert.equal(items.size, 1);
+    assert.equal(app.tools.calendar_events(span).events.length, 1);
+    assert.equal(app.tools.calendar_events(span).events[0].id, recovered.id);
+    assert.equal(app.tools.view_state().uncertain, false);
+  }
+});
+
 test('transport marks pre-dispatch connection failure as notSent so local state stays certain', async () => {
   const send = calendarRequest({
     createConnection() {
