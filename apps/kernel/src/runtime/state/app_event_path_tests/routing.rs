@@ -589,6 +589,33 @@ async fn targets() {
 }
 
 #[test]
+fn binding_a_publication_that_does_not_exist_says_the_target_is_not_found() {
+    on_runtime(unknown_publication);
+}
+
+/// Row 1115: a person's binding to a publication that was deleted (or never existed) is
+/// refused as not found, not answered with a retryable storage failure.
+async fn unknown_publication() {
+    let fixture = Fixture::new().await;
+    let state = fixture.state();
+    let (session, _) = fixture.sessions[0].clone();
+    assert_eq!(
+        state
+            .app_routing_bind_workflow(
+                &scope(5),
+                &Acting::Person,
+                "changed".into(),
+                session,
+                "01a1cf23681a0003".into(),
+                None,
+            )
+            .await,
+        Err(RoutingError::TargetNotFound)
+    );
+    fixture.stop().await;
+}
+
+#[test]
 fn a_call_a_person_approved_acts_for_the_person_and_a_background_call_only_cleans_up() {
     on_runtime(approved_and_background);
 }

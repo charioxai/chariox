@@ -435,10 +435,18 @@ pub(crate) fn drain_claude_events(
         .as_ref()
         .and_then(|domain| domain.memory_limit_bytes())
     {
+        let notice = state
+            .resources
+            .as_ref()
+            .and_then(|domain| domain.memory_stop_notice());
         batch.process_memory_limit_bytes = Some(limit);
         batch.terminal_failure = Some(
-            super::ProviderRunTermination::memory_limit(limit, crate::session::unix_epoch_ms())
-                .reason,
+            super::ProviderRunTermination::memory_limit_with_notice(
+                limit,
+                notice,
+                crate::session::unix_epoch_ms(),
+            )
+            .reason,
         );
         batch.prompt_completed = state.active_turn_id.is_some();
         state.exit_reported = true;
@@ -472,8 +480,21 @@ pub(crate) fn drain_claude_events(
                     batch.prompt_completed = state.active_turn_id.is_some();
                     clear_active_claude_turn(state);
                 } else if !status.success() || state.active_turn_id.is_some() {
-                    batch.terminal_failure = Some(format!(
-                        "Claude Code exited before completing the active turn: {status}"
+                    crate::logging::warn_with_fields(
+                        "daemon.provider.claude",
+                        "Claude process exited before completing the active turn",
+                        serde_json::json!({
+                            "provider_run_id": run.id(),
+                            "exit_status": status.to_string(),
+                            "had_active_turn": state.active_turn_id.is_some(),
+                        }),
+                    );
+                    let reason = "Claude stopped unexpectedly before finishing the reply.";
+                    batch.terminal_failure = Some(reason.to_string());
+                    batch.turn_outcome = Some(super::TurnOutcome::new(
+                        super::TurnOutcomeKind::ProviderCrashed,
+                        true,
+                        reason,
                     ));
                     batch.prompt_completed = state.active_turn_id.is_some();
                     clear_active_claude_turn(state);
@@ -482,8 +503,21 @@ pub(crate) fn drain_claude_events(
             Ok(None) => {}
             Err(error) => {
                 state.exit_reported = true;
-                batch.terminal_failure =
-                    Some(format!("failed to poll Claude Code process: {error}"));
+                crate::logging::warn_with_fields(
+                    "daemon.provider.claude",
+                    "failed to poll Claude process status",
+                    serde_json::json!({
+                        "provider_run_id": run.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+                let reason = "Claude stopped unexpectedly.";
+                batch.terminal_failure = Some(reason.to_string());
+                batch.turn_outcome = Some(super::TurnOutcome::new(
+                    super::TurnOutcomeKind::ProviderCrashed,
+                    true,
+                    reason,
+                ));
             }
         }
     }
@@ -537,14 +571,17 @@ fn end_turn_without_runtime_tools(
     };
     state.child.stop();
     clear_active_claude_turn(state);
-    let reason = format!(
-        "Claude Code could not connect to this kernel's Chariox tools (status: {status}), so the turn was stopped before it ran without them. A new Claude process connects again; if this repeats, the kernel is overloaded."
+    crate::logging::warn_with_fields(
+        "daemon.provider.claude",
+        "Claude could not connect to Chariox tools; stopping turn",
+        serde_json::json!({ "status": status }),
     );
-    batch.terminal_failure = Some(reason.clone());
+    let reason = "Claude could not connect to Chariox tools, so this request was stopped.";
+    batch.terminal_failure = Some(reason.to_string());
     batch.turn_outcome = Some(super::TurnOutcome::new(
-        super::TurnOutcomeKind::Other,
+        super::TurnOutcomeKind::StreamEnded,
         true,
-        &reason,
+        reason,
     ));
     batch.prompt_completed = true;
     true
@@ -598,23 +635,42 @@ fn apply_claude_turn_stall_policy(
         ClaudeTurnStallAction::Restart | ClaudeTurnStallAction::Fail => {
             state.child.stop();
             clear_active_claude_turn(state);
-            batch.terminal_failure = Some(
-                "Claude Code stopped emitting runtime events; the active turn was ended after its bounded recovery attempt"
-                    .to_string(),
+            crate::logging::warn_with_fields(
+                "daemon.provider.claude",
+                "Claude stopped emitting runtime events; active turn ended after bounded recovery attempt",
+                serde_json::json!({
+                    "provider_run_id": run.id(),
+                    "stall_timeout_secs": claude_turn_stall_timeout().as_secs(),
+                }),
             );
+            let reason = "Claude stopped responding, so this request was stopped.";
+            batch.terminal_failure = Some(reason.to_string());
+            batch.turn_outcome = Some(super::TurnOutcome::new(
+                super::TurnOutcomeKind::StreamEnded,
+                true,
+                reason,
+            ));
             batch.prompt_completed = true;
             Ok(())
         }
         ClaudeTurnStallAction::FailStart => {
             state.child.stop();
             clear_active_claude_turn(state);
+            crate::logging::warn_with_fields(
+                "daemon.provider.claude",
+                "Claude did not finish starting within start budget",
+                serde_json::json!({
+                    "provider_run_id": run.id(),
+                    "start_budget_secs": CLAUDE_START_BUDGET.as_secs(),
+                }),
+            );
             let reason = format!(
-                "Claude Code did not finish starting within {} s: it had not connected this kernel's Chariox tools or reported its start. The turn was stopped; send the request again to start a new Claude process. If this repeats, the kernel is overloaded.",
+                "Claude did not finish starting within {} seconds, so this request was stopped.",
                 CLAUDE_START_BUDGET.as_secs()
             );
             batch.terminal_failure = Some(reason.clone());
             batch.turn_outcome = Some(super::TurnOutcome::new(
-                super::TurnOutcomeKind::Other,
+                super::TurnOutcomeKind::StreamEnded,
                 true,
                 &reason,
             ));
@@ -649,7 +705,7 @@ fn retry_stalled_claude_turn(
     batch.chunks.push(crate::provider::ProviderPromptChunk {
         kind: TerminalOutputKind::ProviderStatus,
         merge_key: Some(crate::provider::PROVIDER_CONNECTION_RETRY_MERGE_KEY.to_string()),
-        bytes: crate::provider::provider_retry_status("Claude", Some("runtime unresponsive"))
+        bytes: crate::provider::provider_retry_status("Claude", Some("not responding"))
             .into_bytes(),
     });
     Ok(())
@@ -685,10 +741,9 @@ fn handle_claude_tool_uses(
         .skill_tool_delivery_acknowledgements
         .extend(state.tool_transcript.take_skill_deliveries());
     if state.tool_transcript.take_truncation_notice() {
-        batch.notices.push(
-            "Claude tool transcript truncated to resource limits; provider execution is unchanged"
-                .to_string(),
-        );
+        batch
+            .notices
+            .push("Some long tool output from Claude was shortened to fit.".to_string());
     }
     Ok(())
 }
@@ -970,7 +1025,41 @@ fn write_claude_hidden_context(
     })?;
     state.delivered_hidden_base =
         (!envelope.hidden_base.is_empty()).then(|| envelope.hidden_base.clone());
+    // Row 1274: Claude's compaction can drop the prompt hook's context that named this turn's
+    // ids; its SessionStart hook (source "compact") adds them back from this file. A steer
+    // continues the same turn and keeps the ids a new turn wrote.
+    if !envelope.steering {
+        let ids = claude_turn_id_blocks(&envelope.hidden_system_context);
+        std::fs::write(claude_turn_ids_path(path), ids).map_err(|error| {
+            DaemonError::ProviderProtocol {
+                provider_run_id: provider_run_id.to_string(),
+                operation: "claude_turn_ids_write",
+                message: error.to_string(),
+            }
+        })?;
+    }
     Ok(())
+}
+
+fn claude_turn_ids_path(context_file: &std::path::Path) -> std::path::PathBuf {
+    let mut path = context_file.as_os_str().to_owned();
+    path.push(".turn-ids");
+    std::path::PathBuf::from(path)
+}
+
+/// The blocks of a turn's hidden context that name its work_id and origin_prompt_id.
+fn claude_turn_id_blocks(context: &str) -> String {
+    ["chariox-work-context", "chariox-agent-message-origin"]
+        .iter()
+        .filter_map(|tag| {
+            let open = format!("<{tag}>");
+            let close = format!("</{tag}>");
+            let start = context.find(&open)?;
+            let end = context[start..].find(&close)? + start + close.len();
+            Some(&context[start..end])
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -1311,7 +1400,7 @@ mod tests {
         assert!(
             outcome
                 .reason
-                .contains("did not finish starting within 120 s"),
+                .contains("did not finish starting within 120 seconds"),
             "{}",
             outcome.reason
         );
@@ -1319,6 +1408,94 @@ mod tests {
             batch.terminal_failure.as_deref(),
             Some(outcome.reason.as_str())
         );
+    }
+
+    #[test]
+    fn claude_stall_and_startup_failures_use_plain_words_without_internal_jargon() {
+        let forbidden = [
+            "runtime events",
+            "bounded recovery",
+            "bounded restart",
+            "kernel",
+            "check the provider account",
+            "runtime unresponsive",
+        ];
+        let assert_plain = |label: &str, outcome: &super::super::TurnOutcome| {
+            assert_ne!(
+                outcome.kind,
+                super::super::TurnOutcomeKind::Other,
+                "{label}: must not classify as `other`: {outcome:?}"
+            );
+            assert!(outcome.retryable, "{label}: must be retryable: {outcome:?}");
+            let notice = outcome.notice();
+            let lower = notice.to_ascii_lowercase();
+            for term in forbidden {
+                assert!(
+                    !lower.contains(term),
+                    "{label}: notice leaked internal term `{term}`: `{notice}`"
+                );
+            }
+            assert_eq!(
+                notice.matches("Send the request again.").count(),
+                1,
+                "{label}: notice should end with a single recovery sentence: `{notice}`"
+            );
+        };
+
+        // Stall after recovery attempt (Fail)
+        let (mut state, mut batch) = parser_state();
+        let run = stall_test_run("run-stall-plain-words");
+        let now = std::time::Instant::now();
+        let stalled_since = now
+            .checked_sub(super::claude_turn_stall_timeout() + std::time::Duration::from_secs(1))
+            .expect("monotonic clock");
+        state.turn_watchdog.record_process_init();
+        state.turn_watchdog.begin(stalled_since);
+        state.turn_watchdog.record_restart(stalled_since);
+        super::apply_claude_turn_stall_policy(&run, &mut state, &mut batch)
+            .expect("stall policy should settle");
+        assert!(batch.prompt_completed);
+        let stall_outcome = batch
+            .turn_outcome
+            .clone()
+            .expect("stalled turn must carry a typed retryable TurnOutcome");
+        assert!(
+            stall_outcome.reason.contains("Claude stopped responding"),
+            "{}",
+            stall_outcome.reason
+        );
+        assert_plain("claude stall", &stall_outcome);
+
+        // Start budget exceeded (FailStart)
+        let (mut state, mut batch) = parser_state();
+        let waiting_since = now
+            .checked_sub(super::CLAUDE_START_BUDGET + std::time::Duration::from_secs(1))
+            .expect("monotonic clock");
+        state.turn_watchdog.begin(waiting_since);
+        super::apply_claude_turn_stall_policy(&run, &mut state, &mut batch)
+            .expect("start timeout should settle");
+        let start_outcome = batch
+            .turn_outcome
+            .clone()
+            .expect("start timeout must carry TurnOutcome");
+        assert_plain("claude start timeout", &start_outcome);
+
+        // Chariox tools unavailable
+        let (mut state, mut batch) = parser_state();
+        state.runtime_tools_unavailable = Some("failed".to_string());
+        assert!(super::end_turn_without_runtime_tools(
+            &mut state, &mut batch
+        ));
+        let tools_outcome = batch
+            .turn_outcome
+            .clone()
+            .expect("missing tools failure must carry TurnOutcome");
+        assert!(
+            !tools_outcome.reason.contains("(status:"),
+            "{}",
+            tools_outcome.reason
+        );
+        assert_plain("claude tools unavailable", &tools_outcome);
     }
 
     #[test]
@@ -1693,7 +1870,9 @@ done
             .terminal_failure
             .expect("a turn without its Chariox tools must end failed");
         assert!(
-            failure.contains("could not connect to this kernel's Chariox tools (status: failed)"),
+            failure.contains(
+                "Claude could not connect to Chariox tools, so this request was stopped."
+            ),
             "{failure}"
         );
         let outcome = batch
@@ -3048,6 +3227,50 @@ done
         );
         envelope.hidden_base = base.to_string();
         envelope
+    }
+
+    /// Row 1274: the running turn's ids stay available for the compaction hook; a steer keeps them.
+    #[test]
+    fn claude_turn_ids_survive_for_the_compaction_hook() {
+        let (mut state, _) = parser_state();
+        let file = std::env::temp_dir().join(format!(
+            "chariox-turn-ids-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        state.context_file = Some(file.clone());
+        let ids = || std::fs::read_to_string(format!("{}.turn-ids", file.display())).unwrap();
+        let turn = "<chariox-work-context>work_id `work-1` origin_prompt_id `prompt-1`</chariox-work-context>\nother text\n<chariox-agent-message-origin>use `prompt-1`</chariox-agent-message-origin>";
+        write_claude_hidden_context("run-1", &mut state, &envelope_with("BASE", turn)).unwrap();
+        assert_eq!(
+            ids(),
+            "<chariox-work-context>work_id `work-1` origin_prompt_id `prompt-1`</chariox-work-context>\n<chariox-agent-message-origin>use `prompt-1`</chariox-agent-message-origin>"
+        );
+        let steer = envelope_with(
+            "BASE",
+            "<chariox-agent-message-origin>use `prompt-1`</chariox-agent-message-origin>",
+        )
+        .with_steering(true);
+        write_claude_hidden_context("run-1", &mut state, &steer).unwrap();
+        assert!(
+            ids().contains("work_id `work-1`"),
+            "a steer erased the turn's work_id"
+        );
+        write_claude_hidden_context(
+            "run-1",
+            &mut state,
+            &envelope_with(
+                "BASE",
+                "<chariox-work-context>work_id `work-2`</chariox-work-context>",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            ids(),
+            "<chariox-work-context>work_id `work-2`</chariox-work-context>"
+        );
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(format!("{}.turn-ids", file.display()));
     }
 
     /// The prompt hook adds the file to Claude's history on every prompt, so the

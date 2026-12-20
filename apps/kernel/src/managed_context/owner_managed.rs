@@ -264,13 +264,19 @@ pub(crate) fn admission_error(message: impl Into<String>) -> DaemonError {
         | "Copy history scan failed or exceeded its 120 second time limit" => "history_scan_failed",
         _ => "other",
     };
+    let code = match reason {
+        "credential_free_refused" => "credential_free_refused",
+        "scan_size_limit" => "managed_context_scan_limit_exceeded",
+        "history_scan_failed" => "managed_context_history_scan_failed",
+        _ => "owner_managed_context_unauthorized",
+    };
     crate::logging::warn_with_fields(
         "daemon.managed_context.owner",
         "MP-08 owner admission refused",
         serde_json::json!({"reason": reason}),
     );
     DaemonError::ManagedContext {
-        code: "owner_managed_context_unauthorized",
+        code,
         operation: "owner-managed context transfer",
         message,
         retryable: false,
@@ -583,6 +589,41 @@ mod tests {
                     ..
                 }
             ));
+        }
+    }
+
+    #[test]
+    fn admission_error_emits_distinct_codes_for_credential_free_and_scan_stops() {
+        for (message, expected_code) in [
+            (
+                "credential-free context contains credential-bearing or unclassifiable material",
+                "credential_free_refused",
+            ),
+            (
+                "Copy exceeds the 1 GiB scan-byte limit",
+                "managed_context_scan_limit_exceeded",
+            ),
+            (
+                "Copy history scan exceeded the 120 second time limit",
+                "managed_context_history_scan_failed",
+            ),
+            (
+                "owner-managed context must exclude all credentials",
+                "owner_managed_context_unauthorized",
+            ),
+        ] {
+            let error = admission_error(message);
+            assert!(
+                matches!(
+                    error,
+                    DaemonError::ManagedContext {
+                        code,
+                        retryable: false,
+                        ..
+                    } if code == expected_code
+                ),
+                "unexpected error for {message}: {error:?}"
+            );
         }
     }
 

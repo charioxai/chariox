@@ -4,6 +4,7 @@
 //! home unlocks the Vault before and stores the value after.
 use super::capture::{captured_handle, check_capture_request, Captured};
 use super::copy::parse_copy_args;
+use super::uses::parse_uses_args;
 use super::*;
 use crate::transport::relay_peer::{
     HomeVaultCapture, RelayPeerRequest, RelayPeerResponse, RemoteCredentialSecretInput,
@@ -157,6 +158,16 @@ impl KernelRuntimeState {
                         .copy_in_vault(&actor, &recheck, &|_| Ok(()), parse_copy_args(arguments)?)
                         .await
                 }
+                VAULT_USES => {
+                    state
+                        .update_uses_in_vault(
+                            &actor,
+                            &recheck,
+                            &|target| target.validate(),
+                            parse_uses_args(arguments)?,
+                        )
+                        .await
+                }
                 other => Err(error(format!("`{other}` is not a forwarded Vault tool"))),
             }
         })
@@ -202,7 +213,7 @@ impl KernelRuntimeState {
                     secret,
                 } => {
                     check_capture_request(&request_id, label.as_deref())?;
-                    use_binding.target.validate()?;
+                    use_binding.validate()?;
                     let host = service_host(&host)?;
                     let secret = secret.into_zeroizing();
                     let result = state

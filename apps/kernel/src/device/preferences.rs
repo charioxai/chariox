@@ -18,6 +18,8 @@ fn unavailable(error: impl std::fmt::Display) -> DaemonError {
     }
 }
 
+const SHELL_NOTIFICATION_IDS: &str = "shell-notifications.json";
+
 #[derive(Default, Deserialize, Serialize)]
 struct Quiet {
     started_at_ms: Option<u64>,
@@ -74,6 +76,35 @@ impl DeviceServices {
                 do_not_disturb: quiet.started_at_ms.is_some(),
             },
         })
+    }
+
+    /// Whether Do Not Disturb is active right now. Fails closed to `true` on read error so a
+    /// storage fault never wakes or reveals notifications on a quiet device.
+    pub(crate) async fn do_not_disturb(&self) -> bool {
+        let _lock = self.notification_lock.lock().await;
+        match self.setting::<Quiet>("notifications.json").await {
+            Ok(quiet) => quiet.started_at_ms.is_some(),
+            Err(_) => true,
+        }
+    }
+
+    /// What the shell task keeps across kernel restarts about the notifications the shell shows
+    /// (card ids and shell ids, never a card's words): `None` when nothing was kept (a first
+    /// start), `Some(Err(why))` when what was kept is not a `T`.
+    pub(crate) async fn shell_notification_ids<T: DeserializeOwned>(
+        &self,
+    ) -> Option<Result<T, String>> {
+        match fs::read(self.environment.settings_dir.join(SHELL_NOTIFICATION_IDS)).await {
+            Ok(data) => Some(serde_json::from_slice(&data).map_err(|error| error.to_string())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => Some(Err(error.to_string())),
+        }
+    }
+
+    /// Only the shell task writes these ids. A failed save is logged (by `save_setting`), and
+    /// the next change saves again.
+    pub(crate) async fn save_shell_notification_ids(&self, ids: &impl Serialize) {
+        let _ = self.save_setting(SHELL_NOTIFICATION_IDS, ids).await;
     }
 
     /// Keep periods that could still cover an Inbox card, including a snoozed one.

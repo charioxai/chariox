@@ -805,6 +805,50 @@ async fn a_queued_message_behind_a_held_wake_starts_nothing() {
     assert!(!f.child_is_running());
 }
 
+/// An urgent message that was already attempted once (e.g. deferred or transiently rejected)
+/// still passes a blocked task's held wake once the agent is idle, instead of getting stranded
+/// behind `attempted_at_ms IS NULL`.
+#[tokio::test]
+async fn a_deferred_urgent_message_still_passes_a_held_wake_for_an_idle_agent() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let (task, held) = f.blocked_task_with_held_wake();
+    let message = f.message("urgent-deferred-to-blocked", true, false);
+    f.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Defer {
+            room: f.room.clone(),
+            agent: f.child.clone(),
+            sequence: message.sequence,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.child)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        f.state_of(message.sequence),
+        "acknowledged",
+        "a deferred urgent message must still wake an idle agent past a blocked task's held wake"
+    );
+    assert!(f.child_is_running());
+    assert_eq!(f.state_of(held), "pending");
+    let blocked = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_task(&task)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        blocked.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Blocked
+    );
+}
+
 /// An urgent message steers the child's running turn, and that turn ends while the steer waits
 /// for its provider lane: the steer is skipped at the native write. The message goes back to
 /// pending and is delivered again at once, as a turn of its own, instead of waiting unseen.
@@ -986,4 +1030,276 @@ async fn a_delivery_attempt_refused_by_the_ended_limit_raises_no_person_card() {
             .all(|item| item.is_pane_status()),
         "the recovery is only pane status"
     );
+}
+
+#[tokio::test]
+async fn urgent_message_behind_open_sibling_window_does_not_clear_window() {
+    use crate::durable_state::agent_lifecycle::occurrence;
+    let f = Fixture::with_child_provider("dev-stub");
+    // Spawn a sub-agent under `f.child` (which starts idle with no active prompt), then mark
+    // `f.child` as owner-stopped so an urgent message behind the open sibling window is held
+    // without erasing the window.
+    let grandchild = {
+        let mut sessions = f.runtime.owned.session_store.write();
+        f.runtime
+            .owned
+            .agent_store
+            .create_agent(
+                crate::agent::CreateAgentRequest::new(&f.room, "dev-stub")
+                    .with_parent_agent_id(&f.child),
+                &mut sessions,
+            )
+            .unwrap()
+    };
+    let store = &f.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let Outcome::Task(child_task) = store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: f.room.clone(),
+            agent: f.child.clone(),
+            prompt: "owner-stopped-child-turn".into(),
+            run: Some("child-run".into()),
+            now,
+        })
+        .unwrap()
+    else {
+        panic!("task")
+    };
+    store
+        .agent_lifecycle(Operation::NoteTurnCancel {
+            task: child_task.task_id,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Settle {
+            room: f.room.clone(),
+            agent: f.child.clone(),
+            prompt: child_task.prompt_id,
+            run: "child-run".into(),
+            has_answer: false,
+            cancelled: true,
+            now,
+        })
+        .unwrap();
+    // Keep `grandchild` in `Working` state so `f.child` has a working sibling.
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: f.room.clone(),
+            agent: grandchild.id().into(),
+            prompt: "working-sibling-turn".into(),
+            run: None,
+            now,
+        })
+        .unwrap();
+    // Front row: `child_finished` event for `f.child` opens the sibling window.
+    let Outcome::Event(front) = store
+        .agent_lifecycle(Operation::Occur(occurrence(
+            &f.room,
+            &f.child,
+            "done-sibling",
+            "child-finished-front",
+            "child_finished",
+            serde_json::json!({}),
+        )))
+        .unwrap()
+    else {
+        panic!("event")
+    };
+    // Second row: urgent `message` behind the `child_finished` front.
+    let mut urgent = occurrence(
+        &f.room,
+        &f.child,
+        "peer",
+        "urgent-behind-sibling-window",
+        "message",
+        serde_json::json!({"message": "urgent while sibling works"}),
+    );
+    urgent.urgent = true;
+    store.agent_lifecycle(Operation::Occur(urgent)).unwrap();
+
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.child)
+        .await
+        .unwrap();
+
+    // Evaluating the urgent `message` candidate inside `urgent_past_held_front` must NOT
+    // have cleared the open sibling window: checking `front` again must report `first == false`.
+    let window = f.runtime.sibling_window(&f.room, &f.child, &front);
+    assert!(
+        matches!(
+            window,
+            super::child_finish_window::Window::Open { first: false, .. }
+        ),
+        "sibling window must stay open (first == false) instead of being erased and restarted"
+    );
+}
+
+#[tokio::test]
+async fn skipped_steer_retries_inline_when_target_turn_ends_before_write() {
+    let f = Fixture::with_child_provider("dev-stub");
+    // Launch a live run and active prompt on `f.child`.
+    let first = f.message("initial-turn", true, false);
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.child)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            f.state_of(first.sequence).as_str(),
+            "accepted" | "acknowledged" | "handled"
+        ),
+        "unexpected initial message state: {}",
+        f.state_of(first.sequence)
+    );
+    assert!(f.child_is_running());
+
+    let run = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&f.room, &f.child)
+        .expect("child has a running provider run");
+    // Hold the provider lane so `deliver_agent_inbox` sees `active.is_some()` and waits on the lane.
+    let lane = f.runtime.provider_runtime_lanes.acquire(run.id()).await;
+
+    let urgent = f.message("urgent-steer-during-turn-end", true, false);
+    let runtime = f.runtime.clone();
+    let room = f.room.clone();
+    let child = f.child.clone();
+    let deliver = tokio::spawn(async move { runtime.deliver_agent_inbox(&room, &child).await });
+
+    // Let `deliver_agent_inbox` snapshot `active` and wait on `provider_runtime_lanes.acquire`.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // End the active turn while `deliver_agent_inbox` is waiting on the lane, then release the lane.
+    f.runtime
+        .end_agent_turn_for_tests(&f.room, &f.child, false)
+        .await
+        .expect("active turn settles");
+    drop(lane);
+
+    deliver
+        .await
+        .expect("delivery task should not panic")
+        .expect("inline retry after turn-end race should succeed");
+    let (delivery, prompt_id) = f
+        .runtime
+        .urgent_agent_message_delivery(
+            &urgent,
+            &super::agent_queued_messages::UrgentDeliveryAttempt::Finished,
+        )
+        .unwrap();
+    assert_eq!(
+        delivery,
+        crate::transport::relay_peer_agents::AgentMessageDelivery::Started,
+        "skipped steer whose turn ended must retry inline and report Started, not Undelivered"
+    );
+    assert!(prompt_id.is_some(), "started delivery must carry prompt_id");
+    assert!(f.child_is_running());
+}
+
+#[tokio::test]
+async fn exhausted_inline_steer_retries_report_in_flight_not_undelivered() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let first = f.message("initial-turn-for-handoff", true, false);
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.child)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            f.state_of(first.sequence).as_str(),
+            "accepted" | "acknowledged" | "handled"
+        ),
+        "unexpected initial message state: {}",
+        f.state_of(first.sequence)
+    );
+    assert!(f.child_is_running());
+
+    let run = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&f.room, &f.child)
+        .expect("child has a running provider run");
+    let lane = f.runtime.provider_runtime_lanes.acquire(run.id()).await;
+
+    let urgent = f.message("urgent-steer-exhausts-inline-retries", true, false);
+    let runtime = f.runtime.clone();
+    let room = f.room.clone();
+    let child = f.child.clone();
+    let deliver = tokio::spawn(async move {
+        runtime
+            .deliver_agent_inbox_with_retry_limit(&room, &child, 0)
+            .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    f.runtime
+        .end_agent_turn_for_tests(&f.room, &f.child, false)
+        .await
+        .expect("active turn settles");
+    drop(lane);
+
+    let outcome = deliver
+        .await
+        .expect("delivery task should not panic")
+        .expect("exhausted inline retries hand off cleanly");
+    assert_eq!(
+        outcome,
+        super::agent_inbox_delivery::InboxDeliveryOutcome::HandedOff,
+        "exhausting inline steer retries must report HandedOff instead of Settled"
+    );
+    let attempt = super::agent_queued_messages::UrgentDeliveryAttempt::from_inbox_outcome(outcome);
+    assert_eq!(
+        attempt,
+        super::agent_queued_messages::UrgentDeliveryAttempt::InFlight,
+        "HandedOff must map to UrgentDeliveryAttempt::InFlight"
+    );
+
+    // Verify both the pending-row unconfirmed receipt contract (race-free on an untouched pending
+    // row) and the live post-handoff state.
+    let pending_fixture = Fixture::with_child_provider("dev-stub");
+    let pending_check = pending_fixture.message("pending-row-during-handoff", true, false);
+    let pending_receipt = pending_fixture
+        .runtime
+        .urgent_agent_message_receipt(&pending_check, &attempt)
+        .unwrap();
+    assert_eq!(
+        pending_receipt["status"], "queued",
+        "in-flight handoff on a still-pending urgent row must return queued (unconfirmed), not undelivered: {pending_receipt}"
+    );
+    let (delivery, _) = f
+        .runtime
+        .urgent_agent_message_delivery(&urgent, &attempt)
+        .unwrap();
+    assert!(
+        matches!(
+            delivery,
+            crate::transport::relay_peer_agents::AgentMessageDelivery::Queued
+                | crate::transport::relay_peer_agents::AgentMessageDelivery::Started
+        ),
+        "handed-off urgent delivery must report Queued or Started, never Undelivered: {delivery:?}"
+    );
+
+    for _ in 0..50 {
+        if matches!(
+            f.state_of(urgent.sequence).as_str(),
+            "accepted" | "acknowledged" | "handled"
+        ) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        matches!(
+            f.state_of(urgent.sequence).as_str(),
+            "accepted" | "acknowledged" | "handled"
+        ),
+        "detached retry after exhausted inline retries must deliver the message: {}",
+        f.state_of(urgent.sequence)
+    );
+    assert!(f.child_is_running());
 }

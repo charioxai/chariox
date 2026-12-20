@@ -139,8 +139,21 @@ test("workflow run-show validates usage and runtime support", async () => {
   ])
 })
 
-test("formatWorkflowRunSummary includes failure count only when present", () => {
+test("formatWorkflowRunSummary includes failure count and catalog version only when present", () => {
   assert.equal(formatWorkflowRunSummary(workflowRun({ status: "Completed" })), "run-1 [completed]")
+  assert.equal(
+    formatWorkflowRunSummary(workflowRun({
+      status: "Completed",
+      registry_source: {
+        entry_name: "catalog-flow",
+        version: "abcdef0123456789abcdef",
+        source_scope: "workspace",
+        source_sha256: "abcdef0123456789abcdef",
+        definition_sha256: "9999999999999999999999",
+      },
+    })),
+    "run-1 [completed] catalog=catalog-flow@abcdef012345",
+  )
   assert.equal(
     formatWorkflowRunSummary(workflowRun({
       status: "Failed",

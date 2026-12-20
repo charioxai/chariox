@@ -17,8 +17,8 @@ if args == ["--version"]:
 if args[:2] == ["auth", "status"]:
     emit(loggedIn=True, authMethod="claude.ai", subscriptionType="pro")
     sys.exit()
-if any("CHARIOX_AUTH_OK" in arg for arg in args):
-    emit(type="result", subtype="success", is_error=False, result="CHARIOX_AUTH_OK")
+if "--output-format" in args and args[args.index("--output-format") + 1] == "json":
+    emit(type="result", subtype="success", is_error=False, result="OK")
     sys.exit()
 if "stream-json" not in args or "--no-session-persistence" in args:
     sys.exit()

@@ -2,6 +2,14 @@ use std::time::{Duration, Instant};
 
 pub(super) const DEFAULT_ANTIGRAVITY_TURN_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE: Duration = Duration::from_secs(5);
+/// Hard silence ceiling while an Antigravity native tool remains in `active_tool_ids` (no
+/// subsequent model output and no `Stop` hook, and not waiting on a Chariox MCP tool call).
+/// Matches `STALLED_AFTER_MS` (10 min) so normal foreground commands finish untouched while
+/// a synchronously hung tool or dropped terminal update can never wedge a turn indefinitely.
+pub(super) const DEFAULT_ANTIGRAVITY_ACTIVE_TOOL_STALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// Maximum time an accepted steering message may sit unclaimed while Antigravity is paused in
+/// `continuation-paused` with zero turn progress before settling the stalled turn.
+pub(super) const DEFAULT_ANTIGRAVITY_UNCLAIMED_STEER_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AntigravityTurnStallAction {
@@ -50,6 +58,11 @@ impl AntigravityTurnWatchdog {
         }
     }
 
+    pub(super) fn silent_for(&self, now: Instant) -> Option<Duration> {
+        self.last_activity_at
+            .map(|last| now.saturating_duration_since(last))
+    }
+
     pub(super) fn action(
         &self,
         now: Instant,
@@ -85,6 +98,24 @@ pub(super) fn antigravity_idle_settle_grace() -> Duration {
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE)
+}
+
+pub(super) fn antigravity_active_tool_stall_timeout() -> Duration {
+    std::env::var("CHARIOX_ANTIGRAVITY_ACTIVE_TOOL_STALL_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_ANTIGRAVITY_ACTIVE_TOOL_STALL_TIMEOUT)
+}
+
+pub(super) fn antigravity_unclaimed_steer_timeout() -> Duration {
+    std::env::var("CHARIOX_ANTIGRAVITY_UNCLAIMED_STEER_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_ANTIGRAVITY_UNCLAIMED_STEER_TIMEOUT)
 }
 
 #[cfg(test)]

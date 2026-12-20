@@ -253,6 +253,7 @@ pub(super) fn github_rules() -> Rules {
             })
             .collect(),
         safety,
+        graphql: None,
     };
     Rules {
         destinations: BTreeMap::from([(

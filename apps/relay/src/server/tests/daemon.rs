@@ -615,6 +615,7 @@ async fn daemon_heartbeat_renews_turn_credentials_and_keeps_allocation_live_past
     let url = format!("ws://{}:{}", ws_addr.ip(), ws_addr.port());
     let (mut ws, hs) = connect_async_with_retry(&url).await.unwrap();
     let mut reg1 = test_registration_with_token("daemon-turn", "m-hb", "linux", 10, &tok1);
+    // send_kernel_envelope pushes TURN credentials only to kernels whose protocol reads them.
     reg1.local_protocol = Some(crate::protocol::DAEMON_ICE_SERVERS_PROTOCOL);
     ws.send(Message::Text(
         serde_json::to_string(&signed_register(&url, &hs, reg1))

@@ -45,7 +45,31 @@ pub(crate) async fn execute_provider_account_request(
     let registry = runtime_state.provider_account_profile_registry().clone();
     let config = runtime_state.config_snapshot().await;
     let runtime_for_checks = runtime_state.clone();
-    let response = tokio::task::spawn_blocking(move || match request {
+    let response = match request {
+        LocalDaemonRequest::RemoveProviderAccountProfile(request) => {
+            execute_profile_removal(
+                runtime_state,
+                &registry,
+                &owner_user_id,
+                request.provider,
+                request.account_profile,
+                None,
+            )
+            .await
+        }
+        LocalDaemonRequest::DeleteProviderAccountProfileData(request) => {
+            execute_profile_removal(
+                runtime_state,
+                &registry,
+                &owner_user_id,
+                request.provider,
+                request.account_profile,
+                Some(request.confirmation_profile_id),
+            )
+            .await
+        }
+        request => tokio::task::spawn_blocking(move || {
+            match request {
         LocalDaemonRequest::GetProviderUsageSnapshot(_) => {
             let mut accounts = registry.usage_accounts(&owner_user_id, &config.host_machine_id)?;
             let history = runtime_for_checks.operational_history_store();
@@ -211,87 +235,18 @@ pub(crate) async fn execute_provider_account_request(
                     )?,
             })
         }
-        LocalDaemonRequest::RemoveProviderAccountProfile(request) => {
-            ensure_profile_idle(
-                &runtime_for_checks,
-                &registry,
-                &owner_user_id,
-                &request.provider,
-                &request.account_profile,
-            )?;
-            registry.ensure_profile_removable(
-                &owner_user_id,
-                &request.provider,
-                &request.account_profile,
-                false,
-            )?;
-            invalidate_profile_endpoint(
-                &owner_user_id,
-                &request.provider,
-                &request.account_profile,
-            );
-            let profile = registry.remove_registration(
-                &owner_user_id,
-                &request.provider,
-                &request.account_profile,
-            )?;
-            let _ = runtime_for_checks
-                .durable_state_store()
-                .clear_usage_alert_rule(
-                    &owner_user_id,
-                    crate::local::UsageAlertTarget::Account {
-                        provider: profile.provider.clone(),
-                        profile_id: profile.profile_id.clone(),
-                    },
-                );
-            Ok(LocalDaemonResponse::ProviderAccountProfileRemoved { profile })
-        }
-        LocalDaemonRequest::DeleteProviderAccountProfileData(request) => {
-            ensure_profile_idle(
-                &runtime_for_checks,
-                &registry,
-                &owner_user_id,
-                &request.provider,
-                &request.account_profile,
-            )?;
-            registry.ensure_profile_removable(
-                &owner_user_id,
-                &request.provider,
-                &request.account_profile,
-                true,
-            )?;
-            invalidate_profile_endpoint(
-                &owner_user_id,
-                &request.provider,
-                &request.account_profile,
-            );
-            let profile = registry.delete_managed_profile_data(
-                &owner_user_id,
-                &request.provider,
-                &request.account_profile,
-                &request.confirmation_profile_id,
-            )?;
-            let _ = runtime_for_checks
-                .durable_state_store()
-                .clear_usage_alert_rule(
-                    &owner_user_id,
-                    crate::local::UsageAlertTarget::Account {
-                        provider: profile.provider.clone(),
-                        profile_id: profile.profile_id.clone(),
-                    },
-                );
-            Ok(LocalDaemonResponse::ProviderAccountProfileDataDeleted { profile })
-        }
         _ => Err(DaemonError::LocalTransport {
             operation: "provider account request",
             message: "unsupported provider account request".to_string(),
         }),
-    })
-    .await
-    .map_err(|error| DaemonError::LocalTransport {
-        operation: "provider account request",
-        message: error.to_string(),
-    })?;
+        }
+        })
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "provider account request",
+            message: error.to_string(),
+        })?,
+    };
     if invalidates_catalog {
         runtime_state
             .with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
@@ -338,17 +293,143 @@ fn invalidate_profile_endpoint(owner_user_id: &str, provider: &str, account_prof
         Some("antigravity") => {
             crate::provider::invalidate_antigravity_account_catalog(owner_user_id, account_profile)
         }
+        Some("claude") => {
+            crate::provider::invalidate_claude_account_catalog(owner_user_id, account_profile)
+        }
         _ => {}
     }
 }
 
-pub(crate) fn ensure_profile_idle(
+async fn execute_profile_removal(
+    runtime_state: &KernelRuntimeState,
+    registry: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    provider: String,
+    account_profile: String,
+    confirmation_profile_id: Option<String>,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    // Serialize with StartProviderLogin so a new login cannot start on the profile
+    // between cancelling active workflows and removing/deleting the registration.
+    let _start_serial = runtime_state
+        .provider_login_process_store()
+        .serialize_start()
+        .await;
+    let profile = {
+        let runtime_for_checks = runtime_state.clone();
+        let registry = registry.clone();
+        let owner_user_id = owner_user_id.to_string();
+        let provider = provider.clone();
+        let account_profile = account_profile.clone();
+        let confirmation_profile_id = confirmation_profile_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let profile = ensure_profile_has_no_active_agents_or_runs(
+                &runtime_for_checks,
+                &registry,
+                &owner_user_id,
+                &provider,
+                &account_profile,
+            )?;
+            if let Some(confirmation_profile_id) = confirmation_profile_id.as_deref() {
+                registry.ensure_managed_profile_deletable(
+                    &owner_user_id,
+                    &provider,
+                    &account_profile,
+                    confirmation_profile_id,
+                )?;
+            } else {
+                registry.ensure_profile_removable(
+                    &owner_user_id,
+                    &provider,
+                    &account_profile,
+                    false,
+                )?;
+            }
+            Ok::<_, DaemonError>(profile)
+        })
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "provider account request",
+            message: error.to_string(),
+        })??
+    };
+    crate::runtime::provider_auth_control::cancel_running_provider_logins_for_profile(
+        runtime_state,
+        owner_user_id,
+        &profile.provider,
+        &profile.profile_id,
+    )
+    .await?;
+    let runtime_for_checks = runtime_state.clone();
+    let registry = registry.clone();
+    let owner_user_id = owner_user_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let target_profile = if confirmation_profile_id.is_some() {
+            account_profile.as_str()
+        } else {
+            profile.profile_id.as_str()
+        };
+        ensure_profile_idle(
+            &runtime_for_checks,
+            &registry,
+            &owner_user_id,
+            &profile.provider,
+            target_profile,
+        )?;
+        if let Some(confirmation_profile_id) = confirmation_profile_id.as_deref() {
+            registry.ensure_managed_profile_deletable(
+                &owner_user_id,
+                &profile.provider,
+                target_profile,
+                confirmation_profile_id,
+            )?;
+        } else {
+            registry.ensure_profile_removable(
+                &owner_user_id,
+                &profile.provider,
+                target_profile,
+                false,
+            )?;
+        }
+        invalidate_profile_endpoint(&owner_user_id, &profile.provider, &profile.profile_id);
+        let removed = if let Some(confirmation_profile_id) = confirmation_profile_id.as_deref() {
+            registry.delete_managed_profile_data(
+                &owner_user_id,
+                &profile.provider,
+                target_profile,
+                confirmation_profile_id,
+            )?
+        } else {
+            registry.remove_registration(&owner_user_id, &profile.provider, target_profile)?
+        };
+        let _ = runtime_for_checks
+            .durable_state_store()
+            .clear_usage_alert_rule(
+                &owner_user_id,
+                crate::local::UsageAlertTarget::Account {
+                    provider: removed.provider.clone(),
+                    profile_id: removed.profile_id.clone(),
+                },
+            );
+        Ok(if confirmation_profile_id.is_some() {
+            LocalDaemonResponse::ProviderAccountProfileDataDeleted { profile: removed }
+        } else {
+            LocalDaemonResponse::ProviderAccountProfileRemoved { profile: removed }
+        })
+    })
+    .await
+    .map_err(|error| DaemonError::LocalTransport {
+        operation: "provider account request",
+        message: error.to_string(),
+    })?
+}
+
+fn ensure_profile_has_no_active_agents_or_runs(
     runtime_state: &KernelRuntimeState,
     registry: &crate::account_profile::ProviderAccountProfileRegistry,
     owner_user_id: &str,
     provider: &str,
     profile_id: &str,
-) -> Result<(), DaemonError> {
+) -> Result<crate::account_profile::ProviderAccountProfile, DaemonError> {
     let profile = registry.get(owner_user_id, provider, profile_id)?;
     let bound_agents = bound_agent_labels(
         &runtime_state.list_session_snapshots(),
@@ -404,6 +485,23 @@ pub(crate) fn ensure_profile_idle(
             ),
         });
     }
+    Ok(profile)
+}
+
+pub(crate) fn ensure_profile_idle(
+    runtime_state: &KernelRuntimeState,
+    registry: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    provider: &str,
+    profile_id: &str,
+) -> Result<(), DaemonError> {
+    let profile = ensure_profile_has_no_active_agents_or_runs(
+        runtime_state,
+        registry,
+        owner_user_id,
+        provider,
+        profile_id,
+    )?;
     if runtime_state
         .provider_login_process_store()
         .has_running_for_profile(owner_user_id, &profile.provider, &profile.profile_id)

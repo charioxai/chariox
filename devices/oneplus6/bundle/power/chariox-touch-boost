@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+"""Event-driven touch-triggered CPU DVFS boost for OnePlus 6 (SD845) and Linux phones.
+
+Why this exists:
+- At idle, SD845 policies rest cool at their DVFS floor (749 MHz little / 826 MHz big, ~39 C).
+- Cold first-touch UI opens incur +20..110 ms waiting for schedutil to ramp up from 826 MHz.
+- This daemon blocks in select.epoll() with infinite timeout when idle (0 wakeups/s, 0.00% CPU).
+- On touchscreen touch-down, it raises each policy's scaling_min_freq to a cool mid-high OPP
+  (~80% of cpuinfo_max_freq, below the SD845 turbo voltage knee) for a short window (default
+  250 ms after finger lift) and immediately restores the saved baseline scaling_min_freq on
+  expiry or SIGINT/SIGTERM/SIGHUP.
+- Watches /dev/input via Linux inotify so both built-in touchscreens and hot-plugged touch
+  devices (including virtual uinput touchscreens) are discovered with zero polling.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import errno
+import fcntl
+import logging
+import os
+import select
+import signal
+import struct
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
+
+LOG = logging.getLogger("chariox-touch-boost")
+
+# Linux input event constants (64-bit struct input_event = timeval(ll) + type(H) + code(H) + value(i)).
+INPUT_EVENT = struct.Struct("llHHi")
+EV_SYN = 0x00
+EV_KEY = 0x01
+EV_ABS = 0x03
+BTN_TOUCH = 0x14A
+ABS_X = 0x00
+ABS_Y = 0x01
+ABS_MT_POSITION_X = 0x35
+ABS_MT_POSITION_Y = 0x36
+ABS_MT_TRACKING_ID = 0x39
+INPUT_PROP_DIRECT = 0x01
+
+# Linux inotify flags (asm-generic, identical on x86_64 and aarch64).
+IN_NONBLOCK = 0x00000800
+IN_CLOEXEC = 0x00080000
+IN_ATTRIB = 0x00000004
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
+
+DEFAULT_BOOST_MS = 250
+DEFAULT_DRAG_HOLD_MS = 200
+DEFAULT_BOOST_RATIO = 0.80
+DEFAULT_THERMAL_CEILING_MC = 75_000
+THERMAL_RECHECK_S = 1.0
+SCHEDUTIL_UP_RATE_LIMIT_US = 500
+SCHEDUTIL_DOWN_RATE_LIMIT_US = 10_000
+SCHEDUTIL_UNIFIED_RATE_LIMIT_US = 1_000
+
+
+def _ior(ioc_type: int, nr: int, size: int) -> int:
+    return (2 << 30) | (size << 16) | (ioc_type << 8) | nr
+
+
+def _eviocgbit(ev: int, size: int) -> int:
+    return _ior(ord("E"), 0x20 + ev, size)
+
+
+def _eviocgprop(size: int) -> int:
+    return _ior(ord("E"), 0x09, size)
+
+
+def _test_bit(buf: bytes, bit: int) -> bool:
+    idx = bit // 8
+    return idx < len(buf) and bool(buf[idx] & (1 << (bit % 8)))
+
+
+def is_touchscreen_fd(fd: int) -> bool:
+    """Return True if fd is a direct-input touchscreen (INPUT_PROP_DIRECT + EV_ABS X/MT_X)."""
+    try:
+        props = bytearray(8)
+        fcntl.ioctl(fd, _eviocgprop(len(props)), props)
+        if not _test_bit(props, INPUT_PROP_DIRECT):
+            return False
+
+        ev_bits = bytearray(8)
+        fcntl.ioctl(fd, _eviocgbit(0, len(ev_bits)), ev_bits)
+        if not _test_bit(ev_bits, EV_ABS):
+            return False
+
+        abs_bits = bytearray(16)
+        fcntl.ioctl(fd, _eviocgbit(EV_ABS, len(abs_bits)), abs_bits)
+        return _test_bit(abs_bits, ABS_MT_POSITION_X) or _test_bit(abs_bits, ABS_X)
+    except OSError:
+        return False
+
+
+def read_int(path: Path) -> Optional[int]:
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    try:
+        return int(text.split()[0])
+    except ValueError:
+        return None
+
+
+def write_int(path: Path, value: int) -> bool:
+    try:
+        path.write_text(f"{value}\n", encoding="utf-8")
+        return True
+    except OSError as exc:
+        LOG.debug("write %s=%d failed: %s", path, value, exc)
+        return False
+
+
+def pick_boost_freq(
+    baseline_min_khz: int,
+    max_khz: int,
+    available_khz: list[int],
+    ratio: float = DEFAULT_BOOST_RATIO,
+) -> int:
+    """Select a cool mid-high OPP (~ratio * max_khz), snapped to available frequencies."""
+    target = int(round(max_khz * ratio))
+    target = max(baseline_min_khz, min(max_khz, target))
+    if not available_khz:
+        return target
+    valid = sorted(f for f in available_khz if baseline_min_khz <= f <= max_khz)
+    if not valid:
+        return target
+    chosen = min(valid, key=lambda f: (abs(f - target), f))
+    if chosen == baseline_min_khz:
+        above = [f for f in valid if f > baseline_min_khz]
+        if above:
+            return above[0]
+    return chosen
+
+
+@dataclass
+class CpuPolicy:
+    name: str
+    path: Path
+    baseline_min_khz: int
+    boost_khz: int
+
+    @property
+    def min_freq_path(self) -> Path:
+        return self.path / "scaling_min_freq"
+
+    @property
+    def max_freq_path(self) -> Path:
+        return self.path / "scaling_max_freq"
+
+    def apply_boost(self) -> bool:
+        current_max = read_int(self.max_freq_path)
+        target = self.boost_khz
+        if current_max is not None:
+            if current_max <= self.baseline_min_khz:
+                return False
+            target = min(target, current_max)
+        if target <= self.baseline_min_khz:
+            return False
+        return write_int(self.min_freq_path, target)
+
+    def restore_min(self) -> bool:
+        target = self.baseline_min_khz
+        current_max = read_int(self.max_freq_path)
+        if current_max is not None and current_max < target:
+            target = current_max
+        return write_int(self.min_freq_path, target)
+
+
+def discover_policies(
+    cpufreq_root: Path,
+    boost_ratio: float = DEFAULT_BOOST_RATIO,
+) -> list[CpuPolicy]:
+    """Discover cpufreq policies, compute safe boost OPPs, and recover any stuck floor."""
+    policies: list[CpuPolicy] = []
+    if not cpufreq_root.is_dir():
+        return policies
+    for entry in sorted(cpufreq_root.iterdir()):
+        if not entry.is_dir() or not entry.name.startswith("policy"):
+            continue
+        min_path = entry / "scaling_min_freq"
+        if not min_path.is_file():
+            continue
+        cur_min = read_int(min_path)
+        hw_min = read_int(entry / "cpuinfo_min_freq")
+        hw_max = read_int(entry / "cpuinfo_max_freq") or read_int(entry / "scaling_max_freq")
+        if cur_min is None or hw_max is None or hw_max <= 0:
+            continue
+        avail: list[int] = []
+        avail_path = entry / "scaling_available_frequencies"
+        if avail_path.is_file():
+            try:
+                avail = [int(tok) for tok in avail_path.read_text(encoding="utf-8").split()]
+            except (OSError, ValueError):
+                avail = []
+
+        floor_candidate = hw_min if hw_min is not None else cur_min
+        provisional_boost = pick_boost_freq(floor_candidate, hw_max, avail, ratio=boost_ratio)
+        # If a prior SIGKILL left scaling_min_freq stuck at or above our boost OPP, recover to cpuinfo_min_freq.
+        if hw_min is not None and cur_min >= provisional_boost and hw_min < provisional_boost:
+            baseline_min = hw_min
+            write_int(min_path, baseline_min)
+        else:
+            baseline_min = cur_min
+
+        boost_khz = pick_boost_freq(baseline_min, hw_max, avail, ratio=boost_ratio)
+        if boost_khz <= baseline_min:
+            continue
+        policies.append(
+            CpuPolicy(
+                name=entry.name,
+                path=entry,
+                baseline_min_khz=baseline_min,
+                boost_khz=boost_khz,
+            )
+        )
+    return policies
+
+
+def tune_schedutil(cpufreq_root: Path, policies: list[CpuPolicy]) -> dict[Path, int]:
+    """Lower sticky schedutil rate limits when active and return originals for restore on exit."""
+    originals: dict[Path, int] = {}
+    targets = (
+        ("up_rate_limit_us", SCHEDUTIL_UP_RATE_LIMIT_US),
+        ("down_rate_limit_us", SCHEDUTIL_DOWN_RATE_LIMIT_US),
+        ("rate_limit_us", SCHEDUTIL_UNIFIED_RATE_LIMIT_US),
+    )
+    candidate_dirs: list[Path] = []
+    for policy in policies:
+        gov = ""
+        try:
+            gov = (policy.path / "scaling_governor").read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+        if gov == "schedutil":
+            candidate_dirs.append(policy.path / "schedutil")
+    global_su = cpufreq_root / "schedutil"
+    if global_su.is_dir():
+        candidate_dirs.append(global_su)
+
+    seen: set[Path] = set()
+    for su_dir in candidate_dirs:
+        if not su_dir.is_dir():
+            continue
+        for fname, desired in targets:
+            fpath = su_dir / fname
+            if fpath in seen or not fpath.is_file():
+                continue
+            seen.add(fpath)
+            cur = read_int(fpath)
+            if cur is not None and cur > desired:
+                if write_int(fpath, desired):
+                    originals[fpath] = cur
+    return originals
+
+
+def discover_thermal_temp_paths(thermal_root: Path) -> list[Path]:
+    """Find CPU/SoC/GPU thermal_zone temp files (falling back to all zones if unnamed)."""
+    if not thermal_root.is_dir():
+        return []
+    preferred: list[Path] = []
+    fallback: list[Path] = []
+    hot_tokens = ("cpu", "gpu", "soc", "tsens", "apc", "cluster")
+    for entry in sorted(thermal_root.iterdir()):
+        if not entry.is_dir() or not entry.name.startswith("thermal_zone"):
+            continue
+        temp_path = entry / "temp"
+        if not temp_path.is_file():
+            continue
+        fallback.append(temp_path)
+        type_path = entry / "type"
+        try:
+            ztype = type_path.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            ztype = ""
+        if any(tok in ztype for tok in hot_tokens):
+            preferred.append(temp_path)
+    return preferred or fallback
+
+
+def is_thermally_hot(temp_paths: list[Path], ceiling_mc: int) -> bool:
+    """Return True if any monitored thermal zone is at or above ceiling_mc millidegrees C."""
+    if ceiling_mc <= 0 or not temp_paths:
+        return False
+    for path in temp_paths:
+        temp = read_int(path)
+        if temp is not None and temp >= ceiling_mc:
+            return True
+    return False
+
+
+class InotifyWatcher:
+    """Minimal Linux inotify wrapper via libc ctypes for zero-polling hot-plug discovery."""
+
+    def __init__(self, directory: Path) -> None:
+        self.fd: int = -1
+        self._libc = ctypes.CDLL(None, use_errno=True)
+        self._libc.inotify_init1.argtypes = [ctypes.c_int]
+        self._libc.inotify_init1.restype = ctypes.c_int
+        self._libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        self._libc.inotify_add_watch.restype = ctypes.c_int
+
+        fd = self._libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+        if fd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        wd = self._libc.inotify_add_watch(
+            fd,
+            os.fsencode(str(directory)),
+            IN_CREATE | IN_ATTRIB | IN_MOVED_TO,
+        )
+        if wd < 0:
+            err = ctypes.get_errno()
+            os.close(fd)
+            raise OSError(err, os.strerror(err))
+        self.fd = fd
+
+    def drain(self) -> None:
+        if self.fd < 0:
+            return
+        while True:
+            try:
+                data = os.read(self.fd, 4096)
+                if not data:
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = -1
+
+
+def classify_input_chunk(data: bytes) -> Optional[str]:
+    """Classify raw struct input_event bytes into 'down', 'up', 'move', or None."""
+    ev_size = INPUT_EVENT.size
+    action: Optional[str] = None
+    for off in range(0, len(data) - (len(data) % ev_size), ev_size):
+        _sec, _usec, ev_type, code, value = INPUT_EVENT.unpack_from(data, off)
+        if ev_type == EV_KEY and code == BTN_TOUCH:
+            if value == 1:
+                action = "down"
+            elif value == 0 and action != "down":
+                action = "up"
+        elif ev_type == EV_ABS:
+            if code == ABS_MT_TRACKING_ID:
+                if value >= 0:
+                    action = "down"
+                elif action != "down":
+                    action = "up"
+            elif code in (ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_X, ABS_Y):
+                if action is None:
+                    action = "move"
+    return action
+
+
+class TouchBoostDaemon:
+    """Zero-idle-CPU epoll loop raising scaling_min_freq briefly on touchscreen activity."""
+
+    def __init__(
+        self,
+        cpufreq_root: Path = Path("/sys/devices/system/cpu/cpufreq"),
+        input_root: Path = Path("/dev/input"),
+        thermal_root: Path = Path("/sys/class/thermal"),
+        boost_ms: int = DEFAULT_BOOST_MS,
+        drag_hold_ms: int = DEFAULT_DRAG_HOLD_MS,
+        boost_ratio: float = DEFAULT_BOOST_RATIO,
+        thermal_ceiling_mc: int = DEFAULT_THERMAL_CEILING_MC,
+        touch_predicate: Callable[[int], bool] = is_touchscreen_fd,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.cpufreq_root = cpufreq_root
+        self.input_root = input_root
+        self.thermal_root = thermal_root
+        self.boost_s = max(0.02, boost_ms / 1000.0)
+        self.drag_hold_s = max(0.02, drag_hold_ms / 1000.0)
+        self.boost_ratio = boost_ratio
+        self.thermal_ceiling_mc = thermal_ceiling_mc
+        self.touch_predicate = touch_predicate
+        self.clock = clock
+
+        self.policies: list[CpuPolicy] = []
+        self.schedutil_originals: dict[Path, int] = {}
+        self.thermal_paths: list[Path] = []
+        self.boosted: bool = False
+        self.boost_deadline: float = 0.0
+        self.last_thermal_check: float = 0.0
+        self.boost_activations: int = 0
+        self.boost_restores: int = 0
+        self.thermal_skips: int = 0
+
+        self._ep: Optional[select.epoll] = None
+        self._inotify: Optional[InotifyWatcher] = None
+        self._touch_fds: dict[int, tuple[Path, int, int]] = {}
+        self._open_keys: set[tuple[Path, int, int]] = set()
+        self._sig_r: int = -1
+        self._sig_w: int = -1
+        self._prev_wakeup_fd: int = -1
+        self._stopping: bool = False
+
+    def _open_touch_devices(self) -> None:
+        if not self.input_root.is_dir() or self._ep is None:
+            return
+        for entry in sorted(self.input_root.iterdir()):
+            if not entry.name.startswith("event"):
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            key = (entry, st.st_dev, st.st_ino)
+            if key in self._open_keys:
+                continue
+            try:
+                fd = os.open(str(entry), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError:
+                continue
+            if not self.touch_predicate(fd):
+                os.close(fd)
+                continue
+            self._ep.register(fd, select.EPOLLIN | select.EPOLLHUP | select.EPOLLERR)
+            self._touch_fds[fd] = key
+            self._open_keys.add(key)
+            LOG.info("watching touchscreen %s", entry)
+
+    def _close_touch_fd(self, fd: int) -> None:
+        key = self._touch_fds.pop(fd, None)
+        if key is not None:
+            self._open_keys.discard(key)
+            LOG.info("detached touchscreen %s", key[0])
+        if self._ep is not None:
+            try:
+                self._ep.unregister(fd)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def _activate_boost(self, now: float, hold_s: float) -> None:
+        if is_thermally_hot(self.thermal_paths, self.thermal_ceiling_mc):
+            self.thermal_skips += 1
+            return
+        applied = False
+        for policy in self.policies:
+            if policy.apply_boost():
+                applied = True
+        if applied:
+            self.boosted = True
+            self.boost_deadline = now + hold_s
+            self.last_thermal_check = now
+            self.boost_activations += 1
+
+    def _restore_boost(self) -> None:
+        if not self.boosted:
+            return
+        for policy in self.policies:
+            policy.restore_min()
+        self.boosted = False
+        self.boost_deadline = 0.0
+        self.boost_restores += 1
+
+    def handle_touch_action(self, action: str, now: Optional[float] = None) -> None:
+        """Apply state transition for a touch 'down', 'up', or 'move' event."""
+        ts = self.clock() if now is None else now
+        if action in ("down", "up"):
+            if not self.boosted:
+                self._activate_boost(ts, self.boost_s)
+            else:
+                if ts - self.last_thermal_check >= THERMAL_RECHECK_S:
+                    self.last_thermal_check = ts
+                    if is_thermally_hot(self.thermal_paths, self.thermal_ceiling_mc):
+                        self.thermal_skips += 1
+                        self._restore_boost()
+                        return
+                self.boost_deadline = max(self.boost_deadline, ts + self.boost_s)
+        elif action == "move" and self.boosted:
+            if ts - self.last_thermal_check >= THERMAL_RECHECK_S:
+                self.last_thermal_check = ts
+                if is_thermally_hot(self.thermal_paths, self.thermal_ceiling_mc):
+                    self.thermal_skips += 1
+                    self._restore_boost()
+                    return
+            if self.boost_deadline - ts < (self.drag_hold_s * 0.5):
+                self.boost_deadline = ts + self.drag_hold_s
+
+    def _install_signal_pipe(self) -> None:
+        r_fd, w_fd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        self._sig_r, self._sig_w = r_fd, w_fd
+        self._prev_wakeup_fd = signal.set_wakeup_fd(w_fd, warn_on_full_buffer=False)
+
+        def _on_signal(_signum: int, _frame: object) -> None:
+            self._stopping = True
+
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, _on_signal)
+        assert self._ep is not None
+        self._ep.register(r_fd, select.EPOLLIN)
+
+    def _cleanup(self) -> None:
+        try:
+            self._restore_boost()
+            for path, original in self.schedutil_originals.items():
+                write_int(path, original)
+        finally:
+            for fd in list(self._touch_fds):
+                self._close_touch_fd(fd)
+            if self._inotify is not None:
+                if self._ep is not None and self._inotify.fd >= 0:
+                    try:
+                        self._ep.unregister(self._inotify.fd)
+                    except OSError:
+                        pass
+                self._inotify.close()
+                self._inotify = None
+            if self._sig_r >= 0:
+                try:
+                    signal.set_wakeup_fd(self._prev_wakeup_fd)
+                except (ValueError, OSError):
+                    pass
+                if self._ep is not None:
+                    try:
+                        self._ep.unregister(self._sig_r)
+                    except OSError:
+                        pass
+                for fd in (self._sig_r, self._sig_w):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                self._sig_r = -1
+                self._sig_w = -1
+            if self._ep is not None:
+                self._ep.close()
+                self._ep = None
+
+    def run(self, install_signals: bool = True) -> int:
+        self._ep = select.epoll()
+        try:
+            if install_signals:
+                self._install_signal_pipe()
+            self.policies = discover_policies(self.cpufreq_root, boost_ratio=self.boost_ratio)
+            if not self.policies:
+                LOG.warning("no boostable cpufreq policies found under %s; exiting cleanly", self.cpufreq_root)
+                return 0
+            self.schedutil_originals = tune_schedutil(self.cpufreq_root, self.policies)
+            self.thermal_paths = discover_thermal_temp_paths(self.thermal_root)
+            for p in self.policies:
+                LOG.info(
+                    "policy %s: floor=%d kHz boost=%d kHz (window=%d ms, thermal_ceiling=%d mC)",
+                    p.name,
+                    p.baseline_min_khz,
+                    p.boost_khz,
+                    int(round(self.boost_s * 1000)),
+                    self.thermal_ceiling_mc,
+                )
+            if self.input_root.is_dir():
+                try:
+                    self._inotify = InotifyWatcher(self.input_root)
+                    self._ep.register(self._inotify.fd, select.EPOLLIN)
+                except OSError as exc:
+                    LOG.warning("inotify unavailable on %s: %s", self.input_root, exc)
+            self._open_touch_devices()
+
+            while not self._stopping:
+                if self.boosted:
+                    remaining = self.boost_deadline - self.clock()
+                    if remaining <= 0.0:
+                        self._restore_boost()
+                        continue
+                    timeout = remaining
+                else:
+                    # Infinite wait when idle: 0 wakeups/s, 0.00% CPU.
+                    timeout = -1.0
+
+                try:
+                    ready = self._ep.poll(timeout)
+                except InterruptedError:
+                    continue
+
+                if not ready:
+                    if self.boosted and self.clock() >= self.boost_deadline:
+                        self._restore_boost()
+                    continue
+
+                now = self.clock()
+                for fd, mask in ready:
+                    if fd == self._sig_r:
+                        try:
+                            os.read(self._sig_r, 64)
+                        except OSError:
+                            pass
+                        self._stopping = True
+                        break
+                    if self._inotify is not None and fd == self._inotify.fd:
+                        self._inotify.drain()
+                        self._open_touch_devices()
+                        continue
+                    if fd in self._touch_fds:
+                        detached = bool(mask & (select.EPOLLERR | select.EPOLLHUP))
+                        action: Optional[str] = None
+                        if mask & select.EPOLLIN:
+                            while True:
+                                try:
+                                    chunk = os.read(fd, INPUT_EVENT.size * 64)
+                                except BlockingIOError:
+                                    break
+                                except OSError as exc:
+                                    if exc.errno in (errno.ENODEV, errno.EBADF, errno.EIO):
+                                        detached = True
+                                    break
+                                if not chunk:
+                                    detached = True
+                                    break
+                                part = classify_input_chunk(chunk)
+                                if part == "down" or (part == "up" and action != "down") or (part == "move" and action is None):
+                                    action = part
+                        if action is not None:
+                            self.handle_touch_action(action, now=now)
+                        if detached:
+                            self._close_touch_fd(fd)
+
+                if self.boosted and self.clock() >= self.boost_deadline:
+                    self._restore_boost()
+        finally:
+            self._cleanup()
+        return 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Event-driven touch DVFS boost daemon")
+    ap.add_argument("--cpufreq-root", type=Path, default=Path("/sys/devices/system/cpu/cpufreq"))
+    ap.add_argument("--input-root", type=Path, default=Path("/dev/input"))
+    ap.add_argument("--thermal-root", type=Path, default=Path("/sys/class/thermal"))
+    ap.add_argument("--boost-ms", type=int, default=DEFAULT_BOOST_MS)
+    ap.add_argument("--drag-hold-ms", type=int, default=DEFAULT_DRAG_HOLD_MS)
+    ap.add_argument("--boost-ratio", type=float, default=DEFAULT_BOOST_RATIO)
+    ap.add_argument("--thermal-ceiling-mc", type=int, default=DEFAULT_THERMAL_CEILING_MC)
+    ap.add_argument("--verbose", action="store_true")
+    return ap.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="[chariox-touch-boost] %(levelname)s: %(message)s",
+    )
+    daemon = TouchBoostDaemon(
+        cpufreq_root=args.cpufreq_root,
+        input_root=args.input_root,
+        thermal_root=args.thermal_root,
+        boost_ms=args.boost_ms,
+        drag_hold_ms=args.drag_hold_ms,
+        boost_ratio=args.boost_ratio,
+        thermal_ceiling_mc=args.thermal_ceiling_mc,
+    )
+    return daemon.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

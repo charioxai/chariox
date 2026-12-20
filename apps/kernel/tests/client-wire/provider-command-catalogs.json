@@ -19,11 +19,11 @@
         "backends": [
           {
             "id": "claude-p",
-            "label": "Claude -p"
+            "label": "Claude"
           },
           {
             "id": "claude-headless",
-            "label": "Claude headless"
+            "label": "Claude interactive"
           }
         ],
         "commands": [],

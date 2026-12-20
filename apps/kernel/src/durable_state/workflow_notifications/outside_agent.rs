@@ -70,10 +70,38 @@ pub(super) fn append_in(
         NotificationSourceKind::KernelPresence => {
             (None, EventRefs::default(), kernel_presence_summary(env))
         }
+        // The card's agent and its interaction, so the holder can answer the card it names.
+        NotificationSourceKind::PersonCards => {
+            let field = |name: &str| {
+                env.output
+                    .data()
+                    .get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            };
+            (
+                field("agent_id"),
+                EventRefs {
+                    interaction_id: field("card_id"),
+                    ..Default::default()
+                },
+                env.output.message().to_owned(),
+            )
+        }
         NotificationSourceKind::OwnerAction => {
             let (agent_id, refs) = owner_action_locator(&env.output);
             (agent_id, refs, env.display_name.clone())
         }
+    };
+    // A card's event is about the card's Room, not the machine-wide source.
+    let session_id = match kind {
+        NotificationSourceKind::PersonCards => env
+            .output
+            .data()
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .map_or(session_id, str::to_owned),
+        _ => session_id,
     };
     let event = OutsideEvent {
         cursor: 0,

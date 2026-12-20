@@ -28,6 +28,7 @@ pub(crate) struct ProviderOutputFanout {
     archive_enabled: bool,
     terminal: TerminalStreamStore,
     metaagent_trace_subscriptions: crate::runtime::metaagent_trace::MetaagentTraceSubscriptionStore,
+    voice: std::sync::Arc<crate::voice::VoiceService>,
 }
 
 /// Where `ProviderOutputFanout::append_history_entry` stored a row.
@@ -71,6 +72,7 @@ impl ProviderOutputFanout {
             archive_enabled: app.history_archive_enabled(),
             terminal: app.terminal.clone(),
             metaagent_trace_subscriptions: app.metaagent_trace_subscription_store(),
+            voice: std::sync::Arc::clone(&app.voice),
         }
     }
 
@@ -302,6 +304,16 @@ impl ProviderOutputFanout {
                 replaces: false,
                 continues_replacement: false,
             };
+        }
+        if let (TerminalOutputKind::ProviderOutput, Some(agent_id)) = (&kind, agent_id) {
+            // Row 1248: read aloud as it is written.
+            self.voice.replies().publish(
+                session_id,
+                agent_id,
+                merge_key.as_deref(),
+                &delta_bytes,
+                replaces,
+            );
         }
         let recipient_attachment_ids = if kind == TerminalOutputKind::ProviderTerminal {
             self.agent_owner_recipient_attachment_ids(agent_id, recipient_attachment_ids)

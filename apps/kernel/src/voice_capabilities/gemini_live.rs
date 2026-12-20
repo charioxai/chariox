@@ -24,7 +24,7 @@ use crate::error::DaemonError;
 use crate::outbound_dial::{connect_websocket, WebSocket};
 
 pub const GEMINI_LIVE_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-pub const GEMINI_LIVE_DEFAULT_MODEL: &str = "models/gemini-2.5-flash-native-audio-preview-09-2025";
+pub const GEMINI_LIVE_DEFAULT_MODEL: &str = "models/gemini-2.5-flash-native-audio-preview-12-2025";
 pub const GEMINI_LIVE_DEFAULT_VOICE: &str = "Puck";
 pub const GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ: u32 = 16_000;
 pub const GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ: u32 = 24_000;
@@ -128,16 +128,10 @@ impl GeminiLiveCodec {
         .to_string()
     }
 
-    pub fn interrupt_frame() -> String {
-        json!({
-            "realtimeInput": {
-                "audioStreamEnd": true,
-            }
-        })
-        .to_string()
-    }
-
     /// Parses one Gemini Live server JSON frame into zero or more [`DuplexEvent`]s.
+    ///
+    /// Every frame carrying model output yields a `ResponseStarted`;
+    /// [`GeminiTurnTracker`] keeps only the first one of each turn.
     pub fn parse_server_frame(text: &str) -> Vec<DuplexEvent> {
         let Ok(value) = serde_json::from_str::<Value>(text) else {
             return Vec::new();
@@ -215,23 +209,31 @@ impl GeminiLiveCodec {
                 });
             }
 
-            if let Some(output_text) = content
+            let output_text = content
                 .get("outputTranscription")
                 .and_then(|node| node.get("text"))
                 .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-            {
+                .filter(|text| !text.is_empty());
+            let model_parts = content
+                .get("modelTurn")
+                .and_then(|turn| turn.get("parts"))
+                .and_then(Value::as_array);
+            let generation_complete = content
+                .get("generationComplete")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if output_text.is_some() || model_parts.is_some() || generation_complete {
+                events.push(DuplexEvent::ResponseStarted);
+            }
+
+            if let Some(output_text) = output_text {
                 events.push(DuplexEvent::TranscriptDelta {
                     role: "assistant".to_owned(),
                     text: output_text.to_owned(),
                 });
             }
 
-            if let Some(parts) = content
-                .get("modelTurn")
-                .and_then(|turn| turn.get("parts"))
-                .and_then(Value::as_array)
-            {
+            if let Some(parts) = model_parts {
                 for part in parts {
                     if let Some(inline) = part.get("inlineData") {
                         let mime = inline
@@ -267,6 +269,29 @@ impl GeminiLiveCodec {
         }
 
         events
+    }
+}
+
+/// Gemini Live has no response-start event, so the first model output of a turn
+/// opens the response; the turn ends at `turnComplete` or when the caller interrupts.
+#[derive(Debug, Default)]
+pub(crate) struct GeminiTurnTracker {
+    response_open: bool,
+}
+
+impl GeminiTurnTracker {
+    pub(crate) fn track(
+        &mut self,
+        events: Vec<DuplexEvent>,
+    ) -> impl Iterator<Item = DuplexEvent> + '_ {
+        events.into_iter().filter(move |event| match event {
+            DuplexEvent::ResponseStarted => !std::mem::replace(&mut self.response_open, true),
+            DuplexEvent::ResponseFinished | DuplexEvent::BargeIn => {
+                self.response_open = false;
+                true
+            }
+            _ => true,
+        })
     }
 }
 
@@ -347,14 +372,8 @@ impl DuplexFrontUplink for GeminiLiveUplink {
     }
 
     fn cancel_response<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>> {
-        let frame = GeminiLiveCodec::interrupt_frame();
-        Box::pin(async move {
-            self.enqueue(
-                WriterCommand::Text(frame),
-                "Could not interrupt Gemini Live.",
-            )
-            .await
-        })
+        // Gemini cancels its own reply when it hears the caller (`serverContent.interrupted`).
+        Box::pin(async { Ok(()) })
     }
 
     fn close<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>> {
@@ -370,6 +389,7 @@ pub struct GeminiLiveTransport {
     read: SplitStream<WebSocket>,
     uplink: Arc<GeminiLiveUplink>,
     pending_events: VecDeque<DuplexEvent>,
+    turn: GeminiTurnTracker,
 }
 
 impl GeminiLiveTransport {
@@ -447,6 +467,7 @@ impl GeminiLiveTransport {
             read,
             uplink: Arc::new(GeminiLiveUplink { writer_tx }),
             pending_events: VecDeque::new(),
+            turn: GeminiTurnTracker::default(),
         })
     }
 }
@@ -466,12 +487,12 @@ impl DuplexFrontTransport for GeminiLiveTransport {
                     None => return Ok(None),
                     Some(Ok(Message::Text(text))) => {
                         let parsed = GeminiLiveCodec::parse_server_frame(text.as_str());
-                        self.pending_events.extend(parsed);
+                        self.pending_events.extend(self.turn.track(parsed));
                     }
                     Some(Ok(Message::Binary(bytes))) => {
                         if let Ok(text) = std::str::from_utf8(&bytes) {
                             let parsed = GeminiLiveCodec::parse_server_frame(text);
-                            self.pending_events.extend(parsed);
+                            self.pending_events.extend(self.turn.track(parsed));
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {

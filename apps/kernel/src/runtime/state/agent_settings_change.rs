@@ -499,6 +499,8 @@ pub(crate) fn run_profile_is_stale_for_agent(
         if run_family != agent_family {
             return true;
         }
+    }
+    if crate::provider::canonical_provider_family(expected_provider).is_some() {
         let agent_account = agent.provider_account_profile();
         if agent_account != "default"
             && run.account_profile() != agent_account

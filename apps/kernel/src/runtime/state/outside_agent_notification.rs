@@ -197,6 +197,8 @@ impl KernelRuntimeState {
             .sync_app_event_notification_sources(owner, &stored)?;
         self.owned
             .ensure_kernel_presence_notification_source(owner, &stored)?;
+        self.owned
+            .ensure_person_cards_notification_source(owner, &stored)?;
         let home = self.owned.config_projection.snapshot().daemon_id;
         let (mut sources, _, _) = self
             .owned

@@ -868,3 +868,56 @@ fn a_notice_reaches_the_pipe_a_tool_reads_the_error_stream_from() {
     child.wait().unwrap();
     assert_eq!(String::from_utf8(heard).unwrap(), notice);
 }
+
+#[cfg(unix)]
+#[test]
+fn quiet_watch_backs_off_sampling_interval_when_idle() {
+    let key = format!("idle-backoff-{:016x}", rand::random::<u64>());
+    let prepared = PreparedDomain::watchdog("idle-backoff-test", None, roomy());
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let domain = prepared.start(child.id()).unwrap();
+    domain.bind_key(&key);
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while samples_for_key(&key).is_empty() && std::time::Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !samples_for_key(&key).is_empty(),
+        "watch must produce an initial sample"
+    );
+
+    // Wait past the initial full-cadence startup window (8 * 250 ms + ramp to coarse cadence).
+    std::thread::sleep(Duration::from_secs(4));
+    let baseline = samples_for_key(&key)
+        .iter()
+        .map(|sample| sample.sampled_at_ms)
+        .max()
+        .unwrap_or(0);
+    let mut seen_sampled_at = std::collections::BTreeSet::new();
+    let measure_until = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < measure_until {
+        if let Some(sampled_at) = samples_for_key(&key)
+            .iter()
+            .map(|sample| sample.sampled_at_ms)
+            .max()
+            .filter(|&ts| ts > baseline)
+        {
+            seen_sampled_at.insert(sampled_at);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(domain);
+
+    assert!(
+        (1..=3).contains(&seen_sampled_at.len()),
+        "steady idle watch should back off to coarse cadence instead of 4 Hz (observed {} distinct samples in 3s: {:?})",
+        seen_sampled_at.len(),
+        seen_sampled_at
+    );
+}

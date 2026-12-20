@@ -35,7 +35,7 @@ GitHub -> dev.chariox.github generator -> event delivery -> App event route
 
 A subscription names its events with kinds: `pull_request.opened`, `.updated`,
 `.review_requested`, `.review_submitted`, `.merged`, `.closed`, `.ready_for_review`,
-`.reopened`, `.labeled`, `.comment`, `check.completed`, `ci.finished`,
+`.reopened`, `.labeled`, `.comment`, `check.completed`, `ci.finished`, `status.changed`,
 `workflow_run.completed`, `issue.opened`, `.closed`, `.labeled`, `.comment`,
 `release.published`, `push` and `mention`. `src/event-types.mjs` of the App maps each
 kind to the generator types it needs.
@@ -43,9 +43,10 @@ kind to the generator types it needs.
 The generator normalizes `pull_request.{closed, ready_for_review,
 reopened, labeled}`, `pull_request_review.submitted`,
 `pull_request_review_comment.created`, `issue_comment.created`, `issues.{closed, labeled}`,
-`check_run.completed`, `check_suite.completed`, `release.published` and `push`. A
+`check_run.completed`, `check_suite.completed`, `release.published`, `push` and `status` (a commit
+status such as `chariox/live-drill` was set; it has no action). A
 GitHub App installation delivers the new types only after its owner accepts the updated
-permissions (Checks and Contents: read) on GitHub; the pull request, review requested, issue
+permissions (Checks, Contents and Commit statuses: read) on GitHub; the pull request, review requested, issue
 and workflow run types are unaffected.
 Signed payload fixtures for every type are in `docs/fixtures/event-generators/github/`.
 
@@ -59,7 +60,8 @@ Every event's `metadata.chariox` holds facts GitHub only gives in nested lists, 
 comment or pull request event), `body_mentions` (`@logins` of the comment, review, release,
 pull request or issue body; team mentions and addresses excluded), and when present
 `base_ref`, `branch` (base of a pull request, head of a check or workflow run, the pushed
-branch), `head_sha`, `sender_login`, and for pushes `is_default_branch_push`.
+branch), `head_sha`, `sender_login`, for pushes `is_default_branch_push`, and for commit statuses
+`context` and `state` (`pending`, `success`, `failure` or `error`).
 
 The notification's `data` carries the subscription (`id`, `name`), the event kind, the repository, the
 pull request or issue number and the URL, and the GitHub facts the kind is about (the head commit,
@@ -141,7 +143,7 @@ connection scopes, `owner/repository`).
 
 In the App's window, open the Subscriptions tab and choose New subscription: a name, the
 repositories (or an organization, or all), the events, optional filters (branches, authors,
-labels, paths, draft, check conclusion; patterns with `*`, a leading `!` leaves a name out) and
+labels, paths, draft, check conclusion or status state, status contexts; patterns with `*`, a leading `!` leaves a name out) and
 who is told. The tab lists every subscription with its state (Active, Paused, Disabled after five
 failed deliveries in a row), pauses, resumes, edits and deletes it, and shows its last
 deliveries and the filtered ones with the reason. A banner offers to connect GitHub events

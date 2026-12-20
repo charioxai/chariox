@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::placement::Placed;
 use super::process::cancelled;
-use super::{CancelReason, ExecOutcome, ExecStream, Record, RoomExecService};
+use super::{CancelReason, ExecOutcome, ExecPhase, ExecStream, Record, RoomExecService};
 
 const READ_WAIT: Duration = Duration::from_millis(250);
 
@@ -23,6 +23,7 @@ pub(super) async fn run(
         service.finish(&record, outcome);
         return;
     }
+    record.phase.transition(ExecPhase::Spawning);
     // Never abandoned half-way: dropping the open could lose the only handle to
     // a command that already started there.
     let remote_id = match target
@@ -50,6 +51,7 @@ pub(super) async fn run(
         }
     };
     *record.state.lock().expect("exec state poisoned") = super::ExecState::Running;
+    record.phase.transition(ExecPhase::Running);
     record.changed.notify_waiters();
     let lost = |failure: crate::error::DaemonError| {
         ExecOutcome::Failed {

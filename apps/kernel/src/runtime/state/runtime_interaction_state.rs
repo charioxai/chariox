@@ -359,7 +359,7 @@ impl KernelRuntimeState {
         choice_id: &str,
         custom_reply: Option<&str>,
     ) -> Result<(), DaemonError> {
-        self.owned.resolve_runtime_interaction(
+        let outcome = self.owned.resolve_runtime_interaction(
             session_id,
             interaction_id,
             choice_id,
@@ -367,6 +367,9 @@ impl KernelRuntimeState {
             None,
             false,
         )?;
+        if outcome == crate::local::InteractionOutcome::Dismissed {
+            return Ok(());
+        }
         self.schedule_question_answer_delivery(interaction_id)
     }
 
@@ -496,6 +499,7 @@ impl KernelRuntimeState {
             Some(crate::local::KernelConnectionClass::Terminal),
         )
         .await
+        .map(|_| ())
     }
 
     /// A human terminal's answer; a critical approval also carries the
@@ -514,7 +518,7 @@ impl KernelRuntimeState {
         passkey: Option<&crate::local::ApprovalPasskey>,
         passkey_remember_minutes: Option<u32>,
         connection_class: Option<crate::local::KernelConnectionClass>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         let agent = self.answering_agent();
         // The session passes only a person's own identity. An owner's agent driving the Room
         // through reach answers as the owner its run acts for, which the kernel set on its caller.
@@ -541,6 +545,13 @@ impl KernelRuntimeState {
         {
             return Err(crate::runtime::room_tool_admission::denied(
                 "Only the owner's Chariox terminal can authorize resource acquisition",
+            ));
+        }
+        if connection_class != Some(crate::local::KernelConnectionClass::Terminal)
+            && super::messages_runtime::is_sms_send_preview_interaction_id(interaction_id)
+        {
+            return Err(crate::runtime::room_tool_admission::denied(
+                "Only the owner's Chariox terminal can confirm sending a text message",
             ));
         }
         if connection_class
@@ -584,12 +595,9 @@ impl KernelRuntimeState {
                     message: "Only the owner's Chariox terminal can answer a hand-off".into(),
                 });
             }
-            return self.answer_handoff_choice(
-                session_id,
-                interaction_id,
-                choice_id,
-                caller_user_id,
-            );
+            return self
+                .answer_handoff_choice(session_id, interaction_id, choice_id, caller_user_id)
+                .map(|()| crate::local::InteractionOutcome::Answered);
         }
         let authorization = self
             .authorize_critical_approval(
@@ -644,7 +652,7 @@ impl KernelRuntimeState {
         if let (Err(_), Some(undo)) = (&resolved, undo) {
             undo.restore();
         }
-        resolved?;
+        let outcome = resolved?;
         self.audit_interaction_answered(
             session_id,
             interaction_id,
@@ -658,7 +666,10 @@ impl KernelRuntimeState {
         if let (Some(agent), Some(card), false) = (&agent, &card, session_id.is_empty()) {
             self.record_delegated_answer(session_id, agent, card, choice_id);
         }
-        self.schedule_question_answer_delivery(interaction_id)
+        if outcome != crate::local::InteractionOutcome::Dismissed {
+            self.schedule_question_answer_delivery(interaction_id)?;
+        }
+        Ok(outcome)
     }
 
     /// Who closed a decision and through which connection; never the reply text. An agent

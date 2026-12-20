@@ -26,6 +26,7 @@ impl KernelRuntimeState {
             .agent_store
             .set_agent_hidden(agent.id(), request.hidden)?;
         self.record_agent_durable_event("agent.updated", &agent, None)?;
+        self.owned.runtime_projection_changes.record_change();
         Ok(agent)
     }
 }
@@ -45,6 +46,7 @@ impl KernelRuntimeOwnedState {
             Some(agent.id().to_string()),
             serde_json::json!({ "agent": agent, "capability_name": serde_json::Value::Null }),
         )?;
+        self.runtime_projection_changes.record_change();
         Ok(())
     }
 

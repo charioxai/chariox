@@ -152,6 +152,7 @@ async fn answer_on_fixture_runtime(f: &Fixture, id: &str, reply: &str) -> Result
             Some(crate::local::KernelConnectionClass::Terminal),
         )
         .await
+        .map(|_| ())
 }
 
 async fn answer_secret_result(
@@ -683,5 +684,85 @@ fn a_refused_overwrite_keeps_an_update_made_while_it_waited() {
             .unwrap()
             .is_some());
         assert!(!inbox_text(&f).contains(CANARY));
+    });
+}
+
+#[test]
+fn row_539_same_vault_key_under_different_entry_alias_reuses_one_secret_card() {
+    on_kernel_stack(|| async {
+        let f = fixture("secret-card-same-vault-key", true).await;
+        let _home = Home::new(&f, "same-vault-key");
+        f.begin(&f.prompt_id);
+        let mut req1 = secret_request("cf-mailbox-primary");
+        req1["credential"]["source"] =
+            serde_json::json!({"type": "vault", "key": "cf-shared-secret"});
+        let mut req2 = secret_request("cf-mailbox-alias");
+        req2["credential"]["source"] =
+            serde_json::json!({"type": "vault", "key": "cf-shared-secret"});
+        let first = ask_secret_with(&f, req1).await.unwrap();
+        let retry = ask_secret_with(&f, req2).await.unwrap();
+        assert_eq!(first["status"], "pending");
+        assert_eq!(retry["deduplicated"], true);
+        assert_eq!(retry["interaction_id"], first["interaction_id"]);
+        assert_eq!(retry["registration_id"], first["registration_id"]);
+        assert_eq!(
+            secret_cards(&f).len(),
+            1,
+            "same agent asking twice for the same Vault key raises one open card"
+        );
+        // A different Vault key still gets its own card.
+        let other = ask_secret(&f, "cf-different-key").await.unwrap();
+        assert_ne!(other["interaction_id"], first["interaction_id"]);
+        assert_eq!(secret_cards(&f).len(), 2);
+    });
+}
+
+#[test]
+fn row_539_non_turn_retry_reuses_open_secret_card_without_opening_a_second_card() {
+    on_kernel_stack(|| async {
+        let f = fixture("secret-card-non-turn-dedup", true).await;
+        let _home = Home::new(&f, "non-turn-dedup");
+        // Start without calling f.begin(...) so asking_task_for_turn returns Err and uses the
+        // blocking non-turn fallback path.
+        let token = f
+            .runtime
+            .owned
+            .provider_store
+            .get_run(&f.run)
+            .unwrap()
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_owned();
+        let runtime = f.runtime.clone();
+        let token_first = token.clone();
+        let first_call = tokio::spawn(async move {
+            runtime
+                .dispatch_authenticated_runtime_tool_call(
+                    &token_first,
+                    crate::transport::runtime_tools::REQUEST_CREDENTIAL_SECRET_TOOL,
+                    secret_request("cf-non-turn-secret"),
+                )
+                .await
+        });
+        let mut open_id = None;
+        for _ in 0..100 {
+            let cards = secret_cards(&f);
+            if let Some(id) = cards.first() {
+                open_id = Some(id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let open_id = open_id.expect("first non-turn ask opens one secret card");
+        let retry = ask_secret(&f, "cf-non-turn-secret").await.unwrap();
+        assert_eq!(retry["deduplicated"], true);
+        assert_eq!(retry["interaction_id"], open_id);
+        assert_eq!(
+            secret_cards(&f).len(),
+            1,
+            "non-turn retry must never open a second secret card"
+        );
+        answer_secret(&f, &open_id, "cancel", None).await;
+        let _ = first_call.await.unwrap().unwrap();
     });
 }

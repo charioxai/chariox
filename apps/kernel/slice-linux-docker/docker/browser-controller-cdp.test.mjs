@@ -1046,6 +1046,49 @@ test("permission decisions derive the current target origin", async () => {
   );
 });
 
+test("row 1346: permissionRequests mode refuses agent microphone/camera grants and installs permission shim on OOPIF sessions", async () => {
+  const connection = new FakeConnection();
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection, permissionRequests: true });
+  await browser.reconcile(viewport);
+  const before = connection.calls.filter((call) => call.method === "Browser.setPermission").length;
+  for (const permission of ["microphone", "camera", "display-capture"]) {
+    for (const setting of ["granted", "prompt"]) {
+      await assert.rejects(
+        browser.setPermission({ target_id: "target-a", document_id: "loader-a", permission, setting }),
+        (error) => error.code === "browser_permission_invalid",
+        `must refuse ${permission}=${setting} when pagePermissions is active`,
+      );
+    }
+  }
+  assert.equal(
+    connection.calls.filter((call) => call.method === "Browser.setPermission").length,
+    before,
+    "refused agent grants must never issue Browser.setPermission",
+  );
+
+  // Attach a cross-origin OOPIF iframe session and verify the permission shim is installed before release.
+  connection.emit({
+    method: "Target.attachedToTarget",
+    sessionId: "session-a",
+    params: {
+      sessionId: "oopif-session-1",
+      targetInfo: { targetId: "frame-oopif-1", type: "iframe", url: "https://other.example.test/frame" },
+      waitingForDebugger: true,
+    },
+  });
+  await Promise.all([...browser.frameSessions.pending]);
+  const oopifCalls = connection.calls.filter((call) => call.sessionId === "oopif-session-1");
+  const shimIdx = oopifCalls.findIndex((call) => call.method === "Page.addScriptToEvaluateOnNewDocument");
+  const releaseIdx = oopifCalls.findIndex((call) => call.method === "Runtime.runIfWaitingForDebugger");
+  assert.ok(shimIdx >= 0, "OOPIF session must install the blocked-media-only permission shim");
+  assert.ok(releaseIdx > shimIdx, "permission shim must be installed before releasing the paused OOPIF");
+  assert.equal(
+    oopifCalls.some((call) => call.method === "Runtime.enable" || call.method === "Runtime.addBinding"),
+    false,
+    "OOPIF blocked-media shim must not require Runtime.enable or Runtime.addBinding",
+  );
+});
+
 test("controller event polling uses the reconciliation cursor and persistent session mapping", async () => {
   const connection = new FakeConnection();
   const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
@@ -1947,6 +1990,11 @@ test('a same-document navigation keeps the cached page frame of its document', a
  assert.equal(browser.currentPageFrame('target-a'),null,'a subframe navigation proves nothing about the page');
  event('Page.navigatedWithinDocument',{frameId:'frame-a',url:'https://example.test/#y'});
  assert.equal(browser.currentPageFrame('target-a'),cached);
+ // Row 1218 Fix 5: explicit sameDocument / historySameDocument navigations never suspend the cached page frame.
+ event('Page.frameStartedNavigating',{frameId:'frame-a',navigationType:'sameDocument'});
+ assert.equal(browser.currentPageFrame('target-a'),cached,'sameDocument frameStartedNavigating keeps cached page frame');
+ event('Page.frameStartedNavigating',{frameId:'frame-a',navigationType:'historySameDocument'});
+ assert.equal(browser.currentPageFrame('target-a'),cached,'historySameDocument frameStartedNavigating keeps cached page frame');
  event('Page.frameStartedNavigating',{frameId:'frame-a'});
  event('Page.frameNavigated',{frame:{id:'frame-a',loaderId:'doc-b'}});
  event('Page.navigatedWithinDocument',{frameId:'frame-a',url:'https://example.test/#z'});
@@ -1994,4 +2042,28 @@ test("MP-08/MP-10 A3: unprojected App targets keep their session but stay out of
   const shown = await browser.reconcile(viewport);
   assert.equal(shown.tabs.some(tab => tab.target_id === "target-a"), true);
   await browser.close();
+});
+
+test("Row 1097: top-level Page.frameNavigated fails in-flight Page.captureScreenshot at once without failing child frames, other methods, or other sessions", { timeout: 2000 }, async () => {
+  const socket = new FakeSocket();
+  const connection = new CdpConnection(socket, 60_000);
+  const shotA = connection.send("Page.captureScreenshot", { format: "png" }, "session-a");
+  const layoutA = connection.send("Page.getLayoutMetrics", {}, "session-a");
+  const shotB = connection.send("Page.captureScreenshot", { format: "png" }, "session-b");
+  // Child-frame navigation must not cancel the top-level document's screenshot.
+  socket.message({ method: "Page.frameNavigated", sessionId: "session-a", params: { frame: { id: "child", parentId: "top", loaderId: "doc-child" } } });
+  let shotASettled = false;
+  shotA.then(() => { shotASettled = true; }, () => { shotASettled = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(shotASettled, false, "child frame navigation leaves Page.captureScreenshot pending");
+  // Top-level navigation on session-a fails only session-a's in-flight Page.captureScreenshot immediately.
+  socket.message({ method: "Page.frameNavigated", sessionId: "session-a", params: { frame: { id: "top", loaderId: "doc-2" } } });
+  await assert.rejects(shotA, (error) => error.code === "browser_cdp_command_failed" && /Page\.captureScreenshot: Inspected target navigated or closed/.test(error.message));
+  const layoutId = JSON.parse(socket.sent[1]).id;
+  const shotBId = JSON.parse(socket.sent[2]).id;
+  socket.message({ id: layoutId, result: { cssVisualViewport: { pageX: 0, pageY: 0, scale: 1 } } });
+  socket.message({ id: shotBId, result: { data: "cG5n" } });
+  assert.deepEqual(await layoutA, { cssVisualViewport: { pageX: 0, pageY: 0, scale: 1 } });
+  assert.deepEqual(await shotB, { data: "cG5n" });
+  await connection.close();
 });

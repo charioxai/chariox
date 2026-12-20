@@ -258,6 +258,16 @@
       }
     },
     {
+      "name": "mail_open_add_account",
+      "description": "Open Mail's Settings > Add Account with this email address filled in and its servers discovered; the person signs in themselves",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email"],
+        "properties": { "email": { "type": "string", "minLength": 3, "maxLength": 254 } }
+      }
+    },
+    {
       "name": "mail_account_remove",
       "description": "Remove a mail account and its local cache",
       "inputSchema": {
@@ -397,6 +407,18 @@
               }
             }
           }
+        }
+      }
+    },
+    {
+      "name": "mail_draft_get",
+      "description": "Load a saved local draft by draftId so Compose can pre-fill recipients, subject, body, and threading headers",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["draftId"],
+        "properties": {
+          "draftId": { "type": "string", "minLength": 1, "maxLength": 128 }
         }
       }
     },

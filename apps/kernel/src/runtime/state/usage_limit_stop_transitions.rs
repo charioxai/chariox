@@ -10,7 +10,9 @@
 //! |----------------|------------------------------------------------------|----------------------------------------------|
 //! | `Hit`          | none, Asking, Armed, Declined                        | a new stop: Armed when automatic, else Asking|
 //! | `Hit`          | Resuming (that resume was refused)                   | Armed at the named reset while it is ahead,  |
-//! |                |                                                      | else at the next retry time, else Asking     |
+//! |                |                                                      | or at a later reset the refusal names (its   |
+//! |                |                                                      | retries start again), else at the next retry |
+//! |                |                                                      | time, else Asking                            |
 //! | `Arm`          | exactly the stop shown, Asking or Declined           | Armed at the time given                      |
 //! | `Decline`      | exactly the stop shown, Asking or Armed              | Declined                                     |
 //! | `ClaimDue`     | exactly the stop the scheduler selected, Armed, due  | Resuming, not sent                           |
@@ -166,12 +168,19 @@ impl AfterLimit {
                 .is_some_and(|at| since_ms < at && now < at),
             _ => false,
         });
+        // A refusal that names a reset later than the one the stop waited for is a new limit
+        // window, not a failed retry: the stop waits for that reset and its retries start again.
+        let new_window = !before_reset
+            && resumed_before.is_some_and(|stop| {
+                stated.is_some_and(|at| stop.resumes_at_ms.is_none_or(|old| at > old))
+            });
         let refusals = match resumed_before {
-            Some(stop) if !before_reset => stop.refused + 1,
+            Some(stop) if !before_reset && !new_window => stop.refused + 1,
             _ => 0,
         };
         let named_reset = match resumed_before {
             Some(stop) if before_reset => stop.resumes_at_ms.max(stated),
+            Some(_) if new_window => stated,
             Some(stop) => stop.resumes_at_ms,
             None => stated,
         };
@@ -491,6 +500,21 @@ mod tests {
         // So is one refused after the reset passed.
         let late = next(&held, &hit(None, 6_000)).unwrap();
         assert_eq!((late.state, late.refused), (Armed { at_ms: 66_000 }, 1));
+        // Row 1222/1228: a resume at the reset that the provider refuses naming a later reset
+        // (agy's "Resets in 99h48m43s") is a new limit window: the stop waits for that reset and
+        // its retries start again, instead of retrying a minute later.
+        let new_window = 6_000 + 359_323_000;
+        for refused_at in [&held, &at_reset] {
+            let waited = next(refused_at, &hit(Some(new_window), 6_000)).unwrap();
+            assert_eq!(waited.state, Armed { at_ms: new_window });
+            assert_eq!(
+                (waited.refused, waited.resumes_at_ms),
+                (0, Some(new_window))
+            );
+        }
+        // A refusal naming the reset already passed, or an earlier one, is still a failed retry.
+        let same = next(&at_reset, &hit(Some(5_000), 6_000)).unwrap();
+        assert_eq!((same.state, same.refused), (Armed { at_ms: 66_000 }, 1));
     }
 
     /// Which of the six held stops an event shown that very stop applies to.

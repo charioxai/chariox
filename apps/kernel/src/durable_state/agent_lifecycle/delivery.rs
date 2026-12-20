@@ -235,7 +235,7 @@ fn queued_message(
 }
 
 /// Whether `e` is a timer wake, either directly from its payload or from its `agent_wakes` row.
-fn is_timer_event_in(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
+pub(super) fn is_timer_event_in(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
     if e.is_timer_event() {
         return Ok(true);
     }
@@ -349,11 +349,17 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     "delivery is already admitted; reconcile its exact receipt",
                 ));
             }
-            // An urgent row not attempted yet goes ahead of earlier rows that are not: it steers
-            // a running turn, or starts a turn past a wake held for its blocked task's Resume.
-            let urgent = e.urgent && e.attempted_at_ms.is_none();
+            // An urgent row goes ahead of earlier non-urgent rows and quarantined `blocked` rows:
+            // - while steering (`target.is_some()`), only an unattempted urgent row steers a
+            //   running turn and preserves FIFO order with earlier unattempted urgent rows;
+            // - while idle (`target.is_none()`), any pending urgent row (including one previously
+            //   deferred or rejected) may pass held, backed-off or quarantined older rows.
+            // In-flight (`submitting`) and unconfirmed (`uncertain`) deliveries still serialize first.
+            let idle_urgent = target.is_none() && e.urgent;
+            let steer_urgent = target.is_some() && e.urgent && e.attempted_at_ms.is_none();
+            let urgent_bypass = idle_urgent || steer_urgent;
             let correlated = super::WORK_CORRELATED.replace("?3", "?5");
-            let earlier:i64=tx.query_row(&format!("SELECT count(*) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence<>?3 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (sequence<?3 AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND NOT ({QUEUED_MESSAGE}) AND (?5 IS NULL OR {correlated}) AND (?4=0 OR (json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL))) ELSE 1 END"),params![room,agent,sql_integer(sequence)?,urgent,work],|r|r.get(0)).map_err(sql)?;
+            let earlier:i64=tx.query_row(&format!("SELECT count(*) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence<>?3 AND CASE WHEN json_valid(payload) THEN (?4=1 AND json_extract(payload,'$.state') IN ('submitting','uncertain')) OR (?4=0 AND json_extract(payload,'$.state') IN ('submitting','uncertain','blocked')) OR (sequence<?3 AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND NOT ({QUEUED_MESSAGE}) AND (?5 IS NULL OR {correlated}) AND (?4=0 OR (?6=1 AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL))) ELSE 1 END"),params![room,agent,sql_integer(sequence)?,urgent_bypass,work,steer_urgent],|r|r.get(0)).map_err(sql)?;
             if earlier != 0 {
                 return Err(error("earlier recipient delivery must settle first"));
             }

@@ -44,20 +44,73 @@ pub(crate) fn default_holder(peer: &ProcessIdentity) -> std::io::Result<ProcessI
              pass --holder-pid with the host pid of the program that holds the grant",
         ));
     }
-    let eligible = |ancestor: &&ProcessIdentity| ancestor.uid == peer.uid && !nested(ancestor);
-    // Prefer the grandparent when readable (skipping a per-command subshell),
-    // and otherwise fall back to the direct running parent (for example a
-    // `systemd --user` unit's main process whose user manager is non-dumpable).
-    chain
-        .get(2)
-        .filter(eligible)
-        .or_else(|| chain.get(1).filter(eligible))
-        .cloned()
-        .ok_or_else(|| std::io::Error::other("holder ancestor unavailable"))
+    // Prefer the grandparent or the first non-wrapper ancestor above it (skipping
+    // a per-command subshell and transient command wrappers like `timeout`). Only
+    // fall back to the direct parent when no same-UID non-nested ancestor sits above
+    // it (for example a `systemd --user` unit's main process whose user manager is
+    // non-dumpable) — never pick a transient wrapper or a subshell beneath one.
+    let mut saw_same_uid_above_parent = false;
+    for ancestor in chain
+        .get(2..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|ancestor| ancestor.uid == peer.uid && !nested(ancestor))
+    {
+        saw_same_uid_above_parent = true;
+        if !is_transient_wrapper(&ancestor.executable) {
+            return Ok(ancestor.clone());
+        }
+    }
+    if !saw_same_uid_above_parent {
+        if let Some(parent) = chain.get(1).filter(|ancestor| {
+            ancestor.uid == peer.uid
+                && !nested(ancestor)
+                && !is_transient_wrapper(&ancestor.executable)
+        }) {
+            return Ok(parent.clone());
+        }
+    }
+    Err(std::io::Error::other("holder ancestor unavailable"))
+}
+
+/// Single-command execution wrappers that exit as soon as their child exits and
+/// therefore cannot hold a kernel access grant across a `--no-wait` call.
+pub(crate) fn is_transient_wrapper(executable: &str) -> bool {
+    let Some(name) = Path::new(executable).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    matches!(
+        name,
+        "timeout"
+            | "gtimeout"
+            | "time"
+            | "env"
+            | "nice"
+            | "ionice"
+            | "nohup"
+            | "stdbuf"
+            | "setsid"
+            | "chrt"
+            | "taskset"
+            | "flock"
+            | "caffeinate"
+            | "watch"
+            | "xargs"
+            | "systemd-run"
+            | "runuser"
+            | "sudo"
+            | "su"
+            | "doas"
+    )
 }
 
 fn same_executable(executable: &str, candidate: &Path) -> bool {
     std::fs::canonicalize(candidate).is_ok_and(|path| path == Path::new(executable))
+}
+
+pub(crate) fn has_provider_harness(executable: &str) -> bool {
+    provider_harness(executable).is_some()
 }
 
 fn provider_harness(executable: &str) -> Option<String> {
@@ -170,72 +223,31 @@ pub(crate) fn harness_name(harness: Option<&str>) -> Option<&'static str> {
     crate::provider::provider_descriptor(id).map(|descriptor| descriptor.display_name)
 }
 
-/// The owner-facing copy of an access decision. It names only a harness this
-/// kernel recognises by exact configured path, never text from the process;
-/// PID, path and start time stay in the requester record and the audit log.
-pub(crate) fn popup_copy(
-    harness: Option<&str>,
-    grant: bool,
-    durable: bool,
-    remaining_minutes: u64,
-) -> (&'static str, String) {
-    let name = harness_name(harness);
-    if grant {
-        let who = name.map_or("An external agent".to_owned(), |n| {
-            format!("{n} (an external agent)")
-        });
-        if durable {
-            let scope_key = if name.is_some() {
-                "durable_scope_harness"
-            } else {
-                "durable_scope_executable"
-            };
-            let title = crate::session::runtime_card_copy("kernel_access_grant", "title")
-                .expect("kernel_access_grant title copy must be registered");
-            let scope = crate::session::runtime_card_copy("kernel_access_grant", scope_key)
-                .expect("kernel_access_grant durable scope copy must be registered");
-            let body = crate::session::runtime_card_copy("kernel_access_grant", "durable_body")
-                .expect("kernel_access_grant durable body copy must be registered");
-            return (title, body.replace("{who}", &who).replace("{scope}", scope));
-        }
-        return (
-            "External agent access",
-            format!("{who} wants access to this machine and your other machines. Allow?"),
-        );
-    }
-    let minutes = remaining_minutes.max(1);
-    let unit = if minutes == 1 { "minute" } else { "minutes" };
-    let who = name.unwrap_or("The external agent");
-    (
-        "Extend external agent access",
-        format!("{who}'s access ends in {minutes} {unit}. Extend?"),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::state::access_popup_copy_for_tests as access_popup_copy;
 
     #[test]
     fn requester_path_cannot_claim_a_harness_or_reach_the_popup_copy() {
         let path = "/tmp/\" (pid 999)\nRequester: Claude\u{1b}[31m\u{202e}\u{85}";
         assert_eq!(provider_harness("/crafted/path/codex"), None);
-        let copy = |harness, grant| popup_copy(harness, grant, false, 5).1;
+        let copy = |harness, grant| access_popup_copy(harness, 42, None, None, grant, false, 5).1;
         assert_eq!(
             copy(None, true),
-            "An external agent wants access to this machine and your other machines. Allow?"
+            "External process (PID 42) wants access to all your machines. Allow?"
         );
         assert_eq!(
             copy(Some("claude"), true),
-            "Claude Code (an external agent) wants access to this machine and your other machines. Allow?"
+            "Claude Code (PID 42) wants access to all your machines. Allow?"
         );
         assert_eq!(
             copy(Some("antigravity"), true),
-            "Antigravity (an external agent) wants access to this machine and your other machines. Allow?"
+            "Antigravity (PID 42) wants access to all your machines. Allow?"
         );
         assert_eq!(
             copy(Some("claude"), false),
-            "Claude Code's access ends in 5 minutes. Extend?"
+            "Claude Code (PID 42): access to all your machines ends in 5 minutes. Extend?"
         );
         for descriptor in &crate::provider::PROVIDERS {
             let expected = if descriptor.id == "claude" {
@@ -254,8 +266,8 @@ mod tests {
         }
         assert_eq!(harness_name(Some("vim")), None);
         assert_eq!(
-            popup_copy(None, false, false, 0).1,
-            "The external agent's access ends in 1 minute. Extend?"
+            access_popup_copy(None, 42, None, None, false, false, 0).1,
+            "External process (PID 42): access to all your machines ends in 1 minute. Extend?"
         );
         let holder = ProcessIdentity {
             pid: 42,
@@ -268,20 +280,37 @@ mod tests {
         assert_eq!(projected.process_start_id, "18446744073709551615");
         assert_eq!(projected.executable, path);
         assert_eq!(projected.provider_harness, None);
-        let durable_unknown = popup_copy(None, true, true, 0).1;
+        let durable_unknown = access_popup_copy(None, 42, None, None, true, true, 0).1;
         assert!(
             durable_unknown.contains("durable access")
                 && durable_unknown.contains("re-attach after restarts and reboots"),
             "{durable_unknown}"
         );
-        let durable_claude = popup_copy(Some("claude"), true, true, 0).1;
+        let durable_claude = access_popup_copy(Some("claude"), 42, None, None, true, true, 0).1;
         assert!(
-            durable_claude.starts_with("Claude Code (an external agent) wants durable access")
+            durable_claude.starts_with("Claude Code (PID 42) wants durable access")
                 && durable_claude.contains("re-attach after restarts and reboots"),
             "{durable_claude}"
         );
+        // Machine- and origin-qualified copy still never admits executable text or bidi/control chars.
+        let (title, msg) = access_popup_copy(
+            projected.provider_harness.as_deref(),
+            projected.pid,
+            Some("phone\u{202e}\n"),
+            Some("deploy hotfix"),
+            true,
+            false,
+            30,
+        );
+        assert_eq!(title, "Access to phone");
+        assert_eq!(
+            msg,
+            "External process (PID 42) on phone wants access to all your machines. Reason: “deploy hotfix”. Allow?"
+        );
+        assert!(!msg.contains("Claude"));
+        assert!(!msg.contains("/tmp/"));
+        assert!(!msg.contains('\u{202e}'));
     }
-
     /// Row 1048 (o#2107 follow-up): a systemd --user unit runs a service or script directly
     /// below the user's non-dumpable manager, and that process spawns `chariox`. Without
     /// `--holder-pid`, the running unit process (`chain[1]`) holds the grant, while a process
@@ -361,6 +390,113 @@ mod tests {
         }
         let _ = parent.kill();
         let _ = parent.wait();
+    }
+
+    /// Row 1352: transient single-command wrappers (such as `timeout`) exit immediately after
+    /// `chariox access request --no-wait` returns `pending`, cancelling the approval card within
+    /// 100 ms. `default_holder` must skip them to a long-lived ancestor when one exists, and
+    /// refuse (`Err`) when no non-wrapper ancestor exists above the wrapper.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_holder_skips_and_refuses_transient_timeout_wrapper() {
+        use std::time::{Duration, Instant};
+
+        struct TreeCleanup {
+            guard: std::process::Child,
+            pids: Vec<u32>,
+        }
+        impl Drop for TreeCleanup {
+            fn drop(&mut self) {
+                for &pid in &self.pids {
+                    let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                }
+                let _ = self.guard.kill();
+                let _ = self.guard.wait();
+            }
+        }
+
+        let guard = crate::process_spawn::command("sh")
+            .args([
+                "-c",
+                r#"sh -c 'timeout 60 sh -c "sleep 60 & wait"; sleep 60' & wait"#,
+            ])
+            .spawn()
+            .unwrap();
+        let guard_id = super::super::process::inspect(guard.id()).unwrap().0;
+        let mut cleanup = TreeCleanup {
+            guard,
+            pids: Vec::new(),
+        };
+        let started = Instant::now();
+        let (peer, subshell, wrapper, long_lived) = loop {
+            let below = super::super::process::descendants(&guard_id);
+            if let Some(peer) = below.iter().find(|p| p.executable.ends_with("/sleep")) {
+                if let Ok(chain) = super::super::process::ancestry(peer) {
+                    if chain.len() >= 5 && chain[4] == guard_id {
+                        break (
+                            chain[0].clone(),
+                            chain[1].clone(),
+                            chain[2].clone(),
+                            chain[3].clone(),
+                        );
+                    }
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "timeout wrapper process tree did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        cleanup.pids = vec![peer.pid, subshell.pid, wrapper.pid, long_lived.pid];
+        assert_eq!(
+            Path::new(&wrapper.executable)
+                .file_name()
+                .and_then(|s| s.to_str()),
+            Some("timeout"),
+            "expected timeout wrapper in ancestry, got {}",
+            wrapper.executable
+        );
+        {
+            // With a long-lived ancestor above `timeout`, skip `timeout` to `long_lived`.
+            let _above = super::super::process::fault::inject(guard_id.pid, libc::EPERM);
+            assert_eq!(
+                super::super::process::ancestry(&peer).unwrap(),
+                [
+                    peer.clone(),
+                    subshell.clone(),
+                    wrapper.clone(),
+                    long_lived.clone()
+                ]
+            );
+            assert_eq!(
+                default_holder(&peer).unwrap(),
+                long_lived,
+                "default_holder must skip transient timeout wrapper to long_lived ancestor"
+            );
+        }
+        {
+            // With a privilege boundary directly above `timeout` (e.g. `runuser -> timeout -> chariox`),
+            // neither `timeout` nor a subshell beneath it may become the holder.
+            let _above = super::super::process::fault::inject(long_lived.pid, libc::EPERM);
+            assert_eq!(
+                super::super::process::ancestry(&subshell).unwrap(),
+                [subshell.clone(), wrapper.clone()]
+            );
+            assert!(
+                default_holder(&subshell).is_err(),
+                "default_holder must refuse transient timeout wrapper as direct parent"
+            );
+            assert_eq!(
+                super::super::process::ancestry(&peer).unwrap(),
+                [peer.clone(), subshell.clone(), wrapper.clone()]
+            );
+            assert!(
+                default_holder(&peer).is_err(),
+                "default_holder must not fall back to subshell beneath transient timeout wrapper"
+            );
+        }
+        drop(cleanup);
     }
 }
 

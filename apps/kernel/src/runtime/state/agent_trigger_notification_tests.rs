@@ -4660,3 +4660,121 @@ async fn a_disabled_trigger_joins_nothing() {
     assert_eq!(queued.len(), 1, "{queued:?}");
     assert!(!queued[0].contains("release 1 approved"), "{}", queued[0]);
 }
+
+/// Row 1215: pairing a kernel adopts existing local notification sources and subscriptions
+/// alongside session.owner_user_id so listings stay healthy and occurrences still deliver.
+#[tokio::test]
+async fn row_1215_pairing_adopts_notification_sources_and_subscriptions_and_keeps_delivering() {
+    crate::test_support::isolated_env_test!();
+    let rig = rig().await;
+    let workflow = rig.workflow_with_exit("pipeline");
+    let exit_source = rig.register(&workflow);
+    rig.trigger_on(&exit_source).await;
+
+    let room_before = rig
+        .runtime
+        .owned
+        .session_store
+        .get_session(&rig.session_id)
+        .unwrap();
+    let owner_action = rig
+        .runtime
+        .owned
+        .ensure_owner_action_notification_source(&room_before)
+        .unwrap();
+    rig.trigger_on(&owner_action.source_id).await;
+
+    // Pair the kernel through the real Cloud profile persistence / enrollment path.
+    let daemon_id = rig.runtime.owned.config_projection.snapshot().daemon_id;
+    rig.runtime
+        .persist_cloud_relay_profile(Some(crate::config::PersistedCloudRelayProfile {
+            user_id: "enrolled-person".into(),
+            realm_id: "realm".into(),
+            kernel_id: Some(daemon_id),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+    let LocalDaemonResponse::NotificationSubscriptions { subscriptions, .. } = rig
+        .runtime
+        .list_notification_subscriptions("enrolled-person")
+        .unwrap()
+    else {
+        panic!("expected notification subscriptions");
+    };
+    assert_eq!(subscriptions.len(), 2, "{subscriptions:?}");
+    for row in &subscriptions {
+        assert_eq!(
+            row.health,
+            crate::local::NotificationSubscriptionHealth::Ok,
+            "pre-pairing subscription must stay healthy after pairing: {row:?}"
+        );
+        assert!(
+            row.source.is_some(),
+            "pre-pairing source must remain available after pairing: {row:?}"
+        );
+        assert!(
+            row.subscriber_name.is_some(),
+            "pre-pairing subscriber must remain live after pairing: {row:?}"
+        );
+        assert_eq!(row.subscription.owner_user_id, "enrolled-person");
+        assert_eq!(row.subscription.created_by_user_id, "enrolled-person");
+    }
+
+    // Re-ensuring owner-action sources after pairing must keep the adopted source without duplicating it.
+    rig.runtime
+        .owned
+        .ensure_owner_action_notification_sources("enrolled-person")
+        .unwrap();
+
+    // Workflow completion after pairing must still emit and deliver to the pre-pairing subscriber.
+    rig.complete(
+        &workflow,
+        "run-after-pair",
+        "deployed cleanly after pairing",
+    );
+    rig.pass().await;
+    let queued = rig.queued_prompts();
+    assert!(
+        queued
+            .iter()
+            .any(|prompt| prompt.contains("deployed cleanly after pairing")),
+        "pre-pairing workflow subscription must deliver after pairing: {queued:?}"
+    );
+
+    // Owner-action alert after pairing must still emit through the adopted source and deliver.
+    let room_after = rig
+        .runtime
+        .owned
+        .session_store
+        .get_session(&rig.session_id)
+        .unwrap();
+    let owner_action_after = rig
+        .runtime
+        .owned
+        .ensure_owner_action_notification_source(&room_after)
+        .unwrap();
+    assert_eq!(owner_action_after.source_id, owner_action.source_id);
+    assert_eq!(owner_action_after.owner_user_id, "enrolled-person");
+    rig.runtime
+        .owned
+        .durable_state_store
+        .notify(
+            crate::durable_state::workflow_notifications::NotificationOperation::EmitOwnerAction {
+                source_id: owner_action_after.source_id,
+                occurrence_id: "owner-action-after-pair".into(),
+                output: WorkflowOutputPayload::new("needs owner after pairing", vec![]),
+                at: crate::session::unix_epoch_ms(),
+            },
+        )
+        .unwrap();
+    rig.pass().await;
+    let queued = rig.queued_prompts();
+    assert!(
+        queued
+            .iter()
+            .any(|prompt| prompt.contains("needs owner after pairing")),
+        "pre-pairing owner-action subscription must deliver after pairing: {queued:?}"
+    );
+}

@@ -1,6 +1,6 @@
 import { kernelUnixClient } from "./kernel-unix-client.js"
 import { LocalIpcClient } from "@chariox/kernel-client/ipc"
-import type { KernelAccessCoveredResponse, KernelAccessGrantedResponse, KernelAccessGrantsListedResponse, KernelAccessRevokedResponse, KernelAccessStatus, KernelAccessStatusResponse } from "@chariox/kernel-client/kernel-types"
+import type { KernelAccessCoveredResponse, KernelAccessGrantedResponse, KernelAccessGrantsListedResponse, KernelAccessJobCoveredResponse, KernelAccessRevokedResponse, KernelAccessStatus, KernelAccessStatusResponse } from "@chariox/kernel-client/kernel-types"
 import { CommandFailure, parseFlags, usageOf } from "./agent-command-table.js"
 import { reportFailure } from "./kernels-command.js"
 import { FOLLOWS_NOTHING_NOTE } from "./events-command.js"
@@ -38,8 +38,14 @@ function followsFields(follows: number | undefined): { follows?: number; note?: 
   return follows === undefined ? {} : { follows, ...(follows === 0 ? { note: FOLLOWS_NOTHING_NOTE } : {}) }
 }
 function printStatus(status: KernelAccessStatus): void {
-  const { state, holder_pid, reason, follows } = status
-  console.log(JSON.stringify({ status: state, holder_pid, ...followsFields(follows), ...(reason ? { reason: reason.code, message: reason.message } : {}) }))
+  const { state, holder_pid, reason, follows, kernels } = status
+  console.log(JSON.stringify({
+    status: state,
+    holder_pid,
+    ...followsFields(follows),
+    ...(reason ? { reason: reason.code, message: reason.message } : {}),
+    ...(kernels?.length ? { kernels } : {}),
+  }))
 }
 
 async function requestAccess(argv: string[]): Promise<void> {
@@ -49,8 +55,18 @@ async function requestAccess(argv: string[]): Promise<void> {
     if (noWait) {
       const { status } = (await client.send<KernelAccessStatusResponse>(request)).KernelAccessStatus
       if (status.state === "granted" && status.grant) {
-        console.log(JSON.stringify({ ...status.grant, ...followsFields(status.follows) }))
+        console.log(JSON.stringify({
+          ...status.grant,
+          ...followsFields(status.follows),
+          ...(status.kernels?.length ? { kernels: status.kernels } : {}),
+        }))
         return
+      }
+      if (status.state !== "pending") {
+        throw new CommandFailure(
+          status.reason?.code ?? "kernel_access_ended",
+          status.reason?.message ?? "The access request ended before the owner could approve it.",
+        )
       }
       // The kernel waits for the owner and binds the answer to the holder: this process may exit.
       console.log(JSON.stringify({
@@ -71,6 +87,26 @@ async function requestAccess(argv: string[]): Promise<void> {
 
 async function coverProcess(argv: string[]): Promise<void> {
   const flags = parseFlags("access cover", argv)
+  const hasPid = flags.has("--pid")
+  const hasJob = flags.has("--job")
+  if (hasPid && hasJob) {
+    throw new CommandFailure("usage", "Choose --pid or --job, not both.")
+  }
+  if (!hasPid && !hasJob) {
+    throw new CommandFailure("usage", "Pass --pid PID (for a background process) or --job NAME (for a scheduled job).")
+  }
+  if (hasJob) {
+    const name = String(flags.get("--job") ?? "").trim()
+    if (!name) {
+      throw new CommandFailure("usage", "Cover --job requires a non-empty scheduled job name.")
+    }
+    const client = kernelUnixClient(flags.get("--socket") as string | undefined)
+    try {
+      const response = await client.send<KernelAccessJobCoveredResponse>({ CoverKernelAccessJob: { name } })
+      console.log(JSON.stringify(response.KernelAccessJobCovered))
+    } finally { await client.close() }
+    return
+  }
   const rawPid = String(flags.get("--pid") ?? "").trim()
   const pid = rawPid ? Number(rawPid) : NaN
   if (pid === 1) throw new CommandFailure("usage", "PID 1 cannot be covered by a kernel access grant. Pass the process PID to cover (greater than 1).")

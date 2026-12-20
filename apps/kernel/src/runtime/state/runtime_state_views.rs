@@ -15,6 +15,27 @@ impl KernelRuntimeState {
         &self.owned.durable_state_store
     }
 
+    pub(crate) fn store_tool_caller(
+        &self,
+        auth_token: &str,
+    ) -> Result<(String, String), DaemonError> {
+        let runs = self
+            .owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token);
+        let [run] = runs.as_slice() else {
+            return Err(DaemonError::LocalTransport {
+                operation: "not_allowed",
+                message: "Store and App tools require one active Room agent".into(),
+            });
+        };
+        let session = self.owned.session_store.get_session(run.session_id())?;
+        Ok((
+            run.session_id().to_owned(),
+            session.owner_user_id().to_owned(),
+        ))
+    }
+
     pub(crate) fn start_active_turn_with_trace_id(
         &self,
         session_id: &str,
@@ -121,6 +142,7 @@ impl KernelRuntimeState {
     ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
         let prompt_activity = self.owned.prompt_activity.read();
         let active_turns = self.owned.active_turns.snapshot();
+        let now_ms = crate::session::unix_epoch_ms();
         let mut activity = crate::runtime::projection::agent_activity_for_session_projection(
             session,
             |agent_id| {
@@ -135,11 +157,16 @@ impl KernelRuntimeState {
             },
             &prompt_activity,
             &active_turns,
-            crate::session::unix_epoch_ms(),
+            now_ms,
             None,
             |_| None,
         );
         drop(prompt_activity);
+        crate::runtime::projection::floor_unattached_provider_waits(
+            &mut activity,
+            self.owned.agent_wakes.started_at_ms,
+            now_ms,
+        );
         self.owned
             .session_projection
             .project_external_observed_activity(session.id(), &mut activity);
@@ -325,6 +352,14 @@ impl KernelRuntimeState {
                         .map(|run| run.id().to_owned())
                 });
             let Some(run_id) = run_id else {
+                // On a cold restart, durable `Running` prompts are restored without a live
+                // provider run (`cleared_active_provider_run: true`), losing the pre-restart
+                // in-memory `last_output_at_ms`. Until restart recovery launches a provider run,
+                // pre-boot `PromptQueueItem::updated_at_ms` cannot prove provider silence in this
+                // kernel life; floor the provider wait clock at kernel boot.
+                entry
+                    .liveness
+                    .floor_provider_wait(self.owned.agent_wakes.started_at_ms, now_ms);
                 continue;
             };
             let turn_started_at_ms = entry

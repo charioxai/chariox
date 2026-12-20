@@ -11,7 +11,7 @@ fn device_1040_snapshot() {
     let bytes = include_bytes!("device-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "1b37444e57adbd659d088d3aa24a1d2ab9c04408f79118e880519d292b4b2a4e"
+        "9354807f69af53a080cc2a0a1966d7c6acf95eea61232aee04615a5737b4dff1"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
@@ -25,6 +25,7 @@ fn device_1040_snapshot() {
         "wifi_scan_request",
         "wifi_connect_request",
         "wifi_connect_password_request",
+        "wifi_connect_selection_request",
         "wifi_forget_request",
         "bluetooth_status_request",
         "bluetooth_set_enabled_request",
@@ -128,7 +129,7 @@ fn device_1040_lock_snapshot() {
     let bytes = include_bytes!("device-lock-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "88702c64d3b2c99c5eb1da000214bed984b062b90c4287c35b768dbad2ab1508"
+        "db15a25453b9fdd8f2904bcedcb83ae5e0542832d7d00a96d0198f7c17a7960f"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
@@ -150,7 +151,12 @@ fn device_1040_lock_snapshot() {
             "{key}"
         );
     }
-    for key in ["lock_state_unlocked", "lock_state_locked_backoff"] {
+    for key in [
+        "lock_state_unlocked",
+        "lock_state_locked_backoff",
+        "lock_state_locked_cards",
+        "lock_state_locked_dnd",
+    ] {
         let response: LocalDaemonResponse = serde_json::from_value(snapshot[key].clone()).unwrap();
         assert_eq!(
             serde_json::to_value(response).unwrap(),
@@ -167,6 +173,25 @@ fn device_1040_lock_snapshot() {
     assert_eq!(
         snapshot["device_lock_changed_event"]["body"]["snapshot"]["data"],
         snapshot["lock_state_locked_backoff"]["Device"]
+    );
+}
+
+#[test]
+fn device_1041_lock_notifications_snapshot() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1041);
+    };
+    let bytes = include_bytes!("device-lock-1041.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "db7b4c2569b4d3764506b598e4b4c45e10717e11caafb293e155d8e29ed7810f"
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let response: LocalDaemonResponse =
+        serde_json::from_value(snapshot["lock_state_locked_with_notifications"].clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        snapshot["lock_state_locked_with_notifications"]
     );
 }
 
@@ -190,6 +215,54 @@ fn device_1040_sim_puk_snapshot() {
 }
 
 #[test]
+fn device_1041_contacts_snapshot() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1041);
+    };
+    let bytes = include_bytes!("device-contacts-1041.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "90c6a03ce882f9728880674b950218eed08e9096213a3c6d07405780f2bf3149"
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    for key in [
+        "contacts_list_paginated_request",
+        "contacts_create_favorite_me_request",
+        "contacts_update_favorite_me_request",
+        "contacts_preview_import_text_request",
+        "contacts_preview_import_path_request",
+        "contacts_import_vcard_text_request",
+        "contacts_import_vcard_path_request",
+        "contacts_undo_import_request",
+        "contacts_export_vcard_all_request",
+        "contacts_export_vcard_ids_request",
+    ] {
+        let request: crate::local::LocalDaemonRequest =
+            serde_json::from_value(snapshot[key].clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            snapshot[key],
+            "{key}"
+        );
+    }
+    for key in [
+        "contacts_list_paginated",
+        "contacts_contact_extended",
+        "contacts_import_preview",
+        "contacts_imported",
+        "contacts_import_undone",
+        "contacts_exported",
+    ] {
+        let response: LocalDaemonResponse = serde_json::from_value(snapshot[key].clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            snapshot[key],
+            "{key}"
+        );
+    }
+}
+
+#[test]
 fn device_rejects_unknown_operations_and_fields() {
     for invalid in [
         serde_json::json!({"Device": {"command": {"op": "contacts"}}}),
@@ -203,6 +276,11 @@ fn device_rejects_unknown_operations_and_fields() {
         serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": [], "emails": [{"address": "ana@example.org", "label": "mobile"}]}}}),
         serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": [], "emails": [], "photo": "ana.jpg"}}}),
         serde_json::json!({"Device": {"command": {"op": "contacts", "action": "update", "name": "Ana", "phones": [], "emails": []}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "list", "offset": -1}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "preview_import", "extra": true}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "import_vcard", "extra": true}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "undo_import"}}}),
+        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "export_vcard", "extra": true}}}),
         serde_json::json!({"Device": {"command": {"op": "sound"}}}),
         serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_volume", "percent": 40}}}),
         serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_volume", "target": "speaker", "percent": 40}}}),
@@ -232,4 +310,70 @@ fn device_rejects_unknown_operations_and_fields() {
             "{invalid}"
         );
     }
+}
+
+#[test]
+fn device_camera_1041_round_trip() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1041);
+    };
+    for valid in [
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "status"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "list"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "set_settings", "lens": "front", "flash": "off", "timer_seconds": 3, "zoom_tenths": 15, "mode": "photo"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "capture_photo", "lens": "back"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "capture_video", "duration_seconds": 3}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "set_policy", "allow_agents": "ask"}}}),
+    ] {
+        let req: crate::local::LocalDaemonRequest = serde_json::from_value(valid.clone()).unwrap();
+        assert_eq!(serde_json::to_value(req).unwrap(), valid);
+    }
+    for invalid in [
+        serde_json::json!({"Device": {"command": {"op": "camera"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "set_settings", "lens": "side"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "set_policy"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "status", "extra": true}}}),
+    ] {
+        assert!(
+            serde_json::from_value::<crate::local::LocalDaemonRequest>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn power_state_not_charging_reason_roundtrip() {
+    for reason in ["thermal", "charge_limit", "paused", "weak_charger", "full"] {
+        let value = serde_json::json!({
+            "Device": {
+                "result": {
+                    "op": "power",
+                    "power": {
+                        "battery_percent": 86,
+                        "state": "not_charging",
+                        "on_external_power": true,
+                        "warning": "none",
+                        "not_charging_reason": reason
+                    }
+                }
+            }
+        });
+        let response: LocalDaemonResponse = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), value, "{reason}");
+    }
+    let invalid = serde_json::json!({
+        "Device": {
+            "result": {
+                "op": "power",
+                "power": {
+                    "battery_percent": 86,
+                    "state": "not_charging",
+                    "on_external_power": true,
+                    "warning": "none",
+                    "not_charging_reason": "unknown_reason"
+                }
+            }
+        }
+    });
+    assert!(serde_json::from_value::<LocalDaemonResponse>(invalid).is_err());
 }

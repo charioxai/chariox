@@ -51,6 +51,12 @@ impl CommandRouter {
         {
             return self.delete_room_peer(kernel, owner, request).await;
         }
+        if let request @ crate::transport::relay_peer::RelayPeerRequest::StartRoomWorkflow {
+            ..
+        } = request
+        {
+            return self.start_room_workflow(kernel, owner, request).await;
+        }
         self.runtime_state
             .receive_peer_agent_request(kernel, owner, request)
             .await
@@ -181,6 +187,17 @@ impl CommandRouter {
                 | crate::transport::relay_peer::RelayPeerRequest::MachineFilesChanged { .. }
         ) {
             return self.runtime_state.serve_file_watch(sender, request).await;
+        }
+        if matches!(
+            request,
+            crate::transport::relay_peer::RelayPeerRequest::JoinFolderSyncPeer { .. }
+                | crate::transport::relay_peer::RelayPeerRequest::GetFolderSyncManifest { .. }
+                | crate::transport::relay_peer::RelayPeerRequest::FolderSyncNotify { .. }
+        ) {
+            return self
+                .runtime_state
+                .serve_folder_sync_peer(sender, request)
+                .await;
         }
         self.runtime_state.serve_machine_files(request).await
     }

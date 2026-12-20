@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Run squeekboard except while the active Wayland toplevel owns Chariox's in-app keyboard.
+
+Chariox's phone kiosk renders its own in-app keyboard on Chariox pages (/terminal and /auth/login)
+and marks document.title with the invisible U+2060 WORD JOINER sentinel while that keyboard is
+active. Chromium Ozone Wayland with --enable-wayland-ime activates zwp_text_input_v3 even on
+inputmode="none" fields, so this helper watches zwlr_foreign_toplevel_manager_v1 on the Wayland
+socket (push-based, zero polling) and stops squeekboard only when the active toplevel carries the
+sentinel. Third-party sign-in hosts (WorkOS, Cloudflare Access, Google, GitHub, Microsoft, Apple)
+and pre-boot GTK dialogs keep full squeekboard input.
+"""
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+INAPP_KEYBOARD_SENTINEL = "\u2060"
+STATE_ACTIVATED = 2
+
+
+def pack_wl_string(value: str) -> bytes:
+    raw = value.encode("utf-8") + b"\0"
+    return struct.pack("<I", len(raw)) + raw + b"\0" * ((-len(raw)) & 3)
+
+
+def wl_message(obj_id: int, opcode: int, payload: bytes = b"") -> bytes:
+    return struct.pack("<II", obj_id, ((len(payload) + 8) << 16) | opcode) + payload
+
+
+def should_run_squeekboard(handles: dict[int, dict[str, object]]) -> bool:
+    """True when squeekboard should run (no active Chariox in-app keyboard sentinel)."""
+    activated = [h for h in handles.values() if h.get("activated")]
+    candidates = activated if activated else list(handles.values())
+    return not any(INAPP_KEYBOARD_SENTINEL in str(h.get("title", "")) for h in candidates)
+
+
+class SqueekboardGate:
+    def __init__(self, wayland_path: str) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(wayland_path)
+        self.sock.setblocking(False)
+        self.buf = b""
+        self.manager_id: int | None = None
+        self.next_id = 4
+        self.handles: dict[int, dict[str, object]] = {}
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.want = True
+        self.restart_after = 0.0
+        self.stop_requested = False
+
+        # wl_display.get_registry(new_id=2) + wl_display.sync(new_id=3)
+        self.sock.sendall(wl_message(1, 1, struct.pack("<I", 2)))
+        self.sock.sendall(wl_message(1, 0, struct.pack("<I", 3)))
+
+    def start_osk(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        self.proc = subprocess.Popen(["squeekboard"])
+
+    def stop_osk(self) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is None or proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    def sync_osk(self) -> None:
+        self.want = should_run_squeekboard(self.handles)
+        if self.want:
+            self.restart_after = 0.0
+            self.start_osk()
+        else:
+            self.restart_after = 0.0
+            self.stop_osk()
+
+    def handle_child_exit(self) -> None:
+        if self.proc is None:
+            return
+        rc = self.proc.poll()
+        if rc is None:
+            return
+        self.proc = None
+        if self.want and not self.stop_requested and rc != 0:
+            self.restart_after = time.monotonic() + 0.5
+
+    def process_wayland_bytes(self, data: bytes) -> bool:
+        if not data:
+            return False
+        self.buf += data
+        while len(self.buf) >= 8:
+            obj_id, word = struct.unpack_from("<II", self.buf, 0)
+            opcode = word & 0xFFFF
+            size = word >> 16
+            if size < 8:
+                return False
+            if len(self.buf) < size:
+                break
+            body = self.buf[8:size]
+            self.buf = self.buf[size:]
+            if not self._dispatch(obj_id, opcode, body):
+                return False
+        return True
+
+    def _dispatch(self, obj_id: int, opcode: int, body: bytes) -> bool:
+        if obj_id == 2 and opcode == 0 and len(body) >= 8:
+            # wl_registry.global(name, interface, version)
+            name, slen = struct.unpack_from("<II", body, 0)
+            if slen > 0 and 8 + slen <= len(body):
+                iface = body[8 : 8 + slen - 1].decode("utf-8", "replace")
+                off = 8 + ((slen + 3) & ~3)
+                if iface == "zwlr_foreign_toplevel_manager_v1" and off + 4 <= len(body) and self.manager_id is None:
+                    version = struct.unpack_from("<I", body, off)[0]
+                    self.manager_id = self.next_id
+                    self.next_id += 1
+                    payload = struct.pack("<I", name) + pack_wl_string(iface) + struct.pack("<II", min(version, 3), self.manager_id)
+                    self.sock.sendall(wl_message(2, 0, payload))
+        elif self.manager_id is not None and obj_id == self.manager_id:
+            if opcode == 0 and len(body) >= 4:
+                # toplevel(new_id)
+                handle_id = struct.unpack_from("<I", body, 0)[0]
+                self.handles[handle_id] = {"title": "", "activated": False}
+            elif opcode == 1:
+                # finished
+                return False
+        elif obj_id in self.handles:
+            if opcode == 0 and len(body) >= 4:
+                # title(string)
+                slen = struct.unpack_from("<I", body, 0)[0]
+                if slen > 0 and 4 + slen <= len(body):
+                    self.handles[obj_id]["title"] = body[4 : 4 + slen - 1].decode("utf-8", "replace")
+            elif opcode == 4 and len(body) >= 4:
+                # state(array of uint32)
+                alen = struct.unpack_from("<I", body, 0)[0]
+                if 4 + alen <= len(body):
+                    states = struct.unpack_from(f"<{alen // 4}I", body, 4)
+                    self.handles[obj_id]["activated"] = STATE_ACTIVATED in states
+            elif opcode == 5:
+                # done
+                self.sync_osk()
+            elif opcode == 6:
+                # closed
+                self.handles.pop(obj_id, None)
+                try:
+                    self.sock.sendall(wl_message(obj_id, 7))  # zwlr_foreign_toplevel_handle_v1.destroy
+                except OSError:
+                    pass
+                self.sync_osk()
+        return True
+
+    def run(self) -> int:
+        rfd, wfd = os.pipe()
+        os.set_blocking(rfd, False)
+        os.set_blocking(wfd, False)
+        prev_wakeup = signal.set_wakeup_fd(wfd, warn_on_full_buffer=False)
+
+        def on_stop(_signum: int, _frame: object) -> None:
+            self.stop_requested = True
+
+        signal.signal(signal.SIGTERM, on_stop)
+        signal.signal(signal.SIGINT, on_stop)
+        signal.signal(signal.SIGCHLD, lambda _s, _f: None)
+
+        self.start_osk()
+        try:
+            while not self.stop_requested:
+                timeout: float | None = None
+                if self.restart_after > 0:
+                    timeout = max(0.0, self.restart_after - time.monotonic())
+                readable, _, _ = select.select([self.sock, rfd], [], [], timeout)
+                if rfd in readable:
+                    try:
+                        while os.read(rfd, 256):
+                            pass
+                    except BlockingIOError:
+                        pass
+                    self.handle_child_exit()
+                if self.restart_after > 0 and time.monotonic() >= self.restart_after:
+                    self.restart_after = 0.0
+                    if self.want and not self.stop_requested:
+                        self.start_osk()
+                if self.sock in readable:
+                    try:
+                        chunk = self.sock.recv(4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        break
+                    if not self.process_wayland_bytes(chunk):
+                        break
+        finally:
+            signal.set_wakeup_fd(prev_wakeup)
+            os.close(rfd)
+            os.close(wfd)
+            self.stop_osk()
+            self.sock.close()
+        return 0
+
+
+def main() -> int:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+    display = os.environ.get("WAYLAND_DISPLAY", "")
+    wayland_path = os.path.join(runtime_dir, display) if runtime_dir and display else ""
+    if not wayland_path or not os.path.exists(wayland_path):
+        os.execvp("squeekboard", ["squeekboard"])
+    try:
+        gate = SqueekboardGate(wayland_path)
+    except OSError:
+        os.execvp("squeekboard", ["squeekboard"])
+    return gate.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

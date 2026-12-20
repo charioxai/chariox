@@ -22,6 +22,7 @@ async function withHost(run) {
   const connection = { subscribe: () => () => {}, async send(method, params) {
     calls.push(method);
     if (method === 'Runtime.evaluate' && params.expression === 'document.baseURI') return {result:{value:state.baseURI ?? 'https://example.com/base/'}};
+    if (method === 'Runtime.evaluate' && params.expression?.includes('document.body')) return {result:{value:runInNewContext(params.expression, { document })}};
     if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame', loaderId: state.document_id } } };
     if (method === 'DOM.resolveNode') return { object: { objectId: 'element' } };
     if (method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('function trackCardElement')) return {result:{objectId:'resolver'}};
@@ -43,7 +44,7 @@ async function withHost(run) {
     snapshot: async () => ({ document_id: state.document_id, dom_nodes: [{ node_ref: 'backend:42', document_index: 0 }], dom_documents: [] }) };
   const snapshot = (scope = 'agent:a', tab_id = 'one') => host.request({ op: 'snapshot', tab_id, generation: 1, observed_by: scope });
   const region = extra => host.request({ op: 'popup_region', tab_id: 'one', ref: 'backend:42', observed_by: 'agent:a', ...extra });
-  try { await run({ host, state, node, calls, snapshot, region }); }
+  try { await run({ host, state, node, document, calls, snapshot, region }); }
   finally { await rm(root, { recursive: true, force: true }); }
 }
 
@@ -149,6 +150,32 @@ test('546 a done_text card is bound again to the page its Tab navigated to, keep
   assert.equal(followed.state, 'present');
   node.innerText = 'Welcome Home, Ada';
   assert.deepEqual(await region({ card_id: 'person-nav', ref: 'backend:77', generation: 1, document_id: 'doc-2', done_text: 'Welcome home' }), { state: 'condition_met', reason: 'The page shows what the person was asked to reach' });
+}));
+test('a card bound again after its Tab navigated shows the whole page, even when the body\'s own box is a few pixels (Google sign-in)', () => withHost(async ({ host, snapshot, region, state }) => {
+  await snapshot();
+  const first = await region({ card_id: 'person-signin' });
+  assert.equal(first.state, 'present');
+  // A sign-in redirect: the card's Tab navigates (the kernel keeps the person's card and binds it again) and the new page's
+  // body has a tiny box of its own.
+  state.document_id = 'doc-2';
+  state.box = { left: 0, top: 0, right: 4, bottom: 4 };
+  const connection = await host.browser.ensureConnection(), base = connection.send;
+  connection.send = async (method, params, session) => {
+    if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
+    if (method === 'DOM.querySelector') return { nodeId: 5 };
+    if (method === 'DOM.describeNode') return { node: { backendNodeId: 77 } };
+    return base(method, params, session);
+  };
+  const again = await region({ card_id: 'person-signin', ref: undefined, rebind: true });
+  assert.equal(again.state, 'present');
+  assert.deepEqual(again.region.rect, { x: 0, y: 0, width: 0, height: 0 }, 'the bound-again card frames the whole page');
+  const followed = await region({ card_id: 'person-signin', ref: 'backend:77', generation: 1, document_id: 'doc-2' });
+  assert.equal(followed.state, 'present');
+  assert.deepEqual(followed.region.rect, { x: 0, y: 0, width: 0, height: 0 }, 'and keeps framing it on later observations');
+  // A card raised on an element keeps framing that element.
+  state.box = { left: 80, top: 90, right: 180, bottom: 140 };
+  const plain = await region({ card_id: 'person-plain', ref: 'backend:77', generation: 1, document_id: 'doc-2' });
+  assert.ok(plain.region.rect.width > 0 && plain.region.rect.height > 0, JSON.stringify(plain.region.rect));
 }));
 test('546 a verification card survives its Tab navigating: it is bound to the new page without its proof, which lapsed with the old document', () => withHost(async ({ host, snapshot, region, state }) => {
   const verification = { challenge_id: 'challenge-nav', url: 'https://example.com/verify', accepted_json_pointer: '/accepted' };
@@ -828,6 +855,34 @@ test('655 a restarted frame card restores its observed iframe crop from the Tab 
 }));
 
 
+test('a card raised in an iframe and bound again after its Tab navigated to a page without that iframe shows the whole page', () => withHost(async ({ host, snapshot, region, state }) => {
+  host.browser.ensureFocusWorld = async () => ({ contextId: 7 });
+  state.baseURI = 'https://challenge.example/base/';
+  const ref = 'frame:child:loader:backend:1';
+  host.browser.snapshot = async () => ({ document_id: 'doc', dom_nodes: [
+    { node_ref: 'backend:42', document_index: 0, node_name: 'IFRAME', attributes: { src: '/widget', title: 'Sign in' } },
+    { node_ref: ref, document_index: 1, node_type: 9 },
+  ], dom_documents: [{ document_index: 0 }, { document_index: 1, owner_node_ref: 'backend:42' }] });
+  await snapshot();
+  assert.equal((await region({ ref, card_id: 'frame-signin' })).state, 'present');
+  // The Tab navigates to the sign-in page: no such iframe there, and its body's own box is a few pixels.
+  state.document_id = 'doc-2'; state.box = { left: 0, top: 0, right: 4, bottom: 4 };
+  const connection = await host.browser.ensureConnection(), base = connection.send;
+  connection.send = async (method, params, session) => {
+    if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
+    if (method === 'DOM.querySelector') return { nodeId: 5 };
+    if (method === 'DOM.describeNode') return { node: { backendNodeId: 77 } };
+    if (method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('function findCardFrame')) return { result: { subtype: 'null' } };
+    return base(method, params, session);
+  };
+  const rebound = await region({ card_id: 'frame-signin', ref: undefined, rebind: true });
+  assert.equal(rebound.state, 'present');
+  assert.deepEqual(rebound.region.rect, { x: 0, y: 0, width: 0, height: 0 }, 'the bound-again card frames the whole page');
+  const followed = await region({ card_id: 'frame-signin', ref: rebound.region.ref, generation: 1, document_id: 'doc-2', after: rebound.region });
+  assert.equal(followed.state, 'present');
+  assert.deepEqual(followed.region.rect, { x: 0, y: 0, width: 0, height: 0 }, 'and keeps framing it while the iframe never comes back');
+}));
+
 test('666 an OAuth widget covering its opener grows the card; unrelated and covered frames do not', () => withHost(async ({ host, snapshot, region, state, node }) => {
   const origin = 'https://widget.example', frames = {
     checkbox: { frame: { id: 'checkbox', parentId: 'frame', loaderId: 'a-doc', securityOrigin: origin, url: origin + '/checkbox' }, owner: 99, box: [20, 520, 320, 520, 320, 590, 20, 590] },
@@ -1038,4 +1093,57 @@ test('691 rebindCardRegion validates command guards before checking popupOpenerL
   const validRebind = await region({ tab_id: 'popup', card_id: 'card-1', ref: undefined, rebind: true });
   assert.equal(validRebind.state, 'unavailable');
   assert.match(validRebind.reason, /interrupted by a restart/i);
+}));
+
+test('done_text settles when confirmation appears in a visible sibling modal or body after the watched element hides or detaches', () => withHost(async ({ snapshot, region, state, node, document }) => {
+  await snapshot();
+  const hiddenSibling = {
+    innerText: 'Address Added',
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0 }),
+  };
+  let dialogs = [hiddenSibling];
+  document.body = { innerText: 'Add Delivery Address' };
+  document.querySelectorAll = selector => selector.includes('dialog') ? dialogs : [];
+
+  // 1. A hidden sibling dialog containing done_text must NOT settle prematurely while the watched dialog is active.
+  const initial = await region({ card_id: 'w3c-dialog', done_text: 'Address Added' });
+  assert.equal(initial.state, 'present');
+
+  // 2. When the watched dialog hides to 0x0 and the confirmation text appears in the page body (W3C #dialog1 -> #dialog3), done_text settles.
+  state.box = { left: 0, top: 0, right: 0, bottom: 0 };
+  document.body.innerText = 'Address Added\nThe address you provided has been added.';
+  assert.deepEqual(
+    await region({ card_id: 'w3c-dialog', generation: 1, document_id: 'doc', done_text: 'Address Added' }),
+    { state: 'condition_met', reason: 'The page shows what the person was asked to reach' },
+  );
+
+  // 3. A visible sibling modal stacked over the still-visible watched dialog also settles done_text.
+  state.box = { left: 80, top: 90, right: 180, bottom: 140 };
+  document.body.innerText = 'Add Delivery Address';
+  dialogs = [{
+    innerText: 'Address Added',
+    getBoundingClientRect: () => ({ left: 20, top: 40, right: 340, bottom: 260 }),
+  }];
+  assert.equal((await region({ card_id: 'stacked-modal', done_text: 'Address Added' })).state, 'condition_met');
+
+  // 4. When the watched element detaches and confirmation text is visible in the body, done_text settles;
+  //    if the body lacks done_text, it still reports unavailable.
+  dialogs = [];
+  await snapshot();
+  assert.equal((await region({ card_id: 'detached-confirm', done_text: 'Order confirmed' })).state, 'present');
+  node.isConnected = false;
+  document.body.innerText = 'Order confirmed #42';
+  assert.deepEqual(
+    await region({ card_id: 'detached-confirm', generation: 1, document_id: 'doc', done_text: 'Order confirmed' }),
+    { state: 'condition_met', reason: 'The page shows what the person was asked to reach' },
+  );
+
+  node.isConnected = true;
+  document.body.innerText = 'No match here';
+  assert.equal((await region({ card_id: 'detached-lost', done_text: 'Order confirmed' })).state, 'present');
+  node.isConnected = false;
+  assert.deepEqual(
+    await region({ card_id: 'detached-lost', generation: 1, document_id: 'doc', done_text: 'Order confirmed' }),
+    { state: 'unavailable', reason: 'Browser element disappeared' },
+  );
 }));

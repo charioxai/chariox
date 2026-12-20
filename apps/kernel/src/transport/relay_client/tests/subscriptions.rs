@@ -2104,3 +2104,228 @@ async fn engaging_device_lock_ends_running_device_screen_subscription_but_keeps_
 
     super::super::subscriptions::abort_subscription_tasks(&router, &tasks).await;
 }
+
+#[tokio::test]
+async fn row_1362_relay_idle_and_non_replayable_events_do_not_grow_relay_events_jsonl() {
+    let config = DaemonConfig::for_tests();
+    let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+    let session_id = create_test_session(&mut app, "workspace-r1362", "worktree-r1362");
+    let attachment_id = attach_test_client(
+        &mut app,
+        &session_id,
+        "relay-r1362-client",
+        ClientCapabilityLevel::MessageTransport,
+    );
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        4,
+    ));
+    let root = RelayEventStoreTestRoot::new("r1362-idle-events");
+    let counter_path = root.join("event-counter.json");
+    let events_path = root.join("relay-events.jsonl");
+    let runtime = Arc::new(
+        RelayEventRuntime::new(&counter_path)
+            .expect("persistent relay event runtime should initialize"),
+    );
+    let session_stream = subscription_event_stream_id(&session_id, &attachment_id);
+    let private_key = relay_crypto::generate_private_key_base64();
+    let public_key = relay_crypto::public_key_from_private_key_base64(&private_key).unwrap();
+    approve_test_terminal(&config, &public_key);
+    let (tx, _priority, mut rx) = RelayOutgoingSender::channel(128);
+
+    // Emit one replayable session event first so the stream has a durable baseline.
+    let notice = |message: String| crate::terminal::RuntimeNoticeRecord {
+        session_id: session_id.clone(),
+        provider_run_id: None,
+        agent_id: None,
+        recipient_attachment_ids: vec![attachment_id.clone()],
+        pending_recipient_attachment_ids: Vec::new(),
+        message,
+    };
+    super::super::events::emit_relay_event(
+        &router,
+        &tx,
+        "sub-session",
+        &public_key,
+        &runtime,
+        &session_stream,
+        KernelEvent::RuntimeNotices {
+            notices: vec![notice("baseline".to_string())],
+        },
+    )
+    .await
+    .unwrap();
+    let (baseline_id, _) = decrypt_relay_event_from_channel(&mut rx, &private_key).await;
+    let baseline_bytes = std::fs::metadata(&events_path).unwrap().len();
+    assert!(
+        baseline_bytes > 0,
+        "replayable session event should persist to relay-events.jsonl"
+    );
+
+    // Emit idle heartbeats and non-replayable scope traffic (room_list, kernel_resources, ui_surface).
+    let mut last_id = baseline_id;
+    let mut last_session_heartbeat_id = baseline_id;
+    for _ in 0..10 {
+        super::super::events::emit_relay_event(
+            &router,
+            &tx,
+            "sub-session",
+            &public_key,
+            &runtime,
+            &session_stream,
+            KernelEvent::Heartbeat {
+                session_id: session_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let (event_id, payload) = decrypt_relay_event_from_channel(&mut rx, &private_key).await;
+        assert_eq!(payload["event"], "heartbeat");
+        assert!(event_id > last_id);
+        last_id = event_id;
+        last_session_heartbeat_id = event_id;
+    }
+
+    for (stream_id, event) in [
+        (
+            ROOM_LIST_SUBSCRIPTION_SCOPE,
+            KernelEvent::Heartbeat {
+                session_id: ROOM_LIST_SENTINEL_ID.to_string(),
+            },
+        ),
+        (
+            ROOM_LIST_SUBSCRIPTION_SCOPE,
+            KernelEvent::ClientCatalogChanged { revision: 7 },
+        ),
+        (
+            crate::transport::kernel_resource_feed::KERNEL_RESOURCES_SUBSCRIPTION_SCOPE,
+            KernelEvent::KernelResourceChanged {
+                resource: "device_area".to_string(),
+                params: serde_json::json!({"area": "power"}),
+                revision: "rev-1".to_string(),
+                body: crate::transport::kernel_protocol::KernelResourceChange::Snapshot {
+                    data: serde_json::json!({"battery": 88, "charging": true}),
+                },
+            },
+        ),
+        (
+            crate::transport::kernel_resource_feed::KERNEL_RESOURCES_SUBSCRIPTION_SCOPE,
+            KernelEvent::Heartbeat {
+                session_id: crate::transport::kernel_resource_feed::KERNEL_RESOURCES_SENTINEL_ID
+                    .to_string(),
+            },
+        ),
+        (
+            crate::runtime::ui_surface::UI_SURFACE_SUBSCRIPTION_SCOPE,
+            KernelEvent::Heartbeat {
+                session_id: crate::runtime::ui_surface::UI_SURFACE_SENTINEL_ID.to_string(),
+            },
+        ),
+    ] {
+        super::super::events::emit_relay_event(
+            &router,
+            &tx,
+            "sub-ephemeral",
+            &public_key,
+            &runtime,
+            stream_id,
+            event,
+        )
+        .await
+        .unwrap();
+        let (event_id, _) = decrypt_relay_event_from_channel(&mut rx, &private_key).await;
+        assert!(event_id > last_id);
+        last_id = event_id;
+    }
+
+    assert_eq!(
+        std::fs::metadata(&events_path).unwrap().len(),
+        baseline_bytes,
+        "idle heartbeats and non-replayable scopes must write 0 bytes to relay-events.jsonl"
+    );
+
+    // Resuming from a heartbeat cursor must NOT cause a spurious replay gap and must deliver
+    // any subsequent replayable session event.
+    super::super::events::emit_relay_event(
+        &router,
+        &tx,
+        "sub-session",
+        &public_key,
+        &runtime,
+        &session_stream,
+        KernelEvent::RuntimeNotices {
+            notices: vec![notice("after-heartbeat".to_string())],
+        },
+    )
+    .await
+    .unwrap();
+    let (after_id, _) = decrypt_relay_event_from_channel(&mut rx, &private_key).await;
+    assert!(after_id > last_id);
+
+    replay_recent_relay_events(
+        &runtime,
+        &router,
+        &tx,
+        "sub-session-resumed",
+        &public_key,
+        &session_id,
+        &attachment_id,
+        Some(last_session_heartbeat_id),
+        true,
+    )
+    .await
+    .unwrap();
+    let (replayed_id, replayed) = decrypt_relay_event_from_channel(&mut rx, &private_key).await;
+    assert_eq!(replayed_id, after_id);
+    assert_eq!(replayed["event"], "runtime_notices");
+    let (_, resumed) = decrypt_relay_event_from_channel(&mut rx, &private_key).await;
+    assert_eq!(resumed["event"], "transport_resumed");
+}
+
+#[tokio::test]
+async fn row_1362_relay_event_runtime_bounds_oversized_relay_events_jsonl_on_startup() {
+    use std::io::Write;
+
+    let root = RelayEventStoreTestRoot::new("r1362-oversized-startup");
+    let counter_path = root.join("event-counter.json");
+    let events_path = root.join("relay-events.jsonl");
+    let mut file = std::fs::File::create(&events_path).unwrap();
+    let now_ms = crate::session::unix_epoch_ms();
+    let payload = "x".repeat(4096);
+    for id in 1..=1200_u64 {
+        let stream_index = id % 6;
+        let logged = crate::runtime::event_log::LoggedEvent {
+            event_id: id,
+            stream_id: format!("session-{stream_index}::attachment-a"),
+            stream_seq: (id / 6) + 1,
+            recorded_at_ms: now_ms,
+            event: KernelEvent::RuntimeNotices {
+                notices: vec![crate::terminal::RuntimeNoticeRecord {
+                    session_id: format!("session-{stream_index}"),
+                    provider_run_id: None,
+                    agent_id: None,
+                    recipient_attachment_ids: vec!["attachment-a".to_string()],
+                    pending_recipient_attachment_ids: Vec::new(),
+                    message: payload.clone(),
+                }],
+            },
+        };
+        serde_json::to_writer(&mut file, &logged).unwrap();
+        file.write_all(b"\n").unwrap();
+    }
+    file.sync_all().unwrap();
+    drop(file);
+    let before_bytes = std::fs::metadata(&events_path).unwrap().len();
+    assert!(
+        before_bytes > 4 * 1024 * 1024,
+        "fixture must start above 4 MiB (got {before_bytes})"
+    );
+
+    let _runtime = RelayEventRuntime::new(&counter_path)
+        .expect("relay event runtime should compact oversized startup file");
+    let after_bytes = std::fs::metadata(&events_path).unwrap().len();
+    assert!(
+        after_bytes <= 4 * 1024 * 1024,
+        "relay-events.jsonl must be compacted within 4 MiB budget on startup (got {after_bytes})"
+    );
+}

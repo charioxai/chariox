@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 
-use super::tool_loading::upfront_names;
+use super::tool_loading::{upfront_names, ToolLoadingRole};
 use crate::transport::runtime_tools::RuntimeToolSpec;
 
 pub(super) const FIND_TOOL: &str = "chariox.tools.find";
@@ -16,7 +16,7 @@ const FIND_LIMIT: usize = 8;
 #[derive(Debug, Clone)]
 pub(super) struct LeanListing {
     provider: String,
-    sub_agent: bool,
+    role: ToolLoadingRole,
     loads: LeanLoads,
 }
 
@@ -52,13 +52,19 @@ fn resolve_catalog_tool<'a>(
 ) -> Option<&'a RuntimeToolSpec> {
     let bare = raw_name
         .strip_prefix(super::antigravity_names::SERVER_PREFIX)
+        .or_else(|| raw_name.strip_prefix("mcp__chariox__"))
         .unwrap_or(raw_name);
+    let prefixed = (!bare.starts_with("chariox.") && !bare.starts_with("chariox_"))
+        .then(|| format!("chariox.{bare}"));
+    let prefixed_underscored = prefixed.as_deref().map(|name| name.replace('.', "_"));
     let canonical_names: Vec<&str> = catalog.iter().map(|tool| tool.name.as_str()).collect();
     let resolved = super::antigravity_names::resolve_canonical_name(bare, &canonical_names, None);
     catalog.iter().find(|tool| {
         resolved.as_deref() == Some(tool.name.as_str())
             || tool.name == bare
             || tool.name.replace('.', "_") == bare
+            || prefixed.as_deref() == Some(tool.name.as_str())
+            || prefixed_underscored.as_deref() == Some(tool.name.replace('.', "_").as_str())
     })
 }
 
@@ -83,17 +89,14 @@ impl LeanListing {
         }
         let lean = Self {
             provider: provider.to_owned(),
-            sub_agent: run.is_sub_agent(),
+            role: ToolLoadingRole::for_run(&run),
             loads: router.lean_loads().clone(),
         };
         (!lean.upfront().is_empty()).then_some(lean)
     }
 
     fn upfront(&self) -> &'static [String] {
-        upfront_names(
-            &self.provider,
-            if self.sub_agent { "sub_agent" } else { "agent" },
-        )
+        upfront_names(&self.provider, self.role.as_str())
     }
 
     fn lists(&self, token: &str, name: &str) -> bool {
@@ -352,7 +355,7 @@ mod tests {
 
         let lean = LeanListing {
             provider: "antigravity".to_owned(),
-            sub_agent: false,
+            role: ToolLoadingRole::Agent,
             loads: LeanLoads::default(),
         };
         let found = lean.find(
@@ -409,7 +412,7 @@ mod tests {
         );
         let lean = LeanListing {
             provider: "antigravity".to_owned(),
-            sub_agent: false,
+            role: ToolLoadingRole::Agent,
             loads: LeanLoads::default(),
         };
 
@@ -477,5 +480,47 @@ mod tests {
                 &catalog,
             )
             .is_err());
+    }
+
+    #[test]
+    fn find_and_call_resolve_stripped_bare_request_popup_alias() {
+        let catalog = vec![spec("chariox.request_popup")];
+        let lean = LeanListing {
+            provider: "opencode".to_owned(),
+            role: ToolLoadingRole::Agent,
+            loads: LeanLoads::default(),
+        };
+        let found = lean.find(
+            "tok-alias",
+            &serde_json::json!({"names": ["request_popup"]}),
+            &catalog,
+        );
+        let loaded: Vec<&str> = found["loaded"]
+            .as_array()
+            .expect("loaded array")
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect();
+        assert_eq!(loaded, vec!["chariox.request_popup"]);
+
+        for alias in ["request_popup", "mcp__chariox__request_popup"] {
+            assert_eq!(
+                lean.handle(
+                    "tok-alias-call",
+                    &serde_json::json!({
+                        "call": {
+                            "name": alias,
+                            "arguments": {"message": "Sign in", "choices": []}
+                        }
+                    }),
+                    &catalog,
+                ),
+                Ok(LeanFindAction::Call {
+                    tool_name: "chariox.request_popup".into(),
+                    arguments: serde_json::json!({"message": "Sign in", "choices": []}),
+                }),
+                "alias `{alias}` should resolve to chariox.request_popup"
+            );
+        }
     }
 }

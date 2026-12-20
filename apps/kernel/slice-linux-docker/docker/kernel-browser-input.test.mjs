@@ -218,6 +218,15 @@ test('MP-08/MP-10 viewer keys route to the owned display only for a focused page
   };
   assert.deepEqual(await run({}),{result:'ok',keys:[[97,false]],dispatched:1,cdp:0});
   assert.deepEqual(await run({key:'Shift+Tab'}),{result:'ok',keys:[[0xff09,true]],dispatched:1,cdp:0});
+  assert.deepEqual(await run({key:'Shift+Space'}),{result:'ok',keys:[[0x20,true]],dispatched:1,cdp:0},'Row 1106: Shift+Space scrolls up natively via XTest');
+  {
+    const {result,keys,cdp,sent}=await run({key:'Shift+Space',focused:false,raw:true});
+    assert.deepEqual([result,keys,cdp],['ok',[],2],'Row 1106: Shift+Space falls back to CDP with Shift modifier and Space descriptor');
+    assert.deepEqual(
+      sent.filter(x=>x.method==='Input.dispatchKeyEvent').map(x=>[x.params.type,x.params.key,x.params.code,x.params.modifiers,x.params.windowsVirtualKeyCode,x.params.text]),
+      [['keyDown',' ','Space',8,32,' '],['keyUp',' ','Space',8,32,undefined]],
+    );
+  }
   assert.deepEqual(await run({key:'Shift+ArrowLeft'}),{result:'ok',keys:[[0xff51,true]],dispatched:1,cdp:0},'MP-08: review #941-2 Shift extends the selection');
   for (const key of ['Shift+Enter','Shift+Backspace','Shift+a','Ctrl+ArrowLeft','Shift+Shift+Home','Ctrl+a','Ctrl+Shift+Backspace','Ctrl+Ctrl+Delete']) assert.equal((await run({key})).result,'MD-2: unsupported key',key);
   for (const key of ['Ctrl+Backspace','Ctrl+Delete']) {
@@ -800,4 +809,256 @@ test("Row 662: resolved mirror right-click returns post-dispatch context_menu me
     ],
   );
   assert.deepEqual(reply, { context_menu: { handled: false, link_url: "https://example.com/next", editable: false } });
+});
+
+test("MP-08/MP-10: rapid left clicks within 500ms and 4px advance clickCount 1->2->3->1 and reset on gap, move, right-click, document change, or other input", async () => {
+  const { browser, sent } = fixture(false);
+  const counts = () => sent
+    .filter(c => c.method === 'Input.dispatchMouseEvent' && (c.params.type === 'mousePressed' || c.params.type === 'mouseReleased'))
+    .map(c => [c.params.type, c.params.button, c.params.clickCount]);
+
+  // 1->2->3->1 across rapid left clicks (including small <=4px jitter and tiny hover move)
+  await inputHostTab(browser, tab, { kind: 'click', x: 100, y: 50 }, { inputTimestamp: 10.0 });
+  await inputHostTab(browser, tab, { kind: 'mirror' }, {
+    inputTimestamp: 10.08,
+    resolveMirror: async () => ({ input: { kind: 'move', x: 102, y: 51 }, fenced: true, guard: async () => {} }),
+  });
+  await inputHostTab(browser, tab, { kind: 'mirror' }, {
+    inputTimestamp: 10.15,
+    resolveMirror: async () => ({ input: { kind: 'click', x: 102, y: 51 }, fenced: true, guard: async () => {} }),
+  });
+  await inputHostTab(browser, tab, { kind: 'click', x: 100, y: 50 }, { inputTimestamp: 10.30 });
+  await inputHostTab(browser, tab, { kind: 'click', x: 100, y: 50 }, { inputTimestamp: 10.45 });
+  assert.deepEqual(counts(), [
+    ['mousePressed', 'left', 1], ['mouseReleased', 'left', 1],
+    ['mousePressed', 'left', 2], ['mouseReleased', 'left', 2],
+    ['mousePressed', 'left', 3], ['mouseReleased', 'left', 3],
+    ['mousePressed', 'left', 1], ['mouseReleased', 'left', 1],
+  ]);
+
+  // >500ms gap resets to 1
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'click', x: 100, y: 50 }, { inputTimestamp: 11.1 });
+  assert.deepEqual(counts(), [['mousePressed', 'left', 1], ['mouseReleased', 'left', 1]]);
+
+  // >4px distance resets to 1
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.2 });
+  assert.deepEqual(counts(), [['mousePressed', 'left', 1], ['mouseReleased', 'left', 1]]);
+
+  // Right-click always uses clickCount: 1 and breaks the left-click streak
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'mirror' }, {
+    inputTimestamp: 11.3,
+    resolveMirror: async () => ({ input: { kind: 'click', x: 106, y: 50, button: 'right' }, fenced: true, guard: async () => {} }),
+  });
+  await inputHostTab(browser, tab, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.4 });
+  assert.deepEqual(counts(), [
+    ['mousePressed', 'right', 1], ['mouseReleased', 'right', 1],
+    ['mousePressed', 'left', 1], ['mouseReleased', 'left', 1],
+  ]);
+
+  // Intervening key resets streak to 1
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'key', key: 'Enter' }, { inputTimestamp: 11.45 });
+  await inputHostTab(browser, tab, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.5 });
+  assert.deepEqual(counts(), [['mousePressed', 'left', 1], ['mouseReleased', 'left', 1]]);
+
+  // Large hover move (>4px) resets streak to 1
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'mirror' }, {
+    inputTimestamp: 11.55,
+    resolveMirror: async () => ({ input: { kind: 'move', x: 120, y: 50 }, fenced: true, guard: async () => {} }),
+  });
+  await inputHostTab(browser, tab, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.6 });
+  assert.deepEqual(counts(), [['mousePressed', 'left', 1], ['mouseReleased', 'left', 1]]);
+
+  // Document change resets streak to 1
+  sent.length = 0;
+  const tab2 = { target_id: 't', document_id: 'd2' };
+  const { connection } = await browser.resolvePageTarget();
+  const prevSend = connection.send;
+  connection.send = async (method, params) => method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'f', loaderId: 'd2' } } } : prevSend(method, params);
+  await inputHostTab(browser, tab2, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.7 });
+  assert.deepEqual(counts(), [['mousePressed', 'left', 1], ['mouseReleased', 'left', 1]]);
+
+  // Failed click dispatch resets streak to 1
+  connection.send = async (method, params) => {
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f', loaderId: 'd2' } } };
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') throw new Error('cdp_fail');
+    return prevSend(method, params);
+  };
+  await assert.rejects(inputHostTab(browser, tab2, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.8 }), /cdp_fail/);
+  sent.length = 0;
+  connection.send = async (method, params) => method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'f', loaderId: 'd2' } } } : prevSend(method, params);
+  await inputHostTab(browser, tab2, { kind: 'click', x: 106, y: 50 }, { inputTimestamp: 11.9 });
+  assert.deepEqual(counts(), [['mousePressed', 'left', 1], ['mouseReleased', 'left', 1]]);
+});
+
+test('R1106-UNIT-PRINTABLE-KEY-CODES: printable Space, digits, and US punctuation carry Chromium DOM code and virtual key codes on keyDown and keyUp', async () => {
+  const cases = [
+    [' ', 'Space', 32],
+    ['0', 'Digit0', 48],
+    ['5', 'Digit5', 53],
+    ['9', 'Digit9', 57],
+    ['!', 'Digit1', 49],
+    ['@', 'Digit2', 50],
+    ['#', 'Digit3', 51],
+    ['$', 'Digit4', 52],
+    ['%', 'Digit5', 53],
+    ['^', 'Digit6', 54],
+    ['&', 'Digit7', 55],
+    ['*', 'Digit8', 56],
+    ['(', 'Digit9', 57],
+    [')', 'Digit0', 48],
+    [';', 'Semicolon', 186],
+    [':', 'Semicolon', 186],
+    ['=', 'Equal', 187],
+    ['+', 'Equal', 187],
+    [',', 'Comma', 188],
+    ['<', 'Comma', 188],
+    ['-', 'Minus', 189],
+    ['_', 'Minus', 189],
+    ['.', 'Period', 190],
+    ['>', 'Period', 190],
+    ['/', 'Slash', 191],
+    ['?', 'Slash', 191],
+    ['`', 'Backquote', 192],
+    ['~', 'Backquote', 192],
+    ['[', 'BracketLeft', 219],
+    ['{', 'BracketLeft', 219],
+    ['\\', 'Backslash', 220],
+    ['|', 'Backslash', 220],
+    [']', 'BracketRight', 221],
+    ['}', 'BracketRight', 221],
+    ["'", 'Quote', 222],
+    ['"', 'Quote', 222],
+    ['a', 'KeyA', 65],
+    ['Z', 'KeyZ', 90],
+  ];
+  for (const [key, expectedCode, expectedVk] of cases) {
+    const { browser, sent } = fixture();
+    await inputHostTab(browser, tab, { kind: 'key', key });
+    const events = sent.filter(x => x.method === 'Input.dispatchKeyEvent').map(x => x.params);
+    assert.deepEqual(events.map(e => e.type), ['keyDown', 'keyUp'], `key=${JSON.stringify(key)}`);
+    assert.deepEqual(events.map(e => e.key), [key, key], `key=${JSON.stringify(key)}`);
+    assert.deepEqual(events.map(e => e.code), [expectedCode, expectedCode], `code for ${JSON.stringify(key)}`);
+    assert.deepEqual(events.map(e => e.windowsVirtualKeyCode), [expectedVk, expectedVk], `vk for ${JSON.stringify(key)}`);
+    assert.equal(events[0].text, key, `keyDown text for ${JSON.stringify(key)}`);
+    assert.equal(events[1].text, undefined, `keyUp has no text for ${JSON.stringify(key)}`);
+  }
+
+  // Both named "Space" and printable " " emit identical CDP keyDown/keyUp descriptors.
+  {
+    const named = fixture(), printed = fixture();
+    await inputHostTab(named.browser, tab, { kind: 'key', key: 'Space' });
+    await inputHostTab(printed.browser, tab, { kind: 'key', key: ' ' });
+    assert.deepEqual(printed.sent, named.sent);
+  }
+
+  // Modified punctuation chords preserve modifiers and omit text while carrying code/VK.
+  {
+    const { browser, sent } = fixture();
+    await inputHostTab(browser, tab, { kind: 'key', key: '/', modifiers: 2 });
+    const events = sent.filter(x => x.method === 'Input.dispatchKeyEvent').map(x => x.params);
+    assert.deepEqual(events.map(e => [e.type, e.key, e.code, e.windowsVirtualKeyCode, e.modifiers, e.text]), [
+      ['keyDown', '/', 'Slash', 191, 2, undefined],
+      ['keyUp', '/', 'Slash', 191, 2, undefined],
+    ]);
+  }
+
+  // Non-ASCII printable keys still dispatch cleanly without throwing or fabricating an ASCII DOM code.
+  for (const nonAscii of ['é', '😀']) {
+    const { browser, sent } = fixture();
+    await inputHostTab(browser, tab, { kind: 'key', key: nonAscii });
+    const events = sent.filter(x => x.method === 'Input.dispatchKeyEvent').map(x => x.params);
+    assert.deepEqual(events.map(e => e.key), [nonAscii, nonAscii]);
+    assert.equal(events[0].text, nonAscii);
+  }
+});
+
+test('MP-08/MP-10: mirrored hover move and scroll_to avoid redundant visibilityState probes and focus-emulation resumes', async () => {
+  const { Mirror2 } = await import('./kernel-browser-mirror2.mjs');
+  const tab = { tab_id: 't', target_id: 'target', document_id: 'doc' };
+  const world = {
+    ref: 'm',
+    sessionId: 's',
+    contextId: 1,
+    frame: { loaderId: 'doc' },
+    connection: {
+      isOpen: () => true,
+      async send(method, params) {
+        if (method === 'Runtime.evaluate' && params.expression.includes('.point(')) return { result: { value: { x: 40, y: 50, visible: true } } };
+        if (method === 'Runtime.evaluate' && params.expression.includes('.scrollTo(')) return { result: { value: [0, 120] } };
+        return { result: { value: true } };
+      },
+    },
+  };
+  const host = {
+    generation: 1,
+    protection: {},
+    pageSize: () => ({ width: 1280, height: 800 }),
+    browser: { connection: world.connection, documentIdsByTarget: new Map([['target', 'doc']]) },
+  };
+  const stream = {
+    id: 'sub', tab_id: 't', document_id: 'doc', policy: host.protection, wire: 2,
+    issued: 5, resetAt: 1, fallback: null, attrSequence: new Map(), identity: new Map(),
+    frameSlots: new Map(), ownScrolls: new Map(), world,
+  };
+  const mirror = new Mirror2({ host, require: () => stream });
+
+  const moveResolved = await mirror.resolveInput(stream, tab, { subscription_id: 'sub', sequence: 5, action: { kind: 'move', node_id: 'n3', x: 10, y: 12 } }, 'owner');
+  assert.equal(moveResolved.fenced, true, 'move is fenced');
+  assert.equal(moveResolved.visible, true, 'move propagates visible flag from point()');
+  assert.equal(moveResolved.resumeFocus, false, 'move does not resume focus emulation');
+
+  const scrollResolved = await mirror.resolveInput(stream, tab, { subscription_id: 'sub', sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y: 120 } }, 'owner');
+  assert.equal(scrollResolved.fenced, true, 'scroll_to is fenced');
+  assert.equal(scrollResolved.visible, true, 'scroll_to needs no visibilityState probe');
+  assert.equal(scrollResolved.resumeFocus, false, 'scroll_to does not resume focus emulation');
+
+  // Verify inputHostTab forwards knownVisible & resumeFocus=false to inputCapture.run for both move and scroll_to.
+  const { browser } = fixture();
+  const captureOpts = [];
+  browser.inputCapture.run = async (_c, _s, fn, opts) => { captureOpts.push(opts); return fn(); };
+  await inputHostTab(browser, tab, { kind: 'mirror' }, { resolveMirror: async () => moveResolved });
+  await inputHostTab(browser, tab, { kind: 'mirror' }, { resolveMirror: async () => scrollResolved });
+  assert.deepEqual(captureOpts, [
+    { resumeFocus: false, knownVisible: true },
+    { resumeFocus: false, knownVisible: true },
+  ]);
+});
+
+test('PageDown and PageUp (including Shift variants) dispatch via CDP keycodes and native keysyms', async () => {
+  const f = fixture();
+  await inputHostTab(f.browser, tab, { kind: 'key', key: 'PageDown' });
+  await inputHostTab(f.browser, tab, { kind: 'key', key: 'PageUp' });
+  await inputHostTab(f.browser, tab, { kind: 'key', key: 'Shift+PageDown' });
+  await inputHostTab(f.browser, tab, { kind: 'key', key: 'Shift+PageUp' });
+  await inputHostTab(f.browser, tab, { kind: 'key', key: 'PageDown', modifiers: 8 });
+  const keys = f.sent.filter(x => x.method === 'Input.dispatchKeyEvent' && x.params.type === 'keyDown').map(x => x.params);
+  assert.deepEqual(keys, [
+    { type: 'keyDown', key: 'PageDown', code: 'PageDown', windowsVirtualKeyCode: 34 },
+    { type: 'keyDown', key: 'PageUp', code: 'PageUp', windowsVirtualKeyCode: 33 },
+    { type: 'keyDown', key: 'PageDown', code: 'PageDown', modifiers: 8, windowsVirtualKeyCode: 34 },
+    { type: 'keyDown', key: 'PageUp', code: 'PageUp', modifiers: 8, windowsVirtualKeyCode: 33 },
+    { type: 'keyDown', key: 'PageDown', code: 'PageDown', modifiers: 8, windowsVirtualKeyCode: 34 },
+  ]);
+
+  // Native X11 fast path maps PageUp/PageDown to XK_Page_Up (0xff55) and XK_Page_Down (0xff56).
+  const nativeCalls = [];
+  const conn = { send: async method => method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'f', loaderId: 'doc' } } } : method === 'Page.createIsolatedWorld' ? { executionContextId: 7 } : method === 'Runtime.evaluate' ? { result: { value: true } } : {} };
+  const nBrowser = { resolvePageTarget: async () => ({ connection: conn, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
+  const nativeKey = (keysym, shift) => { nativeCalls.push([keysym, shift]); return true; };
+  await inputHostTab(nBrowser, tab, { kind: 'key', key: 'PageDown' }, { nativeKey });
+  await inputHostTab(nBrowser, tab, { kind: 'key', key: 'PageUp' }, { nativeKey });
+  await inputHostTab(nBrowser, tab, { kind: 'key', key: 'PageDown', modifiers: 8 }, { nativeKey });
+  assert.deepEqual(nativeCalls, [
+    [0xff56, false],
+    [0xff55, false],
+    [0xff56, true],
+  ]);
+
+  // Unsupported keys remain rejected.
+  await assert.rejects(inputHostTab(f.browser, tab, { kind: 'key', key: 'F12' }), /MD-2: unsupported key/);
 });

@@ -1023,6 +1023,18 @@ impl KernelRuntimeState {
             .resolve_backup_for_slice(slice_ref, backup_ref)
     }
 
+    pub(crate) fn list_slice_backups(
+        &self,
+        slice_id: &str,
+    ) -> Vec<crate::slice::SliceBackupRecord> {
+        self.owned
+            .slice_store
+            .list_backups()
+            .into_iter()
+            .filter(|backup| backup.source_slice_id == slice_id)
+            .collect()
+    }
+
     pub(crate) fn mark_slice_operation_completed_preserving_status(
         &self,
         slice_ref: &str,

@@ -23,6 +23,7 @@ const HOOK_SCRIPT_NAME: &str = "chariox-steer-hook.mjs";
 const PENDING_DIR_NAME: &str = "pending";
 const CLAIMED_DIR_NAME: &str = "claimed";
 const STOP_ALLOWED_FILE_NAME: &str = "stop-allowed";
+const CONTINUATION_PAUSED_FILE_NAME: &str = "continuation-paused";
 /// A real final `Stop` delivers the JSON-RPC `session/prompt` response in milliseconds;
 /// a fence that sits longer than the idle-settle grace while a steer arrives directly
 /// came from an earlier mid-turn `Stop`. Kept slightly above `DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE`
@@ -103,16 +104,49 @@ impl AntigravitySteerChannel {
     pub(super) fn begin_turn(&mut self) {
         self.clear_pending();
         self.clear_stop_allowed();
+        self.clear_continuation_paused();
     }
 
     pub(super) fn clear_stop_allowed(&self) {
         let _ = fs::remove_file(self.stop_allowed_path());
     }
 
+    pub(super) fn clear_continuation_paused(&self) {
+        let _ = fs::remove_file(self.continuation_paused_path());
+    }
+
     pub(super) fn stop_allowed_age(&self) -> Option<Duration> {
         let metadata = fs::metadata(self.stop_allowed_path()).ok()?;
         let modified = metadata.modified().ok()?;
         Some(modified.elapsed().unwrap_or(Duration::ZERO))
+    }
+
+    pub(super) fn continuation_paused_age(&self) -> Option<Duration> {
+        let metadata = fs::metadata(self.continuation_paused_path()).ok()?;
+        let modified = metadata.modified().ok()?;
+        Some(modified.elapsed().unwrap_or(Duration::ZERO))
+    }
+
+    pub(super) fn oldest_pending_steer_age(&self) -> Option<Duration> {
+        let entries = fs::read_dir(self.pending_dir()).ok()?;
+        let mut oldest: Option<Duration> = None;
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.ends_with(".json") || name.starts_with('.') {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let Ok(modified) = metadata.modified() else {
+                continue;
+            };
+            let age = modified.elapsed().unwrap_or(Duration::ZERO);
+            oldest = Some(oldest.map_or(age, |current| current.max(age)));
+        }
+        oldest
     }
 
     pub(super) fn clear_pending(&self) {
@@ -195,6 +229,18 @@ impl AntigravitySteerChannel {
             .steer_not_submitted(true));
         }
 
+        let continuation_paused = self.continuation_paused_path();
+        if continuation_paused.exists() {
+            return Err(DaemonError::ProviderProtocol {
+                provider_run_id: provider_run_id.to_string(),
+                operation: "antigravity_steer",
+                message:
+                    "active Antigravity turn is paused on a background continuation and cannot claim steering right now"
+                        .to_string(),
+            }
+            .steer_not_submitted(true));
+        }
+
         let seq = self.next_sequence;
         self.next_sequence = self.next_sequence.saturating_add(1);
         let payload = json!({
@@ -222,16 +268,17 @@ impl AntigravitySteerChannel {
             .steer_not_submitted(true));
         }
 
-        // Dekker fence: if Stop published stop-allowed concurrently, try to retract our file.
-        // Retraction succeeding means Stop did not claim it; NotFound means Stop already claimed it.
-        if is_fresh_stop_allowed(provider_run_id, &stop_allowed) {
+        // Dekker fence: if Stop published stop-allowed or continuation-paused concurrently, try
+        // to retract our file. Retraction succeeding means Stop did not claim it; NotFound means
+        // Stop already claimed it.
+        if is_fresh_stop_allowed(provider_run_id, &stop_allowed) || continuation_paused.exists() {
             match fs::remove_file(&final_path) {
                 Ok(()) => {
                     return Err(DaemonError::ProviderProtocol {
                         provider_run_id: provider_run_id.to_string(),
                         operation: "antigravity_steer",
                         message:
-                            "active Antigravity turn settled before steering could be injected"
+                            "active Antigravity turn paused or settled before steering could be injected"
                                 .to_string(),
                     }
                     .steer_not_submitted(true));
@@ -254,6 +301,10 @@ impl AntigravitySteerChannel {
 
     fn stop_allowed_path(&self) -> PathBuf {
         self.root.join(STOP_ALLOWED_FILE_NAME)
+    }
+
+    fn continuation_paused_path(&self) -> PathBuf {
+        self.root.join(CONTINUATION_PAUSED_FILE_NAME)
     }
 }
 

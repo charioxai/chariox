@@ -27,7 +27,8 @@ use super::{
     resolve_antigravity_executable, ANTIGRAVITY_GEMINI_DIR_ENV,
 };
 
-const ANTIGRAVITY_CATALOG_CACHE_TTL: Duration = Duration::from_secs(60);
+const ANTIGRAVITY_PROBE_MEMORY_TTL: Duration = Duration::from_secs(60);
+
 const ANTIGRAVITY_PROBE_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const ANTIGRAVITY_PROBE_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const KNOWN_EFFORT_SUFFIXES: &[(&str, &str)] = &[
@@ -82,6 +83,47 @@ pub fn antigravity_provider_catalog(
     }
 }
 
+pub(crate) fn antigravity_provider_catalog_cached(
+    state_root: &std::path::Path,
+    owner_user_id: &str,
+    account_profile: &str,
+    environment: &BTreeMap<String, String>,
+) -> OpenCodeProviderCatalog {
+    if crate::shutdown::cancelled() {
+        return empty_antigravity_catalog(false);
+    }
+    let Ok(executable) = resolve_antigravity_executable() else {
+        return empty_antigravity_catalog(false);
+    };
+    super::catalog_cache::load_or_probe_antigravity_catalog(
+        state_root,
+        &executable,
+        owner_user_id,
+        account_profile,
+        environment,
+        || match probe_antigravity_acp(&executable, account_profile, environment) {
+            Ok(result) => {
+                store_cached_probe(cache_key(owner_user_id, account_profile), result.clone());
+                Some(result.catalog)
+            }
+            Err(error) => {
+                if !crate::shutdown::cancelled() {
+                    crate::logging::warn_with_fields(
+                        "daemon.provider.antigravity",
+                        "Antigravity live catalog probe failed; returning empty catalog entry",
+                        json!({
+                            "account_profile": account_profile,
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+                None
+            }
+        },
+    )
+    .unwrap_or_else(|| empty_antigravity_catalog(false))
+}
+
 pub fn antigravity_auth_status(
     owner_user_id: &str,
     account_profile: &str,
@@ -90,6 +132,9 @@ pub fn antigravity_auth_status(
     let executable = resolve_antigravity_executable()?;
     let key = cache_key(owner_user_id, account_profile);
     let result = probe_antigravity_acp(&executable, account_profile, environment)?;
+    if result.catalog.connected.is_empty() {
+        super::catalog_cache::invalidate_profile_disk_and_memory(owner_user_id, account_profile);
+    }
     store_cached_probe(key, result.clone());
     Ok(result.auth_status)
 }
@@ -162,10 +207,13 @@ pub fn logout_antigravity(
         }
     }
 
+    invalidate_antigravity_account_catalog(owner_user_id, account_profile);
+
     result
 }
 
 pub fn invalidate_antigravity_account_catalog(owner_user_id: &str, account_profile: &str) {
+    super::catalog_cache::invalidate_profile_disk_and_memory(owner_user_id, account_profile);
     let Some(cache) = ANTIGRAVITY_ACCOUNT_CACHE.get() else {
         return;
     };
@@ -176,6 +224,7 @@ pub fn invalidate_antigravity_account_catalog(owner_user_id: &str, account_profi
 }
 
 pub fn shutdown_antigravity_account_catalogs() {
+    super::catalog_cache::clear_memory_cache();
     let Some(cache) = ANTIGRAVITY_ACCOUNT_CACHE.get() else {
         return;
     };
@@ -195,7 +244,7 @@ fn get_cached_probe(
     let cache = ANTIGRAVITY_ACCOUNT_CACHE.get()?;
     let guard = cache.lock().ok()?;
     let entry = guard.get(key)?;
-    (entry.observed_at.elapsed() < ANTIGRAVITY_CATALOG_CACHE_TTL
+    (entry.observed_at.elapsed() < ANTIGRAVITY_PROBE_MEMORY_TTL
         && entry.executable_revision.as_deref() == expected_executable_revision)
         .then(|| entry.clone())
 }
@@ -917,6 +966,112 @@ esac
                 format!("session:{}:unset", default_gemini.display()),
                 format!("logout:{}:unset", default_gemini.display()),
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_provider_catalog_cached_spawns_cli_once_and_reuses_cache() {
+        crate::test_support::isolated_env_test!();
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = crate::test_support::TestTempDir::new("antigravity-catalog-cached-spawn");
+        let state_root = temp.path().join("state");
+        let home = temp.path().join("home");
+        let gemini_dir = temp.path().join("gemini-profile");
+        let app_data = gemini_dir.join(super::super::ANTIGRAVITY_APP_DATA_DIR_NAME);
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&app_data).unwrap();
+        let token_path = app_data.join("antigravity-oauth-token");
+        fs::write(&token_path, "token-v1").unwrap();
+
+        let log_file = temp.path().join("spawn.log");
+        let fake_cli = temp.path().join("fake-agy.sh");
+        let script = format!(
+            r#"#!/bin/sh
+LOG={log:?}
+read -r init_line
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+read -r second_line
+printf 'spawn\n' >> "$LOG"
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1","models":{{"currentModelId":"gemini-4-carbon","availableModels":[{{"modelId":"gemini-4-carbon","name":"Gemini 4 Carbon"}}]}}}}}}'
+"#,
+            log = log_file.display()
+        );
+        fs::write(&fake_cli, script).unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let previous_home = std::env::var_os("HOME");
+        let previous_bin = std::env::var_os("CHARIOX_ANTIGRAVITY_BIN");
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &fake_cli);
+
+        let env = BTreeMap::from([(
+            super::ANTIGRAVITY_GEMINI_DIR_ENV.to_string(),
+            gemini_dir.display().to_string(),
+        )]);
+
+        super::invalidate_antigravity_account_catalog("cache-owner", "cached-profile");
+        let first = super::antigravity_provider_catalog_cached(
+            &state_root,
+            "cache-owner",
+            "cached-profile",
+            &env,
+        );
+        let second = super::antigravity_provider_catalog_cached(
+            &state_root,
+            "cache-owner",
+            "cached-profile",
+            &env,
+        );
+        // Simulate kernel restart (memory cleared, disk retained).
+        super::shutdown_antigravity_account_catalogs();
+        let third = super::antigravity_provider_catalog_cached(
+            &state_root,
+            "cache-owner",
+            "cached-profile",
+            &env,
+        );
+        // Mutating token stamp must trigger a second spawn.
+        fs::write(&token_path, "token-v2-longer").unwrap();
+        let fourth = super::antigravity_provider_catalog_cached(
+            &state_root,
+            "cache-owner",
+            "cached-profile",
+            &env,
+        );
+        // Explicit invalidation must trigger a third spawn.
+        super::invalidate_antigravity_account_catalog("cache-owner", "cached-profile");
+        let fifth = super::antigravity_provider_catalog_cached(
+            &state_root,
+            "cache-owner",
+            "cached-profile",
+            &env,
+        );
+        super::invalidate_antigravity_account_catalog("cache-owner", "cached-profile");
+
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        match previous_bin {
+            Some(value) => std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", value),
+            None => std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN"),
+        }
+
+        for catalog in [&first, &second, &third, &fourth, &fifth] {
+            assert_eq!(catalog.connected, vec!["antigravity"]);
+            assert_eq!(
+                catalog.default.get("antigravity").map(String::as_str),
+                Some("gemini-4-carbon")
+            );
+        }
+        let spawn_count = fs::read_to_string(&log_file).unwrap().lines().count();
+        assert_eq!(
+            spawn_count, 3,
+            "expected 1 initial + 1 token change + 1 invalidation"
         );
     }
 }

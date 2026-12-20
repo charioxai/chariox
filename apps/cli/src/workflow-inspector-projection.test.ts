@@ -156,6 +156,35 @@ test("workflow inspector redacts collaborator-owned node agent ids", () => {
   assert.doesNotMatch(inspector?.meta.join("\n") ?? "", /agent-hidden/)
 })
 
+test("workflow inspector shows catalog entry and version for catalog runs", () => {
+  const inspector = buildWorkflowInspectorProjection({
+    session: baseSession({
+      workflow_runs: [
+        workflowRun({
+          id: "run-cat",
+          status: "Completed",
+          registry_source: {
+            entry_name: "catalog-flow",
+            version: "1234567890abcdef12345678",
+            source_scope: "workspace",
+            source_sha256: "1234567890abcdef12345678",
+            definition_sha256: "fedcba0987654321fedcba09",
+          },
+        }),
+      ],
+    }),
+    selectedWorkflowId: "workflow-1",
+    selectedWorkflowNodeId: "node-1",
+    inspectorMode: "logs",
+    nodeInstructionsEditor: null,
+    agentPaneEntries: {},
+    updateNodeInstructionsDraft: () => {},
+    setNodeInstructionsInputRef: () => {},
+  })
+
+  assert.ok(inspector?.meta.includes("Catalog: catalog-flow@1234567890ab"))
+})
+
 test("workflow inspector projects workflow log output", () => {
   const inspector = buildWorkflowInspectorProjection({
     session: baseSession({

@@ -1,6 +1,8 @@
 use crate::support::kernel_websocket::*;
 use chariox_kernel::attachment::ClientCapabilityLevel;
-use chariox_kernel::local::{AttachToSessionRequest, GetDaemonHealthRequest, LocalDaemonRequest};
+use chariox_kernel::local::{
+    AttachToSessionRequest, GetDaemonHealthRequest, LocalDaemonRequest, SpawnAgentRequest,
+};
 use chariox_kernel::runtime_transport::run_kernel_websocket_server_on_listener;
 use chariox_kernel::{DaemonApp, DaemonConfig};
 use serde_json::json;
@@ -193,15 +195,71 @@ async fn kernel_websocket_replays_persisted_events_after_server_restart() {
     let resume_from_event_id = snapshot_event["event_id"]
         .as_u64()
         .expect("snapshot event id should be present");
-    // Needs the heartbeat *after* the snapshot cursor: the next one is a full interval away.
-    let heartbeat_event =
-        wait_for_event_with_timeout(&mut socket, "heartbeat", SUBSCRIPTION_HEARTBEAT_BUDGET).await;
-    let expected_replay_event_id = heartbeat_event["event_id"]
+    // Heartbeats are intentionally not persisted to `events.jsonl` (row 1362); spawn an agent
+    // after the cursor so a real persisted session_snapshot event is written and replayed across
+    // the websocket server restart.
+    send_frame(
+        &mut socket,
+        json!({
+            "type": "request",
+            "request_id": "spawn-agent-for-persisted-replay",
+            "request": LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+                initial_task: None,
+                peer_spawn: None,
+                max_context_tokens: None,
+                no_subscribe: false,
+                session_id: session_id.clone(),
+                alias: Some("replay-peer".to_string()),
+                provider: Some("dev-stub".to_string()),
+                account_profile: None,
+                model: None,
+                effort: None,
+                service_tier: None,
+                execution_mode: None,
+                permission_level: None,
+                worktree_id: None,
+                kernel_ref: None,
+                slice_ref: None,
+                worktree_placement: None,
+                metaagent: false,
+            }),
+        }),
+    )
+    .await;
+    let (spawn_response, persisted_snapshot_event) = timeout(Duration::from_secs(5), async {
+        let mut response = None;
+        let mut snapshot = None;
+        loop {
+            let frame = next_json_frame(&mut socket).await;
+            if frame["type"] == "response"
+                && frame["request_id"] == "spawn-agent-for-persisted-replay"
+            {
+                response = Some(frame);
+            } else if frame["type"] == "event"
+                && frame["event"]["event"] == "session_snapshot"
+                && frame["event_id"].as_u64() > Some(resume_from_event_id)
+            {
+                snapshot = Some(frame);
+            }
+            if let (Some(resp), Some(snap)) = (response.clone(), snapshot.clone()) {
+                return (resp, snap);
+            }
+        }
+    })
+    .await
+    .expect("spawn response and persisted session_snapshot should arrive");
+    assert!(
+        response_variant(&spawn_response, "AgentSpawned")["agent"]["id"]
+            .as_str()
+            .is_some(),
+        "spawn agent should succeed: {spawn_response}"
+    );
+    let expected_replay_event_id = persisted_snapshot_event["event_id"]
         .as_u64()
-        .expect("heartbeat event id should be present");
+        .expect("persisted snapshot event id should be present");
     assert!(
         expected_replay_event_id > resume_from_event_id,
-        "heartbeat should be replayed from the snapshot cursor"
+        "persisted event should be replayed from the snapshot cursor"
     );
 
     let _ = shutdown_tx.send(());
@@ -265,9 +323,12 @@ async fn kernel_websocket_replays_persisted_events_after_server_restart() {
         replay_response["response"]["resumed_from_event_id"].as_u64(),
         Some(resume_from_event_id)
     );
-    assert_eq!(replayed_event["event"]["event"].as_str(), Some("heartbeat"));
     assert_eq!(
-        replayed_event["event"]["session_id"].as_str(),
+        replayed_event["event"]["event"].as_str(),
+        Some("session_snapshot")
+    );
+    assert_eq!(
+        replayed_event["event"]["session"]["id"].as_str(),
         Some(session_id.as_str())
     );
 

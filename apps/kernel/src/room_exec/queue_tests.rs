@@ -123,6 +123,7 @@ async fn command_deadline_expires_while_waiting_for_admission() {
         ExecOutcome::TimedOut {
             timeout_ms: 100,
             exit: CommandExit::NotStarted,
+            phase: Some(ExecPhase::AdmissionWait),
         }
     );
     assert!(!directory.path().join("started").exists());

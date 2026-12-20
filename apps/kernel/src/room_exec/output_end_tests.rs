@@ -72,7 +72,8 @@ fn assert_stopped_and_named(ended: Option<(String, ExecOutcome)>, holder: u32) {
             outcome,
             ExecOutcome::TimedOut {
                 timeout_ms: TIMEOUT_MS,
-                exit: CommandExit::Signaled { .. }
+                exit: CommandExit::Signaled { .. },
+                phase: Some(ExecPhase::Running),
             }
         ),
         "{outcome:?}"

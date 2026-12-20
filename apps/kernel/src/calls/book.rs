@@ -22,6 +22,12 @@ pub(super) struct TrackedCall {
     pub(super) snapshot: CallSnapshot,
     /// An action of the person is on its way to the modem; a second one is refused (first answer wins).
     pub(super) acting: bool,
+    /// The action under way is a microphone or speaker change. A hang-up still goes through:
+    /// the modem ends the call while the voice path settles.
+    pub(super) routing: bool,
+    /// True once Contacts lookup was attempted for this call so unknown callers are not
+    /// re-queried on every mute/speaker/state update.
+    pub(super) contact_lookup_attempted: bool,
 }
 
 /// What a `Place` request led to.
@@ -67,6 +73,8 @@ fn new_snapshot(call: &ModemCall, direction: CallDirection, now_ms: u64) -> Call
             summary: None,
             audio_kept: false,
             guidance: Vec::new(),
+            voice_fallback: None,
+            voice_timing: None,
         },
         agent_unavailable: None,
     }
@@ -81,7 +89,7 @@ fn end(snapshot: &mut CallSnapshot, reason: CallEndReason, by: Option<CallActor>
 }
 
 /// A call the kernel dialled, as it stands right after dialling.
-pub(super) fn outgoing_snapshot(call: &ModemCall, number: &str, now_ms: u64) -> CallSnapshot {
+fn outgoing_snapshot(call: &ModemCall, number: &str, now_ms: u64) -> CallSnapshot {
     let mut snapshot = new_snapshot(call, CallDirection::Outgoing, now_ms);
     snapshot.number = Some(number.to_string());
     snapshot.state = match call.state {
@@ -266,6 +274,8 @@ impl CallService {
                                 modem_call_id: call.id.clone(),
                                 snapshot,
                                 acting: false,
+                                routing: false,
+                                contact_lookup_attempted: false,
                             },
                         );
                     }
@@ -287,6 +297,8 @@ impl CallService {
                                 modem_call_id: call.id.clone(),
                                 snapshot,
                                 acting: false,
+                                routing: false,
+                                contact_lookup_attempted: false,
                             },
                         );
                     }
@@ -358,6 +370,8 @@ impl CallService {
                 modem_call_id: call.id,
                 snapshot: snapshot.clone(),
                 acting: false,
+                routing: false,
+                contact_lookup_attempted: false,
             },
         );
         snapshot
@@ -387,12 +401,30 @@ impl CallService {
         call_id: &str,
         ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,
     ) -> Result<TrackedCall, DaemonError> {
+        self.take_action(call_id, false, ready)
+    }
+
+    /// Takes the call for a hang-up, which also goes through while a route change is under way.
+    fn begin_hangup(
+        &self,
+        call_id: &str,
+        ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,
+    ) -> Result<TrackedCall, DaemonError> {
+        self.take_action(call_id, true, ready)
+    }
+
+    fn take_action(
+        &self,
+        call_id: &str,
+        over_route: bool,
+        ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,
+    ) -> Result<TrackedCall, DaemonError> {
         let mut state = self.lock();
         let tracked = state
             .calls
             .get_mut(call_id)
             .ok_or_else(|| not_found(call_id))?;
-        if tracked.acting {
+        if tracked.acting && !(over_route && tracked.routing) {
             return Err(refuse(
                 "call_busy",
                 "Another action on this call is still running.",
@@ -413,6 +445,7 @@ impl CallService {
         let mut state = self.lock();
         let tracked = state.calls.get_mut(call_id)?;
         tracked.acting = false;
+        tracked.routing = false;
         if let Some(snapshot) = snapshot {
             tracked.snapshot = snapshot;
         }
@@ -487,7 +520,7 @@ impl CallService {
         call_id: &str,
         actor: CallActor,
     ) -> Result<CallSnapshot, DaemonError> {
-        let tracked = self.begin_action(call_id, |call| match call.state {
+        let tracked = self.begin_hangup(call_id, |call| match call.state {
             CallState::Active | CallState::Dialing | CallState::RingingOut => Ok(()),
             CallState::RingingIn => Err(refuse(
                 "call_not_active",
@@ -569,7 +602,7 @@ impl CallService {
         current.ok_or_else(|| not_found(call_id))
     }
 
-    /// The person's microphone mute and loudspeaker on an active call they are on.
+    /// Microphone mute and loudspeaker route on an active call (person- or agent-handled).
     pub async fn set_audio_route(
         &self,
         call_id: &str,
@@ -599,12 +632,10 @@ impl CallService {
         let _audio = self.audio_ops.lock().await;
         let tracked = self
             .begin_action(call_id, |call| match (&call.state, &call.handler) {
-                (CallState::Active, CallHandler::Person) => Ok(()),
-                (CallState::Active, _) => Err(refuse(
-                    "call_handled_by_agent",
-                    "The call agent's voice holds the microphone on this call.",
-                    false,
-                )),
+                (
+                    CallState::Active,
+                    CallHandler::Person | CallHandler::Agent { .. } | CallHandler::AutoAnswer,
+                ) => Ok(()),
                 _ => Err(refuse(
                     "call_not_active",
                     "Mute and speaker change only on an active call.",
@@ -612,13 +643,13 @@ impl CallService {
                 )),
             })
             .inspect_err(refused)?;
-        if self.set_remote_audio_muted(call_id, muted) {
-            let mut snapshot = tracked.snapshot;
-            snapshot.audio = CallAudioRoute { muted, speaker };
-            return self
-                .finish_action(call_id, Some(snapshot))
-                .ok_or_else(|| not_found(call_id));
+        if let Some(tracked) = self.lock().calls.get_mut(call_id) {
+            tracked.routing = true;
         }
+        // Keep the phone bridge's recorded route in sync even on remote-audio mute-only changes so
+        // handing back to the phone never uses a stale mute flag (and speaker toggles always switch
+        // the phone's physical loudspeaker/earpiece).
+        let remote_audio = self.set_remote_audio_muted(call_id, muted);
         let bridge = std::sync::Arc::clone(&self.bridge);
         let modem_call_id = tracked.modem_call_id.clone();
         let routed = tokio::task::spawn_blocking(move || {
@@ -645,13 +676,125 @@ impl CallService {
                 Ok(updated)
             }
             Err(error) => {
-                self.finish_action(call_id, None);
+                // Every client sees the route the phone is really in after a refusal.
+                let actual = self
+                    .bridge
+                    .audio_route(&tracked.modem_call_id)
+                    .map(|mut audio| {
+                        if remote_audio {
+                            audio.muted = muted;
+                        }
+                        let mut snapshot = tracked.snapshot.clone();
+                        snapshot.audio = audio;
+                        snapshot
+                    });
+                self.finish_action(call_id, actual);
                 refused(&error);
-                Err(refuse(
-                    "call_audio_route_refused",
-                    "The phone could not confirm the microphone or speaker change. Try again.",
-                    true,
-                ))
+                match error {
+                    DaemonError::RelayTransport { ref code, .. }
+                        if code == "calls_audio_not_restored"
+                            || code == "calls_audio_stream_failed"
+                            || code == "calls_mic_muted" =>
+                    {
+                        Err(error)
+                    }
+                    _ => Err(refuse(
+                        "call_audio_route_refused",
+                        "The phone could not confirm the microphone or speaker change. Try again.",
+                        true,
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Reserves or upgrades the single `TrackedCall` for an outgoing modem call right after dialing,
+    /// before any audio-setup `.await`, so `reconcile` can never spawn a second `call_id` for the
+    /// same `(modem_id, modem_call_id)` (row 1370).
+    ///
+    /// Returns `(snapshot, adopted_existing)`. When `adopted_existing` is true, `reconcile` already
+    /// saw and published this `call_id` while `dial()` awaited, so any later update or abort must
+    /// keep updating or ending that same `call_id` instead of dropping or duplicating it.
+    pub(super) fn reserve_outgoing_tracked(
+        &self,
+        modem_id: &str,
+        call: &ModemCall,
+        number: &str,
+        now_ms: u64,
+        contact_lookup_attempted: bool,
+        configure: impl FnOnce(&mut CallSnapshot),
+    ) -> (CallSnapshot, bool) {
+        let mut state = self.lock();
+        if let Some(existing_id) = state.calls.iter().find_map(|(call_id, tracked)| {
+            (tracked.modem_id == modem_id && tracked.modem_call_id == call.id)
+                .then(|| call_id.clone())
+        }) {
+            let tracked = state.calls.get_mut(&existing_id).expect("matched call_id");
+            tracked.snapshot.number = Some(number.to_string());
+            if tracked.snapshot.state == CallState::Dialing
+                && call.state == ModemCallState::RingingOut
+            {
+                tracked.snapshot.state = CallState::RingingOut;
+            } else if call.state == ModemCallState::Active
+                && tracked.snapshot.state != CallState::Active
+            {
+                tracked.snapshot.state = CallState::Active;
+                tracked.snapshot.answered_at_ms.get_or_insert(now_ms);
+            }
+            configure(&mut tracked.snapshot);
+            tracked.acting = true;
+            tracked.contact_lookup_attempted |= contact_lookup_attempted;
+            return (tracked.snapshot.clone(), true);
+        }
+        let mut snapshot = outgoing_snapshot(call, number, now_ms);
+        configure(&mut snapshot);
+        state.calls.insert(
+            snapshot.call_id.clone(),
+            TrackedCall {
+                modem_id: modem_id.to_string(),
+                modem_call_id: call.id.clone(),
+                snapshot: snapshot.clone(),
+                acting: true,
+                routing: false,
+                contact_lookup_attempted,
+            },
+        );
+        (snapshot, false)
+    }
+
+    pub(super) fn finish_outgoing_tracked(&self, call_id: &str) {
+        if let Some(tracked) = self.lock().calls.get_mut(call_id) {
+            tracked.acting = false;
+        }
+    }
+
+    /// Cleans up a reserved outgoing `TrackedCall` after audio setup failed and hangup was attempted.
+    ///
+    /// - When hangup succeeded (`terminated == true`): removes the entry from `state.calls`; if it
+    ///   had been adopted from an earlier `reconcile`, marks it ended and queues it in `unpublished`
+    ///   so the already-persisted Recents row receives its terminal state and end timestamp.
+    /// - When hangup failed (`terminated == false`): clears `acting` so subsequent `reconcile` keeps
+    ///   tracking and ends that same `call_id` when the modem terminates it.
+    pub(super) fn abort_outgoing_tracked(
+        &self,
+        call_id: &str,
+        adopted_existing: bool,
+        terminated: bool,
+    ) {
+        if !terminated {
+            self.finish_outgoing_tracked(call_id);
+            return;
+        }
+        let removed = self.lock().calls.remove(call_id);
+        if adopted_existing {
+            if let Some(mut tracked) = removed {
+                let now_ms = crate::session::unix_epoch_ms();
+                end(&mut tracked.snapshot, CallEndReason::Dropped, None, now_ms);
+                self.unpublished
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(tracked.snapshot);
+                self.changes.record_change();
             }
         }
     }
@@ -667,11 +810,14 @@ impl CallService {
             .as_ref()
             .map(|modem| modem.id.clone())
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
-        let call = self
-            .backend
-            .create_and_start_call(&modem_id, &number)
-            .await?;
+        let call = self.dial(&modem_id, &number).await?;
         let now_ms = crate::session::unix_epoch_ms();
+        let (snapshot, _) =
+            self.reserve_outgoing_tracked(&modem_id, &call, &number, now_ms, false, |s| {
+                s.handler = CallHandler::Person;
+                s.audio_owner = Some(CallAudioOwner::Phone);
+                s.audit.handler_chosen_by = Some(actor);
+            });
         // The person's call never waits on the phone's call audio: without it the phone still carries the call.
         self.lock().active_calls.insert(
             (modem_id.clone(), call.id.clone()),
@@ -683,19 +829,7 @@ impl CallService {
             },
         );
         self.start_person_audio(&modem_id, &call.id).await;
-        let mut snapshot = outgoing_snapshot(&call, &number, now_ms);
-        snapshot.handler = CallHandler::Person;
-        snapshot.audio_owner = Some(CallAudioOwner::Phone);
-        snapshot.audit.handler_chosen_by = Some(actor);
-        self.lock().calls.insert(
-            snapshot.call_id.clone(),
-            TrackedCall {
-                modem_id,
-                modem_call_id: call.id,
-                snapshot: snapshot.clone(),
-                acting: false,
-            },
-        );
+        self.finish_outgoing_tracked(&snapshot.call_id);
         Ok(snapshot)
     }
 }

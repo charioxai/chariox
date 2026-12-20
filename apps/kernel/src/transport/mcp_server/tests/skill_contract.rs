@@ -181,7 +181,10 @@ async fn mcp_skill_request_reaches_dispatch_and_retains_origin_and_source_guards
     stale["origin_prompt_id"] = serde_json::json!("finished-turn");
     let rejected_origin = fixture.manage(stale).await;
     assert!(
-        rejected_origin.to_string().contains("current prompt_id"),
+        rejected_origin.to_string().contains(&format!(
+            "earlier turn. This turn's origin_prompt_id is `{}`",
+            fixture.prompt_id
+        )),
         "{rejected_origin}"
     );
     assert!(!rejected_origin

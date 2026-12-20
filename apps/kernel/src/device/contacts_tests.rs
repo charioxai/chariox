@@ -335,9 +335,30 @@ impl Machine {
     }
 
     async fn list(&self, query: Option<&str>, limit: Option<u16>) -> (Vec<ContactSummary>, u32) {
+        let (contacts, total, _) = self.list_page(query, limit, None).await;
+        (contacts, total)
+    }
+
+    async fn list_page(
+        &self,
+        query: Option<&str>,
+        limit: Option<u16>,
+        offset: Option<u32>,
+    ) -> (Vec<ContactSummary>, u32, Option<u32>) {
         let query = query.map(str::to_owned);
-        match self.contacts(ContactsCommand::List { query, limit }).await {
-            Ok(ContactsResult::List { contacts, total }) => (contacts, total),
+        match self
+            .contacts(ContactsCommand::List {
+                query,
+                limit,
+                offset,
+            })
+            .await
+        {
+            Ok(ContactsResult::List {
+                contacts,
+                total,
+                next_offset,
+            }) => (contacts, total, next_offset),
             other => panic!("expected a list, got {other:?}"),
         }
     }
@@ -404,6 +425,8 @@ fn named(name: &str, number: &str) -> ContactsCommand {
         emails: Vec::new(),
         note: None,
         organization: None,
+        favorite: false,
+        is_me: false,
     }
 }
 
@@ -447,6 +470,8 @@ async fn create_saves_a_card_the_phones_own_apps_read() {
             ],
             note: Some("met at the harbour".to_owned()),
             organization: Some("Harbour Ltd".to_owned()),
+            favorite: false,
+            is_me: false,
         })
         .await;
 
@@ -470,6 +495,9 @@ async fn create_saves_a_card_the_phones_own_apps_read() {
             ],
             note: Some("met at the harbour".to_owned()),
             organization: Some("Harbour Ltd".to_owned()),
+            favorite: false,
+            is_me: false,
+            photo_data_url: None,
         }
     );
     // The types are the ones GNOME Contacts and Evolution show these labels for.
@@ -515,6 +543,8 @@ async fn a_contact_may_be_a_number_or_an_address_without_a_name() {
             emails: Vec::new(),
             note: Some("   ".to_owned()),
             organization: None,
+            favorite: false,
+            is_me: false,
         })
         .await;
 
@@ -565,6 +595,10 @@ async fn list_sorts_by_name_and_tells_how_many_there_are() {
             name: "ana García".to_owned(),
             phones: vec![mobile("+34 612 345 678")],
             emails: Vec::new(),
+            organization: None,
+            favorite: false,
+            is_me: false,
+            photo_data_url: None,
         }
     );
     // A limit cuts the list and still tells how many there are.
@@ -723,6 +757,9 @@ async fn get_reads_a_card_another_app_saved() {
                     .to_owned()
             ),
             organization: Some("Müller & Söhne".to_owned()),
+            favorite: false,
+            is_me: false,
+            photo_data_url: None,
         }
     );
     assert_eq!(phone.calls(), ["Open", "GetContact pas-id-3", "Close"]);
@@ -762,6 +799,8 @@ async fn update_replaces_its_fields_and_leaves_every_other_line_of_the_card_as_i
             emails: Vec::new(),
             note: Some("moved to Cádiz; call after 18:00".to_owned()),
             organization: Some("Harbour Ltd".to_owned()),
+            favorite: false,
+            is_me: false,
         })
         .await;
 
@@ -777,6 +816,9 @@ async fn update_replaces_its_fields_and_leaves_every_other_line_of_the_card_as_i
             emails: Vec::new(),
             note: Some("moved to Cádiz; call after 18:00".to_owned()),
             organization: Some("Harbour Ltd".to_owned()),
+            favorite: false,
+            is_me: false,
+            photo_data_url: None,
         }
     );
     // The name, the kept number and the organization read the same, so their lines stay as
@@ -830,6 +872,8 @@ async fn update_renames_a_contact_and_takes_out_what_is_left_out() {
             emails: vec![email("ana@example.org", None)],
             note: None,
             organization: Some("Cádiz Pilots".to_owned()),
+            favorite: false,
+            is_me: false,
         })
         .await;
 
@@ -862,6 +906,8 @@ async fn text_with_commas_semicolons_line_breaks_and_other_alphabets_is_saved_wh
             emails: vec![email("maría@example.org", None)],
             note: Some(note.to_owned()),
             organization: Some("Núñez, Hijos; Cía.".to_owned()),
+            favorite: false,
+            is_me: false,
         })
         .await;
     let comma = phone
@@ -871,6 +917,8 @@ async fn text_with_commas_semicolons_line_breaks_and_other_alphabets_is_saved_wh
             emails: Vec::new(),
             note: Some(long.clone()),
             organization: None,
+            favorite: false,
+            is_me: false,
         })
         .await;
 
@@ -961,6 +1009,8 @@ async fn an_id_the_address_book_does_not_have_is_not_found() {
             emails: Vec::new(),
             note: None,
             organization: None,
+            favorite: false,
+            is_me: false,
         })
         .await;
     let delete = phone.contacts(ContactsCommand::Delete { id: id() }).await;
@@ -998,6 +1048,8 @@ async fn a_contact_that_went_while_it_was_changed_is_not_found() {
             emails: Vec::new(),
             note: None,
             organization: None,
+            favorite: false,
+            is_me: false,
         })
         .await;
 
@@ -1014,6 +1066,8 @@ async fn a_contact_nobody_could_find_again_is_refused_before_the_address_book_is
             emails,
             note: Some("a note alone is no contact".to_owned()),
             organization: Some("Harbour Ltd".to_owned()),
+            favorite: false,
+            is_me: false,
         }
     };
     let nothing = refusal(
@@ -1050,6 +1104,8 @@ async fn a_contact_nobody_could_find_again_is_refused_before_the_address_book_is
                 emails: Vec::new(),
                 note: None,
                 organization: None,
+                favorite: false,
+                is_me: false,
             },
             &nothing,
         ),
@@ -1059,20 +1115,21 @@ async fn a_contact_nobody_could_find_again_is_refused_before_the_address_book_is
     }
     let limit = refusal(
         "contacts_limit_invalid",
-        "A list holds 1 to 200 contacts. Send a limit in that range, and a query to narrow the list.",
+        "A list holds 1 to 2000 contacts. Send a limit in that range, and a query to narrow the list.",
     );
-    for out_of_range in [0, 201] {
+    for out_of_range in [0, 2001] {
         let refused = phone
             .contacts(ContactsCommand::List {
                 query: None,
                 limit: Some(out_of_range),
+                offset: None,
             })
             .await
             .unwrap_err();
         assert_eq!(code(refused), limit, "{out_of_range}");
     }
     assert!(phone.calls().is_empty(), "{:?}", phone.calls());
-    assert_eq!(phone.list(None, Some(200)).await.1, 0);
+    assert_eq!(phone.list(None, Some(2000)).await.1, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1083,6 +1140,7 @@ async fn a_machine_without_evolution_data_server_has_no_address_book() {
         .contacts(ContactsCommand::List {
             query: None,
             limit: None,
+            offset: None,
         })
         .await;
     let create = server
@@ -1108,6 +1166,7 @@ async fn an_evolution_data_server_without_its_local_address_book_says_so() {
         .contacts(ContactsCommand::List {
             query: None,
             limit: None,
+            offset: None,
         })
         .await;
 
@@ -1130,6 +1189,7 @@ async fn a_machine_without_a_session_bus_names_the_missing_bus() {
         .handle(DeviceCommand::Contacts(ContactsCommand::List {
             query: None,
             limit: None,
+            offset: None,
         }))
         .await;
 
@@ -1154,6 +1214,7 @@ async fn an_address_book_that_never_answers_ends_the_request() {
         .contacts(ContactsCommand::List {
             query: None,
             limit: None,
+            offset: None,
         })
         .await;
 
@@ -1276,4 +1337,719 @@ async fn the_contacts_panel_hears_the_address_book_change_whoever_changed_it() {
         .contact(named("Ben Okafor", "+34 600 111 222"))
         .await;
     assert!(heard(&mut watch).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_paginates_with_offset_and_next_offset() {
+    let phone = phone().await;
+    for (name, number) in [
+        ("Alice", "+1 555 0101"),
+        ("Bob", "+1 555 0102"),
+        ("Cara", "+1 555 0103"),
+        ("Dan", "+1 555 0104"),
+        ("Eve", "+1 555 0105"),
+    ] {
+        phone.contacts(named(name, number)).await.unwrap();
+    }
+
+    let (page1, total1, next1) = phone.list_page(None, Some(2), None).await;
+    assert_eq!(total1, 5);
+    assert_eq!(next1, Some(2));
+    assert_eq!(
+        page1.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["Alice", "Bob"]
+    );
+
+    let (page2, total2, next2) = phone.list_page(None, Some(2), next1).await;
+    assert_eq!(total2, 5);
+    assert_eq!(next2, Some(4));
+    assert_eq!(
+        page2.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["Cara", "Dan"]
+    );
+
+    let (page3, total3, next3) = phone.list_page(None, Some(2), next2).await;
+    assert_eq!(total3, 5);
+    assert_eq!(next3, None);
+    assert_eq!(
+        page3.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["Eve"]
+    );
+
+    let (past_end, total4, next4) = phone.list_page(None, Some(2), Some(50)).await;
+    assert_eq!(total4, 5);
+    assert_eq!(next4, None);
+    assert!(past_end.is_empty());
+
+    // Exact page boundary leaves next_offset None.
+    let (all, total5, next5) = phone.list_page(None, Some(5), Some(0)).await;
+    assert_eq!(total5, 5);
+    assert_eq!(all.len(), 5);
+    assert_eq!(next5, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn favorite_gnome_interop_and_atomic_single_my_card() {
+    let phone = phone().await;
+    // Seed contacts saved by GNOME Contacts / Evolution with lowercase/uppercase flags.
+    phone.seed(&[
+        card(&[
+            "VERSION:3.0",
+            "UID:gnome-fav",
+            "FN:Gnome Star",
+            "TEL;TYPE=CELL:+1 555 0120",
+            "X-FOLKS-FAVOURITE:TRUE",
+        ]),
+        card(&[
+            "VERSION:3.0",
+            "UID:evo-fav",
+            "FN:Evolution Star",
+            "TEL;TYPE=CELL:+1 555 0121",
+            "X-EVOLUTION-STARRED:true",
+        ]),
+    ]);
+
+    let (list, _) = phone.list(None, None).await;
+    assert!(list.iter().find(|c| c.id == "gnome-fav").unwrap().favorite);
+    assert!(list.iter().find(|c| c.id == "evo-fav").unwrap().favorite);
+
+    // Unstarring an Evolution-starred contact removes both favorite markers.
+    let unstarred = phone
+        .contact(ContactsCommand::Update {
+            id: "evo-fav".to_owned(),
+            name: "Evolution Star".to_owned(),
+            phones: vec![mobile("+1 555 0121")],
+            emails: Vec::new(),
+            note: None,
+            organization: None,
+            favorite: false,
+            is_me: false,
+        })
+        .await;
+    assert!(!unstarred.favorite);
+    assert!(!phone.stored("evo-fav").contains("X-EVOLUTION-STARRED"));
+    assert!(!phone.stored("evo-fav").contains("X-FOLKS-FAVOURITE"));
+
+    // Creating a contact with favorite + is_me writes X-FOLKS-FAVOURITE:true and X-CHARIOX-MY-CARD:true.
+    let first_me = phone
+        .contact(ContactsCommand::Create {
+            name: "Owner One".to_owned(),
+            phones: vec![mobile("+1 555 0122")],
+            emails: Vec::new(),
+            note: None,
+            organization: Some("Chariox".to_owned()),
+            favorite: true,
+            is_me: true,
+        })
+        .await;
+    assert!(first_me.favorite);
+    assert!(first_me.is_me);
+    assert!(phone
+        .stored(&first_me.id)
+        .contains("X-FOLKS-FAVOURITE:true\r\n"));
+    assert!(phone
+        .stored(&first_me.id)
+        .contains("X-CHARIOX-MY-CARD:true\r\n"));
+
+    // Creating a SECOND contact with is_me: true atomically clears X-CHARIOX-MY-CARD on the first.
+    let second_me = phone
+        .contact(ContactsCommand::Create {
+            name: "Owner Two".to_owned(),
+            phones: vec![mobile("+1 555 0123")],
+            emails: Vec::new(),
+            note: None,
+            organization: None,
+            favorite: false,
+            is_me: true,
+        })
+        .await;
+    assert!(second_me.is_me);
+    assert!(!phone.stored(&first_me.id).contains("X-CHARIOX-MY-CARD"));
+    assert!(phone
+        .stored(&second_me.id)
+        .contains("X-CHARIOX-MY-CARD:true\r\n"));
+
+    // Updating a third contact with is_me: true atomically clears second_me.
+    let third_me = phone
+        .contact(ContactsCommand::Update {
+            id: "gnome-fav".to_owned(),
+            name: "Gnome Star".to_owned(),
+            phones: vec![mobile("+1 555 0120")],
+            emails: Vec::new(),
+            note: None,
+            organization: None,
+            favorite: true,
+            is_me: true,
+        })
+        .await;
+    assert!(third_me.is_me);
+    assert!(!phone.stored(&second_me.id).contains("X-CHARIOX-MY-CARD"));
+    let (all, _) = phone.list(None, None).await;
+    let me_ids: Vec<&str> = all
+        .iter()
+        .filter(|c| c.is_me)
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(me_ids, ["gnome-fav"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iphone_icloud_and_android_vcard_preview_import_merge_and_undo() {
+    use crate::local::ContactImportAction;
+
+    let phone = phone().await;
+    // Tiny valid JPEG and PNG headers.
+    let jpeg_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS";
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    // Existing EDS contact with extra lines (ADR, BDAY, X-PHONE-RINGTONE) that must survive merge.
+    let existing_ana = card(&[
+        "VERSION:3.0",
+        "UID:pas-id-existing",
+        "FN:Ana García",
+        "N:García;Ana;;;",
+        "TEL;TYPE=CELL:+44 7700 900101",
+        "EMAIL;TYPE=HOME:ana@example.org",
+        "ADR;TYPE=HOME:;;Calle del Puerto 3;Cádiz;;11001;España",
+        "BDAY:1984-03-09",
+        "X-PHONE-RINGTONE:waves",
+    ]);
+    let existing_unchanged = card(&[
+        "VERSION:3.0",
+        "UID:pas-id-same",
+        "FN:Clara Diaz",
+        "TEL;TYPE=CELL:+44 7700 900103",
+        "EMAIL:clara@example.org",
+    ]);
+    phone.seed(&[existing_ana.clone(), existing_unchanged.clone()]);
+
+    // Real iPhone/iCloud 3.0 + Android 2.1 + vCard 4.0 + within-file duplicate + blank card.
+    let vcf = format!(
+        "\u{FEFF}BEGIN:VCARD\r\n\
+VERSION:3.0\r\n\
+PRODID:-//Apple Inc.//iPhone OS 18.0//EN\r\n\
+UID:icloud-ana-001\r\n\
+FN:Ana G.\r\n\
+item1.TEL;type=pref:07700 900101\r\n\
+item1.X-ABLabel:_$!<Mobile>!$_\r\n\
+item2.TEL:+44 20 7946 0102\r\n\
+item2.X-ABLabel:_$!<Work>!$_\r\n\
+item3.EMAIL;type=INTERNET:ANA@EXAMPLE.ORG\r\n\
+item3.X-ABLabel:_$!<Home>!$_\r\n\
+item4.EMAIL:ana@harbour.example\r\n\
+item4.X-ABLabel:_$!<Work>!$_\r\n\
+ORG:Harbour Ltd;Pilots\r\n\
+NOTE:from iCloud\r\n\
+X-FOLKS-FAVOURITE:true\r\n\
+PHOTO;ENCODING=b;TYPE=JPEG:{jpeg_b64}\r\n\
+END:VCARD\r\n\
+\r\n\
+BEGIN:VCARD\r\n\
+VERSION:2.1\r\n\
+N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:M=C3=BCller;J=C3=B6rg;;;\r\n\
+FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:J=C3=B6rg=\r\n\
+=20M=C3=BCller\r\n\
+TEL;CELL:+44 7700 900104\r\n\
+BDAY:1979-11-02\r\n\
+PHOTO;ENCODING=BASE64;JPEG:\r\n\
+/9j/4AAQSkZJRgABAQAAAQABAAD/\r\n\
+2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS\r\n\
+\r\n\
+END:VCARD\r\n\
+BEGIN:VCARD\r\n\
+VERSION:4.0\r\n\
+FN:Jörg Müller\r\n\
+TEL;TYPE=cell,voice;VALUE=uri:tel:07700 900104\r\n\
+EMAIL;TYPE=work:joerg@werkstatt.example\r\n\
+END:VCARD\r\n\
+BEGIN:VCARD\r\n\
+VERSION:4.0\r\n\
+FN:Elena Vance\r\n\
+TEL;TYPE=cell,voice;VALUE=uri:tel:+1-555-0100\r\n\
+PHOTO:data:image/png;base64,{png_b64}\r\n\
+END:VCARD\r\n\
+BEGIN:VCARD\r\n\
+VERSION:3.0\r\n\
+FN:Clara Diaz\r\n\
+TEL;TYPE=CELL:+44 7700 900103\r\n\
+EMAIL:clara@example.org\r\n\
+END:VCARD\r\n\
+BEGIN:VCARD\r\n\
+VERSION:3.0\r\n\
+NOTE:empty contact should be skipped\r\n\
+END:VCARD\r\n"
+    );
+
+    // 1. Dry-run preview mutates nothing and reports accurate counts and merge targets.
+    let calls_before = phone.calls().len();
+    let preview = phone
+        .contacts(ContactsCommand::PreviewImport {
+            vcard_text: Some(vcf.clone()),
+            path: None,
+        })
+        .await
+        .unwrap();
+    let ContactsResult::ImportPreview {
+        total_in_file,
+        new_count,
+        merge_count,
+        unchanged_count,
+        skipped_count,
+        items,
+    } = preview
+    else {
+        panic!("expected ImportPreview");
+    };
+    assert_eq!(total_in_file, 6);
+    assert_eq!(new_count, 2); // Jörg + Elena
+    assert_eq!(merge_count, 2); // Ana (existing) + second Jörg (within-file dedupe)
+    assert_eq!(unchanged_count, 1); // Clara
+    assert_eq!(skipped_count, 1); // blank note-only card
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[0].action, ContactImportAction::Merge);
+    assert_eq!(items[0].existing_id.as_deref(), Some("pas-id-existing"));
+    assert_eq!(items[0].existing_name.as_deref(), Some("Ana García"));
+    assert!(items[0].has_photo);
+    assert_eq!(items[1].action, ContactImportAction::Create);
+    assert_eq!(items[1].name, "Jörg Müller");
+    assert!(items[1].has_photo);
+    assert_eq!(items[2].action, ContactImportAction::Merge);
+    assert_eq!(items[2].existing_id, None);
+    assert_eq!(items[2].existing_name.as_deref(), Some("Jörg Müller"));
+    assert_eq!(items[3].action, ContactImportAction::Create);
+    assert_eq!(items[3].name, "Elena Vance");
+    assert!(items[3].has_photo);
+    assert_eq!(items[4].action, ContactImportAction::Unchanged);
+    assert_eq!(items[4].existing_id.as_deref(), Some("pas-id-same"));
+    // Zero mutations during preview!
+    assert_eq!(phone.stored("pas-id-existing"), existing_ana);
+    assert_eq!(phone.world.get().cards.len(), 2);
+    assert!(phone.calls()[calls_before..]
+        .iter()
+        .all(|c| !c.starts_with("Create") && !c.starts_with("Modify") && !c.starts_with("Remove")));
+
+    // 2. Real import via inline text notifies live contacts watchers and merges cleanly.
+    let mut watch = phone.services.follow(Followed::Area(DeviceArea::Contacts));
+    for _ in 0..200 {
+        if phone.calls().iter().any(|c| c == "View.Start") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(heard(&mut watch).await);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let imported = phone
+        .contacts(ContactsCommand::ImportVcard {
+            vcard_text: Some(vcf),
+            path: None,
+        })
+        .await
+        .unwrap();
+    let ContactsResult::Imported {
+        batch_id,
+        total_in_file,
+        created,
+        merged,
+        unchanged,
+        skipped,
+    } = imported
+    else {
+        panic!("expected Imported");
+    };
+    assert!(batch_id.starts_with("imp-"));
+    assert_eq!(total_in_file, 6);
+    assert_eq!(created, 2);
+    assert_eq!(merged, 2);
+    assert_eq!(unchanged, 1);
+    assert_eq!(skipped, 1);
+    assert!(heard(&mut watch).await);
+
+    // Existing Ana kept her name & extra lines, filled org/note/photo/favorite, and appended new phone/email.
+    let ana = phone
+        .contact(ContactsCommand::Get {
+            id: "pas-id-existing".to_owned(),
+        })
+        .await;
+    assert_eq!(ana.name, "Ana García");
+    assert_eq!(ana.organization.as_deref(), Some("Harbour Ltd"));
+    assert_eq!(ana.note.as_deref(), Some("from iCloud"));
+    assert!(ana.favorite);
+    assert_eq!(
+        ana.photo_data_url.as_deref(),
+        Some(format!("data:image/jpeg;base64,{jpeg_b64}").as_str())
+    );
+    assert_eq!(
+        ana.phones,
+        vec![
+            mobile("+44 7700 900101"),
+            phone_number("+44 20 7946 0102", Some(ContactPhoneLabel::Work)),
+        ]
+    );
+    assert_eq!(
+        ana.emails,
+        vec![
+            email("ana@example.org", Some(ContactEmailLabel::Home)),
+            email("ana@harbour.example", Some(ContactEmailLabel::Work)),
+        ]
+    );
+    let ana_raw = phone.stored("pas-id-existing");
+    assert!(ana_raw.contains("ADR;TYPE=HOME:;;Calle del Puerto 3"));
+    assert!(ana_raw.contains("BDAY:1984-03-09"));
+    assert!(ana_raw.contains("X-PHONE-RINGTONE:waves"));
+    assert!(ana_raw.contains("PHOTO;ENCODING=b;TYPE=JPEG:"));
+
+    // Within-file duplicate Jörg merged into ONE EDS contact with both photo and work email and BDAY.
+    let (all, total) = phone.list(None, None).await;
+    assert_eq!(total, 4);
+    let joerg_summary = all.iter().find(|c| c.name == "Jörg Müller").unwrap();
+    assert_eq!(joerg_summary.phones, vec![mobile("+44 7700 900104")]);
+    assert_eq!(
+        joerg_summary.emails,
+        vec![email(
+            "joerg@werkstatt.example",
+            Some(ContactEmailLabel::Work)
+        )]
+    );
+    assert_eq!(
+        joerg_summary.photo_data_url.as_deref(),
+        Some(format!("data:image/jpeg;base64,{jpeg_b64}").as_str())
+    );
+    assert!(phone.stored(&joerg_summary.id).contains("BDAY:1979-11-02"));
+
+    let elena_summary = all.iter().find(|c| c.name == "Elena Vance").unwrap();
+    assert_eq!(elena_summary.phones, vec![mobile("+1-555-0100")]);
+    assert_eq!(
+        elena_summary.photo_data_url.as_deref(),
+        Some(format!("data:image/png;base64,{png_b64}").as_str())
+    );
+    assert!(phone
+        .stored(&elena_summary.id)
+        .contains("PHOTO;ENCODING=b;TYPE=PNG:"));
+
+    // 3. Undo removes both created contacts and restores Ana byte-for-byte!
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let undone = phone
+        .contacts(ContactsCommand::UndoImport {
+            batch_id: batch_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        undone,
+        ContactsResult::ImportUndone {
+            batch_id: batch_id.clone(),
+            removed: 2,
+            restored: 1,
+        }
+    );
+    assert!(heard(&mut watch).await);
+    assert_eq!(phone.world.get().cards.len(), 2);
+    assert_eq!(phone.stored("pas-id-existing"), existing_ana);
+    assert_eq!(phone.stored("pas-id-same"), existing_unchanged);
+
+    // 4. Double undo is refused with contacts_not_found.
+    let double_undo = phone
+        .contacts(ContactsCommand::UndoImport { batch_id })
+        .await
+        .unwrap_err();
+    assert_eq!(code(double_undo).0, "contacts_not_found");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_via_path_and_export_round_trip_yields_unchanged() {
+    let phone = phone().await;
+
+    // Reject neither or both sources.
+    let neither = phone
+        .contacts(ContactsCommand::PreviewImport {
+            vcard_text: None,
+            path: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(code(neither).0, "contacts_invalid");
+
+    let both = phone
+        .contacts(ContactsCommand::ImportVcard {
+            vcard_text: Some("BEGIN:VCARD\r\nFN:A\r\nEND:VCARD".to_owned()),
+            path: Some("/tmp/does-not-matter.vcf".to_owned()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(code(both).0, "contacts_invalid");
+
+    // Reject missing path.
+    let missing = phone
+        .contacts(ContactsCommand::ImportVcard {
+            vcard_text: None,
+            path: Some(
+                phone
+                    ._temp
+                    .path()
+                    .join("missing.vcf")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(code(missing).0, "contacts_invalid");
+
+    // Write a Latin-1 legacy vCard 2.1 file to disk and import via `path`.
+    let vcf_path = phone._temp.path().join("legacy-latin1.vcf");
+    let mut raw_bytes = Vec::new();
+    raw_bytes.extend_from_slice(b"BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Ren");
+    raw_bytes.push(0xE9); // Latin-1 'é'
+    raw_bytes.extend_from_slice(
+        b" Dupont\r\nTEL;CELL:+44 7700 900105\r\nEMAIL:rene@example.fr\r\nEND:VCARD\r\n",
+    );
+    std::fs::write(&vcf_path, &raw_bytes).unwrap();
+
+    let imported = phone
+        .contacts(ContactsCommand::ImportVcard {
+            vcard_text: None,
+            path: Some(vcf_path.to_string_lossy().into_owned()),
+        })
+        .await
+        .unwrap();
+    let ContactsResult::Imported { created, .. } = imported else {
+        panic!("expected Imported");
+    };
+    assert_eq!(created, 1);
+
+    let extra = phone
+        .contact(ContactsCommand::Create {
+            name: "Name Only".to_owned(),
+            phones: Vec::new(),
+            emails: Vec::new(),
+            note: Some("no phone or email".to_owned()),
+            organization: None,
+            favorite: true,
+            is_me: false,
+        })
+        .await;
+
+    // Export all contacts.
+    let exported_all = phone
+        .contacts(ContactsCommand::ExportVcard { ids: None })
+        .await
+        .unwrap();
+    let ContactsResult::Exported { vcard_text, count } = exported_all else {
+        panic!("expected Exported");
+    };
+    assert_eq!(count, 2);
+    assert!(vcard_text.contains("FN:René Dupont"));
+    assert!(vcard_text.contains("FN:Name Only"));
+
+    // Export subset by ID.
+    let exported_one = phone
+        .contacts(ContactsCommand::ExportVcard {
+            ids: Some(vec![extra.id.clone()]),
+        })
+        .await
+        .unwrap();
+    let ContactsResult::Exported {
+        vcard_text: one_text,
+        count: one_count,
+    } = exported_one
+    else {
+        panic!("expected Exported");
+    };
+    assert_eq!(one_count, 1);
+    assert!(one_text.contains("FN:Name Only"));
+    assert!(!one_text.contains("René"));
+
+    // Re-importing the exported full .vcf yields 100% unchanged and 0 mutations!
+    let reimport_preview = phone
+        .contacts(ContactsCommand::PreviewImport {
+            vcard_text: Some(vcard_text),
+            path: None,
+        })
+        .await
+        .unwrap();
+    let ContactsResult::ImportPreview {
+        total_in_file,
+        new_count,
+        merge_count,
+        unchanged_count,
+        skipped_count,
+        ..
+    } = reimport_preview
+    else {
+        panic!("expected ImportPreview");
+    };
+    assert_eq!(total_in_file, 2);
+    assert_eq!(new_count, 0);
+    assert_eq!(merge_count, 0);
+    assert_eq!(unchanged_count, 2);
+    assert_eq!(skipped_count, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn international_non_uri_email_and_non_ascii_photo_do_not_panic() {
+    let phone = phone().await;
+    // Byte 7 lands inside the third CJK character of "王小明@example.org", and byte 5 lands
+    // inside the second CJK character of "照片.jpg". Neither may panic when checking URI prefixes.
+    let created = phone
+        .contact(ContactsCommand::Create {
+            name: "王小明".to_owned(),
+            phones: vec![ContactPhone {
+                number: "+1 555 0108".to_owned(),
+                label: Some(ContactPhoneLabel::Mobile),
+            }],
+            emails: vec![ContactEmail {
+                address: "王小明@example.org".to_owned(),
+                label: Some(ContactEmailLabel::Home),
+            }],
+            note: None,
+            organization: None,
+            favorite: false,
+            is_me: false,
+        })
+        .await;
+    assert_eq!(
+        created.emails,
+        [email("王小明@example.org", Some(ContactEmailLabel::Home))]
+    );
+
+    let read = phone
+        .contact(ContactsCommand::Get {
+            id: created.id.clone(),
+        })
+        .await;
+    assert_eq!(read.emails, created.emails);
+
+    let (listed, total) = phone.list(None, None).await;
+    assert_eq!(total, 1);
+    assert_eq!(listed[0].emails, created.emails);
+
+    // Import preview & import with non-URI international email + unsupported non-ASCII PHOTO value.
+    let vcf = concat!(
+        "BEGIN:VCARD\r\n",
+        "VERSION:3.0\r\n",
+        "FN:陈晓华\r\n",
+        "EMAIL;TYPE=WORK:陈晓华@example.org\r\n",
+        "PHOTO:照片.jpg\r\n",
+        "END:VCARD\r\n",
+    );
+    let preview = phone
+        .contacts(ContactsCommand::PreviewImport {
+            vcard_text: Some(vcf.to_owned()),
+            path: None,
+        })
+        .await
+        .unwrap();
+    let ContactsResult::ImportPreview {
+        total_in_file,
+        new_count,
+        items,
+        ..
+    } = preview
+    else {
+        panic!("expected ImportPreview");
+    };
+    assert_eq!(total_in_file, 1);
+    assert_eq!(new_count, 1);
+    assert_eq!(
+        items[0].emails,
+        [email("陈晓华@example.org", Some(ContactEmailLabel::Work))]
+    );
+    assert!(!items[0].has_photo);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_import_preserves_batch_on_refusal_and_succeeds_on_retry() {
+    let phone = phone().await;
+    let existing = phone
+        .contact(ContactsCommand::Create {
+            name: "Ana García".to_owned(),
+            phones: vec![ContactPhone {
+                number: "+1 555 0110".to_owned(),
+                label: Some(ContactPhoneLabel::Mobile),
+            }],
+            emails: Vec::new(),
+            note: Some("original note".to_owned()),
+            organization: None,
+            favorite: false,
+            is_me: false,
+        })
+        .await;
+
+    let vcf = concat!(
+        "BEGIN:VCARD\r\n",
+        "VERSION:3.0\r\n",
+        "FN:Ana García\r\n",
+        "TEL;TYPE=CELL:+1 555 0110\r\n",
+        "EMAIL;TYPE=WORK:ana.merged@example.org\r\n",
+        "END:VCARD\r\n",
+        "BEGIN:VCARD\r\n",
+        "VERSION:3.0\r\n",
+        "FN:New Friend\r\n",
+        "TEL;TYPE=CELL:+1 555 0111\r\n",
+        "END:VCARD\r\n",
+    );
+    let imported = phone
+        .contacts(ContactsCommand::ImportVcard {
+            vcard_text: Some(vcf.to_owned()),
+            path: None,
+        })
+        .await
+        .unwrap();
+    let ContactsResult::Imported {
+        batch_id,
+        created,
+        merged,
+        ..
+    } = imported
+    else {
+        panic!("expected Imported");
+    };
+    assert_eq!(created, 1);
+    assert_eq!(merged, 1);
+
+    // Refuse changes during the first Undo attempt; the batch must stay recoverable.
+    phone.world.get().refuses_changes = true;
+    let failed = phone
+        .contacts(ContactsCommand::UndoImport {
+            batch_id: batch_id.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_ne!(code(failed).0, "contacts_not_found");
+
+    // Clear the refusal and retry the same batch_id: both removal and prior-vCard restore succeed.
+    phone.world.get().refuses_changes = false;
+    let undone = phone
+        .contacts(ContactsCommand::UndoImport {
+            batch_id: batch_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        undone,
+        ContactsResult::ImportUndone {
+            batch_id: batch_id.clone(),
+            removed: 1,
+            restored: 1,
+        }
+    );
+
+    let (listed, total) = phone.list(None, None).await;
+    assert_eq!(total, 1);
+    assert_eq!(listed[0].id, existing.id);
+    let restored_contact = phone
+        .contact(ContactsCommand::Get {
+            id: existing.id.clone(),
+        })
+        .await;
+    assert!(restored_contact.emails.is_empty());
+    assert_eq!(restored_contact.note.as_deref(), Some("original note"));
+
+    // Only after the successful undo is the batch consumed.
+    let second = phone
+        .contacts(ContactsCommand::UndoImport { batch_id })
+        .await
+        .unwrap_err();
+    assert_eq!(code(second).0, "contacts_not_found");
 }

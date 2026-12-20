@@ -142,5 +142,8 @@ export function formatWorkflowRunSummary(workflowRun: WorkflowRun): string {
   const failureSummary = (workflowRun.failure_events?.length ?? 0) > 0
     ? `, failures ${workflowRun.failure_events?.length ?? 0}`
     : ""
-  return `${workflowRun.id} [${String(workflowRun.status).toLowerCase()}${failureSummary}]${workflowRun.created_before_ownership_tracking ? " · Created before ownership tracking · read-only" : ""}`
+  const catalogSummary = workflowRun.registry_source
+    ? ` catalog=${workflowRun.registry_source.entry_name}@${workflowRun.registry_source.version.slice(0, 12)}`
+    : ""
+  return `${workflowRun.id} [${String(workflowRun.status).toLowerCase()}${failureSummary}]${catalogSummary}${workflowRun.created_before_ownership_tracking ? " · Created before ownership tracking · read-only" : ""}`
 }

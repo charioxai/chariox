@@ -1,10 +1,12 @@
 //! MD-2: kernel authority for Chromium running directly on the host.
 use super::browser_controller_process::{
     BrowserCancellation, BrowserControllerProcessBackend, BrowserControllerProcessStdioBackend,
-    RetireLane,
+    RetireLane, ShutdownHandle,
 };
 pub(crate) use super::kernel_browser_actors::KernelBrowserDocumentBinding;
-use super::kernel_browser_actors::{HandoffTabReservation, KernelBrowserActors};
+use super::kernel_browser_actors::{
+    filter_tabs, HandoffTabReservation, KernelBrowserActors, TabOwnerFilter, DESKTOP_VIEWER_LEASE,
+};
 use crate::session::{
     EnvironmentActionTerminal, EnvironmentActor, EnvironmentActorKind, TakeoverOutcome,
 };
@@ -15,8 +17,13 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Row 1392: strict wall-clock budget for stopping browser hosts during kernel restart / shutdown.
+const KERNEL_BROWSER_SHUTDOWN_BUDGET: Duration = Duration::from_secs(4);
+/// Bounded grace period to drain in-flight App presence gates before forcing browser teardown.
+const KERNEL_BROWSER_GATE_DRAIN_CAP: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub(crate) struct KernelBrowserHost {
@@ -29,10 +36,15 @@ pub(crate) struct KernelBrowserHost {
     terminal_leases: terminal_lease::TerminalLeases,
     person_inputs: Arc<person_input::PersonInputs>,
 }
+/// Stop an idle kernel browser (node controller + Chromium) after this long with 0 open tabs
+/// and no active browser/desktop viewer.
+pub(crate) const IDLE_BROWSER_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 struct HostState {
     browsers: BTreeMap<String, Arc<Mutex<BrowserControllerProcessStdioBackend>>>,
     retire_lanes: BTreeMap<String, RetireLane>,
+    shutdown_handles: BTreeMap<String, ShutdownHandle>,
     stopped: bool,
     /// Row 61: profile purges in progress. No controller is admitted until they finish.
     purges: usize,
@@ -48,8 +60,93 @@ struct HostState {
     actors: BTreeMap<String, Arc<Mutex<KernelBrowserActors>>>,
     loaded: BTreeSet<(String, String, KernelBrowserCapability)>,
     download_sessions: BTreeMap<String, BTreeSet<String>>,
+    /// Last non-passive activity per user browser, used to reap idle 0-tab controllers.
+    last_activity: BTreeMap<String, std::time::Instant>,
+    /// Active browser/mirror display subscriptions per user: subscription_id -> (actor_id, expiry).
+    display_subscriptions: BTreeMap<String, BTreeMap<String, (String, std::time::Instant)>>,
+    idle_reap_in_flight: bool,
 }
 impl HostState {
+    fn touch_activity(&mut self, user: &str, now: std::time::Instant) {
+        self.last_activity.insert(user.into(), now);
+    }
+
+    fn record_display_subscription(
+        &mut self,
+        user: &str,
+        subscription_id: &str,
+        actor_id: &str,
+        now: std::time::Instant,
+    ) {
+        let subscriptions = self.display_subscriptions.entry(user.into()).or_default();
+        subscriptions.retain(|_, (_, expiry)| *expiry > now);
+        subscriptions.insert(
+            subscription_id.into(),
+            (actor_id.into(), now + DESKTOP_VIEWER_LEASE),
+        );
+    }
+
+    fn renew_display_subscription(
+        &mut self,
+        user: &str,
+        subscription_id: &str,
+        now: std::time::Instant,
+    ) {
+        if let Some(subscriptions) = self.display_subscriptions.get_mut(user) {
+            if let Some((_, expiry)) = subscriptions.get_mut(subscription_id) {
+                *expiry = now + DESKTOP_VIEWER_LEASE;
+            }
+        }
+    }
+
+    fn touch_active_display_leases(
+        &mut self,
+        user: &str,
+        subscriptions: &[String],
+        now: std::time::Instant,
+    ) {
+        self.touch_activity(user, now);
+        let entry = self.display_subscriptions.entry(user.into()).or_default();
+        for subscription_id in subscriptions {
+            match entry.get_mut(subscription_id) {
+                Some((_, expiry)) => *expiry = now + DESKTOP_VIEWER_LEASE,
+                None => {
+                    entry.insert(
+                        subscription_id.clone(),
+                        (String::new(), now + DESKTOP_VIEWER_LEASE),
+                    );
+                }
+            }
+        }
+    }
+
+    fn remove_display_subscription(&mut self, user: &str, subscription_id: &str) {
+        if let Some(subscriptions) = self.display_subscriptions.get_mut(user) {
+            subscriptions.remove(subscription_id);
+            if subscriptions.is_empty() {
+                self.display_subscriptions.remove(user);
+            }
+        }
+    }
+
+    fn has_active_display_subscription(&mut self, user: &str, now: std::time::Instant) -> bool {
+        let Some(subscriptions) = self.display_subscriptions.get_mut(user) else {
+            return false;
+        };
+        subscriptions.retain(|_, (_, expiry)| *expiry > now);
+        if subscriptions.is_empty() {
+            self.display_subscriptions.remove(user);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn clear_idle_tracking(&mut self, user: &str) {
+        self.last_activity.remove(user);
+        self.display_subscriptions.remove(user);
+    }
+
     fn check_open(&self) -> Result<(), String> {
         if self.stopped {
             return Err("MD integration: browser host is shut down".into());
@@ -202,16 +299,26 @@ impl KernelBrowserHost {
                 .get(session)
                 .into_iter()
                 .flatten()
-                .filter_map(|user| state.browsers.get(user).cloned())
+                .filter_map(|user| {
+                    state
+                        .browsers
+                        .get(user)
+                        .cloned()
+                        .map(|backend| (user.clone(), backend))
+                })
                 .collect()
         };
-        for backend in backends {
+        for (user, backend) in backends {
             let mut backend = backend
                 .lock()
                 .map_err(|_| "browser backend lock poisoned")?;
             if !backend.host_is_live()? {
                 // The controller retires its stopped predecessor's artifacts without launching Chrome.
                 backend.start()?;
+                self.inner
+                    .lock()
+                    .map_err(|_| "browser host lock poisoned")?
+                    .touch_activity(&user, std::time::Instant::now());
             }
             backend
                 .host_request_classified(
@@ -347,6 +454,9 @@ impl KernelBrowserHost {
                 .retire_lanes
                 .insert(user.into(), backend.retire_lane());
             state
+                .shutdown_handles
+                .insert(user.into(), backend.shutdown_handle());
+            state
                 .browsers
                 .insert(user.into(), Arc::new(Mutex::new(backend)));
         }
@@ -359,16 +469,29 @@ impl KernelBrowserHost {
         script: &std::path::Path,
         root: &std::path::Path,
     ) {
+        self.install_fixture_backend_with_timeout(user, script, root, Duration::from_secs(2));
+    }
+    #[cfg(test)]
+    pub(crate) fn install_fixture_backend_with_timeout(
+        &self,
+        user: &str,
+        script: &std::path::Path,
+        root: &std::path::Path,
+        timeout: Duration,
+    ) {
         let backend = BrowserControllerProcessStdioBackend::new(
             "/bin/sh",
             vec![script.display().to_string(), root.display().to_string()],
-            Duration::from_secs(2),
+            timeout,
         )
         .for_host();
         let mut state = self.inner.lock().unwrap();
         state
             .retire_lanes
             .insert(user.into(), backend.retire_lane());
+        state
+            .shutdown_handles
+            .insert(user.into(), backend.shutdown_handle());
         state
             .browsers
             .insert(user.into(), Arc::new(Mutex::new(backend)));
@@ -564,18 +687,20 @@ impl KernelBrowserHost {
             result.map_err(crate::error::HostFailure::Other)?;
             self.check_admission(admission)?;
             if restart {
-                self.inner
+                let mut state = self
+                    .inner
                     .lock()
-                    .map_err(|_| "MD-2: browser host lock poisoned")?
-                    .stopped_by_request
-                    .remove(user);
+                    .map_err(|_| "MD-2: browser host lock poisoned")?;
+                state.stopped_by_request.remove(user);
+                state.clear_idle_tracking(user);
                 params["op"] = "start".into();
             } else {
-                self.inner
+                let mut state = self
+                    .inner
                     .lock()
-                    .map_err(|_| "MD-2: browser host lock poisoned")?
-                    .stopped_by_request
-                    .insert(user.into());
+                    .map_err(|_| "MD-2: browser host lock poisoned")?;
+                state.stopped_by_request.insert(user.into());
+                state.clear_idle_tracking(user);
                 return Ok(serde_json::json!({ "state": "stopped", "tabs": [] }));
             }
         }
@@ -626,6 +751,9 @@ impl KernelBrowserHost {
                             | "mirror_subscribe"
                             | "mirror_next"
                             | "mirror_close"
+                            | "audio_subscribe"
+                            | "audio_next"
+                            | "audio_unsubscribe"
                     )
                 );
             let agent_read = read
@@ -660,11 +788,12 @@ impl KernelBrowserHost {
             self.check_admission(admission)?;
             backend.start().map_err(crate::error::HostFailure::Other)?;
             self.check_admission(admission)?;
-            self.inner
+            let mut state = self
+                .inner
                 .lock()
-                .map_err(|_| "MD-2: browser host lock poisoned")?
-                .stopped_by_request
-                .remove(user);
+                .map_err(|_| "MD-2: browser host lock poisoned")?;
+            state.stopped_by_request.remove(user);
+            state.touch_activity(user, std::time::Instant::now());
         }
         // Host-side intent only: the controller never sees it.
         if let Some(request) = params.as_object_mut() {
@@ -701,8 +830,8 @@ impl KernelBrowserHost {
             let subscription = params["display_subscription_id"]
                 .as_str()
                 .or_else(|| params["subscription_id"].as_str());
+            let now = std::time::Instant::now();
             if let Some(subscription) = subscription {
-                let now = std::time::Instant::now();
                 let mut model = model.lock().map_err(|_| "MD-3: actor lock poisoned")?;
                 match params["op"].as_str() {
                     Some("unsubscribe") => model.end_desktop_viewer(subscription, now),
@@ -711,7 +840,38 @@ impl KernelBrowserHost {
                     }
                     _ => {}
                 }
+                drop(model);
+                let mut state = self
+                    .inner
+                    .lock()
+                    .map_err(|_| "MD-2: browser host lock poisoned")?;
+                match params["op"].as_str() {
+                    Some("unsubscribe" | "mirror_close") => {
+                        state.remove_display_subscription(user, subscription);
+                    }
+                    Some(
+                        "screenshot" | "display_attach" | "mirror_next" | "display_park"
+                        | "display_suspend",
+                    ) => {
+                        state.renew_display_subscription(user, subscription, now);
+                        state.touch_activity(user, now);
+                    }
+                    _ => {}
+                }
+            } else if !matches!(
+                params["op"].as_str(),
+                Some("state" | "unsubscribe" | "mirror_close" | "stop")
+            ) {
+                self.inner
+                    .lock()
+                    .map_err(|_| "MD-2: browser host lock poisoned")?
+                    .touch_activity(user, now);
             }
+        } else {
+            self.inner
+                .lock()
+                .map_err(|_| "MD-2: browser host lock poisoned")?
+                .touch_activity(user, std::time::Instant::now());
         }
         let mut native_chrome_input = false;
         if method == "host.browser" && params["op"] == "input" && params["binding_id"].is_string() {
@@ -864,6 +1024,18 @@ impl KernelBrowserHost {
                         reused_tab = Some(tab_id);
                     }
                 }
+                // Row 1373: an Assistant navigating a person-scope tab brings it to front too,
+                // without pulling another Room's background tab into the person's view.
+                if method == "host.browser"
+                    && params["_person_tab"] == true
+                    && params["op"] == "navigate"
+                    && params["_bring_to_front"] != true
+                    && params["tab_id"]
+                        .as_str()
+                        .is_some_and(|tab| ledger.tab_owner_room(tab).is_none())
+                {
+                    params["_bring_to_front"] = true.into();
+                }
                 if native_chrome_input {
                     ledger.refresh_chrome_input_document(&mut params)?;
                 }
@@ -926,7 +1098,11 @@ impl KernelBrowserHost {
         let state = method == "host.browser" && params["op"] == "state";
         // MP-08/MP-10: an implicit/zero-wait credit can still wait for a
         // reset snapshot or CDP. It must leave the same input lane free.
-        let mirror_credit = method == "host.browser" && params["op"] == "mirror_next";
+        let mirror_credit = method == "host.browser"
+            && matches!(
+                params["op"].as_str(),
+                Some("mirror_next" | "audio_subscribe" | "audio_next" | "audio_unsubscribe")
+            );
         // MP-08/MP-10/MP-11: native admission may wait for its first frame.
         // Keep the same response/cancellation identity while input resolves
         // its live target through this controller. Lease/policy checks remain
@@ -1028,6 +1204,7 @@ impl KernelBrowserHost {
                 state.remove("_observation");
             }
         }
+        let mut recorded_subscription: Option<(Option<String>, String, String)> = None;
         if let Ok(payload) = &mut result {
             let mut ledger = model.lock().map_err(|_| "MD-3: actor lock poisoned")?;
             if admission.is_some_and(|a| a.revoked_in_actor_lock()) {
@@ -1056,15 +1233,33 @@ impl KernelBrowserHost {
             }
             if request_params["op"] == "open" {
                 if let Some(tab) = payload["tab_id"].as_str() {
-                    ledger.opened_tab(browser_actor(admission, &request_params), tab);
+                    let owner_room = if request_params["_person_tab"] == true {
+                        None
+                    } else {
+                        request_params["_download_session"].as_str()
+                    };
+                    ledger.opened_tab_in_room(
+                        browser_actor(admission, &request_params),
+                        tab,
+                        owner_room,
+                    );
                 }
             }
             if let Some(tab_id) = &reused_tab {
+                if request_params["_person_tab"] == true {
+                    ledger.opened_tab_in_room(
+                        browser_actor(admission, &request_params),
+                        tab_id,
+                        None,
+                    );
+                }
                 if let Some(object) = payload.as_object_mut() {
                     object.insert("tab_id".into(), tab_id.clone().into());
                 }
             }
             ledger.project_tabs(payload);
+            let owner_filter = TabOwnerFilter::from_param(&request_params["_owner_scope"]);
+            filter_tabs(payload, &owner_filter);
             // The same lock hold as the projection: the digest and the `taken_over` marks are one snapshot.
             if request_params["state_wait"] == true {
                 payload["_control"] = ledger.person_control().into();
@@ -1072,13 +1267,42 @@ impl KernelBrowserHost {
             if method == "host.browser"
                 && matches!(
                     request_params["op"].as_str(),
-                    Some("mirror_subscribe" | "display_subscribe")
+                    Some("mirror_subscribe" | "display_subscribe" | "display_resume")
                 )
-                && request_params["target"]["kind"] != "browser_window"
             {
                 let viewer = browser_actor(admission, &request_params);
-                ledger.viewer_shows_tab(&viewer.actor_id);
+                if matches!(
+                    request_params["op"].as_str(),
+                    Some("mirror_subscribe" | "display_subscribe")
+                ) && request_params["target"]["kind"] != "browser_window"
+                {
+                    ledger.viewer_shows_tab(&viewer.actor_id);
+                }
+                if let Some(subscription_id) = payload["subscription_id"].as_str() {
+                    let replaced = (request_params["op"] == "display_resume")
+                        .then(|| {
+                            request_params["subscription_id"]
+                                .as_str()
+                                .or_else(|| request_params["display_subscription_id"].as_str())
+                                .map(str::to_owned)
+                        })
+                        .flatten();
+                    recorded_subscription =
+                        Some((replaced, subscription_id.to_owned(), viewer.actor_id));
+                }
             }
+        }
+        if let Some((replaced, subscription_id, actor_id)) = recorded_subscription {
+            let now = std::time::Instant::now();
+            let mut state = self
+                .inner
+                .lock()
+                .map_err(|_| "MD-2: browser host lock poisoned")?;
+            if let Some(old) = replaced {
+                state.remove_display_subscription(user, &old);
+            }
+            state.record_display_subscription(user, &subscription_id, &actor_id, now);
+            state.touch_activity(user, now);
         }
         self.check_admission(admission)?;
         result
@@ -1199,6 +1423,93 @@ impl KernelBrowserHost {
                 .map_err(|error| error.to_string())
         })?;
         Ok(reply["signal"].as_u64())
+    }
+    /// Row 1347: subscribe a remote viewer to a tab's Opus audio stream without implicitly starting a stopped browser.
+    pub(crate) fn audio_subscribe(
+        &self,
+        user: &str,
+        tab_id: &str,
+        generation: u64,
+    ) -> Result<Value, String> {
+        let browser = self.backend(user)?;
+        let params = serde_json::json!({
+            "op": "audio_subscribe",
+            "tab_id": tab_id,
+            "generation": generation,
+        });
+        let signal = Arc::new(BrowserCancellation::default());
+        let pending = {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if !backend.host_is_live()? {
+                return Err(
+                    "MP-11: browser_unavailable: user browser controller is stopped or unavailable"
+                        .into(),
+                );
+            }
+            backend.begin_cancellable_mutation("host.browser", &params, &signal)?
+        };
+        pending.wait(&signal).and_then(|response| {
+            response
+                .into_host_result("host.browser")
+                .map_err(|error| error.to_string())
+        })
+    }
+    /// Row 1347: wait for the next batch of encoded Opus audio frames for `subscription_id` without holding
+    /// the controller mutex or Vault protection barrier.
+    pub(crate) fn audio_next(
+        &self,
+        user: &str,
+        subscription_id: &str,
+        wait_ms: u32,
+        cancellation: &Arc<BrowserCancellation>,
+    ) -> Result<Option<Value>, String> {
+        let browser = self.backend(user)?;
+        let params = serde_json::json!({
+            "op": "audio_next",
+            "subscription_id": subscription_id,
+            "wait_ms": wait_ms,
+        });
+        let pending = {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if !backend.host_is_live()? {
+                return Ok(None);
+            }
+            backend.begin_cancellable_mutation("host.browser", &params, cancellation)?
+        };
+        let reply = pending.wait(cancellation).and_then(|response| {
+            response
+                .into_host_result("host.browser")
+                .map_err(|error| error.to_string())
+        })?;
+        Ok(Some(reply))
+    }
+    /// Row 1347: release a remote viewer's audio subscription on the browser host.
+    pub(crate) fn audio_unsubscribe(
+        &self,
+        user: &str,
+        subscription_id: &str,
+    ) -> Result<(), String> {
+        let browser = self.backend(user)?;
+        let params = serde_json::json!({
+            "op": "audio_unsubscribe",
+            "subscription_id": subscription_id,
+        });
+        let signal = Arc::new(BrowserCancellation::default());
+        let pending = {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if !backend.host_is_live()? {
+                return Ok(());
+            }
+            backend.begin_cancellable_mutation("host.browser", &params, &signal)?
+        };
+        let _ = pending.wait(&signal);
+        Ok(())
     }
     pub(crate) fn downloads_wait(
         &self,
@@ -1325,6 +1636,176 @@ impl KernelBrowserHost {
     pub(crate) fn reclaim_idle_takeovers(&self) -> bool {
         self.reclaim_idle_takeovers_at(std::time::Instant::now())
     }
+    /// Non-blocking maintenance trigger: schedules an off-reactor idle browser reap only when
+    /// at least one live user browser has exceeded `IDLE_BROWSER_TIMEOUT` with 0 open tabs, no
+    /// desktop surface, and no active viewers.
+    /// Refreshes activity and display-subscription expiry for an active L3 direct-frame stream or
+    /// its lease handover so idle reaping never loops or stops a live viewed browser.
+    pub(crate) fn touch_display_subscription(&self, user: &str, subscription_id: &str) {
+        let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        state.touch_active_display_leases(
+            user,
+            &[subscription_id.to_string()],
+            std::time::Instant::now(),
+        );
+    }
+
+    pub(crate) fn schedule_idle_browser_reap(&self) {
+        let now = std::time::Instant::now();
+        let candidates = {
+            let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if state.stopped || state.purges > 0 || state.idle_reap_in_flight {
+                return;
+            }
+            let users = state.browsers.keys().cloned().collect::<Vec<_>>();
+            let mut list = Vec::new();
+            for user in users {
+                let idle_enough = state
+                    .last_activity
+                    .get(&user)
+                    .is_some_and(|at| now.saturating_duration_since(*at) >= IDLE_BROWSER_TIMEOUT);
+                if idle_enough && !state.has_active_display_subscription(&user, now) {
+                    let model = state.actors.get(&user).cloned();
+                    list.push((user, model));
+                }
+            }
+            list
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        // Check emptiness non-blockingly outside `self.inner` so idle browsers with open tabs or
+        // an active Computer desktop never spawn a blocking task on every maintenance pass.
+        let has_empty_candidate = candidates.iter().any(|(_, model)| match model {
+            Some(model) => model
+                .try_lock()
+                .map(|mut ledger| ledger.is_idle_empty(now))
+                .unwrap_or(false),
+            None => true,
+        });
+        if !has_empty_candidate {
+            return;
+        }
+        {
+            let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if state.stopped || state.purges > 0 || state.idle_reap_in_flight {
+                return;
+            }
+            state.idle_reap_in_flight = true;
+        }
+        let host = self.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            struct ResetGuard(KernelBrowserHost);
+            impl Drop for ResetGuard {
+                fn drop(&mut self) {
+                    self.0
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .idle_reap_in_flight = false;
+                }
+            }
+            let _guard = ResetGuard(host.clone());
+            host.reap_idle_browsers_at(std::time::Instant::now(), IDLE_BROWSER_TIMEOUT);
+        }));
+    }
+
+    pub(crate) fn reap_idle_browsers_at(
+        &self,
+        now: std::time::Instant,
+        idle_timeout: Duration,
+    ) -> usize {
+        let candidates = {
+            let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if state.stopped || state.purges > 0 {
+                return 0;
+            }
+            let users = state.browsers.keys().cloned().collect::<Vec<_>>();
+            let mut list = Vec::new();
+            for user in users {
+                let idle_enough = state
+                    .last_activity
+                    .get(&user)
+                    .is_some_and(|at| now.saturating_duration_since(*at) >= idle_timeout);
+                if !idle_enough || state.has_active_display_subscription(&user, now) {
+                    continue;
+                }
+                let Some(backend) = state.browsers.get(&user).cloned() else {
+                    continue;
+                };
+                let lane = state
+                    .mutation_lanes
+                    .entry(user.clone())
+                    .or_default()
+                    .clone();
+                let model = state.actors.get(&user).cloned();
+                list.push((user, backend, lane, model));
+            }
+            list
+        };
+        let mut reaped = 0;
+        for (user, backend, lane, model) in candidates {
+            let Ok(_lane_guard) = lane.try_lock() else {
+                continue;
+            };
+            let Ok(mut backend_guard) = backend.try_lock() else {
+                continue;
+            };
+            if !matches!(backend_guard.host_is_live(), Ok(true)) {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clear_idle_tracking(&user);
+                continue;
+            }
+            if let Some(active_leases) = backend_guard
+                .direct_frames()
+                .map(|frames| frames.active_lease_subscriptions())
+                .filter(|leases| !leases.is_empty())
+            {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .touch_active_display_leases(&user, &active_leases, now);
+                continue;
+            }
+            if let Some(model) = &model {
+                let is_empty = model
+                    .lock()
+                    .map(|mut ledger| ledger.is_idle_empty(now))
+                    .unwrap_or(false);
+                if !is_empty {
+                    continue;
+                }
+            }
+            let still_idle = {
+                let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+                !state.stopped
+                    && state.purges == 0
+                    && state
+                        .last_activity
+                        .get(&user)
+                        .is_some_and(|at| now.saturating_duration_since(*at) >= idle_timeout)
+                    && !state.has_active_display_subscription(&user, now)
+            };
+            if !still_idle {
+                continue;
+            }
+            if backend_guard.stop().is_ok() {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clear_idle_tracking(&user);
+                crate::logging::info_with_fields(
+                    "daemon.kernel_browser",
+                    "stopped idle kernel browser with no open tabs",
+                    serde_json::json!({ "idle_timeout_secs": idle_timeout.as_secs() }),
+                );
+                reaped += 1;
+            }
+        }
+        reaped
+    }
     fn reclaim_idle_takeovers_at(&self, now: std::time::Instant) -> bool {
         let models = self
             .inner
@@ -1344,13 +1825,16 @@ impl KernelBrowserHost {
     }
 
     pub(crate) fn disconnect_terminal(&self, user: &str, actor: &str) {
-        let model = self
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .actors
-            .get(user)
-            .cloned();
+        let model = {
+            let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(subscriptions) = state.display_subscriptions.get_mut(user) {
+                subscriptions.retain(|_, (owner, _)| owner != actor);
+                if subscriptions.is_empty() {
+                    state.display_subscriptions.remove(user);
+                }
+            }
+            state.actors.get(user).cloned()
+        };
         if let Some(model) = model {
             model
                 .lock()
@@ -1403,8 +1887,17 @@ impl KernelBrowserHost {
     }
 
     pub(crate) fn shutdown(&self) -> Result<(), String> {
+        self.shutdown_with_budget(KERNEL_BROWSER_SHUTDOWN_BUDGET)
+    }
+
+    /// Row 1392: strictly bounded browser host shutdown. Drains in-flight presence gates and stops
+    /// each browser controller within `budget`; if a lock or graceful `"shutdown"` hangs (for
+    /// example on a saturated/wedged controller), force-kills the owned controller process group
+    /// out-of-band, logs clearly, and returns `Ok(())` so kernel restart / hot reload continues.
+    pub(crate) fn shutdown_with_budget(&self, budget: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + budget;
         let mut gates = Vec::new();
-        let browsers = {
+        let (browsers, mut shutdown_handles) = {
             let mut state = self
                 .inner
                 .lock()
@@ -1416,22 +1909,114 @@ impl KernelBrowserHost {
             }
             state.loaded.clear();
             state.retire_lanes.clear();
-            std::mem::take(&mut state.browsers)
+            (
+                std::mem::take(&mut state.browsers),
+                std::mem::take(&mut state.shutdown_handles),
+            )
         };
-        // An App call between its last check and its submission finishes before the host goes down.
+        // An App call between its last check and its submission finishes before the host goes down,
+        // bounded so a stuck App call can never deadlock kernel restart.
+        let gate_deadline = Instant::now() + budget.min(KERNEL_BROWSER_GATE_DRAIN_CAP);
         for gate in gates {
-            drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
-        }
-        let mut first = None;
-        for (_, browser) in browsers {
-            let mut backend = browser
-                .lock()
-                .map_err(|_| "MD-2: browser operation lock poisoned")?;
-            if let Err(error) = backend.stop() {
-                first.get_or_insert(error);
+            loop {
+                match gate.try_lock() {
+                    Ok(guard) => {
+                        drop(guard);
+                        break;
+                    }
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                        drop(poisoned.into_inner());
+                        break;
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if Instant::now() >= gate_deadline {
+                            crate::logging::warn_with_fields(
+                                "kernel_browser.shutdown",
+                                "timed out waiting for in-flight browser App presence gate during shutdown; continuing teardown",
+                                serde_json::json!({ "budget_ms": budget.as_millis() as u64 }),
+                            );
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
             }
         }
-        first.map_or(Ok(()), Err)
+        for (user, browser) in browsers {
+            let handle = shutdown_handles.remove(&user);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                crate::logging::warn_with_fields(
+                    "kernel_browser.shutdown",
+                    "kernel browser host shutdown budget exhausted; force-killing browser controller and continuing restart",
+                    serde_json::json!({ "budget_ms": budget.as_millis() as u64 }),
+                );
+                if let Some(handle) = &handle {
+                    handle.force_kill();
+                }
+                continue;
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            let spawn = std::thread::Builder::new()
+                .name("chariox-browser-host-shutdown".into())
+                .spawn(move || {
+                    let result = browser
+                        .lock()
+                        .map_err(|_| "MD-2: browser operation lock poisoned".to_string())
+                        .and_then(|mut backend| {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            backend.stop_within(remaining)
+                        });
+                    let _ = tx.send(result);
+                });
+            if let Err(error) = spawn {
+                crate::logging::warn_with_fields(
+                    "kernel_browser.shutdown",
+                    "failed to spawn bounded browser host shutdown worker; force-killing browser controller",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                if let Some(handle) = &handle {
+                    handle.force_kill();
+                }
+                continue;
+            }
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    crate::logging::warn_with_fields(
+                        "kernel_browser.shutdown",
+                        "browser host stop returned an error during shutdown; force-killing any live controller and continuing restart",
+                        serde_json::json!({ "error": error }),
+                    );
+                    if let Some(handle) = &handle {
+                        handle.force_kill();
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    crate::logging::warn_with_fields(
+                        "kernel_browser.shutdown",
+                        "kernel browser host shutdown timed out; force-killing browser controller and continuing restart",
+                        serde_json::json!({ "timeout_ms": budget.as_millis() as u64 }),
+                    );
+                    if let Some(handle) = &handle {
+                        handle.force_kill();
+                    }
+                    // Give the worker thread a brief window to notice the broken pipes and unwind cleanly.
+                    let _ = rx.recv_timeout(Duration::from_millis(200));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    crate::logging::warn_with_fields(
+                        "kernel_browser.shutdown",
+                        "browser host shutdown worker exited unexpectedly; force-killing browser controller and continuing restart",
+                        serde_json::json!({}),
+                    );
+                    if let Some(handle) = &handle {
+                        handle.force_kill();
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 /// MP-08/MP-10: kernel-only preflight that reads the request's own Tab live (the typed
@@ -1813,6 +2398,8 @@ mod actor_tests;
 mod dialog_tests;
 #[cfg(test)]
 mod restart_tests;
+#[cfg(test)]
+mod shutdown_tests;
 
 mod person_input;
 mod presence;

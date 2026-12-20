@@ -4,6 +4,7 @@ import {NativeTabState,nativeWindowChangedBinding,nativeBoundsPayload} from "./k
 // agent's name; the person's Tabs stay ungrouped. The kernel writes it, loads it
 // only over its private CDP pipe and drives it there; it never reads page content
 // (debugger is used only for getTargets, to map CDP target ids to tab ids, never attach).
+import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,8 +12,10 @@ import { setTimeout as delay } from "node:timers/promises";
 // The id is derived from this public key (no private key exists for it).
 const key = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwYnjYNb6F8Ak7OPn0a85KRhnnRvl5QsdWIl3tFtHPubMMulPEXLM8cmUT8vgE3lmHYkwpPAowsy9nSQJIvGg72eSsOQDqcieYRlY6mrrHOQq8SGfdYN5R/a5iEzOivE4q9GaM/dIQ11NYMs2X45oL172k2rvsZ0QqbC/oEMhWAwFrHidbB3yx/O7txxTz6Ds0/o97sSGHGvdsM1dtLN0nvOJkYbX6PFEADq3wP/eQzfiPsda6rH4whZejgrFDyuOXMv7dfjHFLWseuVG7XCPMB0vBBULhhLrDoTezQAteqBOmsAuRTAhws60ucpF8J1b3vvu/HcZBCwygdTmV/5o3QIDAQAB";
 export const TAB_GROUPS_EXTENSION_ID = "ecideajikgeiboaphimcgeahicjgcfea";
-const manifest = { manifest_version: 3, name: "Chariox tab groups", version: "1", key, permissions: ["tabs", "tabGroups", "debugger", "favicon"], background: { service_worker: "sw.js" } };
-const worker = `// MP-08/MP-11: driven by the kernel over CDP.
+export const TAB_AUDIO_BINDING = "__charioxBrowserAudio";
+export const TAB_AUDIO_OFFSCREEN_PATH = "/offscreen.html";
+const manifest = { manifest_version: 3, name: "Chariox tab groups", version: "1", key, permissions: ["tabs", "tabGroups", "debugger", "favicon", "tabCapture", "offscreen"], background: { service_worker: "sw.js" } };
+const workerTemplate = `// MP-08/MP-11: driven by the kernel over CDP.
 const invalidateNativeState = payload => () => globalThis[${JSON.stringify(nativeWindowChangedBinding)}]?.(payload);
 // The payload only names the event kind (diagnostics); every kind but bounds retires the guards.
 // Only the person changes the shown Tab: the Tab each window shows is tracked so a page opened by a Tab nobody
@@ -27,8 +30,11 @@ const keepActivated = (info, before) => {
   tab.initial = false;
   if (Date.now() - tab.at < 1500 && tab.opener !== undefined && before !== undefined && before !== info.tabId && (tab.agent || tab.opener !== before)) chrome.tabs.update(before, { active: true }).catch(() => {});
 };
-for (const [kind, event] of [['activated', chrome.tabs.onActivated], ['removed', chrome.tabs.onRemoved], ['windowRemoved', chrome.windows.onRemoved]]) event?.addListener?.(info => { if (kind === 'activated' && info) { const before = shown.get(info.windowId); shown.set(info.windowId, info.tabId); keepActivated(info, before); } invalidateNativeState(kind)(); });
-chrome.tabs.onUpdated?.addListener?.((_id, changeInfo) => { if (changeInfo?.mutedInfo !== undefined) invalidateNativeState('muted')(); });
+for (const [kind, event] of [['activated', chrome.tabs.onActivated], ['removed', chrome.tabs.onRemoved], ['windowRemoved', chrome.windows.onRemoved]]) event?.addListener?.(info => { if (kind === 'activated' && info) { const before = shown.get(info.windowId); shown.set(info.windowId, info.tabId); keepActivated(info, before); } if (kind === 'windowRemoved' && typeof info === 'number') watchedWindows.delete(info); invalidateNativeState(kind)(); });
+chrome.tabs.onUpdated?.addListener?.((_id, changeInfo) => {
+  if (changeInfo?.mutedInfo !== undefined) invalidateNativeState('muted')();
+  if (changeInfo?.audible !== undefined) invalidateNativeState('audible')();
+});
 // Chrome also reports the zoom it applies to a newly committed page; only a changed factor can change the layout.
 chrome.tabs.onZoomChange?.addListener?.(info => invalidateNativeState(typeof info?.oldZoomFactor === 'number' && info.oldZoomFactor === info.newZoomFactor ? 'zoomsame' : 'zoom')());
 chrome.windows.onBoundsChanged?.addListener?.(invalidateNativeState(${JSON.stringify(nativeBoundsPayload)}));
@@ -40,14 +46,17 @@ const keepShown = (tab, previous, agent) => {
   if (tab.active && tab.openerTabId !== undefined && previous !== undefined && previous !== tab.id && (agent || tab.openerTabId !== previous)) chrome.tabs.update(previous, { active: true }).catch(() => {});
 };
 // MP-08/MP-10: page popups and second windows stay inside the shared browser.
+// Row 871: kernel-assigned watched-view windows (windowId -> watched tabId) stay separate so each watched view paints at full rate.
 // The kernel identifies its internal keepalive before popup folding is enabled.
 let keepaliveTab = null;
+const watchedWindows = new Map();
 // Counts the person's selections: a fold decides its foreground before an asynchronous move, and a selection made
 // meanwhile is newer than that decision.
 let selectionEpoch = 0;
 const fold = async (id, tries = 100) => {
   if (id === keepaliveTab) return;
   const tab = await chrome.tabs.get(id);
+  if (watchedWindows.get(tab.windowId) === id) return;
   const windows = await chrome.windows.getAll({ windowTypes: ["normal", "popup"] });
   const main = windows.filter(window => window.type === "normal").sort((a, b) => a.id - b.id)[0];
   const current = windows.find(window => window.id === tab.windowId);
@@ -84,8 +93,10 @@ chrome.tabs.onAttached.addListener(id => fold(id).catch(() => {}));
 // MP-08/MP-10/MP-11: one fresh native query supplies active identity and
 // dimensions. Parallel read-only inventory never caches admission authority;
 // a newly created Tab absent from this inventory is refused until the next read.
-const activeViewport = async () => {
-  const [[normal], ids] = await Promise.all([chrome.windows.getAll({ windowTypes: ["normal"] }), targetTabs()]);
+const activeViewport = async (windowId) => {
+  const [windows, ids] = await Promise.all([chrome.windows.getAll({ windowTypes: ["normal"] }), targetTabs()]);
+  const normals = windows.filter(w => !w.type || w.type === "normal").sort((a, b) => a.id - b.id);
+  const normal = windowId !== undefined ? normals.find(w => w.id === windowId) : normals[0];
   if (!normal) return null;
   const [tab] = await chrome.tabs.query({ active: true, windowId: normal.id });
   for (const [target, id] of ids) if (id === tab?.id) return {target_id: target, width: tab.width, height: tab.height};
@@ -119,24 +130,126 @@ const favicon = async target => {
     return null;
   }
 };
+// Row 1347: per-tab Opus capture via MV3 offscreen document (tab-only audio, never host mic).
+let audioPort = null;
+let closingAudioOffscreen = null;
+const audioPortWaiters = [];
+const audioCaptures = new Set();
+const closeAudioOffscreenIfIdle = () => {
+  if (audioCaptures.size > 0) return Promise.resolve();
+  if (closingAudioOffscreen) return closingAudioOffscreen;
+  const dyingPort = audioPort;
+  audioPort = null;
+  try { dyingPort?.disconnect?.(); } catch {}
+  closingAudioOffscreen = Promise.resolve(chrome.offscreen?.closeDocument?.())
+    .catch(() => {})
+    .finally(() => { closingAudioOffscreen = null; });
+  return closingAudioOffscreen;
+};
+chrome.runtime?.onConnect?.addListener?.(port => {
+  if (port?.name !== "chariox-audio") return;
+  audioPort = port;
+  port.onMessage.addListener(msg => {
+    if (msg?.op === "ended" && typeof msg.target === "string") {
+      audioCaptures.delete(msg.target);
+      void closeAudioOffscreenIfIdle();
+    }
+    try { globalThis[${JSON.stringify(TAB_AUDIO_BINDING)}]?.(JSON.stringify(msg)); } catch {}
+  });
+  port.onDisconnect.addListener(() => {
+    if (audioPort !== port) return;
+    audioPort = null;
+    for (const target of [...audioCaptures]) {
+      audioCaptures.delete(target);
+      try { globalThis[${JSON.stringify(TAB_AUDIO_BINDING)}]?.(JSON.stringify({ op: "ended", target, reason: "offscreen_disconnected" })); } catch {}
+    }
+  });
+  while (audioPortWaiters.length) audioPortWaiters.shift()(port);
+});
+const ensureAudioOffscreen = async () => {
+  if (closingAudioOffscreen) await closingAudioOffscreen;
+  if (audioPort) return audioPort;
+  const has = await chrome.offscreen?.hasDocument?.()?.catch?.(() => false);
+  if (!has) {
+    await chrome.offscreen.createDocument({
+      url: "offscreen.html",
+      reasons: ["USER_MEDIA"],
+      justification: "Stream owned browser tab audio to an authenticated remote viewer",
+    });
+  }
+  if (audioPort) return audioPort;
+  return await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const idx = audioPortWaiters.indexOf(onPort);
+      if (idx >= 0) audioPortWaiters.splice(idx, 1);
+      reject(new Error("audio_offscreen_timeout"));
+    }, 5000);
+    const onPort = port => { clearTimeout(timer); resolve(port); };
+    audioPortWaiters.push(onPort);
+  });
+};
 globalThis.charioxTabs = {
-  revision: 11,
+  revision: __CHARIOX_TABS_REVISION__,
   favicon,
+  async startAudioCapture(target) {
+    const id = (await targetTabs()).get(target);
+    if (id === undefined) throw new Error("tab_unavailable");
+    const streamId = await new Promise((resolve, reject) => {
+      chrome.tabCapture.getMediaStreamId({ targetTabId: id }, sid => {
+        if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+        else if (!sid) reject(new Error("tab_capture_unavailable"));
+        else resolve(sid);
+      });
+    });
+    audioCaptures.add(target);
+    let port;
+    try {
+      port = await ensureAudioOffscreen();
+    } catch (error) {
+      audioCaptures.delete(target);
+      void closeAudioOffscreenIfIdle();
+      throw error;
+    }
+    port.postMessage({ op: "start", target, streamId, sampleRate: 48000, channels: 2, bitrate: 64000 });
+    return { codec: "opus", sample_rate_hz: 48000, channels: 2, frame_duration_us: 20000 };
+  },
+  async stopAudioCapture(target) {
+    audioCaptures.delete(target);
+    try { audioPort?.postMessage({ op: "stop", target }); } catch {}
+    await closeAudioOffscreenIfIdle();
+    return true;
+  },
+  async stopAllAudioCaptures() {
+    for (const target of [...audioCaptures]) {
+      audioCaptures.delete(target);
+      try { audioPort?.postMessage({ op: "stop", target }); } catch {}
+    }
+    await closeAudioOffscreenIfIdle();
+    return true;
+  },
   async setMuted(target, muted) {
     const id = (await targetTabs()).get(target);
     if (id === undefined) return null;
     const updated = await chrome.tabs.update(id, { muted: Boolean(muted) });
     return Boolean(updated?.mutedInfo?.muted);
   },
-  async mutedTargets() {
-    const ids = await targetTabs(), out = [];
+  async audioStates() {
+    const ids = await targetTabs(), muted = [], audible = [];
     for (const [target, id] of ids) {
       try {
         const tab = await chrome.tabs.get(id);
-        if (tab?.mutedInfo?.muted) out.push(target);
+        const isMuted = Boolean(tab?.mutedInfo?.muted);
+        if (isMuted) muted.push(target);
+        if (tab?.audible && !isMuted) audible.push(target);
       } catch {}
     }
-    return out;
+    return { muted, audible };
+  },
+  async mutedTargets() {
+    return (await globalThis.charioxTabs.audioStates()).muted;
+  },
+  async audibleTargets() {
+    return (await globalThis.charioxTabs.audioStates()).audible;
   },
   // Physical Chrome input and show_tab announce the person's choice before dispatch.
   personSelection() { selectionEpoch++; for (const tab of made.values()) { tab.initial = false; tab.agent = false; } agentOpeners.clear(); },
@@ -156,33 +269,266 @@ globalThis.charioxTabs = {
     const tab = await chrome.tabs.get(id);
     return {target_id: target, width: tab.width, height: tab.height};
   },
-  async active() { return (await activeViewport())?.target_id ?? null; },
+  async tabWindow(target) {
+    const id = (await targetTabs()).get(target);
+    if (id === undefined) return null;
+    const tab = await chrome.tabs.get(id);
+    return {target_id: target, width: tab.width, height: tab.height, window_id: tab.windowId, active: tab.active === true};
+  },
+  async assignWatchedWindow(target, slotIndex, width, height, maxWidth, maxHeight) {
+    const id = (await targetTabs()).get(target);
+    if (id === undefined) return null;
+    const [tab, windows] = await Promise.all([chrome.tabs.get(id), chrome.windows.getAll({ windowTypes: ["normal"] })]);
+    const normals = windows.filter(w => !w.type || w.type === "normal").sort((a, b) => a.id - b.id);
+    const main = normals[0];
+    if (!main) return null;
+    if (slotIndex === 0) {
+      if (tab.windowId !== main.id && watchedWindows.get(tab.windowId) === id) {
+        watchedWindows.delete(tab.windowId);
+        await chrome.tabs.move(id, { windowId: main.id, index: -1 });
+      }
+      if (!tab.active || tab.windowId !== main.id) await chrome.tabs.update(id, { active: true });
+      return { window_id: main.id, created: false, main: true };
+    }
+    if (tab.windowId !== main.id && watchedWindows.get(tab.windowId) === id) {
+      if (!tab.active) await chrome.tabs.update(id, { active: true });
+      return { window_id: tab.windowId, created: false, main: false };
+    }
+    const mainTabs = await chrome.tabs.query({ windowId: main.id });
+    if (tab.windowId === main.id && mainTabs.length <= 1) {
+      if (!tab.active) await chrome.tabs.update(id, { active: true });
+      return { window_id: main.id, created: false, main: true };
+    }
+    const step = 16;
+    const w = Number.isSafeInteger(width) && width >= 320 ? width : (main.width || 1280);
+    const h = Number.isSafeInteger(height) && height >= 200 ? height : (main.height || 887);
+    const left = Math.min(slotIndex * step, Math.max(0, (maxWidth || 2560) - w));
+    const top = Math.min(slotIndex * step, Math.max(0, (maxHeight || 2647) - h));
+    const created = await chrome.windows.create({ tabId: id, type: "normal", left, top, width: w, height: h, focused: false });
+    watchedWindows.set(created.id, id);
+    return { window_id: created.id, created: true, main: false };
+  },
+  async releaseWatchedWindow(target) {
+    const id = (await targetTabs()).get(target);
+    if (id === undefined) return { released: false };
+    const [tab, windows] = await Promise.all([chrome.tabs.get(id), chrome.windows.getAll({ windowTypes: ["normal"] })]);
+    const normals = windows.filter(w => !w.type || w.type === "normal").sort((a, b) => a.id - b.id);
+    const main = normals[0];
+    if (!main || tab.windowId === main.id || watchedWindows.get(tab.windowId) !== id) return { released: false };
+    const oldWin = tab.windowId;
+    watchedWindows.delete(oldWin);
+    const previous = shown.get(main.id);
+    await chrome.tabs.move(id, { windowId: main.id, index: -1 });
+    if (previous !== undefined && previous !== id) await chrome.tabs.update(previous, { active: true }).catch(() => {});
+    return { released: true, window_id: main.id, closed_window_id: oldWin };
+  },
+  async active(windowId) { return (await activeViewport(windowId))?.target_id ?? null; },
   async sync(groups) {
     const ids = await targetTabs(), grouped = new Set();
     for (const { target_ids, title, color } of groups) {
       const tabIds = target_ids.map(id => ids.get(id)).filter(id => id !== undefined);
       if (!tabIds.length) continue;
-      const members = await Promise.all(tabIds.map(id => chrome.tabs.get(id))), windowId = members[0].windowId;
+      const members = (await Promise.all(tabIds.map(id => chrome.tabs.get(id)))).filter(tab => !watchedWindows.has(tab.windowId));
+      if (!members.length) continue;
+      const groupTabIds = members.map(tab => tab.id), windowId = members[0].windowId;
       // The title carries the agent's live mark, so the group is found by the Tabs it already holds.
       const held = members.find(tab => Number.isInteger(tab.groupId) && tab.groupId !== -1 && tab.windowId === windowId);
       // A title change (the spinner) must not regroup Tabs or touch how the person laid the strip out: a collapsed group stays collapsed.
       const complete = held && members.every(tab => tab.groupId === held.groupId);
-      const groupId = complete ? held.groupId : await chrome.tabs.group({ tabIds, ...(held ? { groupId: held.groupId } : { createProperties: { windowId } }) });
+      const groupId = complete ? held.groupId : await chrome.tabs.group({ tabIds: groupTabIds, ...(held ? { groupId: held.groupId } : { createProperties: { windowId } }) });
       await chrome.tabGroups.update(groupId, { title, color });
-      tabIds.forEach(id => grouped.add(id));
+      groupTabIds.forEach(id => grouped.add(id));
     }
-    const loose = (await chrome.tabs.query({})).filter(tab => tab.groupId !== -1 && !grouped.has(tab.id)).map(tab => tab.id);
+    const loose = (await chrome.tabs.query({})).filter(tab => tab.groupId !== -1 && !grouped.has(tab.id) && !watchedWindows.has(tab.windowId)).map(tab => tab.id);
     if (loose.length) await chrome.tabs.ungroup(loose);
     return true;
   },
 };
 `;
 
+const offscreenHtml = '<!doctype html><meta charset="utf-8"><script src="offscreen.js"></script>\n';
+const offscreenScript = `// Row 1347: captures owned tab audio via tabCapture and encodes 20 ms Opus frames.
+const port = chrome.runtime.connect({ name: "chariox-audio" });
+const active = new Map();
+const SILENCE_EPSILON = 1e-5;
+const TRAILING_SILENT_FRAMES = 4;
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function frameHasSignal(audioData) {
+  try {
+    const frames = audioData.numberOfFrames;
+    if (!frames) return false;
+    const channelCount = Math.max(1, audioData.numberOfChannels || 1);
+    const sample = new Float32Array(frames);
+    for (let planeIndex = 0; planeIndex < channelCount; planeIndex++) {
+      audioData.copyTo(sample, { planeIndex, format: "f32-planar" });
+      for (let i = 0; i < sample.length; i++) {
+        if (Math.abs(sample[i]) > SILENCE_EPSILON) return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function stopTarget(target) {
+  const cleanup = active.get(target);
+  if (!cleanup) return;
+  active.delete(target);
+  cleanup();
+}
+
+port.onMessage.addListener(async msg => {
+  if (!msg || typeof msg !== "object") return;
+  if (msg.op === "stop") {
+    stopTarget(msg.target);
+    return;
+  }
+  if (msg.op !== "start" || typeof msg.target !== "string" || typeof msg.streamId !== "string") return;
+  stopTarget(msg.target);
+  const target = msg.target;
+  const sampleRate = Number.isInteger(msg.sampleRate) ? msg.sampleRate : 48000;
+  const channels = Number.isInteger(msg.channels) ? msg.channels : 2;
+  const bitrate = Number.isInteger(msg.bitrate) ? msg.bitrate : 64000;
+  let stream = null;
+  let encoder = null;
+  let reader = null;
+  let localPlaybackCtx = null;
+  let localPlaybackSource = null;
+  let stopped = false;
+  const finish = (notifyReason) => {
+    if (stopped) return;
+    stopped = true;
+    active.delete(target);
+    try { reader?.cancel?.()?.catch?.(() => {}); } catch {}
+    try { if (encoder && encoder.state !== "closed") encoder.close(); } catch {}
+    try { localPlaybackSource?.disconnect?.(); } catch {}
+    try { localPlaybackCtx?.close?.()?.catch?.(() => {}); } catch {}
+    localPlaybackSource = null;
+    localPlaybackCtx = null;
+    try { stream?.getTracks?.().forEach(track => track.stop()); } catch {}
+    if (notifyReason) {
+      try { port.postMessage({ op: "ended", target, reason: notifyReason }); } catch {}
+    }
+  };
+  active.set(target, () => finish(null));
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: msg.streamId } },
+      video: false,
+    });
+    if (stopped) {
+      stream.getTracks().forEach(track => track.stop());
+      return;
+    }
+    const track = stream.getAudioTracks()[0];
+    if (!track || typeof AudioEncoder === "undefined" || typeof MediaStreamTrackProcessor === "undefined") {
+      finish("audio_encoder_unavailable");
+      return;
+    }
+    track.addEventListener("ended", () => finish("track_ended"), { once: true });
+    let seq = 0;
+    encoder = new AudioEncoder({
+      output: chunk => {
+        if (stopped || !chunk.byteLength) return;
+        const bytes = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(bytes);
+        try {
+          port.postMessage({
+            op: "frame",
+            target,
+            seq: ++seq,
+            timestamp_us: Math.max(0, Math.round(chunk.timestamp || 0)),
+            duration_us: Math.max(1, Math.round(chunk.duration || 20000)),
+            codec: "opus",
+            sample_rate_hz: sampleRate,
+            channels,
+            data_base64: bytesToBase64(bytes),
+          });
+        } catch {
+          finish(null);
+        }
+      },
+      error: () => finish("encoder_error"),
+    });
+    const config = { codec: "opus", sampleRate, numberOfChannels: channels, bitrate };
+    const support = await AudioEncoder.isConfigSupported(config).catch(() => null);
+    if (stopped) return;
+    if (!support?.supported) {
+      finish("opus_unsupported");
+      return;
+    }
+    // tabCapture mutes the tab's default host output; route it back to AudioContext.destination
+    // so same-computer viewers keep hearing local_audio during simultaneous remote capture.
+    if (typeof AudioContext !== "undefined") {
+      try {
+        localPlaybackCtx = new AudioContext();
+        localPlaybackSource = localPlaybackCtx.createMediaStreamSource(stream);
+        localPlaybackSource.connect(localPlaybackCtx.destination);
+        localPlaybackCtx.resume?.()?.catch?.(() => {});
+      } catch {
+        try { localPlaybackSource?.disconnect?.(); } catch {}
+        try { localPlaybackCtx?.close?.()?.catch?.(() => {}); } catch {}
+        localPlaybackSource = null;
+        localPlaybackCtx = null;
+      }
+    }
+    encoder.configure(config);
+    reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+    let silentCount = TRAILING_SILENT_FRAMES;
+    while (!stopped) {
+      const { value, done } = await reader.read();
+      if (done || !value || stopped) {
+        value?.close?.();
+        break;
+      }
+      const audible = frameHasSignal(value);
+      if (audible) {
+        silentCount = 0;
+        if (encoder.state === "configured") encoder.encode(value);
+      } else if (silentCount < TRAILING_SILENT_FRAMES) {
+        silentCount += 1;
+        if (encoder.state === "configured") encoder.encode(value);
+      }
+      value.close();
+    }
+    finish("stream_closed");
+  } catch (error) {
+    finish(error?.name || "capture_failed");
+  }
+});
+`;
+
+// Content-addressed revision: any change to manifest, sw.js, or offscreen audio files automatically
+// invalidates a stale extension cached inside an existing Chromium profile without manual bumps.
+export const TAB_GROUPS_WORKER_REVISION = createHash("sha256")
+  .update(JSON.stringify(manifest))
+  .update("\0")
+  .update(workerTemplate)
+  .update("\0")
+  .update(offscreenHtml)
+  .update("\0")
+  .update(offscreenScript)
+  .digest("hex")
+  .slice(0, 16);
+export const TAB_GROUPS_REVISION_CHECK = `charioxTabs.revision === ${JSON.stringify(TAB_GROUPS_WORKER_REVISION)}`;
+const worker = workerTemplate.replace("__CHARIOX_TABS_REVISION__", JSON.stringify(TAB_GROUPS_WORKER_REVISION));
+
 export async function writeTabGroupsExtension(root) {
   const directory = path.join(root, "tab-groups-extension");
   await mkdir(directory, { recursive: true, mode: 0o755 });
   await writeFile(path.join(directory, "manifest.json"), JSON.stringify(manifest), { mode: 0o644 });
   await writeFile(path.join(directory, "sw.js"), worker, { mode: 0o644 });
+  await writeFile(path.join(directory, "offscreen.html"), offscreenHtml, { mode: 0o644 });
+  await writeFile(path.join(directory, "offscreen.js"), offscreenScript, { mode: 0o644 });
   return directory;
 }
 
@@ -190,7 +536,19 @@ const colors = ["blue", "red", "yellow", "green", "pink", "purple", "cyan", "ora
 const colorOf = label => colors[[...label].reduce((sum, c) => (sum * 31 + c.codePointAt(0)) >>> 0, 7) % colors.length];
 
 export class ChromeTabGroups {
-  constructor(connection, onChange) { this.connection = connection; this.session = null; this.signature = "[]"; this.agentOpeners = new Map(); this.nativeState=new NativeTabState(connection,()=>{this.session=null;},onChange); }
+  constructor(connection, onChange, onAudioEvent = null) {
+    this.connection = connection; this.session = null; this.signature = "[]"; this.agentOpeners = new Map();
+    this.onAudioEvent = onAudioEvent;
+    this.audioOff = typeof onAudioEvent === "function" && typeof connection.subscribe === "function"
+      ? connection.subscribe(message => {
+        if (!this.session || message?.sessionId !== this.session) return;
+        if (message.method === "Runtime.bindingCalled" && message.params?.name === TAB_AUDIO_BINDING && typeof message.params.payload === "string") {
+          try { this.onAudioEvent?.(JSON.parse(message.params.payload)); } catch {}
+        }
+      })
+      : null;
+    this.nativeState=new NativeTabState(connection,()=>{this.session=null;},onChange);
+  }
   async load(directory) {
     const { id } = await this.connection.send("Extensions.loadUnpacked", { path: directory });
     if (id !== TAB_GROUPS_EXTENSION_ID) throw new Error("MP-11: unexpected kernel tab-groups extension id");
@@ -223,15 +581,24 @@ export class ChromeTabGroups {
       for(let attempt=0;attempt<2;attempt++){
         const {sessionId}=await this.connection.send("Target.attachToTarget",{targetId:worker.targetId,flatten:true});
         await this.nativeState.attach(sessionId);
-        const {result}=await this.connection.send("Runtime.evaluate",{expression:"charioxTabs.revision === 11",returnByValue:true},sessionId);
+        if (this.onAudioEvent && typeof this.connection.subscribe === "function") {
+          await this.connection.send("Runtime.addBinding", { name: TAB_AUDIO_BINDING }, sessionId);
+        }
+        const {result}=await this.connection.send("Runtime.evaluate",{expression:TAB_GROUPS_REVISION_CHECK,returnByValue:true},sessionId);
         if(result?.value===true){
           if(this.keepaliveTarget)await this.connection.send("Runtime.evaluate",{expression:`charioxTabs.keepalive(${JSON.stringify(this.keepaliveTarget)})`,awaitPromise:true},sessionId);
           this.session=sessionId;return sessionId;
         }
         this.nativeState.detach();this.signature="[]";
         if(attempt)throw Error("MP-11: kernel tab-groups extension unavailable");
-        await this.connection.send("Runtime.evaluate",{expression:"chrome.runtime.reload()"},sessionId).catch(()=>{});
-        await delay(500);worker=await this.worker(40);
+        if(this.directory){
+          await this.connection.send("Extensions.uninstall",{id:TAB_GROUPS_EXTENSION_ID}).catch(()=>{});
+          await this.load(this.directory);
+        }else{
+          await this.connection.send("Runtime.evaluate",{expression:"chrome.runtime.reload()"},sessionId).catch(()=>{});
+          await delay(500);
+        }
+        worker=await this.worker(40);
         if(!worker)throw Error("MP-11: kernel tab-groups extension unavailable");
       }
     })().finally(()=>{this.connecting=null;});
@@ -246,8 +613,11 @@ export class ChromeTabGroups {
       }catch(error){this.nativeState.detach();if(attempt)throw error;}
     }
   }
-  /** CDP target id of the active Tab in the tabbed window, or null. */
-  active(){return this.evaluate("charioxTabs.active()",'active');}
+  /** CDP target id of the active Tab in the tabbed window (or specific `windowId`), or null. */
+  active(windowId){return windowId===undefined?this.evaluate("charioxTabs.active()",'active'):this.evaluate(`charioxTabs.active(${JSON.stringify(windowId)})`);}
+  tabWindow(target){return this.evaluate(`charioxTabs.tabWindow(${JSON.stringify(target)})`);}
+  assignWatchedWindow(target,slotIndex,width,height,maxWidth,maxHeight){return this.evaluate(`charioxTabs.assignWatchedWindow(${JSON.stringify(target)},${JSON.stringify(slotIndex)},${JSON.stringify(width)},${JSON.stringify(height)},${JSON.stringify(maxWidth)},${JSON.stringify(maxHeight)})`);}
+  releaseWatchedWindow(target){return this.evaluate(`charioxTabs.releaseWatchedWindow(${JSON.stringify(target)})`);}
   personSelection(){this.agentOpeners.clear();return this.evaluate("charioxTabs.personSelection()");}
   openingInput(target,agent){
     const now=Date.now();
@@ -263,7 +633,12 @@ export class ChromeTabGroups {
   }
   favicon(target){return this.evaluate(`charioxTabs.favicon(${JSON.stringify(target)})`);}
   setMuted(target,muted){return this.evaluate(`charioxTabs.setMuted(${JSON.stringify(target)},${JSON.stringify(Boolean(muted))})`);}
+  audioStates(){return this.evaluate("charioxTabs.audioStates()");}
   mutedTargets(){return this.evaluate("charioxTabs.mutedTargets()");}
+  audibleTargets(){return this.evaluate("charioxTabs.audibleTargets()");}
+  startAudioCapture(target){return this.evaluate(`charioxTabs.startAudioCapture(${JSON.stringify(target)})`);}
+  stopAudioCapture(target){return this.evaluate(`charioxTabs.stopAudioCapture(${JSON.stringify(target)})`);}
+  stopAllAudioCaptures(){return this.evaluate("charioxTabs.stopAllAudioCaptures()");}
   keepalive(target){this.keepaliveTarget=target;return this.evaluate(`charioxTabs.keepalive(${JSON.stringify(target)})`);}
   /** A target-specific read is geometry only, never active-Tab authority. */
   viewport(target){return this.evaluate(`charioxTabs.viewport(${JSON.stringify(target)})`,target===undefined?'viewport':undefined);}
@@ -271,7 +646,7 @@ export class ChromeTabGroups {
   nativeStateGuard(){return this.nativeState.guard();}
   cachedActive(){return this.nativeState.cachedActive();}
   cachedViewport(){return this.nativeState.cachedViewport();}
-  close(){this.agentOpeners.clear();this.nativeState.close();}
+  close(){this.agentOpeners.clear();this.audioOff?.();this.audioOff=null;this.nativeState.close();}
   /** groups: [{target_ids, label, mark?}] — one native group per agent label. */
   async sync(groups) {
     // The title carries the agent's live mark ("● Mara", a spinner while it acts); the colour stays the agent's own.

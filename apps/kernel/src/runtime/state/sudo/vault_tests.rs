@@ -741,6 +741,7 @@ fn owner_credential(f: &Fixture, id: &str, hosts: &[&str], generated_in: Option<
                     payment_card: None,
                     use_binding: Some(crate::config::VaultUseBinding {
                         target: crate::config::VaultUseTarget::site(hosts[0]).unwrap(),
+                        extra_targets: Vec::new(),
                         value_kind: crate::config::VaultValueKind::Secret,
                     }),
                     created_by_kind: Some("vault_generate".into()),
@@ -1034,6 +1035,7 @@ async fn vopen_cards_ask_each_time_and_never_resolve_without_approval() {
     let _sudo = elevated(f);
     let binding = crate::config::VaultUseBinding {
         target: crate::config::VaultUseTarget::site(SITE).unwrap(),
+        extra_targets: Vec::new(),
         value_kind: crate::config::VaultValueKind::PaymentCard,
     };
     let credential: UserCredentialConfig = serde_json::from_value(json!({
@@ -1097,6 +1099,7 @@ async fn answer_card(
             Some(crate::local::KernelConnectionClass::Terminal),
         )
         .await
+        .map(|_| ())
 }
 
 /// The owner's pending payment decision in the asking agent's Room, once a fill raised it.
@@ -1951,6 +1954,7 @@ async fn allow_card(
             Some(class),
         )
         .await
+        .map(|_| ())
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11 PAYMENT PASSPHRASE RULE (owner, 11-09): a card payment is made only
@@ -2310,6 +2314,7 @@ async fn vrec_owner_created_entry_fills_and_audits_refusal_without_sudo() {
         kind: "Password".into(),
         use_binding: crate::config::VaultUseBinding {
             target: crate::config::VaultUseTarget::site(SITE).unwrap(),
+            extra_targets: Vec::new(),
             value_kind: Default::default(),
         },
         value: crate::local::VaultPassphrase::new("vrec-owner-only-value"),

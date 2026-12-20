@@ -26,6 +26,7 @@ done
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 rev=$(git -C "$repo" rev-parse --verify --quiet "$REV^{commit}") || { echo "pack-bundle: $REV is not a commit" >&2; exit 2; }
+node "$repo/scripts/check-kernel-browser-embedded-assets.mjs" --repo "$repo" --rev "$rev" || { echo "pack-bundle: $rev has incomplete embedded browser controller assets" >&2; exit 1; }
 (cd "$CALL_AUDIO" && sha256sum --quiet -c SHA256SUMS) || { echo "pack-bundle: $CALL_AUDIO does not match its SHA256SUMS" >&2; exit 1; }
 
 B="${OUT:?}/chariox-phone-arm64"
@@ -39,13 +40,13 @@ install -m 0644 "$CALL_AUDIO"/*.ko "$CALL_AUDIO/MANIFEST" "$CALL_AUDIO/SHA256SUM
 git -C "$repo" archive --format=tar "$rev:deploy/local-linux" \
   install-user.sh start-kernel.sh chariox-kernel.service chariox-app-bwrap.apparmor | tar -xf - -C "${B:?}/local-linux"
 git -C "$repo" archive --format=tar "$rev:devices/oneplus6/bundle" | tar -xf - -C "${B:?}"
-git -C "$repo" archive --format=tar "$rev:devices/oneplus6" provision-phone.sh lockdown.sh autologin.sh call-audio/call-audio-modules.sh | tar -xf - -C "${B:?}"
+git -C "$repo" archive --format=tar "$rev:devices/oneplus6" provision-phone.sh phone_update.py lockdown.sh autologin.sh call-audio/call-audio-modules.sh | tar -xf - -C "${B:?}"
 {
   echo "oss_head=$rev"
   echo "target=aarch64-unknown-linux-gnu (Debian trixie glibc)"
   echo "call_audio=$(grep -E '^(release|build)=' "$CALL_AUDIO/MANIFEST" | tr '\n' ' ')"
   echo "packed=$(date -u +%FT%TZ)"
 } > "$B/BUILD_INFO"
-(cd "$B" && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
+(cd "$B" && find . -type f ! -path ./SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS)
 tar -C "${OUT:?}" -cf - chariox-phone-arm64 | xz -T0 -6 > "${OUT:?}/chariox-phone-arm64.tar.xz"
 sha256sum "$OUT/chariox-phone-arm64.tar.xz"

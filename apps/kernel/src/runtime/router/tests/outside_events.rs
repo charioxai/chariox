@@ -163,7 +163,7 @@ fn outside_event_requests_are_refused_without_the_external_agent_class() {
                 caller.caller.connection_class = Some(class);
                 assert_kernel_access_refusal(
                     router.dispatch(caller, request).await,
-                    "require a local external access grant",
+                    "need a local external access grant",
                 );
             }
         }

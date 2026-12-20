@@ -164,7 +164,7 @@ pub(crate) const METAAGENT_GUIDES: &[MetaagentGuide] = &[
         title: "Phone and machine settings",
         summary: "Changes Wi-Fi, Bluetooth, mobile data, the SIM, the sound volume and the screen brightness of the machine a kernel runs on, reads its battery, looks up and changes the contacts in its address book, and says what to do with each refusal.",
         tags: &["device", "phone", "wifi", "bluetooth", "mobile", "sound", "brightness", "battery", "contacts"],
-        commands: &["chariox.kernel_request"],
+        commands: &["chariox_kernel_request"],
         body: include_str!("metaagent_guides/device/phone-settings.md"),
     },
 ];

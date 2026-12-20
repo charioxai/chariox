@@ -23,6 +23,7 @@ impl KernelRuntimeState {
         self.authorize_current_external_command()?;
         let origin_prompt_id;
         let mut discovery_cursor = None;
+        let mut requested_load_skill = None;
         let request = match tool {
             crate::transport::runtime_tools::LIST_SKILLS_TOOL => {
                 let args: ListSkillsArgs = serde_json::from_value(arguments)
@@ -42,6 +43,7 @@ impl KernelRuntimeState {
                     .map_err(|_| failure("load_skill requires skill_id and the current origin_prompt_id; model-supplied explicit authority is not accepted"))?;
                 self.current_skill_tool_prompt(session.id(), agent.id(), &args.origin_prompt_id)?;
                 origin_prompt_id = args.origin_prompt_id;
+                requested_load_skill = Some(args.skill_id.clone());
                 SkillsV2Request::Load {
                     session_id: session.id().into(),
                     agent_id: agent.id().into(),
@@ -116,7 +118,7 @@ impl KernelRuntimeState {
             }
             _ => return Err(failure("unknown skill runtime tool")),
         };
-        let response = self
+        let response = match self
             .execute_skills_catalog_request_with_origin(
                 request,
                 agent.owner_user_id().into(),
@@ -126,7 +128,26 @@ impl KernelRuntimeState {
                     prompt_id: origin_prompt_id.clone(),
                 }),
             )
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(DaemonError::LocalTransport { message, .. })
+                if requested_load_skill.is_some()
+                    && message
+                        == super::super::skills_catalog_runtime::ALREADY_SUPPLIED_SKILL_ERROR =>
+            {
+                return Ok(RuntimeToolResult {
+                    ok: true,
+                    payload: serde_json::json!({
+                        "kind": "already_loaded",
+                        "already_loaded": true,
+                        "skill_id": requested_load_skill.unwrap_or_default(),
+                        "message": message,
+                    }),
+                });
+            }
+            Err(error) => return Err(error),
+        };
         let crate::local::LocalDaemonResponse::SkillsV2 { result } = response else {
             return Err(failure("unexpected home catalog response"));
         };
@@ -179,18 +200,22 @@ impl KernelRuntimeState {
         origin_prompt_id: &str,
     ) -> Result<crate::session::PromptQueueItem, DaemonError> {
         let session = self.owned.session_store.get_session(session_id)?;
-        self.owned
+        let running = self
+            .owned
             .prompt_state_owner
             .active_prompt_for_agent(&session, agent_id)
-            .filter(|prompt| {
-                prompt.id() == origin_prompt_id
-                    && prompt.status() == crate::session::PromptStatus::Running
-            })
-            .ok_or_else(|| {
-                failure(
-                    "skill tool belongs to a different or finished turn; use the current prompt_id",
-                )
-            })
+            .filter(|prompt| prompt.status() == crate::session::PromptStatus::Running);
+        match running {
+            Some(prompt) if prompt.id() == origin_prompt_id => Ok(prompt),
+            // Row 1274: only the calling agent's own running turn is named.
+            Some(prompt) => Err(failure(&crate::runtime::state::earlier_turn_id_refusal(
+                "skill tool belongs to an earlier turn",
+                prompt.id(),
+            ))),
+            None => Err(failure(
+                "skill tool belongs to a different or finished turn; use the current prompt_id",
+            )),
+        }
     }
 
     async fn approve_skill_mutation(

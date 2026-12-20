@@ -189,6 +189,7 @@ impl SessionSnapshotProjection {
         let prompt_activity = prompt_activity.read();
         let active_turns = app.active_turn_store().snapshot();
         let completed_git_turn_snapshots = app.completed_git_turn_snapshot_store();
+        let now_ms = crate::session::unix_epoch_ms();
         let mut agent_activity = agent_activity_for_session_projection(
             &session,
             |agent_id| {
@@ -201,13 +202,14 @@ impl SessionSnapshotProjection {
             },
             &prompt_activity,
             &active_turns,
-            crate::session::unix_epoch_ms(),
+            now_ms,
             unread_for_user_id,
             |agent_id| {
                 completed_git_turn_snapshots.latest_projection_for_agent(session.id(), agent_id)
             },
         );
         drop(prompt_activity);
+        floor_unattached_provider_waits(&mut agent_activity, app.started_at_ms(), now_ms);
         app.session_state_projection_store()
             .project_external_observed_activity(session.id(), &mut agent_activity);
         let processes = crate::runtime::process_resources::for_session(
@@ -433,6 +435,26 @@ pub(crate) fn agent_activity_for_session_projection(
     }
 
     activity
+}
+
+/// Floors provider-wait clocks at `floor_ms` for `Working` agents that have no live provider run
+/// attached (e.g., cold-restarted prompts restored before recovery launches a provider run).
+pub(crate) fn floor_unattached_provider_waits(
+    activity: &mut BTreeMap<String, AgentRuntimeActivity>,
+    floor_ms: u64,
+    now_ms: u64,
+) {
+    for entry in activity.values_mut() {
+        if entry.status == AgentRuntimeStatus::Working
+            && entry
+                .active_turn
+                .as_ref()
+                .and_then(|turn| turn.provider_run_id.as_deref())
+                .is_none()
+        {
+            entry.liveness.floor_provider_wait(floor_ms, now_ms);
+        }
+    }
 }
 
 pub(super) fn active_turn_for_session_agent<'a>(

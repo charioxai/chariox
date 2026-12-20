@@ -22,10 +22,19 @@ test("W0 ages read in plain words", () => {
   assert.equal(formatWaitAge(-5), "0 s")
 })
 
-test("W1 a command or job names the command and its age", () => {
-  assert.equal(text(events({ kind: "background_command", label: "command cargo test -p chariox-kernel", since: ago(12 * MIN) })), "Waiting on: cargo test -p chariox-kernel (12 min)")
+test("W1 a command or job names the command, its age and that it runs in the background", () => {
+  assert.equal(text(events({ kind: "background_command", label: "command cargo test -p chariox-kernel", since: ago(12 * MIN) })), "Waiting on: cargo test -p chariox-kernel, in background (12 min)")
   const long = "command " + "x".repeat(80)
-  assert.equal(text(events({ kind: "background_command", label: long, since: ago(MIN) })), `Waiting on: ${"x".repeat(47)}… (1 min)`)
+  assert.equal(text(events({ kind: "background_command", label: long, since: ago(MIN) })), `Waiting on: ${"x".repeat(47)}…, in background (1 min)`)
+})
+
+test("row 1282: a background wait on a unit reads as background, a foreground command keeps its own timer", () => {
+  // The agent's `events.process` wait on a systemd unit: the process runs beside the agent for 26 minutes.
+  const watcher = text(events({ kind: "background_command", label: "command systemctl is-active build.service", since: ago(26 * MIN) }))
+  assert.equal(watcher, "Waiting on: systemctl is-active build.service, in background (26 min)")
+  // The agent's own foreground tool call is not a background wait: it keeps its start and its timer.
+  const foreground: AgentLiveness = { waiting_on: { kind: "tool", detail: "cargo build", since_ms: ago(26 * MIN) }, waiting_events: [] }
+  assert.equal(text(foreground), "running cargo build since 04:34 (26 min)")
 })
 
 test("row 868: a declared wait names what the agent waits for and when it expects it", () => {
@@ -115,4 +124,33 @@ test("row 36 (g): a long tool call reads running <tool> since its start, never w
   const liveness: AgentLiveness = { waiting_on: { kind: "tool", detail: "Bash", since_ms: Date.parse("2026-11-24T04:40:00Z") } }
   assert.equal(text(liveness), "running Bash since 04:40 (20 min)")
   assert.equal(agentStatusLine({ state: "running", liveness }, NOW, { timeZone: "UTC" }), "running Bash since 04:40 (20 min)")
+})
+
+test("row 1283: a long silent tool call shows its run time and how long it has produced no output", () => {
+  const silentFromStart: AgentLiveness = {
+    last_activity_at_ms: ago(35 * MIN),
+    waiting_on: { kind: "tool", detail: "run_command", since_ms: ago(31 * MIN) },
+  }
+  assert.equal(text(silentFromStart), "Running run_command · 31 min, no output for 31 min")
+  assert.equal(agentStatusLine({ state: "running", liveness: silentFromStart }, NOW, { timeZone: "UTC" }), "Running run_command · 31 min, no output for 31 min")
+
+  const silentAfterOutput: AgentLiveness = {
+    last_activity_at_ms: ago(10 * MIN),
+    waiting_on: { kind: "tool", detail: "Bash", since_ms: ago(12 * MIN) },
+  }
+  assert.equal(text(silentAfterOutput), "Running Bash · 12 min, no output for 10 min")
+
+  // Active streaming output (< 30 s ago) on a long tool keeps the non-silent running wording.
+  const activeLong: AgentLiveness = {
+    last_activity_at_ms: ago(5_000),
+    waiting_on: { kind: "tool", detail: "Bash", since_ms: Date.parse("2026-11-24T04:40:00Z") },
+  }
+  assert.equal(text(activeLong), "running Bash since 04:40 (20 min)")
+
+  // Short normal tool calls (< 30 s) stay quiet to avoid footer flicker.
+  const brief: AgentLiveness = {
+    last_activity_at_ms: ago(5_000),
+    waiting_on: { kind: "tool", detail: "Bash", since_ms: ago(10_000) },
+  }
+  assert.equal(text(brief), undefined)
 })

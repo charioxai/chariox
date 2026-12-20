@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { discoverMailConfig } from './autoconfig.mjs';
+import { ISPDB_PROVIDERS } from './ispdb-snapshot.mjs';
 import { classifyMailAuthError, mailSetupPlan } from './oauth-setup.mjs';
 import { canonicalPinnedMessage, computeMessageDigest, sha256Hex } from './canonical.mjs';
 import { sanitizeHtml } from './html-sanitize.mjs';
 import { generateRfc822MessageId, initRecipientOutcomes } from './outbox.mjs';
+import { parseSanitizedFromAddress, sanitizeSenderDisplayName } from './sender-name.mjs';
 
 /**
  * Signed UI actions registration list (must match `schemas/ui-actions.json` verbatim).
@@ -32,16 +34,23 @@ function assertSupportedPort(port, role) {
 }
 
 export class MailActions {
-  constructor({ db, sync, outbox, dns, fetchFn, log, uiActions }) {
+  constructor({ db, sync, outbox, dns, fetchFn, notifications = null, log, uiActions }) {
     this.db = db;
     this.sync = sync;
     this.outbox = outbox;
     this.dns = dns;
     this.fetchFn = fetchFn;
+    this.notifications = notifications;
     this.log = log;
     this.uiActions = uiActions ?? [];
     this.changeSeq = 0;
     this.changeLog = [];
+  }
+
+  #clearMailNotifications(messageIds) {
+    if (!Array.isArray(messageIds) || messageIds.length === 0) return;
+    if (typeof this.notifications?.clear !== 'function') return;
+    Promise.resolve(this.notifications.clear(messageIds)).catch(() => {});
   }
 
   recordChange(kind, detail = {}) {
@@ -74,6 +83,7 @@ export class MailActions {
         email: a.email,
         displayName: a.displayName,
         provider: a.providerId,
+        vaultAccountLabel: a.vaultAccountLabel,
         status: a.status,
         lastErrorCode: a.lastErrorCode,
         unreadCount: a.unreadCount,
@@ -105,27 +115,22 @@ export class MailActions {
 
   viewChanges({ since = 0 } = {}) {
     const earliest = this.changeLog.length > 0 ? this.changeLog[0].seq : this.changeSeq + 1;
-    const dropped = since > 0 && since < earliest - 1;
+    const dropped = since > this.changeSeq || (since > 0 && since < earliest - 1);
     const changes = this.changeLog.filter((c) => c.seq > since).slice(0, 128);
     return { latest: this.changeSeq, dropped, changes };
   }
 
   viewAccount() {
     const accounts = this.db.listAccounts();
-    return { account: accounts.length === 1 ? accounts[0].id : '' };
+    return { account: accounts.length === 1 ? accounts[0].vaultAccountLabel || accounts[0].id : '' };
   }
 
   // ---- Backend confirmation previews (<= 12 plain text rows) ----
 
   mailSendPreview(input) {
     const rows = [
-      { label: 'Account', value: clip(input?.accountId || 'unknown', 380) },
-      { label: 'From', value: clip(input?.from || '', 380) },
       { label: 'To', value: clip((input?.to ?? []).join(', ') || '(none)', 380) },
     ];
-    if (input?.replyTo) {
-      rows.push({ label: 'Reply-To', value: clip(input.replyTo, 380) });
-    }
     if (input?.cc?.length) {
       rows.push({ label: 'Cc', value: clip(input.cc.join(', '), 380) });
     }
@@ -133,17 +138,16 @@ export class MailActions {
       rows.push({ label: 'Bcc', value: clip(input.bcc.join(', '), 380) });
     }
     rows.push({ label: 'Subject', value: clip(input?.subject || '(no subject)', 380) });
+    const bodyPreview = String(input?.textBody || '').replace(/[\r\n\t]+/g, ' ').trim();
+    rows.push({ label: 'Text', value: clip(bodyPreview || '(empty)', 380) });
     if (input?.parts?.length) {
-      const names = input.parts.map((p) => `${p.filename} (${p.disposition}, ${p.sizeBytes} B)`).join(', ');
+      const names = input.parts.map((p) => p.filename || 'attachment').join(', ');
       rows.push({ label: 'Attachments', value: clip(names, 380) });
     }
-    const bodyPreview = String(input?.textBody || '(empty body)').replace(/[\r\n\t]+/g, ' ').trim();
-    rows.push({ label: 'Body preview', value: clip(bodyPreview || '(empty)', 380) });
     const sendAfterMs = Number(input?.sendAfterMs ?? 0);
     if (Number.isFinite(sendAfterMs) && sendAfterMs > 0) {
       rows.push({ label: 'Scheduled for', value: clip(new Date(sendAfterMs).toISOString(), 380) });
     }
-    rows.push({ label: 'Digest', value: clip(String(input?.messageDigest || ''), 380) });
     return { rows: rows.slice(0, 12) };
   }
 
@@ -235,10 +239,11 @@ export class MailActions {
     if (prev && prev.vaultBindingId && input.vaultBindingId && prev.vaultBindingId !== input.vaultBindingId) {
       this.sync?.stopIdle?.(input.id);
     }
+    const senderName = sanitizeSenderDisplayName(input.displayName, input.email);
     const account = this.db.upsertAccount({
       id: input.id,
       email: input.email,
-      displayName: input.displayName || input.email,
+      displayName: senderName,
       color: input.color || '#2563eb',
       authKind: input.authKind || 'app_password',
       vaultAccountLabel: input.vaultAccountLabel,
@@ -250,6 +255,21 @@ export class MailActions {
     // Ensure default INBOX folder row exists immediately so UI can render.
     this.db.upsertFolder({ accountId: account.id, path: 'INBOX', specialUse: 'inbox' });
     this.sync?.startIdle?.(account.id);
+    this.sync?.startPeriodicPoll?.();
+    if (typeof this.sync?.syncAccount === 'function') {
+      this.db.setAccountStatus(account.id, 'syncing', null);
+      this.recordChange('account_registered', { accountId: account.id });
+      queueMicrotask(() => {
+        this.sync.syncAccount(account.id).catch((err) => {
+          this.log?.write?.(
+            'debug',
+            'initial account sync failed',
+            JSON.stringify({ accountId: account.id, error: err?.message ?? String(err) }),
+          );
+        });
+      });
+      return { account: this.db.getAccount(account.id) ?? account };
+    }
     this.recordChange('account_registered', { accountId: account.id });
     return { account };
   }
@@ -272,9 +292,61 @@ export class MailActions {
     return { results: await this.sync.syncAllAccounts() };
   }
 
+  #isDraftsFolderQuery(input = {}) {
+    const folder = String(input.folder ?? '').trim();
+    if (!folder) return false;
+    if (folder.toLowerCase() === 'drafts') return true;
+    const folders = this.db.listFolders(input.accountId ?? null);
+    return folders.some(
+      (f) => f.specialUse === 'drafts' && (f.path === folder || f.path.toLowerCase() === folder.toLowerCase()),
+    );
+  }
+
   mailSearch(input = {}) {
-    const messages = this.db.searchMessages(input);
-    return { messages: messages.map(summarizeMessage) };
+    const messages = this.db.searchMessages(input).map(summarizeMessage);
+    if (!input.unreadOnly && !input.starredOnly && this.#isDraftsFolderQuery(input)) {
+      const drafts = this.db.listDrafts(input);
+      if (drafts.length > 0) {
+        const accountsById = new Map(this.db.listAccounts().map((a) => [a.id, a]));
+        const folders = this.db.listFolders(input.accountId ?? null);
+        const draftFolderPathByAccount = new Map();
+        for (const f of folders) {
+          if (f.specialUse === 'drafts' && !draftFolderPathByAccount.has(f.accountId)) {
+            draftFolderPathByAccount.set(f.accountId, f.path);
+          }
+        }
+        const draftSummaries = drafts.map((d) => {
+          const acc = accountsById.get(d.accountId);
+          const env = d.envelope ?? {};
+          const folderPath = draftFolderPathByAccount.get(d.accountId) || String(input.folder || 'Drafts');
+          return {
+            id: d.id,
+            draftId: d.id,
+            draftVersion: d.version,
+            isLocalDraft: true,
+            occurrenceId: `local-draft:${d.id}`,
+            threadId: `local-draft:${d.id}`,
+            accountId: d.accountId,
+            folder: folderPath,
+            subject: env.subject || '(no subject)',
+            from: parseSanitizedFromAddress(env.from, acc?.email || ''),
+            to: (env.to ?? []).map((addr) => ({ name: '', address: String(addr) })),
+            dateMs: d.updatedAtMs,
+            snippet: String(d.textBody || '').replace(/\s+/g, ' ').trim().slice(0, 180),
+            unread: false,
+            starred: false,
+            labels: ['Draft'],
+            hasAttachments: Array.isArray(d.parts) && d.parts.length > 0,
+          };
+        });
+        const limit = Math.min(Math.max(1, Number(input.limit ?? 150)), 500);
+        const merged = [...draftSummaries, ...messages]
+          .sort((a, b) => (b.dateMs || 0) - (a.dateMs || 0))
+          .slice(0, limit);
+        return { messages: merged };
+      }
+    }
+    return { messages };
   }
 
   mailRead(input = {}) {
@@ -581,7 +653,8 @@ export class MailActions {
         : this.db.getDefaultIdentity(account.id);
     const identityId = identity?.id || input.identityId || `id-${account.id}-default`;
     const fromEmail = identity?.email || account.email;
-    const from = identity?.name ? `${identity.name} <${fromEmail}>` : fromEmail;
+    const safeSenderName = sanitizeSenderDisplayName(identity?.name, fromEmail);
+    const from = safeSenderName ? `${safeSenderName} <${fromEmail}>` : fromEmail;
     const prefs = this.db.getPreferences();
 
     let inReplyTo = input.inReplyTo ?? undefined;
@@ -692,6 +765,55 @@ export class MailActions {
         messageDigest,
       },
     };
+  }
+
+  mailDraftGet({ draftId } = {}) {
+    const id = String(draftId ?? '').trim();
+    if (!id) {
+      const err = new Error('draftId is required');
+      err.code = 'INVALID_ARGUMENT';
+      throw err;
+    }
+    const draft = this.db.getDraft(id);
+    if (!draft) {
+      const err = new Error(`Draft not found: ${id}`);
+      err.code = 'DRAFT_NOT_FOUND';
+      throw err;
+    }
+    const env = draft.envelope ?? {};
+    const stagedParts = (draft.parts ?? []).map((p) => ({
+      stagedPartId: p.stagedPartId || p.id,
+      filename: p.filename,
+      contentType: p.contentType,
+      disposition: p.disposition,
+      ...(p.contentId ? { contentId: p.contentId } : {}),
+      ...(p.sizeBytes != null ? { sizeBytes: p.sizeBytes } : {}),
+    }));
+    const response = {
+      draftId: draft.id,
+      draftVersion: draft.version,
+      accountId: draft.accountId,
+      identityId: draft.identityId,
+      to: Array.isArray(env.to) ? env.to : [],
+      cc: Array.isArray(env.cc) ? env.cc : [],
+      bcc: Array.isArray(env.bcc) ? env.bcc : [],
+      subject: env.subject ?? '',
+      replyTo: env.replyTo ?? '',
+      inReplyTo: env.inReplyTo ?? null,
+      references: Array.isArray(env.references) ? env.references : [],
+      textBody: draft.textBody ?? '',
+      htmlBody: draft.htmlBody ?? null,
+      isHtmlMode: Boolean(draft.htmlBody),
+      stagedParts,
+      updatedAtMs: draft.updatedAtMs,
+    };
+    const MAX_SERIALIZED_DRAFT_RESPONSE_BYTES = 192 * 1024;
+    if (Buffer.byteLength(JSON.stringify(response), 'utf8') > MAX_SERIALIZED_DRAFT_RESPONSE_BYTES) {
+      const err = new Error('Serialized draft response exceeds 192 KiB App view result budget');
+      err.code = 'SNAPSHOT_TOO_LARGE';
+      throw err;
+    }
+    return response;
   }
 
   async mailSend(input) {
@@ -891,6 +1013,9 @@ export class MailActions {
       throw err;
     }
 
+    if (moved.length > 0 && targetFolder !== 'inbox') {
+      this.#clearMailNotifications(moved);
+    }
     this.recordChange('mail_moved', { count: moved.length, targetFolder });
     return { moved: moved.length, undoToken };
   }
@@ -958,6 +1083,9 @@ export class MailActions {
         undoToken,
       });
     }
+    if (read === true && updated > 0) {
+      this.#clearMailNotifications(messageIds);
+    }
     this.recordChange('mail_flagged', { updated });
     return { updated, undoToken };
   }
@@ -1023,7 +1151,25 @@ export class MailActions {
   }
 
   mailDelete({ messageIds }) {
-    return this.mailMove({ messageIds, targetFolder: 'trash' });
+    const realMessageIds = [];
+    const draftIds = [];
+    for (const id of messageIds ?? []) {
+      if (this.db.getMessageById(id)) {
+        realMessageIds.push(id);
+      } else if (this.db.getDraft(id)) {
+        draftIds.push(id);
+      }
+    }
+    let discardedDrafts = 0;
+    for (const draftId of draftIds) {
+      const undone = this.mailUndo({ undoToken: `draft:${draftId}` });
+      if (undone?.undone) discardedDrafts += 1;
+    }
+    if (realMessageIds.length === 0) {
+      return { moved: 0, discardedDrafts, undoToken: null };
+    }
+    const movedRes = this.mailMove({ messageIds: realMessageIds, targetFolder: 'trash' });
+    return discardedDrafts > 0 ? { ...movedRes, discardedDrafts } : movedRes;
   }
 
   mailDeletePermanent({ messageIds }) {
@@ -1068,6 +1214,9 @@ export class MailActions {
         },
       });
     }
+    if (deleted > 0) {
+      this.#clearMailNotifications(messageIds);
+    }
     this.recordChange('mail_deleted_permanent', { deleted });
     return { deleted };
   }
@@ -1096,6 +1245,22 @@ export class MailActions {
 
   async mailSetupDiscover({ email }) {
     return await discoverMailConfig(email, { fetchFn: this.fetchFn, dns: this.dns });
+  }
+
+  /**
+   * Asks the open Mail window to show Settings > Add Account with this address filled in and its servers
+   * discovered. The person taps "Sign in with Google" (or the provider's own button) themselves: no sign-in
+   * starts here, and nothing is stored.
+   */
+  mailOpenAddAccount({ email } = {}) {
+    const address = typeof email === 'string' ? email.trim() : '';
+    if (address.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) {
+      const err = new Error('mail_open_add_account needs one email address');
+      err.code = 'INVALID_INPUT';
+      throw err;
+    }
+    this.recordChange('open_add_account', { email: address });
+    return { ok: true, email: address };
   }
 
   async mailSetupPlan({ email, preferredRoute = null, authError = null, providerId = null } = {}) {

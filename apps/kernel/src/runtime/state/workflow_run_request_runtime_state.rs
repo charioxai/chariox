@@ -18,6 +18,27 @@ impl KernelRuntimeState {
         Result<LocalDaemonResponse, DaemonError>,
         Option<crate::session::RuntimeSession>,
     ) {
+        self.execute_workflow_invoke_endpoint_request_with_dedupe(
+            request,
+            caller_user_id,
+            caller_agent_id,
+            new_workflow_code,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn execute_workflow_invoke_endpoint_request_with_dedupe(
+        &self,
+        request: crate::local::InvokeWorkflowEndpointRequest,
+        caller_user_id: &str,
+        caller_agent_id: Option<&str>,
+        new_workflow_code: Option<&crate::workflow_code::WorkflowCodeCompileAndApplyResult>,
+        peer_start_key: Option<&str>,
+    ) -> (
+        Result<LocalDaemonResponse, DaemonError>,
+        Option<crate::session::RuntimeSession>,
+    ) {
         let owned = &self.owned;
         let before_admission_error = |error| {
             owned.workflow_code_dispatch_refusal(&request.session_id, new_workflow_code, error)
@@ -57,7 +78,7 @@ impl KernelRuntimeState {
                     Err(error) => return (Err(before_admission_error(error)), None),
                 };
                 let (outcome, dispatches) = match owned
-                    .workflow_enqueue_prompt_by_agent_and_maybe_start(
+                    .workflow_enqueue_prompt_by_agent_and_maybe_start_with_dedupe(
                         &request.session_id,
                         &request.workflow_ref,
                         &request.endpoint_ref,
@@ -68,6 +89,7 @@ impl KernelRuntimeState {
                         caller_agent_id.is_none().then_some(caller_user_id),
                         obligation.as_deref(),
                         new_workflow_code,
+                        peer_start_key,
                     ) {
                     Ok(outcome) => outcome,
                     Err(error) => return (Err(error), None),

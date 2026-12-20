@@ -297,6 +297,26 @@ async fn async_main(
             "local_socket_path": config.local_socket_path.display().to_string(),
         }),
     );
+    // Bind the local IPC socket before TCP, PID file, or durable state bootstrap so a second
+    // kernel started against the same home/socket refuses immediately with the socket path.
+    let unix_listener =
+        match chariox_kernel::local::LocalIpcListener::bind(config.local_socket_path.clone()) {
+            Ok(listener) => listener,
+            Err(error) => {
+                chariox_kernel::logging::error_with_fields(
+                    "daemon.startup",
+                    "kernel local socket startup refused",
+                    serde_json::json!({
+                        "local_socket_path": config.local_socket_path.display().to_string(),
+                        "error": error.to_string(),
+                    }),
+                );
+                return Err(chariox_kernel::DaemonError::LocalTransport {
+                    operation: "bind Unix websocket",
+                    message: error.to_string(),
+                });
+            }
+        };
     let bind_started = Instant::now();
     let boot_listener = chariox_kernel::runtime_transport::KernelBootListener::bind(
         &config.kernel_websocket_host,
@@ -347,8 +367,9 @@ async fn async_main(
         }),
     );
 
+    app.warm_device_caches();
     chariox_kernel::logging::info("daemon.main", app.startup_message());
-    let result = app.run_on_listener(boot_listener.into_listener()?).await;
+    let result = app.run_on_boot_listener(boot_listener, unix_listener).await;
     #[cfg(unix)]
     if let Some(error) = chariox_kernel::hot_reload::finish() {
         // Everything already stopped as for a restart: exit as failed, so the

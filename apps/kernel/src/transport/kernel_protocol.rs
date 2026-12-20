@@ -266,6 +266,11 @@ pub(crate) enum KernelEvent {
         removed_project_ids: Vec<String>,
         sessions: Vec<RoomListSessionSummary>,
         removed_session_ids: Vec<String>,
+        /// Row 1134: assistants that appeared or changed, and those gone (`docs/ASSISTANTS.md`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        assistants: Vec<crate::local::AssistantView>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed_assistant_ids: Vec<String>,
     },
     ClientCatalogChanged {
         revision: u64,
@@ -616,9 +621,47 @@ pub(crate) fn room_list_rows_changed_event(
             && previous.sessions == snapshot.sessions
             && previous.sessions_total == snapshot.sessions_total
             && previous.sessions_next_cursor == snapshot.sessions_next_cursor
+            && previous.assistants == snapshot.assistants
     }) {
         return None;
     }
+    let previous_assistants = previous_snapshot
+        .map(|previous| {
+            previous
+                .assistants
+                .iter()
+                .map(|assistant| (assistant.assistant_id.as_str(), assistant))
+                .collect::<BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
+    let assistants = snapshot
+        .assistants
+        .iter()
+        .filter(|assistant| {
+            previous_assistants
+                .get(assistant.assistant_id.as_str())
+                .copied()
+                != Some(*assistant)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let current_assistant_ids = snapshot
+        .assistants
+        .iter()
+        .map(|assistant| assistant.assistant_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let removed_assistant_ids = previous_snapshot
+        .map(|previous| {
+            previous
+                .assistants
+                .iter()
+                .filter(|assistant| {
+                    !current_assistant_ids.contains(assistant.assistant_id.as_str())
+                })
+                .map(|assistant| assistant.assistant_id.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let previous_sessions = previous_snapshot
         .map(|previous| {
             previous
@@ -692,6 +735,8 @@ pub(crate) fn room_list_rows_changed_event(
         removed_project_ids,
         sessions,
         removed_session_ids,
+        assistants,
+        removed_assistant_ids,
     })
 }
 
@@ -1261,6 +1306,9 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
         DaemonError::ProviderAccountNameTaken { .. } => {
             kernel_error("provider_account_name_taken", error, false)
         }
+        DaemonError::DuplicateProviderAccount { .. } => {
+            kernel_error("provider_account_duplicate", error, false)
+        }
         DaemonError::ProviderLoginCodeIncomplete => {
             kernel_error("provider_login_code_incomplete", error, false)
         }
@@ -1271,6 +1319,9 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
             kernel_error("provider_login_vault_entry_unavailable", error, false)
         }
         DaemonError::ProviderAccountCopy {
+            code, retryable, ..
+        } => kernel_error(code, error, *retryable),
+        DaemonError::ManagedContext {
             code, retryable, ..
         } => kernel_error(code, error, *retryable),
         DaemonError::VaultUnlock {
@@ -1336,6 +1387,9 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
         }
         DaemonError::ProviderDevStubDisabled => {
             kernel_error(crate::error::PROVIDER_DEV_STUB_DISABLED_CODE, error, false)
+        }
+        DaemonError::WorkflowCodeCpuLimitExceeded { .. } => {
+            kernel_error("workflow_code_cpu_limit_exceeded", error, false)
         }
         DaemonError::ProviderProtocol { .. } => {
             kernel_error("provider_protocol_error", error, true)
@@ -1440,6 +1494,7 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
                 crate::runtime::cloud_api_client::cloud_error_is_retryable(error),
             )
         }
+        DaemonError::StorageFull { .. } => kernel_error("storage_full", error, false),
         DaemonError::LocalTransport { .. } => kernel_error("local_transport_error", error, true),
         DaemonError::PtySpawn { .. } => kernel_error("pty_spawn_failed", error, true),
         DaemonError::TooManyOpenFiles => kernel_error("too_many_open_files", error, true),

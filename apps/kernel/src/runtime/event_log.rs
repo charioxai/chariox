@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use tokio::sync::{mpsc, Mutex, OwnedMutexGuard};
 
 pub const DEFAULT_EVENT_ID_RESERVATION_BLOCK: u64 = 100_000;
-pub const DEFAULT_PERSISTENT_EVENT_MAX_BYTES: u64 = 50 * 1024 * 1024;
+pub const DEFAULT_PERSISTENT_EVENT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 pub const DEFAULT_PERSISTENT_EVENT_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
 const PERSISTENT_COMPACTION_SKIP_LIMIT: u64 = 1_024;
 const PERSISTENT_COMPACTION_FILE_GROWTH_MULTIPLIER: u64 = 1;
@@ -193,6 +193,12 @@ impl<E: Clone + Serialize + Send + 'static> EventLog<E> {
         event: E,
     ) -> io::Result<LoggedEvent<E>> {
         self.append_with_json(stream_id, event, None).await
+    }
+
+    /// Allocates a monotonically increasing event id without writing an ephemeral
+    /// event to the replay log.
+    pub fn next_event_id(&self) -> io::Result<u64> {
+        self.event_ids.next()
     }
 
     async fn append_with_json(
@@ -1056,7 +1062,11 @@ where
         let logged_jsonl_bytes = logged_event_jsonl_bytes(&logged)?;
         stream.retain(logged, logged_jsonl_bytes);
     }
-    let compacted = !apply_retention(&mut streams, retention, unix_epoch_ms()).is_empty();
+    let file_exceeded_budget = retention
+        .max_total_bytes
+        .is_some_and(|max_bytes| payload.len() as u64 > max_bytes);
+    let compacted = !apply_retention(&mut streams, retention, unix_epoch_ms()).is_empty()
+        || file_exceeded_budget;
     Ok((streams, compacted))
 }
 

@@ -257,6 +257,7 @@ fn local_kernel_access_protocol_451_has_no_session_scope_or_bearer() {
     );
     let grant = KernelAccessGrant {
         covered: Vec::new(),
+        covered_jobs: Vec::new(),
         grant_id: "g".into(),
         owner_user_id: "local".into(),
         holder_pid: 42,
@@ -664,6 +665,7 @@ fn kernel_access_938_lets_the_kernel_pick_the_holder_own_no_wait_and_report_one_
                 code: "access_refused".into(),
                 message: "the user refused access".into(),
             }),
+            kernels: Vec::new(),
         },
     };
     let value = serde_json::to_value(&status).unwrap();
@@ -678,6 +680,117 @@ fn kernel_access_938_lets_the_kernel_pick_the_holder_own_no_wait_and_report_one_
     assert_eq!(
         serde_json::from_value::<LocalDaemonResponse>(value).unwrap(),
         status
+    );
+}
+
+// Row 509: granted status lists this kernel and every gateway-reachable kernel covered by the grant/reach.
+#[test]
+fn kernel_access_1040_covered_kernels_shape_and_omission() {
+    use crate::local::{
+        GatewayKernelStatus, GatewayKernelVia, KernelAccessCoveredKernel, KernelAccessHolderState,
+        KernelAccessStatus,
+    };
+
+    assert_eq!(
+        LOCAL_DAEMON_PROTOCOL_VERSION,
+        crate::test_support::expected_local_protocol_version()
+    );
+    let granted = LocalDaemonResponse::KernelAccessStatus {
+        status: KernelAccessStatus {
+            state: KernelAccessHolderState::Granted,
+            holder_pid: 42,
+            holder_executable: "/usr/bin/codex".into(),
+            holder_harness: Some("codex".into()),
+            grant: None,
+            follows: None,
+            reason: None,
+            kernels: vec![
+                KernelAccessCoveredKernel {
+                    kernel_id: "k-local".into(),
+                    name: "mac".into(),
+                    reason: "local kernel covered by owner's agent reach".into(),
+                    via: None,
+                    status: Some(GatewayKernelStatus::Online),
+                },
+                KernelAccessCoveredKernel {
+                    kernel_id: "k-rent".into(),
+                    name: "gpu-box".into(),
+                    reason:
+                        "owner's kernel covered by owner's agent reach (no new approval needed)"
+                            .into(),
+                    via: Some(GatewayKernelVia::Hosted),
+                    status: Some(GatewayKernelStatus::Online),
+                },
+                KernelAccessCoveredKernel {
+                    kernel_id: "k-paired".into(),
+                    name: "b3".into(),
+                    reason: "paired kernel covered by owner's agent reach (no new approval needed)"
+                        .into(),
+                    via: Some(GatewayKernelVia::SelfHosted),
+                    status: Some(GatewayKernelStatus::Offline),
+                },
+            ],
+        },
+    };
+    let wire = serde_json::to_value(&granted).unwrap();
+    assert_eq!(
+        wire,
+        serde_json::json!({
+            "KernelAccessStatus": {
+                "status": {
+                    "state": "granted",
+                    "holder_pid": 42,
+                    "holder_executable": "/usr/bin/codex",
+                    "holder_harness": "codex",
+                    "kernels": [
+                        {
+                            "kernel_id": "k-local",
+                            "name": "mac",
+                            "reason": "local kernel covered by owner's agent reach",
+                            "status": "online"
+                        },
+                        {
+                            "kernel_id": "k-rent",
+                            "name": "gpu-box",
+                            "reason": "owner's kernel covered by owner's agent reach (no new approval needed)",
+                            "via": "hosted",
+                            "status": "online"
+                        },
+                        {
+                            "kernel_id": "k-paired",
+                            "name": "b3",
+                            "reason": "paired kernel covered by owner's agent reach (no new approval needed)",
+                            "via": "self_hosted",
+                            "status": "offline"
+                        }
+                    ]
+                }
+            }
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<LocalDaemonResponse>(wire).unwrap(),
+        granted
+    );
+    // Uncovered callers omit `kernels` completely.
+    let uncovered = LocalDaemonResponse::KernelAccessStatus {
+        status: KernelAccessStatus {
+            state: KernelAccessHolderState::NotRequested,
+            holder_pid: 42,
+            holder_executable: "/usr/bin/codex".into(),
+            holder_harness: None,
+            grant: None,
+            follows: None,
+            reason: None,
+            kernels: Vec::new(),
+        },
+    };
+    let uncovered_wire = serde_json::to_value(&uncovered).unwrap();
+    assert!(
+        uncovered_wire["KernelAccessStatus"]["status"]
+            .get("kernels")
+            .is_none(),
+        "{uncovered_wire}"
     );
 }
 
@@ -821,6 +934,7 @@ fn durable_kernel_access_reattach_protocol_1040_shape() {
         term: KernelAccessTerm::UntilHolderExits,
         expires_at_ms: None,
         covered: Vec::new(),
+        covered_jobs: Vec::new(),
         durable_identity_id: Some(identity.identity_id.clone()),
     };
     let listed = LocalDaemonResponse::KernelAccessGrantsListed {
@@ -848,4 +962,63 @@ fn durable_kernel_access_reattach_protocol_1040_shape() {
         listed_value["KernelAccessGrantsListed"]["durable_identities"][0]["identity_id"],
         "durable-0123456789abcdef"
     );
+}
+
+#[test]
+fn scheduled_job_cover_protocol_1041_shapes_are_versioned() {
+    use crate::local::{
+        CoverKernelAccessJobRequest, CoveredJob, CoveredJobSummary, KernelAccessGrant,
+        KernelAccessTerm,
+    };
+    assert_eq!(
+        LOCAL_DAEMON_PROTOCOL_VERSION,
+        crate::test_support::expected_local_protocol_version()
+    );
+    let request = LocalDaemonRequest::CoverKernelAccessJob(CoverKernelAccessJobRequest {
+        name: "release-idle-boats".into(),
+    });
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        serde_json::json!({"CoverKernelAccessJob": {"name": "release-idle-boats"}})
+    );
+    assert!(serde_json::from_value::<LocalDaemonRequest>(
+        serde_json::json!({"CoverKernelAccessJob": {"name": "a", "extra": true}})
+    )
+    .is_err());
+    let response = LocalDaemonResponse::KernelAccessJobCovered {
+        grant_id: "access-1".into(),
+        job: CoveredJob {
+            job_id: "job-01".into(),
+            name: "release-idle-boats".into(),
+            file: "/state/private/access-jobs/job-01.access".into(),
+        },
+    };
+    assert_eq!(
+        serde_json::from_value::<LocalDaemonResponse>(serde_json::to_value(&response).unwrap())
+            .unwrap(),
+        response
+    );
+    let grant = KernelAccessGrant {
+        grant_id: "access-1".into(),
+        owner_user_id: "local".into(),
+        holder_pid: 42,
+        holder_executable: "/usr/bin/agent".into(),
+        holder_harness: Some("claude".into()),
+        term: KernelAccessTerm::UntilHolderExits,
+        expires_at_ms: None,
+        covered: Vec::new(),
+        covered_jobs: vec![CoveredJobSummary {
+            job_id: "job-01".into(),
+            name: "release-idle-boats".into(),
+        }],
+        durable_identity_id: None,
+    };
+    let wire_grant = serde_json::to_value(&grant).unwrap();
+    assert_eq!(
+        wire_grant["covered_jobs"],
+        serde_json::json!([{"job_id": "job-01", "name": "release-idle-boats"}])
+    );
+    // Listed grant metadata carries no secret or file path.
+    assert!(wire_grant["covered_jobs"][0].get("file").is_none());
+    assert!(wire_grant["covered_jobs"][0].get("token").is_none());
 }

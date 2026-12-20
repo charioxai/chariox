@@ -19,6 +19,7 @@ mod agent_tree;
 mod agent_triggers;
 mod agent_utility;
 mod apps;
+mod assistants;
 mod browser_import;
 mod calls;
 mod capability;
@@ -33,6 +34,7 @@ mod dictation;
 mod event_publication;
 mod external_provider_session;
 mod file_transfer;
+mod folder_sync;
 mod history;
 mod job;
 mod kernel_access;
@@ -71,12 +73,14 @@ mod runtime_identity;
 mod screenshot;
 mod session_control;
 mod slice;
+mod store;
 mod terminal_command_catalog;
 mod terminal_interaction;
 mod ui_surface;
 mod usage_snapshot;
 mod vault_secret;
 mod voice;
+mod voice_conversation;
 mod watcher;
 mod workflow;
 mod workflow_notification;
@@ -91,6 +95,7 @@ pub use agent_tree::*;
 pub use agent_triggers::*;
 pub use agent_utility::*;
 pub use apps::*;
+pub use assistants::*;
 pub use browser_import::*;
 pub use calls::*;
 pub use capability::*;
@@ -105,6 +110,7 @@ pub use dictation::*;
 pub use event_publication::*;
 pub use external_provider_session::*;
 pub use file_transfer::*;
+pub use folder_sync::*;
 pub use history::*;
 pub use job::*;
 pub use kernel_access::*;
@@ -143,12 +149,14 @@ pub use runtime_identity::*;
 pub use screenshot::*;
 pub use session_control::*;
 pub use slice::*;
+pub use store::*;
 pub use terminal_command_catalog::*;
 pub use terminal_interaction::*;
 pub use ui_surface::*;
 pub use usage_snapshot::*;
 pub use vault_secret::*;
 pub use voice::*;
+pub use voice_conversation::*;
 pub use watcher::*;
 pub use workflow::*;
 pub use workflow_notification::*;
@@ -828,4 +836,66 @@ pub use workspace::*;
 /// OpenMessages notifications and incoming SMS reply approvals.
 /// Local 1040 adds airplane mode and Do not disturb to Device and its watched areas.
 /// Local 1040: `VaultLockCause::KernelRestarted` (`kernel_restarted`) and cold-restart Vault lock status.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1040;
+/// Local 1041 (row 1156): adds privacy-safe `LockState.notifications` (`LockNotificationSummary`
+/// counts without content while locked) and allows emergency calls, incoming calls and read-only
+/// status bar areas over the device lock screen.
+/// Local 1041 (row 1164): adds grouped `LocalDaemonRequest::Store(StoreRequest)` ->
+/// `LocalDaemonResponse::Store { result: StoreResponse }` (`list`, `get`, `install`) for
+/// browsing and installing signed Chariox Store Apps (with roomless owner approval support).
+/// Local 1041 (row 1134, relay peer unchanged): `Assistants { action }` -> `Assistants { result }` (list, create,
+/// ensure_default, set_default, rename, delete; `docs/ASSISTANTS.md`) and `RoomListSnapshot.assistants`.
+/// Local 1041 (row 1053): agent calls on a live voice (`CallVoiceMode::Duplex`, `CallAudit.voice_fallback`,
+/// `CallAudit.voice_timing`), the person's live voice setting (`VoiceStatus.live_voice`, `VoiceCommand::SetLiveVoice`),
+/// `CallAgentChoice` without its own voice fields, and `VoiceCapabilityProvider.vault_key` in place of
+/// `agent_provider_id`.
+/// Local 1041 (row 1163): Apps may omit `ui` for headless/background packages; `AppReleaseSummary`
+/// and `AppInstallationSummary` carry `has_view: bool` so launchers omit viewless Apps while Settings > Apps keeps them.
+/// Local 1041 (row 570): optional `billed_cost` (`MachineBilledCost`) on `ControlPlaneResponse::Machine` and `ControlPlaneMachineRow`.
+/// Local 1041 (row 413): `SkillsV2` adds paged `native_details_batch` to read native
+/// skill details for a Project (and/or focused agent) in one request instead of one per skill.
+/// Local 1041 (row 844, relay peer unchanged): adds `WorkflowRegistrySource` (`entry_name`, `version`,
+/// `source_scope`, `source_sha256`, `definition_sha256`) as optional `registry_source` on
+/// `WorkflowDefinition`, `WorkflowRun`, and `RoomWorkflowRunSummary`, plus optional `version` on
+/// `WorkflowRegistryEntryMetadata`.
+/// Local 1041 (row 819, peer 464): adds `CoverKernelAccessJob` -> `KernelAccessJobCovered` and
+/// `KernelAccessGrant.covered_jobs` so an approved agent can cover a scheduled job it set up
+/// (launchd, cron, systemd timer) with a mode-0600 file bound to its grant or reach identity.
+/// Local 1041 (row 509, relay peer 464): `KernelAccessStatus.kernels` lists the kernels (this kernel and
+/// gateway-reachable owner/paired/managed kernels) already covered by an active grant or owner-agent reach,
+/// with why each is covered; absent when access is not granted. `RequestKernelAccess` naming an already-covered
+/// kernel returns `kernel_access_already_granted` without raising a card.
+/// Local 1041 (row 239): the owner's jobs on the agents' job driver, `RunCommand` `JobRun`, `JobList` and `JobShow`
+/// answered by `JobStarted`, `JobsListed` and `JobShown` (`chariox jobs run|list|show`).
+/// Local 1041 (row 1225): Notification Center for all machines: structured `origin` (`origin_kind`,
+/// label, `app_id`, `item_target`) and kernel-computed `delivery` (`banner_and_sound` / `center_only`)
+/// on `PersonInboxCard`, durable `seen_at_ms` + `InboxCardChange::Seen` (24h seen / 7d unseen expiry),
+/// `SetAppNotificationRule` + `PersonInbox.app_rules` (Phone/Messages banner, Mail/other Apps center only),
+/// `PersonInboxNoticeAction::{OpenPhone, OpenApp}`, `CallCommand::MarkMissedSeen`, and `CallServiceStatus.missed_count`.
+/// Local 1041 (row 1223, relay peer 464): `NotificationSourceKind::PersonCards`, the kernel's source of the cards
+/// that need the person (`opened`, `answered`, `withdrawn`, `expired`; the card named, never its text), followed by
+/// outside agents (`SubscribeEvents{sources}`) and the owner's agents and workflows on any of the owner's kernels.
+/// Local 1041 (row 1144): headless archived Rooms. `ListArchivedSessions` -> `ArchivedSessionsListed`,
+/// `RestoreSession` -> `SessionRestored`, and the `archived_rooms` kernel resource list and restore
+/// the caller's ended Rooms outside archived Projects.
+/// Local 1041 (row 845, relay peer 464): cross-machine room workflow start via relay peer request.
+/// Local 1041 (row 1145): Contacts extensions (`CONTACTS_LIST_LIMIT_MAX` raised to 2000, `list` pagination
+/// `offset`/`next_offset`, `favorite`/`is_me`/`photo_data_url`/`organization` on contacts, and vCard
+/// 2.1/3.0/4.0 `preview_import`, `import_vcard`, `undo_import`, `export_vcard`).
+/// Local 1041 (row 871): Room Browser tab ownership (`owner_room_id` on tabs, `owner_scope` on `StateWait`,
+/// expanded `Room`-scoped browser commands) and `DisplaySubscribe.focused` + `DisplayFocus` for CPU-bound fallback.
+/// Local 1041 (row 1064, peer 464): `VaultUseBinding.extra_targets`, `VaultUseTarget::HttpHeader`, and `OwnerVaultRequest::{AddUse, RemoveUse}`.
+/// Local 1041 (row 1172, peer 464): generic plain-folder synchronization between paired
+/// machines of one owner (`CreateFolderSync`, `ListFolderSyncs`, `GetFolderSyncStatus`,
+/// `SetFolderSyncPaused`, `RemoveFolderSync`) and the `folder_syncs` live kernel resource.
+/// Local 1041 (row 526, relay peer unchanged): adds optional `ExecOutcome::TimedOut.phase`
+/// (`admission_wait`, `spawning`, `running`, `output_drain`, `cleanup`) on `RunCommand` `exec_output`.
+/// Local 1041 (row 788): `InteractionOutcome` adds `dismissed` for waiting-card dismissal (card hidden while
+/// the agent keeps waiting), and waiting Question cards use choice id `dismiss` for Dismiss instead of `cancel`.
+/// Local 1041 (row 1226): kind-only lock-screen cards (`LockState.cards`, `LockScreenCard`,
+/// `LockScreenCardKind`) beside the row 1156 counts, and `LockState.do_not_disturb`.
+/// Local 1041 (row 507, peer 464): `Machine login` Vault Kind (`VaultUseTarget::MachineLogin { kernel_id }`) for privileged sudo on its machine.
+/// Local 1041 (row 1312): optional `unavailable_peers` (`ProviderAccountCopyUnavailablePeer`) on `ProviderAccountCopyOffers`.
+/// Local 1041 (row 1246, relay peer unchanged): dictation `set_languages {languages, auto_detect}` replaces
+/// `set_language`, and status reports `languages`, `auto_detect` and `languages_chosen`.
+/// Local 1041 (row 1399): `PowerState.not_charging_reason` (`NotChargingReason`) explaining why a plugged-in battery is not charging.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;

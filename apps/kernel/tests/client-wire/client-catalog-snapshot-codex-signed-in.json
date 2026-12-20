@@ -328,7 +328,7 @@
                 }
               }
             },
-            "name": "Claude -p",
+            "name": "Claude",
             "remote_machine_aliases": []
           },
           {
@@ -584,7 +584,7 @@
                 }
               }
             },
-            "name": "Claude headless",
+            "name": "Claude interactive",
             "remote_machine_aliases": []
           },
           {
@@ -632,11 +632,11 @@
           "backends": [
             {
               "id": "claude-p",
-              "label": "Claude -p"
+              "label": "Claude"
             },
             {
               "id": "claude-headless",
-              "label": "Claude headless"
+              "label": "Claude interactive"
             }
           ],
           "commands": [],
@@ -677,8 +677,8 @@
       },
       "revisions": {
         "provider_accounts": "<provider-accounts-revision>",
-        "provider_catalog": "33621ec5446590565a7be2e8fd309d7625828c7f0588d588677ea1f6a701c68e",
-        "provider_commands": "d0975276002407b22fd140cedab6e909bf9b280d8de8361f96ca659a71a8edf1",
+        "provider_catalog": "015233c0ba386f9099e1fbbb3ec7228bb97f71c1ad697788beba7f23e758c2ee",
+        "provider_commands": "5c6e99bf7485e323f7c84249278fc7a42a89b228b37ea07e0947ec6a5141b48e",
         "terminal_commands": "sha256:7746987a2a487be6028adf70d53bb4923d857451f7c7feeaed9b91a80c41603d"
       },
       "terminal_commands": {

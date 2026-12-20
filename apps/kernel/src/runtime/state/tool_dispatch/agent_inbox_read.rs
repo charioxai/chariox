@@ -111,7 +111,7 @@ impl KernelRuntimeState {
         // `after` only pages: a row at or below it that was never shown is returned again.
         let mut open = store.agent_unread_inbox(room, actor, 0, after, work.as_deref())?;
         let unread_full = open.len() >= ledger::INBOX_PAGE;
-        store.scan_agent_inbox(room, actor, after, work.as_deref(), |event| {
+        store.scan_agent_inbox_open(room, actor, after, work.as_deref(), |event| {
             if ledger::is_open(&event) {
                 open.push(event);
             }
@@ -171,9 +171,7 @@ impl KernelRuntimeState {
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
         let store = &self.owned.durable_state_store;
         let event = store
-            .agent_work_inbox(room, actor, sequence.saturating_sub(1), work)?
-            .into_iter()
-            .find(|event| event.sequence == sequence)
+            .agent_work_inbox_event(room, actor, sequence, work)?
             .ok_or_else(|| ledger::error("event unavailable in this inbox"))?;
         let reader = self.owned.agent_store.get_agent(actor)?;
         let (relation, view) = self.inbox_event_view(room, &reader, &event, offset)?;
@@ -389,23 +387,30 @@ impl KernelRuntimeState {
         args: &serde_json::Value,
         now: u64,
     ) -> Result<serde_json::Value, DaemonError> {
+        const ACK_WRITER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
         let handled = args["handled"].as_bool().unwrap_or(false);
         let work = self.owned.sudo_work_task(room, actor);
         if let Some(through) = args["through"].as_u64() {
             let (mut candidates, mut skipped) = (Vec::new(), Vec::new());
             let mut plain_acked_timers = Vec::new();
             let mut unsettled_acked_timers = Vec::new();
-            let (mut cursor, mut settled) = (0, 0);
+            let (mut cursor, mut visited_candidates, mut settled_acknowledged) =
+                (0, 0usize, 0usize);
             loop {
-                let page = self.owned.durable_state_store.agent_work_inbox(
-                    room,
-                    actor,
-                    cursor,
-                    work.as_deref(),
-                )?;
+                let page = self
+                    .owned
+                    .durable_state_store
+                    .agent_work_inbox_ack_candidates(
+                        room,
+                        actor,
+                        cursor,
+                        through,
+                        work.as_deref(),
+                    )?;
                 let Some(last) = page.last().map(|event| event.sequence) else {
                     break;
                 };
+                visited_candidates += page.len();
                 // A row the agent was never shown stays as it is, whatever sequence the ack names.
                 let unread: std::collections::HashSet<u64> = self
                     .owned
@@ -414,7 +419,7 @@ impl KernelRuntimeState {
                     .into_iter()
                     .map(|event| event.sequence)
                     .collect();
-                for event in page.iter().filter(|event| event.sequence <= through) {
+                for event in &page {
                     let is_timer = self.is_timer_event(event)?;
                     let other_work_timer = is_timer
                         && turn
@@ -458,10 +463,10 @@ impl KernelRuntimeState {
                             unsettled_acked_timers.push(event.sequence);
                         }
                     } else {
-                        settled += 1;
+                        settled_acknowledged += 1;
                     }
                 }
-                if last >= through {
+                if page.len() < ledger::INBOX_PAGE || last >= through {
                     break;
                 }
                 cursor = last;
@@ -472,17 +477,17 @@ impl KernelRuntimeState {
                     acknowledged: acked,
                     unsettled,
                     other_work,
-                } = self
-                    .owned
-                    .durable_state_store
-                    .agent_lifecycle(Operation::AckEach {
+                } = self.owned.durable_state_store.agent_lifecycle_bounded(
+                    Operation::AckEach {
                         room: room.into(),
                         agent: actor.into(),
                         sequences: candidates,
                         handled,
                         now,
                         reader: turn,
-                    })?
+                    },
+                    ACK_WRITER_TIMEOUT,
+                )?
                 else {
                     return Err(ledger::error("inbox acknowledgement returned no result"));
                 };
@@ -498,6 +503,15 @@ impl KernelRuntimeState {
             }
             let mut result = serde_json::json!({"acknowledged": acknowledged, "skipped": skipped});
             if acknowledged.is_empty() {
+                let settled = if unsettled_acked_timers.is_empty() && skipped.is_empty() {
+                    let total = self
+                        .owned
+                        .durable_state_store
+                        .agent_work_inbox_count_through(room, actor, through, work.as_deref())?;
+                    total.saturating_sub(visited_candidates) + settled_acknowledged
+                } else {
+                    settled_acknowledged
+                };
                 result["reason"] = nothing_acknowledged(
                     through,
                     settled,
@@ -517,9 +531,7 @@ impl KernelRuntimeState {
         let event = self
             .owned
             .durable_state_store
-            .agent_work_inbox(room, actor, seq.saturating_sub(1), work.as_deref())?
-            .into_iter()
-            .find(|event| event.sequence == seq)
+            .agent_work_inbox_event(room, actor, seq, work.as_deref())?
             .ok_or_else(|| {
                 ledger::error(if work.is_some() {
                     "event is deferred outside this sudo work"
@@ -534,16 +546,17 @@ impl KernelRuntimeState {
         }
         let is_timer = self.is_timer_event(&event)?;
         let ledger::Outcome::Event(acked) =
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::Ack {
+            self.owned.durable_state_store.agent_lifecycle_bounded(
+                Operation::Ack {
                     room: room.into(),
                     agent: actor.into(),
                     sequence: seq,
                     handled,
                     now,
                     reader: turn,
-                })?
+                },
+                ACK_WRITER_TIMEOUT,
+            )?
         else {
             return Err(ledger::error("inbox acknowledgement returned no result"));
         };

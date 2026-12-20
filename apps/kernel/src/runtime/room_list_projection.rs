@@ -568,6 +568,7 @@ fn build_room_list_snapshot_from_summaries(
         launch_target,
         provider_accounts: Vec::new(),
         git_credentials: Vec::new(),
+        assistants: Vec::new(),
     })
 }
 

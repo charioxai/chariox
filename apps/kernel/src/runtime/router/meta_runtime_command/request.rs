@@ -3,10 +3,11 @@ use super::spawn_args::{parse_deadline_after, parse_meta_agent_spawn_args};
 use super::*;
 use crate::local::{
     CheckProjectEnvironmentRequest, CreateSliceBackupRequest, GetProjectEnvironmentRequest,
-    ImportProjectEnvironmentEntriesRequest, KernelConnectionClass, ListSlicesRequest,
-    MoveAgentToLocalRequest, MoveAgentToRemoteRequest, RestoreSliceBackupRequest,
-    RunProjectEnvironmentSetupRequest, SliceStateSaveMode, SliceStateSaveRequest,
-    SliceStateSaveScope, SliceStateStatusRequest,
+    ImportProjectEnvironmentEntriesRequest, KernelConnectionClass,
+    ListQueuedWorkflowPromptsRequest, ListSlicesRequest, MoveAgentToLocalRequest,
+    MoveAgentToRemoteRequest, RestoreSliceBackupRequest, RunProjectEnvironmentSetupRequest,
+    SliceStateSaveMode, SliceStateSaveRequest, SliceStateSaveScope, SliceStateStatusRequest,
+    UpdateQueuedWorkflowPromptRequest,
 };
 
 pub(super) const PARENT_USAGE: &str = "usage: agent parent <agent-ref> <new-parent-ref|none>";
@@ -846,22 +847,51 @@ pub(super) fn meta_workflow_request(
             }))
         }
         Some("run" | "start") => {
+            const USAGE: &str =
+                "usage: workflow run <workflow-ref> <endpoint-ref> [--queue <queue-ref>] [prompt]";
             if args.len() < 3 {
-                return Err(meta_command_error(
-                    "usage: workflow run <workflow-ref> <endpoint-ref> [prompt]",
-                ));
+                return Err(meta_command_error(USAGE));
             }
+            // `--queue` names the workflow's prompt queue the run waits in; a queue with a higher
+            // priority starts first, so an urgent invocation goes ahead of ordinary ones.
+            let (queue_ref, prompt) = match args.get(3).map(String::as_str) {
+                Some("--queue") => match args.get(4) {
+                    Some(queue_ref) => (Some(queue_ref.clone()), &args[5..]),
+                    None => return Err(meta_command_error(USAGE)),
+                },
+                _ => (None, &args[3..]),
+            };
             Ok(LocalDaemonRequest::InvokeWorkflowEndpoint(
                 InvokeWorkflowEndpointRequest {
                     session_id: session.id().to_string(),
                     workflow_ref: args[1].clone(),
                     endpoint_ref: args[2].clone(),
-                    queue_ref: None,
-                    prompt: (!args[3..].is_empty()).then(|| args[3..].join(" ")),
+                    queue_ref,
+                    prompt: (!prompt.is_empty()).then(|| prompt.join(" ")),
                     publication_invocation: None,
                 },
             ))
         }
+        Some("queue") => match args.get(1).map(String::as_str) {
+            Some("list") if args.len() == 2 => Ok(LocalDaemonRequest::ListQueuedWorkflowPrompts(
+                ListQueuedWorkflowPromptsRequest {
+                    session_id: session.id().to_string(),
+                },
+            )),
+            // Raising a waiting invocation moves it to a higher-priority queue; nothing is cancelled
+            // and its prompt stays as it was.
+            Some("move") if args.len() == 4 => Ok(LocalDaemonRequest::UpdateQueuedWorkflowPrompt(
+                UpdateQueuedWorkflowPromptRequest {
+                    session_id: session.id().to_string(),
+                    queue_item_ref: args[2].clone(),
+                    prompt: None,
+                    queue_ref: Some(args[3].clone()),
+                },
+            )),
+            _ => Err(meta_command_error(
+                "usage: workflow queue list | workflow queue move <queue-item-ref> <queue-ref>",
+            )),
+        },
         Some("runs") => Ok(LocalDaemonRequest::ListWorkflowRuns(
             ListWorkflowRunsRequest {
                 session_id: session.id().to_string(),

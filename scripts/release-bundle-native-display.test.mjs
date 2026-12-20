@@ -11,7 +11,7 @@ const matrixEntry = platform => workflow.match(new RegExp(`- platform: ${platfor
 test('the Linux release kernel is built with native-display and pinned LGPL FFmpeg libraries', () => {
   assert.match(matrixEntry('linux-x64'), /kernel_features: --features chariox-kernel\/native-display\n/);
   assert.match(workflow, /cargo build --release --locked \$\{\{ matrix\.kernel_features \}\} -p chariox-kernel /);
-  const install = workflow.match(/- name: Install native display build dependencies\n\s+if: matrix\.platform == 'linux-x64'\n\s+run: \|\n\s+sudo apt-get update\n\s+sudo apt-get install -y (.+)\n/);
+  const install = workflow.match(/- name: Install native display build dependencies\n\s+if: startsWith\(matrix\.platform, 'linux-'\)\n\s+run: \|\n\s+sudo apt-get update\n\s+sudo apt-get install -y (.+)\n/);
   assert.ok(install, 'the Linux build job installs the native display build libraries');
   const ciPackages = ci.match(/run: sudo apt-get install -y xvfb (libx11-dev .+)\n/)?.[1];
   assert.equal(install[1], ciPackages, 'release and CI compile native-display against the same libraries');
@@ -19,17 +19,44 @@ test('the Linux release kernel is built with native-display and pinned LGPL FFmp
   assert.match(workflow, /build-ffmpeg\.sh --output/);
   assert.match(ci, /build-ffmpeg\.sh --output/);
   assert.match(workflow, /unsigned\/lib\/chariox\/display-codecs/);
+  assert.match(workflow, /libva\.so\.2/);
+  assert.match(workflow, /libva-drm\.so\.2/);
+  assert.match(workflow, /libdrm\.so\.2/);
   assert.match(workflow, /COPYING\.LGPLv2\.1/);
+  assert.match(workflow, /COPYING\.VAAPI-MIT/);
   assert.match(workflow, /FFMPEG-NOTICE\.txt/);
   const buildFfmpeg = readFileSync(new URL('../apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh', import.meta.url), 'utf8');
+  assert.match(buildFfmpeg, /--enable-vaapi/);
+  assert.match(buildFfmpeg, /--enable-encoder=h264_vaapi/);
   assert.match(buildFfmpeg, /COPYING\.LGPLv2\.1/);
+  assert.match(buildFfmpeg, /COPYING\.VAAPI-MIT/);
   assert.match(buildFfmpeg, /FFMPEG-NOTICE\.txt/);
   const dockerfile = readFileSync(new URL('../apps/kernel/slice-linux-docker/docker/Dockerfile', import.meta.url), 'utf8');
+  assert.match(dockerfile, /\/opt\/chariox-runtime-lib\/chariox\/display-codecs\/libva\.so\.2/);
+  assert.match(dockerfile, /\/opt\/chariox-runtime-lib\/chariox\/display-codecs\/libva-drm\.so\.2/);
+  assert.match(dockerfile, /\/opt\/chariox-runtime-lib\/chariox\/display-codecs\/libdrm\.so\.2/);
   assert.match(dockerfile, /\/opt\/chariox-runtime-lib\/chariox\/display-codecs\/COPYING\.LGPLv2\.1/);
+  assert.match(dockerfile, /\/opt\/chariox-runtime-lib\/chariox\/display-codecs\/COPYING\.VAAPI-MIT/);
   assert.match(dockerfile, /\/opt\/chariox-runtime-lib\/chariox\/display-codecs\/FFMPEG-NOTICE\.txt/);
   const checkRuntime = readFileSync(new URL('../apps/kernel/slice-linux-docker/docker/check-runtime.sh', import.meta.url), 'utf8');
+  assert.match(checkRuntime, /display-codecs\/libva\.so\.2/);
+  assert.match(checkRuntime, /display-codecs\/libva-drm\.so\.2/);
+  assert.match(checkRuntime, /display-codecs\/libdrm\.so\.2/);
   assert.match(checkRuntime, /display-codecs\/COPYING\.LGPLv2\.1/);
+  assert.match(checkRuntime, /display-codecs\/COPYING\.VAAPI-MIT/);
   assert.match(checkRuntime, /display-codecs\/FFMPEG-NOTICE\.txt/);
+});
+
+// Row 1348 (MP-08/MP-10): a phone runs its kernel browser in its own Xvfb, so its Room Browser video needs the same
+// native display worker and codec libraries as linux-x64; without them every video shows as a still picture.
+test('the linux-arm64 release kernel is built with native-display and ships the display codecs', async () => {
+  assert.match(matrixEntry('linux-arm64'), /kernel_features: --features chariox-kernel\/native-display\n/);
+  assert.match(matrixEntry('linux-arm64'), /glibc_floor: "2\.39"\n/);
+  assert.match(workflow, /- name: Build pinned LGPL FFmpeg display codec libraries\n\s+if: startsWith\(matrix\.platform, 'linux-'\)\n\s+run: \|\n\s+CHARIOX_GLIBC_FLOOR=\$\{\{ matrix\.glibc_floor \}\} bash /);
+  assert.match(workflow, /if \[\[ "\$\{\{ matrix\.platform \}\}" == linux-\* \]\]; then\n\s+mkdir -p unsigned\/lib\/chariox\/display-codecs/);
+  const { PLATFORMS } = await import('./release-bundle.mjs');
+  assert.deepEqual(PLATFORMS['linux-arm64'].lib, PLATFORMS['linux-x64'].lib);
+  assert.ok(PLATFORMS['linux-arm64'].lib.includes('chariox/display-codecs/libavcodec.so.61'));
 });
 
 test('macOS release kernels stay featureless', () => {
@@ -38,7 +65,9 @@ test('macOS release kernels stay featureless', () => {
 
 // MP-08/MP-10: exercise the actual ELF on a base image with no display stack.
 test('the Linux release job executes the bundled kernel on minimal Ubuntu', () => {
-  assert.match(workflow, /docker run --rm "\$\{labels\[@\]\}" -v "\$PWD\/unsigned:\/bundle:ro" ubuntu:22\.04 \/bundle\/bin\/chariox-kernel --help/);
+  assert.match(workflow, /docker run --rm "\$\{labels\[@\]\}" -v "\$PWD\/unsigned:\/bundle:ro" \$\{\{ matrix\.minimal_image \}\} \/bundle\/bin\/chariox-kernel --help/);
+  assert.match(matrixEntry('linux-x64'), /minimal_image: ubuntu:22\.04\n/);
+  assert.match(matrixEntry('linux-arm64'), /minimal_image: ubuntu:24\.04\n/);
 });
 
 // MP-08/MP-09: a release kernel opens its App workers only beside itself, so each platform's kernel build also

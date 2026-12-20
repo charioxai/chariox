@@ -3896,3 +3896,219 @@ async fn closing_a_terminal_reaps_a_child_delayed_past_the_first_poll() {
         .join(format!("{id}.json"))
         .exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row806_interactive_user_keystroke_echo_flushes_without_gather_delay() {
+    use base64::Engine as _;
+    let root = TempDir::new();
+    let service = service(root.path());
+    let terminal = service
+        .open(OpenRoomTerminal {
+            stdin: None,
+            project_environment: Default::default(),
+            scope: TerminalScope::room("room-1"),
+            working_directory: root.path().into(),
+            cols: 100,
+            rows: 30,
+            title: None,
+            opened_by: TerminalActor::User,
+            command: Some(vec!["/bin/cat".into()]),
+        })
+        .expect("cat terminal opens");
+    let id = terminal.terminal_id;
+    // Wait until the PTY is running and idle.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let initial = service
+        .read_output("room-1", &id, 0, Duration::ZERO)
+        .await
+        .expect("initial read");
+    let mut offset = initial.next_offset;
+
+    let mut latencies_ms = Vec::new();
+    for idx in 0..8u8 {
+        let ch = b'a' + idx;
+        let started = Instant::now();
+        service
+            .input("room-1", &id, &TerminalActor::User, &[ch])
+            .await
+            .expect("keystroke accepted");
+        let out = service
+            .read_output("room-1", &id, offset, Duration::from_secs(2))
+            .await
+            .expect("echo output");
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(out.data_base64)
+            .unwrap();
+        assert!(
+            bytes.contains(&ch),
+            "echo must contain typed byte {ch:?}, got {bytes:?}"
+        );
+        offset = out.next_offset;
+        latencies_ms.push(elapsed_ms);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    service.close("room-1", &id, &TerminalActor::User).unwrap();
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let median_ms = latencies_ms[latencies_ms.len() / 2];
+    assert!(
+        median_ms < 14.0,
+        "interactive keystroke echo must flush without the 16ms gather sleep (median={median_ms:.2}ms, all={latencies_ms:?})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row806_idle_pty_output_wakes_pump_immediately_without_100ms_poll() {
+    use base64::Engine as _;
+    let root = TempDir::new();
+    let service = service(root.path());
+    // Wait past ACTIVE_PUMP_WINDOW (500ms) so pump_task drops to PUMP_INTERVAL (100ms),
+    // then print a marker and check read_output wakes immediately via PtyOutputSignal.
+    let terminal = service
+        .open(OpenRoomTerminal {
+            stdin: None,
+            project_environment: Default::default(),
+            scope: TerminalScope::room("room-1"),
+            working_directory: root.path().into(),
+            cols: 100,
+            rows: 30,
+            title: None,
+            opened_by: TerminalActor::User,
+            command: Some(vec![
+                "python3".into(),
+                "-c".into(),
+                "import os,sys,time\nos.write(1,b'READY\\n')\ntime.sleep(0.65)\nt0=time.time()\nos.write(1,f'PING:{t0:.6f}\\n'.encode())\ntime.sleep(1.0)".into(),
+            ]),
+        })
+        .expect("python terminal opens");
+    let id = terminal.terminal_id;
+    let mut offset = 0u64;
+    let mut saw_ready = false;
+    while !saw_ready {
+        let out = service
+            .read_output("room-1", &id, offset, Duration::from_secs(3))
+            .await
+            .expect("ready read");
+        offset = out.next_offset;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(out.data_base64)
+            .unwrap();
+        if String::from_utf8_lossy(&bytes).contains("READY") {
+            saw_ready = true;
+        }
+    }
+    let out = service
+        .read_output("room-1", &id, offset, Duration::from_secs(3))
+        .await
+        .expect("ping read");
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(out.data_base64)
+        .unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    let sent_s: f64 = text
+        .split("PING:")
+        .nth(1)
+        .and_then(|s| s.lines().next())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or_else(|| panic!("expected PING timestamp in {text:?}"));
+    let lag_ms = (now_s - sent_s) * 1000.0;
+    service.close("room-1", &id, &TerminalActor::User).unwrap();
+    // On main without PtyOutputSignal wakeup, pump_task sleeps PUMP_INTERVAL (100ms) + GATHER_FRAME (16ms) => ~65-120ms lag.
+    // With PtyOutputSignal wakeup, pump_task drains within ~1ms (plus 16ms gather for non-interactive output) => < 40ms.
+    assert!(
+        lag_ms < 45.0,
+        "idle PTY output must wake pump_task via PtyOutputSignal without waiting for 100ms PUMP_INTERVAL (lag={lag_ms:.2}ms)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row806_user_input_cancels_in_flight_burst_gather_sleep() {
+    use base64::Engine as _;
+    let root = TempDir::new();
+    let service = Arc::new(service(root.path()));
+    // Print continuous small chunks every 6ms (keeping read_output inside GATHER_FRAME/GATHER_LIMIT)
+    // while simultaneously accepting stdin and echoing uppercase markers immediately.
+    let terminal = service
+        .open(OpenRoomTerminal {
+            stdin: None,
+            project_environment: Default::default(),
+            scope: TerminalScope::room("room-1"),
+            working_directory: root.path().into(),
+            cols: 100,
+            rows: 30,
+            title: None,
+            opened_by: TerminalActor::User,
+            command: Some(vec![
+                "python3".into(),
+                "-c".into(),
+                "import os,select,time\nos.write(1,b'START\\n')\nend=time.time()+3.0\nwhile time.time()<end:\n os.write(1,b'.')\n r,_,_=select.select([0],[],[],0.006)\n if r:\n  b=os.read(0,64)\n  if b: os.write(1,b'ECHO:'+b)\n".into(),
+            ]),
+        })
+        .expect("burst terminal opens");
+    let id = terminal.terminal_id;
+    let mut offset = 0u64;
+    let mut started_ok = false;
+    while !started_ok {
+        let out = service
+            .read_output("room-1", &id, offset, Duration::from_secs(2))
+            .await
+            .expect("start read");
+        offset = out.next_offset;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(out.data_base64)
+            .unwrap();
+        if String::from_utf8_lossy(&bytes).contains("START") {
+            started_ok = true;
+        }
+    }
+    // Start a read_output that enters GATHER_FRAME on the dot stream, then send user input mid-gather.
+    let reader = {
+        let service = Arc::clone(&service);
+        let id = id.clone();
+        tokio::spawn(async move {
+            service
+                .read_output("room-1", &id, offset, Duration::from_secs(2))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(8)).await;
+    let t_input = Instant::now();
+    service
+        .input("room-1", &id, &TerminalActor::User, b"Q\n")
+        .await
+        .expect("burst input accepted");
+    let first_out = reader.await.unwrap().expect("reader returns");
+    let cancel_ms = t_input.elapsed().as_secs_f64() * 1000.0;
+    let mut combined = base64::engine::general_purpose::STANDARD
+        .decode(first_out.data_base64)
+        .unwrap();
+    offset = first_out.next_offset;
+    while !String::from_utf8_lossy(&combined).contains("ECHO:Q")
+        && t_input.elapsed() < Duration::from_secs(2)
+    {
+        let out = service
+            .read_output("room-1", &id, offset, Duration::from_secs(2))
+            .await
+            .expect("echo follow read");
+        offset = out.next_offset;
+        combined.extend(
+            base64::engine::general_purpose::STANDARD
+                .decode(out.data_base64)
+                .unwrap(),
+        );
+    }
+    let echo_ms = t_input.elapsed().as_secs_f64() * 1000.0;
+    service.close("room-1", &id, &TerminalActor::User).unwrap();
+    assert!(
+        String::from_utf8_lossy(&combined).contains("ECHO:Q"),
+        "must observe echoed marker"
+    );
+    assert!(
+        cancel_ms < 20.0 && echo_ms < 30.0,
+        "user input must cancel in-flight gather sleep and flush echo promptly (cancel={cancel_ms:.2}ms, echo={echo_ms:.2}ms)"
+    );
+}

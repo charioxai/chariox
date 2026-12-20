@@ -6,12 +6,14 @@ use crate::error::DaemonError;
 use crate::local::{SoundCommand, SoundDevice, SoundState, SoundTarget};
 use crate::runtime::bounded_process::AsyncBoundedCommandExt as _;
 use futures_util::future::join_all;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
 const NODE: &str = "PipeWire:Interface:Node";
+const DEVICE: &str = "PipeWire:Interface:Device";
 const METADATA: &str = "PipeWire:Interface:Metadata";
 
 /// What a machine without sound control is missing.
@@ -150,6 +152,27 @@ impl Sound {
             SoundCommand::SetMuted { target, muted } => self.set_muted(target, muted).await,
             SoundCommand::SetDefault { target, id } => self.set_default(target, id).await,
         }
+    }
+
+    /// Whether the default PipeWire audio input is muted right now (`wpctl get-volume
+    /// @DEFAULT_AUDIO_SOURCE@` first for low latency, falling back to `pw-dump` + `wpctl`
+    /// when symbolic resolution is unavailable).
+    pub(super) async fn default_input_muted(&self) -> Result<Option<bool>, DaemonError> {
+        if let Ok(printed) = self
+            .read(&self.wpctl, &["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+            .await
+        {
+            let printed = String::from_utf8_lossy(&printed);
+            if let Some((_, muted)) = volume(&printed) {
+                return Ok(Some(muted));
+            }
+        }
+        let state = self.status().await?;
+        Ok(state
+            .inputs
+            .iter()
+            .find(|device| device.default)
+            .map(|device| device.muted))
     }
 
     async fn status(&self) -> Result<SoundState, DaemonError> {
@@ -318,29 +341,38 @@ impl Sound {
     }
 }
 
+const MONITOR_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
+const MONITOR_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const MONITOR_HEALTHY_RUN: Duration = Duration::from_secs(5);
+const MONITOR_FRAME_CAP_BYTES: usize = 8 * 1024 * 1024;
+
 /// Says each change of the sound devices, their volume, mute and defaults until the caller
 /// stops waiting. PipeWire tells its clients every change of its graph and has no bus to
 /// follow, so one `pw-dump --monitor` runs meanwhile and prints on each; nothing runs while
-/// nobody follows. A monitor that ends (PipeWire stopped) is started again when PipeWire's
-/// socket changes, never on a timer. Ends at once on a machine without PipeWire's tools.
+/// nobody follows. Only audio nodes and `default` audio metadata notify, so `pw-dump` and
+/// `wpctl get-volume` connecting as transient PipeWire clients never trigger a feedback loop.
+/// A monitor that ends (PipeWire stopped) is started again when PipeWire's socket changes,
+/// with exponential backoff if it exits quickly. Ends at once on a machine without PipeWire's
+/// tools.
 pub(super) async fn follow(
     runtime_dir: Option<&Path>,
     tool_path: Option<&OsStr>,
     call: Duration,
     tell: &Tell,
 ) {
-    use notify::{RecursiveMode, Watcher as _};
+    use notify::{EventKind, RecursiveMode, Watcher as _};
     let Some(runtime_dir) = runtime_dir else {
         return;
     };
     let (socket_changed, mut socket_changes) = tokio::sync::mpsc::channel(1);
     let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let socket = event.is_ok_and(|event| {
-            event.paths.iter().any(|path| {
-                path.file_name()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|name| name.starts_with("pipewire-0"))
-            })
+            !matches!(event.kind, EventKind::Access(_))
+                && event.paths.iter().any(|path| {
+                    path.file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|name| name == "pipewire-0")
+                })
         });
         if socket {
             let _ = socket_changed.try_send(());
@@ -353,26 +385,402 @@ pub(super) async fn follow(
     let Ok(_watcher) = watching else {
         return;
     };
+    let mut backoff: Option<Duration> = None;
     loop {
+        while socket_changes.try_recv().is_ok() {}
         match Sound::find(Some(runtime_dir), tool_path, call) {
             Ok(sound) => {
+                let started = tokio::time::Instant::now();
+                let mut filter = SoundMonitorFilter::default();
                 if let Some(mut printed) = sound.monitor() {
+                    let mut framer = SoundMonitorFramer::default();
                     let mut chunk = [0u8; 4096];
-                    // What it prints is not read: the state is asked for as a whole. It first
-                    // prints what there is, which says once what changed while it started.
-                    while matches!(printed.read(&mut chunk).await, Ok(read) if read > 0) {
-                        tell.changed();
+                    while let Ok(read) = printed.read(&mut chunk).await {
+                        if read == 0 {
+                            break;
+                        }
+                        framer.push(&chunk[..read], |frame| {
+                            if filter.apply_frame(frame) {
+                                tell.changed();
+                            }
+                        });
                     }
                 }
-                // The monitor ended: sound is gone or about to come back changed.
-                tell.changed();
+                if filter.saw_initial {
+                    // The monitor ended after running: sound is gone or about to come back changed.
+                    tell.changed();
+                }
+                if started.elapsed() >= MONITOR_HEALTHY_RUN {
+                    backoff = None;
+                } else {
+                    backoff = Some(backoff.map_or(MONITOR_BACKOFF_INITIAL, |current| {
+                        (current * 2).min(MONITOR_BACKOFF_MAX)
+                    }));
+                }
             }
             Err(Missing::Tools) => return,
-            Err(Missing::PipeWire) => {}
+            Err(Missing::PipeWire) => {
+                backoff = None;
+            }
         }
-        if socket_changes.recv().await.is_none() {
+        if !wait_for_pipewire_restart(&mut socket_changes, backoff).await {
             return;
         }
+    }
+}
+
+/// Waits for PipeWire's socket to change before starting another monitor, applying exponential
+/// backoff only when a previous monitor exited quickly so a broken PipeWire cannot spin-respawn.
+async fn wait_for_pipewire_restart(
+    socket_changes: &mut tokio::sync::mpsc::Receiver<()>,
+    backoff: Option<Duration>,
+) -> bool {
+    if socket_changes.recv().await.is_none() {
+        return false;
+    }
+    if let Some(delay) = backoff {
+        tokio::time::sleep(delay).await;
+    }
+    true
+}
+
+/// Frames complete top-level JSON arrays from `pw-dump --monitor`'s stdout stream so chunks
+/// split across reads (or multiple arrays per read) are parsed cleanly.
+#[derive(Default)]
+struct SoundMonitorFramer {
+    buffer: Vec<u8>,
+    started: bool,
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+}
+
+impl SoundMonitorFramer {
+    fn push(&mut self, bytes: &[u8], mut on_frame: impl FnMut(&[u8])) {
+        for &byte in bytes {
+            if !self.started {
+                if byte == b'[' {
+                    self.buffer.clear();
+                    self.buffer.push(byte);
+                    self.started = true;
+                    self.depth = 1;
+                    self.in_string = false;
+                    self.escape = false;
+                }
+                continue;
+            }
+            if self.buffer.len() >= MONITOR_FRAME_CAP_BYTES {
+                // Bound memory if a broken tool emits unbounded non-JSON output.
+                self.buffer.clear();
+                self.started = false;
+                self.depth = 0;
+                self.in_string = false;
+                self.escape = false;
+                on_frame(b"");
+                continue;
+            }
+            self.buffer.push(byte);
+            if self.in_string {
+                if self.escape {
+                    self.escape = false;
+                } else if byte == b'\\' {
+                    self.escape = true;
+                } else if byte == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => self.in_string = true,
+                b'[' | b'{' => self.depth += 1,
+                b']' | b'}' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        let frame = std::mem::take(&mut self.buffer);
+                        self.started = false;
+                        on_frame(&frame);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum TrackedSoundObject {
+    Node {
+        media_class: String,
+        node_name: Option<String>,
+        description: Option<String>,
+        props_params: serde_json::Value,
+    },
+    AudioDevice {
+        route_params: serde_json::Value,
+        profile_params: serde_json::Value,
+    },
+    DefaultMetadata {
+        default_sink: Option<String>,
+        default_source: Option<String>,
+    },
+    UntypedProps {
+        props_params: serde_json::Value,
+    },
+}
+
+#[derive(Default)]
+struct SoundMonitorFilter {
+    saw_initial: bool,
+    tracked: HashMap<u64, TrackedSoundObject>,
+    ignored: HashSet<u64>,
+}
+
+impl SoundMonitorFilter {
+    fn apply_frame(&mut self, frame: &[u8]) -> bool {
+        let Ok(objects) = serde_json::from_slice::<Vec<serde_json::Value>>(frame) else {
+            return true;
+        };
+        let mut changed = false;
+        for object in &objects {
+            if self.apply_object(object) {
+                changed = true;
+            }
+        }
+        if !self.saw_initial {
+            self.saw_initial = true;
+            return true;
+        }
+        changed
+    }
+
+    fn apply_object(&mut self, object: &serde_json::Value) -> bool {
+        let Some(id) = object["id"].as_u64() else {
+            return false;
+        };
+        if object.get("info").is_some_and(serde_json::Value::is_null)
+            && object.get("type").is_none()
+            && object.get("metadata").is_none()
+        {
+            if self.ignored.remove(&id) {
+                return false;
+            }
+            return self.tracked.remove(&id).is_some();
+        }
+
+        match object["type"].as_str() {
+            Some(NODE) => {
+                let props = &object["info"]["props"];
+                match props["media.class"].as_str() {
+                    Some(class @ ("Audio/Sink" | "Audio/Source")) => {
+                        self.ignored.remove(&id);
+                        let next = TrackedSoundObject::Node {
+                            media_class: class.to_owned(),
+                            node_name: props["node.name"].as_str().map(str::to_owned),
+                            description: props["node.description"].as_str().map(str::to_owned),
+                            props_params: object
+                                .pointer("/info/params/Props")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null),
+                        };
+                        if self.tracked.get(&id) == Some(&next) {
+                            false
+                        } else {
+                            self.tracked.insert(id, next);
+                            true
+                        }
+                    }
+                    Some(_) => {
+                        self.ignored.insert(id);
+                        self.tracked.remove(&id).is_some()
+                    }
+                    None => {
+                        if self.ignored.contains(&id) {
+                            return false;
+                        }
+                        if let (
+                            Some(TrackedSoundObject::Node { props_params, .. }),
+                            Some(new_props),
+                        ) = (
+                            self.tracked.get_mut(&id),
+                            object.pointer("/info/params/Props"),
+                        ) {
+                            if props_params != new_props {
+                                *props_params = new_props.clone();
+                                return true;
+                            }
+                        }
+                        false
+                    }
+                }
+            }
+            Some(DEVICE) => {
+                // On ALSA/UCM hardware mixers (such as phones), WirePlumber updates volume/mute
+                // via `SPA_PARAM_Route` (`info.params.Route`) and profile switches via `Profile`
+                // on `PipeWire:Interface:Device` (`media.class == "Audio/Device"`).
+                let props = &object["info"]["props"];
+                match props["media.class"].as_str() {
+                    Some("Audio/Device") => {
+                        self.ignored.remove(&id);
+                        let next = TrackedSoundObject::AudioDevice {
+                            route_params: object
+                                .pointer("/info/params/Route")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null),
+                            profile_params: object
+                                .pointer("/info/params/Profile")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null),
+                        };
+                        if self.tracked.get(&id) == Some(&next) {
+                            false
+                        } else {
+                            self.tracked.insert(id, next);
+                            true
+                        }
+                    }
+                    Some(_) => {
+                        // Video/Device (libcamera) and other non-audio devices.
+                        self.ignored.insert(id);
+                        self.tracked.remove(&id).is_some()
+                    }
+                    None => {
+                        if self.ignored.contains(&id) {
+                            return false;
+                        }
+                        if let Some(TrackedSoundObject::AudioDevice {
+                            route_params,
+                            profile_params,
+                        }) = self.tracked.get_mut(&id)
+                        {
+                            let mut changed = false;
+                            if let Some(new_route) = object.pointer("/info/params/Route") {
+                                if route_params != new_route {
+                                    *route_params = new_route.clone();
+                                    changed = true;
+                                }
+                            }
+                            if let Some(new_profile) = object.pointer("/info/params/Profile") {
+                                if profile_params != new_profile {
+                                    *profile_params = new_profile.clone();
+                                    changed = true;
+                                }
+                            }
+                            return changed;
+                        }
+                        false
+                    }
+                }
+            }
+            Some(METADATA) => {
+                let is_default = object["props"]["metadata.name"].as_str() == Some("default")
+                    || (object["props"]["metadata.name"].is_null()
+                        && matches!(
+                            self.tracked.get(&id),
+                            Some(TrackedSoundObject::DefaultMetadata { .. })
+                        ));
+                if is_default {
+                    self.ignored.remove(&id);
+                    let next = default_metadata_state(object);
+                    if self.tracked.get(&id) == Some(&next) {
+                        false
+                    } else {
+                        self.tracked.insert(id, next);
+                        true
+                    }
+                } else {
+                    self.ignored.insert(id);
+                    self.tracked.remove(&id).is_some()
+                }
+            }
+            Some(_) => {
+                // Transient clients (`pw-dump`, `wpctl`), links, ports, factories, modules, etc.
+                self.ignored.insert(id);
+                self.tracked.remove(&id).is_some()
+            }
+            None => {
+                if self.ignored.contains(&id) {
+                    return false;
+                }
+                if let Some(TrackedSoundObject::AudioDevice {
+                    route_params,
+                    profile_params,
+                }) = self.tracked.get_mut(&id)
+                {
+                    let mut changed = false;
+                    if let Some(new_route) = object.pointer("/info/params/Route") {
+                        if route_params != new_route {
+                            *route_params = new_route.clone();
+                            changed = true;
+                        }
+                    }
+                    if let Some(new_profile) = object.pointer("/info/params/Profile") {
+                        if profile_params != new_profile {
+                            *profile_params = new_profile.clone();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        return true;
+                    }
+                }
+                if let Some(new_props) = object.pointer("/info/params/Props") {
+                    return match self.tracked.get_mut(&id) {
+                        Some(
+                            TrackedSoundObject::Node { props_params, .. }
+                            | TrackedSoundObject::UntypedProps { props_params },
+                        ) => {
+                            if props_params != new_props {
+                                *props_params = new_props.clone();
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => {
+                            self.tracked.insert(
+                                id,
+                                TrackedSoundObject::UntypedProps {
+                                    props_params: new_props.clone(),
+                                },
+                            );
+                            true
+                        }
+                    };
+                }
+                if object.get("metadata").is_some()
+                    && matches!(
+                        self.tracked.get(&id),
+                        Some(TrackedSoundObject::DefaultMetadata { .. })
+                    )
+                {
+                    let next = default_metadata_state(object);
+                    if self.tracked.get(&id) == Some(&next) {
+                        return false;
+                    }
+                    self.tracked.insert(id, next);
+                    return true;
+                }
+                false
+            }
+        }
+    }
+}
+
+fn default_metadata_state(object: &serde_json::Value) -> TrackedSoundObject {
+    let entries = object["metadata"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let find = |key: &str| {
+        entries
+            .iter()
+            .find(|entry| entry["key"] == key)
+            .and_then(|entry| entry["value"]["name"].as_str())
+            .map(str::to_owned)
+    };
+    TrackedSoundObject::DefaultMetadata {
+        default_sink: find("default.audio.sink"),
+        default_source: find("default.audio.source"),
     }
 }
 

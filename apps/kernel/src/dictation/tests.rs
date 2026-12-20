@@ -26,8 +26,9 @@ impl SpeechEngine for ScriptedEngine {
         &self,
         model: &Path,
         samples: &[f32],
-        language: Option<&str>,
+        languages: &crate::dictation::languages::RecognitionLanguages,
     ) -> Result<Transcription, String> {
+        let language = languages.forced();
         assert!(model.exists(), "the engine only runs on an installed model");
         self.heard
             .lock()
@@ -304,7 +305,14 @@ async fn chunks_are_assembled_in_order_and_transcribed_once() {
         panic!("transcript")
     };
     assert_eq!(text, "Hello world");
-    assert_eq!(*engine.heard.lock().unwrap(), vec![(16000, None)]);
+    // Nobody chose: the phone's language, never automatic detection (row 1246).
+    assert_eq!(
+        *engine.heard.lock().unwrap(),
+        vec![(
+            16000 + 2 * WHISPER_PAD_SAMPLES,
+            Some(crate::dictation::languages::phone_language())
+        )]
+    );
     assert_eq!(
         code(
             service
@@ -318,24 +326,46 @@ async fn chunks_are_assembled_in_order_and_transcribed_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Row 1246: a person chooses their recognition languages; one is used as is, several are detected among
+/// themselves, and detecting any language is an explicit choice.
 #[tokio::test]
-async fn the_chosen_language_is_saved_used_and_validated() {
+async fn the_chosen_languages_are_saved_used_and_validated() {
     let (dir, service, engine) = ready_service("language", "hola");
-    let DictationResult::Status { status } =
-        service.set_language(OWNER, Some("es".into())).unwrap()
+    let status = service.status(OWNER);
+    assert_eq!(
+        (
+            status.languages.len(),
+            status.auto_detect,
+            status.languages_chosen
+        ),
+        (1, false, false),
+        "the phone's language until the person chooses"
+    );
+    let DictationResult::Status { status } = service
+        .set_languages(OWNER, vec!["es".into()], false)
+        .unwrap()
     else {
         panic!("status")
     };
-    assert_eq!(status.language.as_deref(), Some("es"));
     assert_eq!(
-        code(
-            service
-                .set_language(OWNER, Some("zz-not".into()))
-                .err()
-                .unwrap()
+        (
+            status.languages,
+            status.auto_detect,
+            status.languages_chosen
         ),
-        "dictation_language_invalid"
+        (vec!["es".to_string()], false, true)
     );
+    for (languages, auto_detect) in [(vec!["zz-not".to_string()], false), (Vec::new(), false)] {
+        assert_eq!(
+            code(
+                service
+                    .set_languages(OWNER, languages, auto_detect)
+                    .err()
+                    .unwrap()
+            ),
+            "dictation_language_invalid"
+        );
+    }
     service
         .lock()
         .uploads
@@ -348,7 +378,27 @@ async fn the_chosen_language_is_saved_used_and_validated() {
         spec_for("http://127.0.0.1:9/m".into(), MODEL_BYTES),
         "x",
     );
-    assert_eq!(reloaded.status(OWNER).language.as_deref(), Some("es"));
+    assert_eq!(reloaded.status(OWNER).languages, ["es"]);
+
+    service
+        .set_languages(OWNER, vec!["es".into(), "en".into()], false)
+        .unwrap();
+    assert_eq!(
+        service.recognition_languages(OWNER),
+        crate::dictation::languages::RecognitionLanguages::Only(vec!["es".into(), "en".into()])
+    );
+    let DictationResult::Status { status } = service
+        .set_languages(OWNER, vec!["es".into(), "en".into()], true)
+        .unwrap()
+    else {
+        panic!("status")
+    };
+    assert!(status.auto_detect);
+    assert_eq!(status.languages, ["es", "en"]);
+    assert_eq!(
+        service.recognition_languages(OWNER),
+        crate::dictation::languages::RecognitionLanguages::Auto
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -494,8 +544,15 @@ async fn a_recording_and_a_language_belong_to_the_user_who_made_them() {
         "bob cannot consume alice's recording"
     );
     assert!(engine.heard.lock().unwrap().is_empty());
-    service.set_language("alice", Some("es".into())).unwrap();
-    assert_eq!(service.status("bob").language, None);
+    let bob_before = service.status("bob");
+    service
+        .set_languages("alice", vec!["es".into()], false)
+        .unwrap();
+    let bob_after = service.status("bob");
+    assert!(!bob_after.languages_chosen);
+    assert_eq!(bob_after.languages, bob_before.languages);
+    assert_eq!(bob_after.languages, vec![languages::phone_language()]);
+    assert!(!bob_after.auto_detect);
     service.transcribe("alice", "rec-1", None).await.unwrap();
     assert_eq!(engine.heard.lock().unwrap()[0].1.as_deref(), Some("es"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -619,4 +676,277 @@ async fn dictation_migrates_existing_model_and_remote_selection_without_reasking
         );
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+#[tokio::test]
+async fn phone_stt_recognizes_for_the_call_owner_through_dictations_engine() {
+    use crate::calls::{CallTranscriber, LocalCallTranscriber};
+    let dir = crate::test_temp_dir::TestTempDir::new("phone-owner");
+    let spec = spec_for(String::new(), MODEL_BYTES);
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    let (service, engine) = service(dir.path(), spec, "hola");
+    for (owner, code) in [("alice", "es"), ("bob", "en")] {
+        service
+            .handle(
+                owner,
+                DictationCommand::SetLanguages {
+                    languages: vec![code.into()],
+                    auto_detect: false,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let caller = LocalCallTranscriber::for_phone_call(service.clone(), "alice");
+    assert_eq!(
+        caller.transcribe_16khz_pcm(&[1; 32000]).await.unwrap(),
+        "hola"
+    );
+    assert_eq!(engine.heard.lock().unwrap()[0].1.as_deref(), Some("es"));
+    assert_eq!(service.recognition_languages("bob").forced(), Some("en"));
+}
+
+#[tokio::test]
+async fn phone_stt_checks_the_model_and_the_persons_languages() {
+    let dir = crate::test_temp_dir::TestTempDir::new("parakeet");
+    let (service, _) = service(dir.path(), ModelSpec::parakeet(), "");
+    std::fs::write(dir.path().join("ggml-base-q5_1.bin"), MODEL_BYTES).unwrap();
+    assert!(!service.model_ready());
+    assert_eq!(service.status(OWNER).model_size_bytes, 488_251_891);
+    assert!(service
+        .set_languages(OWNER, vec!["en".into(), "es".into()], false)
+        .is_ok());
+    assert!(service
+        .set_languages(OWNER, vec!["ja".into()], false)
+        .is_err());
+    assert_eq!(service.status(OWNER).languages, ["en", "es"]);
+    assert!(service.set_languages(OWNER, vec![], true).is_ok());
+}
+
+#[tokio::test]
+async fn phone_stt_freezes_the_primary_or_first_detected_language_for_the_conversation() {
+    use crate::calls::{CallTranscriber, LocalCallTranscriber};
+    let dir = crate::test_temp_dir::TestTempDir::new("one-caller-language");
+    let spec = spec_for(String::new(), MODEL_BYTES);
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    let (service, engine) = service(dir.path(), spec, "hello");
+    service
+        .set_languages(OWNER, vec!["es".into(), "en".into()], false)
+        .unwrap();
+    let first = LocalCallTranscriber::for_phone_call(service.clone(), OWNER);
+    service.set_languages(OWNER, vec![], true).unwrap();
+    let second = LocalCallTranscriber::for_phone_call(service.clone(), OWNER);
+    for caller in [&first, &first, &second, &second] {
+        caller.transcribe_16khz_pcm(&[1; 32000]).await.unwrap();
+    }
+    let hints: Vec<_> = engine
+        .heard
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, code)| code.clone())
+        .collect();
+    assert_eq!(
+        hints,
+        [
+            Some("es".into()),
+            Some("es".into()),
+            None,
+            Some("en".into())
+        ]
+    );
+}
+
+fn create_sparse_parakeet_model(dir: &Path) {
+    let model_dir = ModelSpec::parakeet().path(dir);
+    std::fs::create_dir_all(&model_dir).unwrap();
+    for (name, bytes) in [
+        ("encoder.int8.onnx", 653_312_901_u64),
+        ("decoder.int8.onnx", 11_845_274_u64),
+        ("joiner.int8.onnx", 6_355_277_u64),
+        ("tokens.txt", 93_939_u64),
+    ] {
+        std::fs::File::create(model_dir.join(name))
+            .unwrap()
+            .set_len(bytes)
+            .unwrap();
+    }
+}
+
+fn quiet_sine_pcm_bytes(samples: usize, amplitude: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples * 2);
+    for idx in 0..samples {
+        let phase = 2.0 * std::f32::consts::PI * 400.0 * (idx as f32) / 16_000.0;
+        let sample = (phase.sin() * amplitude).round() as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+fn rms_of(samples: &[f32]) -> f32 {
+    let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+struct InspectEngine {
+    seen_samples: Mutex<Vec<Vec<f32>>>,
+    validate_parakeet: bool,
+}
+
+impl SpeechEngine for InspectEngine {
+    fn transcribe(
+        &self,
+        _model: &Path,
+        samples: &[f32],
+        languages: &crate::dictation::languages::RecognitionLanguages,
+    ) -> Result<Transcription, String> {
+        if let (true, crate::dictation::languages::RecognitionLanguages::Only(codes)) =
+            (self.validate_parakeet, languages)
+        {
+            super::parakeet::validate(codes)?;
+        }
+        self.seen_samples.lock().unwrap().push(samples.to_vec());
+        Ok(Transcription {
+            text: "hola mundo".into(),
+            language: String::new(),
+        })
+    }
+
+    fn release(&self) {}
+}
+
+#[tokio::test]
+async fn local_dictation_normalizes_quiet_audio_and_pads_whisper_only() {
+    let quiet = quiet_sine_pcm_bytes(16_000, 180.0);
+    let raw_rms = rms_of(&pcm16_to_f32(&quiet));
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&quiet);
+
+    // Whisper-mode local dictation applies peak-safe AGC and 250 ms leading/trailing silence padding.
+    let whisper_dir = crate::test_temp_dir::TestTempDir::new("dictation-agc-whisper");
+    let whisper_spec = spec_for("http://127.0.0.1:9/m".into(), MODEL_BYTES);
+    std::fs::write(whisper_spec.path(whisper_dir.path()), MODEL_BYTES).unwrap();
+    let whisper_engine = Arc::new(InspectEngine {
+        seen_samples: Mutex::new(Vec::new()),
+        validate_parakeet: false,
+    });
+    let whisper_service = DictationService::with_parts(
+        whisper_dir.path().to_path_buf(),
+        whisper_spec,
+        whisper_engine.clone(),
+    );
+    whisper_service
+        .lock()
+        .uploads
+        .append(OWNER, "quiet-w", 0, &encoded)
+        .unwrap();
+    whisper_service
+        .transcribe(OWNER, "quiet-w", None)
+        .await
+        .unwrap();
+
+    let whisper_seen = whisper_engine.seen_samples.lock().unwrap().clone();
+    assert_eq!(whisper_seen.len(), 1);
+    let ws = &whisper_seen[0];
+    assert_eq!(
+        ws.len(),
+        16_000 + 2 * 4_000,
+        "Whisper local dictation must add 250 ms leading and trailing silence padding"
+    );
+    assert!(ws[..4_000].iter().all(|&s| s == 0.0));
+    assert!(ws[ws.len() - 4_000..].iter().all(|&s| s == 0.0));
+    let middle = &ws[4_000..4_000 + 16_000];
+    let boosted_rms = rms_of(middle);
+    let gain_db = 20.0 * (boosted_rms / raw_rms).log10();
+    let peak = middle.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    assert!(
+        gain_db > 12.0 && gain_db <= 18.5,
+        "expected +12..+18 dB AGC lift on quiet mic PCM, got {gain_db:.2} dB"
+    );
+    assert!(peak <= 0.90, "AGC must stay peak-safe, got peak {peak:.3}");
+
+    // Parakeet-mode local dictation applies the same AGC without extra Whisper silence padding.
+    let parakeet_dir = crate::test_temp_dir::TestTempDir::new("dictation-agc-parakeet");
+    create_sparse_parakeet_model(parakeet_dir.path());
+    let parakeet_engine = Arc::new(InspectEngine {
+        seen_samples: Mutex::new(Vec::new()),
+        validate_parakeet: false,
+    });
+    let parakeet_service = DictationService::with_parts(
+        parakeet_dir.path().to_path_buf(),
+        ModelSpec::parakeet(),
+        parakeet_engine.clone(),
+    );
+    parakeet_service
+        .lock()
+        .uploads
+        .append(OWNER, "quiet-p", 0, &encoded)
+        .unwrap();
+    parakeet_service
+        .transcribe(OWNER, "quiet-p", None)
+        .await
+        .unwrap();
+
+    let parakeet_seen = parakeet_engine.seen_samples.lock().unwrap().clone();
+    assert_eq!(parakeet_seen.len(), 1);
+    let ps = &parakeet_seen[0];
+    assert_eq!(
+        ps.len(),
+        16_000,
+        "Parakeet local dictation must not add Whisper silence padding"
+    );
+    let p_gain_db = 20.0 * (rms_of(ps) / raw_rms).log10();
+    assert!(
+        p_gain_db > 12.0 && p_gain_db <= 18.5,
+        "expected +12..+18 dB AGC lift on Parakeet quiet mic PCM, got {p_gain_db:.2} dB"
+    );
+}
+
+#[tokio::test]
+async fn phone_stt_parakeet_call_filters_unsupported_remote_languages() {
+    use crate::calls::{CallTranscriber, LocalCallTranscriber};
+    let dir = crate::test_temp_dir::TestTempDir::new("parakeet-remote-langs");
+    create_sparse_parakeet_model(dir.path());
+    let engine = Arc::new(InspectEngine {
+        seen_samples: Mutex::new(Vec::new()),
+        validate_parakeet: true,
+    });
+    let service = DictationService::with_parts(
+        dir.path().to_path_buf(),
+        ModelSpec::parakeet(),
+        engine.clone(),
+    );
+
+    // Selecting OpenAI permits saving a language list that includes Japanese.
+    service
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .set_languages(OWNER, vec!["en".into(), "ja".into()], false)
+        .unwrap();
+
+    // Opening a local Parakeet call must not fail turn 1 with calls_stt_failed.
+    let mixed = LocalCallTranscriber::for_phone_call(service.clone(), OWNER);
+    assert_eq!(
+        mixed.transcribe_16khz_pcm(&[1; 32_000]).await.unwrap(),
+        "hola mundo"
+    );
+
+    // Even when every saved remote language is outside Parakeet's 25 languages, the call still decodes.
+    service
+        .set_languages(OWNER, vec!["ja".into()], false)
+        .unwrap();
+    let remote_only = LocalCallTranscriber::for_phone_call(service.clone(), OWNER);
+    assert_eq!(
+        remote_only
+            .transcribe_16khz_pcm(&[1; 32_000])
+            .await
+            .unwrap(),
+        "hola mundo"
+    );
 }

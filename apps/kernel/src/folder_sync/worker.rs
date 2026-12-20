@@ -1,0 +1,1189 @@
+//! Asynchronous folder-sync coordinator and per-folder reconciliation worker.
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use sha2::{Digest, Sha256};
+use tokio::sync::{watch, Notify};
+
+use super::reconcile::{plan_reconcile, SyncAction};
+use super::scan::{apply_local_scan, scan_disk, sha256_file, validate_rel_path};
+use super::state::{
+    delete_record, load_records, now_ms, save_record, validate_sync_root, BaselineEntry,
+    FolderSyncEntryRecord, FolderSyncRecord,
+};
+use crate::agent_file_copy::{pull, Control, CopyOptions};
+use crate::local::{FolderSyncState, FolderSyncSummary};
+use crate::machine_files::{FileSource, Machine, PeerFiles};
+use crate::transport::relay_peer::{FolderSyncManifestEntry, RelayPeerRequest, RelayPeerResponse};
+
+#[cfg(not(test))]
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(200);
+#[cfg(test)]
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(40);
+
+#[cfg(not(test))]
+const OFFLINE_RETRY: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const OFFLINE_RETRY: Duration = Duration::from_millis(120);
+
+#[cfg(not(test))]
+const PULL_LINK_WINDOW: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const PULL_LINK_WINDOW: Duration = Duration::from_secs(2);
+
+pub(crate) type PeerFuture =
+    Pin<Box<dyn Future<Output = Result<RelayPeerResponse, String>> + Send>>;
+
+/// Connects the generic `FolderSyncService` to the kernel's machine identity, `StateGuard`,
+/// and encrypted same-owner `relay_peer` transport (or an in-memory harness in unit tests).
+pub(crate) trait FolderSyncPeerBridge: Send + Sync {
+    fn local_machine_name(&self) -> String;
+    fn machine(&self) -> Machine;
+    fn send_peer_request(
+        &self,
+        kernel_id: &str,
+        machine_name: &str,
+        request: RelayPeerRequest,
+    ) -> PeerFuture;
+    fn peer_files(&self, kernel_id: &str, machine_name: &str) -> Result<PeerFiles, String>;
+    /// Signals live `kernel_resource_feed` watchers when synced-folder state changes.
+    fn notify_change(&self) {}
+}
+
+struct SyncSlot {
+    record: Mutex<FolderSyncRecord>,
+    cached_hashes: Mutex<HashMap<String, (u64, u64, String)>>,
+    notify: Notify,
+    stop: watch::Sender<bool>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+pub(crate) struct FolderSyncService {
+    state_dir: OnceLock<PathBuf>,
+    bridge: Mutex<Option<Arc<dyn FolderSyncPeerBridge>>>,
+    slots: Mutex<BTreeMap<String, Arc<SyncSlot>>>,
+}
+
+impl FolderSyncService {
+    fn current_bridge(&self) -> Option<Arc<dyn FolderSyncPeerBridge>> {
+        self.bridge.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    /// Attaches the state directory and peer bridge, restoring every persisted synced folder and
+    /// starting its background watcher/reconciler.
+    pub(crate) fn attach(
+        self: &Arc<Self>,
+        state_dir: PathBuf,
+        bridge: Arc<dyn FolderSyncPeerBridge>,
+    ) {
+        let _ = self.state_dir.set(state_dir.clone());
+        if let Ok(mut guard) = self.bridge.lock() {
+            if guard.is_none() {
+                *guard = Some(bridge);
+            }
+        }
+        let restored = load_records(&state_dir);
+        for record in restored {
+            let sync_id = record.sync_id.clone();
+            let slot = self.insert_slot(record);
+            self.spawn_worker(sync_id, slot);
+        }
+    }
+
+    fn require_bridge(&self) -> Result<Arc<dyn FolderSyncPeerBridge>, String> {
+        self.current_bridge()
+            .ok_or_else(|| "folder sync service is not initialized yet".to_owned())
+    }
+
+    fn persist(&self, record: &FolderSyncRecord) -> Result<(), String> {
+        if let Some(dir) = self.state_dir.get() {
+            save_record(dir, record)?;
+        }
+        if let Some(bridge) = self.current_bridge() {
+            bridge.notify_change();
+        }
+        Ok(())
+    }
+
+    fn insert_slot(&self, record: FolderSyncRecord) -> Arc<SyncSlot> {
+        let (stop, _) = watch::channel(false);
+        let slot = Arc::new(SyncSlot {
+            record: Mutex::new(record),
+            cached_hashes: Mutex::new(HashMap::new()),
+            notify: Notify::new(),
+            stop,
+            task: Mutex::new(None),
+        });
+        let sync_id = slot.record.lock().expect("sync record").sync_id.clone();
+        self.slots
+            .lock()
+            .expect("sync slots")
+            .insert(sync_id, Arc::clone(&slot));
+        slot
+    }
+
+    pub(crate) fn check_no_overlap(
+        &self,
+        canonical: &Path,
+        ignore_sync_id: Option<&str>,
+    ) -> Result<(), String> {
+        let canonical_str = canonical.to_string_lossy();
+        let slots = self.slots.lock().expect("sync slots");
+        for existing in slots.values() {
+            let rec = existing.record.lock().expect("sync record");
+            if ignore_sync_id.is_some_and(|id| id == rec.sync_id) {
+                continue;
+            }
+            let existing_path = Path::new(&rec.local_path);
+            if canonical.starts_with(existing_path) || existing_path.starts_with(canonical) {
+                return Err(format!(
+                    "`{canonical_str}` overlaps with existing synced folder `{}` (`{}`)",
+                    rec.name, rec.local_path
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_enrolled_peer(&self, sync_id: &str, kernel_id: &str) -> bool {
+        let slots = self.slots.lock().expect("sync slots");
+        slots.get(sync_id).is_some_and(|slot| {
+            slot.record
+                .lock()
+                .expect("sync record")
+                .peers
+                .iter()
+                .any(|p| p.kernel_id == kernel_id)
+        })
+    }
+
+    /// Registers a newly created or peer-joined synced folder, validates its root with `StateGuard`,
+    /// performs an initial local scan, persists state outside the folder, and starts its worker.
+    pub(crate) fn register_sync(
+        self: &Arc<Self>,
+        mut record: FolderSyncRecord,
+        create_if_missing: bool,
+    ) -> Result<FolderSyncSummary, String> {
+        let bridge = self.require_bridge()?;
+        let machine = bridge.machine();
+        let canonical = validate_sync_root(&record.local_path, machine.guard(), create_if_missing)?;
+        let canonical_str = canonical.to_string_lossy().into_owned();
+
+        // Prevent two sync groups from targeting overlapping folder trees on the same machine.
+        self.check_no_overlap(&canonical, Some(&record.sync_id))?;
+
+        record.local_path = canonical_str;
+        let mut cached = HashMap::new();
+        let disk = scan_disk(
+            &canonical,
+            machine.guard(),
+            &record.ignore_patterns,
+            &mut cached,
+        )?;
+        apply_local_scan(&mut record, &disk, &bridge.local_machine_name());
+        self.persist(&record)?;
+
+        let summary = record.summary();
+        let sync_id = record.sync_id.clone();
+
+        // Replace existing slot if re-joining the same sync_id cleanly.
+        if let Some(prev) = self.slots.lock().expect("sync slots").remove(&sync_id) {
+            let _ = prev.stop.send(true);
+            if let Some(handle) = prev.task.lock().expect("sync task").take() {
+                handle.abort();
+            }
+        }
+
+        let slot = self.insert_slot(record);
+        *slot.cached_hashes.lock().expect("cached hashes") = cached;
+        self.spawn_worker(sync_id, Arc::clone(&slot));
+        slot.notify.notify_one();
+        Ok(summary)
+    }
+
+    /// Lists all synced folders on this machine, refreshing local conflict/file state first.
+    pub(crate) fn list_syncs(&self) -> Vec<FolderSyncSummary> {
+        let slots: Vec<Arc<SyncSlot>> = self
+            .slots
+            .lock()
+            .expect("sync slots")
+            .values()
+            .cloned()
+            .collect();
+        let mut out = Vec::with_capacity(slots.len());
+        for slot in slots {
+            self.refresh_local_slot(&slot);
+            out.push(slot.record.lock().expect("sync record").summary());
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.sync_id.cmp(&b.sync_id)));
+        out
+    }
+
+    pub(crate) fn get_sync_status(&self, sync_id: &str) -> Result<FolderSyncSummary, String> {
+        let slot = self.get_slot(sync_id)?;
+        self.refresh_local_slot(&slot);
+        let summary = slot.record.lock().expect("sync record").summary();
+        Ok(summary)
+    }
+
+    pub(crate) fn set_paused(
+        &self,
+        sync_id: &str,
+        paused: bool,
+    ) -> Result<FolderSyncSummary, String> {
+        let slot = self.get_slot(sync_id)?;
+        let summary = {
+            let mut rec = slot.record.lock().expect("sync record");
+            rec.paused = paused;
+            if !paused {
+                for peer in &mut rec.peers {
+                    if peer.state == FolderSyncState::Paused {
+                        peer.state = FolderSyncState::Syncing;
+                    }
+                }
+            }
+            self.persist(&rec)?;
+            rec.summary()
+        };
+        if !paused {
+            slot.notify.notify_one();
+        }
+        Ok(summary)
+    }
+
+    /// Removes sync metadata and stops the watcher without ever deleting files in the folder.
+    pub(crate) fn remove_sync(&self, sync_id: &str) -> Result<(), String> {
+        let slot = self
+            .slots
+            .lock()
+            .expect("sync slots")
+            .remove(sync_id)
+            .ok_or_else(|| format!("no synced folder `{sync_id}` on this machine"))?;
+        let _ = slot.stop.send(true);
+        if let Some(handle) = slot.task.lock().expect("sync task").take() {
+            handle.abort();
+        }
+        if let Some(dir) = self.state_dir.get() {
+            delete_record(dir, sync_id);
+        }
+        if let Some(bridge) = self.current_bridge() {
+            bridge.notify_change();
+        }
+        Ok(())
+    }
+
+    /// Builds an up-to-date manifest of this machine's local folder to answer a peer's
+    /// `GetFolderSyncManifest` request.
+    pub(crate) fn manifest_for_peer(
+        &self,
+        sync_id: &str,
+    ) -> Result<(String, Vec<FolderSyncManifestEntry>), String> {
+        let bridge = self.require_bridge()?;
+        let slot = self.get_slot(sync_id)?;
+        self.refresh_local_slot(&slot);
+        let rec = slot.record.lock().expect("sync record");
+        let entries = rec
+            .entries
+            .values()
+            .map(FolderSyncEntryRecord::to_manifest_entry)
+            .collect();
+        Ok((bridge.local_machine_name(), entries))
+    }
+
+    /// Wakes the sync worker immediately when a peer pushes `FolderSyncNotify`.
+    pub(crate) fn notify_from_peer(&self, sync_id: &str) -> Result<(), String> {
+        let slot = self.get_slot(sync_id)?;
+        slot.notify.notify_one();
+        Ok(())
+    }
+
+    /// Runs one synchronous local-scan + peer-reconcile cycle for deterministic drills/tests.
+    #[cfg(test)]
+    pub(crate) async fn reconcile_once_for_test(&self, sync_id: &str) -> Result<(), String> {
+        let bridge = self.require_bridge()?;
+        let slot = self.get_slot(sync_id)?;
+        self.reconcile_slot(&slot, &bridge).await;
+        Ok(())
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let slots: Vec<Arc<SyncSlot>> = self
+            .slots
+            .lock()
+            .expect("sync slots")
+            .values()
+            .cloned()
+            .collect();
+        for slot in slots {
+            let _ = slot.stop.send(true);
+            if let Some(handle) = slot.task.lock().expect("sync task").take() {
+                handle.abort();
+            }
+        }
+        // Release the runtime bridge so the KernelRuntimeState -> FolderSyncService -> bridge
+        // cycle breaks on shutdown and durable state ownership is released cleanly.
+        if let Ok(mut guard) = self.bridge.lock() {
+            *guard = None;
+        }
+    }
+
+    fn get_slot(&self, sync_id: &str) -> Result<Arc<SyncSlot>, String> {
+        self.slots
+            .lock()
+            .expect("sync slots")
+            .get(sync_id)
+            .cloned()
+            .ok_or_else(|| format!("no synced folder `{sync_id}` on this machine"))
+    }
+
+    fn refresh_local_slot(&self, slot: &Arc<SyncSlot>) -> bool {
+        let Ok(bridge) = self.require_bridge() else {
+            return false;
+        };
+        let machine = bridge.machine();
+        let (root_path, ignore_patterns) = {
+            let rec = slot.record.lock().expect("sync record");
+            (PathBuf::from(&rec.local_path), rec.ignore_patterns.clone())
+        };
+        let mut cached = slot.cached_hashes.lock().expect("cached hashes");
+        let Ok(disk) = scan_disk(&root_path, machine.guard(), &ignore_patterns, &mut cached) else {
+            return false;
+        };
+        drop(cached);
+        let mut rec = slot.record.lock().expect("sync record");
+        let changed = apply_local_scan(&mut rec, &disk, &bridge.local_machine_name());
+        if changed {
+            let _ = self.persist(&rec);
+        }
+        changed
+    }
+
+    fn spawn_worker(self: &Arc<Self>, sync_id: String, slot: Arc<SyncSlot>) {
+        let service = Arc::clone(self);
+        let worker_slot = Arc::clone(&slot);
+        let mut stop_rx = slot.stop.subscribe();
+        let handle = tokio::spawn(async move {
+            let Some(bridge) = service.current_bridge() else {
+                return;
+            };
+            let local_root = PathBuf::from(
+                worker_slot
+                    .record
+                    .lock()
+                    .expect("sync record")
+                    .local_path
+                    .clone(),
+            );
+            let _watcher = start_folder_watcher(&local_root, Arc::clone(&worker_slot));
+
+            // Initial reconcile pass right after spawn.
+            service.reconcile_slot(&worker_slot, &bridge).await;
+
+            loop {
+                let needs_retry = {
+                    let rec = worker_slot.record.lock().expect("sync record");
+                    !rec.paused
+                        && rec.peers.iter().any(|p| {
+                            matches!(p.state, FolderSyncState::Offline | FolderSyncState::Syncing)
+                        })
+                };
+
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = worker_slot.notify.notified() => {
+                        tokio::time::sleep(WATCH_DEBOUNCE).await;
+                    }
+                    _ = tokio::time::sleep(OFFLINE_RETRY), if needs_retry => {}
+                }
+
+                if *stop_rx.borrow() {
+                    break;
+                }
+
+                let paused = worker_slot.record.lock().expect("sync record").paused;
+                if paused {
+                    continue;
+                }
+                service.reconcile_slot(&worker_slot, &bridge).await;
+            }
+            let _ = sync_id;
+        });
+        *slot.task.lock().expect("sync task") = Some(handle);
+    }
+
+    async fn reconcile_slot(&self, slot: &Arc<SyncSlot>, bridge: &Arc<dyn FolderSyncPeerBridge>) {
+        let local_changed = self.refresh_local_slot(slot);
+        let (sync_id, local_root, peers_snapshot, paused) = {
+            let rec = slot.record.lock().expect("sync record");
+            (
+                rec.sync_id.clone(),
+                PathBuf::from(&rec.local_path),
+                rec.peers
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.kernel_id.clone(),
+                            p.machine.clone(),
+                            p.remote_path.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                rec.paused,
+            )
+        };
+        if paused {
+            return;
+        }
+
+        let local_machine = bridge.local_machine_name();
+        let machine = bridge.machine();
+
+        for (peer_kernel_id, peer_machine, remote_root) in peers_snapshot {
+            let manifest_res = bridge
+                .send_peer_request(
+                    &peer_kernel_id,
+                    &peer_machine,
+                    RelayPeerRequest::GetFolderSyncManifest {
+                        sync_id: sync_id.clone(),
+                    },
+                )
+                .await;
+
+            let (remote_machine_name, remote_entries) = match manifest_res {
+                Ok(RelayPeerResponse::FolderSyncManifest {
+                    machine_name,
+                    entries,
+                    ..
+                }) => (machine_name, entries),
+                Ok(RelayPeerResponse::FileRefused { reason }) => {
+                    self.mark_peer_offline(slot, &peer_kernel_id, reason);
+                    continue;
+                }
+                Ok(_) => {
+                    self.mark_peer_offline(
+                        slot,
+                        &peer_kernel_id,
+                        format!("{peer_machine} sent an unexpected sync response"),
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    self.mark_peer_offline(
+                        slot,
+                        &peer_kernel_id,
+                        format!("{peer_machine} is offline ({err}); sync will resume when it reconnects"),
+                    );
+                    continue;
+                }
+            };
+
+            let plan = {
+                let rec = slot.record.lock().expect("sync record");
+                let baseline = rec
+                    .peers
+                    .iter()
+                    .find(|p| p.kernel_id == peer_kernel_id)
+                    .map(|p| p.baseline.clone())
+                    .unwrap_or_default();
+                plan_reconcile(
+                    &local_machine,
+                    &remote_machine_name,
+                    &rec.entries,
+                    &remote_entries,
+                    &baseline,
+                )
+            };
+
+            let disk_actions = plan
+                .actions
+                .iter()
+                .filter(|a| !matches!(a, SyncAction::ConvergeBaseline { .. }))
+                .count() as u64;
+
+            if disk_actions > 0 {
+                let mut rec = slot.record.lock().expect("sync record");
+                rec.pending_files = disk_actions;
+                if let Some(peer) = rec.peers.iter_mut().find(|p| p.kernel_id == peer_kernel_id) {
+                    peer.state = FolderSyncState::Syncing;
+                    peer.error = None;
+                }
+                drop(rec);
+                bridge.notify_change();
+            }
+
+            let peer_files = if disk_actions > 0 {
+                match bridge.peer_files(&peer_kernel_id, &remote_machine_name) {
+                    Ok(pf) => Some(pf),
+                    Err(err) => {
+                        self.mark_peer_offline(slot, &peer_kernel_id, err);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let mut peer_failed: Option<String> = None;
+            let mut should_notify = local_changed || plan.notify_peer;
+            let mut should_rescan = false;
+            let mut remaining = disk_actions;
+
+            for action in plan.actions {
+                if slot.record.lock().expect("sync record").paused {
+                    break;
+                }
+                match action {
+                    SyncAction::ConvergeBaseline { rel_path, baseline } => {
+                        let mut rec = slot.record.lock().expect("sync record");
+                        if let Some(peer) =
+                            rec.peers.iter_mut().find(|p| p.kernel_id == peer_kernel_id)
+                        {
+                            peer.baseline.insert(rel_path.clone(), baseline);
+                        }
+                        if let Some(entry) = rec.entries.get_mut(&rel_path) {
+                            entry.renamed_from = None;
+                        }
+                    }
+                    SyncAction::LocalRename {
+                        from_rel,
+                        to_rel,
+                        remote,
+                    } => {
+                        let from_abs = local_root.join(&from_rel);
+                        let to_abs = local_root.join(&to_rel);
+                        let from_matches = remote.sha256.as_deref().is_some_and(|want| {
+                            fs::symlink_metadata(&from_abs)
+                                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                                .unwrap_or(false)
+                                && sha256_file(&from_abs)
+                                    .map(|got| got == want)
+                                    .unwrap_or(false)
+                        });
+                        let to_absent = matches!(
+                            fs::symlink_metadata(&to_abs),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                        );
+                        if !from_matches || !to_absent {
+                            should_rescan = true;
+                            remaining = remaining.saturating_sub(1);
+                            continue;
+                        }
+                        if let Some(parent) = to_abs.parent() {
+                            if let Err(err) = fs::create_dir_all(parent) {
+                                peer_failed = Some(format!("cannot create parent dir: {err}"));
+                                break;
+                            }
+                        }
+                        if let Err(err) = fs::rename(&from_abs, &to_abs) {
+                            peer_failed =
+                                Some(format!("rename `{from_rel}` -> `{to_rel}` failed: {err}"));
+                            break;
+                        }
+                        prune_empty_parents(&local_root, from_abs.parent());
+                        self.record_pulled_entry(slot, &peer_kernel_id, &to_rel, &remote);
+                        self.record_deleted_entry(
+                            slot,
+                            &peer_kernel_id,
+                            &from_rel,
+                            remote.rev_clock,
+                        );
+                        remaining = remaining.saturating_sub(1);
+                    }
+                    SyncAction::PullFile {
+                        rel_path,
+                        expected_local_sha256,
+                        remote,
+                    } => {
+                        let Some(pf) = peer_files.as_ref() else {
+                            continue;
+                        };
+                        match pull_remote_file_checked(
+                            pf,
+                            &machine,
+                            &PullSpec {
+                                remote_root: &remote_root,
+                                local_root: &local_root,
+                                remote_rel: &rel_path,
+                                local_rel: &rel_path,
+                                expect_sha256: remote.sha256.as_deref(),
+                            },
+                            expected_local_sha256.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(PullOutcome::Published) => {
+                                self.record_pulled_entry(slot, &peer_kernel_id, &rel_path, &remote);
+                            }
+                            Ok(PullOutcome::DestinationChangedInFlight) => {
+                                should_rescan = true;
+                                should_notify = true;
+                            }
+                            Err(err) => {
+                                peer_failed = Some(err);
+                                break;
+                            }
+                        }
+                        remaining = remaining.saturating_sub(1);
+                    }
+                    SyncAction::DeleteLocal {
+                        rel_path,
+                        expected_local_sha256,
+                        remote,
+                    } => {
+                        let target = local_root.join(&rel_path);
+                        let safe_to_delete = match fs::symlink_metadata(&target) {
+                            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                                match (&expected_local_sha256, sha256_file(&target)) {
+                                    (Some(expected), Ok(actual)) => actual == *expected,
+                                    (None, _) => true,
+                                    _ => false,
+                                }
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                            _ => false,
+                        };
+                        if safe_to_delete {
+                            let _ = fs::remove_file(&target);
+                            prune_empty_parents(&local_root, target.parent());
+                            self.record_deleted_entry(
+                                slot,
+                                &peer_kernel_id,
+                                &rel_path,
+                                remote.rev_clock,
+                            );
+                        } else {
+                            // Local file changed concurrently during reconcile -> re-scan next pass.
+                            should_rescan = true;
+                            should_notify = true;
+                        }
+                        remaining = remaining.saturating_sub(1);
+                    }
+                    SyncAction::ConflictSaveLocalThenPull {
+                        rel_path,
+                        conflict_rel_path,
+                        local,
+                        remote,
+                    } => {
+                        let Some(pf) = peer_files.as_ref() else {
+                            continue;
+                        };
+                        match pull_remote_file_stage(
+                            pf,
+                            &machine,
+                            &PullSpec {
+                                remote_root: &remote_root,
+                                local_root: &local_root,
+                                remote_rel: &rel_path,
+                                local_rel: &rel_path,
+                                expect_sha256: remote.sha256.as_deref(),
+                            },
+                        )
+                        .await
+                        {
+                            Ok(staged) => {
+                                let target = local_root.join(&rel_path);
+                                if destination_matches_planned(
+                                    &target,
+                                    local.sha256.as_deref(),
+                                    remote.sha256.as_deref(),
+                                ) {
+                                    if let Err(err) = copy_local_to_conflict(
+                                        &local_root,
+                                        &rel_path,
+                                        &conflict_rel_path,
+                                        local.sha256.as_deref(),
+                                    ) {
+                                        let _ = fs::remove_file(&staged);
+                                        peer_failed = Some(err);
+                                        break;
+                                    }
+                                    self.record_local_conflict_copy(
+                                        slot,
+                                        &conflict_rel_path,
+                                        &local,
+                                    );
+                                    if let Err(err) = fs::rename(&staged, &target) {
+                                        let _ = fs::remove_file(&staged);
+                                        peer_failed =
+                                            Some(format!("cannot publish `{rel_path}`: {err}"));
+                                        break;
+                                    }
+                                    self.record_pulled_entry(
+                                        slot,
+                                        &peer_kernel_id,
+                                        &rel_path,
+                                        &remote,
+                                    );
+                                    should_notify = true;
+                                } else {
+                                    let _ = fs::remove_file(&staged);
+                                    should_rescan = true;
+                                    should_notify = true;
+                                }
+                            }
+                            Err(err) => {
+                                peer_failed = Some(err);
+                                break;
+                            }
+                        }
+                        remaining = remaining.saturating_sub(1);
+                    }
+                    SyncAction::ConflictPullRemoteAsCopy {
+                        rel_path,
+                        conflict_rel_path,
+                        remote,
+                        ..
+                    } => {
+                        let Some(pf) = peer_files.as_ref() else {
+                            continue;
+                        };
+                        let conflict_abs = local_root.join(&conflict_rel_path);
+                        let already_present = remote.sha256.as_deref().is_some_and(|want| {
+                            sha256_file(&conflict_abs)
+                                .map(|got| got == want)
+                                .unwrap_or(false)
+                        });
+                        if !already_present {
+                            match pull_remote_file_checked(
+                                pf,
+                                &machine,
+                                &PullSpec {
+                                    remote_root: &remote_root,
+                                    local_root: &local_root,
+                                    remote_rel: &rel_path,
+                                    local_rel: &conflict_rel_path,
+                                    expect_sha256: remote.sha256.as_deref(),
+                                },
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(PullOutcome::Published) => {}
+                                Ok(PullOutcome::DestinationChangedInFlight) => {
+                                    should_rescan = true;
+                                    should_notify = true;
+                                    remaining = remaining.saturating_sub(1);
+                                    continue;
+                                }
+                                Err(err) => {
+                                    peer_failed = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        self.record_conflict_copy_from_remote(slot, &conflict_rel_path, &remote);
+                        should_notify = true;
+                        remaining = remaining.saturating_sub(1);
+                    }
+                }
+                slot.record.lock().expect("sync record").pending_files = remaining;
+            }
+
+            if let Some(reason) = peer_failed {
+                self.mark_peer_offline(slot, &peer_kernel_id, reason);
+                continue;
+            }
+
+            {
+                let mut rec = slot.record.lock().expect("sync record");
+                let ts = now_ms();
+                rec.pending_files = 0;
+                rec.last_synced_ms = Some(ts);
+                if let Some(peer) = rec.peers.iter_mut().find(|p| p.kernel_id == peer_kernel_id) {
+                    peer.machine = remote_machine_name.clone();
+                    peer.state = FolderSyncState::Synced;
+                    peer.last_synced_ms = Some(ts);
+                    peer.error = None;
+                }
+                let _ = self.persist(&rec);
+            }
+
+            if should_notify {
+                let _ = bridge
+                    .send_peer_request(
+                        &peer_kernel_id,
+                        &remote_machine_name,
+                        RelayPeerRequest::FolderSyncNotify {
+                            sync_id: sync_id.clone(),
+                        },
+                    )
+                    .await;
+            }
+            if should_rescan {
+                slot.notify.notify_one();
+            }
+        }
+    }
+
+    fn mark_peer_offline(&self, slot: &Arc<SyncSlot>, peer_kernel_id: &str, reason: String) {
+        let mut rec = slot.record.lock().expect("sync record");
+        rec.pending_files = 0;
+        if let Some(peer) = rec.peers.iter_mut().find(|p| p.kernel_id == peer_kernel_id) {
+            peer.state = FolderSyncState::Offline;
+            peer.error = Some(reason);
+        }
+        let _ = self.persist(&rec);
+    }
+
+    fn record_pulled_entry(
+        &self,
+        slot: &Arc<SyncSlot>,
+        peer_kernel_id: &str,
+        rel_path: &str,
+        remote: &FolderSyncManifestEntry,
+    ) {
+        let local_root = PathBuf::from(&slot.record.lock().expect("sync record").local_path);
+        let disk_path = local_root.join(rel_path);
+        let (size, modified_ms) = disk_size_and_mtime(&disk_path, remote.size, remote.modified_ms);
+        if let Some(sha) = remote.sha256.as_ref() {
+            slot.cached_hashes
+                .lock()
+                .expect("cached hashes")
+                .insert(rel_path.to_owned(), (size, modified_ms, sha.clone()));
+        }
+        let mut rec = slot.record.lock().expect("sync record");
+        let prev_local_sha = rec
+            .entries
+            .get(rel_path)
+            .filter(|e| !e.deleted)
+            .and_then(|e| e.sha256.clone());
+        let mut ancestors = Vec::new();
+        for sha in &remote.ancestor_sha256s {
+            super::state::push_ancestor_sha256(&mut ancestors, sha.clone());
+        }
+        if let Some(prev) = prev_local_sha {
+            if remote.sha256.as_deref() != Some(prev.as_str()) {
+                super::state::push_ancestor_sha256(&mut ancestors, prev);
+            }
+        }
+        rec.next_clock = rec.next_clock.max(remote.rev_clock).saturating_add(1);
+        rec.entries.insert(
+            rel_path.to_owned(),
+            FolderSyncEntryRecord {
+                rel_path: rel_path.to_owned(),
+                sha256: remote.sha256.clone(),
+                size,
+                modified_ms: remote.modified_ms,
+                deleted: false,
+                rev_clock: remote.rev_clock,
+                last_writer: remote.last_writer.clone(),
+                renamed_from: None,
+                deleted_sha256: None,
+                ancestor_sha256s: ancestors,
+            },
+        );
+        if let Some(peer) = rec.peers.iter_mut().find(|p| p.kernel_id == peer_kernel_id) {
+            peer.baseline.insert(
+                rel_path.to_owned(),
+                BaselineEntry {
+                    sha256: remote.sha256.clone(),
+                    deleted: false,
+                    rev_clock: remote.rev_clock,
+                },
+            );
+        }
+    }
+
+    fn record_deleted_entry(
+        &self,
+        slot: &Arc<SyncSlot>,
+        peer_kernel_id: &str,
+        rel_path: &str,
+        rev_clock: u64,
+    ) {
+        slot.cached_hashes
+            .lock()
+            .expect("cached hashes")
+            .remove(rel_path);
+        let mut rec = slot.record.lock().expect("sync record");
+        rec.next_clock = rec.next_clock.max(rev_clock).saturating_add(1);
+        rec.entries.insert(
+            rel_path.to_owned(),
+            FolderSyncEntryRecord {
+                rel_path: rel_path.to_owned(),
+                sha256: None,
+                size: 0,
+                modified_ms: now_ms(),
+                deleted: true,
+                rev_clock,
+                last_writer: String::new(),
+                renamed_from: None,
+                deleted_sha256: None,
+                ancestor_sha256s: Vec::new(),
+            },
+        );
+        if let Some(peer) = rec.peers.iter_mut().find(|p| p.kernel_id == peer_kernel_id) {
+            peer.baseline.insert(
+                rel_path.to_owned(),
+                BaselineEntry {
+                    sha256: None,
+                    deleted: true,
+                    rev_clock,
+                },
+            );
+        }
+    }
+
+    fn record_local_conflict_copy(
+        &self,
+        slot: &Arc<SyncSlot>,
+        conflict_rel_path: &str,
+        local: &FolderSyncEntryRecord,
+    ) {
+        let local_root = PathBuf::from(&slot.record.lock().expect("sync record").local_path);
+        let disk_path = local_root.join(conflict_rel_path);
+        let (size, modified_ms) = disk_size_and_mtime(&disk_path, local.size, local.modified_ms);
+        if let Some(sha) = local.sha256.as_ref() {
+            slot.cached_hashes.lock().expect("cached hashes").insert(
+                conflict_rel_path.to_owned(),
+                (size, modified_ms, sha.clone()),
+            );
+        }
+        let mut rec = slot.record.lock().expect("sync record");
+        rec.next_clock = rec.next_clock.saturating_add(1);
+        let clock = rec.next_clock;
+        rec.entries.insert(
+            conflict_rel_path.to_owned(),
+            FolderSyncEntryRecord {
+                rel_path: conflict_rel_path.to_owned(),
+                sha256: local.sha256.clone(),
+                size,
+                modified_ms: local.modified_ms,
+                deleted: false,
+                rev_clock: clock,
+                last_writer: local.last_writer.clone(),
+                renamed_from: None,
+                deleted_sha256: None,
+                ancestor_sha256s: Vec::new(),
+            },
+        );
+    }
+
+    fn record_conflict_copy_from_remote(
+        &self,
+        slot: &Arc<SyncSlot>,
+        conflict_rel_path: &str,
+        remote: &FolderSyncManifestEntry,
+    ) {
+        let local_root = PathBuf::from(&slot.record.lock().expect("sync record").local_path);
+        let disk_path = local_root.join(conflict_rel_path);
+        let (size, modified_ms) = disk_size_and_mtime(&disk_path, remote.size, remote.modified_ms);
+        if let Some(sha) = remote.sha256.as_ref() {
+            slot.cached_hashes.lock().expect("cached hashes").insert(
+                conflict_rel_path.to_owned(),
+                (size, modified_ms, sha.clone()),
+            );
+        }
+        let mut rec = slot.record.lock().expect("sync record");
+        rec.next_clock = rec.next_clock.saturating_add(1);
+        let clock = rec.next_clock;
+        rec.entries.insert(
+            conflict_rel_path.to_owned(),
+            FolderSyncEntryRecord {
+                rel_path: conflict_rel_path.to_owned(),
+                sha256: remote.sha256.clone(),
+                size,
+                modified_ms: remote.modified_ms,
+                deleted: false,
+                rev_clock: clock,
+                last_writer: remote.last_writer.clone(),
+                renamed_from: None,
+                deleted_sha256: None,
+                ancestor_sha256s: Vec::new(),
+            },
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullOutcome {
+    Published,
+    DestinationChangedInFlight,
+}
+
+fn destination_matches_planned(
+    target: &Path,
+    expected_local_sha256: Option<&str>,
+    incoming_sha256: Option<&str>,
+) -> bool {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+            let Ok(actual) = sha256_file(target) else {
+                return false;
+            };
+            if incoming_sha256.is_some_and(|want| actual == want) {
+                return true;
+            }
+            expected_local_sha256.is_some_and(|want| actual == want)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => expected_local_sha256.is_none(),
+        Err(_) => false,
+    }
+}
+
+struct PullSpec<'a> {
+    remote_root: &'a str,
+    local_root: &'a Path,
+    remote_rel: &'a str,
+    local_rel: &'a str,
+    expect_sha256: Option<&'a str>,
+}
+
+async fn pull_remote_file_stage(
+    peer_files: &PeerFiles,
+    machine: &Machine,
+    spec: &PullSpec<'_>,
+) -> Result<PathBuf, String> {
+    validate_rel_path(spec.remote_rel)?;
+    validate_rel_path(spec.local_rel)?;
+    let remote_abs = join_remote_path(spec.remote_root, spec.remote_rel);
+    let local_abs = spec.local_root.join(spec.local_rel);
+    if let Some(parent) = local_abs.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create folder `{}`: {err}", parent.display()))?;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(spec.local_rel.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(spec.expect_sha256.unwrap_or("pending").as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    let staged_abs = local_abs.with_file_name(format!(
+        "{}{}",
+        super::scan::SYNC_STAGE_PREFIX,
+        &digest[..32]
+    ));
+    let staged_str = staged_abs.to_string_lossy().into_owned();
+    let options = CopyOptions {
+        overwrite: true,
+        expect_sha256: spec.expect_sha256.map(str::to_owned),
+        control: Control {
+            link_window: Some(PULL_LINK_WINDOW),
+            resume: true,
+            ..Control::default()
+        },
+    };
+    let source = FileSource::Peer(peer_files.clone());
+    pull(&source, &remote_abs, machine, &staged_str, &options).await?;
+    Ok(staged_abs)
+}
+
+async fn pull_remote_file_checked(
+    peer_files: &PeerFiles,
+    machine: &Machine,
+    spec: &PullSpec<'_>,
+    expected_local_sha256: Option<&str>,
+) -> Result<PullOutcome, String> {
+    let staged_abs = pull_remote_file_stage(peer_files, machine, spec).await?;
+    let local_abs = spec.local_root.join(spec.local_rel);
+    if !destination_matches_planned(&local_abs, expected_local_sha256, spec.expect_sha256) {
+        let _ = fs::remove_file(&staged_abs);
+        return Ok(PullOutcome::DestinationChangedInFlight);
+    }
+    if let Err(err) = fs::rename(&staged_abs, &local_abs) {
+        let _ = fs::remove_file(&staged_abs);
+        return Err(format!("cannot publish `{}`: {err}", spec.local_rel));
+    }
+    Ok(PullOutcome::Published)
+}
+
+fn copy_local_to_conflict(
+    local_root: &Path,
+    src_rel: &str,
+    conflict_rel: &str,
+    expected_sha: Option<&str>,
+) -> Result<(), String> {
+    let src = local_root.join(src_rel);
+    let dst = local_root.join(conflict_rel);
+    if let Some(want) = expected_sha {
+        if sha256_file(&dst).map(|got| got == want).unwrap_or(false) {
+            return Ok(());
+        }
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create conflict parent dir: {err}"))?;
+    }
+    let tmp = dst.with_file_name(format!(
+        ".chariox-copy-conflict-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::copy(&src, &tmp).map_err(|err| format!("cannot save conflict copy: {err}"))?;
+    fs::rename(&tmp, &dst).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot publish conflict copy: {err}")
+    })
+}
+
+fn join_remote_path(root: &str, rel: &str) -> String {
+    let trimmed = root.trim_end_matches('/');
+    if trimmed.is_empty() {
+        format!("/{rel}")
+    } else {
+        format!("{trimmed}/{rel}")
+    }
+}
+
+fn disk_size_and_mtime(path: &Path, fallback_size: u64, fallback_ms: u64) -> (u64, u64) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return (fallback_size, fallback_ms);
+    };
+    let size = meta.len();
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(fallback_ms);
+    (size, modified_ms)
+}
+
+fn prune_empty_parents(root: &Path, mut current: Option<&Path>) {
+    while let Some(dir) = current {
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
+fn start_folder_watcher(root: &Path, slot: Arc<SyncSlot>) -> Option<RecommendedWatcher> {
+    let watch_slot = Arc::clone(&slot);
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let relevant = match event {
+            Ok(ev) if matches!(ev.kind, EventKind::Access(_)) => false,
+            Ok(ev) => {
+                ev.need_rescan()
+                    || ev.paths.iter().any(|p| {
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                        !name.starts_with(".chariox-copy-")
+                            && !name.starts_with(super::scan::SYNC_STAGE_PREFIX)
+                            && !name.ends_with(".chariox-partial")
+                    })
+            }
+            Err(_) => true,
+        };
+        if relevant {
+            watch_slot.notify.notify_one();
+        }
+    })
+    .ok()?;
+    let _ = watcher.watch(root, RecursiveMode::Recursive);
+    Some(watcher)
+}

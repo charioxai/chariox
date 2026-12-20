@@ -186,7 +186,7 @@ pub(super) fn render_stopped_tool_update(
 }
 
 pub(super) fn render_session_error_transcript_update(message: &str) -> String {
-    let message = non_empty(message).unwrap_or("OpenCode reported an unknown session error.");
+    let message = non_empty(message).unwrap_or("OpenCode could not finish this request.");
     format!("**OpenCode error**\n\n{message}")
 }
 

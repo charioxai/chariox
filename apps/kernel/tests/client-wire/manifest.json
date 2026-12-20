@@ -14,7 +14,7 @@
           }
         }
       },
-      "sha256": "f784c5f0163ce32563af236a518824a609c0bd232cb4555397b5c117ad8b7ce1"
+      "sha256": "893a654f896a2fe7ff0c09452ccc05bef90e6ae5c57871fa4e8f2122533e8d11"
     },
     "client-catalog-snapshot.json": {
       "kernel": "a kernel with no provider CLI",
@@ -30,21 +30,21 @@
           }
         }
       },
-      "sha256": "9defe138223bc75579ed0f34b2d06e195130d1e6e6e8d5dfdfa51333b8628a62"
+      "sha256": "ea180f6fb01f4c6664db9b26d4bc112e4ca90da779f3d76566f843452c2b09dd"
     },
     "provider-catalog.json": {
       "kernel": "a kernel with no provider CLI",
       "request": {
         "GetProviderCatalog": {}
       },
-      "sha256": "25f866767503eacc57364a9c76fa827f804e12c14fc59b87b9e28f0845a67c21"
+      "sha256": "7ddc8ed4fa5c4fd7cf79c6d5eaf9520ef6ce655445d26f6731f069ef29bbaf3c"
     },
     "provider-command-catalogs.json": {
       "kernel": "a kernel with no provider CLI",
       "request": {
         "GetProviderCommandCatalogs": null
       },
-      "sha256": "bd7fb00f67a85ce081ff5f6d779242db57ba7a44164d1ae3e938aa1537749448"
+      "sha256": "3c8e6eb1534b4ce4b28ee69dd434516eae86c6eaa87bac1b1c5dfb8b32999dd2"
     },
     "session-state.json": {
       "kernel": "a kernel with no provider CLI",
@@ -56,7 +56,7 @@
       "sha256": "b276fad02c3355c490efc8b19aec733278967f370dfaa3825b98f4373268c242"
     }
   },
-  "local_protocol": 1040,
+  "local_protocol": 1041,
   "placeholders": {
     "1767225600000": [
       "session-state /SessionState/session/created_at_ms",

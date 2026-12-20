@@ -15,7 +15,7 @@ pub struct ManifestRef<'a> {
     pub app_id: &'a String,
     pub version: &'a String,
     pub capabilities: &'a Capabilities,
-    pub ui: &'a Ui,
+    pub ui: Option<&'a Ui>,
     pub migrations: &'a Option<Migrations>,
 }
 
@@ -54,7 +54,7 @@ pub trait VerifiedApp: sealed::Sealed {
 }
 
 macro_rules! proof {
-    ($ty:ty, $variant:ident, $ui_actions:expr) => {
+    ($ty:ty, $variant:ident, $ui:expr, $ui_actions:expr) => {
         impl VerifiedApp for $ty {
             fn manifest(&self) -> ManifestRef<'_> {
                 let manifest = self.manifest();
@@ -62,7 +62,7 @@ macro_rules! proof {
                     app_id: &manifest.app_id,
                     version: &manifest.version,
                     capabilities: &manifest.capabilities,
-                    ui: &manifest.ui,
+                    ui: ($ui)(manifest),
                     migrations: &manifest.migrations,
                 }
             }
@@ -87,12 +87,19 @@ macro_rules! proof {
         }
     };
 }
-proof!(VerifiedPackage<'_>, Node, |_: &VerifiedPackage<'_>| {
-    Vec::new()
-});
+fn v1_ui(manifest: &Manifest) -> Option<&Ui> {
+    Some(&manifest.ui)
+}
+fn v2_ui(manifest: &v2::ManifestV2) -> Option<&Ui> {
+    manifest.ui.as_ref()
+}
+proof!(VerifiedPackage<'_>, Node, v1_ui, |_: &VerifiedPackage<
+    '_,
+>| Vec::new());
 proof!(
     v2::VerifiedPackageV2<'_>,
     Wasm,
+    v2_ui,
     |package: &v2::VerifiedPackageV2<'_>| package.ui_actions().to_vec()
 );
 

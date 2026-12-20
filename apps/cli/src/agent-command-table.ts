@@ -32,14 +32,44 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "agent deadline", brief: "Change or clear an agent deadline", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "DURATION|none"], summary: "extend, shorten or clear an agent deadline; duration starts now (90s, 30m, 2h, 1d)" },
   { name: "agent parent", brief: "Move an agent under another parent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "PARENT|none"], summary: "move an agent of the owner's Room, with its sub-agents, history and context, under another agent of the Room, as the owner's own move in the agent tree; `none` makes it a Room agent. The agent keeps its id and moves from the old parent's tree to the new parent's; the owner's agents still control each other as peers, so this changes the tree, not who may steer it. A cycle and an agent of another Room are refused" },
   { name: "agent resume", brief: "Resume an agent paused by a usage limit or waiting blocked", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "go on with an agent paused by a usage limit or waiting blocked (its row says which, and what it waits for); `agent resume cancel AGENT` instead leaves it paused or cancels its wait" },
-  { name: "exec", brief: "Run a command on this kernel, another kernel, or in a Room", flags: [KERNEL, SESSION, { name: "--workspace", value: "PATH" }, DIRECTORY, HOST_AGENT, TIMEOUT, { name: "--stdin-file", value: "KERNEL_PATH" }, { name: "--stdin" }, SOCKET],
-    summary: "run argv after -- without a PTY, streaming binary stdin, stdout and stderr separately. With no --session or --workspace it runs directly on the kernel in no Room (--directory PATH, default the kernel user's home). --workspace PATH also runs directly on that kernel in PATH without creating a Room; --session ROOM uses its Room workspace. --timeout SECONDS is the command deadline. For a kernel command, stdin is yours up to 64 KiB when it is a regular file or a pipe with data at once; idle stdin is ignored, and --stdin waits for a slow pipe to end. --stdin-file KERNEL_PATH streams a regular file already on that kernel, without the inline limit. An argument is at most 4096 bytes. An admitted command resumes cursor reads after a brief connection loss within the remaining deadline and reader lease; an uncertain open is never repeated. Returns the command exit code" },
+  {
+    name: "agent message",
+    brief: "Message one agent, a list, descendants, or a Room",
+    flags: [KERNEL, SESSION, { name: "--to", value: "AGENT,...", repeat: true }, { name: "--descendants", value: "AGENT" }, { name: "--all-room" }, SOCKET],
+    args: ["[AGENT]", "[MESSAGE]"],
+    summary: "deliver one message to a single AGENT, a comma-separated/repeated --to list, all --descendants of an agent, or --all-room agents in --session ROOM; returns one JSON report with each recipient's delivery state",
+  },
+  {
+    name: "agent steer",
+    brief: "Urgently steer one agent, a list, descendants, or a Room",
+    flags: [KERNEL, SESSION, { name: "--to", value: "AGENT,...", repeat: true }, { name: "--descendants", value: "AGENT" }, { name: "--all-room" }, SOCKET],
+    args: ["[AGENT]", "[MESSAGE]"],
+    summary: "urgently steer each running turn (or start one if idle) for a single AGENT, a --to list, all --descendants of an agent, or --all-room agents in --session ROOM; returns one JSON report with each recipient's delivery state",
+  },
+  { name: "exec", brief: "Run a command on this kernel, another kernel, or in a Room", flags: [KERNEL, SESSION, { name: "--workspace", value: "PATH" }, DIRECTORY, HOST_AGENT, TIMEOUT, { name: "--stdin-file", value: "KERNEL_PATH" }, { name: "--stdin" }, { name: "--detach" }, SOCKET],
+    summary: "run argv after -- without a PTY, streaming binary stdin, stdout and stderr separately. With no --session or --workspace it runs directly on the kernel in no Room (--directory PATH, default the kernel user's home). --workspace PATH also runs directly on that kernel in PATH without creating a Room; --session ROOM uses its Room workspace. --timeout SECONDS is the command deadline. For a kernel command, stdin is yours up to 64 KiB when it is a regular file or a pipe with data at once; idle stdin is ignored, and --stdin waits for a slow pipe to end. --stdin-file KERNEL_PATH streams a regular file already on that kernel, without the inline limit. An argument is at most 4096 bytes. An admitted command resumes cursor reads after a brief connection loss within the remaining deadline and reader lease; an uncertain open is never repeated. Everything the command starts ends when the command exits, a `&` server or `nohup` worker included; stderr then says how many processes it ended. Returns the command exit code. --detach instead starts it on the kernel as your job (as jobs run, with --directory and --timeout): prints the job at once, the command runs on after the call, and jobs show JOB_ID reads its state, exit and output" },
+  {
+    name: "jobs run", brief: "Start a job that runs on after the call returns", flags: [KERNEL, DIRECTORY, TIMEOUT, SOCKET],
+    summary: "start argv after -- as your job on the kernel (no Room) in --directory PATH (default the kernel user's home); prints the job at once. Unlike exec it runs on after the call returns or you disconnect, until its command exits or --timeout SECONDS (default 3600, at most 86400); what it started ends with it. The kernel keeps its record and output",
+  },
+  { name: "jobs list", brief: "List your jobs on a kernel", flags: [KERNEL, SOCKET], summary: "your jobs on the kernel, oldest first, each with its state and, once it ended, its exit code" },
+  { name: "jobs show", brief: "Read a job's state and output", flags: [KERNEL, SOCKET], args: ["JOB_ID"], summary: "the job, the end of its output while it runs (live_output), and once it ended job_result: exit_code, outcome, output_tail and log, the kernel path of its full output" },
   {
     name: "exec place", brief: "Move a queued command to another kernel",
     flags: [SESSION, { name: "--kernel", value: "NAME", required: true }, { name: "--directory", value: "PATH" }, SOCKET],
     args: ["EXEC_ID"],
     summary: "run a command exec still holds (queued) on another of your kernels; a started command cannot move",
   },
+  { name: "assistant list", brief: "List the assistants on a machine", flags: [KERNEL, SOCKET], summary: "list the machine's assistants; is_default marks its default, thread is the Room and agent of each one's conversation" },
+  {
+    name: "assistant new", brief: "Create an assistant",
+    flags: [KERNEL, { name: "--provider", value: "PROVIDER", required: true }, { name: "--model", value: "MODEL" }, { name: "--account", value: "PROFILE" }, { name: "--effort", value: "EFFORT" }, { name: "--name", value: "NAME" }, { name: "--default" }, SOCKET],
+    summary: "create an assistant with these choices (the rest are the machine's defaults); --default makes it the machine's default; prints the assistant",
+  },
+  { name: "assistant default", brief: "Make an assistant the default", flags: [KERNEL, SOCKET], args: ["ASSISTANT_ID"], summary: "make it the machine's default assistant, the one a prompt with no ASSISTANT_ID goes to" },
+  { name: "assistant rename", brief: "Rename an assistant", flags: [KERNEL, SOCKET], args: ["ASSISTANT_ID", "NAME"], summary: "give the assistant a new name" },
+  { name: "assistant delete", brief: "Delete an assistant", flags: [KERNEL, SOCKET], args: ["ASSISTANT_ID"], summary: "end the assistant's conversation and remove its folder" },
+  { name: "assistant prompt", brief: "Send a prompt to an assistant", flags: [KERNEL, SOCKET], args: ["[ASSISTANT_ID]"], summary: "send the text after -- to the assistant, or to the machine's default without ASSISTANT_ID (with no default, make one with chariox assistant new --default); prints submitted once it is queued" },
   { name: "whats-new", flags: [KERNEL, SOCKET], summary: "Read this kernel’s agent release note" },
   { name: "guide", brief: "Read the full agent command guide", flags: [], summary: "print this guide" },
   {
@@ -54,9 +84,9 @@ export const COMMANDS: readonly CommandSpec[] = [
   },
   { name: "access status", brief: "Check whether your kernel access is active", flags: [HOLDER, SOCKET], summary: "granted, pending, ended (with the reason) or not_requested" },
   {
-    name: "access cover", brief: "Extend your grant to a background process",
-    flags: [{ name: "--pid", value: "PID", required: true }, SOCKET],
-    summary: "a background process you start (nohup tool &) loses your access when its parent exits: run this with $! right after starting it, or from the process itself; not for a process that forks twice (its pid changes)",
+    name: "access cover", brief: "Extend your grant to a background process or scheduled job",
+    flags: [{ name: "--pid", value: "PID" }, { name: "--job", value: "NAME" }, SOCKET],
+    summary: "with --pid PID, keeps access for a background process you started (nohup tool &) after its parent exits (run with $! right after starting it, not for double-forked daemons). With --job NAME, covers a scheduled job you set up (launchd, cron, systemd timer) under your grant or agent run and prints a mode-0600 file path to set in CHARIOX_ACCESS_JOB_FILE; access ends automatically when the grant or run ends",
   },
   {
     name: "secret request", brief: "Ask the owner to save a secret in the Vault",
@@ -137,6 +167,12 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "files ls", brief: "List a directory", flags: [KERNEL, TIMEOUT, SOCKET], args: ["PATH"], summary: "list a directory" },
   { name: "files get", brief: "Download a file", flags: [KERNEL, OVERWRITE, TIMEOUT, SOCKET], args: ["REMOTE_PATH", "LOCAL_PATH"], summary: "download a file, verified by sha256; prints size, bytes received and resumed_from" },
   { name: "files put", brief: "Upload a file", flags: [KERNEL, OVERWRITE, TIMEOUT, SOCKET], args: ["LOCAL_PATH", "REMOTE_PATH"], summary: "upload a file, verified by sha256; prints size, bytes sent and resumed_from" },
+  { name: "files sync-create", brief: "Sync a folder with another machine", flags: [KERNEL, { name: "--name", value: "NAME" }, { name: "--peer", value: "MACHINE:PATH" }, TIMEOUT, SOCKET], args: ["PATH"], summary: "sync a plain folder on this machine with one or more peer machines (pass --peer MACHINE:PATH using machine names)" },
+  { name: "files sync-list", brief: "List synced folders", flags: [KERNEL, TIMEOUT, SOCKET], summary: "list synced folders and their state (synced, syncing, offline, conflict, paused)" },
+  { name: "files sync-status", brief: "Inspect one synced folder", flags: [KERNEL, TIMEOUT, SOCKET], args: ["SYNC_ID"], summary: "show sync state, machines, and any conflict copies for SYNC_ID" },
+  { name: "files sync-pause", brief: "Pause folder sync", flags: [KERNEL, TIMEOUT, SOCKET], args: ["SYNC_ID"], summary: "pause syncing for SYNC_ID without touching files" },
+  { name: "files sync-resume", brief: "Resume folder sync", flags: [KERNEL, TIMEOUT, SOCKET], args: ["SYNC_ID"], summary: "resume syncing for SYNC_ID" },
+  { name: "files sync-remove", brief: "Stop syncing a folder", flags: [KERNEL, TIMEOUT, SOCKET], args: ["SYNC_ID"], summary: "stop syncing SYNC_ID without deleting any files on disk" },
   { name: "events subscribe", brief: "Follow a Room, agent or notification source", flags: [KERNEL, SESSION, { name: "--agent", value: "AGENT_ID" }, { name: "--source", value: "SOURCE" }, { name: "--like", value: "GRANT_ID" }, SOCKET], summary: "follow a session or one agent (--kernel and --session), one notification source (--source ID or display name), or take over the targets an earlier live grant of yours follows (--like GRANT_ID), in the durable event inbox" },
   { name: "events unsubscribe", brief: "Stop following a target or source", flags: [KERNEL, { name: "--session", value: "SESSION_ID" }, { name: "--agent", value: "AGENT_ID" }, { name: "--source", value: "SOURCE" }, { name: "--all" }, SOCKET], summary: "remove targets or one followed source (--source ID, or all), or end the subscription with --all" },
   { name: "events subscription", brief: "Show your followed targets and their health", flags: [SOCKET], summary: "show followed targets, followed sources and per-kernel health" },
@@ -192,8 +228,9 @@ const CLI_COMMANDS = [
 ]
 
 const COMMAND_GROUPS: readonly [string, readonly string[]][] = [
-  ["Run commands", ["exec", "terminal"]],
+  ["Run commands", ["exec", "jobs", "terminal"]],
   ["Files", ["files"]],
+  ["Assistants", ["assistant"]],
   ["Agent events", ["agent", "events", "interaction", "usage", "watch"]],
   ["Access and secrets", ["access", "secret", "sudo"]],
   ["Cloud and apps", ["app", "cloud", "deployments", "publication"]],
@@ -243,7 +280,7 @@ export const REQUEST_EXAMPLES: readonly { body: object; note: string }[] = [
   { body: respondToInteractionRequest("SESSION_ID", "INTERACTION_ID", "CHOICE_ID"), note: "InteractionResponded; set custom_reply to the person's text when question.text_reply is present" },
 ]
 
-const REFUSED = ["exec_access_denied", "events_refused", "acquisition_denied", "approval_required", "secret_link_unavailable", "kernel_sudo_refused", "kernel_sudo_room_owner_local", "kernel_access_human_only", "kernel_access_ended", "kernel_access_not_covered", "kernel_access_already_granted", "kernel_access_cover_gone", "kernel_access_cover_identity_changed", "kernel_access_cover_kernel_process", "kernel_access_cover_outside", "kernel_access_cover_limit", "kernel_access_agent_unavailable", "kernel_access_local_only", "kernel_access_request_denied", "command_id_required", "duplicate_command_conflict"]
+const REFUSED = ["exec_access_denied", "events_refused", "acquisition_denied", "approval_required", "secret_link_unavailable", "kernel_sudo_refused", "kernel_sudo_room_owner_local", "kernel_access_human_only", "kernel_access_ended", "kernel_access_not_covered", "kernel_access_already_granted", "kernel_access_cover_gone", "kernel_access_cover_identity_changed", "kernel_access_cover_kernel_process", "kernel_access_cover_outside", "kernel_access_cover_limit", "kernel_access_cover_invalid_job", "kernel_access_holder_unavailable", "kernel_access_agent_unavailable", "kernel_access_local_only", "kernel_access_request_denied", "command_id_required", "duplicate_command_conflict"]
 const KERNEL_UNAVAILABLE = ["kernel_unknown", "kernel_ambiguous", "kernel_offline", "kernel_unreachable", "kernel_unpaired", "kernel_incompatible", "kernel_update_needed", "kernel_not_available"]
 const TIMEOUT_OR_UNKNOWN = ["exec_timed_out", "kernel_sudo_expired", "kernel_access_request_expired", "kernel_request_timeout", "kernel_connection_lost", "kernel_outcome_unknown", "kernel_access_unconfirmed", "steer_unconfirmed"]
 
@@ -279,14 +316,24 @@ export function familyUsageOf(family: string, verbs: readonly string[]): string 
   return `Usage: chariox ${family} ${verbs.join("|")} (chariox guide lists the arguments)`
 }
 
-// The guide already walks through file transfers and event subscriptions.
+// The guide already walks through file transfers and event subscriptions;
+// assistant and notifications subcommands keep their full details in per-command help.
 function hasBriefGuideEntry(spec: CommandSpec): boolean {
-  return spec.name.startsWith("files ") || spec.name.startsWith("events ")
+  return spec.name.startsWith("files ")
+    || spec.name.startsWith("events ")
+    || spec.name.startsWith("assistant ")
+    || spec.name.startsWith("notifications ")
 }
 
 export function usageOf(command: string): string {
   const spec = commandSpec(command)
   return hasBriefGuideEntry(spec) ? `${usage(spec)}\n  ${spec.summary}` : usage(spec)
+}
+
+/** `--help` of one command: its usage, then what it does. */
+export function helpOf(command: string): string {
+  const spec = commandSpec(command)
+  return `${usage(spec)}\n  ${spec.summary}${spec.note ? ` ${spec.note}` : ""}`
 }
 
 function commandSpec(command: string): CommandSpec {

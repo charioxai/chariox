@@ -1,0 +1,628 @@
+//! Row 1370: Assistants and Room agents reach phone surfaces (Recents/call history,
+//! Contacts, Notifications/Inbox, Settings) through contained on-demand room commands
+//! with zero context-budget growth, and reply in the language of the latest user message.
+use super::*;
+use crate::attachment::AttachRequest;
+use crate::local::{CallCommand, CallHandlerChoice, CallRequest};
+use crate::provider::{AgentEndpointMode, ProviderLaunchResult};
+
+struct PhoneSurfaceRoom {
+    _env: TestMetaRuntimeEnv,
+    app: Arc<Mutex<DaemonApp>>,
+    router: CommandRouter,
+    auth: String,
+}
+
+fn setup_room(label: &str) -> PhoneSurfaceRoom {
+    let env = TestMetaRuntimeEnv::new(label);
+    let workspace = env.root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, actor) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            workspace.to_string_lossy(),
+            workspace.to_string_lossy(),
+        ))
+        .unwrap();
+    let run = launch_test_provider(
+        &mut app,
+        session.id(),
+        actor.id(),
+        "dev-stub",
+        "dev-stub",
+        "room-model",
+    );
+    let app = Arc::new(Mutex::new(app));
+    PhoneSurfaceRoom {
+        _env: env,
+        auth: run.runtime_mcp_auth_token().unwrap().to_string(),
+        router: CommandRouter::with_interactive_capacity(Arc::clone(&app), 4),
+        app,
+    }
+}
+
+impl PhoneSurfaceRoom {
+    async fn tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> crate::transport::runtime_tools::RuntimeToolResult {
+        self.router
+            .dispatch_authenticated_runtime_tool_call(&self.auth, name, arguments)
+            .await
+            .expect("tool call should return a structured result")
+    }
+
+    async fn run_cmd(&self, command: &str) -> crate::transport::runtime_tools::RuntimeToolResult {
+        self.tool(
+            "chariox.room.run_command",
+            serde_json::json!({ "command": command }),
+        )
+        .await
+    }
+
+    async fn search_cmds(&self, query: &str) -> Vec<String> {
+        let res = self
+            .tool(
+                "chariox.commands.search",
+                serde_json::json!({ "query": query }),
+            )
+            .await;
+        assert!(res.ok, "commands.search({query}) failed: {:?}", res.payload);
+        res.payload["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str().map(str::to_owned))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn commands_search_discovers_recents_contacts_settings_and_notifications() {
+    let room = setup_room("r1370-search");
+    for (query, expected) in [
+        ("recents", "calls"),
+        ("call history", "calls"),
+        ("missed calls", "calls"),
+        ("contacts", "contacts"),
+        ("phonebook", "contacts"),
+        ("address", "contacts"),
+        ("address book", "contacts"),
+        ("notifications", "notifications"),
+        ("inbox", "notifications"),
+        ("battery", "settings"),
+        ("volume", "settings"),
+        ("do not disturb", "settings"),
+    ] {
+        let names = room.search_cmds(query).await;
+        assert!(
+            names.iter().any(|name| name == expected),
+            "commands.search({query:?}) should find `{expected}`; got {names:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn room_run_command_reaches_calls_contacts_notifications_and_settings_and_refuses_unsafe() {
+    let room = setup_room("r1370-dispatch");
+
+    // 1. Recents / call history + call status
+    let history = room.run_cmd("calls history").await;
+    assert!(history.ok, "calls history failed: {:?}", history.payload);
+    assert!(
+        history.payload.get("Call").is_some(),
+        "expected Call response payload: {:?}",
+        history.payload
+    );
+    let status = room.run_cmd("recents status").await;
+    assert!(status.ok, "recents status failed: {:?}", status.payload);
+
+    // 2. Active call mutation stays refused through the contained calls command
+    let place = room
+        .run_cmd(r#"calls place '{"number":"+15551234567","handler":"person"}'"#)
+        .await;
+    assert!(
+        !place.ok,
+        "calls place must be refused by contained calls command: {:?}",
+        place.payload
+    );
+
+    // 3. Notifications list + mark_read + dismiss end-to-end
+    let sent = room
+        .tool(
+            "mcp__chariox__chariox_notify_person",
+            serde_json::json!({ "title": "Call Ana back" }),
+        )
+        .await;
+    let card_id = sent.payload["card_id"].as_str().unwrap().to_owned();
+    let listed = room.run_cmd("notifications list").await;
+    assert!(listed.ok, "notifications list failed: {:?}", listed.payload);
+    let cards = listed.payload["PersonInbox"]["cards"]
+        .as_array()
+        .expect("PersonInbox.cards array");
+    assert!(
+        cards.iter().any(|c| c["card_id"] == card_id),
+        "notifications list must include {card_id}: {:?}",
+        listed.payload
+    );
+    let marked = room
+        .run_cmd(&format!("notifications mark_read {card_id}"))
+        .await;
+    assert!(
+        marked.ok,
+        "notifications mark_read failed: {:?}",
+        marked.payload
+    );
+    let dismissed = room.run_cmd(&format!("inbox dismiss {card_id}")).await;
+    assert!(
+        dismissed.ok,
+        "inbox dismiss failed: {:?}",
+        dismissed.payload
+    );
+    let listed_after = room.run_cmd("notifications list").await;
+    assert!(
+        listed_after.payload["PersonInbox"]["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["card_id"] != card_id),
+        "dismissed card should leave notifications list"
+    );
+
+    // 4. Settings areas (always works on every platform) + human-only lock PIN refusal
+    let areas = room.run_cmd("settings areas").await;
+    assert!(areas.ok, "settings areas failed: {:?}", areas.payload);
+    let unlock = room
+        .run_cmd(r#"settings lock unlock '{"pin":"1234"}'"#)
+        .await;
+    assert!(
+        !unlock.ok,
+        "settings lock unlock must be refused: {:?}",
+        unlock.payload
+    );
+    let set_pin = room
+        .run_cmd(r#"settings lock set_pin '{"new_pin":"1234"}'"#)
+        .await;
+    assert!(
+        !set_pin.ok,
+        "settings lock set_pin must be refused: {:?}",
+        set_pin.payload
+    );
+
+    // 5. Contacts command routes cleanly to Device::Contacts (may return Device absent in test env,
+    // never command-unrouted/admission-denied)
+    let contacts = room.run_cmd("contacts search Ana").await;
+    let payload_str = contacts.payload.to_string();
+    assert!(
+        !payload_str.contains("not registered")
+            && !payload_str.contains("room_tool_denied")
+            && !payload_str.contains("Usage: contacts"),
+        "contacts search should route to Device::Contacts, got: {payload_str}"
+    );
+}
+
+#[test]
+fn call_request_open_to_agents_allows_reads_and_refuses_mutations() {
+    assert!(CallRequest {
+        command: CallCommand::History {
+            before_ms: None,
+            limit: 20,
+        },
+    }
+    .open_to_agents());
+    assert!(CallRequest {
+        command: CallCommand::Read {
+            call_id: "call-1".into(),
+            after_seq: 0,
+        },
+    }
+    .open_to_agents());
+    assert!(CallRequest {
+        command: CallCommand::Status,
+    }
+    .open_to_agents());
+    assert!(!CallRequest {
+        command: CallCommand::Place {
+            number: "+15551234567".into(),
+            handler: CallHandlerChoice::Person,
+        },
+    }
+    .open_to_agents());
+}
+
+#[test]
+fn runtime_instructions_require_replying_in_latest_user_language() {
+    let base = crate::prompt_assembly::bundled_prompt_template("runtime/base")
+        .expect("bundled runtime/base template");
+    assert!(
+        base.to_lowercase()
+            .contains("language of the person's latest message"),
+        "runtime instructions must tell agents to reply in the language of the latest message"
+    );
+}
+
+#[test]
+fn contacts_update_accepts_positional_id_and_json_id() {
+    let positional = crate::transport::runtime_tools::phone_surfaces::command_request(&[
+        "contacts".into(),
+        "update".into(),
+        "c-42".into(),
+        r#"{"name":"Ana","phones":[],"emails":[]}"#.into(),
+    ])
+    .expect("contacts command")
+    .expect("positional id update should parse");
+    let embedded = crate::transport::runtime_tools::phone_surfaces::command_request(&[
+        "contacts".into(),
+        "update".into(),
+        r#"{"id":"c-42","name":"Ana","phones":[],"emails":[]}"#.into(),
+    ])
+    .expect("contacts command")
+    .expect("json id update should parse");
+    assert_eq!(positional, embedded);
+}
+
+#[test]
+fn phone_settings_guide_references_only_existing_commands_and_actions() {
+    let guide = crate::runtime::metaagent_guides::METAAGENT_GUIDES
+        .iter()
+        .find(|guide| guide.id == "device/phone-settings")
+        .expect("phone-settings guide should exist");
+    assert!(guide.body.contains("calls history"));
+    assert!(guide.body.contains("chariox.list_extensions"));
+    assert!(
+        !guide.body.contains("camera gallery"),
+        "guide must not name unregistered `camera gallery` command"
+    );
+    assert!(
+        !guide.body.contains("app.open_installed"),
+        "guide must not name unregistered `app.open_installed` UI action"
+    );
+    assert!(
+        guide.commands.contains(&"chariox_kernel_request"),
+        "phone-settings guide commands must name `chariox_kernel_request`"
+    );
+    assert!(
+        !guide.commands.contains(&"chariox.kernel_request")
+            && !guide.body.contains("chariox.kernel_request"),
+        "phone-settings guide must not use nonexistent `chariox.kernel_request`"
+    );
+    assert!(
+        guide.body.contains("chariox.notification_sources")
+            && guide.body.contains("chariox.notification_subscribe")
+            && !guide.body.contains("chariox.notification.sources")
+            && !guide.body.contains("chariox.notification.subscribe"),
+        "phone-settings guide must use underscore notification tool names"
+    );
+    let notify_spec = crate::transport::runtime_tools::notification_tool_specs()
+        .into_iter()
+        .find(|spec| spec.name == crate::transport::runtime_tools::NOTIFY_PERSON)
+        .expect("chariox.notify_person spec");
+    let desc = notify_spec.description.to_ascii_lowercase();
+    assert!(
+        desc.contains("notification") && desc.contains("alert"),
+        "chariox.notify_person description must match `notification` and `alert`: {desc}"
+    );
+}
+
+#[tokio::test]
+async fn phone_surface_audit_and_errors_redact_wifi_sim_lock_and_contact_data() {
+    let room = setup_room("r1370-redaction");
+
+    // Seed a notification with sensitive text and read it back.
+    let sent = room
+        .tool(
+            "mcp__chariox__chariox_notify_person",
+            serde_json::json!({ "title": "Call Ana SecretBody" }),
+        )
+        .await;
+    assert!(sent.ok, "notify_person failed: {:?}", sent.payload);
+    let listed = room.run_cmd("notifications list").await;
+    assert!(listed.ok, "notifications list failed: {:?}", listed.payload);
+    assert!(
+        listed.payload.to_string().contains("Call Ana SecretBody"),
+        "tool response returned to the agent should still carry the real inbox card"
+    );
+
+    // Run sensitive commands (both valid-syntax and malformed-quote) and assert neither the
+    // returned error payloads nor durable command audit events contain any secret or PII.
+    let sensitive_commands = [
+        r#"settings wifi connect '{"ssid":"Home","password":"super-secret-wifi-pw"}'"#,
+        r#"settings wifi '{"action":"connect","ssid":"Home","password":"json-first-wifi-pw"}'"#,
+        r#"settings mobile unlock_sim '{"pin":"4829"}'"#,
+        r#"settings mobile unlock_sim_puk '{"puk":"87654321","new_pin":"4829"}'"#,
+        r#"settings lock unlock '{"pin":"9999"}'"#,
+        r#"settings lock set_pin '{"new_pin":"7777"}'"#,
+        r#"settings lock clear_pin '{"current_pin":"6666"}'"#,
+        r#"settings wifi connect '{"password":"unclosed-quote-secret"#,
+        r#"contacts search "Ana SecretName""#,
+        r#"contacts create '{"name":"Ana SecretName","phones":[{"number":"+34600112233","label":"mobile"}],"emails":[]}'"#,
+        r#"contacts update c-42 '{"name":"Ana Updated","phones":[],"emails":[]}'"#,
+    ];
+    let forbidden_literals = [
+        "super-secret-wifi-pw",
+        "json-first-wifi-pw",
+        "4829",
+        "87654321",
+        "9999",
+        "7777",
+        "6666",
+        "unclosed-quote-secret",
+        "Ana SecretName",
+        "+34600112233",
+        "Ana Updated",
+        "Call Ana SecretBody",
+    ];
+
+    for command in sensitive_commands {
+        let res = room.run_cmd(command).await;
+        if !res.ok {
+            let err_json = res.payload.to_string();
+            for secret in forbidden_literals {
+                assert!(
+                    !err_json.contains(secret),
+                    "error payload for `{command}` leaked `{secret}`: {err_json}"
+                );
+            }
+        }
+    }
+
+    let audit_events = room
+        .app
+        .lock()
+        .await
+        .durable_state_store()
+        .load_events_after(0)
+        .expect("durable audit events should load");
+    let command_audits: Vec<_> = audit_events
+        .iter()
+        .filter(|event| event.kind == "metaagent.command.executed")
+        .collect();
+    assert!(
+        !command_audits.is_empty(),
+        "expected durable metaagent.command.executed audit events"
+    );
+    for event in &command_audits {
+        let serialized = event.payload.to_string();
+        for secret in forbidden_literals {
+            assert!(
+                !serialized.contains(secret),
+                "durable command audit leaked `{secret}`: {serialized}"
+            );
+        }
+    }
+    let notif_audit = command_audits
+        .iter()
+        .find(|event| event.payload["command"] == "notifications list")
+        .expect("notifications list audit event should exist");
+    assert_eq!(notif_audit.payload["result"]["payload_omitted"], true);
+}
+
+#[tokio::test]
+async fn leased_agent_room_run_command_routes_phone_surfaces_for_owner_and_foreign_workers() {
+    let env = TestMetaRuntimeEnv::new("r1370-leased");
+    let workspace = env.root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let home_kernel_id = config.daemon_id.clone();
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            workspace.to_string_lossy(),
+            workspace.to_string_lossy(),
+        ))
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(AttachRequest::new(
+            session.id(),
+            "leased-holder",
+            ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let worker_kernel_id = "worker-kernel-r1370";
+    let worker_machine_id = "worker-machine-r1370";
+    let leased_agent_id = "leased-agent-r1370";
+    let worker_run_id = "worker-run-r1370";
+    app.agents_mut()
+        .bind_remote_execution(
+            agent.id(),
+            crate::agent::RemoteAgentBinding {
+                worker_kernel_id: worker_kernel_id.into(),
+                worker_machine_id: worker_machine_id.into(),
+                execution_lease_id: "lease-r1370".into(),
+                leased_agent_id: leased_agent_id.into(),
+                active_worker_provider_run_id: Some(worker_run_id.into()),
+                relay_url: None,
+                relay_token: None,
+                relay_peer_protocol_version: Some(
+                    crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                ),
+                worker_worktree_id: Some(workspace.to_string_lossy().into_owned()),
+            },
+        )
+        .unwrap();
+    let prompt_id = app.sessions_mut().reserve_prompt_id();
+    app.prompt_owner_submit_prepared_prompt(
+        session.id(),
+        PromptQueueItem::new(
+            prompt_id.clone(),
+            attachment.id(),
+            agent.id(),
+            "check phone surfaces from leased worker",
+            PromptStatus::Queued,
+        ),
+        false,
+    )
+    .unwrap();
+    let worker_launch = LaunchProviderRequest::new(
+        "worker-session",
+        "dev-stub",
+        "dev-stub",
+        "default",
+        "default",
+    )
+    .with_agent_id(leased_agent_id);
+    let mut worker_run = RuntimeProviderRun::new(
+        worker_run_id,
+        &worker_launch,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::External,
+            process_label: "worker".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: vec![],
+            pty_env: Default::default(),
+            pty_env_remove: vec![],
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    worker_run.mark_running();
+    crate::app::RemoteLeaseRuntime::new(&mut app)
+        .project_remote_runtime_projection(
+            crate::runtime::relay_peer_authority::test_projection_authority(worker_kernel_id),
+            crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+                home_session_id: session.id().into(),
+                home_agent_id: agent.id().into(),
+                provider_run_id: worker_run_id.into(),
+                provider_run: Some(worker_run),
+                prompts: vec![],
+                output_chunks: vec![],
+                notices: vec![],
+                completions: vec![],
+            },
+        )
+        .unwrap();
+
+    let base_router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+    let context = crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext {
+        home_kernel_id,
+        home_session_id: session.id().into(),
+        home_agent_id: agent.id().into(),
+        home_prompt_id: Some(prompt_id),
+        leased_agent_id: leased_agent_id.into(),
+        worker_kernel_id: worker_kernel_id.into(),
+        worker_machine_id: worker_machine_id.into(),
+        worker_provider_run_id: worker_run_id.into(),
+        worker_worktree_path: workspace.to_string_lossy().into_owned(),
+        worker_workspace_identity: crate::io::WorkspaceIdentity::local(
+            workspace.to_string_lossy().into_owned(),
+        ),
+    };
+
+    // 1. Owner's own worker kernel: all 4 phone-surface commands route via dispatch_owner_kernel_request.
+    let owner_router = base_router.with_relay_peer_authority(
+        crate::runtime::relay_peer_authority::RelayPeerAuthority {
+            kernel_id: worker_kernel_id.into(),
+            public_key: "owner-worker-pk".into(),
+            sender_bound: true,
+            owners_kernel: true,
+        },
+    );
+    let calls = owner_router
+        .dispatch_forwarded_meta_runtime_tool_call(
+            context.clone(),
+            "chariox.room.run_command".into(),
+            serde_json::json!({ "command": "calls history" }),
+        )
+        .await
+        .expect("owner worker calls history should return a tool result");
+    assert!(
+        calls.ok,
+        "owner worker calls history failed: {:?}",
+        calls.payload
+    );
+    assert!(calls.payload.get("Call").is_some(), "{:?}", calls.payload);
+
+    let notifs = owner_router
+        .dispatch_forwarded_meta_runtime_tool_call(
+            context.clone(),
+            "chariox.room.run_command".into(),
+            serde_json::json!({ "command": "notifications list" }),
+        )
+        .await
+        .expect("owner worker notifications list should return a tool result");
+    assert!(
+        notifs.ok,
+        "owner worker notifications list failed: {:?}",
+        notifs.payload
+    );
+    assert!(
+        notifs.payload.get("PersonInbox").is_some(),
+        "{:?}",
+        notifs.payload
+    );
+
+    let areas = owner_router
+        .dispatch_forwarded_meta_runtime_tool_call(
+            context.clone(),
+            "chariox.room.run_command".into(),
+            serde_json::json!({ "command": "settings areas" }),
+        )
+        .await
+        .expect("owner worker settings areas should return a tool result");
+    assert!(
+        areas.ok,
+        "owner worker settings areas failed: {:?}",
+        areas.payload
+    );
+
+    let contacts = owner_router
+        .dispatch_forwarded_meta_runtime_tool_call(
+            context.clone(),
+            "chariox.room.run_command".into(),
+            serde_json::json!({ "command": "contacts list" }),
+        )
+        .await
+        .expect("owner worker contacts list should return a tool result");
+    assert!(
+        !contacts.payload.to_string().contains("not implemented"),
+        "leased contacts list must not fall through to meta_command_request: {:?}",
+        contacts.payload
+    );
+
+    // 2. Foreign account's worker kernel: refuses cross-kernel `kernel` and requires live /sudo.
+    let foreign_router = base_router.with_relay_peer_authority(
+        crate::runtime::relay_peer_authority::RelayPeerAuthority {
+            kernel_id: worker_kernel_id.into(),
+            public_key: "foreign-worker-pk".into(),
+            sender_bound: true,
+            owners_kernel: false,
+        },
+    );
+    let cross_kernel = foreign_router
+        .dispatch_forwarded_meta_runtime_tool_call(
+            context.clone(),
+            "chariox.room.run_command".into(),
+            serde_json::json!({ "command": r#"calls history '{"kernel":"other-kernel"}'"# }),
+        )
+        .await
+        .expect("foreign worker cross-kernel call should return a structured failure");
+    assert!(!cross_kernel.ok);
+    assert!(
+        cross_kernel
+            .payload
+            .to_string()
+            .contains("reaches only its home kernel"),
+        "expected cross-kernel refusal for foreign worker, got: {:?}",
+        cross_kernel.payload
+    );
+
+    let without_sudo = foreign_router
+        .dispatch_forwarded_meta_runtime_tool_call(
+            context,
+            "chariox.room.run_command".into(),
+            serde_json::json!({ "command": "calls history" }),
+        )
+        .await
+        .expect("foreign worker without sudo should return a structured failure");
+    assert!(!without_sudo.ok);
+    assert!(
+        !without_sudo.payload.to_string().contains("not implemented"),
+        "foreign worker must route through sudo check, not fall through to meta_command_request: {:?}",
+        without_sudo.payload
+    );
+}

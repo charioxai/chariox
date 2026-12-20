@@ -36,6 +36,8 @@ const ANSWER_LIMIT: usize = 256 * 1024;
 const NAME_LIMIT: usize = 200;
 /// Attachments whose last person submitter is remembered for origin.
 const ORIGIN_LIMIT: usize = 4096;
+/// Turns of the Assistant whose Browser outcome is remembered; the oldest go first.
+const BROWSER_SHOWN_LIMIT: usize = 256;
 
 /// The shell actions agents may run, compiled in. Clients register a subset; the kernel refuses any other.
 pub(crate) fn catalogue() -> &'static [UiActionDeclaration] {
@@ -92,6 +94,9 @@ struct Registry {
     calls: BTreeMap<String, PendingCall>,
     origins: BTreeMap<String, UiClient>,
     origin_order: VecDeque<String>,
+    /// Whether the Assistant's first page of a turn brought the Browser on screen, by prompt id.
+    browser_shown: BTreeMap<String, bool>,
+    browser_shown_order: VecDeque<String>,
 }
 
 struct Stream {
@@ -427,6 +432,28 @@ impl UiSurfaces {
 
     pub(crate) fn origin_client(&self, attachment_id: &str) -> Option<UiClient> {
         self.lock().origins.get(attachment_id).cloned()
+    }
+
+    /// What the Assistant's first Browser page of this turn did to the screen, if it has opened one.
+    pub(crate) fn browser_shown_in(&self, prompt_id: &str) -> Option<bool> {
+        self.lock().browser_shown.get(prompt_id).copied()
+    }
+
+    /// The Assistant's first Browser page of this turn showed the Browser on screen (`shown`), or could not.
+    pub(crate) fn note_browser_shown(&self, prompt_id: &str, shown: bool) {
+        let mut registry = self.lock();
+        if registry
+            .browser_shown
+            .insert(prompt_id.to_owned(), shown)
+            .is_none()
+        {
+            registry.browser_shown_order.push_back(prompt_id.to_owned());
+            if registry.browser_shown_order.len() > BROWSER_SHOWN_LIMIT {
+                if let Some(oldest) = registry.browser_shown_order.pop_front() {
+                    registry.browser_shown.remove(&oldest);
+                }
+            }
+        }
     }
 
     pub(crate) fn state(&self, surface_id: &str) -> Result<Value, UiSurfaceError> {

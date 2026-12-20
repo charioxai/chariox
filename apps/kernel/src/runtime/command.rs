@@ -269,17 +269,6 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
         }
         LocalDaemonRequest::Device(crate::local::DeviceRequest {
             command:
-                crate::local::DeviceCommand::Wifi(crate::local::WifiCommand::Connect {
-                    ssid,
-                    password: Some(_),
-                }),
-        }) => serde_json::json!({
-            "Device": {
-                "command": { "op": "wifi", "action": "connect", "ssid": ssid, "password": "[redacted]" }
-            }
-        }),
-        LocalDaemonRequest::Device(crate::local::DeviceRequest {
-            command:
                 crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::UnlockSim { .. }),
         }) => serde_json::json!({
             "Device": {
@@ -338,9 +327,13 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
         }) => {
             use crate::local::ContactsCommand;
             let command = match command {
-                ContactsCommand::List { query, limit } => serde_json::json!({
+                ContactsCommand::List {
+                    query,
+                    limit,
+                    offset,
+                } => serde_json::json!({
                     "op": "contacts", "action": "list",
-                    "query": query.as_ref().map(|_| "[redacted]"), "limit": limit
+                    "query": query.as_ref().map(|_| "[redacted]"), "limit": limit, "offset": offset
                 }),
                 ContactsCommand::Create { .. } => serde_json::json!({
                     "op": "contacts", "action": "create", "contact": "[redacted]"
@@ -353,6 +346,19 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
                 }),
                 ContactsCommand::Delete { id } => serde_json::json!({
                     "op": "contacts", "action": "delete", "id": id
+                }),
+                ContactsCommand::PreviewImport { .. } => serde_json::json!({
+                    "op": "contacts", "action": "preview_import", "vcard": "[redacted]"
+                }),
+                ContactsCommand::ImportVcard { .. } => serde_json::json!({
+                    "op": "contacts", "action": "import_vcard", "vcard": "[redacted]"
+                }),
+                ContactsCommand::UndoImport { batch_id } => serde_json::json!({
+                    "op": "contacts", "action": "undo_import", "batch_id": batch_id
+                }),
+                ContactsCommand::ExportVcard { ids } => serde_json::json!({
+                    "op": "contacts", "action": "export_vcard",
+                    "ids_count": ids.as_ref().map(Vec::len)
                 }),
             };
             serde_json::json!({ "Device": { "command": command } })
@@ -755,24 +761,21 @@ mod tests {
     }
 
     #[test]
-    fn redacts_typed_wifi_passwords() {
+    fn wifi_join_records_only_the_vault_reference() {
         let request = LocalDaemonRequest::Device(crate::local::DeviceRequest {
             command: crate::local::DeviceCommand::Wifi(crate::local::WifiCommand::Connect {
-                ssid: "Neighbour".to_string(),
-                password: Some(crate::local::WifiPassword::new("correct horse battery")),
+                ssid: "Neighbour".into(),
+                password_ref: Some("home-wifi".into()),
+                selection_id: None,
+                request_password: false,
             }),
         });
         let command = KernelCommand::from_local_request("wifi-1", None, None, &request);
-
         assert_eq!(command.command_type, "device");
-        assert_eq!(
-            command.payload["Device"]["command"]["password"],
-            "[redacted]"
-        );
-        assert_eq!(command.payload["Device"]["command"]["ssid"], "Neighbour");
-        assert!(!serde_json::to_string(&command.payload)
-            .unwrap()
-            .contains("correct horse"));
+        let join = &command.payload["Device"]["command"];
+        assert_eq!(join["ssid"], "Neighbour");
+        assert_eq!(join["password_ref"], "home-wifi");
+        assert!(join.get("password").is_none());
     }
 
     #[test]
@@ -865,13 +868,13 @@ mod tests {
                     "op": "contacts", "action": "list", "query": "García", "limit": 20
                 })),
                 serde_json::json!({
-                    "op": "contacts", "action": "list", "query": "[redacted]", "limit": 20
+                    "op": "contacts", "action": "list", "query": "[redacted]", "limit": 20, "offset": null
                 }),
             ),
             (
-                device(serde_json::json!({"op": "contacts", "action": "list"})),
+                device(serde_json::json!({"op": "contacts", "action": "list", "offset": 50})),
                 serde_json::json!({
-                    "op": "contacts", "action": "list", "query": null, "limit": null
+                    "op": "contacts", "action": "list", "query": null, "limit": null, "offset": 50
                 }),
             ),
             (
@@ -881,6 +884,32 @@ mod tests {
             (
                 device(serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"})),
                 serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"}),
+            ),
+            (
+                device(serde_json::json!({
+                    "op": "contacts", "action": "preview_import",
+                    "vcard_text": "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+1 555 0101\r\nEND:VCARD"
+                })),
+                serde_json::json!({"op": "contacts", "action": "preview_import", "vcard": "[redacted]"}),
+            ),
+            (
+                device(serde_json::json!({
+                    "op": "contacts", "action": "import_vcard",
+                    "path": "/home/Ana/García/harbour.vcf"
+                })),
+                serde_json::json!({"op": "contacts", "action": "import_vcard", "vcard": "[redacted]"}),
+            ),
+            (
+                device(serde_json::json!({
+                    "op": "contacts", "action": "undo_import", "batch_id": "imp-1"
+                })),
+                serde_json::json!({"op": "contacts", "action": "undo_import", "batch_id": "imp-1"}),
+            ),
+            (
+                device(serde_json::json!({
+                    "op": "contacts", "action": "export_vcard", "ids": ["pas-id-1"]
+                })),
+                serde_json::json!({"op": "contacts", "action": "export_vcard", "ids_count": 1}),
             ),
         ] {
             let command = KernelCommand::from_local_request("contacts-1", None, None, &request);
@@ -905,6 +934,9 @@ mod tests {
                     "emails": [{"address": "ana@example.org"}],
                     "note": "met at the harbour",
                     "organization": "Harbour Ltd",
+                    "favorite": true,
+                    "is_me": true,
+                    "photo_data_url": "data:image/png;base64,SECRETPHOTOBASE64"
                 }}}}
             }))
             .unwrap();
@@ -919,8 +951,49 @@ mod tests {
             "ana@example.org",
             "harbour",
             "Harbour",
+            "SECRETPHOTOBASE64",
         ] {
             assert!(!debug.contains(word), "{word} in {debug}");
+        }
+
+        let exported: crate::local::LocalDaemonResponse =
+            serde_json::from_value(serde_json::json!({
+                "Device": {"result": {"op": "contacts", "contacts": {
+                    "kind": "exported",
+                    "vcard_text": "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+1 555 0101\r\nEND:VCARD",
+                    "count": 1
+                }}}
+            }))
+            .unwrap();
+        let exported_debug = format!("{exported:?}");
+        for word in ["Ana", "García", "555", "BEGIN:VCARD"] {
+            assert!(!exported_debug.contains(word), "{word} in {exported_debug}");
+        }
+
+        let preview: crate::local::LocalDaemonResponse =
+            serde_json::from_value(serde_json::json!({
+                "Device": {"result": {"op": "contacts", "contacts": {
+                    "kind": "import_preview",
+                    "total_in_file": 1,
+                    "new_count": 0,
+                    "merge_count": 1,
+                    "unchanged_count": 0,
+                    "skipped_count": 0,
+                    "items": [{
+                        "action": "merge",
+                        "name": "Ana García",
+                        "existing_id": "pas-id-1",
+                        "existing_name": "Ana Existing",
+                        "phones": [{"number": "+1 555 0101"}],
+                        "emails": [{"address": "ana@example.org"}],
+                        "has_photo": true
+                    }]
+                }}}
+            }))
+            .unwrap();
+        let preview_debug = format!("{preview:?}");
+        for word in ["Ana", "García", "555", "ana@example.org", "Existing"] {
+            assert!(!preview_debug.contains(word), "{word} in {preview_debug}");
         }
     }
 

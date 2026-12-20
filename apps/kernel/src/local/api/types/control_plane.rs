@@ -196,7 +196,21 @@ pub enum ControlPlaneResponse {
         machine_label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         address: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        billed_cost: Option<MachineBilledCost>,
     },
+}
+
+/// What a managed machine allocation has cost so far (or its final billed cost once settled),
+/// in the account's currency (millionths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineBilledCost {
+    pub amount_micros: u64,
+    pub currency: String,
+    pub measurement: String,
+    #[serde(rename = "final")]
+    pub is_final: bool,
 }
 /// Diagnostics last reported by the machine's enrolled kernel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,6 +372,9 @@ pub struct ControlPlaneMachineRow {
     /// The service-supplied end of a fixed allocation period, independent of its idle policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hard_stop_at: Option<String>,
+    /// Billed compute cost in the account currency so far, or final once settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed_cost: Option<MachineBilledCost>,
 }
 
 /// The machine events the kernel words for the owner's Inbox, read from the service's opaque
