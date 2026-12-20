@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { signalScreen } from "./browser-kernel-direct-signal.js"
+import { screenIceAttempts, screenSignalProtocol, signalScreen, type DirectSignal } from "./browser-kernel-direct-signal.js"
 import { acceptDirectRenewal, renewDirect, type DirectRenewal } from "./browser-kernel-direct-renew.js"
 import type { BrowserLeaseCredentials } from "./local-lease.js"
 import { requestLocalBrowserAuthorization, LocalDirectSecurityError } from "./browser-kernel-local-relay-request.js"
@@ -30,7 +30,7 @@ import {
 } from "./relay-crypto.js"
 
 /*
- * direct carrier. The browser mints a single-use grant over its
+ * The browser mints a single-use grant over sealed HTTPS signalling or its
  * authenticated relay lane, offers a WebRTC data channel to whichever kernel
  * address it reaches and proves the grant with the browser key bound into its
  * relay identity. After admission the channel speaks the ordinary encrypted
@@ -48,6 +48,7 @@ export const dataChannelMinimumProtocolVersion = 926
 /** A 30-second lease token this young still leaves the next renewal ample room. */
 const leaseTokenReuseMs = 5_000
 const handshakeTimeoutMs = 5_000
+class IceUnreachable extends Error {}
 /** A grant's remaining lifetime as the kernel states it (protocol 1014), or undefined when absent or unusable. */
 const lifetimeIn = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
 const initialCooldownMs = 30_000
@@ -403,13 +404,12 @@ export class BrowserKernelLocalDirect {
     state.opening++
     const startedAtMs = this.nowMs()
     let headStart: ReturnType<typeof setTimeout> | undefined
-    let offer: DataChannelOffer | undefined
     try {
       this.notify()
       input.signal?.throwIfAborted()
       // Give a known direct endpoint first use of the lane. A slow attempt
       // can still stage a later upgrade through the lifecycle's epoch guard.
-      const canSignal = (input.localDaemonProtocolVersion ?? 0) >= 1045
+      const canSignal = (input.localDaemonProtocolVersion ?? 0) >= screenSignalProtocol
       let yielded = false
       const release = () => {
         if (yielded || input.signal?.aborted || this.directOnly(kernelRef)) return
@@ -422,23 +422,17 @@ export class BrowserKernelLocalDirect {
       const { relayToken, directLease, directSignal } = await this.leaseCredentials(kernelRef, input.target)
       input.signal?.throwIfAborted()
       const route = canSignal && directLease ? directSignal : undefined
-      if (!route) {
-        release()
-      } else if (route.network === "wan" && !yielded) {
+      const servers = resolveRelayIceServers(input.relayUrls, input.iceServers)
+      const attempts = route ? screenIceAttempts(servers, route.network) : [{ phase: "host" as const, servers, budgetMs: 0 }]
+      if (!route) release()
+      else if (!yielded) {
         clearTimeout(headStart)
-        headStart = setTimeout(release, Math.max(0, 800 - (this.nowMs() - startedAtMs)))
+        const budget = attempts.reduce((ms, attempt) => ms + attempt.budgetMs, 0)
+        headStart = setTimeout(release, Math.max(0, budget - (this.nowMs() - startedAtMs)))
       }
-      const ice = route ? [] : resolveRelayIceServers(input.relayUrls, input.iceServers)
-      offer = await (this.deps.createDataChannelOffer ?? createDataChannelOffer)(ice)
-      input.signal?.throwIfAborted()
-      const grant = route
-        ? this.readGrant(input, route.publicKey, await signalScreen(route, keypair, kernelRef, offer.sdp, input.signal))
-        : await this.mintGrant({ ...input, relayToken }, keypair, offer.sdp)
-      input.signal?.throwIfAborted()
-      if (!this.consented(kernelRef) || !this.wantsDirect(kernelRef)) { offer.peer.close(); return null }
-      await offer.peer.setRemoteDescription({ type: "answer", sdp: grant.answer })
-      const socket = await this.adoptCarrier(input, keypair, grant, state, new DataChannelSocket(offer.peer, offer.channel) as unknown as WebSocket)
-      if (!socket) { offer.peer.close(); return null }
+      const connected = await this.tryCandidates(input, keypair, kernelRef, state, relayToken, route, attempts)
+      if (!connected) return null
+      const { socket, grant } = connected
       if (input.signal?.aborted) { socket.close(); return null }
       this.lease(kernelRef).keeper.add({ socket, grant, input, keypair, signedRenewal: directLease !== undefined, sequence: 1, expiresAtMs: grant.expiresAtMs, lifetimeMs: grant.lifetimeMs })
       state.cooldownMs = 0
@@ -451,7 +445,6 @@ export class BrowserKernelLocalDirect {
       })
       return socket
     } catch (error) {
-      offer?.peer.close()
       if (input.signal?.aborted) return null
       const message = error instanceof Error ? error.message : String(error)
       if (error instanceof LocalDirectSecurityError) {
@@ -474,6 +467,43 @@ export class BrowserKernelLocalDirect {
       state.opening--
       this.notify()
     }
+  }
+
+  private async tryCandidates(
+    input: OpenLocalSocketInput, keypair: RelayKeypair, kernelRef: string, state: KernelState,
+    relayToken: string, route: DirectSignal | undefined, attempts: ReturnType<typeof screenIceAttempts>,
+  ): Promise<{ socket: WebSocket; grant: LocalDirectGrant } | null> {
+    for (const attempt of attempts) {
+      input.signal?.throwIfAborted()
+      if (!this.consented(kernelRef) || !this.wantsDirect(kernelRef)) return null
+      const start = this.nowMs()
+      const offer = await (this.deps.createDataChannelOffer ?? createDataChannelOffer)(
+        attempt.servers, route ? Math.floor(attempt.budgetMs / 2) : undefined,
+      )
+      let admitted = false
+      try {
+        input.signal?.throwIfAborted()
+        const grant = route
+          ? this.readGrant(input, route.publicKey, await signalScreen(route, keypair, kernelRef, offer.sdp, attempt.phase, input.signal))
+          : await this.mintGrant({ ...input, relayToken }, keypair, offer.sdp)
+        input.signal?.throwIfAborted()
+        if (!this.consented(kernelRef) || !this.wantsDirect(kernelRef)) return null
+        await offer.peer.setRemoteDescription({ type: "answer", sdp: grant.answer })
+        const connectMs = route ? Math.max(1, attempt.budgetMs - (this.nowMs() - start)) : undefined
+        const carrier = new DataChannelSocket(offer.peer, offer.channel, connectMs)
+        const socket = await this.adoptCarrier(input, keypair, grant, state, carrier as unknown as WebSocket)
+        if (!socket) return null
+        admitted = true
+        return { socket, grant }
+      } catch (error) {
+        // Only a failure to open ICE warrants a new offer. Never retry
+        // admission, a failed proof or anything sent on an admitted lane.
+        if (!(error instanceof IceUnreachable) || attempt === attempts.at(-1)) throw error
+      } finally {
+        if (!admitted) offer.peer.close()
+      }
+    }
+    return null
   }
 
   /** Mints the grant over a short-lived relay lane authenticated like any other. */
@@ -583,8 +613,9 @@ export class BrowserKernelLocalDirect {
           resolve(socket)
         }, (error: unknown) => fail(error instanceof Error ? error : new Error(String(error))))
       }
-      const onError = () => fail(new Error("local kernel endpoint is unreachable"))
-      const onClose = (event: CloseEvent) => fail(new Error(event.reason || `local kernel endpoint closed (${event.code})`))
+      const unreachable = (message: string) => fail(timer === undefined ? new IceUnreachable(message) : new Error(message))
+      const onError = () => unreachable("local kernel endpoint is unreachable")
+      const onClose = (event: CloseEvent) => unreachable(event.reason || `local kernel endpoint closed (${event.code})`)
       const onAbort = () => fail(new DOMException("local attempt cancelled", "AbortError"))
       const cleanup = () => {
         if (timer !== undefined) {

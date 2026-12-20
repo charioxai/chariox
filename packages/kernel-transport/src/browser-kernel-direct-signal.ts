@@ -12,6 +12,28 @@ export type DirectSignal = {
   readonly network: "lan" | "wan"
 }
 
+export const screenSignalProtocol = 1045
+export type IcePhase = "host" | "stun" | "turn"
+
+export function screenIceAttempts(servers: readonly RTCIceServer[], network: DirectSignal["network"]) {
+  const attempts: { phase: IcePhase; servers: RTCIceServer[]; budgetMs: number }[] = [
+    { phase: "host", servers: [], budgetMs: network === "lan" ? 400 : 800 },
+  ]
+  // A single ICE entry can mix STUN and TURN URLs. Separate them before
+  // creating a peer so discovery alone cannot allocate a TURN relay.
+  const stun: RTCIceServer[] = []
+  const turn: RTCIceServer[] = []
+  for (const server of servers) {
+    for (const url of [server.urls].flat()) {
+      if (/^stuns?:/i.test(url)) stun.push({ urls: url })
+      if (/^turns?:/i.test(url)) turn.push({ ...server, urls: url })
+    }
+  }
+  if (stun.length) attempts.push({ phase: "stun", servers: stun, budgetMs: turn.length ? 900 : 1_800 })
+  if (turn.length) attempts.push({ phase: "turn", servers: turn, budgetMs: stun.length ? 900 : 1_800 })
+  return attempts
+}
+
 const maxEnvelopeBytes = 16 * 1024
 
 async function readEnvelope(response: Response): Promise<EncryptedRelayPayload> {
@@ -33,13 +55,13 @@ async function readEnvelope(response: Response): Promise<EncryptedRelayPayload> 
 }
 
 /** Exchange one sealed offer. The browser never sends cookies or a relay token to the advertised address. */
-export async function signalScreen(route: DirectSignal, keypair: RelayKeypair, target: string, offer: string, signal?: AbortSignal) {
+export async function signalScreen(route: DirectSignal, keypair: RelayKeypair, target: string, offer: string, ice: IcePhase, signal?: AbortSignal) {
   const url = new URL(route.url)
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/v1/direct/signal") {
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/direct/v1/signal") {
     throw new LocalDirectSecurityError("Invalid direct signalling address")
   }
   const envelope = await encryptRelayPayloadWithKeypair(route.publicKey, keypair,
-    JSON.stringify({ kind: "screen_offer_v1", target, admission: route.admission, offer }))
+    JSON.stringify({ kind: "screen_offer_v1", target, admission: route.admission, ice, offer }))
   const body = JSON.stringify(envelope)
   if (body.length > maxEnvelopeBytes) throw new Error("Direct offer too large")
   const timeout = AbortSignal.timeout(1_800)
