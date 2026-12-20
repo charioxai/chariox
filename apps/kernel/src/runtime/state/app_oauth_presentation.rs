@@ -848,8 +848,11 @@ mod tests {
         fn load_client_config(
             &self,
             _vault_key: &str,
-        ) -> Option<crate::runtime::app_oauth::OAuthClientVaultConfig> {
-            None
+        ) -> Result<
+            Option<crate::runtime::app_oauth::OAuthClientVaultConfig>,
+            crate::runtime::app_oauth::OAuthError,
+        > {
+            Ok(None)
         }
         fn store_oauth_credential(
             &self,

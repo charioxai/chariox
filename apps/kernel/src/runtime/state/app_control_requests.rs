@@ -1089,13 +1089,38 @@ impl crate::runtime::app_oauth::OAuthVaultFlowStore for KernelVaultOAuthFlowStor
     fn load_client_config(
         &self,
         vault_key: &str,
-    ) -> Option<crate::runtime::app_oauth::OAuthClientVaultConfig> {
-        let credentials = crate::credential::load_user_credentials().ok()?;
-        let service =
+    ) -> Result<
+        Option<crate::runtime::app_oauth::OAuthClientVaultConfig>,
+        crate::runtime::app_oauth::OAuthError,
+    > {
+        let Ok(credentials) = crate::credential::load_user_credentials() else {
+            return Ok(None);
+        };
+        let Ok(service) =
             crate::secret::RuntimeSecretService::with_vault_config(credentials, &self.vault_config)
-                .ok()?;
-        let raw = service.vault_secret_for_oauth_client(vault_key).ok()??;
-        crate::runtime::app_oauth::OAuthClientVaultConfig::parse(raw.as_str())
+        else {
+            return Ok(None);
+        };
+        let raw = match service.vault_secret_for_oauth_client(vault_key) {
+            Ok(Some(raw)) => raw,
+            // Several entries match: tell the owner which key to clean up instead of asking them
+            // to store a client they already stored.
+            Err(crate::error::DaemonError::LocalTransport {
+                operation: "oauth_client_lookup",
+                message,
+            }) => {
+                return Err(crate::runtime::app_oauth::OAuthError::new(
+                    crate::runtime::app_oauth::OAuthErrorCode::ClientNotConfigured,
+                    None,
+                    message,
+                    false,
+                ));
+            }
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        Ok(crate::runtime::app_oauth::OAuthClientVaultConfig::parse(
+            raw.as_str(),
+        ))
     }
 
     fn store_oauth_credential(
@@ -1530,12 +1555,91 @@ mod tests {
         let store = KernelVaultOAuthFlowStore { vault_config };
         let loaded = store
             .load_client_config("oauth-client-google")
+            .ok()
+            .flatten()
             .expect("load_client_config must resolve Vault -> New secret entry by description");
         assert_eq!(loaded.client_id, "r1358-client.apps.googleusercontent.com");
         assert_eq!(
             loaded.client_secret.as_deref().map(String::as_str),
             Some("GOCSPX-r1358-secret")
         );
+
+        let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
+    }
+
+    #[test]
+    fn load_client_config_reports_duplicate_vault_entries_instead_of_not_configured() {
+        use crate::config::{
+            CredentialVaultBackend, UserCredentialConfig, UserCredentialInjectionConfig,
+            UserCredentialSourceConfig, UserCredentialUse, UserCredentialVaultConfig,
+        };
+        use crate::runtime::app_oauth::OAuthVaultFlowStore;
+
+        crate::test_support::isolated_env_test!();
+        let temp = crate::test_support::TestTempDir::new("r1358-oauth-vault-dup");
+        let vault_path = temp.path().join("vault.enc");
+        crate::secret::unlock_chariox_encrypted_vault(
+            &vault_path,
+            "test-passkey-r1358",
+            crate::secret::VaultUnlockLease::KernelShutdown,
+        )
+        .unwrap();
+        let vault_config = UserCredentialVaultConfig {
+            backend: CredentialVaultBackend::CharioxEncrypted,
+            service: "chariox-r1358-test".to_string(),
+            path: vault_path.to_string_lossy().into_owned(),
+            ..UserCredentialVaultConfig::default()
+        };
+        let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+        let service =
+            crate::secret::RuntimeSecretService::with_vault_config(vec![], &vault_config).unwrap();
+        let google_json = r#"{"installed":{"client_id":"r1358-client.apps.googleusercontent.com","client_secret":"GOCSPX-r1358-secret"}}"#;
+        let credential = UserCredentialConfig {
+            id: "owner-bd1d799ce6d4c3d165b2ebd630c982aa".to_string(),
+            description: Some("oauth-client-google".to_string()),
+            source: UserCredentialSourceConfig::Vault {
+                key: "owner-bd1d799ce6d4c3d165b2ebd630c982aa".to_string(),
+            },
+            allowed_hosts: vec![],
+            allowed_uses: vec![UserCredentialUse::Browser],
+            injection: UserCredentialInjectionConfig::Browser,
+            metadata: None,
+        };
+        let mut duplicate = credential.clone();
+        duplicate.id = "owner-0f6c1a2b3c4d5e6f708192a3b4c5d6e7".to_string();
+        duplicate.source = UserCredentialSourceConfig::Vault {
+            key: duplicate.id.clone(),
+        };
+        service
+            .upsert_vault_backed_credential_with_secret(&registry, credential, google_json, true)
+            .unwrap();
+        let service = crate::secret::RuntimeSecretService::with_vault_config(
+            crate::credential::load_user_credentials().unwrap(),
+            &vault_config,
+        )
+        .unwrap();
+        service
+            .upsert_vault_backed_credential_with_secret(&registry, duplicate, google_json, true)
+            .unwrap();
+
+        let store = KernelVaultOAuthFlowStore {
+            vault_config: vault_config.clone(),
+        };
+        let Err(error) = store.load_client_config("oauth-client-google") else {
+            panic!("two entries named oauth-client-google must not fall back to 'not configured'");
+        };
+        assert_eq!(
+            error.code,
+            crate::runtime::app_oauth::OAuthErrorCode::ClientNotConfigured
+        );
+        assert!(
+            error
+                .message
+                .contains("multiple Vault entries match `oauth-client-google`"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("GOCSPX"), "{}", error.message);
 
         let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
     }
