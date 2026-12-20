@@ -22,17 +22,11 @@ let selected = day(new Date()),
   mode = 'month',
   calendars = [],
   sequence = 0;
-let hidden = new Set();
-try {
-  hidden = new Set(JSON.parse(localStorage.getItem('calendar.hidden') || '[]'));
-} catch {
-  /* Opaque App frame. */
-}
 const sheet = eventSheet(invoke, async (event) => {
   if (event.startMs != null) selected = displayDay(event);
   await render();
 });
-const visible = () => calendars.filter((c) => !hidden.has(c.id));
+const visible = () => calendars.filter((c) => !c.hidden);
 function element(tag, text, cls) {
   const item = document.createElement(tag);
   item.textContent = text;
@@ -170,7 +164,8 @@ async function render() {
       }
     };
   }
-  const events = result.events.filter((e) => !hidden.has(e.calendarId));
+  const shown = new Set(visible().map((c) => c.id));
+  const events = result.events.filter((e) => shown.has(e.calendarId));
   el('back').textContent =
     mode === 'year'
       ? 'Calendar'
@@ -207,27 +202,40 @@ async function render() {
   );
   el('status').textContent = '';
 }
+async function setVisibility(group, visible) {
+  const choices = el('choices');
+  for (const control of choices.querySelectorAll('button, input')) control.disabled = true;
+  try {
+    await invoke('set_visibility', { calendarIds: group.map((c) => c.id), visible });
+    await render();
+    if (panel.open && !el('sync').hidden) calendarList();
+  } catch (error) {
+    if (panel.open && !el('sync').hidden) calendarList();
+    showError(error);
+  }
+}
 function calendarList() {
   const choices = el('choices');
   choices.replaceChildren();
   const accounts = new Set(calendars.map((c) => c.account));
   for (const account of accounts) {
-    choices.append(element('h2', account || 'On this device'));
-    for (const c of calendars.filter((item) => item.account === account)) {
+    const group = calendars.filter((c) => c.account === account);
+    const heading = element('header', '');
+    heading.append(element('h2', account || 'On this device'));
+    if (group.length > 1) {
+      const show = group.some((c) => c.hidden);
+      const toggle = element('button', show ? 'Show all' : 'Hide all');
+      toggle.setAttribute('aria-label', toggle.textContent + ' ' + account);
+      toggle.onclick = () => setVisibility(group, show);
+      heading.append(toggle);
+    }
+    choices.append(heading);
+    for (const c of group) {
       const label = element('label', c.name);
       const box = element('input', '');
       box.type = 'checkbox';
-      box.checked = !hidden.has(c.id);
-      box.onchange = () => {
-        if (box.checked) hidden.delete(c.id);
-        else hidden.add(c.id);
-        try {
-          localStorage.setItem('calendar.hidden', JSON.stringify([...hidden]));
-        } catch {
-          /* Keep this view's selection. */
-        }
-        render().catch(showError);
-      };
+      box.checked = !c.hidden;
+      box.onchange = () => setVisibility([c], box.checked);
       label.append(box);
       choices.append(label);
     }

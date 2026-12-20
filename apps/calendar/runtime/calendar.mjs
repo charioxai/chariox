@@ -52,7 +52,9 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
   }
   const list = () => ({
     undo: undoSummary(),
-    calendars: store.calendars().map(({ id, name, account, readOnly }) => ({ id, name, account, readOnly })),
+    calendars: store
+      .calendars()
+      .map(({ id, name, account, readOnly, hidden }) => ({ id, name, account, readOnly, hidden })),
   });
   const tools = {
     view_actions: () => uiActions,
@@ -63,6 +65,11 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
       changes: [],
     }),
     calendar_list: list,
+    calendar_set_visibility: ({ calendarIds, visible }) =>
+      serial(() => {
+        store.setVisibility(calendarIds, visible);
+        return list();
+      }),
     calendar_inbox: () => ({
       events: store
         .range({ startMs: now(), endMs: 8640000000000000 })

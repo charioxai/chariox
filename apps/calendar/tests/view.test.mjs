@@ -22,6 +22,32 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
     for (const deviceScaleFactor of [1, 2]) {
       const app = createCalendar({
         file: ':memory:',
+        now: () => Date.UTC(2030, 0, 2, 10),
+        remote: {
+          sync(store) {
+            const invitation = {
+              id: 'incoming',
+              revision: '1',
+              calendarId: 'team',
+              title: 'Review session',
+              invited: true,
+              organizer: 'host@example.org',
+              guests: ['me@example.org'],
+              startMs: Date.UTC(2030, 0, 2, 13),
+              endMs: Date.UTC(2030, 0, 2, 14),
+            };
+            for (const id of ['team', 'project']) {
+              store.replace(
+                { id, name: id, account: 'Work' },
+                { events: id === 'team' ? [invitation] : [], full: true, cursor: null },
+              );
+            }
+          },
+          mutate(_, action, event) {
+            assert.equal(action, 'respond');
+            return { ...event, revision: '2' };
+          },
+        },
         schedule: { set() {}, cancel() {} },
         notifications: { clear() {}, raise() {} },
       });
@@ -152,6 +178,29 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
       await page.locator('.event').first().waitFor({ state: 'detached' });
       await click('#undo');
       await page.locator('.event').first().waitFor();
+      await click('#calendars');
+      await click('#sync');
+      await page.getByRole('button', { name: 'Hide all Work' }).click();
+      await page.getByRole('button', { name: 'Show all Work' }).waitFor();
+      await capture('calendars');
+      await click('#done');
+      assert.deepEqual(
+        app.tools
+          .calendar_list()
+          .calendars.filter((c) => c.hidden)
+          .map((c) => c.id),
+        ['team', 'project'],
+      );
+      await click('#calendars');
+      await page.getByRole('button', { name: 'Show all Work' }).click();
+      await page.getByRole('button', { name: 'Hide all Work' }).waitFor();
+      await click('#done');
+      await click('#inbox');
+      await click('#choices .event');
+      await page.getByText('Organizer · host@example.org').waitFor();
+      await capture('invitation');
+      await click('[data-response=accepted]');
+      await page.locator('#detail').waitFor({ state: 'hidden' });
       await click('#inbox');
       await page.getByText('No invitations').waitFor();
       assert.deepEqual(errors, []);

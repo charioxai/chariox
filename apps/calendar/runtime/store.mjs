@@ -12,6 +12,7 @@ export class Store {
       PRAGMA journal_mode=WAL;
       PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS calendars(id TEXT PRIMARY KEY, account TEXT, data TEXT, cursor TEXT);
+      CREATE TABLE IF NOT EXISTS hidden_calendars(id TEXT PRIMARY KEY REFERENCES calendars(id) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS events(
         id TEXT PRIMARY KEY, calendar TEXT REFERENCES calendars(id) ON DELETE CASCADE,
         data TEXT, start INTEGER, end INTEGER, series TEXT, travel INTEGER, due INTEGER, second INTEGER, notified INTEGER DEFAULT 0);
@@ -47,9 +48,24 @@ export class Store {
   }
   calendars() {
     return this.db
-      .prepare('SELECT data FROM calendars ORDER BY rowid')
+      .prepare(
+        `SELECT c.data, h.id IS NOT NULL AS hidden FROM calendars c
+        LEFT JOIN hidden_calendars h ON c.id=h.id ORDER BY c.rowid`,
+      )
       .all()
-      .map((row) => JSON.parse(row.data));
+      .map((row) => ({ ...JSON.parse(row.data), hidden: Boolean(row.hidden) }));
+  }
+  setVisibility(calendarIds, visible) {
+    const known = new Set(this.calendars().map((c) => c.id));
+    if (calendarIds.some((id) => !known.has(id))) throw Error('Calendar changed. Refresh and try again.');
+    const write = this.db.prepare(
+      visible
+        ? 'DELETE FROM hidden_calendars WHERE id=?'
+        : 'INSERT OR IGNORE INTO hidden_calendars VALUES(?)',
+    );
+    this.commit(() => {
+      for (const id of calendarIds) write.run(id);
+    });
   }
   event(id) {
     const row = this.db.prepare('SELECT data FROM events WHERE id=?').get(id);

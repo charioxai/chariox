@@ -218,3 +218,56 @@ test('startup, sync and reminder wakes carry distinct broker revisions', async (
   for (const w of wakes) assert.ok(typeof w.revision === 'string' && w.revision.length);
   assert.equal(new Set(wakes.map((w) => w.revision)).size, wakes.length);
 });
+
+test('calendar visibility survives restart and sync without changing availability or Undo', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const folder = mkdtempSync(join(tmpdir(), 'calendar-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const boot = () =>
+    createCalendar({
+      file: join(folder, 'visibility.sqlite'),
+      schedule: { set() {}, cancel() {} },
+      notifications: { clear() {}, raise() {} },
+      now: () => startMs - 3600000,
+      remote: {
+        sync(store) {
+          for (const id of ['team', 'project']) {
+            store.replace({ id, name: id, account: 'Work' }, { events: [], full: true, cursor: null });
+          }
+        },
+      },
+    });
+  const first = boot();
+  try {
+    await first.tools.calendar_sync();
+    await first.tools.calendar_create(input);
+    const previous = first.tools.calendar_list();
+    await assert.rejects(
+      first.tools.calendar_set_visibility({ calendarIds: ['local', 'missing'], visible: false }),
+      /calendar/i,
+    );
+    assert.deepEqual(first.tools.calendar_list(), previous);
+    await first.tools.calendar_set_visibility({ calendarIds: ['local', 'team'], visible: false });
+    assert.deepEqual(first.tools.calendar_list().undo, previous.undo);
+  } finally {
+    await first.lifecycle.shutdown();
+  }
+  const next = boot();
+  t.after(() => next.lifecycle.shutdown());
+  const { calendars } = await next.tools.calendar_sync();
+  assert.deepEqual(
+    calendars.filter((c) => c.hidden).map((c) => c.id),
+    ['local', 'team'],
+  );
+  assert.equal(next.tools.calendar_availability(input).busy.length, 1);
+  await next.tools.calendar_set_visibility({ calendarIds: ['team', 'project'], visible: true });
+  assert.deepEqual(
+    next.tools
+      .calendar_list()
+      .calendars.filter((c) => c.hidden)
+      .map((c) => c.id),
+    ['local'],
+  );
+});

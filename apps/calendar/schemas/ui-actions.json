@@ -65,6 +65,32 @@
       "effect": "read"
     },
     {
+      "name": "calendar_set_visibility",
+      "description": "Show or hide calendars in Calendar",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "calendarIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "minItems": 1
+          },
+          "visible": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "calendarIds",
+          "visible"
+        ]
+      },
+      "effect": "write"
+    },
+    {
       "name": "calendar_sync",
       "description": "Sync connected calendars",
       "inputSchema": {
