@@ -2,6 +2,7 @@
 import { ContactAvatar } from "../contacts/contact-avatar.js"
 import { contactAvatarStyles } from "../contacts/contacts-styles.js"
 import { Icon } from "../../icon.js"
+import { useHeadStyle } from "../../head-style.js"
 import { useLayoutEffect, useRef } from "react"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 
@@ -74,11 +75,9 @@ ${contactAvatarStyles}
 `
 
 export function CallerAvatar({ name, photo }: { readonly name: string | null | undefined; readonly photo?: string | null | undefined }) {
+  useHeadStyle("phone-conversation", conversationStyles)
   return (
-    <>
-      <style>{conversationStyles}</style>
-      <ContactAvatar size="lg" contact={{ name: name ?? "", phones: [], emails: [], ...(photo && { photo_data_url: photo }) }} />
-    </>
+    <ContactAvatar size="lg" contact={{ name: name ?? "", phones: [], emails: [], ...(photo && { photo_data_url: photo }) }} />
   )
 }
 

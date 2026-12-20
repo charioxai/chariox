@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { PhoneTerminalKeys } from "./phone-terminal-keys.js"
+import { useHeadStyle } from "./head-style.js"
 import { phoneTerminalStyles } from "./phone-terminal-styles.js"
 import { Overlay } from "./overlay.js"
 import { useCompact } from "./use-compact.js"
@@ -82,6 +83,7 @@ function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, s
   const state = useSyncExternalStore(list.subscribe.bind(list), () => list.state)
   const [chosen, setChosen] = useState<string | null>(null)
   const phone = useCompact()
+  useHeadStyle("phone-terminal", phoneTerminalStyles)
   const [choosing, setChoosing] = useState(false)
   const screens = useRef<HTMLDivElement>(null)
   const agentLine = useMemo(() => roomAgentLine(agents), [agents])
@@ -156,7 +158,6 @@ function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, s
       </div> : null
   return <section className="workspace-surface workspace-terminal" data-room-terminal aria-label="Room terminal">
     {phone ? <>
-      <style>{phoneTerminalStyles}</style>
       <button type="button" className="phone-terminal-chooser" data-phone-service-menu aria-label="Terminals" onClick={() => setChoosing(true)}><Icon name="code" /><span data-phone-service-subtitle>{active?.title ?? "Terminals"}</span></button>
       <button type="button" hidden disabled={!back} data-phone-service-back onClick={back}>Back</button>
       <button type="button" hidden disabled={!forward} data-phone-service-forward onClick={forward}>Forward</button>
@@ -314,6 +315,7 @@ export function MachineTerminal({ navigator, host, selected, kernels: inventory,
   const [openRefusal, setOpenRefusal] = useState<string | null>(null)
   const [asking, setAsking] = useState<string | null>(null)
   const phone = useCompact()
+  useHeadStyle("phone-terminal", phoneTerminalStyles)
   const [choosing, setChoosing] = useState(false)
   const screens = useRef<HTMLDivElement>(null)
   const tabStrip = useRef<HTMLDivElement>(null)
@@ -440,7 +442,6 @@ export function MachineTerminal({ navigator, host, selected, kernels: inventory,
 
   return <section className="workspace-surface workspace-terminal" data-room-terminal aria-label="Terminal">
     {phone ? <>
-      <style>{phoneTerminalStyles}</style>
       <button type="button" className="phone-terminal-chooser" data-phone-service-menu aria-label="Terminals" onClick={() => setChoosing(true)}><Icon name="code" /><span data-phone-service-subtitle>{active?.terminal.title ?? "Terminals"}</span></button>
       <button type="button" hidden disabled={!back} data-phone-service-back onClick={back}>Back</button>
       <button type="button" hidden disabled={!forward} data-phone-service-forward onClick={forward}>Forward</button>

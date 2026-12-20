@@ -4,6 +4,7 @@
 // the font list drawn in each font, every other value turns into a field in place. Each change is written to the person document at once
 // and shows live; every reset leaves the one last-change row. Loaded on the first click of Customize.
 import { Fragment, useEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent, type MutableRefObject } from "react"
+import { useHeadStyle } from "../head-style.js"
 import { personDocResource, type PersonDocRecord } from "@chariox/terminal-domain"
 import type { ThemeDocument, Token } from "@chariox/terminal-os-model"
 import { tokenDescriptions } from "@chariox/terminal-os-model/dist/tokens/descriptions.js"
@@ -45,9 +46,9 @@ function NodeIcon({ node }: { readonly node: CustomizeNode }) {
 }
 
 export function CustomizeTree({ node, onNode, onBack, phone = false }: { readonly look: LookHost; readonly node: string; readonly onNode: (node: string) => void; readonly onBack: () => void; readonly phone?: boolean }) {
+  useHeadStyle("appearance-customize", customizeStyles)
   const record = usePersonDoc()
   return <nav className="inner-panel-tabs" aria-label="Appearance" data-customize-tree>
-    <style>{customizeStyles}</style>
     {phone ? null : <div className="nav-row-action"><button type="button" className="nav-row nav-row-primary" data-action="appearance-back" onClick={onBack}><AppearanceIcon name="back" /><span>Appearance</span></button></div>}
     {customizeNodes.map(each => {
       const count = record ? changedIn(record, each).length : 0
@@ -101,9 +102,10 @@ export function CustomizePage({ look, node, onNode, Chooser, phone = false, Phon
   const isBuiltIn = isBuiltInTheme(painted.id)
   const resetNode = () => resetTokens(look, record, shownNode.id === "everything" ? Object.keys(overridesOf(record)) : changed, shownNode.id === "everything" ? "Reset everything" : `Reset ${shownNode.label}`)
   const pick = (token: Token) => { setPicking(false); onNode(nodeOf(token)); setPicked(token.name) }
+  useHeadStyle("appearance-page", appearanceStyles)
+  useHeadStyle("appearance-customize", customizeStyles)
   return (
     <div ref={page} className="settings-window workflow-settings appearance-page customize-page" data-customize-page>
-      <style>{appearanceStyles}{customizeStyles}</style>
       {phone ? <span hidden data-phone-service-subtitle>{shownNode.label}</span> : null}
       <div className="settings-kernel settings-kernel-management-row appearance-row customize-title" data-customize-title>
         <h3 className="settings-window-section kernel-choice-name">{shownNode.label}</h3>

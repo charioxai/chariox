@@ -1267,7 +1267,7 @@ test("full-screen call screen and compact call banners clear the kiosk status ba
       />,
     )
   })
-  const css = [...host.querySelectorAll("style")].map(el => el.textContent ?? "").join("\n")
+  const css = [...document.querySelectorAll("style")].map(el => el.textContent ?? "").join("\n")
   const screenRule = css.match(/\.terminal-os dialog\.call-layer\.incoming-call-screen\[open\] \{([^}]*)\}/)?.[1] ?? ""
   const compactBannerRule = css.match(/@media \(max-width: 700px\) \{[^}]*\.terminal-os \.center-view\.incoming-call-banners \{([^}]*)\}/)?.[1] ?? ""
   assert.match(screenRule, /padding: calc\(var\(--density-gap\) \* 2 \+ env\(safe-area-inset-top, 0px\)\)/, "full-screen call screen clears safe-area-inset-top without double-counting --phone-status-height")
@@ -1735,7 +1735,7 @@ test("Pillar 7 desktop call banners style Take over with button-inverted, clear 
   assert.equal(takeOver.classList.contains("button-inverted"), true, "Take over uses defined button-inverted class")
   assert.equal(takeOver.classList.contains("button-primary"), false, "Take over must not use undefined button-primary class")
 
-  const css = [...host.querySelectorAll("style")].map(style => style.textContent ?? "").join("\n")
+  const css = [...document.querySelectorAll("style")].map(style => style.textContent ?? "").join("\n")
   assert.match(css, /\[data-has-call-dock="true"\][\s\S]*\.incoming-call-banners/, "floating call banners offset below docked call bar")
   assert.match(css, /\.incoming-call-banners[^}]*max-height:\s*calc\(100dvh\s*-/, "floating call banners stack is bounded to viewport height")
   assert.match(css, /\.incoming-call-banners[^}]*overflow-y:\s*auto/, "floating call banners stack scrolls vertically instead of clipping")
@@ -1908,7 +1908,7 @@ test("full-screen phone agent call guidance prompt resets fixed positioning and 
     )
   })
 
-  const css = [...host.querySelectorAll("style")].map(el => el.textContent ?? "").join("\n")
+  const css = [...document.querySelectorAll("style")].map(el => el.textContent ?? "").join("\n")
   assert.match(
     css,
     /\.terminal-os \.shell dialog\.call-layer\.incoming-call-screen \.prompt-bar\.call-phone-prompt,\s*\.terminal-os \.incoming-call-screen \.call-phone-prompt\s*\{[^}]*position:\s*static;[^}]*inset:\s*auto;[^}]*transform:\s*none;/,

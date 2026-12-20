@@ -6,6 +6,7 @@ import { uninstallInstalledApp, type KernelId, type Navigator } from "@chariox/t
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 
 import { Overlay } from "./overlay.js"
+import { useHeadStyle } from "./head-style.js"
 import { uninstallAppConfirmStyles } from "./uninstall-app-confirm-styles.js"
 
 export interface UninstallAppTarget {
@@ -27,6 +28,7 @@ export default function UninstallAppConfirm({ navigator, target, host, onClose, 
   readonly onClose: () => void
   readonly onUninstalled: (target: UninstallAppTarget, watchReinstall: WatchReinstall) => void
 }) {
+  useHeadStyle("uninstall-app-confirm", uninstallAppConfirmStyles)
   const [deleteData, setDeleteData] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -62,7 +64,6 @@ export default function UninstallAppConfirm({ navigator, target, host, onClose, 
 
   return (
     <Overlay label={`Uninstall ${target.name}`} className="app-popup uninstall-app-popup short-sheet" layer="app-popup-layer uninstall-app-popup-layer" host={host} onClose={busy ? () => {} : onClose}>
-      <style>{uninstallAppConfirmStyles}</style>
       <div className="app-popup-body" data-uninstall-app-confirm={target.installationId}>
         <p className="uninstall-app-title">Uninstall {target.name}?</p>
         <p className="uninstall-app-note">Removes {target.name} from {target.kernelName}.</p>

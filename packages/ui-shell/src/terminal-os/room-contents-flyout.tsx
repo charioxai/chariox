@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { projectFlyoutStyles } from "./project-flyout-styles.js"
+import { useHeadStyle } from "./head-style.js"
 import { useMenuKeys } from "./use-choice-menu.js"
 import { moveMenuFocus, position } from "./flyout-position.js"
 import { reportUiError } from "./ui-error.js"
@@ -106,8 +107,8 @@ export function RoomContentsFlyout({ navigator, kernel, entry, anchor, openRoom,
   if (deletingAgent) {
     return <ConfirmAgentSummaryDelete navigator={navigator} agent={deletingAgent} host={host} onClose={close} />
   }
+  useHeadStyle("project-flyout", projectFlyoutStyles)
   return createPortal(<>
-    <style>{projectFlyoutStyles}</style>
     <div ref={layer} className="sidebar-session-flyout" data-room={entry.room.id} onPointerEnter={keepOpen} onPointerLeave={scheduleClose} onFocus={keepOpen} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) scheduleClose() }}>
       <section ref={primary} className="session-flyout-panel session-flyout-primary session-flyout-positioned" aria-label={`${entry.room.title} details`} onKeyDown={moveMenuFocus}>
         <div className="session-flyout-details session-preview-metadata"><div className="session-detail-row"><span><KernelStatus connectivity={kernel.connectivity} name={kernel.name} />Machine</span><strong>{kernel.name}</strong></div></div>

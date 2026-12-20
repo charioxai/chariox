@@ -2,6 +2,7 @@
 // The Environment window of a Project: what its processes need on one machine, and the button that sets that machine up.
 // The kernel is the authority; the window shows the record of the selected machine and saves every change to it at once.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useHeadStyle } from "./head-style.js"
 
 import {
   offloadPolicyLabel,
@@ -48,9 +49,9 @@ export function EnvironmentWindow({ navigator, models, vaults, kernels, machine:
   const environments = useMachineEnvironments(models)
   const peers = environments.filter(peer => connected.some(kernel => kernel.id === peer.id))
   const loaded = environments.some(peer => peer.id === machine?.id && peer.environment !== null)
+  useHeadStyle("environment-window", vaultStyles + "\n" + environmentStyles)
   const projectName = machines[0]?.projects.find(project => project.id === projectId)?.name ?? title
   return <div className="vault-design env-design" data-environment-window {...cachedViewMarks("environment", loaded)} aria-label={title}>
-    <style>{vaultStyles}{environmentStyles}</style>
     {machine && model ? <EnvironmentPage key={machine.id} navigator={navigator} typed={typed} setTyped={setTyped} machine={machine} machines={machines} model={model} vaults={vaults} peers={peers} preferred={kernelId} projectId={projectId} projectName={projectName} /> : selected ? <div className="placeholder-view" data-environment-absent><strong>{`${projectName} is not on this machine`}</strong></div> : <LoadingMark />}
   </div>
 }

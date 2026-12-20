@@ -13,6 +13,8 @@ import { usePhonePrompt } from "./use-phone-prompt.js"
 import { windowPreview } from "./window-preview.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 import { PhoneKeypad } from "./programs/phone/phone-keypad.js"
+import { CallerAvatar } from "./programs/phone/caller-heading.js"
+import { CallTranscript } from "./programs/phone/call-transcript.js"
 import { usePaneNow } from "./pane-tick.js"
 import { useMinuteNow } from "./minute-tick.js"
 import { freeformMarkdownStyles } from "../styles/freeform/markdown.js"
@@ -474,4 +476,24 @@ test("phone prompt expand from minHeight skips 0px height shrink thrash", async 
   heightWrites.length = 0
   await act(async () => root.render(<Harness text="hi" expanded={true} />))
   assert.ok(!heightWrites.includes("0px"), `expected no 0px height shrink thrash, saw: ${JSON.stringify(heightWrites)}`)
+})
+
+test("CallerAvatar and CallTranscript hoist styles once to document.head without inline style nodes", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  await act(async () => root.render(
+    <>
+      <CallerAvatar name="Alex" />
+      <CallTranscript lines={[{ seq: 1, speaker: "caller", text: "Hello", final: true, at_ms: 1 }]} />
+    </>,
+  ))
+  assert.equal(host.querySelectorAll("style").length, 0)
+  assert.equal(document.head.querySelectorAll('style[data-chariox-sheet="phone-conversation"]').length, 1)
+  assert.equal(document.head.querySelectorAll('style[data-chariox-sheet="phone-call-transcript"]').length, 1)
 })

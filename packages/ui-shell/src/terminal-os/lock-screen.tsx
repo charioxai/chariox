@@ -3,6 +3,7 @@
 // Lazy-loaded only when a connected >= 1040 kernel reports `locked && enforced_for_client`.
 // PIN digits live only in component memory while mounted and are cleared immediately on submit/unlock.
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from "react"
+import { useHeadStyle } from "./head-style.js"
 import {
   IconBell,
   IconCamera,
@@ -170,6 +171,8 @@ export function DeviceLockScreen({
   /** Optional override for the locked-screen idle-to-black delay (ms); defaults to 6000 ms. */
   readonly idleBlankMs?: number | undefined
 }) {
+  useHeadStyle("lock-screen", lockScreenStyles)
+  useHeadStyle("pin-keypad", pinPadStyles)
   const lock = useDeviceLock(navigator, kernelId, false)
   const state = lock.state ?? initialState
   const [stage, setStage] = useState<LockStage>("cover")
@@ -708,8 +711,6 @@ export function DeviceLockScreen({
       onPointerDown={onCoverPointerDown}
       onPointerUp={onCoverPointerUp}
     >
-      <style>{lockScreenStyles}</style>
-
       {blanked ? null : stage === "cover" ? (
         <div className="device-lock-cover" data-lock-cover>
           <header className="device-lock-hero">
@@ -1042,7 +1043,6 @@ export function DeviceLockScreen({
           ) : (
             <>
               <div className="device-lock-keypad" role="group" aria-label="Emergency keypad">
-                <style>{pinPadStyles}</style>
                 {EMERGENCY_KEYS.map(({ key, letters }) => (
                   <button
                     key={key}

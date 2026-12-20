@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Notifications (lazy-loaded chunk): per-App and per-agent-kind notification delivery switches (Allow, Banner, Sound).
 import { useMemo } from "react"
+import { useHeadStyle } from "./head-style.js"
 import {
   desktopAppsResource,
   type AppNotificationRule,
@@ -145,9 +146,9 @@ export default function SettingsNotificationsPage({
     }))
   }
 
+  useHeadStyle("settings-notifications", settingsNotificationsStyles)
   return (
     <div className="settings-window" data-settings-notifications>
-      <style>{settingsNotificationsStyles}</style>
       <h3 className="settings-window-section" data-owner-view-row>Notifications</h3>
       <p className="settings-notif-note">Choose which Apps and agents can notify you, and whether they show a banner or play a sound.</p>
 

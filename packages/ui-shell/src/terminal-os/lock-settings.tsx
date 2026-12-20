@@ -5,6 +5,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import type { ClientStorage, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { ChoiceRow } from "./choice-row.js"
+import { useHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
 import { useDeviceLock, useDeviceLockHost } from "./data/use-device-lock.js"
 
@@ -49,6 +50,7 @@ export function LockSettingsPage({
   readonly storage: ClientStorage
   readonly principal: string | null
 }) {
+  useHeadStyle("lock-settings", lockSettingsStyles)
   const host = useDeviceLockHost(kernels, storage, principal)
   const lock = useDeviceLock(navigator, host.kernel?.id ?? null, host.kernel !== null)
   const [sheet, setSheet] = useState<PinSheetMode | null>(null)
@@ -341,7 +343,6 @@ export function LockSettingsPage({
           </form>
         </Overlay>
       ) : null}
-      <style>{lockSettingsStyles}</style>
     </div>
   )
 }

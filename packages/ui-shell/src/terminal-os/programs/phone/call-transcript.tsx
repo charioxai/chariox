@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useLayoutEffect, useRef } from "react"
 import type { CallTranscriptLine } from "@chariox/terminal-domain"
+import { useHeadStyle } from "../../head-style.js"
 
 const transcriptStyles = `
 .terminal-os .phone-transcript { display: grid; align-content: start; text-align: start; min-height: 0; min-width: 0; overflow-wrap: anywhere; gap: calc(var(--px) * 6); padding: calc(var(--px) * 10) calc(var(--px) * 12); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); max-height: calc(var(--px) * 180); overflow: auto; overscroll-behavior: contain; }
@@ -9,6 +10,7 @@ const transcriptStyles = `
 `
 
 export function CallTranscript({ lines, label = "Live call transcript" }: { readonly lines: readonly CallTranscriptLine[]; readonly label?: string }) {
+  useHeadStyle("phone-call-transcript", transcriptStyles)
   const log = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const element = log.current
@@ -22,16 +24,13 @@ export function CallTranscript({ lines, label = "Live call transcript" }: { read
   }, [lines])
   if (!lines.length) return null
   return (
-    <>
-      <style>{transcriptStyles}</style>
-      <div ref={log} className="phone-transcript" role="log" aria-label={label} data-call-transcript>
-        {lines.map(line => (
-          <div key={line.seq} className="phone-transcript-line">
-            <span className="phone-transcript-speaker">{line.speaker === "caller" ? "Caller" : "Agent"}</span>
-            <span>{line.text}</span>
-          </div>
-        ))}
-      </div>
-    </>
+    <div ref={log} className="phone-transcript" role="log" aria-label={label} data-call-transcript>
+      {lines.map(line => (
+        <div key={line.seq} className="phone-transcript-line">
+          <span className="phone-transcript-speaker">{line.speaker === "caller" ? "Caller" : "Agent"}</span>
+          <span>{line.text}</span>
+        </div>
+      ))}
+    </div>
   )
 }

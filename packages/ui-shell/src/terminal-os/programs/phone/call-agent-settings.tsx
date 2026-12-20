@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useState } from "react"
+import { useHeadStyle } from "../../head-style.js"
 import {
   validateCallAgentPromptAdditions,
   type CallAgentConfig,
@@ -60,6 +61,7 @@ export function CallAgentSettingsView({
   readonly openVault?: (() => void) | undefined
 }) {
   // Undefined follows the phone's saved choice. Null is an unsaved choice of Off.
+  useHeadStyle("phone-call-agent-settings", callAgentSettingsStyles)
   const [draft, setDraft] = useState<CallAgentConfig | null>()
   const [promptTarget, setPromptTarget] = useState<string>("")
   const [defaultPromptDraft, setDefaultPromptDraft] = useState<string | undefined>()
@@ -350,7 +352,6 @@ export function CallAgentSettingsView({
       {model.error ? (
         <p className="call-agent-settings-status" role="alert" data-call-agent-error>{model.error}</p>
       ) : null}
-      <style>{callAgentSettingsStyles}</style>
     </section>
   )
 }

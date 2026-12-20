@@ -18,6 +18,7 @@ import { CallTranscript } from "./call-transcript.js"
 import { PhoneWindow } from "./phone-window.js"
 import { CompactPersonCallBanner, personCallBannerStyles } from "./person-call-banner.js"
 import { CallBanners, CallDock, CallScreen } from "./call-layer.js"
+import { useHeadStyle } from "../../head-style.js"
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import {
   insertDictatedWords,
@@ -482,6 +483,7 @@ export function IncomingCallSurface({
   readonly onRemoteAudioAction?: ((action: "mute" | "unmute" | "switch_to_phone" | "hangup") => void) | undefined
   readonly now?: (() => number) | undefined
 }) {
+  useHeadStyle("incoming-call-surface", notificationCenterStyles + incomingCallStyles + conversationMaterial + personCallBannerStyles)
   const audioNavigator: Pick<Navigator, "requestKernel" | "watchKernelFeed"> =
     navigator?.requestKernel && navigator?.watchKernelFeed
       ? { requestKernel: navigator.requestKernel, watchKernelFeed: navigator.watchKernelFeed }
@@ -651,7 +653,6 @@ export function IncomingCallSurface({
 
   return (
     <>
-      <style>{notificationCenterStyles + incomingCallStyles + conversationMaterial + personCallBannerStyles}</style>
       {answeredHere && dictationNavigator && !activeFullIncoming && !activeFullAgent ?
         <CallScreen aria-label="Phone call">
           <PhoneWindow navigator={dictationNavigator} initial={answeredHere.kernel.id} kernels={[answeredHere.kernel]} liveCallId={answeredHere.callId} />

@@ -4,6 +4,7 @@
 // a glass-consistent Dictate mic pill with Listening/Stop/Transcribing, plain errors, and no keyboard popup.
 import { useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
+import { useHeadStyle } from "./head-style.js"
 import {
   insertDictatedWords,
   type DictationRecorder,
@@ -115,6 +116,7 @@ export function PhoneFieldDictation({
   dictationRecorder,
   openDictationSettings,
 }: PhoneFieldDictationProps) {
+  useHeadStyle("phone-field-dictation", fieldDictationStyles)
   const [focusedField, setFocusedField] = useState<EditableField | null>(null)
   const [viewportBottom, setViewportBottom] = useState<number | null>(null)
   const [problem, setProblem] = useState<string | null>(null)
@@ -314,7 +316,6 @@ export function PhoneFieldDictation({
       data-phone-field-dictation
       style={viewportBottom !== null ? { top: `calc(${viewportBottom}px - var(--phone-status-height, 0px))`, bottom: "auto", transform: "translateY(-100%)" } : undefined}
     >
-      <style>{fieldDictationStyles}</style>
       {dictation.phase !== "idle" ? (
         <DictationInlineControls
           phase={dictation.phase}
