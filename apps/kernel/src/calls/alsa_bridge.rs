@@ -11,6 +11,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use super::agent_loop::CallAudioSink;
 use super::bridge::BridgeHandle;
@@ -274,6 +275,66 @@ struct ActivePlayback {
     stderr_reader: Option<JoinHandle<()>>,
 }
 
+/// A write that follows this much silence resumes playback after a normal pause (an idle caller
+/// turn between replies) rather than recovering from a dropout.
+const PLAYBACK_IDLE_PAUSE: Duration = Duration::from_secs(1);
+/// `aplay` reports the xrun left by that pause right after the resuming write; an underrun line
+/// within this window of such a write is the pause, not a dropout.
+const PAUSE_UNDERRUN_GRACE: Duration = Duration::from_secs(1);
+/// Upper bound on waiting for the stderr reader after `aplay` is reaped. A descendant that kept
+/// the pipe open must not hold up barge-in or teardown.
+const STDERR_READER_JOIN_BOUND: Duration = Duration::from_millis(500);
+
+/// Write timing shared by the sink and its stderr reader so `underruns` counts dropouts only.
+#[derive(Default)]
+struct PlaybackPauses {
+    /// Milliseconds since `epoch` of the latest write, plus one (0 = no write yet).
+    last_write_ms: AtomicU64,
+    /// Milliseconds since `epoch` of the latest write that resumed after a pause, plus one.
+    resumed_after_pause_ms: AtomicU64,
+}
+
+impl PlaybackPauses {
+    fn note_write(&self, epoch: Instant) {
+        let now = epoch.elapsed().as_millis() as u64 + 1;
+        let previous = self.last_write_ms.swap(now, Ordering::Relaxed);
+        if previous != 0 && now.saturating_sub(previous) >= PLAYBACK_IDLE_PAUSE.as_millis() as u64 {
+            self.resumed_after_pause_ms.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// Consumes the pending pause, if `aplay` reported its underrun within the grace window.
+    fn underrun_is_pause(&self, epoch: Instant) -> bool {
+        let resumed = self.resumed_after_pause_ms.load(Ordering::Relaxed);
+        if resumed == 0 {
+            return false;
+        }
+        let now = epoch.elapsed().as_millis() as u64 + 1;
+        if now.saturating_sub(resumed) > PAUSE_UNDERRUN_GRACE.as_millis() as u64 {
+            return false;
+        }
+        self.resumed_after_pause_ms
+            .compare_exchange(resumed, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
+/// Stops `aplay` and waits a bounded time for its stderr reader. Never called with the playback
+/// lock held.
+fn finish_playback(mut active: ActivePlayback) {
+    drop(active.stdin);
+    terminate_and_reap(&mut active.child);
+    if let Some(reader) = active.stderr_reader.take() {
+        let deadline = Instant::now() + STDERR_READER_JOIN_BOUND;
+        while !reader.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if reader.is_finished() {
+            let _ = reader.join();
+        }
+    }
+}
+
 /// Outbound [`CallAudioSink`] streaming 16 kHz mono s16le PCM to `aplay` on the DSP uplink port.
 ///
 /// Calling [`CallAudioSink::stop_playback`] immediately kills and reaps the active `aplay` child
@@ -282,6 +343,8 @@ pub struct AlsaCallAudioSink {
     config: AlsaCallConfig,
     playback: Mutex<Option<ActivePlayback>>,
     underruns: Arc<AtomicU64>,
+    pauses: Arc<PlaybackPauses>,
+    epoch: Instant,
     spawns: AtomicU64,
 }
 
@@ -291,6 +354,8 @@ impl AlsaCallAudioSink {
             config,
             playback: Mutex::new(None),
             underruns: Arc::new(AtomicU64::new(0)),
+            pauses: Arc::new(PlaybackPauses::default()),
+            epoch: Instant::now(),
             spawns: AtomicU64::new(0),
         }
     }
@@ -344,13 +409,17 @@ impl AlsaCallAudioSink {
         };
         let stderr_reader = child.stderr.take().and_then(|stderr| {
             let underruns = Arc::clone(&self.underruns);
+            let pauses = Arc::clone(&self.pauses);
+            let epoch = self.epoch;
             std::thread::Builder::new()
                 .name("call-aplay-stderr".to_string())
                 .spawn(move || {
                     let mut reader = BufReader::new(stderr);
                     let mut line = String::new();
                     while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                        if line.to_ascii_lowercase().contains("underrun") {
+                        if line.to_ascii_lowercase().contains("underrun")
+                            && !pauses.underrun_is_pause(epoch)
+                        {
                             underruns.fetch_add(1, Ordering::Relaxed);
                         }
                         line.clear();
@@ -376,18 +445,17 @@ impl CallAudioSink for AlsaCallAudioSink {
             *guard = Some(self.spawn_aplay()?);
             self.spawns.fetch_add(1, Ordering::Relaxed);
         }
+        self.pauses.note_write(self.epoch);
         let write_result = if let Some(active) = guard.as_mut() {
             active.stdin.write_all(pcm_16khz_s16le)
         } else {
             Ok(())
         };
         if let Err(error) = write_result {
-            if let Some(mut active) = guard.take() {
-                drop(active.stdin);
-                terminate_and_reap(&mut active.child);
-                if let Some(reader) = active.stderr_reader.take() {
-                    let _ = reader.join();
-                }
+            let failed = guard.take();
+            drop(guard);
+            if let Some(active) = failed {
+                finish_playback(active);
             }
             return Err(super::refuse(
                 "calls_audio_playback_failed",
@@ -399,13 +467,9 @@ impl CallAudioSink for AlsaCallAudioSink {
     }
 
     fn stop_playback(&self) -> Result<(), DaemonError> {
-        let mut guard = self.lock();
-        if let Some(mut active) = guard.take() {
-            drop(active.stdin);
-            terminate_and_reap(&mut active.child);
-            if let Some(reader) = active.stderr_reader.take() {
-                let _ = reader.join();
-            }
+        let stopped = self.lock().take();
+        if let Some(active) = stopped {
+            finish_playback(active);
         }
         Ok(())
     }

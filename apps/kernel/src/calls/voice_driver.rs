@@ -164,6 +164,10 @@ pub(super) async fn run_call_voice_duplex_owned(
                         session.update_speaking(has_tts);
                         if !session.is_agent_speaking() {
                             pacer.reset_burst();
+                        } else {
+                            // Waiting for the next sentence's speech is a pause in the reply,
+                            // not local tick lag.
+                            pacer.note_tick(Instant::now());
                         }
                         continue;
                     }
