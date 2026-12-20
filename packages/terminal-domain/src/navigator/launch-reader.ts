@@ -3,6 +3,7 @@
 // accounts, and the worktrees of the launch workspace. Each part is read once per link, shown to the
 // popup as soon as it arrives, and read again when the kernel announces a change or a read goes stale. A read that
 // fails is read again by the reader itself on a growing pause, for as long as the link is up, until the kernel answers.
+import { providerAccountFamily } from "../launch/account-options.js"
 import { catalogRequest, readCatalogReply, readWorktreesReply, worktreesRequest, launchCatalogScopeKey, type CatalogRevisions, type LaunchCatalogScope, type LaunchCatalog } from "../launch/launch-data.js"
 import { announcesMissedEvents, type KernelEventRecord, type KernelLink } from "../platform/kernel-link.js"
 import { boundedSend } from "./bounded-send.js"
@@ -55,6 +56,31 @@ function withoutWorkspaceProblem(
   return next
 }
 
+function isProfileUnavailableError(error: unknown): boolean {
+  return error !== null
+    && typeof error === "object"
+    && "code" in error
+    && (error as { readonly code?: unknown }).code === "provider_profile_unavailable"
+}
+
+function localScopeAccountKnownMissing(scope: LaunchCatalogScope, catalog: LaunchCatalog | null): boolean {
+  if (scope.workerKernelId || !scope.provider || !scope.account || scope.account === "default") return false
+  const accounts = catalog?.accounts
+  if (!accounts || accounts.length === 0) return false
+  const family = providerAccountFamily(scope.provider)
+  return !accounts.some(account => account.provider === family && account.profile_id === scope.account)
+}
+
+function withoutScopeKey<T>(
+  record: Readonly<Record<string, T>> | undefined,
+  key: string,
+): Record<string, T> | undefined {
+  if (!record || !(key in record)) return undefined
+  const next = { ...record }
+  delete next[key]
+  return next
+}
+
 export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
   const send = boundedSend(deps.link, deps.schedule)
   const flights = new Set<Part>()
@@ -67,6 +93,8 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
   const scopeFlights = new Set<string>()
   const scopeConfirmed = new Set<string>()
   const scopeAgain = new Set<string>()
+  /** Scopes refused as provider_profile_unavailable; stay quiet until the kernel announces a catalog change or refreshed inventory contains them. */
+  const unavailableScopes = new Map<string, LaunchCatalogScope>()
   const workspaces = new Set<string>()
   const workspaceFlights = new Set<string>()
   const workspaceConfirmed = new Map<string, number>()
@@ -133,8 +161,46 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
       ? { ...previous.revisions, provider_commands: "" }
       : previous?.revisions ?? null
 
+  const pruneMissingLocalScopes = (catalog: LaunchCatalog | null) => {
+    if (!catalog?.accounts || catalog.accounts.length === 0) return
+    for (const [key, scope] of unavailableScopes) {
+      if (!localScopeAccountKnownMissing(scope, catalog)) {
+        unavailableScopes.delete(key)
+      }
+    }
+    const dropped: string[] = []
+    for (const [key, scope] of scopes) {
+      if (scopeConfirmed.has(key) || scopeFlights.has(key) || !localScopeAccountKnownMissing(scope, catalog)) continue
+      scopes.delete(key)
+      scopeAgain.delete(key)
+      unavailableScopes.set(key, scope)
+      forgive(`scope:${key}`)
+      dropped.push(key)
+    }
+    const existing = deps.current().accountCatalogs
+    if (!existing) return
+    let nextCatalogs: Record<string, LaunchCatalog> | undefined
+    for (const key of dropped) {
+      if (!(key in existing)) continue
+      nextCatalogs ??= { ...existing }
+      delete nextCatalogs[key]
+    }
+    if (nextCatalogs && deps.live()) deps.update({ accountCatalogs: nextCatalogs })
+  }
+
+  const confirmedCatalog = () => (confirmed.has("catalog") ? (catalogRead ?? deps.current().catalog) : null)
+
   const readScope = (scope: LaunchCatalogScope, knownKey?: string) => {
     const key = knownKey ?? launchCatalogScopeKey(scope)
+    if (unavailableScopes.has(key) || localScopeAccountKnownMissing(scope, confirmedCatalog())) {
+      scopes.delete(key)
+      scopeConfirmed.delete(key)
+      scopeAgain.delete(key)
+      forgive(`scope:${key}`)
+      const nextCatalogs = withoutScopeKey(deps.current().accountCatalogs, key)
+      if (nextCatalogs && deps.live()) deps.update({ accountCatalogs: nextCatalogs })
+      return
+    }
     if (!scopes.has(key)) scopes.set(key, scope)
     if (!ready() || scopeFlights.has(key) || scopeConfirmed.has(key) || held(`scope:${key}`)) return
     scopeFlights.add(key)
@@ -148,11 +214,26 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
       scopeConfirmed.add(key)
       forgive(`scope:${key}`)
     }).catch(error => {
+      if (isProfileUnavailableError(error)) {
+        unavailableScopes.set(key, scope)
+        scopes.delete(key)
+        scopeConfirmed.delete(key)
+        scopeAgain.delete(key)
+        forgive(`scope:${key}`)
+        if (deps.live()) {
+          const nextCatalogs = withoutScopeKey(deps.current().accountCatalogs, key)
+          deps.update({
+            ...(nextCatalogs !== undefined ? { accountCatalogs: nextCatalogs } : {}),
+            accountCatalogProblems: { ...deps.current().accountCatalogProblems, [key]: error instanceof Error ? error.message : String(error) },
+          })
+        }
+        return
+      }
       failedRead(`scope:${key}`)
       if (deps.live()) deps.update({ accountCatalogProblems: { ...deps.current().accountCatalogProblems, [key]: error instanceof Error ? error.message : String(error) } })
     }).finally(() => {
       scopeFlights.delete(key)
-      if (scopeAgain.delete(key) && deps.live()) { forgive(`scope:${key}`); scopeConfirmed.delete(key); readScope(scope, key) }
+      if (scopeAgain.delete(key) && !unavailableScopes.has(key) && deps.live()) { forgive(`scope:${key}`); scopeConfirmed.delete(key); readScope(scope, key) }
     })
   }
   const readers: Record<Part, () => Promise<void>> = {
@@ -167,6 +248,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
       // The catalog keeps its identity while the kernel reports the same revisions, so nothing that shows it redraws.
       catalogRead = previous !== null && next.revisions !== null && sameCatalogRevisions(previous.revisions, next.revisions) && (Boolean(previous.providers?.length) || !next.providers?.length) ? previous : next
       if (deps.live()) deps.update({ catalog: catalogRead })
+      pruneMissingLocalScopes(catalogRead)
     },
     async worktrees() {
       const workspaceId = deps.current().target?.workspace_id
@@ -225,11 +307,20 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
     if (!confirmed.has("catalog")) start("catalog")
     const accountCatalogs = deps.current().accountCatalogs
     if (accountCatalogs) {
+      const currentCatalog = confirmedCatalog()
+      let prunedCatalogs: Record<string, LaunchCatalog> | undefined
       for (const key in accountCatalogs) {
-        if (!Object.hasOwn(accountCatalogs, key) || scopes.has(key)) continue
+        if (!Object.hasOwn(accountCatalogs, key) || scopes.has(key) || unavailableScopes.has(key)) continue
         const [provider, account, workerKernelId] = JSON.parse(key) as [string, string, string?]
-        scopes.set(key, { provider, account, ...(workerKernelId ? { workerKernelId } : {}) })
+        const parsed: LaunchCatalogScope = { provider, account, ...(workerKernelId ? { workerKernelId } : {}) }
+        if (localScopeAccountKnownMissing(parsed, currentCatalog)) {
+          prunedCatalogs ??= { ...accountCatalogs }
+          delete prunedCatalogs[key]
+          continue
+        }
+        scopes.set(key, parsed)
       }
+      if (prunedCatalogs && deps.live()) deps.update({ accountCatalogs: prunedCatalogs })
     }
     for (const [key, wanted] of scopes) readScope(wanted, key)
     const launch = deps.current()
@@ -244,6 +335,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
       // which resumes from the cursor: row 264).
       if (event.event === "client_catalog_changed" || announcesMissedEvents(event)) {
         forgive()
+        unavailableScopes.clear()
         invalidateWorkspaces()
         scopeConfirmed.clear()
         for (const [key, scope] of scopes) { if (scopeFlights.has(key)) scopeAgain.add(key); else readScope(scope, key) }

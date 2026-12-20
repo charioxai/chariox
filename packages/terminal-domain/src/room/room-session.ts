@@ -11,7 +11,7 @@ import { respondToInteractionRequest } from "../requests/interaction.js"
 // owns history and connection state; pane focus and layout belong to the client.
 import type { KernelRetryPolicy } from "../navigator/kernel-retry-policy.js"
 import type { AcknowledgeResult } from "../navigator/navigator.js"
-import { announcesMissedEvents, detachFromSession, refusedByKernel, type KernelEventRecord, type KernelEventSource, type KernelId, type KernelLink } from "../platform/kernel-link.js"
+import { announcesMissedEvents, detachFromSession, isAttachmentGoneError, refusedByKernel, type KernelEventRecord, type KernelEventSource, type KernelId, type KernelLink } from "../platform/kernel-link.js"
 import { isKernelAwayMessage } from "../failure/plain-kernel-failure.js"
 import { createStore, type Store } from "../store.js"
 import { getSessionHistoryOutlineRequest, type SessionHistoryOutline, type SessionHistoryOutlineAgent, type SessionHistoryOutlineCursor, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type SessionHistoryBlobContent } from "./history-requests.js"
@@ -261,6 +261,7 @@ export function startRoomSession(deps: {
   let stopLink = () => {}
   let attachmentId: string | null = null
   let watching = false
+  let staleReattachAttempts = 0
   /** The attach's event subscription on its way: a read that finds the view unwatched follows it. It never rejects; the attach reports a refusal. */
   let subscribing: Promise<void> | null = null
   const retiredAttachments = new Set<string>()
@@ -648,7 +649,7 @@ export function startRoomSession(deps: {
     // so those events queue a fresh read instead of leaving the pane behind.
     // W-R1: the subscription can wait seconds for its carrier (a direct data channel being set up), while the Room's state and
     // history are already here: the Room is ready now, and a subscription that fails still fails it.
-    const subscribed = active.watchSession(deps.roomId, id).then(() => { watching = true })
+    const subscribed = active.watchSession(deps.roomId, id).then(() => { watching = true; staleReattachAttempts = 0 })
     subscribed.catch(() => {})
     await finishLatestMessages()
     if (!current(epoch)) return
@@ -701,6 +702,29 @@ export function startRoomSession(deps: {
     if (endedRefusal(error)) {
       resetRetry()
       set({ phase: "archived", error: null })
+    } else if (isAttachmentGoneError(error)) {
+      // The kernel retired or reaped this attachment (e.g. during a >30s relay disconnect):
+      // drop the dead id so the next read re-attaches instead of retrying watchSession on it forever.
+      invalidate()
+      failedReads++; lastFailure = reason(error)
+      failing = failing ? merged(failing, everything) : everything
+      const status = link?.status().state
+      set({ phase: "offline", error: reason(error) })
+      if (status === "unreachable" || status === "access-expired") retryLink()
+      else if (status === "ready") {
+        if (staleReattachAttempts === 0) {
+          staleReattachAttempts += 1
+          cancelPausedRead?.()
+          cancelPausedRead = schedule(() => {
+            cancelPausedRead = null
+            void refresh(everything)
+          }, 0)
+        } else {
+          staleReattachAttempts += 1
+          readAllowedAt = now() + readPausesMs[Math.min(readPauses++, readPausesMs.length - 1)]!
+          cancelPausedRead ??= schedule(retryPaused, readAllowedAt - now())
+        }
+      }
     } else {
       failedReads++; lastFailure = reason(error)
       failing = failing ? merged(failing, what) : what
@@ -796,7 +820,7 @@ export function startRoomSession(deps: {
             // The attach's subscription is on its way: this read follows it. A refusal is the attach's to report, and it asks again.
             await subscribing
             if (!watching) return
-          } else if (!watching) { await active.watchSession(deps.roomId, attachmentId!); watching = true }
+          } else if (!watching) { await active.watchSession(deps.roomId, attachmentId!); watching = true; staleReattachAttempts = 0 }
           // The agents are known from the last read, so the history is asked for with the state instead of after it.
           const known = wanted()
           if (!what.state && known.length > 0) {

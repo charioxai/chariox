@@ -1909,3 +1909,54 @@ test("a deleted Room leaves at once; Undo brings it back with nothing sent, and 
   assert.deepEqual(titles(navigator), ["Two"])
   await navigator.close()
 })
+
+test("row 1430: dictation retires a reconnecting shared link and opens a fresh one immediately", async () => {
+  const directory = new FakeDirectory()
+  directory.entries = [entry("k1")]
+  const dictationStatus = {
+    Dictation: {
+      result: {
+        event: "status",
+        status: {
+          configured: true,
+          key_state: "saved",
+          service: "openai",
+          vault_key: "dictation-user-openai",
+          model_id: "whisper-base-q5_1",
+          model_size_bytes: 59_707_625,
+          languages: ["en"],
+          auto_detect: false,
+          languages_chosen: false,
+          model: { state: "ready" },
+        },
+      },
+    },
+  }
+  const opened: FakeLink[] = []
+  const navigator = startNavigator({
+    directory,
+    openKernelLink: id => {
+      const link = new FakeLink(id)
+      link.answer = request => "Dictation" in request ? dictationStatus : reply(snapshot([]))
+      link.setStatus({ state: "ready", protocol: 1041 })
+      opened.push(link)
+      return link
+    },
+  })
+  await settle()
+  assert.equal(opened.length, 1)
+  const first = opened[0]!
+
+  const s1 = await navigator.dictation.status(kernelId("k1"))
+  assert.equal(s1.configured, true)
+
+  // Drop the shared link into reconnecting (as happens on cellular/Wi-Fi switch).
+  first.setStatus({ state: "reconnecting", reason: "relay dropped" })
+  await settle()
+
+  const s2 = await navigator.dictation.status(kernelId("k1"))
+  assert.equal(s2.configured, true)
+  assert.equal(opened.length, 2, "dictation must retire the reconnecting shared link instead of waiting in reconnect backoff")
+  assert.equal(first.closed, true)
+  await navigator.close()
+})

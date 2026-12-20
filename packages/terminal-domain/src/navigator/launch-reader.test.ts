@@ -2,6 +2,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { KernelLink } from "../platform/kernel-link.js"
+import { recordedKernelReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import type { KernelLaunch } from "./launch-store.js"
 import { startLaunchReader } from "./launch-reader.js"
 import { profileChoices } from "../prompt/profile-choices.js"
@@ -373,4 +374,135 @@ test("failed worktree reads record workspaceWorktreeProblems and clear them on r
   assert.equal(current.workspaceWorktreeProblems?.["/other"], undefined)
   assert.equal(current.worktrees?.workspaceId, "default-ws")
   assert.equal(current.workspaceWorktrees?.["/other"]?.workspaceId, "/other")
+})
+
+test("provider_profile_unavailable stops retrying a dead scope, prunes stale cached scopes, and skips local scopes missing from loaded accounts", async () => {
+  let now = 0
+  const timers: { at: number; run: () => void }[] = []
+  const schedule = (run: () => void, delayMs: number) => {
+    const timer = { at: now + delayMs, run }
+    timers.push(timer)
+    return () => { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1) }
+  }
+  const staleKey = JSON.stringify(["opencode", "copy-c10da2ce"])
+  let current: KernelLaunch = {
+    target: null,
+    defaults: null,
+    catalog: null,
+    projects: null,
+    worktrees: null,
+    accountCatalogs: {
+      [staleKey]: {
+        catalog: { all: [], connected: [], default: {} },
+        accounts: null,
+        revisions: { provider_accounts: "old", provider_catalog: "old", provider_commands: "old", terminal_commands: "old" },
+      },
+    },
+  }
+  const scopedRequests: { provider: string | null; account_profiles: Record<string, string> }[] = []
+  const link = {
+    status: () => ({ state: "ready", protocol: 1041 }),
+    send: async (request: Record<string, unknown>) => {
+      if ("GetUserConfig" in request) return { UserConfig: { config: {} } }
+      if ("GetClientCatalogSnapshot" in request) {
+        const scope = (request.GetClientCatalogSnapshot as { scope: { provider: string | null; account_profiles: Record<string, string> } }).scope
+        if (scope.provider) {
+          scopedRequests.push(scope)
+          if (scope.provider === "opencode" && scope.account_profiles.opencode === "copy-c10da2ce") {
+            throw Object.assign(
+              new Error("account profile `copy-c10da2ce` is not registered for opencode on this kernel"),
+              { code: "provider_profile_unavailable", retryable: false, kernelRefused: true },
+            )
+          }
+        }
+        const reply = recordedKernelReply("client-catalog-snapshot")
+        reply.ClientCatalogSnapshot.snapshot.provider_accounts = [
+          { owner_user_id: "u", provider: "claude", profile_id: "copy-c10da2ce", label: "Claude Copy", origin: "transferred", is_default: true, auth_state: "authenticated" },
+          { owner_user_id: "u", provider: "opencode", profile_id: "default", label: "OpenCode", origin: "default", is_default: true, auth_state: "authenticated" },
+        ]
+        return reply
+      }
+      return {}
+    },
+  } as unknown as KernelLink
+  const reader = startLaunchReader({ link, now: () => now, schedule, random: () => 0, freshMs: 30_000, current: () => current, update: patch => { current = { ...current, ...patch } }, live: () => true })
+  const advance = async (ms: number) => {
+    const end = now + ms
+    for (;;) {
+      const next = timers.filter(timer => timer.at <= end).sort((a, b) => a.at - b.at)[0]
+      if (!next) break
+      timers.splice(timers.indexOf(next), 1)
+      now = Math.max(now, next.at)
+      next.run()
+      await settle()
+    }
+    now = end
+  }
+
+  // First warm before catalog.accounts arrives hits provider_profile_unavailable once, then drops the stale cached scope permanently.
+  reader.warm({ provider: "opencode", account: "copy-c10da2ce" }); await settle()
+  assert.equal(scopedRequests.length, 1, "first attempt tries once before catalog accounts were known")
+  assert.equal(current.accountCatalogs?.[staleKey], undefined, "stale cached scope is pruned after provider_profile_unavailable")
+
+  // Repeated warms, timers over 5 minutes, linkReturned, and client_catalog_changed must NEVER hammer the kernel with that mismatched scope.
+  for (let i = 0; i < 5; i++) { reader.warm({ provider: "opencode", account: "copy-c10da2ce" }); await settle() }
+  await advance(300_000)
+  reader.linkReturned(); await settle()
+  reader.hear({ event: "client_catalog_changed" }); await settle()
+  reader.warm({ provider: "opencode", account: "copy-c10da2ce" }); await settle()
+  assert.equal(scopedRequests.length, 1, "unavailable/mismatched scope is never retried in a loop")
+
+  // A valid local scope registered for claude still warms normally.
+  reader.warm({ provider: "claude", account: "copy-c10da2ce" }); await settle()
+  assert.equal(scopedRequests.filter(s => s.provider === "claude" && s.account_profiles.claude === "copy-c10da2ce").length, 1)
+})
+
+test("a scope refused as provider_profile_unavailable recovers after an account is added during disconnect and reconnect refreshes inventory", async () => {
+  let accountAdded = false
+  let current: KernelLaunch = { target: null, defaults: null, catalog: null, projects: null, worktrees: null }
+  const scopedRequests: { provider: string | null; account_profiles: Record<string, string> }[] = []
+  const link = {
+    status: () => ({ state: "ready", protocol: 1041 }),
+    send: async (request: Record<string, unknown>) => {
+      if ("GetUserConfig" in request) return { UserConfig: { config: {} } }
+      if ("GetClientCatalogSnapshot" in request) {
+        const scope = (request.GetClientCatalogSnapshot as { scope: { provider: string | null; account_profiles: Record<string, string> } }).scope
+        const reply = recordedKernelReply("client-catalog-snapshot")
+        reply.ClientCatalogSnapshot.snapshot.revisions.provider_accounts = accountAdded ? "a2" : "a1"
+        reply.ClientCatalogSnapshot.snapshot.revisions.provider_catalog = accountAdded ? "c2" : "c1"
+        reply.ClientCatalogSnapshot.snapshot.provider_accounts = accountAdded
+          ? [
+              { owner_user_id: "u", provider: "opencode", profile_id: "default", label: "OpenCode", origin: "default", is_default: true, auth_state: "authenticated" },
+              { owner_user_id: "u", provider: "opencode", profile_id: "added-later", label: "Added Later", origin: "transferred", is_default: false, auth_state: "authenticated" },
+            ]
+          : [
+              { owner_user_id: "u", provider: "opencode", profile_id: "default", label: "OpenCode", origin: "default", is_default: true, auth_state: "authenticated" },
+            ]
+        if (scope.provider) {
+          scopedRequests.push(scope)
+          if (!accountAdded && scope.account_profiles.opencode === "added-later") {
+            throw Object.assign(
+              new Error("account profile `added-later` is not registered for opencode on this kernel"),
+              { code: "provider_profile_unavailable", retryable: false, kernelRefused: true },
+            )
+          }
+        }
+        return reply
+      }
+      return {}
+    },
+  } as unknown as KernelLink
+  const reader = startLaunchReader({ link, now: () => 1, schedule: () => () => {}, freshMs: 30_000, current: () => current, update: patch => { current = { ...current, ...patch } }, live: () => true })
+
+  // Refused before the account exists.
+  reader.warm({ provider: "opencode", account: "added-later" }); await settle()
+  assert.equal(scopedRequests.length, 1)
+  assert.equal(current.accountCatalogs?.[JSON.stringify(["opencode", "added-later"])], undefined)
+
+  // Account is added while disconnected; reconnect emits transport_reconnect_completed (no client_catalog_changed).
+  accountAdded = true
+  reader.hear({ event: "transport_reconnect_completed" }); await settle()
+  reader.warm({ provider: "opencode", account: "added-later" }); await settle()
+  assert.equal(scopedRequests.length, 2, "explicit warm after reconnect retries the now-registered account")
+  assert.ok(current.accountCatalogs?.[JSON.stringify(["opencode", "added-later"])], "scoped catalog loads once the account is present")
 })

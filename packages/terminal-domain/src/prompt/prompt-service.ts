@@ -4,7 +4,7 @@ import type { AgentRef, PromptTarget, RoomRef } from "../prompt-target.js"
 import type { NewRoomOptions } from "../launch/new-room-form.js"
 import type { Collaboration, Collaborator } from "../control-plane/control-plane.js"
 import { actionPatienceMs } from "../navigator/kernel-action.js"
-import { detachFromSession, refusedByKernel, type KernelId, type KernelLink, type KernelLinkStatus } from "../platform/kernel-link.js"
+import { detachFromSession, isAttachmentGoneError, refusedByKernel, type KernelId, type KernelLink, type KernelLinkStatus } from "../platform/kernel-link.js"
 import { roomEnded } from "../room/room-ended.js"
 import { spawnAgentRequest } from "../requests/agent-spawn.js"
 import { kernelSupportsServiceTier, updateAgentConfigRequest, updateAgentProfileRequest } from "../requests/agent-configuration.js"
@@ -155,7 +155,7 @@ export type SettingRefusal =
   | { readonly agent: AgentRef; readonly field: "queue"; readonly stays: QueueChange["kind"] }
   | { readonly agent: AgentRef; readonly field: "queue"; readonly stays: "deferred"; readonly promptId: string }
 /** The kernel's refusal of a command whose attachment is gone: it proves the command was not dispatched. */
-const attachmentMissing = (error: unknown) => error instanceof Error && /\(code=attachment_not_found retryable=(?:true|false)\)$/.test(error.message)
+const attachmentMissing = (error: unknown) => isAttachmentGoneError(error)
 
 export interface PromptService {
   configurationSnapshot(agent: AgentRef): PromptAgentConfiguration | null

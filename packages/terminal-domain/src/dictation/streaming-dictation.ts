@@ -4,6 +4,7 @@
 // progressive partial transcripts, and interrupts active TTS playback on speech onset.
 import type { KernelId, KernelLink, KernelRequest } from "../platform/kernel-link.js"
 import { DictationServiceError } from "./dictation-error.js"
+import { dictationFailureOf } from "./dictation-requests.js"
 import type { DictationContext } from "./kernel-dictation.js"
 
 export const STREAMING_SAMPLE_RATE_HZ = 16_000
@@ -12,6 +13,9 @@ export const VAD_FRAME_BYTES = (STREAMING_SAMPLE_RATE_HZ / 50) * 2
 /** Minimum newly uploaded audio before requesting another partial hypothesis (0.5 s). */
 export const MIN_PARTIAL_DELTA_BYTES = STREAMING_SAMPLE_RATE_HZ
 const MAX_CHUNK_BYTES = 256 * 1024
+// Bound chunk upload & partial timeouts so a dropped relay never stalls dictation for 10 minutes (row 1430).
+const APPEND_TIMEOUT_MS = 15_000
+const PARTIAL_TIMEOUT_MS = 15_000
 // Match kernel-dictation.ts: allow time for both Vault unlock and lease prompts before final transcription times out.
 const TRANSCRIBE_TIMEOUT_MS = 120_000 + 2 * 60_000
 
@@ -208,7 +212,7 @@ export function createStreamingDictationSession(
                 : {}),
             },
           },
-        }) as { Dictation?: { result?: { event?: string; text?: string; stable_prefix?: string; language?: string; processed_bytes?: number } } }
+        }, { timeoutMs: PARTIAL_TIMEOUT_MS }) as { Dictation?: { result?: { event?: string; text?: string; stable_prefix?: string; language?: string; processed_bytes?: number } } }
         if (aborted || finishing || partialsDisabled) return null
         const result = reply?.Dictation?.result
         if (result?.event !== "partial_transcript" || typeof result.text !== "string") return null
@@ -263,11 +267,12 @@ export function createStreamingDictationSession(
                   pcm_base64: base64(piece),
                 },
               },
-            })
+            }, { timeoutMs: APPEND_TIMEOUT_MS })
           } catch (error) {
+            const mapped = dictationFailureOf(error)
             aborted = true
-            uploadError = error
-            throw error
+            uploadError = mapped
+            throw mapped
           }
           uploadedBytes += piece.byteLength
         }
@@ -291,17 +296,22 @@ export function createStreamingDictationSession(
         try {
           if (uploadError !== null) throw uploadError
           if (aborted || uploadedBytes === 0) return ""
-          const reply = await send({
-            Dictation: {
-              command: {
-                op: "transcribe",
-                upload_id: uploadId,
-                ...(options.context
-                  ? { context: { session_id: options.context.sessionId, agent_id: options.context.agentId } }
-                  : {}),
+          let reply: { Dictation?: { result?: { event?: string; text?: string } } }
+          try {
+            reply = await send({
+              Dictation: {
+                command: {
+                  op: "transcribe",
+                  upload_id: uploadId,
+                  ...(options.context
+                    ? { context: { session_id: options.context.sessionId, agent_id: options.context.agentId } }
+                    : {}),
+                },
               },
-            },
-          }, { timeoutMs: TRANSCRIBE_TIMEOUT_MS }) as { Dictation?: { result?: { event?: string; text?: string } } }
+            }, { timeoutMs: TRANSCRIBE_TIMEOUT_MS }) as { Dictation?: { result?: { event?: string; text?: string } } }
+          } catch (error) {
+            throw dictationFailureOf(error)
+          }
           const result = reply?.Dictation?.result
           if (result?.event !== "transcript" || typeof result.text !== "string") {
             throw new DictationServiceError("transcriptionFailed", "Machine returned an unexpected dictation transcript reply.")
@@ -335,9 +345,10 @@ export function startKernelStreamingDictation(open: (kernelId: KernelId) => Kern
   const links = new Map<KernelId, KernelLink>()
   let closed = false
   const linkFor = (kernelId: KernelId): KernelLink => {
-    if (closed) throw new Error("Streaming dictation is closed.")
+    if (closed) throw new DictationServiceError("kernelUnreachable", "Streaming dictation is closed.")
     let link = links.get(kernelId)
-    if (link && (link.status().state === "unreachable" || link.status().state === "access-expired")) {
+    const linkState = link?.status().state
+    if (link && (linkState === "unreachable" || linkState === "access-expired" || linkState === "reconnecting")) {
       void link.close().catch(() => {})
       links.delete(kernelId)
       link = undefined
@@ -351,7 +362,19 @@ export function startKernelStreamingDictation(open: (kernelId: KernelId) => Kern
   return {
     openSession(kernelId, options) {
       return createStreamingDictationSession(
-        (request, sendOptions) => linkFor(kernelId).send(request, sendOptions),
+        async (request, sendOptions) => {
+          const active = linkFor(kernelId)
+          try {
+            return await active.send(request, sendOptions)
+          } catch (error) {
+            const mapped = dictationFailureOf(error)
+            if (mapped.failure === "kernelUnreachable" && links.get(kernelId) === active) {
+              links.delete(kernelId)
+              void active.close().catch(() => {})
+            }
+            throw mapped
+          }
+        },
         options,
       )
     },

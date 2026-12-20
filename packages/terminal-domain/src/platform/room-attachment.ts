@@ -4,7 +4,7 @@
 // while the link is up, forgotten with the connection it lived on, made again once the link is ready, and given back when
 // the view leaves. A failed attempt is asked again after the pauses, a kernel's refusal is not. A Room that ended while the
 // attachment was lost is not attached again: that would reopen it.
-import { detachFromSession, refusedByKernel, type KernelLink, type KernelLinkStatus } from "./kernel-link.js"
+import { detachFromSession, isAttachmentGoneError, refusedByKernel, type KernelLink, type KernelLinkStatus } from "./kernel-link.js"
 import { isKernelAwayMessage } from "../failure/plain-kernel-failure.js"
 import { roomEnded } from "../room/room-ended.js"
 
@@ -87,12 +87,13 @@ export function holdRoomAttachment(link: KernelLink, roomId: string, options: Ro
       } catch (error) {
         // A restart can retire the link between its ready check and this reply.
         const message = error instanceof Error ? error.message : ""
-        if (!closed && mine === epoch && usable(link.status()) && !isKernelAwayMessage(message) && message !== "kernel client closed") {
+        const attachmentGone = isAttachmentGoneError(error)
+        if (!closed && mine === epoch && usable(link.status()) && !attachmentGone && !isKernelAwayMessage(message) && message !== "kernel client closed") {
           console.warn("Room subscription will retry", error instanceof Error ? error.name : "Error")
         }
         await detach().catch(() => {})
         const failed = failures++
-        if (!closed && mine === epoch && !refusedByKernel(error) && failed < attachmentRetryPauses.length) cancelRetry = timers.after(() => { cancelRetry = null; attach() }, attachmentRetryPauses[failed]!)
+        if (!closed && mine === epoch && (!refusedByKernel(error) || attachmentGone) && failed < attachmentRetryPauses.length) cancelRetry = timers.after(() => { cancelRetry = null; attach() }, attachmentRetryPauses[failed]!)
       }
     })().finally(() => {
       attaching = null

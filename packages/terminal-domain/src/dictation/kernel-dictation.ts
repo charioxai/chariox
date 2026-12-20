@@ -69,8 +69,9 @@ export function startKernelDictation(open: (kernelId: KernelId) => KernelLink): 
     const { dictationCalls } = await import("./dictation-requests.js")
     if (closed) throw new DictationServiceError("kernelUnreachable", "Dictation is closed. Reopen the terminal.")
     let link = links.get(kernelId)
-    // A link that cannot connect or lost its access never recovers by itself; replace it.
-    if (link && (link.status().state === "unreachable" || link.status().state === "access-expired")) {
+    // Replace links that are unreachable, access-expired, or stuck reconnecting after a relay drop (row 1430).
+    const linkState = link?.status().state
+    if (link && (linkState === "unreachable" || linkState === "access-expired" || linkState === "reconnecting")) {
       void link.close().catch(() => {})
       links.delete(kernelId)
       link = undefined
@@ -79,7 +80,15 @@ export function startKernelDictation(open: (kernelId: KernelId) => KernelLink): 
     const active = link
     const connection = active.status()
     if (connection.state === "ready" && connection.protocol !== null && connection.protocol < dictationMinimumProtocolVersion) throw new DictationServiceError("kernelOutdated", "Dictation Settings requires machine protocol 603 or newer.")
-    return work(dictationCalls((request, options) => active.send(request, options)))
+    try {
+      return await work(dictationCalls((request, options) => active.send(request, options)))
+    } catch (error) {
+      if (error instanceof DictationServiceError && error.failure === "kernelUnreachable" && links.get(kernelId) === active) {
+        links.delete(kernelId)
+        void active.close().catch(() => {})
+      }
+      throw error
+    }
   }
   return {
     problems,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 export type { ClientStorage, ClientStorageKey, ClientStorageWrite } from "./platform/client-storage.js"
 export { clientStorageChoiceKey } from "./platform/client-storage.js"
-export { announcesMissedEvents, detachFromSession, KernelRefusal, kernelResourcesSentinel, uiSurfaceSentinel, refusedByKernel, type KernelResourceRefusal, type KernelResourceWatch } from "./platform/kernel-link.js"
+export { announcesMissedEvents, detachFromSession, isAttachmentGoneError, KernelRefusal, kernelResourcesSentinel, uiSurfaceSentinel, refusedByKernel, type KernelResourceRefusal, type KernelResourceWatch } from "./platform/kernel-link.js"
 export { KernelNeedsUpdate, requireWebKernelProtocol, webMinimumKernelProtocol } from "./platform/kernel-protocol-minimum.js"
 export { retryDelayAfter, kernelLinkRetryDelaysMs, withRetryJitter } from "./platform/retry-delays.js"
 export { dictationMessage, DictationRecorderError, type DictationPort, type DictationCapture, type DictationFailure, type DictationRecorder, type DictationRecording, type LiveDictationRecording } from "./platform/dictation.js"
