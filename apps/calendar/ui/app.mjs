@@ -314,7 +314,7 @@ el('inbox').onclick = async () => {
   }
 };
 panel.addEventListener('close', () => {
-  if (panelReturnFocus?.isConnected) panelReturnFocus.focus();
+  if (!document.querySelector('dialog[open]') && panelReturnFocus?.isConnected) panelReturnFocus.focus();
   panelReturnFocus = null;
 });
 el('done').onclick = () => panel.close();
@@ -378,7 +378,7 @@ el('search').onclick = () => {
 };
 searchDialog.addEventListener('close', () => {
   ++searchSeq;
-  if (searchReturnFocus?.isConnected) searchReturnFocus.focus();
+  if (!document.querySelector('dialog[open]') && searchReturnFocus?.isConnected) searchReturnFocus.focus();
   searchReturnFocus = null;
 });
 el('searchClose').onclick = () => searchDialog.close();
