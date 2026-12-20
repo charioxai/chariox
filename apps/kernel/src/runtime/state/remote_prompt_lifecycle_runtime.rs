@@ -1278,6 +1278,7 @@ impl KernelRuntimeState {
                 .await;
                 match state.acknowledge_inline_successor(&dispatch, &provider_run_id) {
                     Ok(()) => return,
+                    Err(error) if is_terminal_inline_successor_ack_error(&error) => return,
                     Err(error) if attempt.is_multiple_of(12) => {
                         crate::logging::warn_with_fields(
                             "daemon.remote_prompt_dispatch",
@@ -1294,6 +1295,47 @@ impl KernelRuntimeState {
                 }
             }
         });
+    }
+}
+
+/// Row 923: stop retrying an inline successor acknowledgement once its Room or Agent is gone.
+fn is_terminal_inline_successor_ack_error(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::SessionNotFound { .. }
+            | DaemonError::AgentNotFound { .. }
+            | DaemonError::AgentNotInSession { .. }
+    )
+}
+
+#[cfg(test)]
+mod row_923_tests {
+    use super::*;
+
+    #[test]
+    fn row_923_terminal_inline_successor_ack_errors_stop_retry() {
+        assert!(is_terminal_inline_successor_ack_error(
+            &DaemonError::SessionNotFound {
+                session_id: "gone-room".into(),
+            }
+        ));
+        assert!(is_terminal_inline_successor_ack_error(
+            &DaemonError::AgentNotFound {
+                agent_id: "gone-agent".into(),
+            }
+        ));
+        assert!(is_terminal_inline_successor_ack_error(
+            &DaemonError::AgentNotInSession {
+                session_id: "room".into(),
+                agent_id: "gone-agent".into(),
+            }
+        ));
+        assert!(!is_terminal_inline_successor_ack_error(
+            &DaemonError::LocalTransport {
+                operation: "sqlite",
+                message: "database is locked".into(),
+            }
+        ));
     }
 }
 
