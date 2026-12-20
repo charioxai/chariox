@@ -1178,37 +1178,88 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Pre-order records; a record's children are the following records naming it. An explicit stack (not nested
     // generators, whose every record passes through each enclosing level). Each visit first yields null: even
     // dropped nodes consume a bounded amount of the caller's task.
-    // A viewport-first walk (`defer`) queues the frames of deferred elements and walks them, in document order,
-    // once everything else is serialized: `defer.walked` then marks the viewport complete.
+    // A viewport-first walk (`defer`) queues the frames of deferred elements and walks them once the
+    // initial viewport is serialized (`defer.walked`), prioritizing deferred subtrees currently
+    // intersecting or nearest to the live viewport so scrolling ahead never waits on off-screen DOM.
     const serializeTree = (node, parent, depth = 0, defer = null) => {
       const stack = [], later = [], walk = { then: null, defer };
       let pending = { node, parent, depth }, fresh = true;
       const close = frame => { if (frame.opened) open.delete(frame.id); };
+      const flushThen = () => {
+        const then = walk.then;
+        if (!then) return false;
+        walk.then = null;
+        if (then.nested) {
+          if (nodes.get(then.id)?.contentDocument === then.nested && !mirrored(then.nested)) {
+            open.add(then.id); stack.push({ id: then.id, depth: then.depth, nested: then.nested, opened: true });
+          }
+          return true;
+        }
+        if (nodes.get(then.id) !== then.node || !then.root && kindOf.get(then.id) !== then.kind) return true;
+        if (then.root) { watch(then.node, then.id); rootSignatures.set(then.id, adoptedSignature(then.node)); }
+        open.add(then.id);
+        (then.later ? later : stack).push({ node: then.node, id: then.id, kind: then.kind, depth: then.depth, list: [...then.node.childNodes], index: 0, seen: null, done: false, shadow: !then.root, opened: true });
+        return true;
+      };
+      const viewportRank = (el, id) => {
+        if (!el?.isConnected || nodes.get(id) !== el) return [2, Infinity];
+        const r = el.getBoundingClientRect();
+        if (!r.width && !r.height) return [2, Infinity];
+        if (r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth) return [0, 0];
+        const dy = r.bottom <= 0 ? -r.bottom : r.top >= innerHeight ? r.top - innerHeight : 0;
+        const dx = r.right <= 0 ? -r.right : r.left >= innerWidth ? r.left - innerWidth : 0;
+        return [1, dy + dx];
+      };
+      const pickLater = () => {
+        if (later.length <= 1) return 0;
+        let best = 0, [bestTier, bestDist] = viewportRank(later[0].node, later[0].id);
+        if (bestTier === 0) return 0;
+        for (let i = 1; i < later.length; i++) {
+          const [tier, dist] = viewportRank(later[i].node, later[i].id);
+          if (tier < bestTier || tier === bestTier && dist < bestDist) {
+            best = i; bestTier = tier; bestDist = dist;
+            if (bestTier === 0) return i;
+          }
+        }
+        return best;
+      };
+      const reprioritize = () => {
+        if (!defer?.walked || !stack.length || !later.length) return;
+        flushThen();
+        if (!stack.length || !later.length) return;
+        if (viewportRank(stack[0].node, stack[0].id)[0] === 0) return;
+        if (!later.some(entry => viewportRank(entry.node, entry.id)[0] === 0)) return;
+        later.unshift({ node: stack[0].node, id: stack[0].id, frames: stack.splice(0), pending, fresh });
+        pending = null; fresh = false;
+      };
       const iterator = {
         [Symbol.iterator]() { return iterator; },
+        reprioritize,
         next() {
           for (;;) {
             if (fresh) { fresh = false; return { value: null, done: false }; }
-            const then = walk.then;
-            if (then) {
-              walk.then = null;
-              if (then.nested) { if (!mirrored(then.nested)) { open.add(then.id); stack.push({ id: then.id, depth: then.depth, nested: then.nested, opened: true }); } continue; }
-              if (nodes.get(then.id) !== then.node || !then.root && kindOf.get(then.id) !== then.kind) continue;
-              if (then.root) { watch(then.node, then.id); rootSignatures.set(then.id, adoptedSignature(then.node)); }
-              open.add(then.id);
-              (then.later ? later : stack).push({ node: then.node, id: then.id, kind: then.kind, depth: then.depth, list: [...then.node.childNodes], index: 0, seen: null, done: false, shadow: !then.root, opened: true });
-              continue;
-            }
+            if (flushThen()) continue;
             if (pending) {
               const { node: next, parent: under, depth: at } = pending; pending = null;
+              const parentNode = under ? nodes.get(under) : null;
+              if (under && (!parentNode || mirrored(next) || next.parentNode !== parentNode && !(next.nodeType === 11 && next.host === parentNode) && !(next.nodeType === 9 && parentNode.localName === 'iframe' && next === parentNode.contentDocument))) continue;
               const record = visit(next, under, at, walk);
               if (record) return { value: record, done: false };
               continue;
             }
             const frame = stack.at(-1);
             if (!frame) {
-              if (defer) defer.walked = true;
-              if (later.length) { const next = later.shift(); next.list = [...next.node.childNodes]; stack.push(next); continue; }
+              if (defer && !defer.walked) {
+                defer.walked = true; walk.defer = null;
+                if (later.length) return { value: null, done: false };
+                return { value: undefined, done: true };
+              }
+              if (later.length) {
+                const next = later.splice(pickLater(), 1)[0];
+                if (next.frames) { stack.push(...next.frames); pending = next.pending; fresh = next.fresh; }
+                else { next.list = [...next.node.childNodes]; stack.push(next); }
+                continue;
+              }
               return { value: undefined, done: true };
             }
             let child = null;
@@ -1217,7 +1268,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             stack.pop(); close(frame);
           }
         },
-        return() { for (const frame of [...stack, ...later]) close(frame); stack.length = 0; later.length = 0; pending = null; walk.then = null; fresh = false; return { value: undefined, done: true }; },
+        return() {
+          for (const frame of stack) close(frame);
+          for (const entry of later) {
+            if (entry.frames) { for (const frame of entry.frames) close(frame); }
+            else close(entry);
+          }
+          stack.length = 0; later.length = 0; pending = null; walk.then = null; fresh = false;
+          return { value: undefined, done: true };
+        },
       };
       return iterator;
     };
@@ -1308,6 +1367,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // bounded viewport prefix and viewer-driven continuations. The 532 transport
     // interleaves every reply in 16 KiB frames; atomic here never means one wire write.
     const chunk = (visits = 4096, minimum = 256) => {
+      continuation?.reprioritize?.();
       const atomic = !progressive, limit = atomic ? 8 * 1024 * 1024 : 128 * 1024;
       const out = [], end = performance.now() + 8, viewport = deferral && !deferral.walked; let bytes = budget.bytes;
       for (let i = 0; continuation && i < (atomic ? 40000 : visits); i++) {
@@ -2734,16 +2794,22 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Changes when the page loads something (an image may complete without a new entry).
     const loadedCount = () => { let complete = 0; for (const img of resourceImages()) if (img.complete) complete++; return timed.size + resourceEntries().length + complete; };
     // MP-10 wheel bytes: images (by element) near the viewport, with their CSS
-    // size; element images elsewhere wait until the view comes near them.
+    // size, ordered on-screen first then by distance to the viewport; element
+    // images elsewhere wait until the view comes near them.
     const nearImages = margin => {
-      const near = [], all = [];
+      const near = new Map(), all = [];
       for (const [id, key] of resOf) {
         const node = nodes.get(id); if (!node?.isConnected) continue;
         if (!cssKeys.has(key)) all.push(key);
         const r = node.getBoundingClientRect(), view = node.ownerDocument.defaultView ?? window;
-        if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin) near.push([key, Math.ceil(r.width), Math.ceil(r.height)]);
+        if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin) {
+          const visible = r.bottom > 0 && r.top < view.innerHeight && r.right > 0 && r.left < view.innerWidth;
+          const dist = visible ? -1 : (r.bottom <= 0 ? -r.bottom : r.top >= view.innerHeight ? r.top - view.innerHeight : 0) + (r.right <= 0 ? -r.right : r.left >= view.innerWidth ? r.left - view.innerWidth : 0);
+          const prev = near.get(key);
+          if (!prev || dist < prev[3]) near.set(key, [key, Math.ceil(r.width), Math.ceil(r.height), dist]);
+        }
       }
-      return { near, all };
+      return { near: [...near.values()].sort((a, b) => a[3] - b[3]).map(([key, width, height]) => [key, width, height]), all };
     };
     // Protocol 501: an external sprite file as the viewer may use it: its SVG shapes, paint servers and styles
     // rebuilt element by element (no scripts, foreign content, images, links or animation; url() only to

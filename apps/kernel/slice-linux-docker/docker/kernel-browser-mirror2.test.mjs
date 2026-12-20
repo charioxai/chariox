@@ -5075,3 +5075,33 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('MP-08/MP-10: materializeWorld orders on-screen nearImages ahead of off-screen buffer images while keeping fonts first', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const host = {
+    browser: { responseBodies: { read: async (_w, url) => Buffer.from(url.endsWith('.woff2') ? 'wOF2' + 'x'.repeat(48) : '\x89PNG\r\n\x1a\n' + 'y'.repeat(120), 'latin1') } },
+    tabs: new Map([['t1', { tab_id: 't1', target_id: 'T1', document_id: 'D1' }]]),
+  };
+  const service = new MirrorService(host);
+  const stream = {
+    wire: 2, tab_id: 't1', document_id: 'D1', issued: 2, loadedCount: 1, movedAt: 0, pageScroll: '[0,2400]', scrollEpoch: 1, nearStamp: null,
+    resources: new Map([
+      ['r1', { key: 'r1', url: 'https://example.test/above1.png', kind: 'image', state: 'new', tries: 0, sent: false }],
+      ['r2', { key: 'r2', url: 'https://example.test/above2.png', kind: 'image', state: 'new', tries: 0, sent: false }],
+      ['r3', { key: 'r3', url: 'https://example.test/onscreen.png', kind: 'image', state: 'new', tries: 0, sent: false }],
+      ['r4', { key: 'r4', url: 'https://example.test/face.woff2', kind: 'font', state: 'new', tries: 0, sent: false }],
+    ]),
+  };
+  const world = { ref: 'obs', frame: { id: 'T1', loaderId: 'D1' } };
+  // nearImages returns on-screen r3 first, then off-screen buffer r2, r1.
+  service.v2.evaluate = async (_w, expr) => expr.includes('.nearImages(')
+    ? { near: [['r3', 200, 150], ['r2', 200, 150], ['r1', 200, 150]], all: ['r1', 'r2', 'r3'] }
+    : [];
+  try {
+    const out = await service.v2.materializeWorld(world, [...stream.resources.values()], 0, 1024 * 1024, stream);
+    assert.deepEqual(out.map(r => r.key), ['r4', 'r3', 'r2', 'r1'], 'fonts stay first, followed by on-screen nearImages rank ahead of earlier-registered off-screen buffer images');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});

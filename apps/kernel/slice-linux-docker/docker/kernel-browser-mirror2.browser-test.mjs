@@ -4359,3 +4359,33 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10 protocol 629: scrolling ahead during viewport-first continuation prioritizes visible deferred sections and on-screen nearImages', () => mirrored(
+  `<style>*{margin:0;box-sizing:border-box}section{height:500px;overflow:hidden}.grid{height:480px}.card{height:460px}</style>${Array.from({ length: 40 }, (_, i) => `<section id="s${i}"><div class="grid"><article class="card"><h3>Section ${i} Heading</h3>${'<p>Filler paragraph text for deferred chunking.</p>'.repeat(16)}</article></div></section>`).join('')}`,
+  async ({ subscribe, evaluate }) => {
+    const viewer = await subscribe({ viewport_first: true });
+    const first = await viewer.next();
+    assert.equal(first.reset, true);
+    assert.equal(first.snapshot_viewport_complete, true);
+    assert.equal(first.snapshot_complete, false);
+    const hasText = (pkt, needle) => (pkt.ops ?? []).some(op => op.op === 'children' && (op.nodes ?? []).some(row => typeof row[3] === 'string' && row[3].includes(needle)));
+
+    // Scroll straight to Section 35 (y = 17500) while continuation is still in flight.
+    await evaluate('window.scrollTo(0, 17500); true');
+    // Skip any pre-scroll continuation packet or scroll-only echo packet (scroll echoes go alone for one credit before continuation resumes);
+    // the very first continuation packet with `children` ops at/after scroll y >= 17000 must deliver Section 35 immediately.
+    const hasChildren = pkt => (pkt.ops ?? []).some(op => op.op === 'children');
+    let pkt1 = await viewer.next(1000), sawScroll = (pkt1.scroll?.[1] ?? 0) >= 17000, guard0 = 0;
+    while ((!sawScroll || !hasChildren(pkt1)) && !pkt1.snapshot_complete && guard0++ < 10) {
+      pkt1 = await viewer.next(1000);
+      if ((pkt1.scroll?.[1] ?? 0) >= 17000) sawScroll = true;
+    }
+    assert.equal(sawScroll, true, 'scroll packet must arrive before snapshot completes');
+    assert.equal(hasText(pkt1, 'Section 35 Heading'), true, 'scrolled-to nested Section 35 content must arrive in the very first post-scroll continuation packet instead of waiting on off-screen sections or breadth-first re-deferral');
+
+    let p = pkt1, guard = 0;
+    while (!p.snapshot_complete && guard++ < 50) p = await viewer.next(500);
+    assert.equal(p.snapshot_complete, true, 'all remaining deferred sections still complete cleanly');
+  },
+  {},
+));
