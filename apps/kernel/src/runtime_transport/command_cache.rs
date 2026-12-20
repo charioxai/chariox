@@ -1203,9 +1203,10 @@ fn should_persist_completed_result(fingerprint: &CommandFingerprint) -> bool {
         "kernel_browser"
             | "vault.owner"
             | "notes"
-            // A reply to a contacts or messages change holds personal data; the durable store is
-            // the only place on disk for it.
+            // A reply to a contacts, location or messages request holds personal data;
+            // contacts and messages keep their own durable stores, and location stays in memory only.
             | "device.contacts"
+            | "device.location"
             | "messages"
             | "credential_enrollment.interaction.request"
             | "interaction.respond"

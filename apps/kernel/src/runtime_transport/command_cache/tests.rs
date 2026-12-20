@@ -1235,3 +1235,30 @@ async fn a_retried_command_id_is_answered_in_full_once_per_ten_seconds() {
     tokio::time::sleep(std::time::Duration::from_secs(7)).await;
     assert!(cache.may_answer_retry("l2-exec-1"));
 }
+
+#[test]
+fn location_current_is_cached_in_memory_only_and_never_persisted() {
+    let device = |command: serde_json::Value| -> LocalDaemonRequest {
+        serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap()
+    };
+    for read in [
+        serde_json::json!({"op": "location", "action": "status"}),
+        serde_json::json!({"op": "location", "action": "summary"}),
+        serde_json::json!({"op": "location", "action": "track", "offset": 0}),
+    ] {
+        assert!(!request_is_cacheable(&device(read)));
+    }
+    for non_read in [
+        serde_json::json!({"op": "location", "action": "current"}),
+        serde_json::json!({"op": "location", "action": "set_enabled", "enabled": true}),
+        serde_json::json!({"op": "location", "action": "set_agents", "allowed": true}),
+        serde_json::json!({"op": "location", "action": "start", "interval_s": 5}),
+        serde_json::json!({"op": "location", "action": "stop"}),
+    ] {
+        let request = device(non_read);
+        assert!(request_is_cacheable(&request));
+        let fingerprint = CommandResultCache::fingerprint_for_test(&request);
+        assert_eq!(fingerprint.command_type, "device.location");
+        assert!(!should_persist_completed_result(&fingerprint));
+    }
+}

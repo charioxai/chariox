@@ -144,7 +144,14 @@ impl GatewayLedger {
                 if let Ok(response) = &mut result {
                     super::write_receipt::compact(response);
                 }
-                let mut stored = stored_of(&result);
+                // Coordinates stay in memory only: answer the live caller in full, but never
+                // write coordinate-bearing Location replies into the durable gateway ledger.
+                let mut stored = match &result {
+                    Ok(response) if has_location_points(response) => {
+                        stored_of(&Ok(completed_without_details(response)))
+                    }
+                    _ => stored_of(&result),
+                };
                 // The result data may exceed the journal's bound even after removing Room
                 // state. Keep the outcome in the receipt, so losing details never turns a
                 // successful write into an apparent failure.
@@ -190,6 +197,17 @@ fn stored_of(result: &Result<Value, Failure>) -> Value {
             "code": failure.code, "message": failure.message, "retryable": failure.retryable,
         }}),
     }
+}
+
+fn has_location_points(response: &Value) -> bool {
+    response
+        .pointer("/Device/result/op")
+        .and_then(Value::as_str)
+        == Some("location")
+        && response
+            .pointer("/Device/result/location/points")
+            .and_then(Value::as_array)
+            .is_some_and(|points| !points.is_empty())
 }
 
 fn completed_without_details(response: &Value) -> Value {
@@ -766,6 +784,50 @@ mod tests {
             .await;
         assert!(matches!(replay, Settled::Done(Ok(value)) if value == expected));
         assert_eq!(runs.load(Ordering::SeqCst), 2, "each id ran exactly once");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn location_current_gateway_receipt_never_persists_coordinates() {
+        let path = journal();
+        let current: LocalDaemonRequest = serde_json::from_value(json!({
+            "Device": {"command": {"op": "location", "action": "current"}}
+        }))
+        .unwrap();
+        let reply = json!({
+            "Device": {"result": {"op": "location", "location": {
+                "allow_agents": true,
+                "enabled": true,
+                "in_use": false,
+                "tracking": false,
+                "actor": null,
+                "interval_s": null,
+                "issue": null,
+                "points": [{
+                    "latitude_e7": 10000000,
+                    "longitude_e7": -20000000,
+                    "accuracy_m": 4,
+                    "accuracy_estimated": true,
+                    "time_ms": 1700000000000u64,
+                    "source": "gps"
+                }],
+                "track": null
+            }}}
+        });
+        let ledger = GatewayLedger::open(path.clone());
+        let live = ledger
+            .run("loc-gw-1", fingerprint(&current), async {
+                Ok(reply.clone())
+            })
+            .await;
+        assert!(matches!(live, Settled::Done(Ok(value)) if value == reply));
+        let persisted = std::fs::read_to_string(&path).unwrap_or_default();
+        for needle in ["10000000", "-20000000", "latitude_e7", "longitude_e7"] {
+            assert!(
+                !persisted.contains(needle),
+                "gateway ledger leaked {needle} in {persisted}"
+            );
+        }
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
