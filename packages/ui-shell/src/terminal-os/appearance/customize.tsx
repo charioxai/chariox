@@ -96,14 +96,14 @@ export function CustomizePage({ look, node, onNode, Chooser, phone = false, Phon
     value?.focus()
     setPicked(null)
   }, [picked, node])
+  useHeadStyle("appearance-page", appearanceStyles)
+  useHeadStyle("appearance-customize", customizeStyles)
   const painted = useMemo(() => record ? paintedTheme(record) : null, [record])
   const changed = useMemo(() => record ? changedIn(record, shownNode) : [], [record, shownNode])
   if (!record || !painted) return null
   const isBuiltIn = isBuiltInTheme(painted.id)
   const resetNode = () => resetTokens(look, record, shownNode.id === "everything" ? Object.keys(overridesOf(record)) : changed, shownNode.id === "everything" ? "Reset everything" : `Reset ${shownNode.label}`)
   const pick = (token: Token) => { setPicking(false); onNode(nodeOf(token)); setPicked(token.name) }
-  useHeadStyle("appearance-page", appearanceStyles)
-  useHeadStyle("appearance-customize", customizeStyles)
   return (
     <div ref={page} className="settings-window workflow-settings appearance-page customize-page" data-customize-page>
       {phone ? <span hidden data-phone-service-subtitle>{shownNode.label}</span> : null}

@@ -104,10 +104,10 @@ export function RoomContentsFlyout({ navigator, kernel, entry, anchor, openRoom,
     keepOpen()
     setDeletingAgent(agent)
   }
+  useHeadStyle("project-flyout", projectFlyoutStyles)
   if (deletingAgent) {
     return <ConfirmAgentSummaryDelete navigator={navigator} agent={deletingAgent} host={host} onClose={close} />
   }
-  useHeadStyle("project-flyout", projectFlyoutStyles)
   return createPortal(<>
     <div ref={layer} className="sidebar-session-flyout" data-room={entry.room.id} onPointerEnter={keepOpen} onPointerLeave={scheduleClose} onFocus={keepOpen} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) scheduleClose() }}>
       <section ref={primary} className="session-flyout-panel session-flyout-primary session-flyout-positioned" aria-label={`${entry.room.title} details`} onKeyDown={moveMenuFocus}>
