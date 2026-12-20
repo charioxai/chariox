@@ -31,8 +31,8 @@ async function bundleInputs(root, target) {
       await put(join(executables, 'lib/chariox/display-codecs', name), `CODEC-${name}\n`, 0o644);
   }
   const source = join(root, 'source-root');
-  for (const name of ['install-browser-dependencies.sh', 'install-root.sh', 'install-user.sh', 'start-kernel.sh']) await put(join(source, 'deploy/local-linux', name), '#!/bin/sh\n', 0o755);
-  for (const name of ['chariox-kernel.service', 'chariox-app-bwrap.apparmor']) await put(join(source, 'deploy/local-linux', name), name);
+  for (const name of ['install-browser-dependencies.sh', 'install-root.sh', 'install-user.sh', 'start-kernel.sh', 'provision-docker-admission-locks.py']) await put(join(source, 'deploy/local-linux', name), '#!/bin/sh\n', 0o755);
+  for (const name of ['chariox-kernel.service', 'chariox-app-bwrap.apparmor', 'kernel-browser-chromium.lock.json', 'chariox-docker-admission-locks.service']) await put(join(source, 'deploy/local-linux', name), name);
   await mkdir(join(source, 'deploy/release-bundle'), { recursive: true });
   await copyFile(join(repository, 'deploy/release-bundle/install.sh'), join(source, 'deploy/release-bundle/install.sh'));
   await put(join(source, 'LICENSE'), 'license');
@@ -385,4 +385,119 @@ test('a Linux arm64 bundle is assembled, signed and verified with its display co
   const check = spawnSync(join(options.output, 'install.sh'), ['--check', '--release-key', releasePublic], { encoding: 'utf8' });
   assert.equal(check.status, 0, check.stderr);
   assert.match(check.stdout, /signed by the release key/);
+});
+
+test('row 87: assembled Linux bundle ships every deploy/local-linux file and passes staged install-root --dry-run and throwaway install-user checks', { skip: !opensslEd25519 && 'needs Linux with OpenSSL 3' }, async context => {
+  const { root, options, releaseKeyPath, releasePublic } = await fixture(context);
+  // Refuse assembly if a file install-root.sh depends on is missing from deploy/local-linux.
+  const missingLock = join(options.sourceRoot, 'deploy/local-linux/kernel-browser-chromium.lock.json');
+  await rm(missingLock);
+  await assert.rejects(assemble(options), /deploy\/local-linux\/kernel-browser-chromium\.lock\.json/);
+
+  // Replace the stub deploy/local-linux with the real repository directory so the assembled bundle
+  // runs the exact shipped scripts and auxiliary files.
+  const localDest = join(options.sourceRoot, 'deploy/local-linux');
+  await rm(localDest, { recursive: true, force: true });
+  await mkdir(localDest, { recursive: true });
+  const realLocal = join(repository, 'deploy/local-linux');
+  const { readdir, stat } = await import('node:fs/promises');
+  const expectedLocalFiles = (await readdir(realLocal)).sort();
+  for (const entry of expectedLocalFiles) {
+    const src = join(realLocal, entry);
+    const dst = join(localDest, entry);
+    await copyFile(src, dst);
+    await chmod(dst, (await stat(src)).mode & 0o777);
+  }
+
+  await assemble(options);
+  await signBundle(options.output, releaseKeyPath);
+  await verifyBundle(options.output, releasePublic);
+  const manifest = JSON.parse(await readFile(join(options.output, 'manifest.json'), 'utf8'));
+  for (const entry of expectedLocalFiles) {
+    assert.ok(
+      manifest.files.some(file => file.path === `deploy/local-linux/${entry}`),
+      `assembled bundle manifest must include deploy/local-linux/${entry}`,
+    );
+  }
+  const checked = spawnSync(join(options.output, 'install.sh'), ['--check', '--release-key', releasePublic], { encoding: 'utf8' });
+  assert.equal(checked.status, 0, checked.stderr);
+
+  // 1. Run assembled bundle's install-root.sh --dry-run against a staged fake root.
+  const stageRoot = join(root, 'staged-root');
+  const rootStubs = join(root, 'root-stubs');
+  for (const dir of [
+    rootStubs,
+    join(stageRoot, 'sys/module/apparmor/parameters'),
+    join(stageRoot, 'sys/kernel/security/apparmor'),
+    join(stageRoot, 'proc/sys/kernel'),
+    join(stageRoot, 'var/lib/systemd/linger'),
+  ]) {
+    await mkdir(dir, { recursive: true });
+  }
+  await writeFile(join(stageRoot, 'sys/module/apparmor/parameters/enabled'), 'Y\n');
+  await writeFile(join(stageRoot, 'proc/sys/kernel/apparmor_restrict_unprivileged_userns'), '1\n');
+  await writeFile(join(stageRoot, 'sys/kernel/security/apparmor/profiles'), '');
+  await put(join(rootStubs, 'id'), '#!/bin/sh\ncase "$*" in -u) echo 0 ;; "-u alice") echo 1000 ;; "-g alice") echo 1000 ;; *) exit 1 ;; esac\n', 0o755);
+  await put(join(rootStubs, 'getent'), '#!/bin/sh\necho "alice:x:1000:1000::/home/alice:/bin/bash"\n', 0o755);
+  await put(join(rootStubs, 'apparmor_parser'), '#!/bin/sh\nexit 0\n', 0o755);
+  await put(join(rootStubs, 'loginctl'), '#!/bin/sh\nexit 0\n', 0o755);
+  const rootDryRun = spawnSync(
+    'bash',
+    [join(options.output, 'deploy/local-linux/install-root.sh'), 'install', '--user', 'alice', '--dry-run'],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${rootStubs}:${process.env.PATH}`,
+        CHARIOX_LOCAL_INSTALL_ROOT: stageRoot,
+        CHARIOX_LOCAL_INSTALL_ARCH: 'x86_64',
+      },
+    },
+  );
+  assert.equal(rootDryRun.status, 0, `${rootDryRun.stdout}\n${rootDryRun.stderr}`);
+  const rootDryRunOut = `${rootDryRun.stdout}\n${rootDryRun.stderr}`;
+  assert.match(rootDryRunOut, /would install the pinned kernel Chromium/);
+  assert.match(rootDryRunOut, /would provision host-wide Docker admission locks/);
+  assert.match(rootDryRunOut, /would enable lingering for alice/);
+  assert.match(rootDryRunOut, /done: alice can run install-user\.sh without root/);
+
+  // 2. Run assembled bundle's install-user.sh in a throwaway non-root user home.
+  const userHome = join(root, 'user-home');
+  const userStubs = join(root, 'user-stubs');
+  const userRunDir = join(root, 'user-run');
+  for (const dir of [userHome, userStubs, userRunDir]) await mkdir(dir, { recursive: true });
+  const stubUid = process.getuid() || 1000;
+  await put(join(userStubs, 'id'), `#!/bin/sh\ncase "$1" in -u) echo ${stubUid} ;; -un) echo alice ;; esac\n`, 0o755);
+  await put(join(userStubs, 'python3'), '#!/bin/sh\nexit 0\n', 0o755);
+  await put(join(userStubs, 'node'), '#!/bin/sh\ncase "$1" in --version|-v) echo v24.11.0 ;; esac\n', 0o755);
+  await put(join(userStubs, 'systemctl'), `#!/bin/sh
+case "$*" in
+  *is-active*|*is-enabled*) [ -e "${root}/service-active" ] ;;
+  *"start chariox-kernel.service"*|*"restart chariox-kernel.service"*) touch "${root}/service-active" ;;
+  *"show --property MainPID"*) echo 0 ;;
+  *"show --property ActiveState"*) if [ -e "${root}/service-active" ]; then echo active; else echo inactive; fi ;;
+esac
+exit 0
+`, 0o755);
+  await put(join(userStubs, 'systemd-run'), '#!/bin/sh\nwhile [ "$#" -gt 0 ]; do case "$1" in -p|--property) shift 2 ;; -*) shift ;; *) break ;; esac; done\nexec env -i HOME="$HOME" PATH="$PATH" "$@"\n', 0o755);
+  const userInstall = spawnSync(
+    'bash',
+    [join(options.output, 'deploy/local-linux/install-user.sh'), 'install', '--kernel', join(options.output, 'bin/chariox-kernel')],
+    {
+      encoding: 'utf8',
+      env: {
+        PATH: `${userStubs}:${process.env.PATH}`,
+        HOME: userHome,
+        XDG_RUNTIME_DIR: userRunDir,
+      },
+    },
+  );
+  assert.equal(userInstall.status, 0, `${userInstall.stdout}\n${userInstall.stderr}`);
+  assert.equal((await stat(join(userHome, '.local/bin/chariox-kernel'))).mode & 0o777, 0o755);
+  assert.equal((await stat(join(userHome, '.local/bin/chariox'))).mode & 0o777, 0o755);
+  assert.equal((await stat(join(userHome, '.local/bin/chariox-app-wasm-worker'))).mode & 0o777, 0o555);
+  assert.equal((await stat(join(userHome, '.local/bin/chariox-app-node-worker'))).mode & 0o777, 0o555);
+  assert.equal((await stat(join(userHome, '.local/lib/chariox/start-kernel.sh'))).mode & 0o777, 0o755);
+  assert.ok(await stat(join(userHome, '.config/systemd/user/chariox-kernel.service')));
+  assert.ok(await stat(join(userHome, '.local/lib/chariox/display-codecs/libavcodec.so.61')));
 });
