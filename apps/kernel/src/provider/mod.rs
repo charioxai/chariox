@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 
 mod skill_ack;
 pub(crate) use skill_ack::completed_native_skill_tool;
