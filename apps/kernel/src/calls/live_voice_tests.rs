@@ -1445,6 +1445,7 @@ async fn live_voice_session_update_never_sends_agent_preamble_or_phone_number() 
     )
     .await;
     let binding = AgentBinding {
+        system_prompt_additions: None,
         owner_id: OWNER.into(),
         live_voice: phone.live_voice.clone(),
         session_id: "phone-room".into(),

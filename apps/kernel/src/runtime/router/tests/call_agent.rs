@@ -921,6 +921,7 @@ fn call_agent_is_ready_again_after_account_switch_or_expired_reset() {
         .unwrap();
 
     let claude_choice = |account_id: Option<String>| crate::calls::CallAgentChoice {
+        system_prompt_additions: None,
         provider: "claude-p".into(),
         model: "claude-haiku-5-5".into(),
         account_id,
@@ -1104,6 +1105,7 @@ fn call_agent_recovers_after_take_over_and_handles_subsequent_calls_cleanly() {
         .create_managed(&account_owner, "claude", "Spare")
         .unwrap();
     let claude_spare = crate::calls::CallAgentChoice {
+        system_prompt_additions: None,
         provider: "claude-p".into(),
         model: "claude-haiku-5-5".into(),
         account_id: Some(spare.profile_id),

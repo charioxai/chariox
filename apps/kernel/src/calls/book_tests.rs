@@ -588,6 +588,7 @@ async fn row_1370_place_for_agent_reserves_call_before_audio_bridge_so_reconcile
     service.watch_modem().await;
 
     let agent = AgentBinding {
+        system_prompt_additions: None,
         owner_id: "owner-1".into(),
         live_voice: Default::default(),
         session_id: "room-1".into(),
@@ -725,6 +726,7 @@ async fn row_1370_place_and_place_for_agent_adopt_existing_modem_call_when_recon
     // 2. Agent place_for_agent() racing reconcile() while dial() is still awaiting return.
     let (entered_rx, release_tx) = modem.arm();
     let agent = AgentBinding {
+        system_prompt_additions: None,
         owner_id: "owner-1".into(),
         live_voice: Default::default(),
         session_id: "room-1".into(),
@@ -783,6 +785,7 @@ async fn row_1370_place_for_agent_cleans_up_reserved_call_when_audio_bridge_fail
     );
     service.watch_modem().await;
     let agent = AgentBinding {
+        system_prompt_additions: None,
         owner_id: "owner-1".into(),
         live_voice: Default::default(),
         session_id: "room-1".into(),
@@ -905,6 +908,7 @@ async fn row_1370_adopted_call_on_bridge_failure_stays_reserved_through_hangup_a
     service.watch_modem().await;
 
     let agent = AgentBinding {
+        system_prompt_additions: None,
         owner_id: "owner-1".into(),
         live_voice: Default::default(),
         session_id: "room-1".into(),
