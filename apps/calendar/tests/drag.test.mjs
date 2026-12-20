@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
 import { readFileSync } from 'node:fs';
 import { createCalendar } from '../runtime/calendar.mjs';
-import { snap, dropTimes } from '../ui/drag.mjs';
+import { snap } from '../ui/drag.mjs';
 import { SANDBOX } from '../../../packages/app-view-host/document.mjs';
 import { SOURCE_PREFIX, SOURCE_SUFFIX } from '../../../packages/app-view-host/bundle.mjs';
 
@@ -12,25 +12,12 @@ const minute = 60000;
 const at = (h, m = 0, d = 2) => Date.UTC(2030, 0, d, h, m);
 
 test(
-  'drops snap to the quarter hour and keep the duration',
+  'times snap to the quarter hour of the wall clock',
   { skip: process.env.TZ !== 'UTC' && 'needs TZ=UTC' },
   () => {
     assert.equal(snap(at(10, 7)), at(10, 0));
     assert.equal(snap(at(10, 8)), at(10, 15));
-    const event = { startMs: at(10), endMs: at(11, 30) };
-    assert.deepEqual(dropTimes(event, { minutes: 50, days: 1, resize: false }), {
-      startMs: at(10, 45, 3),
-      endMs: at(12, 15, 3),
-    });
-    assert.deepEqual(dropTimes(event, { minutes: 22, days: 0, resize: true }), {
-      startMs: at(10),
-      endMs: at(11, 45),
-    });
-    // A resize never shrinks an event below one quarter hour.
-    assert.deepEqual(dropTimes(event, { minutes: -200, days: 0, resize: true }), {
-      startMs: at(10),
-      endMs: at(10, 15),
-    });
+    assert.equal(snap(at(10, 53)), at(11, 0));
   },
 );
 
@@ -61,7 +48,7 @@ const remote = {
   },
 };
 
-async function open(browser, app, calls, viewport, options = {}) {
+async function open(browser, app, calls, viewport, { now = at(9), ...options } = {}) {
   const html = readFileSync(stage + '/ui/index.html', 'utf8');
   const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
   const context = await browser.newContext({
@@ -71,7 +58,7 @@ async function open(browser, app, calls, viewport, options = {}) {
     ...options,
   });
   const page = await context.newPage();
-  await page.clock.setFixedTime(new Date(at(9)));
+  await page.clock.setFixedTime(new Date(now));
   page.setDefaultTimeout(2500);
   await page.exposeFunction('invoke', async (name, input) => {
     calls.push({ name, input });
@@ -339,4 +326,64 @@ test('a refresh from the change feed during a drag waits for the drop', { skip: 
   await page.locator('#undo:not([hidden])').waitFor();
   const [focus] = await events(app, 'Focus Block');
   assert.deepEqual([focus.startMs, focus.endMs], [at(11), at(12)]);
+});
+
+test("Week drags go through each day's own hours across a clock change", { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  // New York skips 02:00 on Sunday 2027-03-14; the other days of that Week keep their 02:00 row.
+  const now = Date.UTC(2027, 2, 10, 14);
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => now,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  const est = (h, m = 0) => Date.UTC(2027, 2, 14, h + 5, m);
+  const edt = (h, m = 0) => Date.UTC(2027, 2, 14, h + 4, m);
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Night Shift',
+    startMs: est(1),
+    endMs: est(1, 30),
+  });
+  const saved = async () => {
+    const { events } = await app.tools.calendar_events({ startMs: est(0), endMs: edt(12) });
+    const [shift] = events.filter((e) => e.title === 'Night Shift');
+    return [shift.startMs, shift.endMs];
+  };
+  const { context, page } = await open(
+    browser,
+    app,
+    [],
+    { width: 1280, height: 800 },
+    { now, timezoneId: 'America/New_York' },
+  );
+  t.after(() => context.close());
+  await page.click('[data-mode=week]');
+  await page.locator('#grid.week').waitFor();
+  const hour = (await page.locator('.axis > div').first().boundingBox()).height;
+
+  // Two rows down from 01:00 is the 03:00 row: the gap row for the missing 02:00 adds no hour.
+  await mouseDrag(page, row(page, 'Night Shift'), 0, 2 * hour);
+  await page.waitForFunction(() =>
+    document.querySelector('.slots .event small')?.textContent.includes('3:00'),
+  );
+  assert.deepEqual(await saved(), [edt(3), edt(3, 30)]);
+
+  // Back up across the gap, then stretch the end over it: 01:00-01:30 becomes 01:00-03:30.
+  await mouseDrag(page, row(page, 'Night Shift'), 0, -2 * hour);
+  await page.waitForFunction(() =>
+    document.querySelector('.slots .event small')?.textContent.includes('1:00'),
+  );
+  assert.deepEqual(await saved(), [est(1), est(1, 30)]);
+  await mouseDrag(page, row(page, 'Night Shift'), 0, 2 * hour, { handle: true });
+  await page.waitForFunction(() =>
+    document.querySelector('.slots .event small')?.textContent.includes('3:30'),
+  );
+  assert.deepEqual(await saved(), [est(1), edt(3, 30)]);
 });

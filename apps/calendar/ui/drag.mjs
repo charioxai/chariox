@@ -12,23 +12,6 @@ export function snap(ms) {
   return +date;
 }
 
-// Moving across days keeps the wall-clock time, also over a clock change.
-function shiftDays(ms, days) {
-  const date = new Date(ms);
-  date.setDate(date.getDate() + days);
-  return +date;
-}
-
-export function dropTimes({ startMs, endMs }, { minutes, days, resize }) {
-  if (resize)
-    return {
-      startMs,
-      endMs: Math.max(startMs + quarter * minute, snap(endMs + minutes * minute)),
-    };
-  const start = snap(shiftDays(startMs, days) + minutes * minute);
-  return { startMs: start, endMs: start + (endMs - startMs) };
-}
-
 // A refresh replaces the rows: one that arrives during a drag waits until the drop is saved, or the
 // pointer would be left holding a row that is gone.
 let held = 0;
@@ -51,7 +34,9 @@ function scroller(from) {
 }
 
 // A mouse drags at once; touch needs a long press first so a plain swipe still scrolls.
-export function dragEvents(hours, { label, commit }) {
+// `clocks[day]` maps that column's rows to times: Week rows are wall-clock hours shared by the days, so a day
+// without that hour (a clock change) has a row that names no time, and positions go through each day's own clock.
+export function dragEvents(hours, { label, commit, clocks }) {
   const columns = () => [...hours.querySelectorAll(':scope > .slots')];
   const minuteHeight = (slots) =>
     slots.getBoundingClientRect().height / (Number(hours.style.getPropertyValue('--hour-count')) * 60);
@@ -71,29 +56,36 @@ export function dragEvents(hours, { label, commit }) {
     row.classList.add('movable');
     const detail = row.querySelector('small');
     const text = detail?.textContent;
+    const top = clocks[dayIndex].rowMinuteOf(event.startMs);
+    const bottom = clocks[dayIndex].rowMinuteOf(event.endMs);
     let gesture = null;
 
     function update(e) {
-      const { y, view, scroll, resize, slots, perMinute } = gesture;
-      const top = view === document.scrollingElement ? 0 : view.getBoundingClientRect().top;
-      const bottom = top + view.clientHeight;
-      if (e.clientY < top + edge) view.scrollTop -= 8;
-      else if (e.clientY > bottom - edge) view.scrollTop += 8;
-      const minutes = Math.round((e.clientY - y + view.scrollTop - scroll) / perMinute);
-      const all = columns();
-      const target = resize
-        ? dayIndex
-        : Math.max(
-            0,
-            all.findLastIndex((column) => column.getBoundingClientRect().left <= e.clientX),
-          );
-      const days = target - dayIndex;
-      gesture.times = dropTimes(event, { minutes, days, resize });
+      const { from, view, resize, slots, perMinute } = gesture;
+      const viewTop = view === document.scrollingElement ? 0 : view.getBoundingClientRect().top;
+      if (e.clientY < viewTop + edge) view.scrollTop -= 8;
+      else if (e.clientY > viewTop + view.clientHeight - edge) view.scrollTop += 8;
+      const moved = (e.clientY - slots.getBoundingClientRect().top) / perMinute - from;
       if (resize) {
-        row.style.height = gesture.height + ((gesture.times.endMs - event.endMs) / minute) * perMinute + 'px';
+        const end = clocks[dayIndex].instantAt(bottom + moved);
+        if (end === null) return;
+        gesture.times = {
+          startMs: event.startMs,
+          endMs: Math.max(event.startMs + quarter * minute, snap(end)),
+        };
+        row.style.height = (clocks[dayIndex].rowMinuteOf(gesture.times.endMs) - top) * perMinute + 'px';
       } else {
+        const all = columns();
+        const target = Math.max(
+          0,
+          all.findLastIndex((column) => column.getBoundingClientRect().left <= e.clientX),
+        );
+        const start = clocks[target].instantAt(top + moved);
+        if (start === null) return;
+        const startMs = snap(start);
+        gesture.times = { startMs, endMs: startMs + (event.endMs - event.startMs) };
         const dx = all[target].getBoundingClientRect().left - slots.getBoundingClientRect().left;
-        const dy = ((gesture.times.startMs - shiftDays(event.startMs, days)) / minute) * perMinute;
+        const dy = ((clocks[target].rowMinuteOf(startMs) ?? top + moved) - top) * perMinute;
         row.style.transform = 'translate(' + dx + 'px, ' + dy + 'px)';
       }
       if (detail) detail.textContent = label(gesture.times);
@@ -116,19 +108,18 @@ export function dragEvents(hours, { label, commit }) {
     row.addEventListener('pointerdown', (e) => {
       if (gesture || (e.pointerType === 'mouse' && e.button !== 0)) return;
       const slots = row.closest('.slots');
-      const view = scroller(hours);
+      const perMinute = minuteHeight(slots);
       held += 1;
       gesture = {
         id: e.pointerId,
         touch: e.pointerType !== 'mouse',
         x: e.clientX,
         y: e.clientY,
-        view,
-        scroll: view.scrollTop,
+        from: (e.clientY - slots.getBoundingClientRect().top) / perMinute,
+        view: scroller(hours),
         resize: e.target === handle,
         slots,
-        perMinute: minuteHeight(slots),
-        height: row.getBoundingClientRect().height,
+        perMinute,
         styleHeight: row.style.height,
         armed: false,
         times: null,

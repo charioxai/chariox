@@ -91,6 +91,32 @@ function segments(keys, hours, start, end) {
   return spans;
 }
 
+// One column's rows as times: the row a time falls in, and the time a row position names. A row for an hour
+// this day does not have (a clock change elsewhere in the week) names no time.
+function clockOf(keys, plan) {
+  const rows = keys.flatMap((key, index) => {
+    const hour = plan.get(key);
+    if (!hour) return [];
+    const from = +hour.date;
+    return [{ index, hour, from, to: from + (hour.end - hour.start) * minute }];
+  });
+  const at = ({ index, hour, from }, ms) => index * 60 + hour.date.getMinutes() + (ms - from) / minute;
+  return {
+    instantAt(position) {
+      if (position >= keys.length * 60) return rows.at(-1).to;
+      const index = Math.max(0, Math.floor(position / 60));
+      const row = rows.find((row) => row.index === index);
+      if (!row) return null;
+      const into = position - index * 60 - row.hour.date.getMinutes();
+      return Math.min(Math.max(row.from + into * minute, row.from), row.to);
+    },
+    rowMinuteOf(ms) {
+      const row = rows.find(({ from, to }) => ms >= from && ms < to) ?? rows.find(({ to }) => ms === to);
+      return row ? at(row, ms) : null;
+    },
+  };
+}
+
 const zoneLabel = new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' });
 function zone(date) {
   return zoneLabel.formatToParts(date).find((part) => part.type === 'timeZoneName').value;
@@ -127,7 +153,8 @@ export function timeline(grid, days, { element, dateLabel, eventRow, add, now = 
       allDay.append(row);
     }
   }
-  const attach = drag && dragEvents(hours, drag);
+  const attach =
+    drag && dragEvents(hours, { ...drag, clocks: columns.map((column) => clockOf(keys, column.hours)) });
   for (const [index, { date, entries, hours: plan }] of columns.entries()) {
     const slots = element('div', '', 'slots');
     const dayLabel = dateLabel(date);
