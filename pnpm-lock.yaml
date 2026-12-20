@@ -234,6 +234,21 @@ importers:
         specifier: 4.5.0
         version: 4.5.0
 
+  packages/ui-web-platform:
+    dependencies:
+      '@chariox/kernel-client':
+        specifier: workspace:*
+        version: link:../kernel-client
+      '@chariox/kernel-transport':
+        specifier: workspace:*
+        version: link:../kernel-transport
+      '@chariox/terminal-domain':
+        specifier: workspace:*
+        version: link:../terminal-domain
+      '@chariox/terminal-os-model':
+        specifier: workspace:*
+        version: link:../terminal-os-model
+
 packages:
 
   '@ampproject/remapping@2.3.0':
