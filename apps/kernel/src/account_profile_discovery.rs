@@ -10,6 +10,9 @@ use super::*;
 use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
 
+// Incremental reads still notice newly installed providers on long-lived clients.
+const DISCOVERY_RECHECK: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// The first retry of a location without a usable login; each failure doubles it.
 const PROBE_BACKOFF_BASE_MS: u64 = 60 * 1000;
 const PROBE_BACKOFF_MAX_MS: u64 = 30 * 60 * 1000;
@@ -74,6 +77,7 @@ pub(super) struct AuthChanges {
     digest: Mutex<u64>,
     changed: tokio::sync::Notify,
     discovery_requested: tokio::sync::Notify,
+    last_discovery_request: Mutex<Option<std::time::Instant>>,
 }
 
 impl AuthChanges {
@@ -83,6 +87,7 @@ impl AuthChanges {
             digest: Mutex::new(auth_digest(document)),
             changed: tokio::sync::Notify::new(),
             discovery_requested: tokio::sync::Notify::new(),
+            last_discovery_request: Mutex::new(None),
         }
     }
 
@@ -146,7 +151,16 @@ impl ProviderAccountProfileRegistry {
     }
 
     /// Ask the kernel to look for provider logins again; the kernel decides when.
-    pub(crate) fn request_discovery(&self) {
+    pub(crate) fn request_discovery(&self, cold_open: bool) {
+        let mut last = self
+            .auth_changes
+            .last_discovery_request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !cold_open && last.is_some_and(|at| at.elapsed() < DISCOVERY_RECHECK) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
         self.auth_changes.discovery_requested.notify_one();
     }
 
@@ -195,5 +209,33 @@ impl ProviderAccountProfileRegistry {
             .retain(|seen| *seen != location);
         self.probe_backoff.record_failure(location, now_ms);
         self.persist_locked(&document)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn row1435_incremental_discovery_resumes_after_backoff() {
+        let temp = crate::test_support::TestTempDir::new("discovery-recheck");
+        let registry =
+            ProviderAccountProfileRegistry::open(temp.path().join("profiles.json")).unwrap();
+        registry.request_discovery(true);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            registry.wait_for_discovery_request(),
+        )
+        .await
+        .expect("cold open triggers discovery");
+        *registry.auth_changes.last_discovery_request.lock().unwrap() =
+            Some(std::time::Instant::now() - DISCOVERY_RECHECK);
+        registry.request_discovery(false);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            registry.wait_for_discovery_request(),
+        )
+        .await
+        .expect("incremental reader must eventually rediscover providers");
     }
 }

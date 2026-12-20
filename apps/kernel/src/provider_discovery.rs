@@ -188,15 +188,12 @@ fn provider_installed(provider: &str) -> bool {
     }
 }
 
-/// A login is rechecked at most once a minute, so asking again on every client
-/// open stays cheap while an account switched in the provider's own CLI shows up
-/// within a minute of the next open. Codex is never rechecked on its own: its
-/// server keeps the login it saw at its start and only an explicit refresh
-/// reloads it. A profile rejected as `Error` is rechecked the same way: the
-/// default login owns an account's identity while it is signed in as that
-/// account, so a linked profile it displaced is valid again once the default
-/// switches back.
+/// A non-authenticated login is rechecked at most once a minute so a user who
+/// just signed in through the provider CLI is picked up promptly. Already-valid
+/// logins use a 10-minute cadence so repeated room-list opens do not spawn
+/// provider CLI auth checks every minute on idle devices.
 const LOGIN_RECHECK_MS: u64 = 60 * 1000;
+const AUTHENTICATED_LOGIN_RECHECK_MS: u64 = 10 * 60 * 1000;
 
 /// Only profiles on the machine's own provider login are checked here; a profile
 /// Chariox created needs its own sign-in.
@@ -206,9 +203,14 @@ fn needs_validation(profile: &ProviderAccountProfile, now_ms: u64) -> bool {
     }
     match profile.auth_state {
         ProviderAccountAuthState::Unknown => true,
+        ProviderAccountAuthState::Authenticated => {
+            profile.provider != "codex"
+                && profile.last_validated_at_ms.is_none_or(|checked| {
+                    now_ms.saturating_sub(checked) >= AUTHENTICATED_LOGIN_RECHECK_MS
+                })
+        }
         ProviderAccountAuthState::NotConfigured
         | ProviderAccountAuthState::Expired
-        | ProviderAccountAuthState::Authenticated
         | ProviderAccountAuthState::Error => {
             profile.provider != "codex"
                 && profile

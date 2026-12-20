@@ -670,6 +670,20 @@ impl ProviderCatalogProjectionStore {
         self.cached_scoped("")
     }
 
+    /// Warming an unchanged provisional copy twice buys nothing. Ordinary
+    /// reads still revalidate provisional copies and enforce their own TTL.
+    pub(crate) fn warmed_at(&self, cache_key: &str, executable_revision: &str) -> Option<Instant> {
+        self.catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cache_key)
+            .filter(|entry| {
+                entry.generation == self.invalidation_generation()
+                    && entry.executable_revision.as_deref() == Some(executable_revision)
+            })
+            .map(|entry| entry.cached_at)
+    }
+
     pub(crate) fn cached_scoped(&self, cache_key: &str) -> Option<OpenCodeProviderCatalog> {
         self.catalogs
             .lock()

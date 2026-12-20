@@ -357,3 +357,107 @@ fn wait_until(mut done: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn row1435_failed_and_known_catalog_snapshots_do_not_request_discovery_or_redundant_warmup() {
+    crate::test_support::isolated_env_test!();
+    let _machine = Machine::new("row1435-catalog-snapshots");
+    let harness = LocalRouterTestHarness::new();
+
+    // First discovery pass warms the default catalog cache.
+    harness.run_provider_discovery_pass();
+    assert!(harness.warmed_default_catalog().is_some());
+
+    // A second discovery pass with no auth revision change or adopted profiles must
+    // skip redundant background catalog warm-up.
+    let projection = harness.with_app(|app| app.provider_catalog_projection_store());
+    let key = crate::runtime::provider_catalog_control::provider_catalog_cache_key(
+        OWNER,
+        &Default::default(),
+    );
+    let revision = crate::provider::provider_catalog_executables_revision(None);
+    let first = projection
+        .warmed_at(&key, &revision)
+        .expect("first warm-up");
+    harness.run_provider_discovery_pass();
+    assert_eq!(projection.warmed_at(&key, &revision), Some(first));
+    assert!(projection.warmed_at(&key, "changed executable").is_none());
+    harness.with_app_mut(|app| app.invalidate_provider_catalog_cache());
+    assert!(projection.warmed_at(&key, &revision).is_none());
+    harness.run_provider_discovery_pass();
+    assert!(projection.warmed_at(&key, &revision).unwrap() > first);
+
+    // A failing GetClientCatalogSnapshot (unknown account profile) must not request discovery.
+    let registry = harness
+        .runtime_state()
+        .provider_account_profile_registry()
+        .clone();
+    let mut scope = crate::local::GetProviderCatalogRequest {
+        provider: Some("claude".into()),
+        ..Default::default()
+    };
+    scope
+        .account_profiles
+        .insert("claude".into(), "copy-nonexistent-profile".into());
+    let err = harness.dispatch(LocalDaemonRequest::GetClientCatalogSnapshot(
+        crate::local::GetClientCatalogSnapshotRequest { scope, known: None },
+    ));
+    assert!(err.is_err(), "unknown account profile must fail");
+    let failed_triggered = harness.block_on_test_task(async {
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            registry.wait_for_discovery_request(),
+        )
+        .await
+        .is_ok()
+    });
+    assert!(
+        !failed_triggered,
+        "failed catalog snapshot must not request provider discovery"
+    );
+
+    // A valid cold open (known: None) requests discovery once; a subsequent incremental
+    // snapshot with known revisions must not request discovery again.
+    let cold = match harness
+        .dispatch(LocalDaemonRequest::GetClientCatalogSnapshot(
+            crate::local::GetClientCatalogSnapshotRequest {
+                scope: Default::default(),
+                known: None,
+            },
+        ))
+        .unwrap()
+    {
+        LocalDaemonResponse::ClientCatalogSnapshot { snapshot } => snapshot,
+        other => panic!("unexpected {other:?}"),
+    };
+    let drained = harness.block_on_test_task(async {
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            registry.wait_for_discovery_request(),
+        )
+        .await
+        .is_ok()
+    });
+    assert!(drained, "cold open must request discovery once");
+
+    let _ = harness
+        .dispatch(LocalDaemonRequest::GetClientCatalogSnapshot(
+            crate::local::GetClientCatalogSnapshotRequest {
+                scope: Default::default(),
+                known: Some(cold.revisions),
+            },
+        ))
+        .unwrap();
+    let incremental_triggered = harness.block_on_test_task(async {
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            registry.wait_for_discovery_request(),
+        )
+        .await
+        .is_ok()
+    });
+    assert!(
+        !incremental_triggered,
+        "incremental catalog snapshot with known revisions must not trigger provider discovery"
+    );
+}

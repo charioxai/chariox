@@ -10,6 +10,7 @@ use crate::local::{
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
@@ -200,8 +201,66 @@ enum Bus {
     Session,
 }
 
+/// Shared D-Bus connections for one `DeviceServices` instance so repeated reads
+/// and concurrent panel watchers do not open and SASL-authenticate a fresh
+/// system/session socket on every request or panel.
+#[derive(Default)]
+struct BusPool {
+    system_rpc: tokio::sync::Mutex<Option<Connection>>,
+    session_rpc: tokio::sync::Mutex<Option<Connection>>,
+    system_watch: tokio::sync::Mutex<Weak<Connection>>,
+    session_watch: tokio::sync::Mutex<Weak<Connection>>,
+}
+
+impl BusPool {
+    async fn connect_rpc(
+        &self,
+        environment: &DeviceEnvironment,
+        bus: Bus,
+        call: Duration,
+    ) -> Result<Connection, String> {
+        // Non-default timeouts (e.g. Bluetooth pairing/connect) stay isolated so
+        // they never replace or stall the standard-timeout shared RPC connection.
+        if call != environment.waits.call {
+            return environment.connect(bus, call).await;
+        }
+        let slot = match bus {
+            Bus::System => &self.system_rpc,
+            Bus::Session => &self.session_rpc,
+        };
+        let mut guard = slot.lock().await;
+        if let Some(existing) = guard.as_ref().filter(|conn| !conn.is_closed()) {
+            return Ok(existing.clone());
+        }
+        let connection = environment.connect(bus, call).await?;
+        *guard = Some(connection.clone());
+        Ok(connection)
+    }
+
+    /// Weakly-shared connection for signal watchers: concurrent panel/event
+    /// followers share one socket per bus, and dropping the last watcher closes it.
+    async fn connect_watch(
+        &self,
+        environment: &DeviceEnvironment,
+        bus: Bus,
+    ) -> Result<Arc<Connection>, String> {
+        let slot = match bus {
+            Bus::System => &self.system_watch,
+            Bus::Session => &self.session_watch,
+        };
+        let mut guard = slot.lock().await;
+        if let Some(existing) = guard.upgrade().filter(|conn| !conn.is_closed()) {
+            return Ok(existing);
+        }
+        let connection = Arc::new(environment.connect(bus, environment.waits.call).await?);
+        *guard = Arc::downgrade(&connection);
+        Ok(connection)
+    }
+}
+
 pub struct DeviceServices {
     environment: DeviceEnvironment,
+    buses: Arc<BusPool>,
     bluetooth_scan: bluetooth::Scan,
     contacts_undo: contacts::ImportUndoStore,
     lock: lock::LockController,
@@ -239,6 +298,7 @@ impl DeviceServices {
             lock,
             camera,
             environment,
+            buses: Arc::new(BusPool::default()),
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
@@ -260,6 +320,7 @@ impl DeviceServices {
             lock,
             camera,
             environment,
+            buses: Arc::new(BusPool::default()),
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
@@ -284,6 +345,7 @@ impl DeviceServices {
             lock,
             camera,
             environment,
+            buses: Arc::new(BusPool::default()),
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
@@ -390,7 +452,7 @@ impl DeviceServices {
     pub(crate) async fn watch_lock_state(&self) {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
         let tell = Tell::from_sender(tx);
-        let watch = lock::linux::watch_shell_lock(&self.environment, &self.lock, tell);
+        let watch = lock::linux::watch_shell_lock(&self.environment, &self.buses, &self.lock, tell);
         let forward = async {
             while rx.recv().await.is_some() {
                 self.panels.tell(Followed::Area(DeviceArea::Lock));
@@ -463,10 +525,11 @@ impl DeviceServices {
     /// Nothing of an area is followed while nobody watches it.
     pub(crate) fn follow(&self, followed: Followed) -> PanelWatch {
         let environment = self.environment.clone();
+        let buses = Arc::clone(&self.buses);
         let lock = self.lock.clone();
         let camera = self.camera.clone();
         self.panels.follow(followed, move |tell| async move {
-            follow_source(&environment, &lock, &camera, followed, &tell).await
+            follow_source(&environment, &buses, &lock, &camera, followed, &tell).await
         })
     }
 
@@ -728,7 +791,7 @@ impl DeviceServices {
     }
 
     async fn connect(&self, bus: Bus, call: Duration) -> Result<Connection, String> {
-        self.environment.connect(bus, call).await
+        self.buses.connect_rpc(&self.environment, bus, call).await
     }
 }
 
@@ -745,13 +808,14 @@ static AREA_SERVICES: [signals::Watched; 5] = [
 /// least for it: the service's own signals, PipeWire's monitor or the backlight's file.
 async fn follow_source(
     environment: &DeviceEnvironment,
+    buses: &BusPool,
     lock: &lock::LockController,
     camera: &std::sync::Arc<camera::CameraController>,
     followed: Followed,
     tell: &Tell,
 ) {
     let on_system = |watched: &'static [signals::Watched]| {
-        signals::tell_changes(environment, Bus::System, watched, tell)
+        signals::tell_changes(environment, buses, Bus::System, watched, tell)
     };
     match followed {
         Followed::Areas => on_system(&AREA_SERVICES).await,
@@ -774,15 +838,12 @@ async fn follow_source(
             display::follow(&environment.backlight_dir, tell).await;
         }
         Followed::Area(DeviceArea::Contacts) => {
-            if let Ok(session) = environment
-                .connect(Bus::Session, environment.waits.call)
-                .await
-            {
+            if let Ok(session) = buses.connect_watch(environment, Bus::Session).await {
                 contacts::follow(&session, tell).await;
             }
         }
         Followed::Area(DeviceArea::Lock) => {
-            lock::linux::watch_shell_lock(environment, lock, tell.clone()).await;
+            lock::linux::watch_shell_lock(environment, buses, lock, tell.clone()).await;
         }
         Followed::Area(DeviceArea::Camera) => {
             let mut rx = camera.subscribe();

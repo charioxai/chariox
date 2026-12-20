@@ -1107,16 +1107,14 @@ pub(super) mod linux {
 
     async fn watch_prepare_for_sleep(
         environment: &DeviceEnvironment,
+        buses: &crate::device::BusPool,
         controller: &LockController,
         tell: Tell,
     ) {
         use futures_util::StreamExt as _;
         const RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
         loop {
-            let Ok(system) = environment
-                .connect(Bus::System, environment.waits.call)
-                .await
-            else {
+            let Ok(system) = buses.connect_watch(environment, Bus::System).await else {
                 tokio::time::sleep(RETRY_WAIT).await;
                 continue;
             };
@@ -1177,6 +1175,7 @@ pub(super) mod linux {
     }
     pub(in crate::device) async fn watch_shell_lock(
         environment: &DeviceEnvironment,
+        buses: &crate::device::BusPool,
         controller: &LockController,
         tell: Tell,
     ) {
@@ -1189,11 +1188,19 @@ pub(super) mod linux {
         let power_tell = tell.clone();
         let sleep_tell = tell.clone();
         let logind_watch = async move {
-            signals::tell_changes(environment, Bus::System, &LOGIND_WATCHED, &notify_logind).await;
+            signals::tell_changes(
+                environment,
+                buses,
+                Bus::System,
+                &LOGIND_WATCHED,
+                &notify_logind,
+            )
+            .await;
         };
         let screensaver_watch = async move {
             signals::tell_changes(
                 environment,
+                buses,
                 Bus::Session,
                 &SCREENSAVER_WATCHED,
                 &notify_screensaver,
@@ -1208,7 +1215,7 @@ pub(super) mod linux {
                 .await;
         };
         let power_key_watch = watch_power_key(controller, power_tell, power_retry_rx);
-        let sleep_watch = watch_prepare_for_sleep(environment, controller, sleep_tell);
+        let sleep_watch = watch_prepare_for_sleep(environment, buses, controller, sleep_tell);
 
         let react = async move {
             let mut blanked_since: Option<tokio::time::Instant> = None;
@@ -1263,12 +1270,12 @@ pub(super) mod linux {
                     }
                 }
                 if should_probe_hardware {
-                    let system = environment
-                        .connect(Bus::System, environment.waits.call)
+                    let system = buses
+                        .connect_rpc(environment, Bus::System, environment.waits.call)
                         .await
                         .ok();
-                    let session = environment
-                        .connect(Bus::Session, environment.waits.call)
+                    let session = buses
+                        .connect_rpc(environment, Bus::Session, environment.waits.call)
                         .await
                         .ok();
                     let (shell_locked, screen_blanked) = probe_shell_and_screen(

@@ -357,7 +357,7 @@ pub(super) async fn warm_catalog(
     let executable_revision =
         crate::provider::provider_catalog_executables_revision(request.provider.as_deref());
     if provider_catalog_projection
-        .get_scoped_for_revision(&cache_key, PROVIDER_CATALOG_CACHE_TTL, &executable_revision)
+        .warmed_at(&cache_key, &executable_revision)
         .is_some()
     {
         return Ok(());

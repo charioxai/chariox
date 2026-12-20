@@ -766,3 +766,128 @@ async fn a_machine_without_buses_or_devices_follows_nothing_and_says_nothing() {
         assert!(heard.is_err());
     }
 }
+
+#[tokio::test]
+async fn row1435_reads_reuse_the_bus_until_disconnect() {
+    let phone = phone().await;
+    let first = phone.services.connect(Bus::System, WAIT).await.unwrap();
+    let second = phone.services.connect(Bus::System, WAIT).await.unwrap();
+    assert_eq!(first.unique_name(), second.unique_name());
+    let separate = phone
+        .services
+        .connect(Bus::System, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_ne!(first.unique_name(), separate.unique_name());
+    assert_eq!(
+        first.unique_name(),
+        phone
+            .services
+            .connect(Bus::System, WAIT)
+            .await
+            .unwrap()
+            .unique_name()
+    );
+    let original = first.unique_name().unwrap().to_string();
+    first.close().await.unwrap();
+    let next = phone.services.connect(Bus::System, WAIT).await.unwrap();
+    assert_ne!(original, next.unique_name().unwrap().as_str());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row1435_rapid_signal_strength_flapping_is_rate_limited_and_suppresses_flap_back() {
+    let phone = phone().await;
+    let service = NetworkWorld::online().serve(&phone.bus).await;
+    let access_point = "/org/freedesktop/NetworkManager/AccessPoint/9";
+    let strength = |level: u8| {
+        properties_changed(
+            &service,
+            access_point,
+            "org.freedesktop.NetworkManager.AccessPoint",
+            vec![("Strength", Value::from(level))],
+        )
+    };
+    let mut watch = phone.services.follow(Followed::Area(DeviceArea::Network));
+    heard_after(&mut watch, || {
+        properties_changed(
+            &service,
+            NETWORK_MANAGER_PATH,
+            NETWORK_MANAGER,
+            vec![("WirelessEnabled", Value::from(true))],
+        )
+    })
+    .await;
+
+    // First strength reading wakes once.
+    strength(60).await;
+    assert!(hears(&mut watch).await, "initial strength reading counts");
+    tokio::time::sleep(SETTLED).await;
+
+    // Rapid flapping that returns within 5 points of 60 during the 2s cooldown must produce 0 wakes.
+    strength(48).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    strength(70).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    strength(62).await;
+    let flap_wake = tokio::time::timeout(Duration::from_millis(2400), watch.changed()).await;
+    assert!(
+        flap_wake.is_err(),
+        "signal strength that flaps back within LEVEL_STEP during cooldown must not wake panel"
+    );
+
+    // A sustained change past cooldown wakes cleanly.
+    strength(75).await;
+    assert!(
+        hears(&mut watch).await,
+        "sustained >=5 point change after cooldown must wake panel"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row1435_panels_share_one_listener_until_the_last_watch_drops() {
+    let phone = phone().await;
+    let service = NetworkWorld::online().serve(&phone.bus).await;
+    let mut net = phone.services.follow(Followed::Area(DeviceArea::Network));
+    let mut areas = phone.services.follow(Followed::Areas);
+    assert!(hears(&mut areas).await);
+    heard_after(&mut net, || {
+        properties_changed(
+            &service,
+            NETWORK_MANAGER_PATH,
+            NETWORK_MANAGER,
+            vec![("WirelessEnabled", Value::from(true))],
+        )
+    })
+    .await;
+    assert_eq!(
+        phone.connections().await,
+        2,
+        "one service and one shared listener"
+    );
+    drop(areas);
+    let strength = |value: u8| {
+        properties_changed(
+            &service,
+            "/org/freedesktop/NetworkManager/AccessPoint/9",
+            "org.freedesktop.NetworkManager.AccessPoint",
+            vec![("Strength", Value::from(value))],
+        )
+    };
+    strength(40).await;
+    assert!(hears(&mut net).await);
+    strength(80).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(4), net.changed())
+            .await
+            .is_ok(),
+        "a final level change during cooldown must be delivered even without a later signal"
+    );
+    drop(net);
+    tokio::time::timeout(WAIT, async {
+        while phone.connections().await != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("last drop closes the listener");
+}

@@ -309,11 +309,47 @@ pub mod linux_dbus {
     }
 
     #[derive(Debug, Default)]
-    pub struct ZbusModemSmsBackend;
+    pub struct ZbusModemSmsBackend {
+        system_bus: tokio::sync::Mutex<Option<Connection>>,
+        #[cfg(test)]
+        address: Option<String>,
+        #[cfg(test)]
+        connect_count: std::sync::atomic::AtomicU64,
+    }
 
     impl ZbusModemSmsBackend {
-        async fn system_bus() -> Result<Connection, DaemonError> {
-            tokio::time::timeout(DBUS_TIMEOUT, Connection::system())
+        #[cfg(test)]
+        pub(crate) fn for_address(address: impl Into<String>) -> Self {
+            Self {
+                system_bus: tokio::sync::Mutex::new(None),
+                address: Some(address.into()),
+                connect_count: std::sync::atomic::AtomicU64::new(0),
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn connect_count(&self) -> u64 {
+            self.connect_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        #[cfg(test)]
+        pub(crate) async fn close_cached_for_test(&self) {
+            let guard = self.system_bus.lock().await;
+            if let Some(conn) = guard.as_ref() {
+                let _ = conn.clone().close().await;
+            }
+        }
+
+        async fn connect_fresh(&self) -> Result<Connection, DaemonError> {
+            let connect = async {
+                #[cfg(test)]
+                if let Some(address) = self.address.as_deref() {
+                    return zbus::connection::Builder::address(address)?.build().await;
+                }
+                Connection::system().await
+            };
+            tokio::time::timeout(DBUS_TIMEOUT, connect)
                 .await
                 .map_err(|_| {
                     super::super::refuse(
@@ -329,6 +365,19 @@ pub mod linux_dbus {
                         false,
                     )
                 })
+        }
+
+        async fn system_bus(&self) -> Result<Connection, DaemonError> {
+            let mut guard = self.system_bus.lock().await;
+            if let Some(existing) = guard.as_ref().filter(|conn| !conn.is_closed()) {
+                return Ok(existing.clone());
+            }
+            let conn = self.connect_fresh().await?;
+            #[cfg(test)]
+            self.connect_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *guard = Some(conn.clone());
+            Ok(conn)
         }
 
         async fn find_messaging_modem(
@@ -425,7 +474,7 @@ pub mod linux_dbus {
     impl SmsBackend for ZbusModemSmsBackend {
         fn status(&self) -> SmsFuture<'_, ModemSmsStatus> {
             Box::pin(async {
-                let Ok(bus) = Self::system_bus().await else {
+                let Ok(bus) = self.system_bus().await else {
                     return Ok(ModemSmsStatus {
                         sms_capable: false,
                         modem_name: None,
@@ -446,7 +495,7 @@ pub mod linux_dbus {
 
         fn list_received(&self) -> SmsFuture<'_, Vec<ModemSmsItem>> {
             Box::pin(async {
-                let Ok(bus) = Self::system_bus().await else {
+                let Ok(bus) = self.system_bus().await else {
                     return Ok(Vec::new());
                 };
                 let Some((modem_path, _)) = Self::find_messaging_modem(&bus).await? else {
@@ -500,7 +549,7 @@ pub mod linux_dbus {
             let number = number.to_string();
             let text = text.to_string();
             Box::pin(async move {
-                let bus = Self::system_bus().await?;
+                let bus = self.system_bus().await?;
                 let Some((modem_path, _)) = Self::find_messaging_modem(&bus).await? else {
                     return Err(super::super::refuse(
                         "messages_unavailable",
@@ -598,7 +647,7 @@ pub mod linux_dbus {
         fn delete_sms(&self, dbus_path: &str) -> SmsFuture<'_, ()> {
             let dbus_path = dbus_path.to_string();
             Box::pin(async move {
-                let Ok(bus) = Self::system_bus().await else {
+                let Ok(bus) = self.system_bus().await else {
                     return Ok(());
                 };
                 let Some((modem_path, _)) = Self::find_messaging_modem(&bus).await? else {
@@ -620,7 +669,8 @@ pub mod linux_dbus {
 
         fn subscribe_incoming(&self) -> SmsFuture<'_, Option<mpsc::Receiver<ModemSmsItem>>> {
             Box::pin(async {
-                let Ok(bus) = Self::system_bus().await else {
+                // A full incoming stream must not block replies to SMS requests.
+                let Ok(bus) = self.connect_fresh().await else {
                     return Ok(None);
                 };
                 let Ok(rule) = MatchRule::builder()
@@ -682,10 +732,44 @@ pub mod linux_dbus {
 pub fn default_sms_backend() -> Arc<dyn SmsBackend> {
     #[cfg(target_os = "linux")]
     {
-        Arc::new(linux_dbus::ZbusModemSmsBackend)
+        Arc::new(linux_dbus::ZbusModemSmsBackend::default())
     }
     #[cfg(not(target_os = "linux"))]
     {
         Arc::new(UnsupportedSmsBackend)
+    }
+}
+
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
+mod row1435_tests {
+    use super::linux_dbus::ZbusModemSmsBackend;
+    use super::SmsBackend;
+    use crate::device::test_bus::PrivateBus;
+    use crate::test_support::TestTempDir;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row1435_zbus_sms_backend_reuses_cached_system_bus_and_reconnects_after_close() {
+        let temp = TestTempDir::new("sms-bus-reuse");
+        let bus = PrivateBus::start(temp.path(), "system");
+        let backend = ZbusModemSmsBackend::for_address(bus.address.clone());
+
+        for _ in 0..4 {
+            let _ = backend.status().await.unwrap();
+            let _ = backend.list_received().await.unwrap();
+        }
+        assert_eq!(
+            backend.connect_count(),
+            1,
+            "repeated SMS status/list calls must reuse one cached D-Bus connection"
+        );
+
+        // Dropping/closing the cached connection forces transparent reconnect on the next call.
+        backend.close_cached_for_test().await;
+        let _ = backend.status().await.unwrap();
+        assert_eq!(
+            backend.connect_count(),
+            2,
+            "a closed cached D-Bus connection must reconnect cleanly on next SMS call"
+        );
     }
 }
