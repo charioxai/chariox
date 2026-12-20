@@ -910,29 +910,36 @@ impl KernelRuntimeState {
                 operation: "complete remote prompt",
                 message: "the worker provider run is not bound yet; retry completion".to_string(),
             })?;
-        let completion_response = self
-            .with_app_side_effect(|app| {
-                self.authorize_prompt_command(authority)?;
-                revalidate_receipt()?;
-                let relay_config = app.relay_config_for_remote_execution(&remote_execution);
-                app.block_on_relay_future(
-                    crate::transport::relay_client::send_peer_request_via_temporary_connection_authorized(
-                        &relay_config,
-                        ClientTarget {
-                            daemon_id: Some(remote_execution.worker_kernel_id.clone()),
-                            daemon_alias: None,
-                        },
-                        RelayPeerRequest::CompleteLeasedPrompt {
-                            leased_agent_id: remote_execution.leased_agent_id.clone(),
-                            home_prompt_id: completion_prompt.id().to_string(),
-                            worker_provider_run_id: completion_worker_run_id,
-                        },
-                        std::time::Duration::from_millis(relay_config.relay_request_timeout_ms),
-                        || self.authorize_prompt_command(authority),
-                    ),
-                )
-            })
+        let relay_config = self
+            .with_app_side_effect(|app| app.relay_config_for_remote_execution(&remote_execution))
             .await;
+        let authorize = || {
+            self.authorize_prompt_command(authority)?;
+            revalidate_receipt()
+        };
+        authorize()?;
+        // Completion follows the same worker route as submission. Recheck the
+        // grant and active run after any wait for the connection.
+        let completion_response = match self
+            .enqueue_leased_worker_request_authorized(
+                &relay_config,
+                ClientTarget {
+                    daemon_id: Some(remote_execution.worker_kernel_id.clone()),
+                    daemon_alias: None,
+                },
+                RelayPeerRequest::CompleteLeasedPrompt {
+                    leased_agent_id: remote_execution.leased_agent_id.clone(),
+                    home_prompt_id: completion_prompt.id().to_string(),
+                    worker_provider_run_id: completion_worker_run_id,
+                },
+                std::time::Duration::from_millis(relay_config.relay_request_timeout_ms),
+                authorize,
+            )
+            .await
+        {
+            Ok(waiter) => waiter.wait().await,
+            Err(error) => Err(error),
+        };
         let (remote_provider_run_id, provider_diagnostic, provider_termination) =
             match completion_response {
                 Ok(RelayPeerResponse::LeasedPromptCompleted {
