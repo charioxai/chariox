@@ -25,7 +25,12 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
         schedule: { set() {}, cancel() {} },
         notifications: { clear() {}, raise() {} },
       });
-      const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor });
+      const page = await browser.newPage({
+        viewport: { width, height },
+        deviceScaleFactor,
+        timezoneId: 'UTC',
+      });
+      await page.clock.setFixedTime(new Date('2030-01-02T10:00:00Z'));
       const errors = [];
       page.on('pageerror', (err) => errors.push(err.message));
       page.setDefaultTimeout(2500);
@@ -62,9 +67,31 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
             path: process.env.CALENDAR_EVIDENCE + '/' + width + '-' + deviceScaleFactor + '-' + name + '.png',
           });
       };
+      async function swipe(dx) {
+        const before = await page.locator('#period').innerText();
+        await page.locator('.dates').evaluate((area, dx) => {
+          for (const [type, x] of [
+            ['touchstart', 180],
+            ['touchend', 180 + dx],
+          ]) {
+            const touch = new Touch({ identifier: 1, target: area, clientX: x, clientY: 210 });
+            area.dispatchEvent(new TouchEvent(type, { touches: [touch], changedTouches: [touch] }));
+          }
+        }, dx);
+        await page.waitForFunction(
+          (previous) => document.querySelector('#period').innerText !== previous,
+          before,
+        );
+      }
       await click('#back');
       await click('.mini');
+      await page.locator('#grid.month').waitFor();
+      await swipe(-120);
+      await swipe(120);
       await click('.date:not(.outside)');
+      await page.locator('#grid.day').waitFor();
+      await swipe(-120);
+      await swipe(120);
       await click('#today');
       await click('#add');
       await click('#save');
@@ -73,7 +100,7 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
       await capture('sheet');
       await click('#save');
       await page.locator('.event').first().waitFor();
-      const span = { startMs: 0, endMs: Date.now() + 2 * 86400000 };
+      const span = { startMs: 0, endMs: Date.UTC(2030, 0, 5) };
       const [original] = app.tools.calendar_events(span).events;
       await app.tools.calendar_edit({
         id: original.id,
@@ -91,7 +118,21 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
       await click('#edit');
       await page.fill('#title', 'Next steps');
       await page.press('#title', 'Enter');
+      await page.getByText('Next steps', { exact: false }).first().waitFor();
+      await capture('day');
       await click('[data-mode=week]');
+      await page.locator('#grid.week').waitFor();
+      assert.equal(await page.locator('#grid .date').count(), 7);
+      assert.equal(await page.locator('#grid .slot').count(), 168);
+      assert.equal(await page.locator('#grid .event').count(), 1);
+      await capture('week');
+      await click('#grid .slots:nth-child(2) .slot:nth-child(9)');
+      assert.equal(await page.inputValue('#start'), '2029-12-31T08:00');
+      await click('#cancel');
+      await click('#grid .date[aria-current]');
+      await page.locator('#grid.day').waitFor();
+      assert.equal(await page.locator('#grid .date').count(), 7);
+      assert.equal(await page.locator('#grid .slot').count(), 24);
       await click('[data-mode=list]');
       await page.getByText('Next steps', { exact: false }).first().waitFor();
       await click(width === 360 ? '#back' : '[data-mode=month]');
@@ -158,6 +199,7 @@ test('all-day dates stay on the selected day east and west of UTC', { skip: !sta
     await page.click('#save');
     await page.locator('#undo').waitFor({ timeout: 2000 });
     assert.match(await page.locator('#period').innerText(), /Jan 1$/);
+    await page.locator('#grid .all-day .event').waitFor();
     await page.click('[data-mode=month]');
     await page.locator('#grid.month').waitFor();
     assert.deepEqual(await page.locator('.date:has-text("Day off") b').allTextContents(), ['1']);

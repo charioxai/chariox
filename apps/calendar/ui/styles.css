@@ -282,20 +282,87 @@ form label > * {
 #responses {
   justify-content: space-evenly;
 }
-#grid.day,
 #grid.list {
   display: block;
 }
-#grid.day .hour {
-  border-top: 1px solid var(--chariox-line);
-  display: grid;
-  grid-template-columns: 60px 1fr;
-  min-height: 52px;
+#grid:is(.day, .week) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  --axis: 52px;
+  --hour: 60px;
+  --columns: 1;
 }
-.hour > button:first-child {
+#grid.week {
+  --columns: 7;
+}
+.strip {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+}
+.week .strip {
+  padding-left: var(--axis);
+}
+.hours,
+.all-day {
+  display: grid;
+  grid-template-columns: var(--axis) repeat(var(--columns), minmax(0, 1fr));
+  border-top: 1px solid var(--chariox-line);
+}
+.hours {
+  overflow-y: auto;
+  position: relative;
+  grid-template-rows: calc(24 * var(--hour));
+}
+.all-day {
+  max-height: 25%;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+.axis,
+.all-day > small {
   color: var(--chariox-muted);
   font-size: 12px;
-  padding: 0;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.all-day > small {
+  align-self: center;
+}
+.slots {
+  position: relative;
+  border-left: 1px solid var(--chariox-line);
+}
+.slot,
+.axis > div {
+  display: block;
+  width: 100%;
+  height: var(--hour);
+  border-radius: 0;
+  border-bottom: 1px solid var(--chariox-line);
+  padding: 3px 0;
+}
+.slots .event,
+.all-day .event {
+  margin: 0;
+  padding: 3px 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+}
+.slots .event {
+  position: absolute;
+  min-height: 24px;
+}
+.week .event {
+  white-space: normal;
+  font-size: 12px;
+  padding-inline: 3px;
+}
+.week .event small,
+.all-day .event small {
+  display: none;
 }
 main:has(#grid.list) {
   grid-template-columns: 1fr;

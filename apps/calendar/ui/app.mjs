@@ -1,3 +1,4 @@
+import { timeline } from './timeline.mjs';
 import { eventSheet } from './sheet.mjs';
 const el = (id) => document.getElementById(id);
 const invoke = (name, input = {}) => window.chariox.call('calendar_' + name, input);
@@ -49,14 +50,14 @@ function openDate(date, view = mode) {
 }
 function move(step) {
   if (mode === 'year') return openDate(new Date(selected.getFullYear() + step, selected.getMonth(), 1));
-  if (mode !== 'month') return openDate(plus(selected, step * { day: 1, week: 7, list: 31 }[mode]));
+  if (mode !== 'month') return openDate(plus(selected, step * { day: 7, week: 7, list: 31 }[mode]));
   const last = new Date(selected.getFullYear(), selected.getMonth() + step + 1, 0);
   last.setDate(Math.min(selected.getDate(), last.getDate()));
   openDate(last);
 }
-function add(hour) {
-  const start = day(selected);
-  start.setHours(hour ?? (same(selected, new Date()) ? Math.min(new Date().getHours() + 1, 23) : 9));
+function add(hour, date = selected) {
+  const start = day(date);
+  start.setHours(hour ?? (same(date, new Date()) ? Math.min(new Date().getHours() + 1, 23) : 9));
   sheet.editor(start, visible().some((c) => !c.readOnly) ? visible() : calendars);
 }
 function eventRow(entry) {
@@ -65,6 +66,7 @@ function eventRow(entry) {
   row.append(
     element('small', [times, entry.location, entry.invited && entry.response].filter(Boolean).join(' · ')),
   );
+  row.title = entry.title + ' · ' + times;
   row.onclick = () => {
     panel.close();
     sheet.show(entry, calendars);
@@ -103,42 +105,46 @@ function yearGrid() {
     grid.append(button);
   }
 }
-function dayGrid(events) {
-  const entries = onDay(selected, events);
-  for (const e of entries.filter((e) => e.allDay)) grid.append(eventRow(e));
-  for (let h = 0; h < 24; h++) {
-    const hour = element('div', '', 'hour');
-    const start = element('button', String(h).padStart(2, '0') + ':00');
-    start.onclick = () => add(h);
-    const column = element('div', '');
-    for (const entry of entries.filter(
-      (e) => !e.allDay && new Date(Math.max(e.startMs, +selected)).getHours() === h,
-    ))
-      column.append(eventRow(entry));
-    hour.append(start, column);
-    grid.append(hour);
-  }
+function dateButton(d) {
+  const button = element('button', '', 'date');
+  button.append(element('b', d.getDate()));
+  button.setAttribute('aria-label', dateLabel(d));
+  button.setAttribute('aria-pressed', String(same(d, selected)));
+  if (same(d, new Date())) button.setAttribute('aria-current', 'date');
+  button.onclick = () => openDate(d, 'day');
+  return button;
 }
 function monthGrid(days, events) {
   for (const d of days.slice(0, 7)) grid.append(element('div', format(d, { weekday: 'short' }), 'weekday'));
   for (const d of days) {
-    const button = element('button', '', 'date');
-    button.append(element('b', d.getDate()));
+    const button = dateButton(d);
     button.classList.toggle('outside', d.getMonth() !== selected.getMonth());
-    button.setAttribute('aria-label', dateLabel(d));
-    button.setAttribute('aria-pressed', String(same(d, selected)));
-    if (same(d, new Date())) button.setAttribute('aria-current', 'date');
-    for (const entry of onDay(d, events).slice(0, mode === 'week' ? 12 : 2))
-      button.append(element('span', entry.title));
-    button.onclick = () => openDate(d, 'day');
+    for (const entry of onDay(d, events).slice(0, 2)) button.append(element('span', entry.title));
     grid.append(button);
   }
+}
+function schedule(days, events, scroll) {
+  const strip = element('div', '', 'strip');
+  for (const d of days) {
+    const button = dateButton(d);
+    button.prepend(element('small', format(d, { weekday: 'short' }), 'weekday'));
+    strip.append(button);
+  }
+  grid.append(strip);
+  const columns = (mode === 'week' ? days : [selected]).map((date) => ({
+    date,
+    entries: onDay(date, events),
+  }));
+  const hours = timeline(grid, columns, { element, dateLabel, eventRow, add });
+  const first = hours.querySelector('.event') ?? hours.querySelector('.axis').children[8];
+  hours.scrollTop = scroll ?? Math.max(0, first.offsetTop - 80);
 }
 async function render() {
   const current = ++sequence;
   const first = mode === 'month' ? new Date(selected.getFullYear(), selected.getMonth(), 1) : selected;
-  const begin = ['month', 'week'].includes(mode) ? plus(first, -((first.getDay() + 6) % 7)) : first;
-  const count = { day: 1, week: 7, month: 42, year: 1, list: 31 }[mode];
+  const timed = mode === 'day' || mode === 'week';
+  const begin = mode === 'month' || timed ? plus(first, -((first.getDay() + 6) % 7)) : first;
+  const count = { day: 7, week: 7, month: 42, year: 1, list: 31 }[mode];
   const days = Array.from({ length: count }, (_, i) => plus(begin, i));
   const end = new Date(Math.max(+plus(begin, count), +plus(selected, 8)));
   const [list, result] = await Promise.all([
@@ -180,10 +186,13 @@ async function render() {
       : mode === 'day'
         ? dateLabel(selected)
         : format(selected, { month: 'long', year: 'numeric' });
+  const viewKey = mode + '-' + +selected;
+  const scroll = grid.dataset.view === viewKey ? grid.querySelector('.hours')?.scrollTop : null;
+  grid.dataset.view = viewKey;
   grid.replaceChildren();
   grid.className = mode;
   if (mode === 'year') yearGrid();
-  else if (mode === 'day') dayGrid(events);
+  else if (timed) schedule(days, events, scroll);
   else if (mode === 'list') {
     agenda(grid, days, events);
     if (!grid.children.length) grid.append(element('p', 'No events in the next 31 days'));
@@ -197,10 +206,6 @@ async function render() {
     events,
   );
   el('status').textContent = '';
-  if (mode === 'day') {
-    const focus = grid.querySelector('.event') || grid.children[8];
-    document.querySelector('.dates').scrollTop = Math.max(0, focus.offsetTop - 170);
-  }
 }
 function calendarList() {
   const choices = el('choices');

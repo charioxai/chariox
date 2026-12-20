@@ -64,12 +64,18 @@
     border: 0;
     border-top: 1px solid var(--chariox-line);
   }
-  main:has(#grid:is(.day, .list, .year)) .dates {
+  main:has(#grid:is(.day, .week, .list, .year)) .dates {
     grid-row: 2/4;
     max-height: none;
   }
-  main:has(#grid:is(.day, .list, .year)) aside {
+  main:has(#grid:is(.day, .week, .list, .year)) aside {
     display: none;
+  }
+  #grid:is(.day, .week) {
+    --axis: 40px;
+  }
+  .week .weekday {
+    font-size: 12px;
   }
   h2 {
     margin-top: 8px;
