@@ -1802,3 +1802,69 @@ test('B3: a click right after unanswered hover moves is written at once, and the
     assert.deepEqual(await page.evaluate(() => window.sent.filter(a => a.kind !== 'move' && a.kind !== 'scroll_to').map(a => a.kind)), ['click'], 'B3: the click is written behind unanswered moves');
   } finally { await page.close(); }
 });
+
+test('Row 1449: Mirror2Wheel eases independent body scroll containers (html overflow hidden/clip) and preserves CSS Overflow §3.1 propagation', async () => {
+  const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+  try {
+    const runCase = async (css) => {
+      await page.goto(url);
+      await page.evaluate(async () => {
+        window.sent = [];
+        window.r = new Mirror2.BrowserMirror2Renderer(document.getElementById('c'), async (action) => { window.sent.push(action); });
+        await window.r.ready();
+      });
+      await apply(page, snapshot([
+        { id: 'n1', parent: null, kind: 'document' },
+        { id: 'n2', parent: 'n1', kind: 'element', tag: 'html' },
+        { id: 'n3', parent: 'n2', kind: 'element', tag: 'head' },
+        { id: 'n4', parent: 'n3', kind: 'element', tag: 'style', css },
+        { id: 'n5', parent: 'n2', kind: 'element', tag: 'body' },
+        { id: 'n6', parent: 'n5', kind: 'element', tag: 'div', attrs: { id: 'tall', style: 'height:3000px' } },
+      ]));
+      await page.waitForFunction(() => window.r.acceptsInput, {}, { timeout: 3000 });
+      const res = await page.evaluate(async () => {
+        const doc = window.r.frame.contentDocument;
+        const win = window.r.frame.contentWindow;
+        const target = doc.getElementById('tall');
+        const ev = new win.WheelEvent('wheel', { deltaY: 120, deltaMode: 0, bubbles: true, cancelable: true });
+        target.dispatchEvent(ev);
+        const prevented = ev.defaultPrevented;
+        await new Promise(r => win.requestAnimationFrame(() => win.requestAnimationFrame(r)));
+        const midWin = win.scrollY, midBody = doc.body.scrollTop;
+        await new Promise(r => setTimeout(r, 320));
+        await new Promise(r => win.requestAnimationFrame(r));
+        const endWin = win.scrollY, endBody = doc.body.scrollTop;
+        const scrolls = window.sent.filter(a => a.kind === 'scroll_to');
+        return { prevented, midWin, midBody, endWin, endBody, lastScroll: scrolls.at(-1) ?? null };
+      });
+      return res;
+    };
+
+    // Case 1: slack.com pattern — html overflow:hidden, body overflow-y:auto (independent body scroll container)
+    const hidAuto = await runCase('html{height:100%;overflow:hidden}body{margin:0;height:100%;overflow-x:hidden;overflow-y:auto}');
+    assert.equal(hidAuto.prevented, true, `Mirror2Wheel must take wheel on independent body scroller (${JSON.stringify(hidAuto)})`);
+    assert.ok(hidAuto.midBody > 0 && hidAuto.midBody < 120, `body scroll must ease smoothly (${JSON.stringify(hidAuto)})`);
+    assert.ok(Math.abs(hidAuto.endBody - 120) <= 1, `body scroll must land at 120 (${JSON.stringify(hidAuto)})`);
+    assert.equal(hidAuto.endWin, 0);
+    assert.equal(hidAuto.lastScroll?.node_id, 'n5', `scroll_to must target body node id n5 (${JSON.stringify(hidAuto)})`);
+
+    // Case 2: html overflow-x:clip, body overflow-y:auto (independent body scroll container)
+    const clipAuto = await runCase('html{height:100%;overflow-x:clip}body{margin:0;height:100%;overflow-y:auto}');
+    assert.equal(clipAuto.prevented, true, `Mirror2Wheel must take wheel when html has overflow-x:clip (${JSON.stringify(clipAuto)})`);
+    assert.ok(Math.abs(clipAuto.endBody - 120) <= 1, `body scroll must land at 120 (${JSON.stringify(clipAuto)})`);
+    assert.equal(clipAuto.lastScroll?.node_id, 'n5');
+
+    // Case 3: html overflow-x:clip + overflow-y:visible, body overflow-y:hidden (body does NOT propagate to viewport!)
+    const clipBodyHid = await runCase('html{overflow-x:clip;overflow-y:visible}body{margin:0;overflow-y:hidden}');
+    assert.equal(clipBodyHid.prevented, true, `body overflow-y:hidden must not block html viewport scroll when html has overflow-x:clip (${JSON.stringify(clipBodyHid)})`);
+    assert.ok(Math.abs(clipBodyHid.endWin - 120) <= 1, `viewport scroll must land at 120 (${JSON.stringify(clipBodyHid)})`);
+    assert.equal(clipBodyHid.lastScroll?.node_id, null);
+
+    // Case 4: html overflow:visible, body overflow-y:auto (propagates to viewport; regression guard)
+    const visAuto = await runCase('html{height:100%}body{margin:0;height:100%;overflow-y:auto}');
+    assert.equal(visAuto.prevented, true, `propagated body overflow must still ease viewport (${JSON.stringify(visAuto)})`);
+    assert.ok(Math.abs(visAuto.endWin - 120) <= 1, `viewport scroll must land at 120 (${JSON.stringify(visAuto)})`);
+    assert.equal(visAuto.endBody, 0);
+    assert.equal(visAuto.lastScroll?.node_id, null);
+  } finally { await page.close(); }
+});
