@@ -471,7 +471,7 @@ mod protocol_shape {
             include_bytes!("../../local/api/tests/protocol_shapes/room-terminal-stream-1006.json");
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
-            "c54d8ab64f3fdab1cbac45befd9405cc2263eb4343f18f9ecb3cab2a494b1ed4"
+            "a24abe2a781428bfdbe37b523d7ffccc62f569f9c851839aab905c1c53abdae3"
         );
         let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(

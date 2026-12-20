@@ -900,5 +900,5 @@ pub use workspace::*;
 /// Local 1041 (row 1246, relay peer unchanged): dictation `set_languages {languages, auto_detect}` replaces
 /// `set_language`, and status reports `languages`, `auto_detect` and `languages_chosen`.
 /// Local 1041 (row 1399): `PowerState.not_charging_reason` (`NotChargingReason`) explaining why a plugged-in battery is not charging.
-/// Local 1044: an admitted screen can present an issuer-signed `direct_renew` on its open channel.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1044;
+/// Local 1045: a sealed screen offer can obtain its WebRTC grant without a relay.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1045;

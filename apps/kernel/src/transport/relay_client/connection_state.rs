@@ -733,12 +733,13 @@ pub(super) async fn publish_cloud_presence(
     router: &Arc<CommandRouter>,
     online: bool,
     reason: &str,
+    route: Option<&crate::runtime::cloud_relay_control::DirectScreenRoute>,
     registration: Option<&chariox_relay::protocol::DaemonRegistration>,
 ) -> CloudPresencePublishOutcome {
     let publish_started = Instant::now();
     match timeout(
         CLOUD_RELAY_PRESENCE_PUBLISH_TIMEOUT,
-        router.publish_cloud_kernel_presence(online, registration),
+        router.publish_cloud_kernel_presence(online, route, registration),
     )
     .await
     {

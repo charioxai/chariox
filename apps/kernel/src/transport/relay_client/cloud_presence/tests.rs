@@ -15,7 +15,8 @@ struct FakeCloud {
 }
 
 fn fake_publisher(cloud: Arc<FakeCloud>) -> CloudPresencePublisher {
-    CloudPresencePublisher::start_with(move |online, _reason, _registration| {
+    CloudPresencePublisher::start_with(move |intent, _registration| {
+        let online = intent.online;
         let cloud = Arc::clone(&cloud);
         async move {
             {
@@ -189,4 +190,21 @@ async fn direct_screens_do_not_outlive_shutdown_or_hide_a_restored_relay() {
         *cloud.published.lock().unwrap(),
         vec![true, true, true, false]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_endpoint_advertises_before_the_first_screen_and_withdraws_on_stop() {
+    let cloud = Arc::new(FakeCloud::default());
+    let publisher = fake_publisher(Arc::clone(&cloud));
+    let direct = publisher.direct();
+    direct.advertise(Some(DirectScreenRoute {
+        url: "https://desk.example/direct/v1/signal".into(),
+        network: "lan".into(),
+    }));
+    publisher.publish(false, "relay unavailable");
+    settle().await;
+    assert_eq!(*cloud.published.lock().unwrap(), vec![true]);
+    direct.advertise(None);
+    settle().await;
+    assert_eq!(*cloud.published.lock().unwrap(), vec![true, false]);
 }

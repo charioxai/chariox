@@ -297,6 +297,17 @@ async fn connect(
     )
     .await;
     let verdict = next_json(&mut socket).await;
+    if verdict["kind"] == "local_connected" {
+        assert!(
+            kernel
+                .direct
+                .leases
+                .lock()
+                .unwrap()
+                .contains_key(&grant.grant),
+            "connected was acknowledged before the lease became renewable"
+        );
+    }
     (socket, verdict)
 }
 
@@ -827,6 +838,7 @@ fn local_browser_wire_includes_direct_renewal() {
         "direct_renew_request": {"kind": "direct_renew", "sequence": 1, "proof": "signed"},
         "direct_renew_response": ["direct_renewed", "next_sequence", "expires_at_ms", "expires_in_ms"],
         "direct_lease_ms": 300_000,
+        "screen_signal": {"path": signal::PATH, "request": ["screen_offer_v1", "target", "admission", "ice", "offer"], "ice": ["host", "stun", "turn"], "response": ["screen_answer_v1", "offer_nonce", "LocalBrowserConnectIssued"]},
         "renew_request": {"local_browser_renew": {"grant": "grant", "sequence": 1}},
         "renew_response": ["LocalBrowserLeaseRenewed", "expires_at_ms", "expires_in_ms", "next_sequence"],
         "lease_ms": GRANT_TTL_MS,
@@ -838,7 +850,7 @@ fn local_browser_wire_includes_direct_renewal() {
     });
     assert_eq!(
         format!("{:x}", Sha256::digest(serde_json::to_vec(&wire).unwrap())),
-        "28eb6f2501f585a8374854c7f5f10a05f86250fb6ef618cdda92f25784500b0e"
+        "cea28f860b4bfb4c6909e19e710a4bf062475598a47d059bd71277ca491193c7"
     );
 }
 
@@ -915,19 +927,6 @@ fn mp11_renewal_requires_relay_live_same_key_user_and_one_use_sequence() {
         );
         let (mut socket, verdict) = connect(&kernel, &browser, &grant).await;
         assert_eq!(verdict["kind"], "local_connected");
-        // Wait for the session's lease registration.
-        for _ in 0..100 {
-            if kernel
-                .direct
-                .leases
-                .lock()
-                .unwrap()
-                .contains_key(&grant.grant)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
         assert!(
             renew(&kernel, &browser, browser.identity(), &grant, 1, false)
                 .await
@@ -1020,18 +1019,6 @@ fn mp08_mp11_renewal_with_a_new_cloud_subject_keeps_the_session_caller() {
         let grant = kernel.mint(&browser, browser.identity()).await.unwrap();
         let (_socket, verdict) = connect(&kernel, &browser, &grant).await;
         assert_eq!(verdict["kind"], "local_connected");
-        for _ in 0..100 {
-            if kernel
-                .direct
-                .leases
-                .lock()
-                .unwrap()
-                .contains_key(&grant.grant)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
         let mut renewed = browser.identity();
         renewed.subject = "browser:user-1:next-lease-token".into();
         renewed.expires_at_ms = crate::session::unix_epoch_ms() + 20_000;
@@ -1068,18 +1055,6 @@ fn mp11_relay_renewal_extends_the_socket_only_to_short_identity_expiry() {
             .expires_at_ms = crate::session::unix_epoch_ms() + 300;
         let (mut socket, verdict) = connect(&kernel, &browser, &grant).await;
         assert_eq!(verdict["kind"], "local_connected");
-        for _ in 0..100 {
-            if kernel
-                .direct
-                .leases
-                .lock()
-                .unwrap()
-                .contains_key(&grant.grant)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
         let mut short = browser.identity();
         short.expires_at_ms = crate::session::unix_epoch_ms() + 900;
         assert!(renew(&kernel, &browser, short.clone(), &grant, 1, true)
@@ -1119,22 +1094,35 @@ fn mp11_relay_renewal_extends_the_socket_only_to_short_identity_expiry() {
     });
 }
 
-/// Redeems a grant over its loopback endpoint and waits until the kernel holds its lease: only a redeemed grant renews.
-async fn redeemed(kernel: &Kernel, browser: &Browser, grant: &Grant) -> ClientSocket {
-    let (socket, verdict) = connect(kernel, browser, grant).await;
-    assert_eq!(verdict["kind"], "local_connected");
-    for _ in 0..100 {
-        if kernel
+#[test]
+fn abandoning_admission_retires_the_lease_before_session_start() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        let browser = Browser::new();
+        let grant = kernel.mint(&browser, browser.identity()).await.unwrap();
+        let identity = browser.identity();
+        let proof = identity.public_key_thumbprint.as_deref().unwrap();
+        let redeemed = kernel.direct.redeem_grant(&grant.grant, proof).unwrap();
+        let active = kernel.direct.activate_lease(redeemed);
+        assert!(kernel
             .direct
             .leases
             .lock()
             .unwrap()
-            .contains_key(&grant.grant)
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+            .contains_key(&grant.grant));
+        drop(active);
+        assert!(kernel
+            .direct
+            .renew_lease(&identity, &grant.grant, 1)
+            .is_err());
+        assert!(kernel.direct.redeem_grant(&grant.grant, proof).is_err());
+    });
+}
+
+/// Only a grant redeemed over its loopback endpoint can renew.
+async fn redeemed(kernel: &Kernel, browser: &Browser, grant: &Grant) -> ClientSocket {
+    let (socket, verdict) = connect(kernel, browser, grant).await;
+    assert_eq!(verdict["kind"], "local_connected");
     socket
 }
 
@@ -1156,20 +1144,7 @@ fn renewed_lease(browser: &Browser, outcome: RelayRequestOutcome) -> serde_json:
 
 async fn admitted_lease(kernel: &Kernel, browser: &Browser) -> (ClientSocket, Grant) {
     let grant = kernel.mint(browser, browser.identity()).await.unwrap();
-    let (socket, verdict) = connect(kernel, browser, &grant).await;
-    assert_eq!(verdict["kind"], "local_connected");
-    for _ in 0..100 {
-        if kernel
-            .direct
-            .leases
-            .lock()
-            .unwrap()
-            .contains_key(&grant.grant)
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    let socket = redeemed(kernel, browser, &grant).await;
     (socket, grant)
 }
 
@@ -2068,7 +2043,7 @@ fn mp08_local_browser_expires_in_1014_snapshot_and_hash() {
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "c22639e0c24bf423d1cd475308784390bf1bb2b087f1375b51dfe9eb71e9bf91"
+        "a0053358b01668f742ccd012deb4ece85013bffa81060119320bbecabe6f954b"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(
@@ -2912,3 +2887,5 @@ fn direct_renew_uses_the_open_screen_and_rechecks_its_authority() {
         );
     });
 }
+
+mod screen_signal;

@@ -1,6 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use crate::config::{CloudKernelRemoval, DaemonConfig, PersistedCloudRelayProfile};
 use base64::Engine;
 use chariox_relay::protocol::DaemonRegistration;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DirectScreenRoute {
+    pub(crate) url: String,
+    pub(crate) network: String,
+}
 
 pub(crate) const CLOUD_RELAY_RUNTIME_TOKEN_TTL_MS: u64 = 300_000;
 pub(crate) const CLOUD_RELAY_CLIENT_TOKEN_TTL_MS: u64 = 300_000;

@@ -27,6 +27,7 @@ mod leases;
 pub(super) mod port_mapping;
 pub(super) mod rtc;
 mod session;
+pub(super) mod signal;
 #[cfg(test)]
 mod tests;
 
@@ -227,7 +228,12 @@ impl LocalBrowserDirect {
         let (grant, authority) = self.mint_grant(identity, LocalDirectClient::Terminal)?;
         let (answer, epoch) = self
             .rtc
-            .accept(Arc::downgrade(self), offer, &grant.lease_id)
+            .accept(
+                Arc::downgrade(self),
+                offer,
+                &grant.lease_id,
+                rtc::IcePhase::Turn,
+            )
             .await
             .inspect_err(|_| self.forget_grant(&grant.lease_id))?;
         Ok(serde_json::json!({"LocalTerminalConnectIssued": {
@@ -278,11 +284,21 @@ impl LocalBrowserDirect {
         identity: &RelayCallerIdentity,
         offer: &str,
     ) -> Result<serde_json::Value, RelayError> {
+        self.issue_screen_grant(identity, offer, rtc::IcePhase::Turn)
+            .await
+    }
+
+    async fn issue_screen_grant(
+        self: &Arc<Self>,
+        identity: &RelayCallerIdentity,
+        offer: &str,
+        ice: rtc::IcePhase,
+    ) -> Result<serde_json::Value, RelayError> {
         self.watch_authority_once();
         let (grant, _) = self.mint_grant(identity, LocalDirectClient::Browser)?;
         let (answer, epoch) = self
             .rtc
-            .accept(Arc::downgrade(self), offer, &grant.lease_id)
+            .accept(Arc::downgrade(self), offer, &grant.lease_id, ice)
             .await
             .inspect_err(|_| self.forget_grant(&grant.lease_id))?;
         Ok(serde_json::json!({"LocalBrowserConnectIssued": {

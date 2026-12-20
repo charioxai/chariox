@@ -786,6 +786,7 @@ async fn run_daemon_relay_connector_inner(
     );
     if let Some(presence) = presence {
         local_browser.presence.get_or_init(|| presence.direct());
+        local_browser::signal::start(Arc::clone(&local_browser));
     }
     state.write().await.router_weak = Some(Arc::downgrade(&router));
     if static_relay.is_none() {

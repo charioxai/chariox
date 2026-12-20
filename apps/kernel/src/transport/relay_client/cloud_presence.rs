@@ -16,6 +16,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::runtime::cloud_relay_control::DirectScreenRoute;
 use crate::runtime::router::CommandRouter;
 
 // The final offline intent can be behind one request already in flight.
@@ -31,6 +32,7 @@ const CLOUD_PRESENCE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 struct PresenceIntent {
     online: bool,
     screens: usize,
+    route: Option<DirectScreenRoute>,
     reason: String,
 }
 
@@ -46,6 +48,15 @@ pub(super) struct DirectPresence(Weak<watch::Sender<PresenceIntent>>);
 pub(super) struct ActiveScreen(Weak<watch::Sender<PresenceIntent>>);
 
 impl DirectPresence {
+    pub(super) fn advertise(&self, route: Option<DirectScreenRoute>) {
+        if let Some(intent) = self.0.upgrade() {
+            intent.send_modify(|state| {
+                state.route = route;
+                state.reason = "direct screen endpoint changed".into();
+            });
+        }
+    }
+
     pub(super) fn connected(&self) -> ActiveScreen {
         if let Some(intent) = self.0.upgrade() {
             intent.send_if_modified(|state| {
@@ -82,13 +93,14 @@ impl CloudPresencePublisher {
     }
 
     pub(super) fn start(router: Arc<CommandRouter>) -> Self {
-        Self::start_with(move |online, reason, registration| {
+        Self::start_with(move |intent, registration| {
             let router = Arc::clone(&router);
             async move {
                 match super::connection_state::publish_cloud_presence(
                     &router,
-                    online,
-                    &reason,
+                    intent.online,
+                    &intent.reason,
+                    intent.route.as_ref(),
                     registration.as_deref(),
                 )
                 .await
@@ -109,15 +121,15 @@ impl CloudPresencePublisher {
 
     fn start_with<P, F>(publish: P) -> Self
     where
-        P: Fn(bool, String, Option<Arc<DaemonRegistration>>) -> F + Send + Sync + 'static,
+        P: Fn(PresenceIntent, Option<Arc<DaemonRegistration>>) -> F + Send + Sync + 'static,
         F: Future<Output = Result<(), String>> + Send + 'static,
     {
         let (intent, intents) = watch::channel(PresenceIntent::default());
         let registration = Arc::new(Mutex::new(None::<Arc<DaemonRegistration>>));
         let latest = Arc::clone(&registration);
-        let worker = tokio::spawn(run_presence_worker(intents, move |online, reason| {
+        let worker = tokio::spawn(run_presence_worker(intents, move |intent| {
             let registration = latest.lock().expect("presence registration lock").clone();
-            publish(online, reason, registration)
+            publish(intent, registration)
         }));
         Self {
             intent: Arc::new(intent),
@@ -164,7 +176,7 @@ impl CloudPresencePublisher {
 
 async fn run_presence_worker<P, F>(mut intents: watch::Receiver<PresenceIntent>, publish: P)
 where
-    P: Fn(bool, String) -> F,
+    P: Fn(PresenceIntent) -> F,
     F: Future<Output = Result<(), String>>,
 {
     // A direct session still needs fresh HTTP presence to renew after the
@@ -178,10 +190,10 @@ where
             _ = tokio::time::sleep(super::CLOUD_RELAY_PRESENCE_REFRESH_INTERVAL), if refresh_direct => {}
         }
         let mut intent = intents.borrow_and_update().clone();
-        refresh_direct = !intent.online && intent.screens > 0;
+        refresh_direct = !intent.online && (intent.screens > 0 || intent.route.is_some());
         if refresh_direct {
             intent.online = true;
-            intent.reason = "active direct screen".into();
+            intent.reason = "direct screen available".into();
         }
         let mut attempt = 0_u32;
         while publish_once(&publish, &intent, attempt).await.is_err() {
@@ -211,24 +223,22 @@ where
 
 async fn publish_once<P, F>(publish: &P, intent: &PresenceIntent, attempt: u32) -> Result<(), ()>
 where
-    P: Fn(bool, String) -> F,
+    P: Fn(PresenceIntent) -> F,
     F: Future<Output = Result<(), String>>,
 {
-    publish(intent.online, intent.reason.clone())
-        .await
-        .map_err(|outcome| {
-            crate::logging::warn_with_fields(
-                "daemon.relay_client",
-                "cloud presence publish will retry",
-                serde_json::json!({
-                    "online": intent.online,
-                    "reason": intent.reason,
-                    "outcome": outcome,
-                    "attempt": attempt,
-                    "retry_ms": presence_retry_delay(attempt).as_millis(),
-                }),
-            );
-        })
+    publish(intent.clone()).await.map_err(|outcome| {
+        crate::logging::warn_with_fields(
+            "daemon.relay_client",
+            "cloud presence publish will retry",
+            serde_json::json!({
+                "online": intent.online,
+                "reason": intent.reason,
+                "outcome": outcome,
+                "attempt": attempt,
+                "retry_ms": presence_retry_delay(attempt).as_millis(),
+            }),
+        );
+    })
 }
 
 fn presence_retry_delay(attempt: u32) -> Duration {

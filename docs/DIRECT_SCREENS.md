@@ -35,3 +35,33 @@ invalidates existing sessions.
    uses the existing channel and does not open a relay socket.
 3. Remove the test pairing and verify that the channel closes. Repeating
    an old renewal must never reopen that channel.
+
+## Start a screen with the relay unavailable
+
+For an account-paired machine, the operator can publish one reachable
+HTTPS address for signalling. Set these variables on the machine alongside
+the issuer verification key.
+
+| Variable | Value |
+| --- | --- |
+| `CHARIOX_DIRECT_SCREEN_URL` | Canonical HTTPS URL ending in `/direct/v1/signal`, with no query or fragment |
+| `CHARIOX_DIRECT_SCREEN_PORT` | Unused TCP port for the machine's listener on IPv4 loopback |
+| `CHARIOX_DIRECT_SCREEN_NETWORK` | `lan` (default) or `wan` for the first connection attempt |
+
+Terminate TLS on the machine and forward only this path, including the
+original Origin header, to the loopback listener. Allow POST and the
+browser's OPTIONS preflight. Use a certificate trusted by the screen.
+Keep the UI on a secure origin. Never serve it over plain HTTP on a LAN.
+
+The machine advertises the route in authenticated account presence while
+the listener is running. The account issuer must still be reachable. It
+authorizes the target, issues a short-lived admission and returns the
+machine public key. The screen sends a sealed offer directly to the
+machine. The machine checks the paired origin, issuer, scope, expiry and
+nonce before creating a WebRTC grant. Application traffic stays on the
+encrypted data channel.
+
+To check startup, stop only an isolated test relay **before** opening a new
+screen. Verify that the HTTPS offer succeeds, a Room opens and no relay
+socket is needed. Leave the issuer online. Confirm the screen still works
+after renewal. Stop the test proxy and restore the relay to check fallback.

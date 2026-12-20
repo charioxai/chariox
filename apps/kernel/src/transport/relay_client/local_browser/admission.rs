@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Loopback upgrade policy and the first-message grant/key handshake.
 
 use std::collections::VecDeque;
@@ -133,9 +135,9 @@ async fn run_listener(
                 .await
                 .unwrap_or(Err("local browser handshake timed out"));
             match admitted {
-                Ok((socket, grant)) => {
+                Ok((socket, lease)) => {
                     tokio::spawn(async move {
-                        session::run(direct, socket, grant, None).await;
+                        session::run(socket, lease, None).await;
                         drop(session);
                     });
                 }
@@ -149,11 +151,11 @@ async fn run_listener(
 // MP-08/MP-11: tungstenite's upgrade callback fixes the large `ErrorResponse` error type.
 #[allow(clippy::result_large_err)]
 async fn admit(
-    direct: &LocalBrowserDirect,
+    direct: &Arc<LocalBrowserDirect>,
     endpoint: &LocalBrowserEndpoint,
     stream: TcpStream,
     peer: SocketAddr,
-) -> Result<(LocalBrowserSocket, LocalBrowserGrant), &'static str> {
+) -> Result<(LocalBrowserSocket, super::leases::ActiveLease), &'static str> {
     if !peer.ip().is_loopback() {
         return Err("local browser peer is not loopback");
     }
@@ -193,20 +195,20 @@ async fn admit(
         Ok(socket) => socket,
         Err(_) => return Err(upgrade_refusal.unwrap_or("local browser upgrade failed")),
     };
-    let grant = handshake(direct, &endpoint.epoch, &mut socket, &origin, None).await?;
-    Ok((socket, grant))
+    let lease = handshake(direct, &endpoint.epoch, &mut socket, &origin, None).await?;
+    Ok((socket, lease))
 }
 
 /// The grant/key handshake shared by every direct carrier: challenge, the
 /// browser's proof under its relay-bound key, then the kernel's proof. A
 /// carrier set up for one grant (a WebRTC offer) admits only that grant.
 pub(super) async fn handshake<S, E>(
-    direct: &LocalBrowserDirect,
+    direct: &Arc<LocalBrowserDirect>,
     epoch: &str,
     socket: &mut S,
     origin: &str,
     expected_grant: Option<&str>,
-) -> Result<LocalBrowserGrant, &'static str>
+) -> Result<super::leases::ActiveLease, &'static str>
 where
     S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin,
 {
@@ -233,6 +235,7 @@ where
     .await;
     match result {
         Ok((grant, proof)) => {
+            let lease = direct.activate_lease(grant);
             send_frame(
                 socket,
                 &ServerHandshakeFrame::LocalConnected {
@@ -241,7 +244,7 @@ where
                 },
             )
             .await?;
-            Ok(grant)
+            Ok(lease)
         }
         Err(reason) => {
             let _ = send_frame(socket, &ServerHandshakeFrame::Close { reason }).await;
