@@ -4,11 +4,14 @@
 import { createKernelDictationPort } from "@chariox/terminal-domain/dictation"
 import {
   deviceLockRefusal,
+  DICTATION_MAX_AUDIO_BYTES,
+  DICTATION_MAX_DURATION_SECONDS,
   dictationMessage,
   DictationRecorderError,
   DictationServiceError,
   type DictationCapture,
   type DictationFailure,
+  type DictationNotice,
   type DictationPort,
   type DictationRecording,
   type LiveDictationRecording,
@@ -48,7 +51,7 @@ function failureFrom(error: unknown): DictationFailure {
       dictation_quota: "quota",
       dictation_network: "network",
       dictation_service_changed: "serviceChanged",
-      dictation_too_long: "tooLong",
+      dictation_audio_too_long: "tooLong",
       dictation_mic_muted: "micMuted",
     }
     if (mapped[code]) return mapped[code]!
@@ -79,6 +82,8 @@ export function createDictationCapture(params: {
   readonly onWords: (words: string) => void
   readonly onError: (failure: DictationFailure | "unsupported") => void
   readonly onEnd: () => void
+  readonly onStopping?: () => void
+  readonly onNotice?: (notice: DictationNotice) => void
 }): DictationCapture | null {
   const effectiveKernelId = params.options.kernelId ?? params.options.captureKernelId ?? null
   const port = params.port ?? createKernelDictationPort({
@@ -86,6 +91,8 @@ export function createDictationCapture(params: {
     dictation: params.options.navigator.dictation,
     kernelId: effectiveKernelId,
     ...(params.options.context ? { context: params.options.context } : {}),
+    ...(params.options.maxDurationMs !== undefined ? { maxDurationMs: params.options.maxDurationMs } : {}),
+    ...(params.options.maxAudioBytes !== undefined ? { maxAudioBytes: params.options.maxAudioBytes } : {}),
   })
   if (params.options.recorder?.beginLive && effectiveKernelId) {
     return createStreamingDictationCapture({ ...params, options: { ...params.options, kernelId: effectiveKernelId }, port })
@@ -94,6 +101,8 @@ export function createDictationCapture(params: {
     onWords: params.onWords,
     onError: params.onError,
     onEnd: params.onEnd,
+    ...(params.onStopping ? { onStopping: params.onStopping } : {}),
+    ...(params.onNotice ? { onNotice: params.onNotice } : {}),
   })
   return prepared.kind === "ready" ? prepared.capture : null
 }
@@ -107,15 +116,21 @@ export function createStreamingDictationCapture(params: {
   readonly onWords: (words: string) => void
   readonly onError: (failure: DictationFailure | "unsupported") => void
   readonly onEnd: () => void
+  readonly onStopping?: () => void
+  readonly onNotice?: (notice: DictationNotice) => void
 }): DictationCapture {
   const { options, handoff } = params
   const recorder = options.recorder
   const kernelId = options.kernelId
   // Only query/unmute Device.sound on the kernel that actually owns this browser's capture hardware.
   const captureKernelId = options.captureKernelId ?? null
+  const maxDurationMs = Math.max(1, options.maxDurationMs ?? DICTATION_MAX_DURATION_SECONDS * 1_000)
+  const maxAudioBytes = Math.max(2, (options.maxAudioBytes ?? DICTATION_MAX_AUDIO_BYTES) & ~1)
 
   let live = true
   let stopRequested = false
+  let reachedLimit = false
+  let limitTimer: ReturnType<typeof setTimeout> | null = null
   let sawDirectLevel = false
   let batchRecording: DictationRecording | null = null
   let liveRecording: LiveDictationRecording | null = null
@@ -125,6 +140,13 @@ export function createStreamingDictationCapture(params: {
   const pendingPcm: Uint8Array[] = []
   if (handoff?.initialPcm && handoff.initialPcm.byteLength > 0) {
     pendingPcm.push(handoff.initialPcm)
+  }
+
+  const clearLimitTimer = () => {
+    if (limitTimer !== null) {
+      clearTimeout(limitTimer)
+      limitTimer = null
+    }
   }
 
   const abortLiveRecording = () => {
@@ -149,22 +171,37 @@ export function createStreamingDictationCapture(params: {
   const fail = (error: unknown) => {
     if (!live) return
     live = false
+    clearLimitTimer()
     streamSession?.abort()
     batchRecording?.abort()
     abortLiveRecording()
     params.onError(failureFrom(error))
   }
 
+  const triggerLimitStop = () => {
+    if (!live) return
+    reachedLimit = true
+    if (stopRequested) return
+    params.onStopping?.()
+    capture.stop()
+  }
+
   const pushChunk = (pcm: Uint8Array) => {
-    if (!live || pcm.byteLength === 0) return
-    totalPcmBytes += pcm.byteLength
-    emitPcmLevelFallback(pcm)
-    bargeInController?.feedPcm(pcm)
-    if (!streamSession) {
-      pendingPcm.push(pcm)
-      return
+    if (!live || stopRequested || pcm.byteLength === 0) return
+    const remaining = Math.max(0, maxAudioBytes - totalPcmBytes) & ~1
+    const hitCap = pcm.byteLength >= remaining
+    const accepted = hitCap ? pcm.subarray(0, remaining) : pcm
+    if (accepted.byteLength > 0) {
+      totalPcmBytes += accepted.byteLength
+      emitPcmLevelFallback(accepted)
+      bargeInController?.feedPcm(accepted)
+      if (!streamSession) {
+        pendingPcm.push(accepted)
+      } else {
+        void streamSession.pushPcm(accepted).catch(fail)
+      }
     }
-    void streamSession.pushPcm(pcm).catch(fail)
+    if (hitCap) triggerLimitStop()
   }
 
   if (handoff?.takeLiveRecording) {
@@ -173,7 +210,7 @@ export function createStreamingDictationCapture(params: {
 
   let ready: Promise<void> = Promise.resolve()
 
-  return {
+  const capture: DictationCapture = {
     start() {
       ready = (async () => {
         if (!kernelId) throw new DictationRecorderError("noKernel")
@@ -221,6 +258,8 @@ export function createStreamingDictationCapture(params: {
           ...(options.context ? { context: options.context } : {}),
           enablePartials: true,
           minPartialDeltaBytes: status.service === "local" ? 16_000 : 32_000,
+          maxAudioBytes,
+          onLimitReached: triggerLimitStop,
           onPartial: update => {
             if (!live) return
             const text = update.text.trim()
@@ -248,6 +287,12 @@ export function createStreamingDictationCapture(params: {
           }
           liveRecording = begun
         }
+        if (live && !stopRequested) {
+          limitTimer = setTimeout(() => {
+            limitTimer = null
+            triggerLimitStop()
+          }, maxDurationMs)
+        }
         while (pendingPcm.length > 0 && live) {
           const queued = pendingPcm.shift()!
           if (queued.byteLength > 0) void streamSession.pushPcm(queued).catch(fail)
@@ -255,16 +300,29 @@ export function createStreamingDictationCapture(params: {
       })().catch(fail)
     },
     stop() {
+      if (!live || stopRequested) return
       stopRequested = true
+      clearLimitTimer()
       streamSession?.stopPartials()
       void (async () => {
         await ready
         if (!live) return
         streamSession?.stopPartials()
         if (batchRecording) {
-          const tail = await batchRecording.stop()
+          let tail = await batchRecording.stop()
           if (!live) return
+          const remaining = Math.max(0, maxAudioBytes - totalPcmBytes) & ~1
+          if (tail.byteLength > remaining) {
+            reachedLimit = true
+            tail = tail.subarray(0, remaining)
+          }
           if (!streamSession || totalPcmBytes + tail.byteLength < minimumStreamingPcmBytes) {
+            if (reachedLimit || streamSession?.limitReached) {
+              live = false
+              params.onNotice?.("limitReachedNoSpeech")
+              params.onEnd()
+              return
+            }
             throw new DictationRecorderError("noSpeech")
           }
           if (tail.byteLength > 0) {
@@ -275,28 +333,44 @@ export function createStreamingDictationCapture(params: {
           await liveRecording?.stop()
           if (!live) return
           if (!streamSession || totalPcmBytes < minimumStreamingPcmBytes) {
+            if (reachedLimit || streamSession?.limitReached) {
+              live = false
+              params.onNotice?.("limitReachedNoSpeech")
+              params.onEnd()
+              return
+            }
             throw new DictationRecorderError("noSpeech")
           }
         }
         if (!live) return
         const words = (await streamSession.finish()).trim()
         if (!live) return
+        const hitLimit = reachedLimit || streamSession.limitReached
         if (!words) {
           if (captureKernelId && options.navigator.requestKernel && await readDefaultInputMuted((id, req) => options.navigator.requestKernel!(id, req), captureKernelId)) {
             throw new DictationRecorderError("micMuted")
+          }
+          if (hitLimit) {
+            live = false
+            params.onNotice?.("limitReachedNoSpeech")
+            params.onEnd()
+            return
           }
           throw new DictationRecorderError("noSpeech")
         }
         live = false
         params.onWords(words)
+        if (hitLimit) params.onNotice?.("limitReached")
         params.onEnd()
       })().catch(fail)
     },
     abort() {
       live = false
+      clearLimitTimer()
       streamSession?.abort()
       batchRecording?.abort()
       abortLiveRecording()
     },
   }
+  return capture
 }

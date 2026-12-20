@@ -3,6 +3,7 @@
 // Streams 16 kHz mono s16le PCM chunks to the kernel while speaking, emits
 // progressive partial transcripts, and interrupts active TTS playback on speech onset.
 import type { KernelId, KernelLink, KernelRequest } from "../platform/kernel-link.js"
+import { DICTATION_MAX_AUDIO_BYTES } from "../platform/dictation.js"
 import { DictationServiceError } from "./dictation-error.js"
 import { dictationFailureOf } from "./dictation-requests.js"
 import type { DictationContext } from "./kernel-dictation.js"
@@ -147,11 +148,19 @@ let streamCounter = 0
 
 export interface StreamingDictationSession {
   readonly uploadId: string
+  readonly limitReached: boolean
   pushPcm(pcm: Uint8Array): Promise<PartialTranscriptUpdate | null>
   /** Stop launching or delivering partial transcripts once the user stops recording. */
   stopPartials(): void
   finish(): Promise<string>
   abort(): void
+}
+
+function isAudioTooLongError(error: unknown): boolean {
+  if (error instanceof DictationServiceError && error.failure === "tooLong") return true
+  if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "dictation_audio_too_long") return true
+  const message = error instanceof Error ? error.message : String(error)
+  return message.includes("dictation_audio_too_long")
 }
 
 /** Streams PCM chunks to the kernel while speaking, requesting bounded partial hypotheses along the way. */
@@ -162,20 +171,31 @@ export function createStreamingDictationSession(
     readonly onPartial?: (update: PartialTranscriptUpdate) => void
     readonly minPartialDeltaBytes?: number
     readonly enablePartials?: boolean
+    readonly maxAudioBytes?: number
+    readonly onLimitReached?: () => void
   } = {},
 ): StreamingDictationSession {
   const uploadId = `stream-${Date.now().toString(36)}-${++streamCounter}`
   const minDelta = options.minPartialDeltaBytes ?? MIN_PARTIAL_DELTA_BYTES
+  const maxAudioBytes = Math.max(2, (options.maxAudioBytes ?? DICTATION_MAX_AUDIO_BYTES) & ~1)
   let uploadedBytes = 0
   let lastPartialBytes = 0
   let aborted = false
   let finishing = false
   let closed = false
+  let limitReached = false
   let uploadError: unknown = null
   let partialInFlight = false
   let partialsDisabled = options.enablePartials === false
   let queue: Promise<void> = Promise.resolve()
   let queued: { frames: Uint8Array[]; result: Promise<PartialTranscriptUpdate | null> } | null = null
+
+  const markLimitReached = () => {
+    if (limitReached) return
+    limitReached = true
+    partialsDisabled = true
+    options.onLimitReached?.()
+  }
 
   const serialize = <T>(work: () => Promise<T>): Promise<T> => {
     const next = queue.then(work, work)
@@ -195,6 +215,7 @@ export function createStreamingDictationSession(
       || message.includes("dictation_quota")
       || message.includes("dictation_vault_locked")
       || message.includes("dictation_mic_muted")
+      || message.includes("dictation_audio_too_long")
     )
   }
 
@@ -239,9 +260,10 @@ export function createStreamingDictationSession(
 
   return {
     uploadId,
+    get limitReached() { return limitReached },
     pushPcm(pcm) {
       const evenLength = pcm.byteLength - (pcm.byteLength % 2)
-      if (aborted || finishing || closed || evenLength === 0) return Promise.resolve(null)
+      if (aborted || finishing || closed || limitReached || evenLength === 0) return Promise.resolve(null)
       // The microphone can deliver several frames per relay round trip. Send those together
       // as soon as the preceding append completes, without delaying the first frame or finish.
       const frame = pcm.subarray(0, evenLength)
@@ -252,8 +274,11 @@ export function createStreamingDictationSession(
       const frames = [frame]
       const result = serialize(async (): Promise<{ readonly pending: Promise<PartialTranscriptUpdate | null> } | null> => {
         queued = null
-        if (aborted || closed) return null
-        const slice = frames.length === 1 ? frame : joinFrames(frames)
+        if (aborted || closed || limitReached) return null
+        const rawSlice = frames.length === 1 ? frame : joinFrames(frames)
+        const remaining = Math.max(0, maxAudioBytes - uploadedBytes) & ~1
+        const hitCap = rawSlice.byteLength >= remaining
+        const slice = hitCap ? rawSlice.subarray(0, remaining) : rawSlice
         for (let pos = 0; pos < slice.byteLength; pos += MAX_CHUNK_BYTES) {
           if (aborted || closed) return null
           const piece = slice.subarray(pos, pos + MAX_CHUNK_BYTES)
@@ -269,12 +294,21 @@ export function createStreamingDictationSession(
               },
             }, { timeoutMs: APPEND_TIMEOUT_MS })
           } catch (error) {
+            if (isAudioTooLongError(error) && uploadedBytes > 0) {
+              // Kernel preserved everything captured up to the limit; stop uploading and let finish() transcribe it.
+              markLimitReached()
+              return null
+            }
             const mapped = dictationFailureOf(error)
             aborted = true
             uploadError = mapped
             throw mapped
           }
           uploadedBytes += piece.byteLength
+        }
+        if (hitCap) {
+          markLimitReached()
+          return null
         }
         if (aborted || finishing || closed || partialsDisabled || partialInFlight || uploadedBytes - lastPartialBytes < minDelta) {
           return null
@@ -336,6 +370,8 @@ export interface KernelStreamingDictation {
       readonly onPartial?: (update: PartialTranscriptUpdate) => void
       readonly minPartialDeltaBytes?: number
       readonly enablePartials?: boolean
+      readonly maxAudioBytes?: number
+      readonly onLimitReached?: () => void
     },
   ): StreamingDictationSession
   close(): Promise<void>

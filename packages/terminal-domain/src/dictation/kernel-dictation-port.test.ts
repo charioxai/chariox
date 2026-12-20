@@ -178,3 +178,40 @@ test("a device_locked refusal aborts active capture quietly without surfacing an
   assert.equal(aborts, 1)
   assert.deepEqual(errors, ["aborted"])
 })
+
+test("row 1422: non-streaming port auto-stops at maxDurationMs, clamps to maxAudioBytes, transcribes, and reports limitReached", async () => {
+  const events: string[] = []
+  let transcribedBytes = 0
+  const oversized = new Uint8Array(20_000).fill(3)
+  const port = createKernelDictationPort({
+    kernelId,
+    maxDurationMs: 25,
+    maxAudioBytes: 12_000,
+    recorder: {
+      async begin() {
+        return { async stop() { return oversized }, abort() {} }
+      },
+    },
+    dictation: {
+      async status() {
+        return { configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", modelSizeBytes: 10, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "ready" } }
+      },
+      async transcribe(_id, pcm) {
+        transcribedBytes = pcm.byteLength
+        return "captured before two minute limit"
+      },
+    },
+  })
+  const prepared = port.createCapture({
+    onStopping: () => events.push("stopping"),
+    onWords: words => events.push(`words:${words}`),
+    onNotice: notice => events.push(`notice:${notice}`),
+    onError: error => events.push(`error:${error}`),
+    onEnd: () => events.push("end"),
+  })
+  if (prepared.kind !== "ready") throw new Error("unsupported")
+  prepared.capture.start()
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(transcribedBytes, 12_000, "oversized recording is clamped cleanly instead of dropped")
+  assert.deepEqual(events, ["stopping", "words:captured before two minute limit", "notice:limitReached", "end"])
+})

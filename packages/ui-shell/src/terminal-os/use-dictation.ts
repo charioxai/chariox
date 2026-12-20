@@ -51,6 +51,8 @@ export interface StreamingDictationOptions {
   readonly context?: { readonly sessionId: string; readonly agentId: string }
   readonly speakerBridgeRef?: MutableRefObject<VoicePlaybackBridge | null>
   readonly screenLocked?: boolean | undefined
+  readonly maxDurationMs?: number | undefined
+  readonly maxAudioBytes?: number | undefined
 }
 
 const loadRunner = () => import("./streaming-dictation-runner.js")
@@ -191,6 +193,8 @@ export function useDictation(
           setLevels(current => [...current.slice(1), clamped])
         },
         onWords: words => { if (recognition.current === session) { session.words = words; setPartialText(""); callbacks.current.onWords(words) } },
+        onStopping: () => { if (recognition.current === session && !session.stopping) { session.stopping = true; setLevels(silentLevels); setPhase("transcribing") } },
+        onNotice: notice => { if (recognition.current === session) callbacks.current.notify(messageFor(notice)) },
         onError: error => onError(error, error === "aborted" || error === "modelNeeded" ? undefined : messageFor(error)),
         onEnd: () => { if (recognition.current === session) { recognition.current = null; setPartialText(""); setLevels(silentLevels); setPhase("idle"); session.settle({ words: session.words, cancelled: false }) } },
       })

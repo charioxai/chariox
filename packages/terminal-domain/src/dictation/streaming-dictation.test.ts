@@ -311,6 +311,61 @@ test("row 1397: dictation_quota disables further partials for the active utteran
   await assert.rejects(() => session.finish(), /dictation_quota/)
 })
 
+test("row 1422: streaming session clamps at maxAudioBytes, signals onLimitReached, and transcribes captured speech", async () => {
+  const appended: number[] = []
+  let limitNotified = 0
+  const session = createStreamingDictationSession(
+    async request => {
+      const cmd = (request as { Dictation: { command: { op: string; offset?: number; pcm_base64?: string } } }).Dictation.command
+      if (cmd.op === "append_audio") {
+        appended.push(Buffer.from(cmd.pcm_base64!, "base64").length)
+        return { Dictation: { result: { event: "audio_accepted" } } }
+      }
+      assert.equal(cmd.op, "transcribe")
+      return { Dictation: { result: { event: "transcript", text: "kept all speech up to limit" } } }
+    },
+    { enablePartials: false, maxAudioBytes: 10_000, onLimitReached: () => { limitNotified += 1 } },
+  )
+  await session.pushPcm(new Uint8Array(6_000))
+  assert.equal(session.limitReached, false)
+  assert.equal(limitNotified, 0)
+  await session.pushPcm(new Uint8Array(8_000))
+  assert.equal(session.limitReached, true)
+  assert.equal(limitNotified, 1)
+  await session.pushPcm(new Uint8Array(4_000))
+  assert.equal(limitNotified, 1, "onLimitReached fires once")
+  assert.deepEqual(appended, [6_000, 4_000], "audio is clamped cleanly at maxAudioBytes")
+  assert.equal(await session.finish(), "kept all speech up to limit")
+})
+
+test("row 1422: kernel dictation_audio_too_long after partial upload preserves speech and transcribes cleanly on finish", async () => {
+  let limitNotified = 0
+  let transcribeCalls = 0
+  const session = createStreamingDictationSession(
+    async request => {
+      const cmd = (request as { Dictation: { command: { op: string; offset?: number } } }).Dictation.command
+      if (cmd.op === "append_audio") {
+        if ((cmd.offset ?? 0) > 0) {
+          throw Object.assign(new Error("The recording reached the two-minute limit. (code=dictation_audio_too_long retryable=false)"), { code: "dictation_audio_too_long" })
+        }
+        return { Dictation: { result: { event: "audio_accepted" } } }
+      }
+      if (cmd.op === "transcribe") {
+        transcribeCalls += 1
+        return { Dictation: { result: { event: "transcript", text: "preserved from kernel buffer" } } }
+      }
+      throw new Error(`unexpected op ${cmd.op}`)
+    },
+    { enablePartials: false, onLimitReached: () => { limitNotified += 1 } },
+  )
+  await session.pushPcm(new Uint8Array(16_000))
+  await session.pushPcm(new Uint8Array(16_000))
+  assert.equal(session.limitReached, true)
+  assert.equal(limitNotified, 1)
+  assert.equal(await session.finish(), "preserved from kernel buffer")
+  assert.equal(transcribeCalls, 1)
+})
+
 test("row 1397 r2: stopPartials prevents large post-Stop tail pushPcm from launching or awaiting transcribe_partial", async () => {
   const ops: string[] = []
   const partials: string[] = []

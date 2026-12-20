@@ -31,7 +31,7 @@ export function dictationFailureOf(error: unknown): DictationServiceError {
   const message = error instanceof Error ? error.message : String(error)
   const code = errorCode(error)
   if (code === "device_locked") return Object.assign(new DictationServiceError("kernelUnreachable", message), { code })
-  const providerFailures: Record<string, DictationServiceFailure> = { dictation_service_changed: "serviceChanged", dictation_no_key: "noKey", dictation_vault_locked: "vaultLocked", dictation_bad_key: "badKey", dictation_quota: "quota", dictation_network: "network", dictation_mic_muted: "micMuted" }
+  const providerFailures: Record<string, DictationServiceFailure> = { dictation_service_changed: "serviceChanged", dictation_no_key: "noKey", dictation_vault_locked: "vaultLocked", dictation_bad_key: "badKey", dictation_quota: "quota", dictation_network: "network", dictation_mic_muted: "micMuted", dictation_audio_too_long: "tooLong" }
   if (code && providerFailures[code]) return new DictationServiceError(providerFailures[code], message)
   if (code === "dictation_model_missing") return new DictationServiceError("modelNeeded", message)
   if (code?.startsWith("dictation_")) return new DictationServiceError("transcriptionFailed", message)
