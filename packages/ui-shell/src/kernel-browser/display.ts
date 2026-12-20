@@ -8,7 +8,7 @@ import { browserDisplayBinaryEventMinimumProtocol } from "@chariox/kernel-transp
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { KernelBrowserInput, KernelBrowserDisplayTarget } from "../kernel/kernel-types-kernel-browser.js"
 import { loadModule } from "../load-module.js"
-import { isRetiredBrowserLifecycleFailure } from "@chariox/kernel-transport/browser-kernel-errors"
+import { isRetiredBrowserLifecycleFailure, isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
 import { registerComposedFrame } from "./composed-frame.js"
 
 /** the `browser_window` display target (the owner's window, not a Tab). */
@@ -135,7 +135,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
  const module=loadPresenter?await loadPresenter():await loadModule<PresenterModule>(new URL(__CHARIOX_BROWSER_DISPLAY_PRESENTER_URL__,canvas.ownerDocument.location.href).href)
  const document=canvas.ownerDocument,abort=new AbortController()
  let documentId: string | undefined
- let closed=false,skipRemoteClose=false,paint=0,acknowledged=0,viewport: BrowserViewport | null = null
+ let closed=false,skipRemoteClose=false,remoteRetired=false,paint=0,acknowledged=0,viewport: BrowserViewport | null = null
  // A paint wakes a waiting next() at once; the short poll only notices errors and the deadline.
  let painted:(()=>void)|undefined
  const visible=async()=>{
@@ -206,10 +206,18 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
    // bounds ACK requests and keeps the pushed relay lease alive.
    if(request.KernelBrowser?.command?.op==="display_next")await visible()
    const op=request.KernelBrowser?.command?.op
-   if(closed&&skipRemoteClose&&(op==="unsubscribe"||op==="display_suspend"))return {KernelBrowser:{result:{}}}
+   if(closed&&(skipRemoteClose||remoteRetired)&&(op==="unsubscribe"||op==="display_suspend"))return {KernelBrowser:{result:{}}}
    if(closed&&op!=="unsubscribe"&&op!=="display_suspend")throw Error("Browser display closed")
    const lifecycle=op==="display_subscribe"||op==="display_resume"||op==="unsubscribe"
-   const response=await client.send(request,{timeoutMs:30_000,retryOnTimeout:false,...(lifecycle?{expectedFailure:isRetiredBrowserLifecycleFailure}:{})})
+   let response: unknown
+   try {
+    response=await client.send(request,{timeoutMs:30_000,retryOnTimeout:false,...(lifecycle?{expectedFailure:isRetiredBrowserLifecycleFailure}:{})})
+   } catch (error) {
+    if ((op==="display_next"||op==="display_ack"||op==="display_park"||op==="display_focus"||op==="display_input")&&isRetiredDisplayReference(error)) {
+     remoteRetired=true
+    }
+    throw error
+   }
    // A pushed frame can arrive while registerBrowserDisplay is still awaiting
    // its relay binding. Keep the admitted subscribe reply before that await.
    if(op==='display_subscribe'||op==='display_resume'){
@@ -259,7 +267,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
    if(closed)return;closed=true;skipRemoteClose=options?.skipRemote===true;abort.abort();unregisterComposed()
    if(!options?.preserveFrame&&negotiatedId&&canvas.dataset.displaySubId===negotiatedId)delete canvas.dataset.displaySubId
    // The presenter suspends whenever it can report a hint; a normal close retires the producer.
-   if(!options?.suspend)delete presenterOptions.onResumeHint
+   if(!options?.suspend||remoteRetired)delete presenterOptions.onResumeHint
    await display.close(options)
   },
  }

@@ -1002,3 +1002,20 @@ test("Wi-Fi connect allows the owner card and join to finish and never replays o
   await rejected
   assert.equal(h.sentFrames.length, 1)
 })
+
+test("row 1436: CallUserAppView chariox.lease heartbeat never replays on reconnect while ordinary App calls still replay", async t => {
+  const h = requestSenderHarness({ requestIds: ["lease-1", "call-1"], commandIds: ["cmd-lease", "cmd-call"], stableSocket: true })
+  t.after(() => h.pendingRequests.rejectAll("cleanup"))
+  const lease = h.sender.send({ CallUserAppView: { view_id: "user-app-1", method: "chariox.lease", input: {} } })
+  const rejectedLease = assert.rejects(lease, /renewing App view lease/i)
+  const appCall = h.sender.send<{ ok: true }>({ CallUserAppView: { view_id: "user-app-1", method: "list_messages", input: {} } })
+  await waitForArrayCount(h.sentFrames, 2)
+
+  h.reconnect()
+  assert.equal(await h.sender.replayPendingControlRequests(), 1, "only the non-lease App call replays")
+  await rejectedLease
+  assert.equal(h.sentFrames.length, 3)
+  assert.equal(JSON.parse(h.sentFrames[2] ?? "{}").request_id, "call-1")
+  h.pendingRequests.take("call-1")!.resolve({ ok: true })
+  assert.deepEqual(await appCall, { ok: true })
+})

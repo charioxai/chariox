@@ -15,7 +15,7 @@ import { browserWindowDisplayMinimumProtocol, type attachBrowserDisplay, type Br
 import { mirrorRequiresVideo, supportsBrowserLiveResize, supportsBrowserMirror, supportsBrowserMirror2 } from "./mirror-policy.js"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
-import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure } from "@chariox/kernel-transport/browser-kernel-errors"
+import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure, isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
 import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type TypingAction } from "../kernel/mirror-typing-hold.js"
 import { captureRecoveryTyping, type RecoveryCapture } from "./recovery-typing.js"
 import { LinkProbe } from "@chariox/kernel-transport/link-probe"
@@ -647,7 +647,7 @@ export function startBrowserPage(options: {
     // (< 454) or with the display flag off shows the view as unavailable.
     for (let delay=250; active; delay=Math.min(8000,delay*2)) {
       if(displayReady&&!displayReady.value){await waitForReadiness(displayReady,retryAbort.signal);if(!active)return false;delay=250}
-      let interrupted=false, bindingRetired=false, reconnect=false, displayUnavailable=false
+      let interrupted=false, bindingRetired=false, reconnect=false, displayUnavailable=false, displayRetired=false
       let probeLoopActive=true, probePromoted=false, probeRunning=false
       let probeTimer:ReturnType<typeof setTimeout>|undefined
       let probePromise:Promise<Mirror2Outcome>|undefined
@@ -728,10 +728,11 @@ export function startBrowserPage(options: {
         }
         warned=interrupted=true
         displayUnavailable=(displayReady!==undefined&&!displayReady.value)||isDisplayUnavailableError(error)
+        displayRetired=isRetiredDisplayReference(error)
         // the kernel retired this document-bound crop.
         // Its old page's fallback deadline must not delay observing a new page.
         // Transport/decode failures keep the existing bounded video recovery.
-        bindingRetired=!displayUnavailable&&!!display?.region&&(error instanceof BrowserKernelRequestError&&error.code==="user_domain_stale_reference"
+        bindingRetired=!displayUnavailable&&!!display?.region&&(displayRetired
           ||error instanceof Error&&/^MD-DISPLAY: push pump (?:stopped|failed)$/.test(error.message))
         // Row 487: this view's own resize retired the crop (or refused a subscribe while the window re-binds). The same page
         // goes on at the new size: subscribe again at once, keeping the picture, with no mirror retry, backoff or notice.
@@ -747,7 +748,8 @@ export function startBrowserPage(options: {
         probeLoopActive=false
         clearTimeout(probeTimer);probeTimer=undefined
         if(!probePromoted&&probePromise){stopBgProbe();await bounded(probePromise,teardownMs)}
-        await bounded(display?.close({preserveFrame:active,suspend:active&&interrupted&&!displayUnavailable,...(displayUnavailable?{skipRemote:true}:{})}),teardownMs);display=undefined
+        const skipRemote=displayUnavailable||displayRetired
+        await bounded(display?.close({preserveFrame:active,suspend:active&&interrupted&&!skipRemote,...(skipRemote?{skipRemote:true}:{})}),teardownMs);display=undefined
       }
       if(displayUnavailable){
         probe.stop()

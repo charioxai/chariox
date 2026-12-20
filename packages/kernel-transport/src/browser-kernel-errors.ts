@@ -35,6 +35,14 @@ export function isRetiredBrowserLifecycleFailure(_message: string, code?: string
   return code === "user_domain_stale_reference"
 }
 
+/** True when the kernel has already retired this display reference or epoch. */
+export function isRetiredDisplayReference(error: unknown): boolean {
+  const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+    ? error.code
+    : ""
+  return code === "user_domain_stale_reference" || code === "user_domain_stale_epoch"
+}
+
 export function isAttachmentNotFoundError(error: unknown): error is BrowserKernelRequestError {
   return error instanceof BrowserKernelRequestError && error.code === "attachment_not_found"
 }

@@ -6,6 +6,7 @@ import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import { attachBrowserDisplay } from "./display.js"
 import { browserFailureReason, emitBrowserDiagnostic } from "./diagnostics.js"
 import { abortableWait, isDisplayUnavailableError, waitForReadiness, waitUntilDisplayReady, type DisplayReadiness } from "./display-readiness.js"
+import { isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
 import { watchElement } from "./watched.js"
 
 /** (BROWSER-UX-05/09, protocol 560): the owner's view of the kernel Chrome window's page area,
@@ -65,7 +66,7 @@ export function WindowLayer({ client, tabId, generation, deviceScaleFactor, wind
           continue
         }
         first = false
-        let idleSince = 0, suspended = false, unavailableDisplay = false
+        let idleSince = 0, suspended = false, unavailableDisplay = false, retiredDisplay = false
         try {
           display = await attachBrowserDisplay(client, { tab_id: tabId, generation, device_scale_factor: deviceScaleFactor, target: { kind: "browser_window", window_generation: windowGeneration } }, screen, undefined, { resume, watched, presentedSize: viewport => { if (!active) return; lastViewport.current = viewport; project() } })
           while (active) {
@@ -76,10 +77,12 @@ export function WindowLayer({ client, tabId, generation, deviceScaleFactor, wind
           }
         } catch (error) {
           unavailableDisplay = (displayReady !== undefined && !displayReady.value) || isDisplayUnavailableError(error)
+          retiredDisplay = isRetiredDisplayReference(error)
           if (active) emitBrowserDiagnostic(screen, { stage: "window_display_error", reason: browserFailureReason(error), elapsed_ms: Math.round(performance.now() - started) })
         } finally {
           if (active) painted.current(false)
-          await display?.close({ preserveFrame: active, suspend: active && !unavailableDisplay, ...(unavailableDisplay ? { skipRemote: true } : {}) }).catch(() => {}); display = undefined
+          const skipRemote = unavailableDisplay || retiredDisplay
+          await display?.close({ preserveFrame: active, suspend: active && !skipRemote, ...(skipRemote ? { skipRemote: true } : {}) }).catch(() => {}); display = undefined
         }
         if (!active) return
         if (unavailableDisplay) {

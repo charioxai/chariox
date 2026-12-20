@@ -587,8 +587,14 @@ export async function openNativeAppView(
     await delivery.close().catch(() => undefined)
     if (delivery.descriptor.generation !== opened.generation) throw new Error("The App was updated while its view opened")
     const renew = () => link.send<Leased>({ CallUserAppView: { view_id: viewId, method: "chariox.lease", input: {} } })
+    const held = async () => {
+      const views = (await link.send<Listed>({ ListUserAppViews: {} })).UserAppViewsListed?.views
+      if (!Array.isArray(views)) throw new Error("The machine did not list the App views")
+      return views.some(view => view.view_id === viewId)
+    }
     const leaseMs = grantedLeaseMs(await renew())
     if (leaseMs === null) throw new Error("The machine did not grant the view a lease")
+    let lastRenewedAt = Date.now(), renewInFlight = false
     let markEnded = () => {}
     const endedSignal = new Promise<void>(resolve => { markEnded = resolve })
     // A closed or crashed tab never closes its view; the kernel ends it once nothing renews it, so renew well inside the lease.
@@ -597,12 +603,52 @@ export async function openNativeAppView(
       stopRenewing()
       markEnded()
     }
-    const timer = setInterval(() => {
-      // An answer without a lease (the kernel's own "no such view" or a call that found the view closed) says the view is gone;
-      // so does a refusal. A dropped link says nothing and is retried at the next beat.
-      renew().then(answer => { if (grantedLeaseMs(answer) === null) end() }, error => { if (refusedByKernel(error)) end() })
-    }, leaseMs / 4)
-    stopRenewing = () => clearInterval(timer)
+    const beat = async () => {
+      if (ended || renewInFlight) return
+      const status = link.status?.()
+      if (status && status.state !== "ready") return
+      renewInFlight = true
+      try {
+        // After a phone sleep, background throttle, or network outage >= leaseMs, check
+        // ListUserAppViews (which never refuses) before sending a doomed chariox.lease call.
+        if (Date.now() - lastRenewedAt >= leaseMs) {
+          let stillHeld: boolean
+          try { stillHeld = await held() } catch (error) {
+            if (refusedByKernel(error)) end()
+            return
+          }
+          if (ended) return
+          if (!stillHeld) { end(); return }
+        }
+        // An answer without a lease (the kernel's own "no such view" or a call that found the view closed) says the view is gone;
+        // so does a refusal. A dropped link says nothing and is retried at the next beat.
+        const answer = await renew()
+        if (grantedLeaseMs(answer) === null) end()
+        else lastRenewedAt = Date.now()
+      } catch (error) {
+        if (refusedByKernel(error)) end()
+      } finally {
+        renewInFlight = false
+      }
+    }
+    const timer = setInterval(() => { void beat() }, leaseMs / 4)
+    const doc = typeof document !== "undefined" ? document : undefined
+    const onVisibilityChange = () => {
+      if (!ended && doc && !doc.hidden && Date.now() - lastRenewedAt >= leaseMs / 4) {
+        void beat()
+      }
+    }
+    const stopStatus = link.onStatus?.(status => {
+      if (!ended && status.state === "ready" && Date.now() - lastRenewedAt >= leaseMs / 4) {
+        void beat()
+      }
+    }) ?? (() => {})
+    doc?.addEventListener?.("visibilitychange", onVisibilityChange)
+    stopRenewing = () => {
+      clearInterval(timer)
+      stopStatus()
+      doc?.removeEventListener?.("visibilitychange", onVisibilityChange)
+    }
     return {
       viewId,
       generation: opened.generation,
@@ -611,11 +657,7 @@ export async function openNativeAppView(
       tier: delivery.tier,
       ended: endedSignal,
       close,
-      async held() {
-        const views = (await link.send<Listed>({ ListUserAppViews: {} })).UserAppViewsListed?.views
-        if (!Array.isArray(views)) throw new Error("The machine did not list the App views")
-        return views.some(view => view.view_id === viewId)
-      },
+      held,
       async call(method, input, options) {
         const operationId = options?.operation_id ?? options?.operationId
         const scopeId = options?.scope_id ?? options?.scopeId
@@ -645,6 +687,7 @@ export async function openNativeAppView(
         const outcome = response.UserAppViewCallResult
         if (!outcome) throw new Error("The machine did not answer the call")
         if (outcome.error) throw coded(String(outcome.error.code), String(outcome.error.message))
+        lastRenewedAt = Date.now()
         return outcome.result
       },
     }

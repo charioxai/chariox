@@ -8,6 +8,7 @@ import type { BrowserViewport } from "./input.js"
 import { bindBrowserCanvasInput } from "./canvas-text-input.js"
 import { browserFailureReason, emitBrowserDiagnostic } from "./diagnostics.js"
 import { abortableWait, isDisplayUnavailableError, waitForReadiness, waitUntilDisplayReady, type DisplayReadiness } from "./display-readiness.js"
+import { isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
 import { browserInputInterrupted, browserInputWaiting, browserTabStripInterrupted } from "./failure-wording.js"
 import { bindBrowserCanvasWheel } from "./canvas-wheel-input.js"
 import { supportsBrowserChromePopups, supportsWarmOmniboxList } from "./mirror-policy.js"
@@ -157,7 +158,7 @@ export function ChromeBand({ client, tabId, generation, deviceScaleFactor, windo
           if (!active) return
           delay = 250
         }
-        let unavailableDisplay = false
+        let unavailableDisplay = false, retiredDisplay = false
         try {
           display = await attachDisplay(client, { tab_id: tabId, generation, device_scale_factor: deviceScaleFactor, target: { kind: "browser_chrome", window_generation: windowGeneration } }, screen, undefined, { resume, watched, presentedSize: viewport => { lastViewport.current = viewport; if (fit.current) { const extra = viewport.width - fit.current; if (extra >= 0 && extra <= 32) frameExtra.current = extra } projectNow() } })
           deadline = firstFrameDeadline(watched)
@@ -173,6 +174,7 @@ export function ChromeBand({ client, tabId, generation, deviceScaleFactor, windo
         } catch (error) {
           lastFailure = browserFailureReason(error)
           unavailableDisplay = (displayReady !== undefined && !displayReady.value) || isDisplayUnavailableError(error)
+          retiredDisplay = isRetiredDisplayReference(error)
           if (active) {
             emitBrowserDiagnostic(screen,{stage:"chrome_display_error",reason:lastFailure,elapsed_ms:Math.round(performance.now()-started)})
             if (!unavailableDisplay) interruption.raised(browserTabStripInterrupted(lastFailure))
@@ -183,7 +185,7 @@ export function ChromeBand({ client, tabId, generation, deviceScaleFactor, windo
             if (!painted && !rebinding && !unavailableDisplay) { active = false; unavailable.current(); return }
           }
         }
-        finally { ready = false; deadline?.close(); deadline = undefined; await display?.close({ preserveFrame: active, suspend: active && !unavailableDisplay, ...(unavailableDisplay ? { skipRemote: true } : {}) }).catch(() => {}); display = undefined }
+        finally { ready = false; deadline?.close(); deadline = undefined; const skipRemote = unavailableDisplay || retiredDisplay; await display?.close({ preserveFrame: active, suspend: active && !skipRemote, ...(skipRemote ? { skipRemote: true } : {}) }).catch(() => {}); display = undefined }
         if (!active) return
         if (unavailableDisplay) {
           await waitUntilDisplayReady({ client, ready: displayReady, requireWindow: true, signal: abort.signal, active: () => active })
