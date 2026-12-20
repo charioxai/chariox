@@ -135,13 +135,29 @@ export function sanitizeMirrorCss(text, base, resource) {
   // Custom properties and var()-bearing declarations keep their source tokens,
   // so every url() spelling occurs; image-set() strings are URLs too.
   if (/image-set\(/i.test(out)) out = out.replace(/((?:-webkit-)?image-set\()([^()]*(?:\([^()]*\)[^()]*)*)\)/gi, (_, open, body) => `${open}${imageSetUrls(body)})`);
-  const urls = /url\(/i.test(out), fontFaces = !urls ? [] : [...out.matchAll(/@font-face\s*\{[^}]*\}/g)].map(match => [match.index, match.index + match[0].length]);
+  const fontFaceDescriptor = body => {
+    const prop = name => {
+      const match = new RegExp(`(?:^|[;\\s])${name}\\s*:\\s*([^;]+)`, 'i').exec(body);
+      return match ? match[1].trim() : '';
+    };
+    const family = prop('font-family');
+    if (!family) return null;
+    return {
+      family,
+      style: prop('font-style') || 'normal',
+      weight: prop('font-weight') || 'normal',
+      stretch: prop('font-stretch') || 'normal',
+      unicodeRange: prop('unicode-range') || 'U+0-10FFFF',
+    };
+  };
+  const urls = /url\(/i.test(out), fontFaces = !urls ? [] : [...out.matchAll(/@font-face\s*\{([^}]*)\}/gi)].map(match => [match.index, match.index + match[0].length, fontFaceDescriptor(match[1])]);
   const unescape = value => value.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|([\s\S]))/g, (_, hex, char) => hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff) || 0xfffd) : char);
   if (urls) out = out.replace(/url\(\s*(?:"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|((?:[^)\s"'\\]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n])*))\s*\)/gi, (_, double, single, bare, at) => {
     const value = unescape(double ?? single ?? bare ?? '');
     if (!value) return 'none';
     if (value.startsWith('#')) return `url("#${value.slice(1).replace(/[^\w-]/g, '')}")`;
-    const key = resource(value, base, fontFaces.some(([start, end]) => at >= start && at < end) ? 'font' : 'image');
+    const fontFace = fontFaces.find(([start, end]) => at >= start && at < end);
+    const key = fontFace ? resource(value, base, 'font', fontFace[2]) : resource(value, base, 'image');
     return key ? `url("mr:${key}")` : 'none';
   });
   // Native pseudo state belongs to selectors, not escaped class names or page strings.
@@ -353,7 +369,36 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // CSS-referenced images (stylesheets and inline styles) cannot be deferred just because a
     // hidden or off-screen <img> preloads the same URL.
-    const cssResource = (raw, base, kind) => { const key = resource(raw, base, kind); if (key && kind !== 'font') cssKeys.add(key); return key; };
+    const fontFaceDescriptors = new Map();
+    const normalizeFontRange = value => value.replace(/^(\S+)\s+\1$/, '$1');
+    const normalizeFontWeight = value => {
+      const v = normalizeFontRange(String(value || '').trim().toLowerCase().replace(/\s+/g, ' '));
+      if (!v || v === 'normal') return '400';
+      if (v === 'bold') return '700';
+      return v;
+    };
+    const normalizeFontStretch = value => {
+      const v = normalizeFontRange(String(value || '').trim().toLowerCase().replace(/\s+/g, ' '));
+      return !v || v === 'normal' ? '100%' : v;
+    };
+    const normalizeUnicodeRange = value => String(value || 'U+0-10FFFF').replace(/\s+/g, '').toUpperCase().replace(/(U\+|-)(?:0+(?=[0-9A-F]))/g, '$1');
+    const fontFaceKey = face => JSON.stringify([
+      String(face.family || '').replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase(),
+      normalizeFontRange(String(face.style || '').trim().toLowerCase().replace(/\s+/g, ' ')) || 'normal',
+      normalizeFontWeight(face.weight),
+      normalizeFontStretch(face.stretch),
+      normalizeUnicodeRange(face.unicodeRange),
+    ]);
+    const cssResource = (raw, base, kind, face = null) => {
+      const key = resource(raw, base, kind);
+      if (key && kind !== 'font') cssKeys.add(key);
+      if (key && kind === 'font' && face && typeof face === 'object') {
+        let set = fontFaceDescriptors.get(key);
+        if (!set) fontFaceDescriptors.set(key, set = new Set());
+        set.add(fontFaceKey(face));
+      }
+      return key;
+    };
     // With `clean`, each sheet's own rules are sanitized against that sheet's base
     // (an imported sheet's url() is relative to the imported sheet).
     // An element's own href or src value travels (as `chariox-href`, `chariox-src`) only once a sheet of this document
@@ -377,7 +422,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // occurrences register here in the sanitizer's own order, so the keys, this registry and its side effects are those of
     // sheetCss. Only the occurrences, the part's image-set() text (occurrence numbers `mr:r<n>`) and its href/src selectors come in.
     const sheetKeys = parts => parts.map(({ urls, imageSets, densityMedia, values }) => {
-      const keys = urls.map(([value, base, kind]) => cssResource(String(value), String(base), String(kind)));
+      const keys = urls.map(([value, base, kind, face]) => cssResource(String(value), String(base), String(kind), face && typeof face === 'object' ? face : null));
       const remap = text => String(text).replace(/url\("mr:r(\d+)"\)/g, (_, n) => keys[n - 1] ? `url("mr:${keys[n - 1]}")` : 'none');
       if (imageSets) loadViewerOptions(remap(imageSets), document);
       if (densityMedia) loadViewerOptions(remap(densityMedia), document);
@@ -2727,6 +2772,21 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const resourceImages = () => imageNodes.values();
     // W0-T1: a file loads once whatever fragments name it (an SVG stack's icons): each fragment's key counts as loaded with it.
     const unhashed = url => { const at = url.indexOf('#'); return at < 0 ? url : url.slice(0, at); };
+    const activeFontKeys = () => {
+      if (!fontFaceDescriptors.size) return { active: [] };
+      const active = new Set();
+      for (const doc of resourceDocuments()) {
+        for (const font of doc.fonts ?? []) {
+          if (font.status === 'loaded' || font.status === 'loading') active.add(fontFaceKey(font));
+        }
+      }
+      if (!active.size) return { active: [] };
+      const keys = [];
+      for (const [key, descriptors] of fontFaceDescriptors) {
+        for (const desc of descriptors) if (active.has(desc)) { keys.push(key); break; }
+      }
+      return { active: keys };
+    };
     const loaded = () => { const names = new Set([...timed, ...resourceEntries().map(entry => entry.name)]); for (const img of resourceImages()) if (img.complete && img.naturalWidth && img.currentSrc) { names.add(img.currentSrc); try { names.add(new URL(imageSource(img), img.baseURI).href); } catch {} }
       const files = new Set([...names].map(unhashed)), keys = [];
       for (const [slot, entry] of urlKeys) if (files.has(unhashed(slot.startsWith('sprite:') ? slot.slice(7) : slot))) keys.push(entry.key);
@@ -2799,6 +2859,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       let binary = ''; for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
       return btoa(binary);
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, loaded, loadedCount, nearImages, preview, transcode, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, preview, transcode, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
   }
 }

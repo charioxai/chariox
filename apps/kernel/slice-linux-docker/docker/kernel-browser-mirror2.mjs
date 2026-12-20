@@ -1310,13 +1310,49 @@ export class Mirror2 {
     // packet budget a font filled, leaves images their retry.
     stream.loadedCount = counts;
     const out = [];
-    // All document fonts precede images, including a child document's fonts
-    // when main-document images alone would consume the whole packet budget.
-    for (const pass of kind ? [kind] : ['font', null]) {
+    // Active (loaded/loading) fonts precede images; unloaded preloaded @font-face entries follow images
+    // so unused italic/weight preloads never stall required fonts or visible above-the-fold images.
+    const activeFontsBySlot = new Map();
+    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && entry.triedAt !== counts;
+    if (!kind || kind === 'font') {
+      for (const [slot, world] of worlds) {
+        const fontKeys = new Set();
+        let hasDueFont = false;
+        for (const entry of stream.resources.values()) {
+          if ((entry.slot ?? 0) !== slot || entry.kind !== 'font') continue;
+          fontKeys.add(entry.key);
+          if (isDue(entry)) hasDueFont = true;
+        }
+        if (!hasDueFont) continue;
+        const reply = await this.evaluate(world, `${world.ref}.activeFontKeys()`).catch(() => null);
+        const list = Array.isArray(reply?.active) ? reply.active : null;
+        if (list?.length) {
+          const matched = list.map(key => slot ? `r${slot * 1e6 + Number(String(key).slice(1))}` : key).filter(key => fontKeys.has(key));
+          if (matched.length) activeFontsBySlot.set(slot, new Set(matched));
+        }
+      }
+    }
+    const hasActiveFonts = activeFontsBySlot.size > 0;
+    const passes = kind === 'font'
+      ? (hasActiveFonts ? ['active-font', 'deferred-font'] : ['font'])
+      : kind
+        ? [kind]
+        : hasActiveFonts
+          ? ['active-font', null, 'deferred-font']
+          : ['font', null];
+    for (const pass of passes) {
      for (const [slot, world] of worlds) {
       const remaining = this.packetBytes(stream) - out.reduce((n, r) => n + r.data_base64.length, 0);
       if (remaining <= 0) return out;
-      const due = [...stream.resources.values()].filter(entry => (entry.slot ?? 0) === slot && (pass ? entry.kind === pass : entry.kind !== 'font') && (entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && entry.triedAt !== counts));
+      const active = activeFontsBySlot.get(slot);
+      const matchPass = entry => {
+        if (pass === 'font') return entry.kind === 'font';
+        if (pass === 'active-font') return entry.kind === 'font' && (!active || active.has(entry.key));
+        if (pass === 'deferred-font') return entry.kind === 'font' && Boolean(active && !active.has(entry.key));
+        if (pass === null) return entry.kind !== 'font';
+        return entry.kind === pass;
+      };
+      const due = [...stream.resources.values()].filter(entry => (entry.slot ?? 0) === slot && matchPass(entry) && isDue(entry));
       if (due.length) out.push(...await this.materializeWorld(world, due, slot, remaining, stream));
      }
     }
@@ -1576,7 +1612,7 @@ export class Mirror2 {
     // whole sheet never crosses CDP (a first paint's pruning sends its selectors, and nothing for a sheet the viewer
     // retains: the page's usedCss would answer null for it). A url() is `mr:r<n>` (its occurrence number, the shape of a key, which the sanitizer's
     // last pass requires) until its key is known.
-    const drafts = sheets.map((sheet, i) => { const urls = []; return { urls, css: sanitizeMirrorCss(bodies[i], sheet.url, (value, base, kind) => { urls.push([value, base, kind]); return `r${urls.length}`; }) }; });
+    const drafts = sheets.map((sheet, i) => { const urls = []; return { urls, css: sanitizeMirrorCss(bodies[i], sheet.url, (value, base, kind, face) => { urls.push(face ? [value, base, kind, face] : [value, base, kind]); return `r${urls.length}`; }) }; });
     const parts = drafts.map(({ urls, css }) => { const densityMedia = densityMediaCss(css); return { urls, imageSets: /image-set\(/i.test(css) ? [...css.matchAll(IMAGE_SET)].map(match => match[0]).join(' ') : '', ...(densityMedia ? { densityMedia } : {}), values: ['href', 'src'].filter(name => VALUE_SELECTOR[name].test(css)) }; });
     const resourceKeys = await this.evaluate(world, `${world.ref}.sheetKeys(${JSON.stringify(parts)})`);
     const css = drafts.map(({ css }, i) => css.replace(/url\("mr:r(\d+)"\)/g, (_, n) => resourceKeys[i][n - 1] ? `url("mr:${resourceKeys[i][n - 1]}")` : 'none')).join('');

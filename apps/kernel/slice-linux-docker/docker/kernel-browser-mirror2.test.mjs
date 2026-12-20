@@ -5075,3 +5075,134 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('row 1449: materialize prioritizes active loaded/loading fonts ahead of unloaded preloaded fonts and lets active fonts precede images while unloaded preloads yield', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const protection = { unknown: false, targets: [], values: [] };
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const tab = { tab_id: 't1', target_id: 'T', document_id: 'D', url: 'https://example.test/' };
+  const woff2 = Buffer.concat([Buffer.from('wOF2'), Buffer.alloc(150 * 1024, 0x41)]);
+  const smallWoff2 = Buffer.concat([Buffer.from('wOF2'), Buffer.alloc(32 * 1024, 0x42)]);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  const bodies = new Map([
+    ['https://example.test/italic-unused.woff2', woff2],
+    ['https://example.test/roman-loaded.woff2', smallWoff2],
+    ['https://example.test/hero.png', png],
+  ]);
+  const service = new MirrorService({
+    generation: 1,
+    protection,
+    tabs: new Map([['t1', tab]]),
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T', 'D']]),
+      responseBodies: { read: async (_w, url) => bodies.get(url) ?? null },
+    },
+    pageSize: () => ({ width: 768, height: 842 }),
+  });
+  const v2 = service.v2;
+  const world = { ref: 'globalThis.__m', connection, sessionId: 's1', frame: { id: 'F', loaderId: 'D', url: tab.url }, patience: () => 5000 };
+  const stream = {
+    tab_id: 't1', wire: 2, world, document_id: 'D', policy: protection, fallback: null,
+    issued: 1, acked: 1, resetAt: 1, pageScroll: '[0,0]', sentScroll: [0, 0], movedAt: 0,
+    resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(),
+    frameSlots: new Map(), frameSlot: 0, tileKeys: '', hurry: 0, header: {},
+  };
+  // Unloaded italic preload is registered FIRST (200 KB b64, fills budget); active loaded roman is registered SECOND.
+  stream.resources.set('r1', { key: 'r1', kind: 'font', url: 'https://example.test/italic-unused.woff2', state: 'new', tries: 0, sent: false });
+  stream.resources.set('r2', { key: 'r2', kind: 'font', url: 'https://example.test/roman-loaded.woff2', state: 'new', tries: 0, sent: false });
+  stream.resources.set('r3', { key: 'r3', kind: 'image', url: 'https://example.test/hero.png', state: 'new', tries: 0, sent: false });
+  const readOrder = [];
+  v2.resourceBody = async (_w, url) => { readOrder.push(url); return bodies.get(url) ?? null; };
+  v2.evaluate = async (_w, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r2'] };
+    if (expr.includes('.nearImages(')) return { near: [['r3', 100, 100]], all: ['r3'] };
+    return null;
+  };
+  try {
+    // 1) Font-only pass (fontsDue): active loaded font r2 must materialize strictly BEFORE unloaded preload r1.
+    const fontPass = await v2.materialize(world, stream, 'font', 1);
+    assert.equal(fontPass[0]?.key, 'r2', 'active loaded font must precede unloaded preloaded font');
+    assert.equal(readOrder[0], 'https://example.test/roman-loaded.woff2', 'active font must be read/subsetted first');
+
+    // 2) General pass (kind = null): active font first, then near image, then unloaded preloaded font.
+    stream.resources.clear();
+    stream.nearStamp = null;
+    readOrder.length = 0;
+    stream.resources.set('r1', { key: 'r1', kind: 'font', url: 'https://example.test/italic-unused.woff2', state: 'new', tries: 0, sent: false });
+    stream.resources.set('r2', { key: 'r2', kind: 'font', url: 'https://example.test/roman-loaded.woff2', state: 'new', tries: 0, sent: false });
+    stream.resources.set('r3', { key: 'r3', kind: 'image', url: 'https://example.test/hero.png', state: 'new', tries: 0, sent: false });
+    const allPass = await v2.materialize(world, stream, null, 2);
+    assert.deepEqual(allPass.map(r => r.key), ['r2', 'r3', 'r1'], 'active font -> visible image -> unloaded preloaded font');
+
+    // 3) Fallback when activeFontKeys returns empty/unsupported: all fonts keep priority ahead of images.
+    stream.resources.clear();
+    stream.nearStamp = null;
+    stream.resources.set('r1', { key: 'r1', kind: 'font', url: 'https://example.test/italic-unused.woff2', state: 'new', tries: 0, sent: false });
+    stream.resources.set('r3', { key: 'r3', kind: 'image', url: 'https://example.test/hero.png', state: 'new', tries: 0, sent: false });
+    v2.evaluate = async (_w, expr) => {
+      if (expr.includes('.activeFontKeys()')) return { active: [] };
+      if (expr.includes('.nearImages(')) return { near: [['r3', 100, 100]], all: ['r3'] };
+      return null;
+    };
+    const fallbackPass = await v2.materialize(world, stream, null, 3);
+    assert.deepEqual(fallbackPass.map(r => r.key), ['r1', 'r3'], 'empty activeFontKeys preserves fonts-before-images');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
+
+test('row 1449: sanitizeMirrorCss and observer activeFontKeys map @font-face rules (same-origin and cross-origin sheetKeys) to loaded/loading document.fonts faces', async () => {
+  const vm = await import('node:vm');
+  const { sanitizeMirrorCss, mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const seen = [];
+  sanitizeMirrorCss(
+    `@font-face { font-family: "BrandSans"; font-style: italic; font-weight: 400; src: url("/italic.woff2") format("woff2"); }
+     @font-face { font-family: BrandSans; font-style: normal; font-weight: bold; unicode-range: U+0000-00FF, U+0131; src: url("/bold.woff2") format("woff2"); }
+     .hero { background-image: url("/bg.png"); }`,
+    'https://example.test/app.css',
+    (value, base, kind, face) => { seen.push({ value, base, kind, face }); return `r${seen.length}`; },
+  );
+  assert.equal(seen.length, 3);
+  assert.equal(seen[0].kind, 'font');
+  assert.deepEqual(seen[0].face, { family: '"BrandSans"', style: 'italic', weight: '400', stretch: 'normal', unicodeRange: 'U+0-10FFFF' });
+  assert.equal(seen[1].kind, 'font');
+  assert.deepEqual(seen[1].face, { family: 'BrandSans', style: 'normal', weight: 'bold', stretch: 'normal', unicodeRange: 'U+0000-00FF, U+0131' });
+  assert.equal(seen[2].kind, 'image');
+  assert.equal(seen[2].face, undefined);
+
+  // End-to-end observer activeFontKeys() check via mirror2ObserverExpression() + sheetKeys().
+  class FakeObs { observe() {} disconnect() {} }
+  const faces = [
+    { family: 'BrandSans', style: 'italic', weight: 'normal', stretch: 'normal', unicodeRange: 'U+0-10FFFF', status: 'unloaded' },
+    { family: 'BrandSans', style: 'normal', weight: '700', stretch: '100%', unicodeRange: 'U+0-FF, U+131', status: 'loaded' },
+    { family: 'BrandMono', style: 'normal', weight: '400', stretch: 'normal', unicodeRange: 'U+0-10FFFF', status: 'loading' },
+    { family: 'DeadFont', style: 'normal', weight: '400', stretch: 'normal', unicodeRange: 'U+0-10FFFF', status: 'error' },
+  ];
+  const doc = {
+    nodeType: 9, readyState: 'complete', compatMode: 'CSS1Compat', baseURI: 'https://example.test/',
+    location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: faces.length, [Symbol.iterator]: function* () { yield* faces; }, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], addEventListener() {}, removeEventListener() {},
+  };
+  const ctx = vm.createContext({
+    document: doc, MutationObserver: FakeObs, PerformanceObserver: FakeObs, AbortController,
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, performance: { now: () => 1000 }, scrollX: 0, scrollY: 0,
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 1, clearTimeout: () => {},
+  });
+  vm.runInContext('window = globalThis; top = globalThis; document.defaultView = globalThis;', ctx);
+  vm.runInContext(mirror2ObserverExpression(), ctx);
+  const obs = ctx.__charioxMirror2.get('s-fonts');
+  const [keys] = obs.sheetKeys([{
+    urls: [
+      ['/italic.woff2', 'https://example.test/', 'font', seen[0].face],
+      ['/bold.woff2', 'https://example.test/', 'font', seen[1].face],
+      ['/mono.woff2', 'https://example.test/', 'font', { family: '"BrandMono"', style: 'normal', weight: '400 400', stretch: '100% 100%', unicodeRange: 'U+0-10FFFF' }],
+      ['/dead.woff2', 'https://example.test/', 'font', { family: 'DeadFont', style: 'normal', weight: 'normal', stretch: 'normal', unicodeRange: 'U+0-10FFFF' }],
+    ],
+    imageSets: '',
+    values: [],
+  }]);
+  assert.deepEqual([...obs.activeFontKeys().active], [keys[1], keys[2]], 'activeFontKeys must return only loaded/loading faces and exclude unloaded preloads and error faces');
+});
