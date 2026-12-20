@@ -1751,6 +1751,77 @@ mod snapshot_stall_tests {
             "the next read resumes sampling"
         );
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_covered_linux_tree_samples_without_waking_global_sampler() {
+        use std::io::BufRead;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let prepared = super::super::PreparedDomain::new("cgroup-fast-sample")
+            .expect("Linux test host should provide a delegated cgroup");
+        let run = prepared.run().expect("Linux prepared domain owns a run");
+        let group = Arc::clone(
+            &prepared
+                .record
+                .as_ref()
+                .expect("Linux prepared domain holds a cgroup record")
+                .domain,
+        );
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut shell = crate::process_spawn::spawn_command(command, &run).unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let child_pid: u32 = line.trim().parse().unwrap();
+
+        let sampler_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&sampler_calls);
+        let sampler = Sampler::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            read_process_rows()
+        });
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while sampler.rows().is_err() {
+            assert!(Instant::now() < ready_deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(SAMPLER_IDLE + SAMPLER_INTERVAL * 2);
+        let baseline_calls = sampler_calls.load(Ordering::SeqCst);
+        TEST_SAMPLER.with(|slot| *slot.borrow_mut() = Some(sampler));
+
+        let mut tree = ProcessTree::new(shell.id());
+        tree.set_cgroup(group);
+        let samples = tree.sample();
+        std::thread::sleep(Duration::from_millis(50));
+        let calls_after = sampler_calls.load(Ordering::SeqCst);
+        TEST_SAMPLER.with(|slot| slot.borrow_mut().take());
+
+        let _ = run.end();
+        let _ = shell.wait();
+
+        let samples = samples.expect("cgroup-covered tree should sample cleanly");
+        assert!(
+            samples.iter().any(|sample| sample.pid == shell.id()),
+            "root shell should be sampled: {samples:?}"
+        );
+        assert!(
+            samples.iter().any(|sample| sample.pid == child_pid),
+            "descendant sleep in the cgroup should be sampled: {samples:?}"
+        );
+        assert_eq!(
+            calls_after, baseline_calls,
+            "cgroup-covered Linux sampling must not wake the global process-table sampler"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
