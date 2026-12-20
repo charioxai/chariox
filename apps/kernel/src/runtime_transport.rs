@@ -913,6 +913,7 @@ where
     // would keep both, and the durable store's ownership, alive after the server stops.
     let install_start_router = Arc::downgrade(&router);
     let install_status_router = Arc::downgrade(&router);
+    let install_report_router = Arc::downgrade(&router);
     let router_stopped = || DaemonError::LocalTransport {
         operation: "agent_machine_install",
         message: "the kernel stopped; the install resumes when it starts again".into(),
@@ -930,6 +931,14 @@ where
                     .upgrade()
                     .ok_or_else(router_stopped)?
                     .agent_machine_install_status(context_id)
+            }),
+            report_stopped: Arc::new(move |ticket| {
+                let router = install_report_router.upgrade();
+                Box::pin(async move {
+                    if let Some(router) = router {
+                        router.report_agent_machine_install_stopped(ticket).await;
+                    }
+                })
             }),
         },
     );
