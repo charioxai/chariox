@@ -29,12 +29,15 @@ function open(t) {
 test('person preview, create, overlap, move, stale conflict and delete', async (t) => {
   const { tools } = open(t);
   const actions = tools.view_actions();
-  for (const name of ['create', 'edit', 'delete', 'respond']) {
+  for (const name of ['create', 'edit', 'delete', 'undo']) {
+    assert.equal(actions.find((a) => a.name === 'calendar_' + name).effect, 'write');
+  }
+  for (const name of ['invite', 'update_meeting', 'cancel_meeting', 'respond']) {
     const action = actions.find((a) => a.name === 'calendar_' + name);
     assert.equal(action.effect, 'person_confirmed');
     assert.equal(typeof tools[action.confirmationView], 'function');
   }
-  assert.match(JSON.stringify(tools.calendar_create_preview(input)), /Planning/);
+
   const first = await tools.calendar_create(input);
   assert.deepEqual(tools.calendar_events({ startMs, endMs }).events, [first]);
   assert.deepEqual(tools.calendar_availability({ startMs: endMs, endMs: endMs + 1 }).busy, []);
@@ -142,17 +145,62 @@ test('restart keeps cached events and catches up a missed reminder only once', a
   assert.equal(raised.length, 1);
 });
 
-test('agent confirmation uses compact plain rows including multiline notes', (t) => {
+test('private changes can be undone without a card and undo cannot cross revisions', async (t) => {
   const { tools } = open(t);
-  const { rows } = tools.calendar_create_preview({
+  const a = await tools.calendar_create(input);
+  const first = tools.calendar_list().undo;
+  const b = await tools.calendar_edit({ id: a.id, revision: a.revision, title: 'Changed' });
+  await assert.rejects(tools.calendar_undo(first), /changed/);
+  await tools.calendar_undo(tools.calendar_list().undo);
+  const [restored] = tools.calendar_events(input).events;
+  assert.equal(restored.title, input.title);
+  assert.notEqual(restored.revision, b.revision);
+  await tools.calendar_delete(restored);
+  await tools.calendar_undo(tools.calendar_list().undo);
+  assert.equal(tools.calendar_events(input).events.length, 1);
+  await tools.calendar_create(input);
+  await tools.calendar_undo(tools.calendar_list().undo);
+  assert.equal(tools.calendar_events(input).events.length, 1);
+});
+
+test('removing guests from an existing meeting still requires a confirmed action', async (t) => {
+  const calendar = { id: 'remote', account: 'work', name: 'Work' };
+  const meeting = {
     ...input,
-    location: 'Room',
-    repeat: 'DAILY',
-    until: '2030-04-20',
-    notes: 'one\ntwo',
-    url: 'https://example.org/',
-    travelMinutes: 10,
+    calendarId: 'remote',
+    id: 'meeting',
+    revision: '1',
+    guests: ['guest@example.org'],
+  };
+  const app = createCalendar({
+    file: ':memory:',
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+    now: () => startMs,
+    remote: {
+      sync(store) {
+        store.replace(calendar, { events: [meeting], cursor: null, full: true });
+      },
+      mutate(c, action, event) {
+        return { ...event, revision: '2' };
+      },
+    },
   });
-  assert.ok(rows.length <= 12);
+  t.after(() => app.lifecycle.shutdown());
+  const { tools } = app;
+  await tools.calendar_sync();
+  const identity = { id: meeting.id, revision: meeting.revision };
+  const edit = { ...identity, guests: [], notes: 'one\ntwo' };
+  await assert.rejects(tools.calendar_edit(edit), /confirm/i);
+  await assert.rejects(tools.calendar_delete(identity), /confirm/i);
+  await assert.rejects(
+    tools.calendar_create({ ...input, calendarId: 'remote', guests: meeting.guests }),
+    /confirm/i,
+  );
+  const { rows } = tools.calendar_update_meeting_preview(edit);
+  assert.match(JSON.stringify(rows), /guest@example.org/);
   assert.equal(rows.find((r) => r.label === 'Notes').value, 'one two');
+  assert.ok(rows.length <= 12);
+  await tools.calendar_update_meeting(edit);
+  assert.equal(tools.calendar_list().undo, null);
 });

@@ -17,10 +17,19 @@ export class Store {
         data TEXT, start INTEGER, end INTEGER, series TEXT, travel INTEGER, due INTEGER, second INTEGER, notified INTEGER DEFAULT 0);
       CREATE INDEX IF NOT EXISTS span ON events(end,start);
       CREATE INDEX IF NOT EXISTS pending ON events(due) WHERE notified=0;
+      CREATE TABLE IF NOT EXISTS undo(calendar TEXT REFERENCES calendars(id) ON DELETE CASCADE,data TEXT);
       CREATE TABLE IF NOT EXISTS state(seq INTEGER);
       INSERT INTO state SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM state);
       INSERT OR IGNORE INTO calendars VALUES('local',NULL,'{"id":"local","name":"Personal"}',NULL);
     `);
+  }
+  get undo() {
+    return JSON.parse(this.db.prepare('SELECT data FROM undo').get()?.data ?? 'null');
+  }
+  set undo(change) {
+    this.db.exec('DELETE FROM undo');
+    if (change)
+      this.db.prepare('INSERT INTO undo VALUES(?,?)').run(change.calendarId, JSON.stringify(change));
   }
   get revision() {
     return this.db.prepare('SELECT seq FROM state').get().seq;

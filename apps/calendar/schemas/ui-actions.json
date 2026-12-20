@@ -76,7 +76,263 @@
     },
     {
       "name": "calendar_create",
-      "description": "Create event and invite guests",
+      "description": "Create a private event",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "calendarId": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "startMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "location": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "guests": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 254
+            },
+            "maxItems": 32
+          },
+          "reminderMinutes": {
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 40320
+          },
+          "free": {
+            "type": "boolean"
+          },
+          "allDay": {
+            "type": "boolean"
+          },
+          "timeZone": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "repeat": {
+            "type": "string",
+            "enum": [
+              "",
+              "DAILY",
+              "WEEKLY",
+              "MONTHLY",
+              "YEARLY"
+            ]
+          },
+          "until": {
+            "type": "string",
+            "maxLength": 10
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "travelMinutes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1440
+          },
+          "secondReminderMinutes": {
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 40320
+          }
+        },
+        "required": [
+          "calendarId",
+          "title",
+          "startMs",
+          "endMs"
+        ]
+      },
+      "effect": "write"
+    },
+    {
+      "name": "calendar_edit",
+      "description": "Move or edit a private event",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "revision": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "calendarId": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "startMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "location": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "guests": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 254
+            },
+            "maxItems": 32
+          },
+          "reminderMinutes": {
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 40320
+          },
+          "free": {
+            "type": "boolean"
+          },
+          "allDay": {
+            "type": "boolean"
+          },
+          "timeZone": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "repeat": {
+            "type": "string",
+            "enum": [
+              "",
+              "DAILY",
+              "WEEKLY",
+              "MONTHLY",
+              "YEARLY"
+            ]
+          },
+          "until": {
+            "type": "string",
+            "maxLength": 10
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "travelMinutes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1440
+          },
+          "secondReminderMinutes": {
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 40320
+          }
+        },
+        "required": [
+          "id",
+          "revision"
+        ]
+      },
+      "effect": "write"
+    },
+    {
+      "name": "calendar_delete",
+      "description": "Delete a private event",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "revision": {
+            "type": "string",
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "id",
+          "revision"
+        ]
+      },
+      "effect": "write"
+    },
+    {
+      "name": "calendar_respond",
+      "description": "Reply to invitation",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "revision": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "response": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "tentative",
+              "declined"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "response"
+        ]
+      },
+      "effect": "person_confirmed",
+      "confirmationView": "calendar_respond_preview"
+    },
+    {
+      "name": "calendar_inbox",
+      "description": "List pending invitations",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "effect": "read"
+    },
+    {
+      "name": "calendar_invite",
+      "description": "Invite guests to a new event",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -165,11 +421,11 @@
         ]
       },
       "effect": "person_confirmed",
-      "confirmationView": "calendar_create_preview"
+      "confirmationView": "calendar_invite_preview"
     },
     {
-      "name": "calendar_edit",
-      "description": "Edit or move event",
+      "name": "calendar_update_meeting",
+      "description": "Edit a meeting or change guests",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -264,11 +520,11 @@
         ]
       },
       "effect": "person_confirmed",
-      "confirmationView": "calendar_edit_preview"
+      "confirmationView": "calendar_update_meeting_preview"
     },
     {
-      "name": "calendar_delete",
-      "description": "Cancel event",
+      "name": "calendar_cancel_meeting",
+      "description": "Cancel a meeting with guests",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -288,50 +544,25 @@
         ]
       },
       "effect": "person_confirmed",
-      "confirmationView": "calendar_delete_preview"
+      "confirmationView": "calendar_cancel_meeting_preview"
     },
     {
-      "name": "calendar_respond",
-      "description": "Reply to invitation",
+      "name": "calendar_undo",
+      "description": "Undo the latest private change",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "id": {
+          "changeId": {
             "type": "string",
-            "maxLength": 512
-          },
-          "revision": {
-            "type": "string",
-            "maxLength": 512
-          },
-          "response": {
-            "type": "string",
-            "enum": [
-              "accepted",
-              "tentative",
-              "declined"
-            ]
+            "maxLength": 64
           }
         },
         "required": [
-          "id",
-          "revision",
-          "response"
+          "changeId"
         ]
       },
-      "effect": "person_confirmed",
-      "confirmationView": "calendar_respond_preview"
-    },
-    {
-      "name": "calendar_inbox",
-      "description": "List pending invitations",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {}
-      },
-      "effect": "read"
+      "effect": "write"
     }
   ]
 }

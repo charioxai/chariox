@@ -42,7 +42,14 @@ export function eventSheet(invoke, refresh) {
     const identity = editing ? { id: editing.id, revision: editing.revision } : {};
     const active = document.querySelector('dialog[open]');
     try {
-      const result = await invoke(action, { ...identity, ...fields });
+      const meeting = fields.guests?.length || editing?.guests.length;
+      const methods = {
+        create: 'invite',
+        edit: 'update_meeting',
+        delete: 'cancel_meeting',
+        respond: 'respond',
+      };
+      const result = await invoke(meeting ? methods[action] : action, { ...identity, ...fields });
       active.close();
       await refresh(result.startMs);
     } catch (error) {

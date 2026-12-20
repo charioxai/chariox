@@ -44,13 +44,13 @@
   },
   "idempotentTools": [
     "calendar_availability",
-    "calendar_create_preview",
-    "calendar_delete_preview",
-    "calendar_edit_preview",
+    "calendar_cancel_meeting_preview",
     "calendar_events",
     "calendar_inbox",
+    "calendar_invite_preview",
     "calendar_list",
     "calendar_respond_preview",
+    "calendar_update_meeting_preview",
     "view_actions",
     "view_changes",
     "view_state"

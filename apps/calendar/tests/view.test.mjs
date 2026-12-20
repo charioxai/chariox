@@ -77,6 +77,8 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
       await click('#remove');
       await click('#remove');
       await page.locator('.event').first().waitFor({ state: 'detached' });
+      await click('#undo');
+      await page.locator('.event').first().waitFor();
       await click('#inbox');
       await page.getByText('No invitations').waitFor();
       assert.deepEqual(errors, []);

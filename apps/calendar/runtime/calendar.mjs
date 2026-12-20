@@ -26,7 +26,15 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
     return task;
   }
   const remind = () => store.remind(now(), notifications, schedule);
+  function undoSummary() {
+    const change = store.undo;
+    if (!change) return null;
+    const { changeId, title, action, id, revision } = change;
+    if ((store.event(id)?.revision ?? null) !== revision) return null;
+    return { changeId, title, action };
+  }
   const list = () => ({
+    undo: undoSummary(),
     calendars: store.calendars().map(({ id, name, account, readOnly }) => ({ id, name, account, readOnly })),
   });
   const tools = {
@@ -71,7 +79,7 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
       }),
   };
 
-  function prepare(action, input) {
+  function prepare(action, input, confirmed) {
     const old = action === 'create' ? null : store.event(input.id);
     if (old?.seriesId && old.seriesId !== old.id) throw Error('Edit the first event to change the series.');
     if (action !== 'create' && (!old || input.revision !== old.revision))
@@ -95,13 +103,19 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
     if (!calendar.account && event.guests.length)
       throw Error('To invite guests, choose a connected calendar.');
     if (event.guests.some((g) => !/^[^\s@,]+@[^\s@,]+$/.test(g))) throw Error('Check guest email addresses.');
-    return { calendar, event };
+    const notify = Boolean(event.guests.length || old?.guests.length || old?.invited);
+    if (notify !== confirmed)
+      throw Error(
+        notify ? 'Use the confirmed meeting action for events with guests.' : 'Use the private event action.',
+      );
+    return { calendar, event, old };
   }
 
-  for (const action of ['create', 'edit', 'respond', 'delete']) {
-    const name = 'calendar_' + action;
+  const meetings = { invite: 'create', update_meeting: 'edit', cancel_meeting: 'delete', respond: 'respond' };
+  for (const [suffix, action] of Object.entries(meetings)) {
+    const name = 'calendar_' + suffix;
     tools[name + '_preview'] = (input) => {
-      const { calendar, event: e } = prepare(action, input);
+      const { calendar, event: e, old } = prepare(action, input, true);
       const fields = {
         Action: action,
         Calendar: [calendar.account, calendar.name].filter(Boolean).join(' · '),
@@ -109,10 +123,11 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
         When: new Date(e.startMs).toISOString() + ' – ' + new Date(e.endMs).toISOString(),
         Location: e.location,
         Guests: e.guests.join(', '),
+        Removed: old?.guests.filter((g) => !e.guests.includes(g)).join(', '),
         Response: e.response,
         Notes: e.notes,
         Repeats: e.repeat && e.repeat + ' through ' + e.until,
-        URL: e.url,
+
         Availability: e.free ? 'Free' : 'Busy',
         Alerts:
           [e.reminderMinutes, e.secondReminderMinutes]
@@ -134,22 +149,46 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
           .filter(({ value }) => value),
       };
     };
-    tools[name] = (input) =>
-      serial(async () => {
-        const { calendar, event } = prepare(action, input);
-        const updated = calendar.account
-          ? await remote.mutate(calendar, action, event)
-          : { ...event, id: event.id ?? randomUUID(), revision: randomUUID() };
-        const series = action === 'delete' ? [] : occurrences(updated);
-        store.commit(() => {
-          if (action !== 'create') store.removeSeries(event.id);
-          for (const entry of series) store.put(entry);
-        });
-        if (action !== 'create') await Promise.resolve(notifications.clear([event.id])).catch(warn);
-        await remind().catch(warn);
-        return action === 'delete' ? { deleted: true } : visible(updated);
-      });
+    tools[name] = (input) => serial(() => apply(action, input, true));
   }
+  for (const action of ['create', 'edit', 'delete']) {
+    tools['calendar_' + action] = (input) => serial(() => apply(action, input, false));
+  }
+  async function apply(action, input, confirmed, undoing = false) {
+    const { calendar, event, old } = prepare(action, input, confirmed);
+    const updated = calendar.account
+      ? await remote.mutate(calendar, action, event)
+      : { ...event, id: event.id ?? randomUUID(), revision: randomUUID() };
+    const series = action === 'delete' ? [] : occurrences(updated);
+    store.commit(() => {
+      if (action !== 'create') store.removeSeries(event.id);
+      for (const entry of series) store.put(entry);
+      store.undo =
+        confirmed || undoing
+          ? null
+          : {
+              changeId: randomUUID(),
+              action,
+              title: event.title,
+              calendarId: calendar.id,
+              id: updated?.id ?? event.id,
+              revision: action === 'delete' ? null : updated.revision,
+              old,
+            };
+    });
+    if (action !== 'create') await Promise.resolve(notifications.clear([event.id])).catch(warn);
+    await remind().catch(warn);
+    return action === 'delete' ? { deleted: true } : visible(updated);
+  }
+  tools.calendar_undo = ({ changeId }) =>
+    serial(async () => {
+      if (!changeId || undoSummary()?.changeId !== changeId)
+        throw Error('Event changed. Refresh and try again.');
+      const { action, id, revision, old } = store.undo;
+      if (action === 'create') return apply('delete', { id, revision }, false, true);
+      if (action === 'edit') return apply('edit', { ...old, revision }, false, true);
+      return apply('create', visible(old), false, true);
+    });
 
   async function poll() {
     try {

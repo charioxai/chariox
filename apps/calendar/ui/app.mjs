@@ -136,6 +136,19 @@ async function render() {
   ]);
   if (current !== sequence) return;
   calendars = list.calendars;
+  el('undo').hidden = !list.undo;
+  if (list.undo) {
+    const { changeId, title, action } = list.undo;
+    el('undo').title = 'Undo ' + action + ' · ' + title;
+    el('undo').onclick = async () => {
+      try {
+        await invoke('undo', { changeId });
+        await render();
+      } catch (error) {
+        showError(error);
+      }
+    };
+  }
   const events = result.events.filter((e) => !hidden.has(e.calendarId));
   el('back').textContent =
     mode === 'year'
