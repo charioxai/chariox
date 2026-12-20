@@ -4,6 +4,7 @@ import test from "node:test"
 import { act } from "react"
 
 import { mount } from "./shell-test-support.js"
+import { plainStoreErrorMessage } from "./data/use-app-store.js"
 
 const connected = { state: "ready", protocol: 1040 } as const
 const svg = (fill: string) =>
@@ -782,4 +783,76 @@ test("Store install clears waiting banner and restores Get cleanly when approval
   assert.ok(!shell.doc.querySelector("[data-store-progress]"), "waiting banner clears once cancelled")
   assert.equal(shell.doc.querySelector(getBtn)?.textContent?.trim(), "Get", "button returns to Get after cancel")
   assert.ok(!shell.doc.querySelector("[data-store-action-error]"), "owner cancellation does not show a red error alert")
+})
+
+test("Row 1472: stalled Store package download (store_download_timeout) shows a plain stalled-download message with what to do", async t => {
+  const stallMsg = plainStoreErrorMessage(
+    new Error("local transport `store_download_timeout` failed: the Store App package download stalled for 30 s; check the connection and try again"),
+    "install",
+  )
+  assert.match(stallMsg, /download stalled/i, "identifies the stalled download")
+  assert.match(stallMsg, /check your connection and try again/i, "tells the person what to do next")
+  assert.doesNotMatch(stallMsg, /isn't reachable/i, "must not claim Store isn't reachable on a mid-body stall")
+  assert.doesNotMatch(stallMsg, /store_download_timeout|local transport|code=|retryable=/i, "must not leak raw kernel or transport wrappers")
+
+  const capMsg = plainStoreErrorMessage(
+    new Error("local transport `store_download_timeout` failed: Store App package download took longer than 180 s; check the connection and try again"),
+    "install",
+  )
+  assert.match(capMsg, /download stalled/i, "maps size-cap store_download_timeout to stalled-download guidance")
+  assert.doesNotMatch(capMsg, /isn't reachable/i)
+
+  const unavailableMsg = plainStoreErrorMessage(
+    new Error("local transport `store_unavailable` failed: HTTP 503 from Store"),
+    "install",
+  )
+  assert.match(unavailableMsg, /isn't reachable/i, "store_unavailable keeps reachability copy")
+
+  const shell = await mount(t)
+  const original = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async <T,>(request: Record<string, unknown>) => {
+    if ("Store" in request) {
+      const action = (request.Store as { action?: string }).action
+      if (action === "list") {
+        return {
+          Store: {
+            result: {
+              kind: "listed",
+              store_url: "https://registry.example.test",
+              generated_at_ms: 1_800_000_000_000,
+              expires_at_ms: 1_802_592_000_000,
+              publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+              apps: [{
+                app_id: "com.chariox.excalidraw",
+                display_name: "Excalidraw",
+                summary: "Whiteboard",
+                category: "Drawing",
+                version: "1.0.0",
+                publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+                runtime_engine: "node",
+                icon_data_url: svg("#2563eb"),
+                status: "not_installed",
+              }],
+            },
+          },
+        } as T
+      }
+      if (action === "install") {
+        throw new Error("local transport `store_download_timeout` failed: the Store App package download stalled for 30 s; check the connection and try again")
+      }
+    }
+    return original<T>(request)
+  }
+
+  await act(async () => { shell.kernel.setStatus(connected) })
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-desktop-builtin='store']"); i++) await settle()
+  await shell.click("[data-desktop-builtin='store']")
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-store-card='com.chariox.excalidraw'] [data-store-card-action='install']"); i++) await settle()
+
+  await shell.click("[data-store-card='com.chariox.excalidraw'] [data-store-card-action='install']")
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-store-action-error]"); i++) await settle()
+  const shownErr = shell.doc.querySelector("[data-store-action-error]")?.textContent ?? ""
+  assert.match(shownErr, /download stalled/i, "StoreWindow shows stalled-download copy on store_download_timeout")
+  assert.match(shownErr, /check your connection and try again/i)
+  assert.doesNotMatch(shownErr, /isn't reachable/i)
 })

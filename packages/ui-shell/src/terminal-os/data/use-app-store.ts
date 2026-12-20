@@ -51,6 +51,9 @@ export function plainStoreErrorMessage(err: unknown, mode: "read" | "install"): 
   if (lower.includes("storage_unavailable")) {
     return "This machine couldn't save the App. Try again in a moment."
   }
+  if (lower.includes("store_download_timeout") || lower.includes("download stalled")) {
+    return "The App download stalled. Check your connection and try again."
+  }
   if (
     lower.includes("store_unavailable")
     || lower.includes("connection refused")
