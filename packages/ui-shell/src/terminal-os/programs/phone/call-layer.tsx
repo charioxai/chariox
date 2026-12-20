@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react"
+import { createPortal } from "react-dom"
+
+// A window's z-index cannot rise above a modal. Use the browser top layer and release it
+// before unmount so the browser can restore focus to the interrupted window.
+export function CallScreen(props: ComponentProps<"dialog">) {
+  const ref = useRef<HTMLDialogElement>(null)
+  useLayoutEffect(() => {
+    const dialog = ref.current!
+    // Fixed positioning alone uses the layout viewport, which extends beyond
+    // the visible screen when the user zooms, pans or raises the keyboard.
+    const viewport = dialog.ownerDocument.defaultView?.visualViewport
+    const fit = () => {
+      if (!viewport) return
+      dialog.style.left = viewport.offsetLeft + "px"
+      dialog.style.top = viewport.offsetTop + "px"
+      dialog.style.width = viewport.width + "px"
+      dialog.style.height = viewport.height + "px"
+    }
+    fit()
+    dialog.showModal()
+    // Focus the conversation itself when the first action would end it.
+    if (dialog.hasAttribute("data-agent-call-fullscreen")) dialog.focus({ preventScroll: true })
+    viewport?.addEventListener("resize", fit)
+    viewport?.addEventListener("scroll", fit)
+    return () => {
+      viewport?.removeEventListener("resize", fit)
+      viewport?.removeEventListener("scroll", fit)
+      dialog.close()
+    }
+  }, [])
+  return <dialog {...props} ref={ref} className={`call-layer ${props.className ?? ""}`} onCancel={event => event.preventDefault()} />
+}
+
+// A popover above a modal is still inert unless it belongs to that modal.
+// Move the portal host, not the React subtree, to keep unsent guidance and controls intact.
+function useTopLayerPopover(
+  home: RefObject<HTMLDivElement | null>,
+  panelRef: RefObject<HTMLDivElement | null>,
+  host: HTMLDivElement,
+  onPosition?: () => void,
+) {
+  useLayoutEffect(() => {
+    const desktop = home.current!
+    const panel = panelRef.current!
+    const doc = desktop.ownerDocument
+    const previous = doc.activeElement as HTMLElement | null
+    const dialogs = new Set(doc.querySelectorAll<HTMLDialogElement>("dialog:modal"))
+    const focused = previous?.closest<HTMLDialogElement>("dialog:modal")
+    if (focused) {
+      dialogs.delete(focused)
+      dialogs.add(focused)
+    }
+    const position = () => {
+      const parent = [...dialogs].at(-1) ?? desktop
+      if (host.parentElement === parent) {
+        onPosition?.()
+        return
+      }
+      if (panel.isConnected) panel.hidePopover?.()
+      // Page-level dialogs need the shell's theme and banner styles too.
+      host.className = parent.closest(".terminal-os") ? "" : "terminal-os"
+      host.style.display = "contents"
+      parent.append(host)
+      panel.showPopover?.()
+      // Reparenting resets scroll without necessarily resizing the transcript.
+      for (const log of panel.querySelectorAll<HTMLElement>("[data-call-transcript]")) log.scrollTop = log.scrollHeight
+      onPosition?.()
+    }
+    position()
+    // Opening order can differ from document order. Removing an open
+    // dialog does not dispatch close, so also check for detached parents.
+    const observer = new doc.defaultView!.MutationObserver(records => {
+      for (const record of records) {
+        if (record.type !== "attributes" || !(record.target instanceof doc.defaultView!.HTMLDialogElement)) continue
+        dialogs.delete(record.target)
+        if (record.target.matches(":modal")) dialogs.add(record.target)
+      }
+      for (const dialog of dialogs) if (!dialog.isConnected) dialogs.delete(dialog)
+      position()
+    })
+    observer.observe(doc.body, { subtree: true, childList: true, attributeFilter: ["open"] })
+    return () => {
+      observer.disconnect()
+      if (panel.contains(doc.activeElement)) previous?.focus({ preventScroll: true })
+      if (panel.isConnected) panel.hidePopover?.()
+      host.remove()
+    }
+  }, [home, panelRef, host])
+}
+
+export function CallBanners({ children }: { readonly children: ReactNode }) {
+  const home = useRef<HTMLDivElement>(null)
+  const ref = useRef<HTMLDivElement>(null)
+  const [host] = useState(() => document.createElement("div"))
+  useTopLayerPopover(home, ref, host)
+  return <>
+    <div ref={home} style={{ display: "contents" }} />
+    {createPortal(<div ref={ref} popover="manual" className="center-view incoming-call-banners" role="region" aria-label="Active calls" data-incoming-call-banners>{children}</div>, host)}
+  </>
+}
+
+// Row 1275: reserves a dedicated shell grid strip above the Desk while mounting the interactive
+// compact call bar in a top-layer manual popover so Mute, Speaker, Hang up, and Expand remain
+// reachable above `.shell-overlay` and native modal dialogs without hiding Desk tiles.
+export function CallDock({ children }: { readonly children: ReactNode }) {
+  const spacerRef = useRef<HTMLDivElement>(null)
+  const home = useRef<HTMLDivElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const [host] = useState(() => document.createElement("div"))
+
+  const syncGeometry = () => {
+    const spacer = spacerRef.current
+    const panel = panelRef.current
+    if (!spacer || !panel) return
+    const rect = spacer.getBoundingClientRect()
+    if (rect.width > 0) {
+      panel.style.top = `${rect.top}px`
+      panel.style.left = `${rect.left}px`
+      panel.style.width = `${rect.width}px`
+      panel.style.right = "auto"
+    }
+    const panelRect = panel.getBoundingClientRect()
+    if (panelRect.height > 0) {
+      const dockHeight = `${Math.ceil(panelRect.height)}px`
+      spacer.style.minHeight = dockHeight
+      spacer.closest<HTMLElement>(".shell")?.style.setProperty("--call-dock-h", dockHeight)
+    }
+  }
+
+  useTopLayerPopover(home, panelRef, host, syncGeometry)
+
+  useLayoutEffect(() => {
+    const spacer = spacerRef.current
+    const panel = panelRef.current
+    const win = spacer?.ownerDocument.defaultView
+    if (!spacer || !panel || !win) return
+    let rafId = 0
+    const scheduleSync = () => {
+      syncGeometry()
+      if (rafId) win.cancelAnimationFrame?.(rafId)
+      rafId = win.requestAnimationFrame?.(() => {
+        rafId = 0
+        syncGeometry()
+      }) ?? 0
+    }
+    syncGeometry()
+    const resizeObserver = win.ResizeObserver ? new win.ResizeObserver(syncGeometry) : null
+    resizeObserver?.observe(spacer)
+    resizeObserver?.observe(panel)
+    const observedNotices = new Set<Element>()
+    const shell = spacer.closest<HTMLElement>(".shell")
+    if (shell) shell.dataset.hasCallDock = "true"
+    const syncNoticeObservers = () => {
+      if (!shell || !resizeObserver) return
+      const current = new Set<Element>(shell.querySelectorAll(":scope > .toast"))
+      for (const el of observedNotices) {
+        if (!current.has(el)) {
+          resizeObserver.unobserve(el)
+          observedNotices.delete(el)
+        }
+      }
+      for (const el of current) {
+        if (!observedNotices.has(el)) {
+          resizeObserver.observe(el)
+          observedNotices.add(el)
+        }
+      }
+    }
+    syncNoticeObservers()
+    const shellObserver = shell ? new win.MutationObserver(() => {
+      syncNoticeObservers()
+      scheduleSync()
+    }) : null
+    if (shell && shellObserver) {
+      shellObserver.observe(shell, { childList: true, attributes: true, attributeFilter: ["class", "style"] })
+    }
+    shell?.addEventListener("transitionend", syncGeometry)
+    win.addEventListener("resize", syncGeometry)
+    return () => {
+      if (shell) {
+        delete shell.dataset.hasCallDock
+        shell.style.removeProperty("--call-dock-h")
+      }
+      if (rafId) win.cancelAnimationFrame?.(rafId)
+      resizeObserver?.disconnect()
+      shellObserver?.disconnect()
+      shell?.removeEventListener("transitionend", syncGeometry)
+      win.removeEventListener("resize", syncGeometry)
+    }
+  }, [])
+
+  return <>
+    <div ref={spacerRef} className="person-call-dock" data-person-call-dock aria-hidden="true" />
+    <div ref={home} style={{ display: "contents" }} />
+    {createPortal(
+      <div ref={panelRef} popover="manual" className="person-call-dock-layer" role="region" aria-label="Active call bar" data-person-call-dock-layer>
+        {children}
+      </div>,
+      host,
+    )}
+  </>
+}

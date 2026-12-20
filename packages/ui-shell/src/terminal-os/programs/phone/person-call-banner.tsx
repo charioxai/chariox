@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Row 1268: compact desktop/non-phone banner for an active person call on another machine (phone).
+// Shows caller, live timer, origin phone name, and direct Mute / Speaker / Hang up controls without covering the workspace;
+// expands in place on click to reuse the full PhoneWindow / PhoneInCall view (glass c#1557).
+import { useEffect, useState } from "react"
+import {
+  type CallSnapshot,
+  type KernelsState,
+  type Navigator,
+  type OutlineKernel,
+  type PhoneActionOutcome,
+  type Store,
+} from "@chariox/terminal-domain"
+import { formatCallDuration, isCallMovedOn, matchContactForNumber } from "@chariox/terminal-domain/phone"
+import { useAction } from "../../data/use-action.js"
+import { useCallBannerActions, usePhoneData } from "../../data/use-phone-client.js"
+import { Icon } from "../../icon.js"
+import { displayParty } from "./caller-heading.js"
+import { PhoneWindow } from "./phone-window.js"
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+export const personCallBannerStyles = `
+.terminal-os .shell.variant-a:not(.browser-popout-shell)[data-has-call-dock="true"] { grid-template-areas: "system system" "dock call-bar" "dock desktop" "dock prompt"; grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
+.terminal-os .shell.variant-a:not(.browser-popout-shell)[data-has-toast="true"][data-has-call-dock="true"] { grid-template-areas: "system system" "dock notice" "dock call-bar" "dock desktop" "dock prompt"; grid-template-rows: var(--system-row-h) auto auto minmax(0, 1fr) auto; }
+.terminal-os .shell.browser-popout-shell[data-has-call-dock="true"] { grid-template: "call-bar" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
+.terminal-os .shell.browser-popout-shell[data-has-toast="true"][data-has-call-dock="true"] { grid-template: "notice" auto "call-bar" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
+.terminal-os .shell.self-hosted[data-has-call-dock="true"] { grid-template: "system" var(--system-row-h) "call-bar" auto "desktop" minmax(0, 1fr) / minmax(0, 1fr); }
+@media (max-width: 680px) {
+  .terminal-os .shell.variant-a[data-has-call-dock="true"] { grid-template: "system" var(--system-row-h) "call-bar" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
+  .terminal-os .shell.variant-a[data-has-toast="true"][data-has-call-dock="true"] { grid-template: "system" var(--system-row-h) "notice" auto "call-bar" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
+}
+.terminal-os .person-call-dock { grid-area: call-bar; min-height: calc(var(--density-row-compact) + var(--density-gap) * 1.2 + var(--px)); min-width: 0; pointer-events: none; }
+.terminal-os .person-call-dock-layer { position: fixed; inset: auto; margin: 0; padding: 0; border: 0; top: var(--system-row-h); left: 0; right: 0; z-index: calc(var(--z-toast) + var(--z-raised)); display: grid; gap: var(--px); min-width: 0; overflow: visible; background: var(--line); border-bottom: var(--rule); color: var(--ink); }
+.terminal-os .person-call-dock-layer > .person-call-banner { display: grid; gap: calc(var(--density-gap) * 0.5); min-width: 0; padding: calc(var(--density-gap) * 0.6) calc(var(--density-gap) * 1.4); background: var(--panel); color: var(--ink); text-align: start; }
+.terminal-os .person-call-banner-row { display: flex; align-items: center; justify-content: space-between; gap: calc(var(--density-gap) * 1.25); min-width: 0; flex-wrap: wrap; }
+.terminal-os .center-view.incoming-call-banners > .person-call-banner { pointer-events: auto; display: grid; gap: calc(var(--density-gap) * 0.85); min-width: 0; padding: calc(var(--density-gap) * 1.1) calc(var(--density-gap) * 1.25); border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: calc(var(--density-radius) * 1.25); background: var(--panel); color: var(--ink); text-align: start; box-shadow: var(--window-shadow) !important; }
+.terminal-os .center-view.incoming-call-banners > .person-call-banner[data-call-banner-mode="expanded"] { max-height: min(80dvh, calc(100dvh - var(--call-banners-top, calc(var(--system-row-h) + var(--density-gap) * 1.5)) - var(--density-gap) * 1.5)); overflow: auto; gap: var(--density-gap); padding: calc(var(--density-gap) * 1.25); }
+.terminal-os .person-call-banner-head { display: inline-flex; align-items: center; gap: calc(var(--density-gap) * 0.85); flex: 1 1 auto; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: start; cursor: var(--cursor-pointer); }
+.terminal-os .person-call-banner-head:focus-visible { outline: calc(var(--px) * 2) solid var(--accent); outline-offset: calc(var(--px) * 2); border-radius: calc(var(--density-radius) * 0.75); }
+.terminal-os .person-call-banner-badge { display: grid; place-items: center; width: calc(var(--px) * 26); height: calc(var(--px) * 26); border-radius: calc(var(--px) * 999); background: color-mix(in srgb, var(--status-idle) 18%, var(--paper)); color: var(--status-idle); flex: 0 0 auto; }
+.terminal-os .person-call-banner-badge > .icon { width: calc(var(--px) * 14); height: calc(var(--px) * 14); }
+.terminal-os .person-call-banner-copy { display: flex; align-items: center; gap: calc(var(--px) * 8); min-width: 0; flex-wrap: nowrap; }
+.terminal-os .person-call-banner-caller { display: block; color: var(--ink); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.25; }
+.terminal-os .person-call-banner-meta { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); min-width: 0; color: var(--muted); line-height: 1.25; }
+.terminal-os .person-call-banner-timer { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ink); flex: 0 0 auto; }
+.terminal-os .person-call-banner-origin { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .person-call-banner-chevron { display: grid; place-items: center; width: calc(var(--px) * 24); height: calc(var(--px) * 24); border-radius: calc(var(--px) * 999); color: var(--muted); flex: 0 0 auto; }
+.terminal-os .person-call-banner-head:hover .person-call-banner-chevron { background: var(--surface-hover); color: var(--ink); }
+.terminal-os .person-call-banner-chevron > .icon { width: calc(var(--px) * 14); height: calc(var(--px) * 14); }
+.terminal-os .person-call-banner-actions { display: inline-flex; align-items: center; gap: calc(var(--density-gap) * 0.65); flex: 0 0 auto; }
+.terminal-os .person-call-banner-actions > button { display: inline-flex; align-items: center; justify-content: center; gap: calc(var(--px) * 5); height: var(--density-row-compact); min-height: var(--density-row-compact); padding: 0 calc(var(--density-pad-inline) + var(--px) * 3); border-radius: calc(var(--density-radius) * 0.85); font-weight: 600; white-space: nowrap; }
+.terminal-os .person-call-banner-actions > .person-call-control { border: var(--rule); background: var(--paper); color: var(--ink); cursor: var(--cursor-pointer); }
+.terminal-os .person-call-banner-actions > .person-call-control[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 16%, var(--paper)); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.terminal-os .person-call-banner-actions > .person-call-control > .icon,
+.terminal-os .person-call-banner-actions > .button-danger > .icon { width: calc(var(--px) * 14); height: calc(var(--px) * 14); flex: 0 0 auto; }
+.terminal-os .person-call-banner-actions > .button-danger[data-solid="true"] .icon-phone { transform: rotate(135deg); }
+.terminal-os .person-call-banner-error { display: block; margin: 0; color: var(--danger); line-height: 1.3; }
+.terminal-os .person-call-banner-expanded-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding-bottom: calc(var(--density-gap) * 0.6); border-bottom: var(--rule); }
+.terminal-os .person-call-banner-expanded-origin { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); min-width: 0; color: var(--muted); font-weight: 600; }
+.terminal-os .person-call-banner-expanded-origin > .icon { width: calc(var(--px) * 14); height: calc(var(--px) * 14); color: var(--status-idle); flex: 0 0 auto; }
+.terminal-os .person-call-banner-collapse { display: inline-flex; align-items: center; gap: calc(var(--px) * 4); height: calc(var(--px) * 26); padding: 0 calc(var(--px) * 10); border: var(--rule); border-radius: calc(var(--density-radius) * 0.75); background: var(--paper); color: var(--ink); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); }
+`
+
+export function CompactPersonCallBanner({
+  navigator,
+  requestKernel,
+  kernelsStore,
+  kernel,
+  callId,
+  initialCall,
+  nowMs,
+  now = Date.now,
+  expanded: controlledExpanded,
+  onExpandedChange,
+}: {
+  readonly navigator: Pick<Navigator, "openViewLink">
+  readonly requestKernel?: Navigator["requestKernel"] | undefined
+  readonly kernelsStore?: Store<KernelsState> | undefined
+  readonly kernel: OutlineKernel
+  readonly callId: string
+  readonly initialCall?: CallSnapshot | undefined
+  readonly nowMs: number
+  readonly now?: (() => number) | undefined
+  readonly expanded?: boolean | undefined
+  readonly onExpandedChange?: ((expanded: boolean) => void) | undefined
+}) {
+  const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false)
+  const expanded = controlledExpanded ?? uncontrolledExpanded
+  const setExpanded = (next: boolean) => {
+    if (onExpandedChange) onExpandedChange(next)
+    else setUncontrolledExpanded(next)
+  }
+  const [actionError, setActionError] = useState<string | null>(null)
+  const {
+    client,
+    status,
+    activeCall: liveCall,
+    contacts,
+    applyOutcome,
+    resync,
+    syncCount,
+  } = usePhoneData(navigator, kernel.id, [kernel], undefined, callId)
+  const bannerActions = useCallBannerActions(requestKernel, kernelsStore, kernel.id, client)
+  const canHandToAgent = Boolean(status?.policy?.call_agent || status?.call_agent)
+
+  const activeCall = liveCall ?? initialCall ?? null
+  const activeCallId = activeCall?.call_id ?? null
+
+  useEffect(() => {
+    setActionError(null)
+  }, [activeCallId, syncCount])
+
+  const callAction = useAction("phone.banner-action", async (action: () => Promise<PhoneActionOutcome>) => {
+    setActionError(null)
+    try {
+      const outcome = await action()
+      const notice = applyOutcome(outcome)
+      if (notice) setActionError(notice)
+    } catch (err) {
+      if (isCallMovedOn(err)) {
+        await bannerActions.resyncStatus().catch(() => {})
+        await resync()
+        return
+      }
+      setActionError(errorMessage(err))
+      throw err
+    }
+  })
+
+  if (!activeCall) return null
+
+  const contactName = matchContactForNumber(activeCall.number, contacts)?.name ?? null
+  const caller = displayParty(activeCall.contact_name?.trim() || contactName, activeCall.number)
+  const statusLine = activeCall.state === "dialing"
+    ? "Calling…"
+    : activeCall.state === "ringing_out"
+      ? "Ringing…"
+      : formatCallDuration(activeCall.answered_at_ms ?? activeCall.started_at_ms, nowMs)
+  const controlsDisabled = callAction.busy
+
+  if (expanded) {
+    return (
+      <div
+        className="person-call-banner"
+        role="region"
+        aria-label={`Call with ${caller} on ${kernel.name}`}
+        data-person-call-banner={callId}
+        data-call-banner-mode="expanded"
+      >
+        <div className="person-call-banner-expanded-bar">
+          <small className="person-call-banner-expanded-origin" data-call-origin={kernel.name}>
+            <Icon name="phone" />
+            <span>On {kernel.name}</span>
+          </small>
+          <button
+            type="button"
+            className="person-call-banner-collapse"
+            data-action="collapse-call-banner"
+            aria-expanded="true"
+            aria-label="Collapse call panel"
+            onClick={() => setExpanded(false)}
+          >
+            Collapse
+          </button>
+        </div>
+        <PhoneWindow navigator={navigator} initial={kernel.id} kernels={[kernel]} liveCallId={callId} now={now} />
+      </div>
+    )
+  }
+
+  return (
+    <div
+      className="person-call-banner"
+      role="region"
+      aria-label={`Call with ${caller} on ${kernel.name}`}
+      data-person-call-banner={callId}
+      data-call-banner-mode="compact"
+    >
+      <div className="person-call-banner-row">
+        <button
+          type="button"
+          className="person-call-banner-head"
+          data-action="expand-call-banner"
+          aria-expanded="false"
+          aria-label={`Expand call with ${caller} on ${kernel.name}`}
+          title="Expand call controls and keypad"
+          onClick={() => setExpanded(true)}
+        >
+          <span className="person-call-banner-badge" aria-hidden="true">
+            <Icon name="phone" />
+          </span>
+          <span className="person-call-banner-copy">
+            <strong className="person-call-banner-caller">{caller}</strong>
+            <small className="person-call-banner-meta">
+              <span className="person-call-banner-timer" data-call-status-line>{statusLine}</span>
+              <span aria-hidden="true">·</span>
+              <span className="person-call-banner-origin" data-call-origin={kernel.name}>On {kernel.name}</span>
+            </small>
+          </span>
+          <span className="person-call-banner-chevron" aria-hidden="true">
+            <Icon name="down" />
+          </span>
+        </button>
+
+        <div className="person-call-banner-actions" role="group" aria-label="Call controls">
+          <button
+            type="button"
+            className="person-call-control"
+            data-action="phone-mute"
+            aria-pressed={activeCall.muted}
+            disabled={controlsDisabled}
+            onClick={() => { void callAction.run(() => bannerActions.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker)) }}
+          >
+            <Icon name={activeCall.muted ? "mic-off" : "mic"} />
+            <span>{activeCall.muted ? "Muted" : "Mute"}</span>
+          </button>
+          <button
+            type="button"
+            className="person-call-control"
+            data-action="phone-speaker"
+            aria-pressed={activeCall.speaker}
+            disabled={controlsDisabled}
+            onClick={() => { void callAction.run(() => bannerActions.setAudioRoute(activeCall.call_id, activeCall.muted, !activeCall.speaker)) }}
+          >
+            <Icon name="speaker" />
+            <span>Speaker</span>
+          </button>
+          {activeCall.state === "active" && activeCall.handler.kind === "person" && canHandToAgent ? (
+            <button
+              type="button"
+              className="person-call-control"
+              data-action="phone-hand-to-agent"
+              disabled={controlsDisabled}
+              onClick={() => { void callAction.run(() => bannerActions.handToAgent(activeCall.call_id)) }}
+            >
+              <span>Assistant takes over</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="button-danger"
+            data-solid="true"
+            data-action="phone-hangup"
+            disabled={controlsDisabled}
+            onClick={() => { void callAction.run(() => bannerActions.hangup(activeCall.call_id)) }}
+          >
+            <Icon name="phone" />
+            <span>Hang up</span>
+          </button>
+        </div>
+      </div>
+
+      {actionError ? <small className="person-call-banner-error" role="alert">{actionError}</small> : null}
+    </div>
+  )
+}

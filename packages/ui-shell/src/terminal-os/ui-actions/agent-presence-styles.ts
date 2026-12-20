@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The agent's pointer and ring over the shell and its pill in the top bar; colours map the kernel's Actor names to registry tokens.
+const actorTokens = {
+  blue: "pane-ansi-blue",
+  cyan: "pane-ansi-cyan",
+  green: "pane-ansi-green",
+  amber: "status-waiting",
+  orange: "warning",
+  rose: "terminal-prompt",
+  violet: "pane-ansi-magenta",
+  slate: "muted",
+} as const
+
+export const agentPresenceStyles = `
+.ui-agent-layer { position: fixed; inset: 0; z-index: 2147483000; pointer-events: none; }
+.ui-agent-layer .kernel-browser-agent-pointer { position: fixed; transition: left .45s ease-in-out, top .45s ease-in-out, opacity .2s; }
+.ui-agent-ring { --pointer: var(--terminal-prompt); position: fixed; border: 2px solid var(--pointer); border-radius: 8px; box-shadow: 0 0 0 3px color-mix(in srgb, var(--pointer) 22%, transparent); pointer-events: none; }
+.terminal-os .system-bar .ui-agent-pill { --pointer: var(--terminal-prompt); flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: none; padding: 0 10px; }
+.terminal-os .system-bar .ui-agent-pill .system-window-label { overflow: visible; white-space: nowrap; text-overflow: clip; }
+.terminal-os .phone-agent-presence { position: fixed; inset: calc(52px + env(safe-area-inset-top)) 8px auto; z-index: 2147482999; display: flex; justify-content: center; pointer-events: none; }
+.terminal-os .phone-agent-presence .ui-agent-pill { --pointer: var(--terminal-prompt); display: inline-flex; align-items: center; gap: 6px; max-width: calc(100vw - 24px); min-height: 28px; padding: 0 10px; border: var(--rule); border-radius: 999px; background: color-mix(in srgb, var(--chrome) 92%, transparent); color: var(--ink); box-shadow: var(--window-shadow); backdrop-filter: blur(12px); }
+.terminal-os .phone-agent-presence .ui-agent-pill .system-window-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ui-agent-pill .ui-agent-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--pointer); flex: none; }
+${Object.entries(actorTokens).map(([colour, token]) => `.ui-agent-ring[data-color="${colour}"], .ui-agent-pill[data-color="${colour}"] { --pointer: var(--${token}); }`).join("\n")}
+`

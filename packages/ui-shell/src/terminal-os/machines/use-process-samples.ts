@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useEffect, useRef, useState } from "react"
+import { createKernelClock, kernelTimeFromHealth, machineRoomResources, type KernelClock, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { expectRoomTerminalResult, listRoomTerminalsRequest } from "@chariox/kernel-client/room-terminal"
+import { expectRunCommandResult, runCommandMinimumProtocolVersion, runCommandRequest } from "@chariox/kernel-client/run-command"
+import { useStore } from "../use-store.js"
+import { readProcesses, supportsHealthProcesses } from "../health/process-feed.js"
+import { readDiskUsage, type RoomDiskUsage } from "./disk-usage.js"
+import { pollWhileVisible } from "../visible-poll.js"
+import { roomKey, type RoomSamples, type RoomExecs } from "./process-tree.js"
+
+const execListMs = 5_000
+
+export function useProcessSamples(navigator: Navigator, outline: readonly OutlineKernel[]) {
+  const kernels = useStore(navigator.kernels)
+  const [execs, setExecs] = useState<RoomExecs>({})
+  const [samples, setSamples] = useState<RoomSamples>({}), [, tick] = useState(0)
+  const [disk, setDisk] = useState<RoomDiskUsage>({})
+  const [titles, setTitles] = useState<Readonly<Record<string, string>>>({}), asked = useRef(new Set<string>())
+  const feeds = useRef(new Map<string, () => void>())
+  const connected = outline.filter(kernel => kernel.connectivity.state === "connected")
+  const supported = connected.filter(kernel => supportsHealthProcesses(kernels.byId[kernel.id]?.link))
+  const clocks = useRef(new Map<string, KernelClock>())
+  const roomIds = supported.flatMap(kernel => kernel.projects.flatMap(project => project.rooms.map(entry => [kernel.id, entry.room.id] as const)))
+  const commandRooms = roomIds.filter(([id]) => {
+    const link = kernels.byId[id]?.link
+    return link?.state === "ready" && link.protocol !== null && link.protocol >= runCommandMinimumProtocolVersion
+  })
+  const commandSignature = JSON.stringify(commandRooms)
+  const signature = JSON.stringify([supported.map(kernel => kernel.id), roomIds])
+  useEffect(() => {
+    const kernelIds = new Set<string>(supported.map(kernel => kernel.id))
+    for (const [id, clock] of clocks.current) if (!kernelIds.has(id)) { clock.invalidate(); clocks.current.delete(id) }
+    for (const kernel of supported) if (!clocks.current.has(kernel.id)) {
+      const clock = createKernelClock(async () => kernelTimeFromHealth(await navigator.requestKernel(kernel.id, {GetDaemonHealth: null})))
+      clocks.current.set(kernel.id, clock)
+      void clock.synchronize().then(() => tick(before => before + 1)).catch(error => console.warn("Health clock synchronization failed", error instanceof Error ? error.name : "Error"))
+    }
+    const wanted = new Set(roomIds.map(([kernel, room]) => roomKey(kernel, room)))
+    for (const [key, close] of feeds.current) if (!wanted.has(key)) { feeds.current.delete(key); close() }
+    for (const [kernel, room] of roomIds) {
+      const key = roomKey(kernel, room); if (feeds.current.has(key)) continue
+      const close = navigator.watchKernelResource(kernel, machineRoomResources, { roomId: room }, { session_id: room }, resource => {
+        const processes = readProcesses(resource.processes), disk = readDiskUsage(resource.disk_usage)
+        if (processes) setSamples(before => ({ ...before, [key]: processes }))
+        if (disk) setDisk(before => ({ ...before, [key]: disk }))
+      })
+      feeds.current.set(key, close)
+    }
+  }, [navigator, signature])
+  useEffect(() => {
+    let closed = false
+    // The kernel announces no change of its commands, so the list is read while the tab is shown and never while it is hidden.
+    const refresh = async () => {
+      const updates: Record<string, RoomExecs[string]> = {}
+      const reads = commandRooms.map(([kernel, room]) => {
+        const key = roomKey(kernel, room)
+        return navigator.requestKernel(kernel, runCommandRequest({kind: "room_workspace", session_id: room}, {operation: "exec_list"}))
+          .then(response => { updates[key] = expectRunCommandResult(response, "exec_listed").execs })
+          .catch(error => { console.warn("Machines command inventory will retry", error instanceof Error ? error.name : "Error"); throw error })
+      })
+      const outcomes = await Promise.allSettled(reads)
+      if (!closed && Object.keys(updates).length > 0) setExecs(before => ({...before, ...updates}))
+      if (outcomes.some(outcome => outcome.status === "rejected")) throw new Error("A command inventory read failed")
+    }
+    const stop = pollWhileVisible(refresh, {intervalMs: execListMs})
+    return () => { closed = true; stop() }
+  }, [navigator, commandSignature])
+  // A terminal is named as the Terminal view names it; the kernel's list answers once per set of unnamed terminals.
+  useEffect(() => {
+    for (const [kernel, room] of roomIds) {
+      const unnamed = (samples[roomKey(kernel, room)] ?? []).filter(row => row.owner.kind === "terminal" && !titles[roomKey(kernel, row.owner.id)]).map(row => row.owner.id)
+      const ask = JSON.stringify([kernel, room, unnamed]); if (unnamed.length === 0 || asked.current.has(ask)) continue
+      asked.current.add(ask)
+      void navigator.requestKernel(kernel, listRoomTerminalsRequest({sessionId: room}))
+        .then(response => { const named = Object.fromEntries(expectRoomTerminalResult(response, "listed").terminals.map(terminal => [roomKey(kernel, terminal.terminal_id), terminal.title])); setTitles(before => ({...before, ...named})) })
+        .catch(error => { asked.current.delete(ask); console.warn("Health terminal names unavailable", error instanceof Error ? error.name : "Error") })
+    }
+  }, [navigator, signature, samples, titles])
+  useEffect(() => { const timer = setInterval(() => { for (const clock of clocks.current.values()) if (clock.now() === null) void clock.synchronize().catch(() => {}); tick(before => before + 1) }, 1000); return () => clearInterval(timer) }, [])
+  useEffect(() => () => { for (const close of feeds.current.values()) close(); feeds.current.clear() }, [navigator])
+  return { kernels, samples, disk, execs, titles, times: new Map([...clocks.current].map(([id, clock]) => [id, clock.now()])) }
+}

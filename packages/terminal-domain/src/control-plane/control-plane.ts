@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Everything Chariox Cloud provides sits behind these ports. The Cloud adapter
-// (packages/control-plane-cloud) and the no-Cloud adapter
+// (packages/control-plane-instance) and the no-Cloud adapter
 // (packages/control-plane-none) implement them; the terminal layers above
 // never know which one they run on.
 import type { LocalLeaseIssuer } from "@chariox/kernel-transport/local-lease"
 import type { KernelId, RelayTokenIssuer } from "../platform/kernel-link.js"
 
-export type ControlPlaneKind = "cloud" | "selfhosted"
+export type ControlPlaneKind = "instance" | "none"
 
 /** Who the person is to the control plane, and when that changed. */
 export interface Identity {

@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The machine's Extensions, Skills and Slices as Settings sections: the same views their windows had, for the machine
+// selected in the top-bar machine chip, the one machine every Settings section shows.
+import type { KernelId, Navigator } from "@chariox/terminal-domain"
+import type { ShellState } from "@chariox/terminal-os-model"
+
+import { ExtensionsWindow } from "./programs/extensions-window.js"
+import { PlaceholderView } from "./programs/program-window.js"
+import { SkillsWindow } from "./programs/skills-window.js"
+import type { RoomApp } from "./room-apps.js"
+import { cachedViewMarks } from "../platform/os-view-cache-window.js"
+
+/** What the machine's sections read: the shell for the Room they act in, and whether Settings is the window in front. */
+export type SettingsPrograms = {
+  readonly navigator: Navigator
+  readonly shell: ShellState
+  readonly current: boolean
+  readonly openApp: (kernelId: KernelId, app: RoomApp) => void
+}
+
+export function KernelProgramSection({ program, title, programs, kernelId }: {
+  readonly program: "extensions" | "skills"
+  readonly title: string
+  readonly programs: SettingsPrograms
+  /** The selected machine (top-bar chip); null while there is none. */
+  readonly kernelId: KernelId | null
+}) {
+  return <div className={`settings-window settings-kernel-program settings-${program}`} data-settings-program={program} data-selected-machine={kernelId ?? ""} {...(kernelId === null ? cachedViewMarks("settings", true) : {})}>
+    <h3 className="settings-window-section">{title}</h3>
+    {kernelId === null ? <p className="settings-accounts-note">Add a machine in Settings &gt; Machines to see its {title.toLowerCase()}.</p>
+      : program === "extensions" ? <ExtensionsWindow key={kernelId} navigator={programs.navigator} shell={programs.shell} kernelId={kernelId} title={title} current={programs.current} cachedKind="settings" open={app => programs.openApp(kernelId, app)} />
+      : <SkillsWindow key={kernelId} navigator={programs.navigator} shell={programs.shell} kernelId={kernelId} title={title} current={programs.current} cachedKind="settings" />}
+  </div>
+}
+
+export const SlicesSection = () => <PlaceholderView icon="slices" title="Slices" line="A slice gives a Room an isolated workspace. Choose Slice when creating a Room to set one up." data-settings-program="slices" />

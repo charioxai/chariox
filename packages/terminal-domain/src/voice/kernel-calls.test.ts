@@ -252,3 +252,15 @@ test("Voice keeps the default account and explicit duplex choice when saving dur
   await calls.setPolicy(kernel, { ...current.policy, max_call_duration_secs: 1200 })
   assert.deepEqual(commands[1], { op: "set_policy", policy: { ...policy, max_call_duration_secs: 1200 } })
 })
+
+test("row 1281: Voice preserves call_agent.system_prompt_additions and agent_prompt_additions when saving duration", async () => {
+  const agent = { ...wirePolicy.call_agent, system_prompt_additions: "Speak calmly." }
+  const policy = { ...wirePolicy, call_agent: agent, agent_prompt_additions: { "agent-2": "Ask for order ID." } }
+  const { link, commands } = callsLink(() => statusReply({ policy }))
+  const calls = startKernelCalls(() => link)
+  const current = await calls.status(kernel)
+  assert.equal(current.policy.call_agent?.system_prompt_additions, "Speak calmly.")
+  assert.deepEqual(current.policy.agent_prompt_additions, { "agent-2": "Ask for order ID." })
+  await calls.setPolicy(kernel, { ...current.policy, max_call_duration_secs: 900 })
+  assert.deepEqual(commands[1], { op: "set_policy", policy: { ...policy, max_call_duration_secs: 900 } })
+})

@@ -1,0 +1,696 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import type { Mirror2RegionGeometry, Mirror2RegionSurface } from './browser-mirror2-regions.js'
+import {regionVideoWriter} from './browser-mirror2-region-video.js'
+import {browserDisplayTiming} from '@chariox/kernel-transport/browser-room-display-timing'
+import { ancestorClipRect, rootRect, type RegionClipBounds } from './browser-mirror2-region-composite.js'
+import { keepTileInkLayout, paddingOrigin, registerTileInkPositionGuard, tileInkSlot } from './browser-mirror2-tile-ink.js'
+
+// A composited patch that just closed keeps its last frame for a moment: a retire and reopen (a fade, a scroll, a
+// moved box) must not flash the bare placeholder.
+const HOLD_MS = 1500
+const held = new WeakMap<Element, {node: HTMLElement; timer?: ReturnType<typeof setTimeout>; cleanup?: () => void}>()
+export const releasePatch = (element: Element) => { const old = held.get(element); if (!old) return; held.delete(element); clearTimeout(old.timer); old.cleanup?.(); old.node.remove() }
+const release = releasePatch
+
+const overlayClipPath = (x: number, y: number, width: number, height: number, bounds: RegionClipBounds | undefined): { css: string; visible: boolean } => {
+  if (!bounds) return { css: '', visible: true }
+  const t = Math.max(0, bounds.top - y)
+  const l = Math.max(0, bounds.left - x)
+  const b = Math.max(0, (y + height) - bounds.bottom)
+  const r = Math.max(0, (x + width) - bounds.right)
+  if (t + b >= height - 0.5 || l + r >= width - 0.5) return { css: 'inset(100%)', visible: false }
+  if (t <= 0.5 && r <= 0.5 && b <= 0.5 && l <= 0.5) return { css: '', visible: true }
+  return { css: `inset(${t.toFixed(2)}px ${r.toFixed(2)}px ${b.toFixed(2)}px ${l.toFixed(2)}px)`, visible: true }
+}
+
+const watchOverlayMovement = (element: Element, rootDoc: Document, owner: Document, onMove: () => void, observeResize: boolean, immediate = false): () => void => {
+  const cleanups: Array<() => void> = []
+  let rafId: number | undefined
+  const rootView = rootDoc.defaultView ?? owner.defaultView
+  // Layout signals (a load, a transition or animation end, a font, an ancestor's style) settle on the next frame.
+  const coalesced = () => {
+    if (rafId !== undefined) return
+    const raf = rootView?.requestAnimationFrame?.bind(rootView) ?? owner.defaultView?.requestAnimationFrame?.bind(owner.defaultView) ?? globalThis.requestAnimationFrame
+    if (typeof raf !== 'function') { onMove(); return }
+    let pending = true
+    const handle = raf(() => {
+      pending = false
+      rafId = undefined
+      onMove()
+    })
+    if (pending) rafId = handle
+  }
+  const schedule = () => {
+    if (immediate) onMove()
+    coalesced()
+  }
+  const scrollTargets = new Set<EventTarget>([rootDoc])
+  const resizeViews = new Set<Window>()
+  if (rootDoc.defaultView) resizeViews.add(rootDoc.defaultView)
+  for (let at: Element | null = element, depth = 0; at && depth < 64; depth++) {
+    const nodeDoc: Document | null = at.ownerDocument
+    if (nodeDoc) {
+      scrollTargets.add(nodeDoc)
+      if (nodeDoc.defaultView) resizeViews.add(nodeDoc.defaultView)
+    }
+    const root = at.getRootNode?.() as (Node & { host?: Element }) | undefined
+    if (root?.nodeType === 11) scrollTargets.add(root)
+    const frame: Element | null | undefined = nodeDoc?.defaultView?.frameElement
+    at = at.assignedSlot ?? at.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null) ?? (frame && frame.ownerDocument !== owner ? frame : null)
+  }
+  for (const target of scrollTargets) {
+    target.addEventListener?.('scroll', schedule, { capture: true, passive: true })
+    cleanups.push(() => target.removeEventListener?.('scroll', schedule, true))
+  }
+  for (const view of resizeViews) {
+    view.addEventListener?.('resize', schedule, { passive: true })
+    cleanups.push(() => view.removeEventListener?.('resize', schedule))
+  }
+  if (observeResize) {
+    for (const type of ['load', 'transitionend', 'animationend'] as const) {
+      rootDoc.addEventListener?.(type, coalesced, { capture: true, passive: true })
+      cleanups.push(() => rootDoc.removeEventListener?.(type, coalesced, true))
+    }
+    rootDoc.fonts?.addEventListener?.('loadingdone', coalesced)
+    cleanups.push(() => rootDoc.fonts?.removeEventListener?.('loadingdone', coalesced))
+    const RO = owner.defaultView?.ResizeObserver ?? globalThis.ResizeObserver
+    if (typeof RO === 'function') {
+      try {
+        const ro = new RO(schedule)
+        const targets = new Set<Element>([element])
+        if (element.parentElement) targets.add(element.parentElement)
+        if (rootDoc.body) targets.add(rootDoc.body)
+        if (rootDoc.documentElement) targets.add(rootDoc.documentElement)
+        for (const t of targets) { try { ro.observe(t) } catch { /* fake target */ } }
+        cleanups.push(() => ro.disconnect())
+      } catch { /* test fake element */ }
+    }
+    const MO = owner.defaultView?.MutationObserver ?? globalThis.MutationObserver
+    if (typeof MO === 'function') {
+      try {
+        const mo = new MO(coalesced)
+        for (let at: Element | null = element, depth = 0; at && depth < 64; depth++) {
+          try { mo.observe(at, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] }) } catch { /* fake node */ }
+          const root = at.getRootNode?.() as (Node & { host?: Element }) | undefined
+          const frame: Element | null | undefined = at.ownerDocument?.defaultView?.frameElement
+          at = at.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null) ?? (frame && frame.ownerDocument !== owner ? frame : null)
+        }
+        cleanups.push(() => mo.disconnect())
+      } catch { /* test fake element */ }
+    }
+  }
+  return () => {
+    if (rafId !== undefined) {
+      const caf = rootView?.cancelAnimationFrame?.bind(rootView) ?? owner.defaultView?.cancelAnimationFrame?.bind(owner.defaultView) ?? globalThis.cancelAnimationFrame
+      caf?.(rafId)
+      rafId = undefined
+    }
+    for (const fn of cleanups) fn()
+  }
+}
+// Elements whose child video needs a positioned containing block, and for those the author's `position` we
+// overrode (to restore).
+const active = new WeakSet<Element>()
+const clippedVideo = new WeakSet<Element>()
+const positioned = new WeakMap<Element, { value: string; priority: string }>()
+const position = (element: HTMLElement) => {
+  positioned.set(element, { value: element.style.getPropertyValue('position'), priority: element.style.getPropertyPriority('position') })
+  element.style.setProperty('position', 'relative', 'important')
+}
+/** After the element's inline style was replaced or removed: the surface's positioning requirement stands (or is no longer needed). */
+export const keepRegionSurfaceLayout = (element: HTMLElement) => {
+  if (!active.has(element)) return
+  if (element.ownerDocument.defaultView?.getComputedStyle(element).position !== 'static') positioned.delete(element)
+  else position(element)
+}
+registerTileInkPositionGuard(keepRegionSurfaceLayout)
+/**
+ * The mirror runs no scripts, so Chromium gives every video, and every audio with `controls`, its own player, even with
+ * controls=false. A mirrored media element shows the kernel's pixels, which already hold the page's controls: the viewer's
+ * player would cover them and take input meant for the kernel. Every one the viewer shows (the page's, from its creation on,
+ * and a surface's own video) hides it.
+ */
+export function hideViewerControls(media: Element): void {
+  if (media.querySelector(':scope > style[data-chariox-region-controls]')) return
+  const style = media.ownerDocument.createElement('style')
+  style.setAttribute('data-chariox-region-controls', '')
+  style.textContent = 'video::-webkit-media-controls,audio::-webkit-media-controls{display:none!important}'
+  media.append(style)
+}
+/** The viewer's own nodes in a mirrored container (a composited patch, its held frame): not page children. */
+export const isRegionOverlay = (node: Node) => (node as Element).hasAttribute?.('data-chariox-region-video') === true || (node as Element).hasAttribute?.('data-chariox-region-held') === true || (node as Element).hasAttribute?.('data-chariox-region-backdrop') === true
+const PATCH_STYLE_ENTRIES: ReadonlyArray<readonly [string, string]> = [
+  ['all', 'initial'],
+  ['position', 'absolute'],
+  ['z-index', '2147483647'],
+  ['pointer-events', 'none'],
+  ['max-width', 'none'],
+  ['max-height', 'none'],
+  ['contain', 'strict'],
+  ['will-change', 'transform'],
+]
+// A root patch is a child of `documentElement`; when `<html>` has CSS `zoom`, Chromium multiplies
+// the patch's CSS geometry by that zoom, so viewport-space coordinates/sizes divide by it first.
+const patchZoom = (node: HTMLElement, view: Window): number => {
+  const direct = (node as HTMLElement & { currentCSSZoom?: number }).currentCSSZoom
+  if (typeof direct === 'number' && Number.isFinite(direct) && direct > 0) return direct
+  const root = node.ownerDocument?.documentElement
+  const raw = root ? parseFloat(view.getComputedStyle?.(root)?.zoom ?? '') : NaN
+  return Number.isFinite(raw) && raw > 0 ? raw : 1
+}
+/**
+ * Row 497: a root patch shows the kernel's composited pixels of its rect, so nothing of the mirrored page may paint over it.
+ * A z-index lost to any page layer at the maximum (hCaptcha's challenge wrapper is 2147483647): the person saw the page's
+ * once-a-second still under it instead of the video. The patch goes to the mirror document's top layer (a manual popover
+ * the viewer opens: no script runs in the mirror); a later page popover or modal still stacks above it, as before. Its
+ * backdrop is never shown and takes no input. Without the top layer, the maximum z-index stays.
+ */
+export const raisePatch = (node: HTMLElement) => {
+  if (!node.isConnected || typeof node.showPopover !== 'function') return
+  if (!node.hasAttribute('popover')) node.setAttribute('popover', 'manual')
+  try { if (!node.matches(':popover-open')) node.showPopover() } catch { /* a document that refuses the top layer keeps the z-index */ }
+}
+/** Row 497: patches shown again after a page popover or modal entered the top layer, so they stay last in it. */
+export const raisePatches = (doc: Document) => {
+  const nodes = doc.documentElement?.querySelectorAll<HTMLElement>(':scope > [data-chariox-region-video][popover], :scope > [data-chariox-region-held][popover]')
+  if (!nodes) return
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]!
+    try { if (node.matches(':popover-open')) node.hidePopover() } catch { /* not in the top layer */ }
+    raisePatch(node)
+  }
+}
+const patchBackdrop = (doc: Document) => {
+  const root = doc.documentElement
+  if (typeof root?.querySelector !== 'function' || root.querySelector(':scope > style[data-chariox-region-backdrop]')) return
+  const style = doc.createElement('style')
+  style.setAttribute('data-chariox-region-backdrop', '')
+  style.textContent = '[data-chariox-region-video]::backdrop,[data-chariox-region-held]::backdrop{display:none!important;pointer-events:none!important}'
+  root.append(style)
+}
+// Match the kernel's inward-even crop rule (kernel-browser-screencast-region.mjs / kernel-browser-display-regions.mjs):
+// an unclipped region at capture scale `s` (native `g.scale` or headless/Mac 1x motion) rounds its origin inward by
+// < 1/s CSS px and rounds the remaining width/height down to an even pixel count. That codec rounding is not a clip.
+const matchesInwardAxis = (offset: number, admitted: number, slotDim: number, captureScale: number): boolean => {
+  if (!(offset >= 0 && offset < 1 / captureScale - 1e-9)) return false
+  const expected = (2 * Math.floor(Math.floor((slotDim - offset) * captureScale + 1e-9) / 2)) / captureScale
+  return expected >= 2 / captureScale && Math.abs(admitted - expected) < 1e-6
+}
+const fitsUnclippedVideo = (g: Mirror2RegionGeometry, slotWidth: number, slotHeight: number): boolean => {
+  const scales = g.scale > 1 ? [g.scale, 1] : [1]
+  return scales.some(s =>
+    matchesInwardAxis(g.x, g.width, slotWidth, s) &&
+    matchesInwardAxis(g.y, g.height, slotHeight, s),
+  )
+}
+// the mirror forbids scripts. Chromium does not paint
+// video nested in a canvas. Canvas pixels use the existing root patch, with
+// input still hitting the original canvas; other opaque tags host their video.
+// No scripts, page URLs or HTML enter the mirror; all pixels use the shared decoder.
+export async function openMirror2RegionSurface(element: HTMLElement, size: [number, number], owner: Document, bind: (doc: Document, target: HTMLElement) => () => void, signal?: AbortSignal, composited = false): Promise<Mirror2RegionSurface> {
+  if (signal?.aborted || !element.isConnected) throw Error('region surface retired')
+  const [width, height] = size
+  const maxSide = composited ? 16_777_216 : 4096
+  if (!Number.isFinite(width) || width <= 0 || width > maxSide || !Number.isFinite(height) || height <= 0 || height > maxSide || !composited && width * height > 4_194_304) throw Error('opaque surface exceeds paint bounds')
+  const driver = owner.createElement('canvas'), paint = owner.createElement('canvas'), doc = element.ownerDocument
+  const overlay = composited || element.localName === 'canvas'
+  const originalVideo = element.localName === 'video' ? element as HTMLVideoElement : undefined
+  const iframe = element.localName === 'iframe' ? element as HTMLIFrameElement : undefined
+  let video: HTMLVideoElement, stream: MediaStream | undefined, off = () => {}, closed = false
+  let writer: ReturnType<typeof regionVideoWriter>
+  let workerTrack: (MediaStreamTrack & { writable: WritableStream<VideoFrame> }) | undefined
+  let workerCallback: number | undefined
+  let workerLastTimestamp = 0
+  let rejectFailure!: (error:Error)=>void
+  const failed=new Promise<never>((_,reject)=>{rejectFailure=reject});void failed.catch(()=>{})
+  let shadow: ShadowRoot | undefined
+  const previous = originalVideo ? { muted: originalVideo.muted, autoplay: originalVideo.autoplay, controls: originalVideo.controls } : undefined
+  const previousRendering = originalVideo?.style?.getPropertyValue ? { value: originalVideo.style.getPropertyValue('image-rendering'), priority: originalVideo.style.getPropertyPriority('image-rendering') } : undefined
+  let crispRendering = false
+  const restoreImageRendering = (target: HTMLElement) => {
+    if (!target.style?.setProperty) return
+    if (previousRendering?.value) target.style.setProperty('image-rendering', previousRendering.value, previousRendering.priority)
+    else target.style.removeProperty?.('image-rendering')
+  }
+  // Row 1097: when a lower-density exact lossless frame (e.g. 1x Linux capture) is displayed on a higher integer-DPR
+  // viewer (e.g. DPR 2), bilinear filtering blurs sharp 1-px edges across all four subpixels. Use crisp integer
+  // nearest-neighbor upscaling for settled exact frames, and keep smooth scaling during lossy motion video.
+  const syncImageRendering = (exactFrame: boolean, scale: 1 | 2) => {
+    if (!video.style?.setProperty) return
+    const viewerDpr = video.ownerDocument?.defaultView?.devicePixelRatio ?? owner.defaultView?.devicePixelRatio ?? 1
+    const wantCrisp = exactFrame && Number.isFinite(viewerDpr) && viewerDpr > scale && Math.abs(viewerDpr / scale - Math.round(viewerDpr / scale)) < 1e-6
+    if (wantCrisp === crispRendering) return
+    crispRendering = wantCrisp
+    if (wantCrisp) video.style.setProperty('image-rendering', 'pixelated', 'important')
+    else restoreImageRendering(video)
+  }
+  if (overlay) {
+    // The patch is a child of the mirror's root document at the element's on-screen rect, never of the transformed element.
+    video = rootRect(element, owner).doc.createElement('video')
+    off = bind(video.ownerDocument, video)
+  } else if (originalVideo) video = originalVideo
+  else if (iframe) {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => abort(), 5000)
+      const cleanup = () => { clearTimeout(timer); iframe.removeEventListener('load', ready); signal?.removeEventListener('abort', abort) }
+      const ready = () => { cleanup(); resolve() }
+      const abort = () => { cleanup(); iframe.setAttribute('sandbox', ''); iframe.removeAttribute('srcdoc'); reject(Error('region surface retired')) }
+      if (signal?.aborted) { abort(); return }
+      iframe.addEventListener('load', ready, { once: true }); signal?.addEventListener('abort', abort, { once: true })
+      iframe.setAttribute('sandbox', 'allow-same-origin')
+      iframe.srcdoc = '<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; style-src \'unsafe-inline\'"><style>html,body{margin:0;overflow:hidden;background:transparent}</style><video muted autoplay></video>'
+    })
+    if (!iframe.contentDocument) throw Error('opaque frame surface unavailable')
+    video = iframe.contentDocument.querySelector('video')!
+    off = bind(iframe.contentDocument, video)
+  } else {
+    video = doc.createElement('video')
+    active.add(element)
+    if (doc.defaultView?.getComputedStyle(element).position === 'static') position(element)
+    shadow = element.shadowRoot ?? element.attachShadow({ mode: 'open' })
+    const style = doc.createElement('style')
+    style.textContent = 'video{all:initial!important;cursor:inherit!important;position:absolute!important;pointer-events:auto!important;max-width:none!important;max-height:none!important}'
+    // The still outside the element's box stays painted around the video (and inside the box once the video closes).
+    const still = held.get(element)?.node
+    shadow.replaceChildren(style, tileInkSlot(doc), ...(still ? [still] : []), video)
+    off = bind(doc, video)
+  }
+  if (overlay) {
+    for (let i = 0; i < PATCH_STYLE_ENTRIES.length; i += 1) {
+      const entry = PATCH_STYLE_ENTRIES[i]!
+      video.style.setProperty(entry[0], entry[1], 'important')
+    }
+    video.style.setProperty('left', '0px', 'important')
+    video.style.setProperty('top', '0px', 'important')
+    video.style.setProperty('width', `${width}px`, 'important')
+    video.style.setProperty('height', `${height}px`, 'important')
+    video.style.setProperty('object-fit', 'fill', 'important')
+  } else if (video !== element) {
+    // The video covers the element's border box, where the kernel places its pixels; its containing block is the padding box.
+    const [borderLeft, borderTop] = paddingOrigin(element)
+    video.style.setProperty('all', 'initial', 'important')
+    video.style.setProperty('cursor', 'inherit', 'important')
+    video.style.setProperty('position', 'absolute', 'important')
+    video.style.setProperty('left', `${-borderLeft}px`, 'important')
+    video.style.setProperty('top', `${-borderTop}px`, 'important')
+    video.style.setProperty('width', `${width}px`, 'important')
+    video.style.setProperty('height', `${height}px`, 'important')
+    video.style.setProperty('max-width', 'none', 'important')
+    video.style.setProperty('max-height', 'none', 'important')
+    video.style.setProperty('object-fit', 'fill', 'important')
+  }
+  // The patch shows the page's pixels in place of the element, so it shows the element's cursor too (`all: initial` reset it).
+  // The page's own video stays a page child: only a video the surface made is the viewer's.
+  if (video !== element) video.setAttribute('data-chariox-region-video', '')
+  hideViewerControls(video)
+  video.muted = true; video.autoplay = true; video.controls = false
+  element.dataset.mirrorRegionMode = 'still'
+  // Worker-direct MediaStreamTrackGenerator for composited regions (e.g. <canvas>): the decode worker writes
+  // VideoFrames straight to the track off the main thread, avoiding rAF pacing, main-thread VideoFrame clones,
+  // and main-thread WritableStream hops. Exact tiles/PNG repairs still route through writeFrame onto the same track.
+  const ownerApi = owner.defaultView as unknown as {
+    VideoFrame?: new (source: CanvasImageSource, options: { timestamp: number }) => VideoFrame
+    MediaStreamTrackGenerator?: new (options: { kind: 'video' }) => MediaStreamTrack & { writable: WritableStream<VideoFrame> }
+    MediaStream?: typeof MediaStream
+    Worker?: typeof Worker
+  } | null
+  let workerCallbackRegistered = false
+  let pendingMediaTimestamps: number[] = []
+  let lastPresentedMediaTimestamp = -Infinity
+  const ackWaiters = new Set<() => void>()
+  const wakeAckWaiters = () => { for (const wake of ackWaiters) wake(); ackWaiters.clear() }
+  let initialWorkerWritable: WritableStream<VideoFrame> | undefined
+  const attachWorkerTrack = (): WritableStream<VideoFrame> => {
+    if (closed) throw Error('region surface retired')
+    if (!ownerApi?.MediaStreamTrackGenerator || !ownerApi.MediaStream) throw Error('worker generator unavailable')
+    const prior = workerTrack
+    const nextTrack = new ownerApi.MediaStreamTrackGenerator({ kind: 'video' })
+    const nextStream = new ownerApi.MediaStream([nextTrack])
+    workerTrack = nextTrack
+    stream = nextStream
+    pendingMediaTimestamps = []
+    lastPresentedMediaTimestamp = -Infinity
+    workerLastTimestamp = 0
+    wakeAckWaiters()
+    video.srcObject = nextStream
+    void video.play().catch(() => {})
+    video.dataset.charioxRegionTransport = 'worker-generator'
+    prior?.stop()
+    if (!workerCallbackRegistered && video.requestVideoFrameCallback) {
+      workerCallbackRegistered = true
+      const tick = (_at: number, metadata: VideoFrameCallbackMetadata) => {
+        if (closed) return
+        const presentedTs = Math.round(metadata.mediaTime * 1e6)
+        if (Number.isSafeInteger(presentedTs) && presentedTs > lastPresentedMediaTimestamp) {
+          lastPresentedMediaTimestamp = presentedTs
+          let write = 0
+          for (let i = 0; i < pendingMediaTimestamps.length; i += 1) {
+            const ts = pendingMediaTimestamps[i]!
+            if (ts > presentedTs) pendingMediaTimestamps[write++] = ts
+          }
+          pendingMediaTimestamps.length = write
+        } else if (!Number.isFinite(metadata.mediaTime) && pendingMediaTimestamps.length > 0) {
+          pendingMediaTimestamps.shift()
+        }
+        if (pendingMediaTimestamps.length < 2) wakeAckWaiters()
+        const origin = video.ownerDocument.defaultView?.performance?.timeOrigin
+        if (Number.isFinite(origin)) {
+          const committedAt = origin! + metadata.presentationTime
+          browserDisplayTiming(driver, 'client_region_present', committedAt, {
+            committedAt,
+            mediaTimestamp: presentedTs,
+            expectedDisplayAt: origin! + metadata.expectedDisplayTime,
+            presentedFrames: metadata.presentedFrames,
+          })
+        }
+        workerCallback = video.requestVideoFrameCallback(tick)
+      }
+      workerCallback = video.requestVideoFrameCallback(tick)
+    }
+    return nextTrack.writable
+  }
+  const view = doc.defaultView
+  const videoRect = video === element ? element.getBoundingClientRect?.() : null
+  const vw = view?.innerWidth, vh = view?.innerHeight
+  const rx = videoRect ? (videoRect.left ?? videoRect.x) : -1
+  const ry = videoRect ? (videoRect.top ?? videoRect.y) : -1
+  const rr = videoRect ? (videoRect.right ?? rx + videoRect.width) : Infinity
+  const rb = videoRect ? (videoRect.bottom ?? ry + videoRect.height) : Infinity
+  const unclippedVideo = video === element && !clippedVideo.has(element) && !!videoRect && rx >= 0 && ry >= 0 && (!Number.isFinite(vw) || rr <= vw!) && (!Number.isFinite(vh) || rb <= vh!)
+  if ((overlay || unclippedVideo) && ownerApi?.Worker && ownerApi.MediaStreamTrackGenerator && ownerApi.MediaStream && ownerApi.VideoFrame) {
+    try {
+      initialWorkerWritable = attachWorkerTrack()
+    } catch {
+      workerTrack?.stop()
+      workerTrack = undefined
+      stream = undefined
+      initialWorkerWritable = undefined
+    }
+  }
+  const sinkFactory = workerTrack
+    ? (): WritableStream<VideoFrame> => {
+      if (closed) throw Error('region surface retired')
+      if (initialWorkerWritable) {
+        const w = initialWorkerWritable
+        initialWorkerWritable = undefined
+        return w
+      }
+      return attachWorkerTrack()
+    }
+    : undefined
+  // The patch tracks the element's current on-screen rect in the root document (it scrolls with it); its own rect
+  // corrects whatever offset the containing block adds. Avoid forcing synchronous layout on every video frame:
+  // re-place only on initial mount, geometry change, scroll, or element resize.
+  let placed = false, validPlacement = false, clip: Mirror2RegionGeometry | undefined, placeDirty = true, lastClipKey = '', lastPlaceKey = '', lastPlacedAt = 0, holdVideoStill = false
+  let lastSource: HTMLCanvasElement | undefined, paintHasFrame = false, lastVideoFrame: VideoFrame | undefined
+  let lastSnapshot: ((context: CanvasRenderingContext2D) => boolean | void) | undefined, lastWidth = 0, lastHeight = 0, lastOffsetX = 0, lastOffsetY = 0
+  let watchingPlacement = false
+  let placeWatchOff = () => {}
+  const watchPlacement = (rootDoc: Document) => {
+    if (watchingPlacement) return
+    watchingPlacement = true
+    // The overlay follows a scroll at once (no frame of lag); one coalesced frame later it settles any layout the scroll moved.
+    const stop = watchOverlayMovement(element, rootDoc, owner, () => {
+      placeDirty = true
+      if (!closed && placed && element.isConnected) place()
+    }, true, true)
+    placeWatchOff = () => { watchingPlacement = false; stop(); placeWatchOff = () => {} }
+  }
+  const place = () => {
+    const r = rootRect(element, owner), view = r.doc.defaultView
+    if (!view) return
+    if (!placed) watchPlacement(r.doc)
+    // Row 532: an element transiently collapsed to 0x0 (e.g. display:none or reflow) reports (0, 0).
+    // Hide the root overlay instead of relocating this region's live video onto (0, 0) over another region.
+    if (!(r.width > 0 && r.height > 0)) {
+      if (video.isConnected) {
+        video.style.setProperty('visibility', 'hidden', 'important')
+        try { if (video.matches?.(':popover-open')) video.hidePopover?.() } catch { /* not in top layer */ }
+      }
+      validPlacement = false; lastPlaceKey = ''; placeDirty = false
+      return
+    }
+    const connected = video.isConnected
+    if (!connected) { patchBackdrop(r.doc); r.doc.documentElement.append(video) }
+    video.style.removeProperty('visibility')
+    const x = r.x + (clip?.x ?? 0), y = r.y + (clip?.y ?? 0)
+    const wVal = clip?.width ?? width, hVal = clip?.height ?? height
+    const z = patchZoom(video, view)
+    // The clip is cut in the patch's own (html-zoomed) CSS space, like its box.
+    const clipBounds = ancestorClipRect(element, owner)
+    const cp = overlayClipPath(x / z, y / z, wVal / z, hVal / z, clipBounds && { left: clipBounds.left / z, top: clipBounds.top / z, right: clipBounds.right / z, bottom: clipBounds.bottom / z })
+    const placeKey = `${x},${y},${view.scrollX},${view.scrollY},${wVal},${hVal},${z},${cp.css}`
+    if (!placed || !connected || placeKey !== lastPlaceKey) {
+      raisePatch(video)
+      video.style.setProperty('width', `${wVal / z}px`, 'important'); video.style.setProperty('height', `${hVal / z}px`, 'important')
+      video.style.setProperty('left', `${(x + view.scrollX) / z}px`, 'important'); video.style.setProperty('top', `${(y + view.scrollY) / z}px`, 'important')
+      const b = video.getBoundingClientRect()
+      if (Math.abs(b.x - x) > 0.5 || Math.abs(b.y - y) > 0.5) {
+        video.style.setProperty('left', `${(x + view.scrollX + x - b.x) / z}px`, 'important'); video.style.setProperty('top', `${(y + view.scrollY + y - b.y) / z}px`, 'important')
+      }
+      if (cp.css) video.style.setProperty('clip-path', cp.css, 'important')
+      else video.style.removeProperty('clip-path')
+      lastPlaceKey = placeKey
+    }
+    validPlacement = true; placeDirty = false; lastPlacedAt = performance.now()
+    // A snapshot held from the previous patch goes once this one is placed; a later snapshot is its own.
+    if (!placed) { placed = true; const stale = held.get(element); setTimeout(() => { if (stale && held.get(element) === stale) release(element) }, 120) }
+  }
+  const close = (preserveFrame = false) => {
+    if (closed) return
+    closed = true; wakeAckWaiters(); off(); placeWatchOff()
+    if (workerCallback !== undefined) video.cancelVideoFrameCallback?.(workerCallback)
+    workerCallback = undefined
+    const holdDirectVideo = Boolean(holdVideoStill && originalVideo && stream && element.isConnected)
+    const willHold = Boolean((overlay && stream && element.isConnected && validPlacement) || holdDirectVideo || (shadow && element === element.ownerDocument.body && stream))
+    // Capture retirement still BEFORE detaching video.srcObject / stopping tracks so drawImage(video) can read live decoded pixels when snapshot() returns false.
+    if (willHold && lastSnapshot && lastWidth > 0 && lastHeight > 0) {
+      try {
+        paint.width = lastWidth; paint.height = lastHeight
+        const ctx = paint.getContext('2d')
+        if (ctx) {
+          ctx.clearRect(0, 0, lastWidth, lastHeight)
+          let drew: boolean | void = false
+          if (lastOffsetX || lastOffsetY) {
+            ctx.save?.()
+            ctx.translate?.(lastOffsetX, lastOffsetY)
+            drew = lastSnapshot(ctx)
+            ctx.restore?.()
+          } else {
+            drew = lastSnapshot(ctx)
+          }
+          if (drew !== false) paintHasFrame = true
+        }
+      } catch { /* fallback to video element, lastVideoFrame, or existing paint */ }
+    }
+    if (willHold && !paintHasFrame && workerTrack && video.readyState >= 2 && lastWidth > 0 && lastHeight > 0) {
+      try {
+        paint.width = lastWidth; paint.height = lastHeight
+        paint.getContext('2d')?.drawImage(video, 0, 0, lastWidth, lastHeight)
+        paintHasFrame = true
+      } catch { /* fallback to lastVideoFrame or existing paint */ }
+    }
+    if (willHold && !paintHasFrame && lastVideoFrame) {
+      try {
+        const w = lastVideoFrame.displayWidth, h = lastVideoFrame.displayHeight
+        if (w > 0 && h > 0) { paint.width = w; paint.height = h; paint.getContext('2d')?.drawImage(lastVideoFrame, 0, 0, w, h); paintHasFrame = true }
+      } catch { /* closed frame */ }
+    }
+    video.pause()
+    // Stopping the tracks leaves the paused picture in the retiring mirror.
+    // Clearing srcObject would erase it before the replacement page paints.
+    if (!preserveFrame || video !== originalVideo) video.srcObject = null
+    delete video.dataset.charioxRegionTransport
+    delete video.dataset.charioxDisplaySubId
+    if(writer)writer.close();else for (const track of stream?.getTracks() ?? []) track.stop()
+    if (originalVideo) {
+      Object.assign(originalVideo, previous)
+      if (crispRendering) { crispRendering = false; restoreImageRendering(originalVideo) }
+    }
+    if (video !== element) video.remove()
+    lastVideoFrame = undefined; lastSnapshot = undefined
+    const snapshotCanvas = paintHasFrame ? paint : (!workerTrack ? lastSource : undefined)
+    if (overlay && stream && snapshotCanvas && element.isConnected && validPlacement) {
+      // The sandboxed mirror draws no canvas bitmap: the held frame is an image.
+      const doc = video.ownerDocument, snap = doc.createElement('img')
+      snap.src = snapshotCanvas.toDataURL?.('image/jpeg', 0.85) ?? paint.toDataURL('image/jpeg', 0.85); snap.style.cssText = video.style.cssText; snap.setAttribute('data-chariox-region-held', '')
+      const heldClip = clip
+      const placeHeld = (): boolean => {
+        if (!element.isConnected || !snap.isConnected) { release(element); return false }
+        const r = rootRect(element, owner), view = r.doc.defaultView
+        if (!view || r.width < 1 || r.height < 1) { release(element); return false }
+        const x = r.x + (heldClip?.x ?? 0), y = r.y + (heldClip?.y ?? 0)
+        const wVal = heldClip?.width ?? width, hVal = heldClip?.height ?? height
+        const cp = overlayClipPath(x, y, wVal, hVal, ancestorClipRect(element, owner))
+        const offViewport = view.innerWidth > 0 && view.innerHeight > 0 && (x + wVal <= 0 || x >= view.innerWidth || y + hVal <= 0 || y >= view.innerHeight)
+        if (!cp.visible || offViewport) { release(element); return false }
+        snap.style.setProperty('width', `${wVal}px`, 'important'); snap.style.setProperty('height', `${hVal}px`, 'important')
+        snap.style.setProperty('left', `${x + view.scrollX}px`, 'important'); snap.style.setProperty('top', `${y + view.scrollY}px`, 'important')
+        const b = snap.getBoundingClientRect()
+        if (Math.abs(b.x - x) > 0.5 || Math.abs(b.y - y) > 0.5) {
+          snap.style.setProperty('left', `${x + view.scrollX + x - b.x}px`, 'important'); snap.style.setProperty('top', `${y + view.scrollY + y - b.y}px`, 'important')
+        }
+        if (cp.css) snap.style.setProperty('clip-path', cp.css, 'important')
+        else snap.style.removeProperty('clip-path')
+        return true
+      }
+      release(element); patchBackdrop(doc); doc.documentElement.append(snap); raisePatch(snap)
+      const cleanup = watchOverlayMovement(element, doc, owner, () => { placeHeld() }, false)
+      held.set(element, { node: snap, timer: setTimeout(() => release(element), HOLD_MS), cleanup })
+      placeHeld()
+    } else if (holdDirectVideo) {
+      const r = rootRect(element, owner), rView = r.doc.defaultView
+      if (rView && r.width > 0 && r.height > 0 && r.doc.documentElement) {
+        const snap = r.doc.createElement('img')
+        snap.src = (snapshotCanvas ?? paint).toDataURL?.('image/jpeg', 0.85) ?? paint.toDataURL('image/jpeg', 0.85)
+        for (let i = 0; i < PATCH_STYLE_ENTRIES.length; i += 1) {
+          const [key, value] = PATCH_STYLE_ENTRIES[i]!
+          snap.style.setProperty(key, value, 'important')
+        }
+        snap.style.setProperty('left', `${r.x + rView.scrollX}px`, 'important')
+        snap.style.setProperty('top', `${r.y + rView.scrollY}px`, 'important')
+        snap.style.setProperty('width', `${r.width}px`, 'important')
+        snap.style.setProperty('height', `${r.height}px`, 'important')
+        snap.style.setProperty('object-fit', 'fill', 'important')
+        snap.setAttribute('data-chariox-region-held', '')
+        release(element); patchBackdrop(r.doc); r.doc.documentElement.append(snap); raisePatch(snap)
+        held.set(element, { node: snap, timer: setTimeout(() => release(element), HOLD_MS) })
+      } else release(element)
+    } else if (overlay || originalVideo) release(element)
+    if (iframe) { iframe.setAttribute('sandbox', ''); iframe.removeAttribute('srcdoc') }
+    if (shadow) {
+      // A document such as Chromium's PDF viewer has no readable still of its
+      // closed root. Keep its admitted pixels while another tab owns Chrome;
+      // a failed lease retry must not replace them with an empty surface.
+      if (element === element.ownerDocument.body && stream && snapshotCanvas) {
+        const snap = element.ownerDocument.createElement('img')
+        snap.src = snapshotCanvas.toDataURL?.() ?? paint.toDataURL(); snap.style.cssText = video.style.cssText
+        snap.setAttribute('data-chariox-region-held', '')
+        release(element); held.set(element, { node: snap })
+      }
+      const still = held.get(element)?.node
+      shadow.replaceChildren(tileInkSlot(element.ownerDocument), ...(still ? [still] : []))
+    }
+    active.delete(element)
+    const author = positioned.get(element)
+    // The still drawn outside the element's box keeps the element as its containing block.
+    if (author) { positioned.delete(element); if (author.value) element.style.setProperty('position', author.value, author.priority); else element.style.removeProperty('position'); keepTileInkLayout(element) }
+    driver.width = driver.height = paint.width = paint.height = 1
+    element.dataset.mirrorRegionMode = 'still'
+    delete element.dataset.charioxDisplaySubId
+  }
+  const beforeAck = workerTrack
+    ? (): Promise<void> | void => {
+      if (closed || !workerTrack || !workerCallbackRegistered || pendingMediaTimestamps.length < 2) return
+      return new Promise<void>(resolve => {
+        const wake = () => { clearTimeout(timer); ackWaiters.delete(wake); resolve() }
+        const timer = setTimeout(wake, 45)
+        ackWaiters.add(wake)
+      })
+    }
+    : undefined
+  return {
+    canvas: driver,
+    failed,
+    composited,
+    ...(sinkFactory ? { sinkFactory } : {}),
+    ...(beforeAck ? { beforeAck } : {}),
+    present(source: HTMLCanvasElement, g: Mirror2RegionGeometry, presentation) {
+      if (closed || !element.isConnected) return
+      // A composited box can span a huge clipped SVG canvas. Allocate only the kernel-admitted visible crop.
+      const w = Math.ceil((composited ? g.width : width) * g.scale), h = Math.ceil((composited ? g.height : height) * g.scale)
+      if (!Number.isSafeInteger(w) || w <= 0 || !Number.isSafeInteger(h) || h <= 0 || w * h > 16_777_216 || source.width !== g.width * g.scale || source.height !== g.height * g.scale) throw Error('opaque surface geometry mismatch')
+      lastSource = source
+      const vf = presentation?.videoFrame
+      // Borrow the presenter's retained VideoFrame without cloning per frame; close() materializes from the sink snapshot on demand.
+      lastVideoFrame = vf
+      lastSnapshot = presentation?.snapshot
+      if (workerTrack) {
+        lastWidth = Math.ceil(g.width * g.scale)
+        lastHeight = Math.ceil(g.height * g.scale)
+      } else {
+        lastWidth = w
+        lastHeight = h
+      }
+      if (composited || workerTrack) {
+        lastOffsetX = 0
+        lastOffsetY = 0
+      } else {
+        lastOffsetX = g.x * g.scale
+        lastOffsetY = g.y * g.scale
+      }
+      syncImageRendering(presentation?.exact ?? (presentation?.writtenAt === undefined && presentation?.videoFrame === undefined), g.scale)
+      if (workerTrack) {
+        if (!overlay && !fitsUnclippedVideo(g, width, height)) {
+          clippedVideo.add(element); holdVideoStill = true; close()
+          rejectFailure(Object.assign(Error('clipped video requires offset surface'), { localSurfaceReopen: true }))
+          return
+        }
+        paintHasFrame = false
+        if (overlay) {
+          const key = `${g.x},${g.y},${g.width},${g.height}`
+          if (key !== lastClipKey) { lastClipKey = key; placeDirty = true }
+          clip = g
+        }
+        // Video frames with `writtenAt` were already written directly to `workerTrack` inside the decode worker;
+        // exact repair frames (`tiles`/`png`, no `writtenAt`) forward onto the same worker-owned track writer.
+        if (presentation?.writtenAt !== undefined) {
+          const mediaTs = presentation.mediaTimestamp
+          if (Number.isSafeInteger(mediaTs)) {
+            if (mediaTs! > workerLastTimestamp) workerLastTimestamp = mediaTs!
+            if (mediaTs! > lastPresentedMediaTimestamp) {
+              pendingMediaTimestamps.push(mediaTs!)
+              if (pendingMediaTimestamps.length > 32) pendingMediaTimestamps.splice(0, pendingMediaTimestamps.length - 32)
+            }
+          }
+        } else if (presentation?.writeFrame && ownerApi?.VideoFrame) {
+          // Stay on the worker track's monotonic clock (never window performance.now(), which starts earlier and
+          // would advance lastPresentedMediaTimestamp ahead of subsequent decoded frames).
+          const floor = Number.isSafeInteger(lastPresentedMediaTimestamp) ? lastPresentedMediaTimestamp : 0
+          workerLastTimestamp = Math.max(workerLastTimestamp, floor) + 1
+          try { presentation.writeFrame(new ownerApi.VideoFrame(vf ?? source, { timestamp: workerLastTimestamp })) } catch { /* frame closed */ }
+        }
+        if (overlay && (placeDirty || !placed || !video.isConnected || performance.now() - lastPlacedAt >= 120)) place()
+      else if (originalVideo && held.has(element)) release(element)
+        if (driver.dataset?.displaySubId) {
+          if (video.dataset.charioxDisplaySubId !== driver.dataset.displaySubId) video.dataset.charioxDisplaySubId = driver.dataset.displaySubId
+          if (element.dataset.charioxDisplaySubId !== driver.dataset.displaySubId) element.dataset.charioxDisplaySubId = driver.dataset.displaySubId
+        }
+        if (element.dataset.mirrorRegionMode !== 'video') element.dataset.mirrorRegionMode = 'video'
+        return
+      }
+      if (!stream) {
+        writer=regionVideoWriter(paint,video,driver,()=>{close();rejectFailure(Error('opaque video writer failed'))})
+        stream=writer?.stream??paint.captureStream(0);video.srcObject=stream;void video.play().catch(()=>{})
+        video.dataset.charioxRegionTransport=writer?'generator':'capture'
+      }
+      const frameInput: CanvasImageSource = vf ?? source
+      // Skip redundant full-frame 2D canvas blit when the track generator can wrap the decoded VideoFrame or `source` directly.
+      const directFrame = !!writer && (composited || fitsUnclippedVideo(g, width, height))
+      if (!directFrame) {
+        if (paint.width !== w || paint.height !== h) { paint.width = w; paint.height = h }
+        const context = paint.getContext('2d')!
+        // A headless/Mac screencast encodes motion at 1x CSS size while paint is sized to DPR (source.width x source.height).
+        context.clearRect(0, 0, w, h); context.drawImage(frameInput, composited ? 0 : g.x * g.scale, composited ? 0 : g.y * g.scale, source.width, source.height)
+        paintHasFrame = true
+      } else {
+        paintHasFrame = false
+      }
+      if (composited) {
+        const key = `${g.x},${g.y},${g.width},${g.height}`
+        if (key !== lastClipKey) { lastClipKey = key; placeDirty = true }
+        clip = g
+      }
+      if(writer)writer.present(presentation, directFrame ? frameInput : paint)
+      else (stream.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack).requestFrame()
+      if (overlay && (placeDirty || !placed || !video.isConnected || performance.now() - lastPlacedAt >= 120)) place()
+      else if (originalVideo && held.has(element)) release(element)
+      if (driver.dataset?.displaySubId) {
+        if (video.dataset.charioxDisplaySubId !== driver.dataset.displaySubId) video.dataset.charioxDisplaySubId = driver.dataset.displaySubId
+        if (element.dataset.charioxDisplaySubId !== driver.dataset.displaySubId) element.dataset.charioxDisplaySubId = driver.dataset.displaySubId
+      }
+      if (element.dataset.mirrorRegionMode !== 'video') element.dataset.mirrorRegionMode = 'video'
+    },
+    close,
+  }
+}

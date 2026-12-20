@@ -10,6 +10,7 @@ export { kernelSupportsUsageLimitResume, startKernelUsageLimitResume, usageLimit
 export { kernelRestartMinimumProtocolVersion, kernelSupportsKernelRestart, restartKernelRequest, updateThenRestartHint } from "./kernel-restart/kernel-restart.js"
 export { isStripeUsageLimitCard, readUsageLimit, usageLimitAlternatives, usageLimitDecisionPrefix, usageLimitWording, type RoomUsageLimit, type UsageLimitAction } from "./room/usage-limit-stop.js"
 export { dictationSetupKey } from "./dictation/setup-choice.js"
+export * from "./phone/call-agent-prompt.js"
 export * from "./phone/kernel-phone.js"
 export type * from "./phone/phone-client.js"
 export type * from "./contacts/kernel-contacts.js"

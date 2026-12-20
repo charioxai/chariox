@@ -7,6 +7,16 @@ import { mergeValue } from "../data/merge.js"
 import { defineResource, noParams } from "../data/resource.js"
 import { flag, given, isRecord, listOf, oneOf, optional, whole, words, type Read } from "../data/sanitize.js"
 import type { KernelRequest } from "../platform/kernel-link.js"
+import {
+  CALL_AGENT_PROMPT_ADDITIONS_MAX_CHARS,
+  validateCallAgentPromptAdditions,
+  type CallDefaultSystemPrompt,
+} from "./call-agent-prompt.js"
+export {
+  CALL_AGENT_PROMPT_ADDITIONS_MAX_CHARS,
+  validateCallAgentPromptAdditions,
+  type CallDefaultSystemPrompt,
+}
 
 export type CallDirection = "inbound" | "outbound"
 export type CallState = "ringing_in" | "dialing" | "ringing_out" | "active" | "ended"
@@ -70,6 +80,7 @@ export interface CallSnapshot {
   readonly ended_at_ms?: number
   readonly end_reason?: string
   readonly summary?: string
+  readonly system_prompt_version?: string
   readonly missed: boolean
 }
 
@@ -85,6 +96,7 @@ export interface CallAgentConfig {
   readonly provider: string
   readonly model: string
   readonly account_id: string | null
+  readonly system_prompt_additions?: string | null
 }
 
 export type CallAgentAvailability =
@@ -110,6 +122,7 @@ export interface CallPolicy {
   readonly quiet_hours?: unknown
   readonly default_country_code?: string | null
   readonly call_agent?: CallAgentConfig | null
+  readonly agent_prompt_additions?: Readonly<Record<string, string>>
   readonly [key: string]: unknown
 }
 
@@ -120,6 +133,7 @@ export interface PhoneStatus {
   readonly missed_count: number
   readonly policy?: CallPolicy
   readonly call_agent?: CallAgentStatus | null
+  readonly default_system_prompt?: CallDefaultSystemPrompt | null
 }
 
 export interface PhoneContactNumber {
@@ -213,7 +227,8 @@ export const callSnapshotOf: Read<CallSnapshot> = value => {
     !optional(answeredAt, whole) ||
     !optional(endedAt, whole) ||
     !optional(value.end_reason, words) ||
-    !optional(audit.summary, words)
+    !optional(audit.summary, words) ||
+    !optional(audit.system_prompt_version, words)
   ) return undefined
   const handler = callHandlerOf(value.handler)
   const voiceMode = audit.voice_mode === undefined ? "none" : callVoiceMode(audit.voice_mode) ? audit.voice_mode : undefined
@@ -248,6 +263,7 @@ export const callSnapshotOf: Read<CallSnapshot> = value => {
     ...given("ended_at_ms", endedAt),
     ...given("end_reason", endReason),
     ...given("summary", audit.summary),
+    ...given("system_prompt_version", audit.system_prompt_version),
     missed,
   }
 }
@@ -294,7 +310,27 @@ export const callAgentConfigOf: Read<CallAgentConfig> = value => {
   if (!isRecord(value) || !words(value.provider) || !value.provider.trim() || !words(value.model) || !value.model.trim()) return undefined
   const rawAccount = value.account_id === undefined ? null : value.account_id
   if (rawAccount !== null && !words(rawAccount)) return undefined
-  return { provider: value.provider, model: value.model, account_id: rawAccount }
+  const rawAdditions = value.system_prompt_additions
+  if (rawAdditions !== undefined && rawAdditions !== null && !words(rawAdditions)) return undefined
+  return {
+    provider: value.provider, model: value.model, account_id: rawAccount,
+    ...(rawAdditions !== undefined && rawAdditions !== null ? { system_prompt_additions: rawAdditions } : {}),
+  }
+}
+
+export const callDefaultSystemPromptOf: Read<CallDefaultSystemPrompt> = value =>
+  isRecord(value) && words(value.version) && value.version.trim().length > 0 && words(value.prompt) && value.prompt.trim().length > 0
+    ? { version: value.version, prompt: value.prompt }
+    : undefined
+
+function readAgentPromptAdditions(value: unknown): Readonly<Record<string, string>> | undefined {
+  if (!isRecord(value)) return undefined
+  const out: Record<string, string> = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (!key.trim() || !words(entry)) return undefined
+    out[key] = entry
+  }
+  return out
 }
 
 export const callAgentStatusOf: Read<CallAgentStatus> = value => {
@@ -326,10 +362,15 @@ export const phoneStatusOf: Read<PhoneStatus> = value => {
     ? (rawPolicy.call_agent === null ? null : callAgentConfigOf(rawPolicy.call_agent))
     : undefined
   if (rawPolicy?.call_agent !== undefined && policyCallAgent === undefined) return undefined
+  const policyAgentPromptAdditions = rawPolicy?.agent_prompt_additions !== undefined
+    ? readAgentPromptAdditions(rawPolicy.agent_prompt_additions)
+    : undefined
+  if (rawPolicy?.agent_prompt_additions !== undefined && policyAgentPromptAdditions === undefined) return undefined
   const policy: CallPolicy | undefined = rawPolicy
     ? {
       ...rawPolicy,
       ...(policyCallAgent !== undefined ? { call_agent: policyCallAgent } : {}),
+      ...(policyAgentPromptAdditions !== undefined ? { agent_prompt_additions: policyAgentPromptAdditions } : {}),
     }
     : undefined
   const callAgent = inner.call_agent === null
@@ -338,6 +379,12 @@ export const phoneStatusOf: Read<PhoneStatus> = value => {
       ? callAgentStatusOf(inner.call_agent)
       : undefined
   if (inner.call_agent !== undefined && callAgent === undefined) return undefined
+  const defaultSystemPrompt = inner.default_system_prompt === null
+    ? null
+    : inner.default_system_prompt !== undefined
+      ? callDefaultSystemPromptOf(inner.default_system_prompt)
+      : undefined
+  if (inner.default_system_prompt !== undefined && defaultSystemPrompt === undefined) return undefined
   return {
     voice_capable: voiceCapable,
     ...given("modem_name", inner.modem_name),
@@ -345,6 +392,7 @@ export const phoneStatusOf: Read<PhoneStatus> = value => {
     missed_count: missedCount,
     ...given("policy", policy),
     ...(callAgent !== undefined ? { call_agent: callAgent } : {}),
+    ...(defaultSystemPrompt !== undefined ? { default_system_prompt: defaultSystemPrompt } : {}),
   }
 }
 
@@ -354,6 +402,10 @@ export const callRequest = (command: Record<string, unknown>): KernelRequest => 
 
 export const callHangupRequest = (callId: string): KernelRequest => callRequest({ op: "hangup", call_id: callId })
 export const callTakeOverRequest = (callId: string): KernelRequest => callRequest({ op: "take_over", call_id: callId })
+export const callHandToAgentRequest = (callId: string, instruction?: string): KernelRequest => {
+  const trimmed = instruction?.trim()
+  return callRequest(trimmed ? { op: "hand_to_agent", call_id: callId, instruction: trimmed } : { op: "hand_to_agent", call_id: callId })
+}
 export const callInstructRequest = (callId: string, text: string): KernelRequest =>
   callRequest({ op: "instruct", call_id: callId, text: text.trim() })
 export const callSetAudioRouteRequest = (callId: string, muted: boolean, speaker: boolean): KernelRequest =>

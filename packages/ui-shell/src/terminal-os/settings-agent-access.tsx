@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import {
+  providerFamilyName,
+  type KernelAccessGrantsService,
+  type KernelId,
+  type OutlineKernel,
+} from "@chariox/terminal-domain"
+import { useAgentAccess, type DisplayedAgentAccessGrant } from "./data/use-agent-access.js"
+import { useProviderRegistry } from "./use-provider-registry.js"
+
+const CONTROL_OR_BIDI = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g
+
+/** Extracts a safe display basename from an OS executable path without showing directory paths or bidi controls. */
+function programName(executable: string): string {
+  const leaf = executable.split(/[\\/]/).filter(Boolean).pop() ?? executable
+  const cleaned = leaf.replace(CONTROL_OR_BIDI, "").trim()
+  return cleaned || "External program"
+}
+
+function holderName(grant: DisplayedAgentAccessGrant): string {
+  return grant.holderHarness ? providerFamilyName(grant.holderHarness) : programName(grant.holderExecutable)
+}
+
+function grantEnds(grant: DisplayedAgentAccessGrant): string {
+  if (grant.term === "until_holder_exits") return "until the agent exits"
+  if (grant.expiresAtMs !== null) {
+    return `expires ${new Date(grant.expiresAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+  }
+  return "active"
+}
+
+export function SettingsAgentAccess({ kernels, access, pollMs }: {
+  readonly kernels: readonly OutlineKernel[]
+  readonly access: KernelAccessGrantsService
+  readonly pollMs?: number
+}) {
+  useProviderRegistry()
+  const { visible, loaded, showKernelName, grants, busyKeys, revokeFailure, revoke } = useAgentAccess(kernels, access, pollMs)
+
+  if (!visible) return null
+
+  const countsByKernel = new Map<KernelId, { readonly name: string; readonly count: number }>()
+  for (const grant of grants) {
+    const existing = countsByKernel.get(grant.kernelId)
+    countsByKernel.set(grant.kernelId, { name: grant.kernelName, count: (existing?.count ?? 0) + 1 })
+  }
+
+  return (
+    <section className="settings-terminal-inventory" aria-label="External agent access" data-agent-access>
+      <h3 className="settings-window-section">External agent access</h3>
+      {!loaded ? <p role="status" data-agent-access-loading>Loading external agent access…</p> : null}
+      {loaded && grants.length === 0
+        ? <p data-agent-access-empty>No external agent holds access.</p>
+        : null}
+      {grants.map(grant => {
+        const name = holderName(grant)
+        const rowKey = `${grant.kernelId}:${grant.grantId}`
+        const isBusy = busyKeys.has(rowKey) || busyKeys.has(`${grant.kernelId}:*`)
+        return (
+          <div
+            key={rowKey}
+            className="settings-terminal-management-row"
+            data-agent-access-grant={grant.grantId}
+            data-agent-access-kernel={grant.kernelId}
+          >
+            <span className="kernel-choice-name">
+              <span>{name}</span>
+              <small>
+                {showKernelName ? `${grant.kernelName} · ` : null}
+                pid {grant.holderPid} · {grantEnds(grant)}
+                {grant.covered.map(process => (
+                  <span key={`${process.pid}:${process.start}`} data-agent-access-covered={`${process.pid}:${process.start}`}>
+                    {` · covering ${programName(process.executable)} (pid ${process.pid})`}
+                  </span>
+                ))}
+              </small>
+            </span>
+            <button
+              type="button"
+              className="button-danger"
+              disabled={isBusy}
+              data-agent-access-revoke
+              aria-label={`Revoke ${name} on ${grant.kernelName}`}
+              onClick={() => { void revoke(grant.kernelId, grant.grantId, name) }}
+            >
+              Revoke
+            </button>
+          </div>
+        )
+      })}
+      {[...countsByKernel.entries()].filter(([, info]) => info.count > 1).map(([kernelId, info]) => (
+        <div key={`revoke-all:${kernelId}`} className="settings-terminal-management-row">
+          <span className="kernel-choice-name">
+            <small>{showKernelName ? `End all external agent access on ${info.name}` : "End all external agent access"}</small>
+          </span>
+          <button
+            type="button"
+            className="button-danger"
+            disabled={busyKeys.has(`${kernelId}:*`)}
+            data-agent-access-revoke-all={kernelId}
+            aria-label={showKernelName ? `Revoke all on ${info.name}` : "Revoke all"}
+            onClick={() => { void revoke(kernelId, null, showKernelName ? `all grants on ${info.name}` : "all grants") }}
+          >
+            Revoke all
+          </button>
+        </div>
+      ))}
+      {revokeFailure ? <p role="status">{revokeFailure}</p> : null}
+    </section>
+  )
+}

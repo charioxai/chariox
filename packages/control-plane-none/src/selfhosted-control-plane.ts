@@ -12,7 +12,7 @@ const grantLifetimeMs = 24 * 60 * 60 * 1000
 export type KernelChange = { readonly saved: true; readonly kernel: StoredKernel } | { readonly saved: false; readonly reason: string }
 
 export interface SelfHostedControlPlane extends ControlPlane<RelayGrant> {
-  readonly kind: "selfhosted"
+  readonly kind: "none"
   /**
    * Adds (or replaces) the kernel a pasted terminal pairing link names. A
    * scoped relay's link carries no token, so its client token comes with it.
@@ -41,7 +41,7 @@ export function createSelfHostedControlPlane(storage: ClientStorage, nowMs: () =
     return written
   }
   return {
-    kind: "selfhosted",
+    kind: "none",
     // Nobody signs in, so everything a browser profile keeps belongs to the one local person.
     identity: { ensureSession: async () => {}, generation: () => 0, principal: async () => "self-hosted", lastPrincipal: () => "self-hosted", userId: () => null },
     kernelDirectory: {

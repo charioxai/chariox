@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// A settings row that opens a short menu of choices, as the Dictation settings use it.
+import { useRef, useState, type RefObject } from "react"
+
+import { DictationMenu } from "./dictation-menu.js"
+import { Icon } from "./icon.js"
+
+/** The attributes a row's tests and drills find it by. */
+const marks: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  "Apply to": { "data-offload-scope": "" },
+  "Wi-Fi": { "data-wifi-enabled": "" },
+  Provider: { "data-call-agent-provider": "" },
+  Model: { "data-call-agent-model": "" },
+  Account: { "data-call-agent-account": "" },
+  "Prompt for": { "data-call-agent-prompt-target": "" },
+  Dictation: { "data-dictation-service": "" },
+  "Speech output": { "data-voice-service": "" },
+  "Machine acquisition": { "data-machine-acquisition-choice": "" },
+  "Spending cap": { "data-offload-cap-choice": "" },
+  "When an agent hits a usage limit": { "data-usage-limit-choice": "" },
+  "For every Room in this project": { "data-remote-job-policy": "project" },
+  "Auto-lock": { "data-lock-auto-lock": "" },
+}
+
+export function ChoiceRow({ label, marker = label, value, options, disabled, change, buttonRef, note, placeholder = "Choose a machine" }: { readonly marker?: string; readonly note?: string; /** What the row reads while its value is none of the choices. */ readonly placeholder?: string; readonly label: string; readonly value: string; readonly options: readonly { readonly value: string; readonly label: string; readonly disabled?: boolean }[]; readonly disabled: boolean; readonly change: (value: string) => void; readonly buttonRef?: RefObject<HTMLButtonElement | null> }) {
+  const own = useRef<HTMLButtonElement | null>(null), trigger = buttonRef ?? own
+  const [open, setOpen] = useState(false)
+  return <>
+    <button ref={trigger} type="button" className="inner-list-row nav-row nav-row-compact" {...marks[marker]} data-value={value} aria-label={label} aria-haspopup="menu" aria-expanded={open} disabled={disabled} onClick={() => setOpen(value => !value)}>
+      <span className="settings-kernel-name">{label}</span><span className="nav-row-count">{options.find(option => option.value === value)?.label ?? placeholder}{note ? ` (${note})` : ""}</span><span data-menu-anchor><Icon name="chevron" className="choice-row-chevron" /></span>
+    </button>
+    {open && trigger.current ? <DictationMenu trigger={trigger.current} label={`${label} choices`} row close={() => setOpen(false)}>
+      {options.map(option => <button key={option.value} type="button" className={`nav-row nav-row-primary${option.value === value ? " active" : ""}`} role="menuitemradio" aria-checked={option.value === value} data-choice={option.value} disabled={option.disabled} onClick={() => { setOpen(false); trigger.current?.focus(); change(option.value) }}><span>{option.label}</span>{option.value === value && <Icon name="check" className="choice-row-check" />}</button>)}
+    </DictationMenu> : null}
+  </>
+}

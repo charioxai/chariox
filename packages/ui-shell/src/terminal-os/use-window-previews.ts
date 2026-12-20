@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useLayoutEffect, type RefObject } from "react"
+import { windowPreview } from "./window-preview.js"
+
+const sourceWindowBody = (doc: Document, id: string) =>
+  [...doc.querySelectorAll<HTMLElement>(".desktop [data-window-id]")].find(frame => frame.dataset.windowId === id)?.querySelector<HTMLElement>(".window-body")
+
+function cssDurationMs(value: string | undefined): number {
+  if (!value) return 0
+  let max = 0
+  for (const part of value.split(",")) {
+    const token = part.trim()
+    const n = parseFloat(token)
+    if (!Number.isFinite(n) || n <= 0) continue
+    max = Math.max(max, token.endsWith("ms") ? n : n * 1000)
+  }
+  return max
+}
+
+/**
+ * Miniatures copy the presented window; they do not attach a second Room or browser viewer.
+ * Runs synchronously by default for desktop overview; when `defer` is set (phone switcher),
+ * defers DOM cloning past first paint (centered card first, then 1 card per frame).
+ * The rAF sync loop runs only while a preview has live canvas, video, form, or CSSOM sheets.
+ */
+export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: unknown, options?: { readonly defer?: boolean }) {
+  const defer = options?.defer ?? false
+  useLayoutEffect(() => {
+    const root = grid.current, view = root?.ownerDocument.defaultView
+    if (!root || !view) return
+    const surfaces = [...root.querySelectorAll<HTMLElement>("[data-preview-window]")]
+    // Prioritize the centered/origin card so the visible card hydrates first.
+    surfaces.sort((a, b) => {
+      const aOrigin = a.closest("[data-origin]") ? 0 : 1
+      const bOrigin = b.closest("[data-origin]") ? 0 : 1
+      return aOrigin - bOrigin
+    })
+    const previews: Array<{ readonly preview: ReturnType<typeof windowPreview>; readonly card: HTMLElement | null }> = []
+    let cancelled = false
+    let buildFrame = 0
+    let buildIdle = 0
+    let paintFrame = 0
+    let transitionTimer: ReturnType<typeof setTimeout> | null = null
+    let transitionCleanup: (() => void) | null = null
+    let index = 0
+
+    const startPaintLoop = () => {
+      if (cancelled || paintFrame) return
+      if (!previews.some(({ preview }) => preview.needsFrameSync())) return
+      const paint = () => {
+        if (cancelled) return
+        let keepRunning = false
+        for (const { preview } of previews) {
+          if (preview.needsFrameSync()) {
+            preview.paint()
+            keepRunning = true
+          }
+        }
+        paintFrame = keepRunning ? view.requestAnimationFrame(paint) : 0
+      }
+      paintFrame = view.requestAnimationFrame(paint)
+    }
+
+    const buildOne = (surface: HTMLElement) => {
+      const source = sourceWindowBody(root.ownerDocument, surface.dataset.previewWindow!)
+      if (!source) return false
+      const preview = windowPreview(source, surface, { onRefresh: startPaintLoop })
+      const card = surface.closest<HTMLElement>(".phone-card-preview")
+      if (card) card.dataset.hasPreview = "true"
+      previews.push({ preview, card })
+      return true
+    }
+
+    if (defer) {
+      const scheduleSecondary = () => {
+        if (cancelled || index >= surfaces.length) {
+          startPaintLoop()
+          return
+        }
+        const ric = (view as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback
+        if (typeof ric === "function") {
+          buildIdle = ric(() => { buildIdle = 0; buildNext() }, { timeout: 250 })
+        } else {
+          buildFrame = view.requestAnimationFrame(buildNext)
+        }
+      }
+      const buildNext = () => {
+        if (cancelled) return
+        buildFrame = 0
+        buildIdle = 0
+        while (index < surfaces.length) {
+          if (buildOne(surfaces[index++]!)) break
+        }
+        if (index < surfaces.length) scheduleSecondary()
+        else startPaintLoop()
+      }
+      const beginBuild = () => {
+        if (cancelled) return
+        buildFrame = view.requestAnimationFrame(buildNext)
+      }
+      // Defer transition detection to the first rAF so mount never forces a synchronous style recalc
+      // or flushes @starting-style before first paint, and so the fallback timer measures from frame 1.
+      buildFrame = view.requestAnimationFrame(() => {
+        if (cancelled) return
+        buildFrame = 0
+        const layer = root.closest<HTMLElement>(".phone-switcher-layer")
+        const reducedMotion = view.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false
+        const layerStyle = !reducedMotion && layer ? view.getComputedStyle(layer) : null
+        const animMs = layerStyle && layerStyle.animationName && layerStyle.animationName !== "none" ? cssDurationMs(layerStyle.animationDuration) : 0
+        const hasAnim = animMs > 0
+        const transProp = layerStyle?.transitionProperty ?? ""
+        const transMs = layerStyle && (transProp === "all" || transProp.split(",").some(p => p.trim() === "opacity")) ? cssDurationMs(layerStyle.transitionDuration) : 0
+        const hasTrans = transMs > 0
+        if ((hasAnim || hasTrans) && layer) {
+          let started = false
+          const trigger = () => {
+            if (started || cancelled) return
+            started = true
+            transitionCleanup?.()
+            transitionCleanup = null
+            beginBuild()
+          }
+          const onAnimEnd = (event: AnimationEvent) => { if (event.target === layer) trigger() }
+          const onTransEnd = (event: TransitionEvent) => { if (event.target === layer && event.propertyName === "opacity") trigger() }
+          if (hasAnim) layer.addEventListener("animationend", onAnimEnd)
+          if (hasTrans) layer.addEventListener("transitionend", onTransEnd)
+          const fallbackMs = Math.min(400, Math.ceil(Math.max(animMs, transMs)) + 80)
+          transitionTimer = setTimeout(trigger, fallbackMs)
+          transitionCleanup = () => {
+            if (hasAnim) layer.removeEventListener("animationend", onAnimEnd)
+            if (hasTrans) layer.removeEventListener("transitionend", onTransEnd)
+            if (transitionTimer !== null) { clearTimeout(transitionTimer); transitionTimer = null }
+          }
+        } else {
+          buildFrame = view.requestAnimationFrame(buildNext)
+        }
+      })
+    } else {
+      for (const surface of surfaces) buildOne(surface)
+      startPaintLoop()
+    }
+
+    return () => {
+      cancelled = true
+      transitionCleanup?.()
+      if (transitionTimer !== null) { clearTimeout(transitionTimer); transitionTimer = null }
+      if (buildFrame) view.cancelAnimationFrame(buildFrame)
+      if (buildIdle) {
+        const cic = (view as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback
+        cic?.(buildIdle)
+      }
+      if (paintFrame) view.cancelAnimationFrame(paintFrame)
+      previews.forEach(({ preview, card }) => {
+        preview.close()
+        if (card) delete card.dataset.hasPreview
+      })
+    }
+  }, [state, defer])
+}

@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The Vault passphrase popup: the shared unlock form in an overlay, naming the machine whose Vault it opens. A machine with no Vault gets the creation form instead, with a button for each other open Vault to reuse its passphrase.
+// A refusal shows inside the popup and leaves the field empty and focused.
+import { useEffect, useRef, useState } from "react"
+
+import { copyWording, type UnlockOutcome, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
+
+import { Overlay } from "./overlay.js"
+import { VaultUnlockForm } from "./vault-unlock-form.js"
+
+/** A machine with no Vault: `create` gives it one with a typed passphrase, and each source offers the passphrase of an open Vault on another machine. */
+export interface VaultCreation {
+  readonly create: (passphrase: string) => Promise<UnlockOutcome>
+  readonly sources: readonly { readonly machine: string; readonly use: () => Promise<UnlockOutcome> }[]
+}
+
+export function VaultUnlockPopup({ machine, options, submit: unlock, onClose, creation }: { readonly machine: string; readonly options: VaultUnlockOptions; readonly submit: (passphrase: string, duration: VaultUnlockDuration) => Promise<UnlockOutcome>; readonly onClose: () => void; readonly creation?: VaultCreation }) {
+  const dialog = creation ? copyWording.create.dialog : copyWording.unlock.dialog
+  const label = copyWording.unlock.machineLabel(machine)
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
+  const dismissed = useRef(false)
+  useEffect(() => { dismissed.current = false; return () => { dismissed.current = true } }, [])
+  const settle = async (work: Promise<UnlockOutcome>) => {
+    setBusy(true); setNotice(null)
+    const outcome = await work
+    if (dismissed.current) return
+    if (outcome.ok) { onClose(); return }
+    setNotice(outcome.message); setBusy(false)
+  }
+  const form = creation
+    ? <VaultUnlockForm label={copyWording.create.label(machine)} action={copyWording.create.action} busy={busy} notice={notice} create={{ confirm: copyWording.create.confirm, mismatch: copyWording.create.mismatch, onCreate: passphrase => void settle(creation.create(passphrase)) }}>
+      {creation.sources.map(source => <button key={source.machine} type="button" className="button-secondary" data-vault-same-passphrase disabled={busy} onClick={() => void settle(source.use())}>{copyWording.create.samePassphrase(source.machine)}</button>)}
+    </VaultUnlockForm>
+    : <VaultUnlockForm options={options} label={label} action={copyWording.panelUnlock.action} busy={busy} notice={notice} onUnlock={(passphrase, duration) => void settle(unlock(passphrase, duration))} />
+  return (
+    <Overlay label={dialog} className="app-popup work-editor-popup" layer="app-popup-layer" onClose={() => { dismissed.current = true; onClose() }}>
+      <div className="app-popup-body">{form}</div>
+    </Overlay>
+  )
+}

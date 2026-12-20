@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Settings > Wi-Fi (lazy-loaded chunk, row 1040):
+// Debian / GNOME Mobile Wi-Fi structure in Chariox's shared components on top of o#2103 (`Device` Wi-Fi)
+// and o#2110 (`device_areas` / `device_area` kernel resource feed, zero polling).
+import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import type { WifiJoinChoice, WifiNetwork } from "@chariox/kernel-client/device"
+import { exceedsVaultSecretLimit } from "@chariox/terminal-domain"
+import type { WifiPageSlotContext } from "./device-settings/device-settings-page.js"
+import { wifiPanelRows, wifiRecovery } from "@chariox/kernel-client/wifi-panel"
+
+import { ChoiceRow } from "./choice-row.js"
+import { useDeviceWifi, useDeviceWifiVaultEntries } from "./data/use-device-wifi.js"
+import { Overlay } from "./overlay.js"
+
+const onOffOptions = [
+  { value: "on", label: "On" },
+  { value: "off", label: "Off" },
+] as const
+
+function securityLabel(security: WifiNetwork["security"]): string {
+  if (security === "enterprise") return "Enterprise"
+  if (security === "password") return "Password"
+  return "Open"
+}
+
+interface ActionError {
+  readonly message: string
+  readonly retry?: () => void
+  readonly checkStatus?: boolean
+  readonly unlock?: boolean
+  readonly correct?: () => void
+}
+
+interface PasswordTarget {
+  readonly ssid: string
+  readonly replaceId: string | null
+  readonly update?: boolean
+}
+
+export function WifiSettingsPage({
+  navigator,
+  kernelId,
+  kernelName,
+  availability,
+  refreshAreas,
+  active,
+  openVault,
+}: WifiPageSlotContext & {
+  readonly active: boolean
+  readonly openVault: () => void
+}) {
+  const unavailableReason = availability?.state === "absent" ? availability.reason : null
+  const wifi = useDeviceWifi(navigator, kernelId, active && unavailableReason === null)
+  const previousOrderRef = useRef<readonly string[]>([])
+  const orderedNetworks = useMemo(() => {
+    if (!wifi.state) return []
+    const merged = wifiPanelRows(previousOrderRef.current, wifi.state.networks, wifi.joiningSsid)
+    previousOrderRef.current = merged.map(entry => entry.ssid)
+    return merged
+  }, [wifi.state, wifi.joiningSsid])
+
+  const [actionError, setActionError] = useState<ActionError | null>(null)
+  const [detailSsid, setDetailSsid] = useState<string | null>(null)
+  const [chooseSsid, setChooseSsid] = useState<string | null>(null)
+  const [passwordTarget, setPasswordTarget] = useState<PasswordTarget | null>(null)
+  const [passwordError, setPasswordError] = useState<string | null>(null)
+  const [selectedId, setSelectedId] = useState("")
+  const [forgetTarget, setForgetTarget] = useState<WifiNetwork | null>(null)
+  const passwordInputRef = useRef<HTMLInputElement>(null)
+  const vaultEntries = useDeviceWifiVaultEntries(navigator, kernelId, chooseSsid ?? passwordTarget?.ssid ?? null)
+  const selectedEntry = vaultEntries.find(entry => entry.id === selectedId)
+
+  const clearPasswordInput = () => {
+    if (passwordInputRef.current) passwordInputRef.current.value = ""
+  }
+
+  const closePasswordForm = () => {
+    clearPasswordInput()
+    setPasswordTarget(null)
+    setPasswordError(null)
+    setSelectedId("")
+  }
+
+  const openPasswordForm = (ssid: string, replaceId: string | null = null, update = false) => {
+    clearPasswordInput()
+    setActionError(null)
+    setPasswordError(null)
+    setDetailSsid(null)
+    setChooseSsid(null)
+    setSelectedId("")
+    setPasswordTarget({ ssid, replaceId, update })
+  }
+
+  useEffect(() => {
+    clearPasswordInput()
+    setPasswordTarget(null)
+    setPasswordError(null)
+    setSelectedId("")
+    return () => clearPasswordInput()
+  }, [kernelId])
+
+  useEffect(() => {
+    if (passwordTarget) passwordInputRef.current?.focus({ preventScroll: true })
+  }, [passwordTarget])
+
+  useEffect(() => {
+    if (!passwordTarget) return
+    const matching = wifi.state?.networks.find(entry => entry.ssid === passwordTarget.ssid)
+    if (!wifi.state?.enabled || !wifi.state.radio_available || (!passwordTarget.update && matching?.connected)) {
+      closePasswordForm()
+    }
+  }, [wifi.state, passwordTarget])
+
+  const detailNetwork = useMemo(
+    () => (detailSsid ? orderedNetworks.find(entry => entry.ssid === detailSsid) ?? null : null),
+    [detailSsid, orderedNetworks],
+  )
+
+  const handleToggle = async (enabled: boolean) => {
+    setActionError(null)
+    const outcome = await wifi.setEnabled(enabled)
+    if (!outcome.ok) {
+      setActionError({ message: outcome.message, retry: () => { void handleToggle(enabled) } })
+    }
+  }
+
+  const handleScan = async () => {
+    setActionError(null)
+    const outcome = await wifi.scan()
+    if (!outcome.ok) {
+      setActionError({ message: outcome.message, retry: () => { void handleScan() } })
+    }
+  }
+
+  const checkStatus = async () => {
+    setActionError(null)
+    const result = await wifi.refresh()
+    if (!result.ok) setActionError({ message: result.message, checkStatus: true })
+  }
+
+  const join = async (ssid: string, choice?: WifiJoinChoice) => {
+    setActionError(null)
+    setChooseSsid(null)
+    setDetailSsid(null)
+    closePasswordForm()
+    const outcome = await wifi.connect(ssid, choice)
+    if (outcome.ok) return
+    const recovery = wifiRecovery(outcome.code)
+    if (recovery === "choose") {
+      setSelectedId("")
+      setChooseSsid(ssid)
+    } else if (recovery === "unlock") {
+      setActionError({ message: outcome.message, unlock: true, retry: () => { void join(ssid, choice) } })
+    } else if (recovery === "correct" || outcome.code === "wifi_password_required") {
+      setActionError({
+        message: outcome.message,
+        correct: () => { openPasswordForm(ssid, choice?.password_ref ?? null, outcome.code === "wifi_password_wrong") },
+      })
+    } else if (recovery === "check") {
+      // A link change can lose the join reply. Only check status until the owner acts again.
+      setActionError({ message: `Could not confirm the connection to ${ssid}.`, checkStatus: true })
+    } else {
+      setActionError({ message: outcome.message })
+    }
+  }
+
+  const submitPassword = async (event: FormEvent) => {
+    event.preventDefault()
+    if (!passwordTarget) return
+    const target = passwordTarget
+    const raw = passwordInputRef.current?.value ?? ""
+    clearPasswordInput()
+    if (selectedEntry && !raw && !target.update) {
+      await join(target.ssid, { password_ref: selectedEntry.id })
+      return
+    }
+    if (!raw) {
+      setPasswordError("Enter the Wi-Fi password.")
+      return
+    }
+    if (exceedsVaultSecretLimit(raw)) {
+      setPasswordError("That password is too long for the Vault.")
+      return
+    }
+    const replaceId = target.replaceId ?? (target.update && vaultEntries.length === 1 ? vaultEntries[0]!.id : null)
+    closePasswordForm()
+    setActionError(null)
+    const outcome = await wifi.connectWithPassword(target.ssid, raw, replaceId)
+    if (outcome.ok) return
+    const recovery = wifiRecovery(outcome.code)
+    if (recovery === "unlock") {
+      setActionError({
+        message: outcome.message,
+        unlock: true,
+        retry: () => {
+          if (outcome.passwordRef) void join(target.ssid, { password_ref: outcome.passwordRef })
+          else openPasswordForm(target.ssid, replaceId, target.update)
+        },
+      })
+    } else if (recovery === "correct") {
+      setActionError({
+        message: outcome.message,
+        correct: () => { openPasswordForm(target.ssid, outcome.passwordRef ?? replaceId, true) },
+      })
+    } else if (recovery === "check") {
+      setActionError({ message: `Could not confirm the connection to ${target.ssid}.`, checkStatus: true })
+    } else {
+      setActionError({
+        message: outcome.message,
+        retry: () => { openPasswordForm(target.ssid, outcome.passwordRef ?? replaceId, target.update) },
+      })
+    }
+  }
+
+  const confirmForget = async () => {
+    if (!forgetTarget) return
+    const target = forgetTarget
+    setActionError(null)
+    const outcome = await wifi.forget(target.ssid)
+    if (outcome.ok) {
+      setForgetTarget(null)
+      if (detailSsid === target.ssid) setDetailSsid(null)
+      return
+    }
+    setForgetTarget(null)
+    setActionError({ message: outcome.message, retry: () => setForgetTarget(target) })
+  }
+
+  const state = wifi.state
+  const changesDisabled = wifi.busy || actionError?.checkStatus === true
+
+  return (
+    <div className="settings-window" data-wifi-settings data-device-kernel={kernelId}>
+      <h2 className="settings-window-title" data-owner-view-row>Wi-Fi</h2>
+
+      {unavailableReason !== null ? (
+        <div className="status-row settings-kernel settings-kernel-management-row" data-wifi-unavailable>
+          <span>Wi-Fi isn't available on this machine.</span>
+          <button
+            type="button"
+            className="button-secondary"
+            data-action="wifi-area-retry"
+            onClick={() => { void refreshAreas() }}
+          >
+            Try again
+          </button>
+        </div>
+      ) : !state ? (
+        <div className="status-row settings-kernel" role="status" data-wifi-loading>
+          <span className="settings-kernel-name">Checking Wi-Fi…</span>
+        </div>
+      ) : (
+        <>
+          <ChoiceRow
+            label="Wi-Fi"
+            value={state.enabled ? "on" : "off"}
+            options={onOffOptions}
+            disabled={changesDisabled || !state.radio_available}
+            change={choice => { void handleToggle(choice === "on") }}
+          />
+
+          {!state.radio_available ? (
+            <small className="nav-row-count" data-wifi-radio-unavailable>
+              Wi-Fi is turned off by a hardware switch or airplane mode.
+            </small>
+          ) : null}
+
+          {actionError ? (
+            <p className="workflow-settings-notice error" role="alert" data-wifi-action-error>
+              <span>{actionError.message}</span>
+              {actionError.unlock ? (
+                <button type="button" className="button-secondary" data-action="wifi-unlock-vault" onClick={openVault}>
+                  Unlock Vault
+                </button>
+              ) : null}
+              {actionError.correct ? (
+                <button type="button" className="button-secondary" data-action="wifi-update-password" onClick={actionError.correct}>
+                  Update password
+                </button>
+              ) : null}
+              {actionError.retry || actionError.checkStatus ? (
+                <>
+                  {" "}
+                  <button
+                    type="button"
+                    className="button-secondary"
+                    data-action="wifi-retry"
+                    disabled={wifi.busy}
+                    onClick={actionError.checkStatus ? () => { void checkStatus() } : actionError.retry}
+                  >
+                    {actionError.checkStatus ? "Check status" : "Try again"}
+                  </button>
+                </>
+              ) : null}
+            </p>
+          ) : null}
+
+          {state.enabled && state.radio_available ? (
+            <>
+              <div className="wifi-section-bar">
+                <h4 className="settings-window-section">Visible networks</h4>
+                <button
+                  type="button"
+                  className="button-secondary"
+                  data-action="wifi-scan"
+                  disabled={changesDisabled}
+                  onClick={() => { void handleScan() }}
+                >
+                  {wifi.scanning ? "Scanning…" : "Scan"}
+                </button>
+              </div>
+
+              <div className="settings-kernels" aria-label="Visible networks">
+                {orderedNetworks.length === 0 ? (
+                  <small className="nav-row-count" data-empty-wifi>No networks in range.</small>
+                ) : orderedNetworks.map(network => {
+                  const joiningThis = wifi.joiningSsid === network.ssid
+                  const askingPassword = passwordTarget?.ssid === network.ssid
+                  return (
+                    <Fragment key={network.ssid}>
+                      <div
+                        className="status-row settings-kernel settings-kernel-management-row"
+                        data-wifi-network={network.ssid}
+                        data-connected={network.connected ? "true" : "false"}
+                        data-saved={network.saved ? "true" : "false"}
+                        data-security={network.security}
+                      >
+                        <span className="wifi-network-meta">
+                          <span className="settings-kernel-name">{network.ssid}</span>
+                          <small className="nav-row-count">{network.caption}</small>
+                        </span>
+                        {network.canJoin ? (
+                          <button
+                            type="button"
+                            className="button-secondary"
+                            data-action="wifi-join"
+                            aria-label={`Join ${network.ssid}`}
+                            disabled={changesDisabled}
+                            onClick={() => {
+                              if (network.security === "password" && !network.saved) openPasswordForm(network.ssid)
+                              else void join(network.ssid)
+                            }}
+                          >
+                            {joiningThis ? "Joining…" : "Join"}
+                          </button>
+                        ) : null}
+                        {network.connected || network.saved ? (
+                          <button
+                            type="button"
+                            className="button-secondary"
+                            data-action="wifi-details"
+                            aria-label={`Details for ${network.ssid}`}
+                            disabled={changesDisabled}
+                            onClick={() => setDetailSsid(network.ssid)}
+                          >
+                            Details
+                          </button>
+                        ) : null}
+                      </div>
+                      {askingPassword ? (
+                        <form
+                          className="vault-unlock-form"
+                          data-wifi-password-form={network.ssid}
+                          onSubmit={event => { void submitPassword(event) }}
+                        >
+                          <label className="work-editor-field">
+                            <span>{passwordTarget.update ? `New password for ${network.ssid}` : `Password for ${network.ssid}`}</span>
+                            <input
+                              ref={passwordInputRef}
+                              className="ui-input"
+                              type="password"
+                              autoComplete="off"
+                              disabled={changesDisabled}
+                              data-wifi-password-input
+                              data-autofocus
+                              onChange={() => { if (passwordError) setPasswordError(null) }}
+                            />
+                          </label>
+                          {vaultEntries.length > 0 && !passwordTarget.update ? (
+                            <label className="work-editor-field">
+                              <span>Or use a saved Vault password</span>
+                              <select
+                                className="ui-select"
+                                data-wifi-vault-entry
+                                disabled={changesDisabled}
+                                value={selectedEntry?.id ?? ""}
+                                onChange={event => setSelectedId(event.currentTarget.value)}
+                              >
+                                <option value="">Type a password above</option>
+                                {vaultEntries.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+                              </select>
+                            </label>
+                          ) : null}
+                          {passwordError ? <p className="workflow-settings-notice error" role="alert" data-wifi-password-error>{passwordError}</p> : null}
+                          <footer className="dialog-actions">
+                            <button
+                              type="button"
+                              className="button-secondary"
+                              data-action="wifi-cancel-password"
+                              disabled={changesDisabled}
+                              onClick={closePasswordForm}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="submit"
+                              className="button-inverted"
+                              data-action="wifi-submit-password"
+                              disabled={changesDisabled}
+                            >
+                              Join
+                            </button>
+                          </footer>
+                        </form>
+                      ) : null}
+                    </Fragment>
+                  )
+                })}
+              </div>
+            </>
+          ) : null}
+        </>
+      )}
+
+      {detailNetwork ? (
+        <Overlay
+          label={`${detailNetwork.ssid} details`}
+          className="app-popup phone-machine-detail"
+          layer="app-popup-layer"
+          onClose={() => setDetailSsid(null)}
+        >
+          <div className="app-popup-body" data-wifi-detail-sheet={detailNetwork.ssid}>
+            <dl className="wifi-detail-facts">
+              <div><dt>Network</dt><dd>{detailNetwork.ssid}</dd></div>
+              <div><dt>Status</dt><dd>{detailNetwork.connected ? "Connected" : "Saved"}</dd></div>
+              <div><dt>Security</dt><dd>{securityLabel(detailNetwork.security)}</dd></div>
+              <div><dt>Signal</dt><dd>{detailNetwork.strength}%</dd></div>
+            </dl>
+            <footer className="dialog-actions">
+              {detailNetwork.saved && detailNetwork.security === "password" ? (
+                <button
+                  type="button"
+                  className="button-secondary"
+                  data-action="wifi-update-password"
+                  disabled={changesDisabled}
+                  onClick={() => { openPasswordForm(detailNetwork.ssid, null, true) }}
+                >
+                  Update password
+                </button>
+              ) : null}
+              {detailNetwork.saved ? (
+                <button
+                  type="button"
+                  className="button-danger"
+                  data-action="wifi-forget"
+                  disabled={changesDisabled}
+                  onClick={() => { setDetailSsid(null); setForgetTarget(detailNetwork) }}
+                >
+                  Forget network
+                </button>
+              ) : null}
+            </footer>
+          </div>
+        </Overlay>
+      ) : null}
+
+      {chooseSsid !== null ? (
+        <Overlay
+          label={`Choose a Vault password for ${chooseSsid}`}
+          className="app-popup work-editor-popup"
+          layer="app-popup-layer"
+          dismissible={false}
+          onClose={() => setChooseSsid(null)}
+        >
+          <div className="app-popup-body" data-wifi-password-sheet={chooseSsid}>
+            <form className="vault-unlock-form" onSubmit={event => {
+              event.preventDefault()
+              if (selectedEntry) void join(chooseSsid, { password_ref: selectedEntry.id })
+            }}>
+              <label className="work-editor-field">
+                <span>Choose a Vault password for {chooseSsid} on {kernelName}</span>
+                <select
+                  className="ui-select"
+                  data-wifi-vault-entry
+                  data-autofocus
+                  value={selectedEntry?.id ?? ""}
+                  onChange={event => setSelectedId(event.currentTarget.value)}
+                >
+                  <option value="">Choose an entry</option>
+                  {vaultEntries.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+                </select>
+              </label>
+              <footer className="dialog-actions">
+                <button type="button" className="button-secondary" data-action="wifi-cancel-password" onClick={() => setChooseSsid(null)}>
+                  Cancel
+                </button>
+                <button type="submit" className="button-inverted" data-action="wifi-submit-password" disabled={!selectedEntry || wifi.busy}>
+                  Join
+                </button>
+              </footer>
+            </form>
+          </div>
+        </Overlay>
+      ) : null}
+
+      {forgetTarget ? (
+        <Overlay
+          label={`Forget ${forgetTarget.ssid}`}
+          className="app-popup"
+          layer="app-popup-layer"
+          dismissible={false}
+          onClose={() => setForgetTarget(null)}
+        >
+          <div className="app-popup-body" data-wifi-forget-sheet={forgetTarget.ssid}>
+            <p>Forget &ldquo;{forgetTarget.ssid}&rdquo;? {kernelName} will no longer join it automatically. The Vault entry stays saved.</p>
+            <footer className="dialog-actions">
+              <button
+                type="button"
+                className="button-secondary"
+                data-action="wifi-cancel-forget"
+                disabled={changesDisabled}
+                onClick={() => setForgetTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="button-danger"
+                data-solid="true"
+                data-action="wifi-confirm-forget"
+                disabled={changesDisabled}
+                onClick={() => { void confirmForget() }}
+              >
+                Forget
+              </button>
+            </footer>
+          </div>
+        </Overlay>
+      ) : null}
+    </div>
+  )
+}

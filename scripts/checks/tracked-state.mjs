@@ -2,6 +2,7 @@
 const STATE_DIR = /(^|\/)(evidence|\.chariox|\.playwright-mcp|\.claude|\.codex)\//
 const STATE_FILE = /\.(log|mp4|mov|webm|mkv|har|pcap|sqlite3?|db)$/i
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i
+const PRODUCT_WALLPAPER = /^packages\/ui-shell\/src\/assets\/landscapes\/[^/]+\.webp$/
 const IMAGE_LIMIT = 200 * 1024
 
 export default {
@@ -14,7 +15,7 @@ export default {
     for (const file of ctx.files) {
       if (STATE_DIR.test(file)) findings.push({ file, line: 0, what: `tracked state directory content (${file.match(STATE_DIR)[2]})` })
       else if (STATE_FILE.test(file)) findings.push({ file, line: 0, what: 'tracked log, recording or database file' })
-      else if (IMAGE.test(file) && ctx.size(file) > IMAGE_LIMIT) findings.push({ file, line: 0, what: `tracked image over ${IMAGE_LIMIT / 1024} KB (${Math.round(ctx.size(file) / 1024)} KB)` })
+      else if (IMAGE.test(file) && !PRODUCT_WALLPAPER.test(file) && ctx.size(file) > IMAGE_LIMIT) findings.push({ file, line: 0, what: `tracked image over ${IMAGE_LIMIT / 1024} KB (${Math.round(ctx.size(file) / 1024)} KB)` })
     }
     return findings
   },

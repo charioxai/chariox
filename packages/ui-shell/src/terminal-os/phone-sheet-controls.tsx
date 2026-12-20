@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useEffect, useLayoutEffect, useRef } from "react"
+import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
+import { createSheetDrag } from "./phone-sheet-drag.js"
+import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
+import { Icon } from "./icon.js"
+
+warmHeadStyle("phone-work-sheet", phoneWorkSheetStyles)
+
+const controls = "button:not(:disabled), input:not(:disabled):not([type=hidden]), textarea:not(:disabled), select:not(:disabled), [href], [tabindex='0']"
+const sheets: HTMLElement[] = []
+const covered = new Set<HTMLElement>()
+
+function coverBackground() {
+  const next = new Set<HTMLElement>()
+  const top = sheets.at(-1)
+  if (top) {
+    const isMenu = top.matches(".provider-menu[role=menu]")
+    // Lightweight action menus (.provider-menu[role=menu]) absorb taps via .phone-menu-scrim and trap focus in JS,
+    // so only mark shell siblings inert when a non-menu modal sheet is open (preserving shell inert across nested menus).
+    let modalBase: HTMLElement | undefined = isMenu ? undefined : top
+    if (isMenu) {
+      for (let i = sheets.length - 2; i >= 0; i--) {
+        if (!sheets[i]!.matches(".provider-menu[role=menu]")) { modalBase = sheets[i]; break }
+      }
+    }
+    const shell = modalBase?.closest(".shell")
+    for (let node: HTMLElement | undefined = modalBase; node && shell && node !== shell; node = node.parentElement ?? undefined) {
+      for (const sibling of node.parentElement?.children ?? []) {
+        const element = sibling as HTMLElement
+        if (element === node || element.tagName === "STYLE" || element.hasAttribute("data-phone-field-dictation") || element.hasAttribute("data-phone-keyboard") || element.contains(top)) continue
+        next.add(element)
+      }
+    }
+    if (isMenu) {
+      for (const sheet of sheets) {
+        if (sheet === top || sheet.contains(top)) continue
+        next.add(sheet)
+      }
+    }
+  }
+  for (const element of covered) {
+    if (!next.has(element)) {
+      element.inert = false
+      covered.delete(element)
+    }
+  }
+  for (const element of next) {
+    if (!covered.has(element) && !element.inert) {
+      element.inert = true
+      covered.add(element)
+    }
+  }
+}
+
+/** The existing dialog or picker keeps its contents, actions and caller. Only the top sheet takes keyboard input. */
+export default function PhoneSheetControls({ back, opener }: { back?: (() => void) | undefined; opener?: HTMLElement | null }) {
+  const grip = useRef<HTMLDivElement>(null)
+  const scrimRef = useRef<HTMLDivElement | null>(null)
+  const backRef = useRef(back)
+  backRef.current = back
+  const dragRef = useRef<ReturnType<typeof createSheetDrag> | null>(null)
+  if (!dragRef.current) {
+    dragRef.current = createSheetDrag(
+      () => (backRef.current ? { sheet: grip.current?.parentElement ?? null, scrim: scrimRef.current } : { sheet: null }),
+      () => backRef.current?.(),
+    )
+  }
+  useLayoutEffect(() => {
+    const sheet = grip.current?.parentElement
+    if (!sheet) return
+    const doc = sheet.ownerDocument
+    ensureHeadStyle(doc, "phone-work-sheet", phoneWorkSheetStyles)
+    const layer = sheet.matches("[aria-modal=true]") && sheet.parentElement?.matches(".shell-overlay") ? sheet.parentElement : sheet
+    const viewport = doc.defaultView?.visualViewport
+    // Rely on CSS fallback (calc(100dvh - var(--phone-status-height, 0px))) on Frame 1; sync visualViewport on rAF and resize/scroll
+    // so opening a phone sheet never forces a synchronous UpdateLayoutTree + Layout flush before first paint.
+    let lastTop = "", lastHeight = ""
+    const resize = () => {
+      if (!viewport) return
+      const nextTop = viewport.offsetTop + "px"
+      const nextHeight = `calc(${viewport.height}px - var(--phone-status-height, 0px))`
+      if (nextTop !== lastTop) { lastTop = nextTop; sheet.style.setProperty("--phone-sheet-top", nextTop) }
+      if (nextHeight !== lastHeight) { lastHeight = nextHeight; sheet.style.setProperty("--phone-sheet-height", nextHeight) }
+    }
+    sheets.push(sheet)
+    coverBackground()
+    sheet.dataset.phoneSheet = ""
+    // A nested picker may be a sibling portal. Its layer belongs above its caller's overlay.
+    const level = sheets.length
+    layer.style.setProperty("--phone-sheet-level", String(level))
+    const view = doc.defaultView
+    let fitFrame = 0
+    if (viewport) {
+      if (view?.requestAnimationFrame) fitFrame = view.requestAnimationFrame(() => { fitFrame = 0; resize() })
+      else resize()
+    }
+    let scrim: HTMLDivElement | null = null
+    if (sheet.matches(".provider-menu[role=menu]") && sheet.parentElement) {
+      scrim = doc.createElement("div")
+      scrim.className = "phone-menu-scrim"
+      scrim.setAttribute("aria-hidden", "true")
+      scrim.style.zIndex = `calc(var(--z-toast) * 7 + var(--z-sidebar) + ${level - 1})`
+      if (backRef.current) {
+        scrim.dataset.phoneMenuScrim = "true"
+        scrim.addEventListener("click", event => { event.stopPropagation(); backRef.current?.() })
+      }
+      sheet.parentElement.insertBefore(scrim, sheet)
+    }
+    scrimRef.current = scrim
+    viewport?.addEventListener("resize", resize)
+    viewport?.addEventListener("scroll", resize, { passive: true })
+    const focus = () => (sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet).focus({ preventScroll: true })
+    const contain = (event: FocusEvent) => {
+      if (sheets.at(-1) === sheet && sheet.isConnected && !sheet.closest("[inert]") && !sheet.contains(event.target as Node) && !(event.target as Element | null)?.closest?.("[data-phone-field-dictation]")) focus()
+    }
+    const tab = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || sheets.at(-1) !== sheet || sheet.closest("[inert]")) return
+      const items = [...sheet.querySelectorAll<HTMLElement>(controls)].filter(item => !item.closest("[inert], [hidden]") && item.checkVisibility?.() !== false)
+      const index = items.indexOf(doc.activeElement as HTMLElement)
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      const next = index < 0 ? (event.shiftKey ? items.length - 1 : 0) : (index + (event.shiftKey ? -1 : 1) + items.length) % items.length
+      ;(items[next] ?? sheet).focus({ preventScroll: true })
+    }
+    doc.addEventListener("focusin", contain)
+    doc.addEventListener("keydown", tab, true)
+    return () => {
+      dragRef.current?.cancel()
+      scrimRef.current = null
+      if (fitFrame) view?.cancelAnimationFrame(fitFrame)
+      scrim?.remove()
+      sheets.splice(sheets.indexOf(sheet), 1)
+      coverBackground()
+      delete sheet.dataset.phoneSheet
+      layer.style.removeProperty("--phone-sheet-level")
+      viewport?.removeEventListener("resize", resize)
+      viewport?.removeEventListener("scroll", resize)
+      sheet.style.removeProperty("--phone-sheet-top")
+      sheet.style.removeProperty("--phone-sheet-height")
+      doc.removeEventListener("focusin", contain)
+      doc.removeEventListener("keydown", tab, true)
+      const target = opener?.matches("[data-phone-service-menu]") ? opener.closest(".shell")?.querySelector<HTMLElement>("[data-phone-window-menu]") ?? opener : opener
+      if (target?.isConnected && !target.closest("[inert]")) target.focus({ preventScroll: true })
+    }
+  }, [opener])
+  // Defer initial sheet focus to a passive effect so mounting a phone sheet does not force synchronous UpdateLayoutTree + Layout inside click.
+  useEffect(() => {
+    const sheet = grip.current?.parentElement
+    if (!sheet || sheets.at(-1) !== sheet || sheet.closest("[inert]")) return
+    const doc = sheet.ownerDocument
+    if (!sheet.contains(doc.activeElement)) {
+      ;(sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet).focus({ preventScroll: true })
+    }
+  }, [opener])
+  return <div ref={grip} className="phone-sheet-controls"
+      onPointerDown={dragRef.current.onPointerDown}
+      onPointerMove={dragRef.current.onPointerMove}
+      onPointerUp={dragRef.current.onPointerUp}
+      onPointerCancel={dragRef.current.onPointerCancel}
+      onLostPointerCapture={dragRef.current.onLostPointerCapture}>
+      {back && <button type="button" aria-label="Back" data-sheet-back onClick={back}><Icon name="chevron" />Back</button>}
+    </div>
+}

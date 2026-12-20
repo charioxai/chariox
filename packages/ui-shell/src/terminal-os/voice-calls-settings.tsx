@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Phone calls policy & modem status inside Settings -> Voice.
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { formatDialNumber } from "@chariox/terminal-domain/phone"
+import {
+  CallServiceError,
+  inboundRules,
+  kernelCallsFor,
+  normalizeE164,
+  validateQuietHours,
+  type CallPolicy,
+  type CallStatus,
+  type InboundRule,
+  type KernelCalls,
+  type QuietHours,
+} from "@chariox/terminal-domain/voice/kernel-calls"
+
+import { ChoiceRow } from "./choice-row.js"
+import { Icon } from "./icon.js"
+import { reportUiError } from "./ui-error.js"
+
+const DEFAULT_QUIET_HOURS: QuietHours = { start_hour: 22, start_minute: 0, end_hour: 7, end_minute: 0 }
+
+function plainCallSaveError(error: unknown): string {
+  if (error instanceof CallServiceError) {
+    switch (error.failure) {
+      case "invalidNumber": return "Check the phone number format (+ followed by country code and digits) and try again."
+      case "invalidPolicy": return "Check the call policy values and try again."
+      case "policyDenied": return "This call setting is not allowed by the current policy."
+      case "noModem": return "No cellular modem is available on this machine."
+      case "kernelOutdated": return "Update this machine to change phone call settings."
+      case "kernelUnreachable": return "Could not reach this machine. Check its connection and try again."
+      default: return "Could not save call settings. Please try again."
+    }
+  }
+  return "Could not save call settings. Please try again."
+}
+
+const pad2 = (value: number) => String(value).padStart(2, "0")
+const formatTime = (hour: number, minute: number) => `${pad2(hour)}:${pad2(minute)}`
+
+function parseTime(value: string): { readonly hour: number; readonly minute: number } | null {
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(value.trim())
+  if (!match) return null
+  return { hour: Number(match[1]), minute: Number(match[2]) }
+}
+
+export function VoiceCallsSettings({ calls, voiceNavigator, kernel }: {
+  readonly calls?: KernelCalls | undefined
+  readonly voiceNavigator?: Pick<Navigator, "openViewLink"> | undefined
+  readonly kernel: OutlineKernel
+}) {
+  const resolved = useMemo(() => calls ?? (voiceNavigator ? kernelCallsFor(voiceNavigator) : undefined), [calls, voiceNavigator])
+  if (!resolved) return null
+  return <VoiceCallsSettingsInner key={kernel.id} calls={resolved} kernel={kernel} />
+}
+
+function VoiceCallsSettingsInner({ calls, kernel }: {
+  readonly calls: KernelCalls
+  readonly kernel: OutlineKernel
+}) {
+  const kernelId = kernel.id
+  const [status, setStatus] = useState<CallStatus | null>(null)
+  const [unreadable, setUnreadable] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [quietStart, setQuietStart] = useState("22:00")
+  const [quietEnd, setQuietEnd] = useState("07:00")
+  const [quietError, setQuietError] = useState<string | null>(null)
+  const alive = useRef(true)
+
+  useEffect(() => {
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
+
+  const syncDrafts = (next: CallStatus) => {
+    if (next.policy.quiet_hours) {
+      setQuietStart(formatTime(next.policy.quiet_hours.start_hour, next.policy.quiet_hours.start_minute))
+      setQuietEnd(formatTime(next.policy.quiet_hours.end_hour, next.policy.quiet_hours.end_minute))
+    }
+    setQuietError(null)
+  }
+
+  useEffect(() => {
+    let cancelled = false
+    setStatus(null)
+    setUnreadable(false)
+    setSaveError(null)
+    void calls.status(kernelId).then(
+      next => {
+        if (cancelled || !alive.current) return
+        setStatus(next)
+        setUnreadable(false)
+        syncDrafts(next)
+      },
+      error => {
+        if (cancelled || !alive.current) return
+        reportUiError("calls.status", error)
+        setUnreadable(true)
+      },
+    )
+    return () => { cancelled = true }
+  }, [calls, kernelId])
+
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const savePolicy = async (nextPolicy: CallPolicy): Promise<boolean> => {
+    if (busy) return false
+    setBusy(true)
+    setSaveError(null)
+    try {
+      const updated = await calls.setPolicy(kernelId, nextPolicy)
+      if (alive.current) {
+        setStatus(updated)
+        syncDrafts(updated)
+      }
+      return true
+    } catch (error) {
+      reportUiError("calls.policy", error)
+      if (alive.current) {
+        setSaveError(plainCallSaveError(error))
+      }
+      return false
+    } finally {
+      if (alive.current) setBusy(false)
+    }
+  }
+
+  if (unreadable) return <div role="alert">Could not load phone settings. Check the machine connection and reopen Voice.</div>
+  if (!status) return null
+
+  const { policy, modems, active_calls: activeCalls } = status
+
+  const onQuietHoursSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const start = parseTime(quietStart)
+    const end = parseTime(quietEnd)
+    if (!start || !end) {
+      setQuietError("Enter start and end times as HH:MM (00:00–23:59).")
+      return
+    }
+    const candidate: QuietHours = {
+      start_hour: start.hour,
+      start_minute: start.minute,
+      end_hour: end.hour,
+      end_minute: end.minute,
+    }
+    const valid = validateQuietHours(candidate)
+    if (!valid.ok) {
+      setQuietError(valid.error)
+      return
+    }
+    setQuietError(null)
+    void savePolicy({ ...policy, quiet_hours: valid.value })
+  }
+
+  return (
+    <div data-voice-calls-settings style={{ display: "grid", gap: "var(--density-gap)" }}>
+      <hr className="settings-window-rule" />
+      <h3 className="settings-window-section">Phone calls</h3>
+
+      {modems.length === 0 ? (
+        <div className="inner-list-row nav-row nav-row-compact" role="status" data-calls-modem-status="none">
+          <Icon name="info" />
+          <span>No cellular modem detected on this machine</span>
+        </div>
+      ) : (
+        modems.map(modem => (
+          <div key={modem.modem_id} className="inner-list-row nav-row nav-row-compact" role="status" data-calls-modem-status="present" data-modem-id={modem.modem_id}>
+            <Icon name="bolt" />
+            <span className="settings-kernel-name">{modem.model || `Modem ${modem.modem_id}`}</span>
+            <small className="nav-row-count">Watching</small>
+          </div>
+        ))
+      )}
+
+      {saveError ? (
+        <div className="inner-list-row nav-row nav-row-compact" role="alert" data-calls-save-error>{saveError}</div>
+      ) : null}
+
+      {activeCalls.length > 0 ? (
+        <div data-calls-active style={{ display: "grid", gap: "var(--density-pad-block)" }}>
+          {activeCalls.map(call => (
+            <div key={call.call_id} className="nav-row-action">
+              <div className="inner-list-row nav-row nav-row-compact" style={{ paddingRight: "calc(var(--density-pad-inline) * 4)" }}>
+                <span className="settings-kernel-name">{call.number ?? "Unknown caller"}</span>
+                <small style={{ color: "var(--muted)", whiteSpace: "nowrap" }}>{call.direction} · {call.state}</small>
+              </div>
+              <button
+                type="button"
+                className="nav-row-trailing-action"
+                style={{ opacity: 1, pointerEvents: "auto" }}
+                data-action="hangup-call"
+                aria-label={`Hang up ${call.number ?? "Unknown caller"}`}
+                disabled={busy}
+                onClick={() => {
+                  if (busy) return
+                  setBusy(true)
+                  void calls.hangupCall(kernelId, call.call_id)
+                    .then(() => calls.status(kernelId))
+                    .then(next => { if (alive.current) { setStatus(next); syncDrafts(next) } })
+                    .catch(error => {
+                      reportUiError("calls.hangup", error)
+                      if (alive.current) setSaveError("Could not confirm the call ended. Check Phone and try again.")
+                    })
+                    .finally(() => { if (alive.current) setBusy(false) })
+                }}
+              >
+                <Icon name="close" />
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      <div data-calls-inbound-rule>
+        <ChoiceRow
+          label="Inbound calls"
+          value={policy.inbound_rule}
+          disabled={busy}
+          options={inboundRules.map(rule => ({ value: rule.id, label: rule.label }))}
+          change={value => { void savePolicy({ ...policy, inbound_rule: value as InboundRule }) }}
+        />
+      </div>
+
+      <button
+        type="button"
+        role="switch"
+        aria-checked={policy.outbound_requires_confirmation}
+        className="inner-list-row nav-row nav-row-compact"
+        data-calls-outbound-confirm
+        disabled={busy}
+        onClick={() => { void savePolicy({ ...policy, outbound_requires_confirmation: !policy.outbound_requires_confirmation }) }}
+      >
+        <span className="settings-kernel-name">Confirm outbound calls</span>
+        <small className="nav-row-count">{policy.outbound_requires_confirmation ? "On" : "Off"}</small>
+      </button>
+
+      <button
+        type="button"
+        role="switch"
+        aria-checked={policy.quiet_hours !== null}
+        className="inner-list-row nav-row nav-row-compact"
+        data-calls-quiet-hours-toggle
+        disabled={busy}
+        onClick={() => {
+          const next = policy.quiet_hours ? null : DEFAULT_QUIET_HOURS
+          void savePolicy({ ...policy, quiet_hours: next })
+        }}
+      >
+        <span className="settings-kernel-name">Quiet hours</span>
+        <small className="nav-row-count">
+          {policy.quiet_hours
+            ? `${formatTime(policy.quiet_hours.start_hour, policy.quiet_hours.start_minute)}–${formatTime(policy.quiet_hours.end_hour, policy.quiet_hours.end_minute)}`
+            : "Off"}
+        </small>
+      </button>
+
+      {policy.quiet_hours ? (
+        <form onSubmit={onQuietHoursSubmit} data-calls-quiet-hours-form>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--density-gap)" }}>
+            <label className="work-editor-field">
+              <span>Quiet hours start (HH:MM)</span>
+              <input
+                type="time"
+                value={quietStart}
+                disabled={busy}
+                data-calls-quiet-start
+                onChange={event => { setQuietStart(event.currentTarget.value); setQuietError(null) }}
+              />
+            </label>
+            <label className="work-editor-field">
+              <span>Quiet hours end (HH:MM)</span>
+              <input
+                type="time"
+                value={quietEnd}
+                disabled={busy}
+                data-calls-quiet-end
+                onChange={event => { setQuietEnd(event.currentTarget.value); setQuietError(null) }}
+              />
+            </label>
+          </div>
+          {quietError ? <div className="inner-list-row nav-row nav-row-compact" role="alert" data-calls-quiet-error>{quietError}</div> : null}
+          <div className="work-editor-actions">
+            <button type="submit" className="work-editor-save" disabled={busy} data-calls-quiet-save>Save quiet hours</button>
+          </div>
+        </form>
+      ) : null}
+
+      <ChoiceRow label="Max call duration" value={String(policy.max_call_duration_secs)}
+        options={[5, 10, 30, 60].map(minutes => ({ value: String(minutes * 60), label: `${minutes} min` }))}
+        placeholder={policy.max_call_duration_secs % 60 === 0 ? `${policy.max_call_duration_secs / 60} min` : `${policy.max_call_duration_secs} s`}
+        disabled={busy} change={value => void savePolicy({ ...policy, max_call_duration_secs: Number(value) })} />
+
+      <NumberListEditor
+        kind="allowlist"
+        title="Allowed numbers"
+        placeholder="+14155552671"
+        numbers={policy.allowlist}
+        busy={busy}
+        onAdd={async number => {
+          if (policy.allowlist.includes(number)) return true
+          return savePolicy({ ...policy, allowlist: [...policy.allowlist, number] })
+        }}
+        onRemove={number => {
+          void savePolicy({ ...policy, allowlist: policy.allowlist.filter(entry => entry !== number) })
+        }}
+      />
+
+      <NumberListEditor
+        kind="blocklist"
+        title="Blocked numbers"
+        placeholder="+14155550199"
+        numbers={policy.blocklist}
+        busy={busy}
+        onAdd={async number => {
+          if (policy.blocklist.includes(number)) return true
+          return savePolicy({ ...policy, blocklist: [...policy.blocklist, number] })
+        }}
+        onRemove={number => {
+          void savePolicy({ ...policy, blocklist: policy.blocklist.filter(entry => entry !== number) })
+        }}
+      />
+    </div>
+  )
+}
+
+function NumberListEditor({ kind, title, placeholder, numbers, busy, onAdd, onRemove }: {
+  readonly kind: "allowlist" | "blocklist"
+  readonly title: string
+  readonly placeholder: string
+  readonly numbers: readonly string[]
+  readonly busy: boolean
+  readonly onAdd: (number: string) => Promise<boolean>
+  readonly onRemove: (number: string) => void
+}) {
+  const [draft, setDraft] = useState("")
+  const [error, setError] = useState<string | null>(null)
+
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const normalized = normalizeE164(draft)
+    if (!normalized.ok) {
+      setError(normalized.error)
+      return
+    }
+    if (numbers.includes(normalized.value)) {
+      setError(`${formatDialNumber(normalized.value)} is already in this list.`)
+      return
+    }
+    setError(null)
+    void onAdd(normalized.value).then(saved => {
+      if (saved) setDraft("")
+    })
+  }
+
+  return (
+    <div data-calls-list={kind} style={{ display: "grid", gap: "var(--density-pad-block)" }}>
+      <form className="settings-inline-add" onSubmit={submit}>
+        <label className="work-editor-field">
+          <span>{title}</span>
+          <input
+            type="tel"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder={formatDialNumber(placeholder)}
+            value={draft}
+            disabled={busy}
+            data-calls-input={kind}
+            onChange={event => { setDraft(event.currentTarget.value); setError(null) }}
+          />
+        </label>
+        <button type="submit" className="button-secondary" disabled={busy || !draft.trim()} data-calls-add={kind}>+ Add</button>
+      </form>
+      {error ? <div className="inner-list-row nav-row nav-row-compact" role="alert" data-calls-list-error={kind}>{error}</div> : null}
+      {numbers.length > 0 ? (
+        <div className="settings-kernels" aria-label={title}>
+          {numbers.map(number => (
+            <div key={number} className="nav-row-action" data-calls-number={number}>
+              <div className="inner-list-row nav-row nav-row-compact">
+                <span className="settings-kernel-name">{formatDialNumber(number)}</span>
+              </div>
+              <button
+                type="button"
+                className="nav-row-trailing-action"
+                style={{ opacity: 1, pointerEvents: "auto" }}
+                data-calls-remove={kind}
+                aria-label={`Remove ${formatDialNumber(number)} from ${title.toLowerCase()}`}
+                disabled={busy}
+                onClick={() => onRemove(number)}
+              >
+                <Icon name="trash" />
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  )
+}

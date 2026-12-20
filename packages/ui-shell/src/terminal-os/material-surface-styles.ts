@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The frame carries the blur once. Contents tint that frame without filtering
+// each scrollable row. Menus and sheets need a stronger wash over text.
+const host = ".terminal-os[data-look]"
+const shell = ".terminal-os[data-look] .shell"
+const overlays = ':is(dialog,[role="dialog"],[role="menu"],[role="listbox"],[role="tooltip"],.toast,.provider-menu,.app-popup,.sub-agents-popup,.desk-arrangement-popover,.phone-model-sheet,.phone-room-menu,.incoming-call-banner-wrap > :where(.center-card))'
+const cards = ':is(.theme-card,.desk-card,.desk-card-preview,.phone-card-preview,.phone-model-sheet-card,.window-card,.phone-card,.app-view-agent-turn,.room-history-card,.files-viewer-card,.app-folder-grant-card,.agent-work-item,.settings-account-output,.settings-notif-card,.work-choice:not(:where(.primary)),.messages-rule-card,.messages-contact-list,.phone-transcript,.center-card,.center-talk,.center-preview,.center-example,.store-card,.store-detail-section,.store-progress-banner)'
+const controls = ':is(.ui-input,.ui-select,.ui-textarea,.window-action,.window-tab-action,.app-view-footer-btn,.phone-sheet-controls,button.secondary-button,button.primary-button,.button-secondary,.button-danger,.button-success,.button-inverted,.work-choice:where(.primary),.button-ghost,.view-tab,.center-filter-pill,.kernel-browser-tab,.kernel-browser-omnibox,.kernel-browser-tool,.phone-switch-desk,.phone-switcher-start,.phone-key,.phone-control-btn,.phone-tab,.phone-search,.messages-input,.messages-btn,.person-call-control,.person-call-banner-collapse,.incoming-call-audio-btn,.store-machine-trigger)'
+
+export const materialSurfaces = `
+${shell} ${overlays},
+${shell} .notification-banner,
+${shell} .center-view.incoming-call-banners > :is(.live-call-panel,.person-call-banner),
+${host} .center-view.incoming-call-banners > :is(.live-call-panel,.person-call-banner),
+${host} .center-view.incoming-call-banners > .incoming-call-banner-wrap > .center-card,
+${shell} dialog.call-layer.incoming-call-screen[open],
+${shell} .shell-overlay > [data-phone-sheet],
+${shell} :is(.provider-menu,.session-flyout-panel)[data-phone-sheet] {
+  border-radius: var(--pane-curve);
+  corner-shape: var(--cut, round);
+  background: var(--lens);
+  border-color: var(--edge);
+  box-shadow: var(--lift) !important;
+  backdrop-filter: var(--frost);
+}
+${shell} dialog.call-layer.incoming-call-screen[open] { border-radius: 0; border: 0; box-shadow: none !important; }
+${shell} dialog.call-layer.incoming-call-screen::backdrop { background: transparent; }
+${shell} :is(.ui-input,.ui-select,.ui-textarea,.agents-search,.command-search,.store-search,.store-machine-trigger,.store-filter-chip,.center-filter-pill,.center-card-label,.center-card-preview,.center-card-details-task,.center-card-reply input,.center-card-body code,.notification-banner-icon,.incoming-call-screen-badge,.incoming-call-audio-btn,.call-banner-guidance,.person-call-control,.person-call-banner-collapse,.env-script,.phone-switch-desk,.phone-switcher-start,.button-secondary,.kernel-browser-omnibox):not(:hover,:focus,[aria-pressed=true]) {
+  background: var(--mist);
+  border-color: var(--edge);
+}
+${shell} .phone-controls > :not(.phone-switch-edge) {
+  border-radius: var(--pane-curve);
+  corner-shape: var(--cut, round);
+  background: var(--lens);
+  border-color: var(--edge);
+  box-shadow: var(--lift) !important;
+}
+${shell} :is(.create-room-button,.prompt-setting,.agents-search,.command-search,.store-search) {
+  border-radius: var(--button-curve);
+  corner-shape: var(--cut, round);
+}
+${shell} .kernel-browser-page:has(.kernel-browser-page-placeholder),
+${shell} .kernel-browser-page-placeholder { background: var(--body-glass); }
+${shell} .window-header {
+  background: var(--window-header-surface);
+  border-color: var(--edge);
+  box-shadow: var(--glass-shine-top) !important;
+}
+${shell} .toast { color: var(--ink); }
+${shell} .app-view-agent-prompt-input {
+  background: var(--card-glass);
+  border-radius: var(--button-curve);
+  corner-shape: var(--cut, round);
+}
+${shell} .app-view-agent-prompt-input::placeholder { opacity: 1; color: var(--muted); }
+${shell} .window-frame :is(.workflow-stage,.workflow-workbench) { background-color: var(--body-glass); }
+${shell} ${cards} {
+  border-radius: var(--pane-curve);
+  corner-shape: var(--cut, round);
+  border-color: var(--edge);
+  box-shadow: var(--glass-card-shadow) !important;
+}
+${shell} ${cards}:not(:hover,.active,.selected,[aria-checked="true"]) {
+  background: var(--card-glass);
+}
+${shell} ${controls} {
+  border-radius: var(--button-curve);
+  corner-shape: var(--cut, round);
+}
+${shell} :is(.files-switch,.workspace-related-header,.phone-sheet-controls,.view-tabs,.kernel-browser-tabstrip,.kernel-browser-toolbar,.kernel-browser-sessionbar,.inner-panel-head,.phone-model-sheet-header,.app-kernel-footer,.app-view-footer,.app-view-agent-controls,.app-view-agent-inline-prompt,.app-view-agent-prompt-form,.dialog-actions,
+    .store-header,.messages-header,.messages-thread-header,.messages-composer,.messages-readonly-bar) {
+  background: var(--mist);
+  border-color: var(--edge);
+  box-shadow: var(--glass-shine-top) !important;
+}
+${shell} :is(.phone-window,.call-layer,[data-phone-sheet]) .button-danger[data-solid=true] {
+  background: var(--call-decline-fill);
+  color: var(--call-action-label);
+}
+${shell} .provider-menu .nav-row.danger { color: var(--glass-danger); }
+${shell} :is(.messages-window,.settings-shell,.sim-unlock-popup) button:disabled {
+  opacity: 1;
+  background: var(--mist);
+  color: var(--muted);
+  border-color: var(--edge);
+  box-shadow: none !important;
+}
+${shell} .window-frame :is(.kernel-browser-window[data-embedded],.project-view,.feature-view,.files-window,.skills-design,.skills-body,.skills-panel,.vault-design,.tab-subwindow-layout,.room-canvas,.workspace-surface,.workflow-settings,.app-view-agent-pane,.store-window) {
+  background: var(--body-glass);
+}
+${shell} :is(.tab-subwindow,.app-dev-mode-panel,.app-view-agent-pane.placement-floating,.carry-panel) {
+  border-radius: var(--pane-curve);
+  corner-shape: var(--cut, round);
+  background: var(--lens);
+  border-color: var(--edge);
+  box-shadow: var(--lift) !important;
+}
+/* New & late-mounted surfaces: keep glass parity above lazy <style> blocks. */
+${shell} .center-view .center-card .work-icon-action.work-choice:not(.primary):not(:hover):not(:focus-visible) {
+  background: var(--mist);
+  border-color: var(--edge);
+  border-radius: var(--button-curve);
+  corner-shape: var(--cut, round);
+  box-shadow: var(--glass-shine-top);
+}
+${shell} .center-view .center-card .work-icon-action.work-choice {
+  border-radius: var(--button-curve);
+  corner-shape: var(--cut, round);
+}
+${shell} .view-tab[aria-selected="true"] {
+  background: color-mix(in srgb, var(--ink) 8%, var(--card-glass));
+  border-color: var(--edge);
+  box-shadow: var(--glass-shine-top);
+}
+${shell} .center-view .machines-tabs {
+  padding-block: var(--density-pad-block);
+}
+${shell} :is(.settings-notif-head, .settings-notif-switch-row + .settings-notif-switch-row) {
+  border-color: var(--edge);
+}
+${shell} .device-switch:not(:checked) {
+  background: var(--mist);
+  border-color: var(--edge);
+  box-shadow: var(--glass-shine-top);
+}
+${shell} .store-filter-chip[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 16%, var(--mist));
+  border-color: var(--accent);
+}
+${shell} .store-card-icon {
+  background: var(--mist);
+  border-radius: var(--button-curve);
+  corner-shape: var(--cut, round);
+}
+${shell} .store-verified-check {
+  background: color-mix(in srgb, var(--accent) 16%, var(--mist));
+}
+${host} .person-call-banner-badge {
+  background: color-mix(in srgb, var(--status-idle) 18%, var(--mist));
+}
+${host} .person-call-banner-actions > .person-call-control[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 18%, var(--mist));
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--edge));
+}
+${shell} .prompt-bar .prompt-icon-button[data-dictation-phase="listening"] {
+  border-color: var(--edge);
+  box-shadow: var(--glass-shine-top);
+}
+`
