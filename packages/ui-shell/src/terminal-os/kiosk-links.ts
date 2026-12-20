@@ -24,20 +24,17 @@ export function kioskPhone(view: Window, href: string, fallbackMachine?: string 
   if (!kioskWindow(view, href)) return null
   const params = new URL(href).searchParams
   const start = params.get("kiosk") === "1"
-  let machine = start ? params.get("machine")?.trim() : null
+  let machine = (start ? params.get("machine")?.trim() : null) || fallbackMachine?.trim() || null
   let localWifi = start && params.get("local_wifi") === "1"
   let inset = start ? params.get("top_inset") : null
   try {
-    if (start) view.sessionStorage.setItem("chariox.kiosk.wifi", localWifi && machine ? machine : "")
     if (machine) view.localStorage.setItem("chariox.kiosk.machine", machine)
     else machine = view.localStorage.getItem("chariox.kiosk.machine")
-    if (!machine && fallbackMachine?.trim()) machine = fallbackMachine.trim()
-    if (!start) localWifi = view.sessionStorage.getItem("chariox.kiosk.wifi") === machine
+    if (start) view.sessionStorage.setItem("chariox.kiosk.wifi", localWifi && machine ? machine : "")
+    else localWifi = view.sessionStorage.getItem("chariox.kiosk.wifi") === machine
     if (inset) view.localStorage.setItem("chariox.kiosk.inset", inset)
     else inset = view.localStorage.getItem("chariox.kiosk.inset")
-  } catch {
-    if (!machine && fallbackMachine?.trim()) machine = fallbackMachine.trim()
-  }
+  } catch { /* Storage disabled: use resolved launch/fallback values. */ }
   const height = Number(inset)
   return machine ? { machine, localWifi, height: height > 0 && height <= 128 ? height : null } : null
 }
