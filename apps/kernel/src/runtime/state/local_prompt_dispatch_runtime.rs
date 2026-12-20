@@ -4867,7 +4867,7 @@ pub(in crate::runtime::state) mod tests {
             let (session, agent) = crate::app::KernelSessionService::new(&mut app)
                 .create_session(CreateSessionRequest::new(
                     root.path().display().to_string(),
-                    "worktree-park",
+                    root.path().display().to_string(),
                 ))
                 .unwrap();
             let attachment = crate::app::KernelSessionService::new(&mut app)
