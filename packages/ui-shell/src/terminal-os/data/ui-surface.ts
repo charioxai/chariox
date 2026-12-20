@@ -68,13 +68,48 @@ export function UiSurface({ host, navigator, outline, enabled, context, snapshot
     return () => { view.removeEventListener("pagehide", leave); view.removeEventListener("pageshow", restored); hub.close() }
   }, [hub, view])
 
-  const ready = enabled ? uiSurfaceKernels(outline).join("\n") : ""
+  const readyEntries = enabled
+    ? outline
+        .flatMap(kernel => (!kernel.shared && kernel.connectivity.state === "connected"
+          && (kernel.connectivity.protocol ?? 0) >= uiSurfaceMinimumProtocolVersion
+          ? [[kernel.id, kernel.connectivity.protocol ?? 0] as const]
+          : []))
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    : []
+  const readyKey = readyEntries.map(([id, protocol]) => `${id}\t${protocol}`).join("\n")
+  const retainedRef = useRef(new Map<KernelId, { readonly protocol: number; readonly release: () => void }>())
+
   useEffect(() => {
-    const stops = ready.split("\n").filter(Boolean).map(id => hub.retain(id as KernelId))
+    const retained = retainedRef.current
+    const desired = new Map<KernelId, number>()
+    for (const line of readyKey.split("\n")) {
+      if (!line) continue
+      const sep = line.lastIndexOf("\t")
+      if (sep <= 0) continue
+      desired.set(line.slice(0, sep) as KernelId, Number(line.slice(sep + 1)))
+    }
+    for (const [id, entry] of [...retained.entries()]) {
+      if (desired.get(id) !== entry.protocol) {
+        entry.release()
+        retained.delete(id)
+      }
+    }
+    for (const [id, protocol] of desired) {
+      if (!retained.has(id)) {
+        retained.set(id, { protocol, release: hub.retain(id, protocol) })
+      }
+    }
     // The agent presence layer loads now: no agent can call the tab before it registers, so its pointer is in before the first call.
-    if (stops.length > 0) void agentPresence.load().catch(() => {})
-    return () => { for (const stop of stops) stop() }
-  }, [hub, ready])
+    if (retained.size > 0) void agentPresence.load().catch(() => {})
+  }, [hub, readyKey])
+
+  useEffect(() => {
+    const retained = retainedRef.current
+    return () => {
+      for (const entry of retained.values()) entry.release()
+      retained.clear()
+    }
+  }, [hub])
 
   const [focusedAtMs, setFocusedAtMs] = useState(() => view.document.hasFocus() ? Date.now() : 0)
   const [viewport, setViewport] = useState(() => ({ width: view.innerWidth, height: view.innerHeight, dpr: view.devicePixelRatio }))
