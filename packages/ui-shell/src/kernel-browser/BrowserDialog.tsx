@@ -10,7 +10,7 @@ import { terminalOsStyles } from "../terminal-os/styles.js"
 import { loadShellFonts } from "../terminal-os/fonts.js"
 import type { KernelBrowserController } from "./controller.js"
 
-const labels = { alert: "Alert", confirm: "Confirm", prompt: "Prompt", beforeunload: "Before leaving this page", permission: "Permission" }
+const labels = { alert: "Alert", confirm: "Confirm", prompt: "Prompt", beforeunload: "Before leaving this page", permission: "Permission", save_password: "Save to Vault" }
 // The kernel names the permission; the person reads Chrome's own request.
 const permissionRequests: Readonly<Record<string, string>> = { notifications: "show notifications", geolocation: "know your location", "clipboard-read": "see text and images copied to the clipboard" }
 // Chrome's security display: a secure origin shows its host, any other origin keeps its scheme.
@@ -35,6 +35,7 @@ export function BrowserDialog({ dialog, controller, viewport = null }: { readonl
   const [problem, setProblem] = useState<string | null>(null)
   const permission = dialog.kind === "permission"
   const passkey = permission && dialog.message === "passkey"
+  const savePassword = dialog.kind === "save_password"
   const label = `Browser · ${passkey ? "Passkey" : labels[dialog.kind]}`
   useLayoutEffect(() => {
     const shell = viewport?.closest<HTMLElement>(".terminal-os .shell") ?? document.querySelector<HTMLElement>(".terminal-os .shell")
@@ -68,21 +69,21 @@ export function BrowserDialog({ dialog, controller, viewport = null }: { readonl
     answered.current = true
     setPending(true); setProblem(null)
     try {
-      await controller.answerDialog(dialog, action, action === "accept" && dialog.kind === "prompt" && edited ? reply : undefined)
+      await controller.answerDialog(dialog, action, action === "accept" && (dialog.kind === "prompt" || savePassword) && edited ? reply : undefined)
       if (!permission && !passkey) { answered.current = false; setPending(false) }
     }
-    catch (error) { answered.current = false; setPending(false); reportUiError("room-browser.dialog", error); setProblem(passkey ? "Could not cancel this passkey request. Try again." : permission ? "Could not answer this permission request. Try again." : plainFailureText(error, "Could not answer this dialog. Try again.")) }
+    catch (error) { answered.current = false; setPending(false); reportUiError("room-browser.dialog", error); setProblem(passkey ? "Could not cancel this passkey request. Try again." : permission ? "Could not answer this permission request. Try again." : plainFailureText(error, savePassword ? "Could not save this password to Vault. Try again." : "Could not answer this dialog. Try again.")) }
   }
   const close = () => { void answer(dialog.kind === "alert" ? "accept" : "dismiss") }
   const actions = passkey
     ? <Button type="button" variant="primary" className="work-editor-save" data-dialog-action="dismiss" autoFocus data-autofocus aria-disabled={pending} onClick={() => { void answer("dismiss") }}>OK</Button>
     : <>
-      {dialog.kind !== "alert" ? <Button type="button" variant="secondary" data-dialog-action="dismiss" aria-disabled={pending} onClick={() => { void answer("dismiss") }}>{permission ? "Deny" : "Cancel"}</Button> : null}
-      <Button type="button" variant="primary" className="work-editor-save" data-dialog-action="accept" autoFocus={dialog.kind !== "prompt"} data-autofocus={dialog.kind !== "prompt" ? "" : undefined} aria-disabled={pending} onClick={() => { void answer("accept") }}>{permission ? "Allow" : dialog.kind === "beforeunload" ? "Leave page" : "OK"}</Button>
+      {dialog.kind !== "alert" ? <Button type="button" variant="secondary" data-dialog-action="dismiss" aria-disabled={pending} onClick={() => { void answer("dismiss") }}>{permission ? "Deny" : savePassword ? "Not now" : "Cancel"}</Button> : null}
+      <Button type="button" variant="primary" className="work-editor-save" data-dialog-action="accept" autoFocus={dialog.kind !== "prompt"} data-autofocus={dialog.kind !== "prompt" ? "" : undefined} aria-disabled={pending} onClick={() => { void answer("accept") }}>{permission ? "Allow" : savePassword ? "Save to Vault" : dialog.kind === "beforeunload" ? "Leave page" : "OK"}</Button>
     </>
   const body = <>
     <p data-browser-dialog-message>{passkey ? "This page asks for a passkey. Passkeys aren't available here. Choose another way to sign in on the page." : permission ? `${requester(dialog.origin)} wants to ${permissionRequests[dialog.message] ?? dialog.message}` : dialog.message}</p>
-    {dialog.kind === "prompt" ? <label className="work-editor-field"><span>Reply</span><Input ref={promptRef} aria-label="Reply" type="text" autoComplete="off" autoFocus data-autofocus value={reply} readOnly={pending} aria-disabled={pending} onInput={event => { setEdited(true); setReply(event.currentTarget.value) }} onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); void answer("accept") } }} /></label> : null}
+    {dialog.kind === "prompt" || savePassword ? <label className="work-editor-field"><span>{savePassword ? "Vault label" : "Reply"}</span><Input ref={promptRef} aria-label={savePassword ? "Vault label" : "Reply"} type="text" autoComplete="off" autoFocus={dialog.kind === "prompt"} data-autofocus={dialog.kind === "prompt" ? "" : undefined} value={reply} readOnly={pending} aria-disabled={pending} onInput={event => { setEdited(true); setReply(event.currentTarget.value) }} onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); void answer("accept") } }} /></label> : null}
     {problem ? <p role="alert">{problem}</p> : null}
   </>
   if (!host) return null
