@@ -201,15 +201,10 @@ test("sending via Enter within the phone draft debounce cancels the pending save
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
   assert.equal(field.value, "")
 
-  // Wait past the 180 ms debounce window and verify the sent text was never written back as a draft.
+  // Wait past the 180 ms debounce window and verify the sent text was never written back to shell.storage.
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
-  const storage = doc.defaultView!.localStorage
-  const storedDraftValues: string[] = []
-  for (let i = 0; i < storage.length; i++) {
-    const key = storage.key(i)
-    if (!key) continue
-    const val = storage.getItem(key) ?? ""
-    if (key.includes("draft") && val.includes("hello sent immediately")) storedDraftValues.push(`${key}=${val}`)
-  }
-  assert.deepEqual(storedDraftValues, [])
+  const savedDraftEntries = [...shell.storage.values.entries()].filter(
+    ([key, val]) => key.startsWith("chariox.os.v1.prompt:") && val.includes("hello sent immediately"),
+  )
+  assert.deepEqual(savedDraftEntries, [])
 })

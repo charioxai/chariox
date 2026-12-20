@@ -2,7 +2,7 @@
 import type { NoteAnchor, NoteBox, NoteWindow } from "@chariox/kernel-client/notes"
 import { privateOverlaySelector } from "../screenshot/protection.js"
 import { readDomNoteTarget, type DomNoteTarget } from "./dom-selection.js"
-import { visibleNoteSurfaces, type NativeSelection, type NoteSurface } from "./registry.js"
+import { hasNoteSurfaces, visibleNoteSurfaces, type NativeSelection, type NoteSurface } from "./registry.js"
 
 function sameNoteWindow(a: NoteWindow | undefined, b: NoteWindow | undefined): boolean {
   if (a === b) return true
@@ -52,8 +52,11 @@ export class NoteSelectionLayer {
     changed(invalidateSelection?: boolean): void
     report?(message: string): void
   }) {}
+  hasActiveSelection(): boolean {
+    return this.native !== null || this.pending !== null
+  }
   surface(): NoteSurface | null {
-    const targets = visibleNoteSurfaces(), active = document.activeElement
+    const targets = hasNoteSurfaces() ? visibleNoteSurfaces() : [], active = document.activeElement
     // Frame gestures stay inside their document. Parent selectionchange cannot
     // retire an address-field target when the user moves into a streamed page.
     const focused = active?.tagName === "IFRAME" ? targets.find(t => t.element.contains(active)) : undefined
@@ -118,7 +121,7 @@ export class NoteSelectionLayer {
     }
     const pointer = (event: PointerEvent) => {
       if (!event.isTrusted || (event.target as Element)?.closest(privateOverlaySelector)) return
-      const stream = visibleNoteSurfaces().find(t => t.element.contains(event.target as Node))
+      const stream = hasNoteSurfaces() ? visibleNoteSurfaces().find(t => t.element.contains(event.target as Node)) : undefined
       if (stream) { ++this.epoch; this.pending = null; this.native = null; this.preferred = stream.element; this.deps.changed() }
       else select()
     }

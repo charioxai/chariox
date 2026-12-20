@@ -199,8 +199,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
 }
 @media (max-width: 700px) and (prefers-reduced-motion: no-preference) {
   .terminal-os :is(.phone-switcher-layer, .phone-agents-backdrop) { transition: opacity calc(var(--desk-slide-duration) * 0.75) ease-out; }
-  .terminal-os .shell > :is(.desktop, .prompt-bar, .dock)[data-phone-switcher="true"],
-  .terminal-os :is(.phone-controls, .phone-bar)[inert] { transition: opacity calc(var(--desk-slide-duration) * 0.75) ease-out; }
+  /* .phone-switcher-layer is opaque, so fading the 4 shell layers beneath it only burns per-frame invalidation work. */
   .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { transition: transform calc(var(--desk-slide-duration) * 0.75) cubic-bezier(.22, 1, .36, 1), opacity calc(var(--desk-slide-duration) * 0.75) ease-out; }
   @starting-style {
     .terminal-os :is(.phone-switcher-layer, .phone-agents-backdrop) { opacity: 0; }

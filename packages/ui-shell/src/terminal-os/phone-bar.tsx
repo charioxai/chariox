@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { PhoneSheet } from "./phone-sheet.js"
+import { loadPhoneSheetControls, PhoneSheet } from "./phone-sheet.js"
+import { ensureHeadStyle } from "./head-style.js"
+import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { lazy, Suspense, useEffect, Fragment, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { activeTabForFrame, tabsForFrame, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
@@ -62,6 +64,12 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
     returnToSwitcherButton.current = true
     setSwitcher(false)
   }
+  useEffect(() => {
+    // Pre-insert the phone sheet stylesheet and preload controls once at phone mount so the first + / sheet tap never
+    // injects a <style> tag or waits for a cold chunk mid-click.
+    ensureHeadStyle(document, "phone-work-sheet", phoneWorkSheetStyles)
+    void loadPhoneSheetControls().catch(() => {})
+  }, [])
   useLayoutEffect(() => {
     if (switcher || !returnToSwitcherButton.current) return
     // The title becomes focusable when the switcher leaves the shell.

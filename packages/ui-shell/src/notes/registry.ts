@@ -17,6 +17,12 @@ export type NoteSurface = {
 }
 const targets = new Map<Element, () => NoteSurface | null>()
 const selectionListeners = new Set<() => void>()
+const surfaceListeners = new Set<() => void>()
+export function hasNoteSurfaces(): boolean { return targets.size > 0 }
+export function subscribeNoteSurfaces(listener: () => void): () => void {
+  surfaceListeners.add(listener)
+  return () => { surfaceListeners.delete(listener) }
+}
 export function subscribeNoteSelection(listener: () => void): () => void {
   selectionListeners.add(listener)
   return () => { selectionListeners.delete(listener) }
@@ -25,7 +31,13 @@ export function subscribeNoteSelection(listener: () => void): () => void {
 export function notifyNoteSelectionChanged(): void { for (const listener of selectionListeners) listener() }
 export function registerNoteSurface(element: Element, read: () => NoteSurface | null): () => void {
   targets.set(element, read)
-  return () => { if (targets.get(element) === read) targets.delete(element) }
+  for (const listener of surfaceListeners) listener()
+  return () => {
+    if (targets.get(element) === read) {
+      targets.delete(element)
+      for (const listener of surfaceListeners) listener()
+    }
+  }
 }
 export function visibleNoteSurfaces(): {element: Element; surface: NoteSurface}[] {
   const result: {element: Element; surface: NoteSurface}[] = []
