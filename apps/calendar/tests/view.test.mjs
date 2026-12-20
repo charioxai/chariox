@@ -20,6 +20,8 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
     [1280, 800],
   ])
     for (const deviceScaleFactor of [1, 2]) {
+      const members = ['team', 'project'];
+      let pending;
       const app = createCalendar({
         file: ':memory:',
         now: () => Date.UTC(2030, 0, 2, 10),
@@ -36,7 +38,7 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
               startMs: Date.UTC(2030, 0, 2, 13),
               endMs: Date.UTC(2030, 0, 2, 14),
             };
-            for (const id of ['team', 'project']) {
+            for (const id of members) {
               store.replace(
                 { id, name: id, account: 'Work' },
                 { events: id === 'team' ? [invitation] : [], full: true, cursor: null },
@@ -60,7 +62,18 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
       const errors = [];
       page.on('pageerror', (err) => errors.push(err.message));
       page.setDefaultTimeout(2500);
-      await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+      await page.exposeFunction('invoke', async (name, input) => {
+        if (pending && name === 'calendar_set_visibility') await pending.promise;
+        return app.tools[name](input);
+      });
+      async function deliver() {
+        await page.evaluate((feed) => {
+          const notify = window.notifyChange;
+          window.notifyChange = null;
+          notify(feed);
+        }, app.tools.view_changes());
+        await page.waitForFunction(() => Boolean(window.notifyChange));
+      }
       // App windows allow scripts but do not grant native form submission.
       await page.route('https://calendar.test/', (route) =>
         route.fulfill({
@@ -145,7 +158,7 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
         startMs: original.startMs - 600000,
         endMs: original.endMs - 600000,
       });
-      await page.evaluate((feed) => window.notifyChange(feed), app.tools.view_changes());
+      await deliver();
       await page.getByText('Moved by agent', { exact: false }).first().waitFor();
       await click('#undo');
       await page.getByText('Planning', { exact: false }).first().waitFor();
@@ -194,7 +207,25 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
       await page.locator('.event').first().waitFor();
       await click('#calendars');
       await click('#sync');
-      await page.getByRole('button', { name: 'Hide all Work' }).click();
+      const hideAll = page.getByRole('button', { name: 'Hide all Work' });
+      const showAll = page.getByRole('button', { name: 'Show all Work' });
+      await hideAll.waitFor();
+      await app.tools.calendar_set_visibility({ calendarIds: members, visible: false });
+      members.push('travel');
+      await app.tools.calendar_sync();
+      await deliver();
+      const checks = () => page.locator('#choices input').evaluateAll((boxes) => boxes.map((b) => b.checked));
+      assert.deepEqual(await checks(), [true, false, false, true]);
+      await showAll.click();
+      await hideAll.waitFor();
+      assert.deepEqual(await checks(), [true, true, true, true]);
+      pending = Promise.withResolvers();
+      await hideAll.click();
+      await app.tools.calendar_sync();
+      await deliver();
+      assert.ok(await hideAll.isDisabled());
+      pending.resolve();
+      pending = null;
       await page.getByRole('button', { name: 'Show all Work' }).waitFor();
       await capture('calendars');
       await click('#done');
@@ -203,13 +234,17 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
           .calendar_list()
           .calendars.filter((c) => c.hidden)
           .map((c) => c.id),
-        ['team', 'project'],
+        ['team', 'project', 'travel'],
       );
       await click('#calendars');
       await page.getByRole('button', { name: 'Show all Work' }).click();
       await page.getByRole('button', { name: 'Hide all Work' }).waitFor();
       await click('#done');
       await click('#inbox');
+      await page.locator('#choices .event').waitFor();
+      await app.tools.calendar_set_visibility({ calendarIds: ['project'], visible: false });
+      await deliver();
+      assert.equal(await page.locator('#choices input').count(), 0);
       await click('#choices .event');
       await page.getByText('Organizer · host@example.org').waitFor();
       await capture('invitation');

@@ -152,6 +152,7 @@ async function render() {
   ]);
   if (current !== sequence) return;
   calendars = list.calendars;
+  if (showingCalendars() && !visibilityPending) renderChoices();
   el('undo').hidden = !list.undo;
   if (list.undo) {
     const { changeId, title, action } = list.undo;
@@ -204,19 +205,28 @@ async function render() {
   );
   el('status').textContent = '';
 }
+const showingCalendars = () => panel.open && !el('sync').hidden;
+let visibilityPending = false;
+function disableChoices() {
+  for (const control of el('choices').querySelectorAll('button, input')) control.disabled = true;
+}
 async function setVisibility(group, visible) {
-  const choices = el('choices');
-  for (const control of choices.querySelectorAll('button, input')) control.disabled = true;
+  visibilityPending = true;
+  disableChoices();
+  el('feedback').textContent = '';
   try {
     await invoke('set_visibility', { calendarIds: group.map((c) => c.id), visible });
+    visibilityPending = false;
     await render();
-    if (panel.open && !el('sync').hidden) calendarList();
   } catch (error) {
-    if (panel.open && !el('sync').hidden) calendarList();
-    showError(error);
+    visibilityPending = false;
+    if (showingCalendars()) {
+      renderChoices();
+      showError(error);
+    } else el('status').textContent = error.message;
   }
 }
-function calendarList() {
+function renderChoices() {
   const choices = el('choices');
   choices.replaceChildren();
   const accounts = new Set(calendars.map((c) => c.account));
@@ -242,11 +252,14 @@ function calendarList() {
       choices.append(label);
     }
   }
+  if (visibilityPending) disableChoices();
+}
+el('calendars').onclick = () => {
+  renderChoices();
   el('feedback').textContent = '';
   el('sync').hidden = false;
-  if (!panel.open) panel.showModal();
-}
-el('calendars').onclick = calendarList;
+  panel.showModal();
+};
 el('inbox').onclick = async () => {
   try {
     const { events } = await invoke('inbox');
@@ -260,12 +273,12 @@ el('inbox').onclick = async () => {
 };
 el('done').onclick = () => panel.close();
 el('sync').onclick = async () => {
+  el('feedback').textContent = '';
   el('sync').disabled = true;
   try {
     await invoke('sync');
     await render();
-    if (panel.open) calendarList();
-    if (calendars.length === 1)
+    if (showingCalendars() && calendars.length === 1)
       el('feedback').textContent = 'Choose “Also connect Calendar” when signing in to Mail.';
   } catch (error) {
     showError(error);
