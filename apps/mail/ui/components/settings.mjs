@@ -381,7 +381,7 @@ export function createSettingsController({
       const vaultAccountLabel = normalizeAccountLabel(effectiveLabel, 'mail-default');
       const id = vaultAccountLabel;
       if (authSel.value === 'app_password' && dav.inp.value.trim()) {
-        const grant = await callBackend('chariox.calendar.caldav', { account: id, host: dav.inp.value.trim() });
+        const grant = await callBackend('mail_connect_caldav', { account: id, host: dav.inp.value.trim() });
         vaultBindingIdOverride = grant.bindingId;
       }
       await callBackend('mail_account_register', {

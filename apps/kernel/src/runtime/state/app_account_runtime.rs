@@ -48,7 +48,7 @@ fn valid_endpoint(ep: &AppAccountEndpoint, allowed_ports: &[u16]) -> bool {
 impl KernelRuntimeState {
     /// Mail's manual setup reuses an existing app password. The owner chooses
     /// the DAV server, and the Vault must already authorize that destination.
-    pub(super) async fn mail_calendar_host(
+    pub(crate) async fn mail_calendar_host(
         &self,
         owner: String,
         installation: String,
@@ -60,8 +60,13 @@ impl KernelRuntimeState {
         struct Setup {
             account: String,
             host: String,
+            expected: Option<String>,
         }
-        let Setup { account, host } = serde_json::from_value(input)
+        let Setup {
+            account,
+            host,
+            expected,
+        } = serde_json::from_value(input)
             .map_err(|_| view_error("INVALID_INPUT", "Choose an account and CalDAV server."))?;
         let host = host.trim().to_ascii_lowercase();
         if host.is_empty()
@@ -106,7 +111,9 @@ impl KernelRuntimeState {
                 .app_account(&owner, &installation, &account)
                 .map_err(|_| denied())?
                 .ok_or_else(denied)?;
-            if grant.auth_kind != AccountAuthKind::Secret {
+            if grant.auth_kind != AccountAuthKind::Secret
+                || expected.is_some_and(|id| id != grant.vault_binding_id)
+            {
                 return Err(denied());
             }
             let allowed = vault

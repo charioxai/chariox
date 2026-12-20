@@ -34,8 +34,9 @@ function assertSupportedPort(port, role) {
 }
 
 export class MailActions {
-  constructor({ db, sync, outbox, dns, fetchFn, notifications = null, log, uiActions }) {
+  constructor({ db, tcp, sync, outbox, dns, fetchFn, notifications = null, log, uiActions }) {
     this.db = db;
+    this.tcp = tcp;
     this.sync = sync;
     this.outbox = outbox;
     this.dns = dns;
@@ -164,6 +165,27 @@ export class MailActions {
         { label: 'Messages', value: clip(subjects || '(none)', 380) },
       ],
     };
+  }
+
+  mailConnectCalDavPreview({ account, host }) {
+    return { rows: [{ label: 'Account', value: account }, { label: 'CalDAV server', value: host }] };
+  }
+
+  async mailConnectCalDav({ account, host }) {
+    const current = this.db.getAccount(account);
+    if (current && (current.vaultAccountLabel !== account || current.authKind !== 'app_password')) {
+      throw new Error('Choose a Mail account with an app password.');
+    }
+    const expected = current?.vaultBindingId || undefined;
+    const grant = await this.tcp.connectCalendar({ account, host, expected });
+    // During manual setup Mail registers the new account with this binding next.
+    if (current) {
+      this.db.updateCalendarBinding(account, current.vaultBindingId, grant.bindingId);
+      this.sync.stopIdle(account);
+      this.sync.startIdle(account);
+      this.recordChange('account_registered', { accountId: account });
+    }
+    return grant;
   }
 
   mailAccountRegisterPreview(input) {
