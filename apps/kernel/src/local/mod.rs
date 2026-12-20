@@ -352,10 +352,10 @@ pub use api::{
     ContactsResult, DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest,
     DeviceResult, DisplayCommand, DisplayState, MobileAccessTechnology, MobileCommand,
     MobileRegistration, MobileState, NotChargingReason, NotificationsCommand, NotificationsState,
-    PowerCommand, PowerState, SimPin, SimPuk, SimState, SoundCommand, SoundDevice, SoundState,
-    SoundTarget, WifiCommand, WifiNetwork, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT,
-    CAMERA_CAPTURE_WAIT, CONTACTS_LIST_LIMIT, CONTACTS_LIST_LIMIT_MAX, WIFI_JOIN_WAIT,
-    WIFI_PASSWORD_WAIT,
+    PowerCommand, PowerState, RingerState, SimPin, SimPuk, SimState, SoundCommand, SoundDevice,
+    SoundState, SoundTarget, WifiCommand, WifiNetwork, WifiSecurity, WifiState,
+    BLUETOOTH_LINK_WAIT, CAMERA_CAPTURE_WAIT, CONTACTS_LIST_LIMIT, CONTACTS_LIST_LIMIT_MAX,
+    WIFI_JOIN_WAIT, WIFI_PASSWORD_WAIT,
 };
 pub use api::{
     AppConfirmationFrame, AppInstallPresentation, AppInstallPromptOperation, NEVER_EXPIRES_MS,

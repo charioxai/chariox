@@ -256,6 +256,8 @@ pub enum SoundTarget {
     Output,
     /// Microphones.
     Input,
+    /// Incoming-call ringtone and alert loudness (separate from media and in-call routes).
+    Ringer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -796,11 +798,22 @@ pub enum MobileAccessTechnology {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RingerState {
+    /// Incoming-call ringer volume in percent (0 to 100).
+    pub volume_percent: u8,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SoundState {
     /// Speakers and headphones: the default one first, then by name.
     pub outputs: Vec<SoundDevice>,
     /// Microphones: the default one first, then by name.
     pub inputs: Vec<SoundDevice>,
+    /// Separate incoming-call ringer loudness, persisted alongside call volumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ringer: Option<RingerState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

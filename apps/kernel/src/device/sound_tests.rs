@@ -2,7 +2,7 @@
 //! the tools' own formats from a state directory, so every read and change runs a real child
 //! process. The `wpctl` stand-in records each change it is asked for.
 use super::*;
-use crate::local::{SoundCommand, SoundDevice, SoundState, SoundTarget};
+use crate::local::{RingerState, SoundCommand, SoundDevice, SoundState, SoundTarget};
 use crate::test_support::TestTempDir;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
@@ -354,6 +354,10 @@ async fn status_lists_outputs_and_inputs_with_the_default_first() {
         SoundState {
             outputs: outputs((true, 40, false), (false, 74, false)),
             inputs: inputs(85),
+            ringer: Some(RingerState {
+                volume_percent: 35,
+                muted: false,
+            }),
         }
     );
     assert!(phone.changes().is_empty());
@@ -403,6 +407,10 @@ async fn set_volume_changes_the_default_output_and_nothing_else() {
         SoundState {
             outputs: outputs((true, 55, false), (false, 74, false)),
             inputs: inputs(85),
+            ringer: Some(RingerState {
+                volume_percent: 35,
+                muted: false,
+            }),
         }
     );
 }
@@ -813,9 +821,99 @@ fn the_tools_are_looked_up_on_the_environments_path_only() {
     let runtime: &Path = temp.path();
     let _pipewire = UnixListener::bind(runtime.join("pipewire-0")).unwrap();
 
-    let without_path = sound::Sound::find(Some(runtime), None, Duration::from_secs(1));
+    let without_path = sound::Sound::find(Some(runtime), None, Duration::from_secs(1), None);
 
     assert_eq!(without_path.err(), Some(sound::Missing::Tools));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ringer_volume_and_mute_persist_without_clobbering_call_routes_or_wpctl() {
+    let phone = phone(Setup::default());
+    let call_vol_path = phone.temp.path().join("call-volume.json");
+    std::fs::write(&call_vol_path, r#"{"earpiece":30,"speaker":80}"#).unwrap();
+
+    // Missing ringer key defaults to quiet 35%, unmuted.
+    let initial = phone.sound(SoundCommand::Status).await.unwrap();
+    assert_eq!(
+        initial.ringer,
+        Some(RingerState {
+            volume_percent: 35,
+            muted: false,
+        })
+    );
+    assert!(phone.changes().is_empty());
+
+    // Setting ringer volume and mute updates call-volume.json without touching wpctl or earpiece/speaker.
+    let updated = phone
+        .sound(SoundCommand::SetVolume {
+            target: SoundTarget::Ringer,
+            percent: 20,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        updated.ringer,
+        Some(RingerState {
+            volume_percent: 20,
+            muted: false,
+        })
+    );
+    let muted = phone
+        .sound(SoundCommand::SetMuted {
+            target: SoundTarget::Ringer,
+            muted: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        muted.ringer,
+        Some(RingerState {
+            volume_percent: 20,
+            muted: true,
+        })
+    );
+    assert!(
+        phone.changes().is_empty(),
+        "ringer updates must not run wpctl on media/call sinks"
+    );
+
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&call_vol_path).unwrap()).unwrap();
+    assert_eq!(saved["earpiece"], 30);
+    assert_eq!(saved["speaker"], 80);
+    assert_eq!(saved["ringer"], 20);
+    assert_eq!(saved["ringer_muted"], true);
+
+    // Invalid ringer percent and SetDefault on Ringer are refused cleanly.
+    let bad_pct = phone
+        .sound(SoundCommand::SetVolume {
+            target: SoundTarget::Ringer,
+            percent: 101,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        code(bad_pct),
+        refusal(
+            "sound_volume_invalid",
+            "Volume is 0 to 100 percent. Send a percent in that range."
+        )
+    );
+
+    let bad_default = phone
+        .sound(SoundCommand::SetDefault {
+            target: SoundTarget::Ringer,
+            id: SPEAKER,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        code(bad_default),
+        refusal(
+            "sound_target_unsupported",
+            "Ringer volume has no selectable device. Choose an output or input device instead."
+        )
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -846,4 +944,116 @@ async fn default_input_muted_tracks_pipewire_source_mute_and_unmute() {
         ..Setup::default()
     });
     assert_eq!(without_pipewire.services.default_input_muted().await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ringer_refuses_to_replace_unreadable_route_state() {
+    let phone = phone(Setup::default());
+    let path = phone.temp.path().join("call-volume.json");
+    for invalid in [
+        r#"{"earpiece":30,"speaker":"#,
+        "[]",
+        r#"{"ringer_muted":"yes"}"#,
+        r#"{"ringer":101}"#,
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        let err = phone
+            .sound(SoundCommand::SetMuted {
+                target: SoundTarget::Ringer,
+                muted: true,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(code(err).0, "sound_unavailable");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        assert!(phone.changes().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ringer_waits_for_ringd_file_lock_and_merges_the_written_route() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let phone = phone(Setup::default());
+    let path = phone.temp.path().join("call-volume.json");
+    std::fs::write(&path, r#"{"earpiece":30,"speaker":40,"ringer":15}"#).unwrap();
+
+    // Hold the same flock as ringd across a simulated Volume Down and atomic rename.
+    let mut writer = tokio::process::Command::new("python3")
+        .args([
+            "-c",
+            r#"
+import fcntl, json, os, sys
+path = sys.argv[1]
+with open(path + ".lock", "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    with open(path) as src:
+        state = json.load(src)
+    print("locked", flush=True)
+    assert input() == "commit"
+    state["earpiece"] = 20
+    with open(path + ".tmp", "w") as out:
+        json.dump(state, out)
+    os.replace(path + ".tmp", path)
+"#,
+        ])
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(writer.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("locked"));
+    let change = phone.sound(SoundCommand::SetMuted {
+        target: SoundTarget::Ringer,
+        muted: true,
+    });
+    tokio::pin!(change);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut change)
+            .await
+            .is_err(),
+        "kernel wrote while ringd held call-volume.json.lock"
+    );
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"commit\n")
+        .await
+        .unwrap();
+    assert!(writer.wait().await.unwrap().success());
+    assert!(change.await.unwrap().ringer.unwrap().muted);
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({
+            "earpiece": 20, "speaker": 40, "ringer": 15, "ringer_muted": true,
+        })
+    );
+    assert!(phone.changes().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ringer_reports_unreadable_state_instead_of_defaulting_to_unmuted() {
+    let phone = phone(Setup::default());
+    let path = phone.temp.path().join("call-volume.json");
+    std::fs::create_dir(&path).unwrap();
+    let err = phone.sound(SoundCommand::Status).await.unwrap_err();
+    assert_eq!(code(err).0, "sound_unavailable");
+    assert!(path.is_dir());
+}
+
+#[test]
+fn ringer_uses_ringd_home_and_only_appears_when_installed() {
+    let temp = TestTempDir::new("ringer-location");
+    let home = temp.path();
+    let daemon = home.join("chariox-ringd");
+    assert_eq!(ringer_volume_path(home, &daemon), None);
+    std::fs::write(&daemon, "").unwrap();
+    assert_eq!(
+        ringer_volume_path(home, &daemon),
+        Some(home.join(".config/chariox/call-volume.json"))
+    );
 }
