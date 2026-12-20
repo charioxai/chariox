@@ -268,7 +268,12 @@ fn row780_bounded_ack_returns_actionable_hold_and_cancels_before_execution() {
         entered.send(()).unwrap();
         stalled.recv().unwrap();
         if let DurableWriterRequest::Ordinary(first) = first {
-            commit_durable_write_batch(&mut connection, vec![first], &observed);
+            commit_durable_write_batch(
+                &mut connection,
+                vec![first],
+                &observed,
+                &Default::default(),
+            );
         }
         run_durable_writer(connection, receiver, observed);
     });
