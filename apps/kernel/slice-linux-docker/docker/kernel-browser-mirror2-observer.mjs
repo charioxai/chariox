@@ -1004,7 +1004,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const src = valueNames.has('src') ? node.getAttribute('src') : null;
       if (src !== null && src.length <= 1024 && !/javascript:|url\s*\(/i.test(src)) attrs['chariox-src'] = src;
       if (html && node.localName === 'img') { const { density } = imageChoice(node); if (density !== 1) attrs['chariox-density'] = String(density); }
-      if (html && node.localName === 'input' && !INPUT_TYPES.has((attrs.type ?? 'text').toLowerCase())) attrs.type = 'text';
+      if (html && node.localName === 'input' && attrs.type !== undefined) {
+        // Keep password inputs as type="text" (never emit type=password to the viewer, while preserving
+        // login form input[type=text] rules); drop unknown types (e.g. type="query") instead of fabricating
+        // type="text", which would falsely match input[type=text] selectors.
+        const lowered = attrs.type.toLowerCase();
+        if (lowered === 'password') attrs.type = 'text';
+        else if (!INPUT_TYPES.has(lowered)) delete attrs.type;
+      }
       const waapi = waapiByNode.get(node);
       if (waapi) attrs.style = `${attrs.style ? `${attrs.style.replace(/;+$/, '')};` : ''}${waapi}`;
       if (viewportHost(node)) attrs.style = `${attrs.style ? `${attrs.style};` : ''}position:fixed!important;inset:0 auto auto 0!important`;

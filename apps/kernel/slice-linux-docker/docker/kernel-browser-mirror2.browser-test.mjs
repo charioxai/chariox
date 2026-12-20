@@ -4359,3 +4359,34 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: unknown HTML input type omits attrs.type instead of fabricating type=text while password keeps type=text', () => mirrored(
+  `<style>
+    input[type="text"] { border: 2px solid rgb(200, 0, 0); height: 60px; }
+    .search { border: 0; height: 70px; }
+  </style>
+  <input id="q" type="query" class="search" value="mit">
+  <input id="pw" type="password" value="secret">
+  <input id="t" type="text" value="plain">
+  <input id="bare" value="bare">`,
+  async ({ next, evaluate }) => {
+    const first = await next();
+    const byId = new Map(rows(first.nodes).filter(r => r.tag === 'input').map(r => [r.attrs?.id, r]));
+    assert.equal(byId.get('q')?.attrs?.type, undefined, 'unknown input type must omit attrs.type so input[type=text] does not falsely match');
+    assert.equal(byId.get('q')?.form?.value, 'mit');
+    assert.equal(byId.get('pw')?.attrs?.type, 'text', 'password input stays type=text so login form input[type=text] styling keeps working');
+    assert.equal(byId.get('pw')?.form?.value, '••••••');
+    assert.equal(byId.get('t')?.attrs?.type, 'text');
+    assert.equal(byId.get('bare')?.attrs?.type, undefined);
+
+    // Dynamic attribute mutation: text -> unknown type must clear type attribute rather than leaving type="text".
+    await evaluate(`document.getElementById('t').setAttribute('type', 'query'); document.getElementById('q').setAttribute('type', 'text'); true`);
+    const delta = await next();
+    const attrOps = (delta.ops ?? []).filter(op => op.op === 'attr' && op.name === 'type');
+    const tOp = attrOps.find(op => op.id === byId.get('t').id);
+    const qOp = attrOps.find(op => op.id === byId.get('q').id);
+    assert.equal(tOp?.value, null, 'mutating type="text" to unknown type="query" must emit null to remove type attribute');
+    assert.equal(qOp?.value, 'text', 'mutating unknown type="query" to type="text" must emit "text"');
+  },
+  {},
+));
