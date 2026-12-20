@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+
+import { loadSettingsSection, saveSettingsSection, shellStateStorageKey } from "@chariox/terminal-os-model"
+import { clientStorageChoiceKey } from "@chariox/terminal-domain"
+
+import { browserClientStorage } from "./browser-client-storage.js"
+
+const key = clientStorageChoiceKey("chariox.test.ui", ["os", "classic"])
+
+function memoryStorage(): Storage {
+  const values = new Map<string, string>()
+  return {
+    get length() { return values.size },
+    clear: () => values.clear(),
+    getItem: name => values.get(name) ?? null,
+    key: index => [...values.keys()][index] ?? null,
+    removeItem: name => { values.delete(name) },
+    setItem: (name, value) => { values.set(name, value) },
+  }
+}
+
+test("browser client storage keeps a value under its key name", () => {
+  const storage = memoryStorage()
+  const client = browserClientStorage(() => storage)
+  assert.equal(client.read(key), undefined)
+  assert.deepEqual(client.write(key, "os"), { saved: true })
+  assert.equal(storage.getItem("chariox.test.ui"), "os")
+  assert.equal(client.read(key), "os")
+})
+
+test("stored text the key does not accept reads as absent", () => {
+  const storage = memoryStorage()
+  storage.setItem("chariox.test.ui", "desktop")
+  assert.equal(browserClientStorage(() => storage).read(key), undefined)
+})
+
+test("denied storage reads as absent and a write says why it was not saved", () => {
+  const denied = () => { throw new DOMException("The operation is insecure.", "SecurityError") }
+  const client = browserClientStorage(denied)
+  assert.equal(client.read(key), undefined)
+  assert.deepEqual(client.write(key, "os"), { saved: false, reason: "The operation is insecure.", unavailable: true })
+})
+
+
+test("U-07 two tabs keep separate Desks across reloads and migrate their browser arrangement once", () => {
+  const local = memoryStorage(), firstTab = memoryStorage(), secondTab = memoryStorage()
+  const shell = shellStateStorageKey("person")
+  local.setItem(shell.name, "legacy arrangement")
+  const first = browserClientStorage(() => local, () => firstTab)
+  const second = browserClientStorage(() => local, () => secondTab)
+  assert.equal(first.read(shell), "legacy arrangement")
+  assert.equal(second.read(shell), "legacy arrangement")
+  first.write(shell, "first Desk")
+  second.write(shell, "second Desk")
+  assert.equal(first.read(shell), "first Desk")
+  assert.equal(second.read(shell), "second Desk")
+  assert.equal(browserClientStorage(() => local, () => firstTab).read(shell), "first Desk")
+  first.write(key, "os")
+  assert.equal(second.read(key), "os", "preferences remain shared across tabs")
+})
+
+
+test("review Desk persistence seeds a new tab and a browser restart with the latest arrangement", () => {
+  const local = memoryStorage(), firstTab = memoryStorage(), secondTab = memoryStorage()
+  const shell = shellStateStorageKey("person")
+  const first = browserClientStorage(() => local, () => firstTab)
+  first.write(shell, "first arrangement")
+  const second = browserClientStorage(() => local, () => secondTab)
+  assert.equal(second.read(shell), "first arrangement")
+  second.write(shell, "second arrangement")
+  assert.equal(first.read(shell), "first arrangement", "existing tabs keep their own Desks")
+  const restarted = browserClientStorage(() => local, memoryStorage)
+  assert.equal(restarted.read(shell), "second arrangement")
+})
+
+test("review Desk persistence reports failure when updating the shared seed fails but retains the tab copy", () => {
+  const tab = memoryStorage()
+  const shell = shellStateStorageKey("person")
+  const denied = () => { throw new Error("storage full") }
+  const client = browserClientStorage(denied, () => tab)
+  assert.deepEqual(client.write(shell, "tab arrangement"), { saved: false, reason: "storage full" })
+  assert.equal(client.read(shell), "tab arrangement")
+})
+
+test("Settings selections restore independently in two tabs of the same browser", () => {
+  const local = memoryStorage(), firstTab = memoryStorage(), secondTab = memoryStorage()
+  const first = browserClientStorage(() => local, () => firstTab)
+  const second = browserClientStorage(() => local, () => secondTab)
+  assert.deepEqual(saveSettingsSection(first, "machines"), { saved: true })
+  assert.deepEqual(saveSettingsSection(second, "accounts"), { saved: true })
+  assert.equal(loadSettingsSection(browserClientStorage(() => local, () => firstTab)), "machines")
+  assert.equal(loadSettingsSection(browserClientStorage(() => local, () => secondTab)), "accounts")
+})
+
+test("row 302 a write says the storage is unavailable only when the browser denies it, not when it is full", () => {
+  const denied = browserClientStorage(() => { throw new DOMException("The operation is insecure.", "SecurityError") })
+  assert.deepEqual(denied.write(key, "os"), { saved: false, reason: "The operation is insecure.", unavailable: true })
+  const refusing = memoryStorage()
+  refusing.setItem = () => { throw new DOMException("The operation is insecure.", "SecurityError") }
+  assert.deepEqual(browserClientStorage(() => refusing).write(key, "os"), { saved: false, reason: "The operation is insecure.", unavailable: true })
+  const full = memoryStorage()
+  full.setItem = () => { throw new DOMException("The quota has been exceeded.", "QuotaExceededError") }
+  assert.deepEqual(browserClientStorage(() => full).write(key, "os"), { saved: false, reason: "The quota has been exceeded." })
+})
+
+test("shell state read retains shared local value when tab sessionStorage is full or denied, and write classifies cross-realm SecurityError", () => {
+  const local = memoryStorage()
+  const shell = shellStateStorageKey("person")
+  local.setItem(shell.name, "shared arrangement")
+
+  const fullTab = memoryStorage()
+  fullTab.setItem = () => { throw new DOMException("quota exceeded", "QuotaExceededError") }
+  assert.equal(browserClientStorage(() => local, () => fullTab).read(shell), "shared arrangement")
+
+  const deniedTab = () => { throw new DOMException("denied", "SecurityError") }
+  assert.equal(browserClientStorage(() => local, deniedTab).read(shell), "shared arrangement")
+
+  const crossRealmDenied = browserClientStorage(() => { throw { name: "SecurityError", message: "cross-realm blocked" } })
+  assert.deepEqual(crossRealmDenied.write(key, "os"), { saved: false, reason: "cross-realm blocked", unavailable: true })
+})
