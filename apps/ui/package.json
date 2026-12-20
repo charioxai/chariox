@@ -1,0 +1,29 @@
+{
+  "name": "@chariox/ui",
+  "version": "0.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node build.mjs",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test dist-test/*.test.js browser.test.mjs"
+  },
+  "dependencies": {
+    "@chariox/control-plane-none": "workspace:*",
+    "@chariox/kernel-client": "workspace:*",
+    "@chariox/kernel-transport": "workspace:*",
+    "@chariox/terminal-domain": "workspace:*",
+    "@chariox/terminal-os-model": "workspace:*",
+    "@chariox/ui-web-platform": "workspace:*",
+    "react": "^19.2.6",
+    "@chariox/ui-shell": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.14",
+    "@types/jsdom": "^28.0.1",
+    "jsdom": "^29.1.1",
+    "esbuild": "^0.28.0",
+    "playwright-core": "1.63.0"
+  }
+}
