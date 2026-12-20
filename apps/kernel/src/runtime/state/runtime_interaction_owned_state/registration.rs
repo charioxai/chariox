@@ -165,9 +165,7 @@ impl KernelRuntimeOwnedState {
                 );
             }
             if interaction.kernel_operation_id().is_some_and(|id| {
-                id.starts_with(
-                    crate::device::connectivity_guard::CONNECTIVITY_GUARD_OPERATION_PREFIX,
-                )
+                id.starts_with(crate::device::connectivity_guard::DEVICE_GUARD_OPERATION_PREFIX)
             }) {
                 return self.register_kernel_wide_device_interaction(
                     kind,

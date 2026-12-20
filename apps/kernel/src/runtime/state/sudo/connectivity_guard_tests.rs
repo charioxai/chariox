@@ -48,6 +48,13 @@ struct RadioWorld {
     bluetooth_powered: bool,
     mobile_autoconnect: bool,
     mobile_active: bool,
+    /// When true, `get_devices` fails once `wifi_enabled` becomes false (simulates a disable
+    /// where the D-Bus write turned Wi-Fi off and the follow-up status read failed).
+    fail_get_devices_when_wifi_off: bool,
+    /// Number of remaining `set_wireless_enabled(true)` calls to refuse before succeeding.
+    refuse_wifi_enable_attempts: usize,
+    /// When set, `FakeDataConnection::update` signals `entered`, awaits `release`, and fails.
+    pause_and_fail_mobile_update: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 impl Default for RadioWorld {
@@ -58,6 +65,9 @@ impl Default for RadioWorld {
             bluetooth_powered: true,
             mobile_autoconnect: true,
             mobile_active: true,
+            fail_get_devices_when_wifi_off: false,
+            refuse_wifi_enable_attempts: 0,
+            pause_and_fail_mobile_update: None,
         }
     }
 }
@@ -74,8 +84,14 @@ impl SharedWorld {
 struct FakeNetworkManager(SharedWorld);
 #[zbus::interface(name = "org.freedesktop.NetworkManager")]
 impl FakeNetworkManager {
-    fn get_devices(&self) -> Vec<OwnedObjectPath> {
-        vec![obj_path(WIFI_DEV_PATH), obj_path(MODEM_DEV_PATH)]
+    fn get_devices(&self) -> zbus::fdo::Result<Vec<OwnedObjectPath>> {
+        let world = self.0 .0.lock().unwrap();
+        if world.fail_get_devices_when_wifi_off && !world.wifi_enabled {
+            return Err(zbus::fdo::Error::Failed(
+                "NetworkManager device list unavailable".into(),
+            ));
+        }
+        Ok(vec![obj_path(WIFI_DEV_PATH), obj_path(MODEM_DEV_PATH)])
     }
 
     fn activate_connection(
@@ -111,8 +127,14 @@ impl FakeNetworkManager {
     }
 
     #[zbus(property)]
-    fn set_wireless_enabled(&mut self, enabled: bool) {
-        self.0 .0.lock().unwrap().wifi_enabled = enabled;
+    fn set_wireless_enabled(&mut self, enabled: bool) -> zbus::fdo::Result<()> {
+        let mut world = self.0 .0.lock().unwrap();
+        if enabled && world.refuse_wifi_enable_attempts > 0 {
+            world.refuse_wifi_enable_attempts -= 1;
+            return Err(zbus::fdo::Error::Failed("Wi-Fi radio busy".into()));
+        }
+        world.wifi_enabled = enabled;
+        Ok(())
     }
 
     #[zbus(property)]
@@ -164,7 +186,21 @@ impl FakeDataConnection {
         map
     }
 
-    fn update(&self, properties: SettingsMap) {
+    async fn update(&self, properties: SettingsMap) -> zbus::fdo::Result<()> {
+        let pause = self
+            .0
+             .0
+            .lock()
+            .unwrap()
+            .pause_and_fail_mobile_update
+            .take();
+        if let Some((entered, release)) = pause {
+            entered.notify_one();
+            release.notified().await;
+            return Err(zbus::fdo::Error::Failed(
+                "data profile write refused".into(),
+            ));
+        }
         if let Some(autoconnect) = properties
             .get("connection")
             .and_then(|section| section.get("autoconnect"))
@@ -172,6 +208,7 @@ impl FakeDataConnection {
         {
             self.0 .0.lock().unwrap().mobile_autoconnect = autoconnect;
         }
+        Ok(())
     }
 
     fn delete(&self) {}
@@ -898,5 +935,241 @@ async fn kernel_restart_recovers_persisted_pending_connectivity_revert() {
         assert!(w.wifi_enabled && w.wwan_enabled && w.bluetooth_powered);
     }
     assert!(!phone.revert_file_exists());
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn airplane_off_preserves_pending_mobile_data_revert_when_data_stays_disabled() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let owner = f.state.owned.config_projection.local_owner_user_id();
+    let phone = FakePhone::start("conn-airplane-mobile-keep", Duration::from_millis(350)).await;
+
+    let mobile_off = DeviceCommand::Mobile(MobileCommand::SetDataEnabled { on: false });
+    let airplane_on = DeviceCommand::Airplane(AirplaneCommand::SetEnabled { enabled: true });
+    let airplane_off = DeviceCommand::Airplane(AirplaneCommand::SetEnabled { enabled: false });
+    let caller = caller_for(&mobile_off, KernelConnectionClass::Terminal, None, false);
+
+    // 1) Remote turns mobile data off.
+    f.state
+        .device_request_for_caller_arc(Arc::clone(&phone.services), &caller, false, mobile_off)
+        .await
+        .unwrap();
+    // 2) Remote turns airplane mode on within the confirmation window.
+    f.state
+        .device_request_for_caller_arc(Arc::clone(&phone.services), &caller, false, airplane_on)
+        .await
+        .unwrap();
+    let merged_card = wait_for_card(&f.state, &owner, "connectivity-revert-").await;
+    assert_eq!(merged_card.title(), Some("Keep connectivity off?"));
+
+    // 3) Remote turns airplane mode off: WWAN radio returns, but mobile data autoconnect is still off.
+    f.state
+        .device_request_for_caller_arc(Arc::clone(&phone.services), &caller, false, airplane_off)
+        .await
+        .unwrap();
+    {
+        let w = phone.world.0.lock().unwrap();
+        assert!(w.wifi_enabled && w.wwan_enabled);
+        assert!(
+            !w.mobile_autoconnect,
+            "turning airplane mode off restores WWAN only, not disabled mobile data autoconnect"
+        );
+    }
+    // The pending mobile-data revert and its confirmation card must remain active.
+    let pending = phone
+        .services
+        .connectivity_guard()
+        .snapshot()
+        .await
+        .expect("mobile data revert must remain pending after airplane mode off");
+    assert!(pending.mobile && !pending.airplane);
+    assert!(phone.revert_file_exists());
+    assert!(
+        f.state
+            .open_kernel_wide_inbox_interactions(&owner)
+            .into_iter()
+            .any(|(_, _, card)| card.id() == merged_card.id()),
+        "confirmation card must remain open while mobile data revert is still pending"
+    );
+
+    // 4) Unconfirmed -> auto-revert restores mobile data autoconnect and clears the revert file.
+    wait_until(Duration::from_secs(3), || {
+        phone.world.0.lock().unwrap().mobile_autoconnect && !phone.revert_file_exists()
+    })
+    .await;
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_disable_error_after_radio_write_restores_wifi_and_keeps_recovery_on_retry() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+
+    // Case A: set_wireless_enabled(false) succeeds, follow-up status read fails -> immediate
+    // rollback restores Wi-Fi back ON before returning the error.
+    let phone = FakePhone::start("conn-partial-immediate", Duration::from_millis(250)).await;
+    phone.world.0.lock().unwrap().fail_get_devices_when_wifi_off = true;
+    let wifi_off = DeviceCommand::Wifi(WifiCommand::SetEnabled { enabled: false });
+    let caller = caller_for(&wifi_off, KernelConnectionClass::Terminal, None, false);
+
+    let err = f
+        .state
+        .device_request_for_caller_arc(
+            Arc::clone(&phone.services),
+            &caller,
+            false,
+            wifi_off.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::error::DaemonError::MachineRequest { .. }
+    ));
+    assert!(
+        phone.world.0.lock().unwrap().wifi_enabled,
+        "Wi-Fi must be restored immediately after a partial disable error"
+    );
+    assert!(!phone.revert_file_exists());
+
+    // Case B: immediate restore retries also fail transiently -> durable revert file stays on
+    // disk and background recovery timer restores Wi-Fi once NetworkManager accepts writes again.
+    let phone_retry = FakePhone::start("conn-partial-retry", Duration::from_millis(220)).await;
+    {
+        let mut w = phone_retry.world.0.lock().unwrap();
+        w.fail_get_devices_when_wifi_off = true;
+        // 3 immediate rollback attempts fail; the 4th attempt (from the background timer) succeeds.
+        w.refuse_wifi_enable_attempts = 3;
+    }
+    let err = f
+        .state
+        .device_request_for_caller_arc(Arc::clone(&phone_retry.services), &caller, false, wifi_off)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::error::DaemonError::MachineRequest { .. }
+    ));
+    assert!(
+        !phone_retry.world.0.lock().unwrap().wifi_enabled,
+        "radio is temporarily still off after 3 refused rollback attempts"
+    );
+    assert!(
+        phone_retry.revert_file_exists(),
+        "durable revert file must remain on disk until recovery succeeds"
+    );
+
+    // Background recovery timer fires and restores Wi-Fi once the transient refusal clears.
+    wait_until(Duration::from_secs(3), || {
+        phone_retry.world.0.lock().unwrap().wifi_enabled && !phone_retry.revert_file_exists()
+    })
+    .await;
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_after_failed_cut_persists_current_guard_state_not_stale_previous() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let owner = f.state.owned.config_projection.local_owner_user_id();
+    let phone = FakePhone::start("conn-rollback-current", Duration::from_secs(30)).await;
+
+    // 1) Cut #1: remote disables Wi-Fi (arms pending `{ wifi: true }`).
+    let wifi_off = DeviceCommand::Wifi(WifiCommand::SetEnabled { enabled: false });
+    let caller = caller_for(&wifi_off, KernelConnectionClass::Terminal, None, false);
+    f.state
+        .device_request_for_caller_arc(Arc::clone(&phone.services), &caller, false, wifi_off)
+        .await
+        .unwrap();
+    let card1 = wait_for_card(&f.state, &owner, "connectivity-revert-").await;
+    assert!(phone.revert_file_exists());
+
+    // 2) Cut #2: remote disables mobile data, paused inside D-Bus before failing.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    phone.world.0.lock().unwrap().pause_and_fail_mobile_update =
+        Some((Arc::clone(&entered), Arc::clone(&release)));
+    let mobile_off = DeviceCommand::Mobile(MobileCommand::SetDataEnabled { on: false });
+    let state_cut2 = f.state.clone();
+    let services_cut2 = Arc::clone(&phone.services);
+    let caller_cut2 = caller.clone();
+    let cut2 = tokio::spawn(async move {
+        state_cut2
+            .device_request_for_caller_arc(services_cut2, &caller_cut2, false, mobile_off)
+            .await
+    });
+
+    // Wait until Cut #2 has snapshotted pre-call state and entered D-Bus.
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("cut #2 entered mobile D-Bus update");
+
+    // 3) Owner confirms Cut #1 ("keep") while Cut #2 is in flight.
+    f.state
+        .resolve_terminal_runtime_interaction(
+            ACCESS_INTERACTION_SCOPE,
+            card1.id(),
+            "keep",
+            None,
+            Some(&owner),
+        )
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(2), || !phone.revert_file_exists()).await;
+
+    // 4) Release Cut #2 so it fails and runs rollback. Rollback must sync current guard state
+    // (empty) rather than resurrecting stale pre-call `previous` (`wifi: true`).
+    release.notify_one();
+    let cut2_err = cut2.await.unwrap().unwrap_err();
+    assert!(matches!(
+        cut2_err,
+        crate::error::DaemonError::MachineRequest { .. }
+    ));
+    assert!(
+        !phone.revert_file_exists(),
+        "rollback after confirmed cut #1 must not resurrect connectivity-revert.json"
+    );
+
+    // 5) Simulated restart must respect the confirmed Keep changes and leave Wi-Fi off.
+    let restarted = phone.restart_services(Duration::from_secs(30));
+    restarted.recover_pending_connectivity_revert().await;
+    assert!(
+        !phone.world.0.lock().unwrap().wifi_enabled,
+        "startup recovery must not undo an owner-confirmed Keep changes decision"
+    );
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_revert_keeps_retrying_with_bounded_backoff_until_radio_recovers_without_restart() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let phone = FakePhone::start("conn-bounded-retry", Duration::from_millis(180)).await;
+    // Refuse 5 enable attempts: exhausts the initial 3-attempt burst (leaving 2 refusals), then
+    // succeeds during the bounded-backoff retry loop without any kernel restart.
+    phone.world.0.lock().unwrap().refuse_wifi_enable_attempts = 5;
+
+    let wifi_off = DeviceCommand::Wifi(WifiCommand::SetEnabled { enabled: false });
+    let caller = caller_for(&wifi_off, KernelConnectionClass::Terminal, None, false);
+    f.state
+        .device_request_for_caller_arc(Arc::clone(&phone.services), &caller, false, wifi_off)
+        .await
+        .unwrap();
+    assert!(!phone.world.0.lock().unwrap().wifi_enabled);
+    assert!(phone.revert_file_exists());
+
+    // Without answering or restarting, bounded retries restore Wi-Fi and clean up the revert file.
+    wait_until(Duration::from_secs(4), || {
+        phone.world.0.lock().unwrap().wifi_enabled && !phone.revert_file_exists()
+    })
+    .await;
+    assert_eq!(phone.world.0.lock().unwrap().refuse_wifi_enable_attempts, 0);
+    assert!(phone
+        .services
+        .connectivity_guard()
+        .snapshot()
+        .await
+        .is_none());
     f.state.shutdown_cleanup().await.unwrap();
 }

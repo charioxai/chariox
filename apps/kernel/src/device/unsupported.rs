@@ -80,12 +80,24 @@ impl DeviceServices {
         Ok(())
     }
 
-    pub(crate) async fn recover_pending_connectivity_revert(&self) {}
+    pub(crate) async fn sync_pending_connectivity_revert(&self) -> Result<(), DaemonError> {
+        Ok(())
+    }
 
-    pub(crate) async fn revert_connectivity(
+    pub(crate) async fn drive_connectivity_recovery(
+        self: std::sync::Arc<Self>,
+        _generation: u64,
+        _initial: connectivity_guard::PendingConnectivityRevert,
+        _cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    ) {
+    }
+
+    pub(crate) async fn recover_pending_connectivity_revert(self: std::sync::Arc<Self>) {}
+
+    pub(crate) async fn revert_steps(
         &self,
         _snapshot: connectivity_guard::PendingConnectivityRevert,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<(), (connectivity_guard::PendingConnectivityRevert, DaemonError)> {
         Ok(())
     }
 

@@ -213,6 +213,7 @@ pub struct DeviceServices {
     bluetooth_scan: bluetooth::Scan,
     contacts_undo: contacts::ImportUndoStore,
     connectivity_guard: connectivity_guard::ConnectivityGuard,
+    connectivity_persist_lock: tokio::sync::Mutex<()>,
     lock: lock::LockController,
     camera: std::sync::Arc<camera::CameraController>,
     panels: Panels,
@@ -246,6 +247,7 @@ impl DeviceServices {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             contacts_undo: contacts::ImportUndoStore::new(),
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
+            connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
             camera,
             environment,
@@ -268,6 +270,7 @@ impl DeviceServices {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             contacts_undo: contacts::ImportUndoStore::new(),
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
+            connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
             camera,
             environment,
@@ -293,6 +296,7 @@ impl DeviceServices {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
             contacts_undo: contacts::ImportUndoStore::new(),
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
+            connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
             camera,
             environment,
@@ -323,7 +327,7 @@ impl DeviceServices {
         &self.connectivity_guard
     }
 
-    pub(crate) async fn save_pending_connectivity_revert(
+    async fn write_pending_connectivity_revert_locked(
         &self,
         pending: Option<&connectivity_guard::PendingConnectivityRevert>,
     ) -> Result<(), DaemonError> {
@@ -350,18 +354,85 @@ impl DeviceServices {
         }
     }
 
+    pub(crate) async fn save_pending_connectivity_revert(
+        &self,
+        pending: Option<&connectivity_guard::PendingConnectivityRevert>,
+    ) -> Result<(), DaemonError> {
+        let _lock = self.connectivity_persist_lock.lock().await;
+        self.write_pending_connectivity_revert_locked(pending).await
+    }
+
+    /// Serializes disk persistence against the current in-memory `ConnectivityGuard` snapshot so
+    /// concurrent confirmations, manual restores, and rollbacks can never overwrite newer state.
+    pub(crate) async fn sync_pending_connectivity_revert(&self) -> Result<(), DaemonError> {
+        let _lock = self.connectivity_persist_lock.lock().await;
+        let current = self.connectivity_guard.current_snapshot().await;
+        self.write_pending_connectivity_revert_locked(current.as_ref())
+            .await
+    }
+
     pub(crate) async fn load_pending_connectivity_revert(
         &self,
     ) -> Result<Option<connectivity_guard::PendingConnectivityRevert>, DaemonError> {
+        let _lock = self.connectivity_persist_lock.lock().await;
         let loaded: Option<connectivity_guard::PendingConnectivityRevert> = self
             .setting(connectivity_guard::CONNECTIVITY_REVERT_FILE)
             .await?;
         Ok(loaded.filter(|entry| !entry.is_empty()))
     }
 
+    /// Drives connectivity restoration with bounded backoff retries until every pending radio is
+    /// restored or the generation is cancelled by manual re-enable or a newer cut.
+    pub(crate) async fn drive_connectivity_recovery(
+        self: std::sync::Arc<Self>,
+        generation: u64,
+        initial: connectivity_guard::PendingConnectivityRevert,
+        mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let mut snapshot = initial;
+        let mut round = 0usize;
+        while !snapshot.is_empty() {
+            match self.revert_steps(snapshot).await {
+                Ok(()) => {
+                    let _ = self.connectivity_guard.confirm_generation(generation).await;
+                    let _ = self.sync_pending_connectivity_revert().await;
+                    return;
+                }
+                Err((remaining, _error)) => {
+                    if !self
+                        .connectivity_guard
+                        .update_remaining(generation, remaining)
+                        .await
+                    {
+                        let _ = self.sync_pending_connectivity_revert().await;
+                        return;
+                    }
+                    let _ = self.sync_pending_connectivity_revert().await;
+                    let backoff = connectivity_guard::recovery_backoff(
+                        self.environment.waits.connectivity_revert_retry,
+                        round,
+                    );
+                    round = round.saturating_add(1);
+                    tokio::select! {
+                        _ = &mut cancel_rx => return,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    match self
+                        .connectivity_guard
+                        .current_for_generation(generation)
+                        .await
+                    {
+                        Some(next) => snapshot = next,
+                        None => return,
+                    }
+                }
+            }
+        }
+    }
+
     /// Restores any connectivity cut that was still awaiting confirmation when the kernel
-    /// restarted, so a crash inside the revert window can never strand the machine unreachable.
-    pub(crate) async fn recover_pending_connectivity_revert(&self) {
+    /// restarted, keeping bounded retries running until connectivity is back.
+    pub(crate) async fn recover_pending_connectivity_revert(self: std::sync::Arc<Self>) {
         match self.load_pending_connectivity_revert().await {
             Ok(Some(pending)) => {
                 log_warn(
@@ -372,11 +443,11 @@ impl DeviceServices {
                         "mobile": pending.mobile,
                     }),
                 );
-                if let Err(error) = self.revert_connectivity(pending).await {
-                    log_warn(
-                        "Startup connectivity recovery could not restore every radio",
-                        serde_json::json!({"error": error.to_string()}),
-                    );
+                if let Some((generation, snapshot, cancel_rx)) =
+                    self.connectivity_guard.seed_recovery(pending).await
+                {
+                    self.drive_connectivity_recovery(generation, snapshot, cancel_rx)
+                        .await;
                 }
             }
             Ok(None) => {}
@@ -390,11 +461,11 @@ impl DeviceServices {
     }
 
     /// Restores saved connectivity switches in safe order (airplane off, then Wi-Fi on, then
-    /// mobile data on), retrying transient D-Bus errors and keeping any unrestored bits persisted.
-    pub(crate) async fn revert_connectivity(
+    /// mobile data on), retrying transient D-Bus errors without mutating the durable revert file.
+    pub(crate) async fn revert_steps(
         &self,
         mut snapshot: connectivity_guard::PendingConnectivityRevert,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<(), (connectivity_guard::PendingConnectivityRevert, DaemonError)> {
         let retry_wait = self.environment.waits.connectivity_revert_retry;
         let mut last_error: Option<DaemonError> = None;
         let steps: [(bool, DeviceCommand, &str); 3] = [
@@ -453,14 +524,15 @@ impl DeviceServices {
             }
         }
         if snapshot.is_empty() {
-            let _ = self.save_pending_connectivity_revert(None).await;
             Ok(())
         } else {
-            let _ = self.save_pending_connectivity_revert(Some(&snapshot)).await;
-            Err(last_error.unwrap_or_else(|| DaemonError::MachineRequest {
-                code: "connectivity_revert_failed".into(),
-                message: "Could not restore every connectivity switch automatically.".into(),
-            }))
+            Err((
+                snapshot,
+                last_error.unwrap_or_else(|| DaemonError::MachineRequest {
+                    code: "connectivity_revert_failed".into(),
+                    message: "Could not restore every connectivity switch automatically.".into(),
+                }),
+            ))
         }
     }
 

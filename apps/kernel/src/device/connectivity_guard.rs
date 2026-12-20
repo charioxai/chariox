@@ -17,8 +17,16 @@ pub(crate) const CONNECTIVITY_AGENT_APPROVAL_TIMEOUT_SECS: u64 = 120;
 /// Durable file under `DeviceEnvironment::settings_dir` so a crash during the revert window still
 /// restores connectivity on startup.
 pub(crate) const CONNECTIVITY_REVERT_FILE: &str = "connectivity-revert.json";
-/// Kernel operation prefix for kernel-wide connectivity approval and auto-revert cards.
-pub(crate) const CONNECTIVITY_GUARD_OPERATION_PREFIX: &str = "connectivity-guard:";
+/// Kernel operation prefix for kernel-wide device safeguard cards (connectivity and camera).
+pub(crate) const DEVICE_GUARD_OPERATION_PREFIX: &str = "device-guard:";
+
+/// Bounded retry backoff after an initial restore burst fails transiently:
+/// `2x -> 5x -> 15x -> 30x` of `base` (2s -> 5s -> 15s -> 30s capped with the 1s default).
+pub(crate) fn recovery_backoff(base: Duration, retry_round: usize) -> Duration {
+    const MULTIPLIERS: [u32; 4] = [2, 5, 15, 30];
+    let multiplier = MULTIPLIERS[retry_round.min(MULTIPLIERS.len() - 1)];
+    base.saturating_mul(multiplier)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectivityChange {
@@ -132,7 +140,6 @@ pub(crate) struct CommittedRevert {
 }
 
 pub(crate) struct RestoredClear {
-    pub remaining: Option<PendingConnectivityRevert>,
     pub dismissed_interaction_id: Option<String>,
     pub changed: bool,
 }
@@ -148,13 +155,12 @@ impl ConnectivityGuard {
         &self,
         change: ConnectivityChange,
         revert_at_ms: u64,
-    ) -> (PendingConnectivityRevert, Option<PendingConnectivityRevert>) {
+    ) -> PendingConnectivityRevert {
         let state = self.inner.lock().await;
-        let previous = state.pending.clone();
-        let mut next = previous.clone().unwrap_or_default();
+        let mut next = state.pending.clone().unwrap_or_default();
         next.record(change);
         next.revert_at_ms = revert_at_ms;
-        (next, previous)
+        next
     }
 
     /// Commits a successful connectivity disable, cancelling any superseded timer generation and
@@ -201,17 +207,96 @@ impl ConnectivityGuard {
         true
     }
 
-    /// Claims the pending restore snapshot for `generation` when auto-revert or explicit revert runs.
-    pub(crate) async fn take_for_revert(
+    /// Transitions `generation` into active background recovery, keeping the pending restore
+    /// snapshot tracked in memory so manual re-enable or a newer cut can still cancel or merge
+    /// while bounded retries run.
+    pub(crate) async fn begin_recovery(
         &self,
         generation: u64,
-    ) -> Option<PendingConnectivityRevert> {
+    ) -> Option<(PendingConnectivityRevert, oneshot::Receiver<()>)> {
         let mut state = self.inner.lock().await;
         if state.generation != generation {
             return None;
         }
-        state.cancel = None;
-        state.pending.take()
+        let pending = state.pending.as_mut()?;
+        if pending.is_empty() {
+            state.pending = None;
+            state.cancel = None;
+            return None;
+        }
+        pending.interaction_id = None;
+        let snapshot = pending.clone();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        state.cancel = Some(cancel_tx);
+        Some((snapshot, cancel_rx))
+    }
+
+    /// Seeds a persisted startup revert into the guard when no live cut has already taken over.
+    pub(crate) async fn seed_recovery(
+        &self,
+        mut pending: PendingConnectivityRevert,
+    ) -> Option<(u64, PendingConnectivityRevert, oneshot::Receiver<()>)> {
+        if pending.is_empty() {
+            return None;
+        }
+        let mut state = self.inner.lock().await;
+        if state.pending.is_some() {
+            return None;
+        }
+        pending.interaction_id = None;
+        state.generation = state.generation.wrapping_add(1);
+        let generation = state.generation;
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        state.cancel = Some(cancel_tx);
+        state.pending = Some(pending.clone());
+        Some((generation, pending, cancel_rx))
+    }
+
+    /// Updates the remaining unrestored bits for `generation` without resurrecting any switch
+    /// that was concurrently restored by the owner.
+    pub(crate) async fn update_remaining(
+        &self,
+        generation: u64,
+        remaining: PendingConnectivityRevert,
+    ) -> bool {
+        let mut state = self.inner.lock().await;
+        if state.generation != generation {
+            return false;
+        }
+        let Some(current) = state.pending.as_mut() else {
+            return false;
+        };
+        current.airplane &= remaining.airplane;
+        current.wifi &= remaining.wifi;
+        current.mobile &= remaining.mobile;
+        if current.is_empty() {
+            state.pending = None;
+            state.cancel = None;
+            return false;
+        }
+        true
+    }
+
+    /// Returns the still-pending snapshot for `generation`, if active and non-empty.
+    pub(crate) async fn current_for_generation(
+        &self,
+        generation: u64,
+    ) -> Option<PendingConnectivityRevert> {
+        let state = self.inner.lock().await;
+        if state.generation != generation {
+            return None;
+        }
+        state.pending.clone().filter(|pending| !pending.is_empty())
+    }
+
+    /// Returns the current in-memory pending snapshot, if any.
+    pub(crate) async fn current_snapshot(&self) -> Option<PendingConnectivityRevert> {
+        self.inner
+            .lock()
+            .await
+            .pending
+            .clone()
+            .filter(|pending| !pending.is_empty())
     }
 
     /// Clears a radio bit that was explicitly turned back on (or airplane mode turned back off).
@@ -220,7 +305,6 @@ impl ConnectivityGuard {
         let mut state = self.inner.lock().await;
         let Some(pending) = state.pending.as_mut() else {
             return RestoredClear {
-                remaining: None,
                 dismissed_interaction_id: None,
                 changed: false,
             };
@@ -229,7 +313,6 @@ impl ConnectivityGuard {
         pending.clear(restored);
         if *pending == before {
             return RestoredClear {
-                remaining: Some(before),
                 dismissed_interaction_id: None,
                 changed: false,
             };
@@ -241,17 +324,28 @@ impl ConnectivityGuard {
             state.generation = state.generation.wrapping_add(1);
             let dismissed = state.pending.take().and_then(|entry| entry.interaction_id);
             RestoredClear {
-                remaining: None,
                 dismissed_interaction_id: dismissed,
                 changed: true,
             }
         } else {
             RestoredClear {
-                remaining: Some(pending.clone()),
                 dismissed_interaction_id: None,
                 changed: true,
             }
         }
+    }
+
+    pub(crate) async fn has_pending(&self, change: ConnectivityChange) -> bool {
+        self.inner
+            .lock()
+            .await
+            .pending
+            .as_ref()
+            .is_some_and(|pending| match change {
+                ConnectivityChange::WifiOff => pending.wifi,
+                ConnectivityChange::MobileDataOff => pending.mobile,
+                ConnectivityChange::AirplaneOn => pending.airplane,
+            })
     }
 
     #[cfg(test)]

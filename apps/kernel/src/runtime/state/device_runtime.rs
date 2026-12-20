@@ -6,8 +6,7 @@ use super::*;
 use crate::config::vault_kind::VaultKind;
 use crate::config::{UserCredentialSourceConfig, VaultUseBinding, VaultUseTarget};
 use crate::device::connectivity_guard::{
-    ConnectivityChange, CONNECTIVITY_AGENT_APPROVAL_TIMEOUT_SECS,
-    CONNECTIVITY_GUARD_OPERATION_PREFIX,
+    ConnectivityChange, CONNECTIVITY_AGENT_APPROVAL_TIMEOUT_SECS, DEVICE_GUARD_OPERATION_PREFIX,
 };
 use crate::local::{
     AirplaneCommand, CameraAgentPolicy, CameraCommand, DeviceCommand, DeviceResult,
@@ -271,7 +270,20 @@ impl KernelRuntimeState {
                 if airplane.wifi {
                     to_clear.push(ConnectivityChange::WifiOff);
                 }
-                if airplane.mobile {
+                // AirplaneState.mobile only reflects WwanEnabled, not mobile data autoconnect.
+                // Clear a pending MobileDataOff revert only when actual mobile data is enabled.
+                if airplane.mobile
+                    && services
+                        .connectivity_guard()
+                        .has_pending(ConnectivityChange::MobileDataOff)
+                        .await
+                    && matches!(
+                        services
+                            .handle(DeviceCommand::Mobile(MobileCommand::Status))
+                            .await,
+                        Ok(DeviceResult::Mobile { mobile }) if mobile.data_enabled
+                    )
+                {
                     to_clear.push(ConnectivityChange::MobileDataOff);
                 }
             }
@@ -279,9 +291,7 @@ impl KernelRuntimeState {
         for item in to_clear {
             let cleared = services.connectivity_guard().clear_restored(item).await;
             if cleared.changed {
-                let _ = services
-                    .save_pending_connectivity_revert(cleared.remaining.as_ref())
-                    .await;
+                let _ = services.sync_pending_connectivity_revert().await;
             }
             if let Some(old_id) = cleared.dismissed_interaction_id {
                 let _ = self
@@ -338,7 +348,7 @@ impl KernelRuntimeState {
 
         let revert_at_ms = crate::session::unix_epoch_ms()
             .saturating_add(revert_wait.as_millis().min(u64::MAX as u128) as u64);
-        let (preview, previous) = services
+        let preview = services
             .connectivity_guard()
             .preview_disable(change, revert_at_ms)
             .await;
@@ -349,9 +359,55 @@ impl KernelRuntimeState {
         let result = match services.handle(command).await {
             Ok(result) => result,
             Err(error) => {
-                let _ = services
-                    .save_pending_connectivity_revert(previous.as_ref())
-                    .await;
+                // A failing disable call can still have flipped the radio off before a later
+                // status read failed. Attempt immediate restoration; if that succeeds, sync disk
+                // from the current in-memory guard (never stale pre-call state). If immediate
+                // restoration fails, keep the durable restore point and run bounded retries.
+                let mut rollback =
+                    crate::device::connectivity_guard::PendingConnectivityRevert::default();
+                rollback.record(change);
+                match services.revert_steps(rollback).await {
+                    Ok(()) => {
+                        let _ = services.sync_pending_connectivity_revert().await;
+                    }
+                    Err((_unrestored, _revert_error)) => {
+                        let recovery_id =
+                            format!("connectivity-recover-{:016x}", rand::random::<u64>());
+                        let committed = services
+                            .connectivity_guard()
+                            .commit_disable(change, revert_at_ms, recovery_id)
+                            .await;
+                        if let Some(old_id) = committed.superseded_interaction_id {
+                            let _ = self
+                                .timeout_runtime_interaction(ACCESS_INTERACTION_SCOPE, &old_id)
+                                .await;
+                        }
+                        let _ = services.sync_pending_connectivity_revert().await;
+                        let bg_services = Arc::clone(&services);
+                        let generation = committed.generation;
+                        let cancel_rx = committed.cancel_rx;
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = cancel_rx => {}
+                                _ = tokio::time::sleep(revert_wait) => {
+                                    if let Some((snapshot, recovery_cancel)) = bg_services
+                                        .connectivity_guard()
+                                        .begin_recovery(generation)
+                                        .await
+                                    {
+                                        bg_services
+                                            .drive_connectivity_recovery(
+                                                generation,
+                                                snapshot,
+                                                recovery_cancel,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
                 return Err(error);
             }
         };
@@ -366,9 +422,7 @@ impl KernelRuntimeState {
                 .timeout_runtime_interaction(ACCESS_INTERACTION_SCOPE, &old_id)
                 .await;
         }
-        let _ = services
-            .save_pending_connectivity_revert(Some(&committed.snapshot))
-            .await;
+        let _ = services.sync_pending_connectivity_revert().await;
 
         let state_label = camera_card_copy(committed.snapshot.state_copy_key());
         let summary = if agent {
@@ -382,7 +436,7 @@ impl KernelRuntimeState {
             .replace("{seconds}", &revert_secs.to_string());
         let interaction = RuntimeInteraction::for_kernel_operation(
             &interaction_id,
-            format!("{CONNECTIVITY_GUARD_OPERATION_PREFIX}{interaction_id}"),
+            format!("{DEVICE_GUARD_OPERATION_PREFIX}{interaction_id}"),
             title,
             message,
             vec![
@@ -414,12 +468,18 @@ impl KernelRuntimeState {
             Ok(receiver) => receiver,
             Err(error) => {
                 // Fail safe: never leave a remote/agent connectivity cut active without a guard.
-                if let Some(snapshot) = services
+                if let Some((snapshot, recovery_cancel)) = services
                     .connectivity_guard()
-                    .take_for_revert(committed.generation)
+                    .begin_recovery(committed.generation)
                     .await
                 {
-                    let _ = services.revert_connectivity(snapshot).await;
+                    let bg_services = Arc::clone(&services);
+                    let generation = committed.generation;
+                    tokio::spawn(async move {
+                        bg_services
+                            .drive_connectivity_recovery(generation, snapshot, recovery_cancel)
+                            .await;
+                    });
                 }
                 return Err(error);
             }
@@ -451,28 +511,32 @@ impl KernelRuntimeState {
                         .confirm_generation(generation)
                         .await
                     {
-                        let _ = services.save_pending_connectivity_revert(None).await;
+                        let _ = services.sync_pending_connectivity_revert().await;
                     }
                 }
                 Outcome::RevertNow => {
-                    if let Some(snapshot) = services
+                    if let Some((snapshot, recovery_cancel)) = services
                         .connectivity_guard()
-                        .take_for_revert(generation)
+                        .begin_recovery(generation)
                         .await
                     {
-                        let _ = services.revert_connectivity(snapshot).await;
+                        services
+                            .drive_connectivity_recovery(generation, snapshot, recovery_cancel)
+                            .await;
                     }
                 }
                 Outcome::TimedOut => {
                     let _ = state
                         .timeout_runtime_interaction(ACCESS_INTERACTION_SCOPE, &interaction_id)
                         .await;
-                    if let Some(snapshot) = services
+                    if let Some((snapshot, recovery_cancel)) = services
                         .connectivity_guard()
-                        .take_for_revert(generation)
+                        .begin_recovery(generation)
                         .await
                     {
-                        let _ = services.revert_connectivity(snapshot).await;
+                        services
+                            .drive_connectivity_recovery(generation, snapshot, recovery_cancel)
+                            .await;
                     }
                 }
             }
@@ -499,7 +563,7 @@ impl KernelRuntimeState {
             .replace("{seconds}", &revert_secs.to_string());
         let interaction = RuntimeInteraction::for_kernel_operation(
             &id,
-            format!("{CONNECTIVITY_GUARD_OPERATION_PREFIX}{id}"),
+            format!("{DEVICE_GUARD_OPERATION_PREFIX}{id}"),
             title,
             message,
             vec![
@@ -674,7 +738,7 @@ impl KernelRuntimeState {
             .replace("{action}", action_desc);
         let interaction = RuntimeInteraction::for_kernel_operation(
             &id,
-            format!("{CONNECTIVITY_GUARD_OPERATION_PREFIX}{id}"),
+            format!("{DEVICE_GUARD_OPERATION_PREFIX}{id}"),
             title,
             message,
             vec![
