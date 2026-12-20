@@ -258,11 +258,10 @@ const phoneModelSheetStyles = `
 .terminal-os .phone-model-sheet-input-wrap button:disabled { opacity: 0.45; cursor: default; }
 `
 
-function modelCaption(choice: ProviderModelChoice): string {
-  const source = choice.groupLabel || choice.providerLabel
-  return choice.model && choice.model.toLowerCase() !== choice.label.toLowerCase()
-    ? `${source} · ${choice.model}`
-    : source
+function modelCaption(choice: ProviderModelChoice, grouped: boolean): string | null {
+  if (choice.serviceLabel) return choice.groupLabel || choice.serviceLabel
+  if (!grouped) return choice.providerLabel || null
+  return null
 }
 
 function WorkspaceSubView({ editor, onDone }: { readonly editor: PhoneSheetWorkspaceEditor; readonly onDone: () => void }) {
@@ -582,6 +581,7 @@ function SheetBody({
                       {showModelGroups ? <div className="phone-model-sheet-section-label">{group.label}</div> : null}
                       {group.items.map(choice => {
                         const isSelected = choice.provider === selectedBackend && (choice.model === selectedModel || choice.catalogId === selectedModel)
+                        const caption = modelCaption(choice, showModelGroups)
                         return (
                           <button
                             key={choice.key}
@@ -601,7 +601,7 @@ function SheetBody({
                                 <ProviderIcon provider={choice.provider} />
                                 <strong>{choice.label}</strong>
                               </span>
-                              <small className="phone-model-sheet-caption">{modelCaption(choice)}</small>
+                              {caption ? <small className="phone-model-sheet-caption">{caption}</small> : null}
                             </span>
                           </button>
                         )

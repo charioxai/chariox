@@ -198,6 +198,18 @@ test("UIHC-LEAKS a model shows in a person's words, not as its raw id", () => {
   assert.equal(modelDisplayName("sonnet"), "Sonnet")
 })
 
+test("row 1167: Claude single-integer, dated, legacy, and provider-prefixed model ids format uniformly without a Claude prefix", () => {
+  assert.equal(modelDisplayName("claude-fable-5"), "Fable 5")
+  assert.equal(modelDisplayName("claude-fable-5-1"), "Fable 5.1")
+  assert.equal(modelDisplayName("claude-sonnet-5"), "Sonnet 5")
+  assert.equal(modelDisplayName("claude-sonnet-5-5"), "Sonnet 5.5")
+  assert.equal(modelDisplayName("claude-sonnet-5-20261001"), "Sonnet 5")
+  assert.equal(modelDisplayName("claude-3-7-sonnet-20250219"), "Sonnet 3.7")
+  assert.equal(modelDisplayName("claude-p/claude-fable-5"), "Fable 5")
+  assert.equal(modelDisplayName("claude-headless/claude-sonnet-5"), "Sonnet 5")
+  assert.equal(modelDisplayName("claude-fable-5-fast"), "Fable 5 Fast")
+})
+
 test("provider registry notifies subscribers once per change and ignores identical lists", (t) => {
   t.after(() => registerRecordedKernelProviders())
   clearProviderRegistry()

@@ -206,7 +206,7 @@ export function profileChoices(launch: KernelLaunch, agent: PromptAgentConfigura
   }
   const models = catalogModelOptions(catalog?.catalog ?? null, normalizeBackendProviderId(agent.provider))
   if (field === "model") {
-    if (models.length === 0) return [{ value: agent.model, label: agent.model }]
+    if (models.length === 0) return [{ value: agent.model, label: agent.model ? modelDisplayName(agent.model) : agent.model }]
     let multiService = false
     if (providerHostsThirdPartyModels(agent.provider) && models.length > 1) {
       const firstProviderId = models[0]!.providerId
