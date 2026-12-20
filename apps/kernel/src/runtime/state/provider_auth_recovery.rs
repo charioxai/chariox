@@ -471,17 +471,20 @@ impl KernelRuntimeState {
                     agent_id,
                     RuntimeInteractionKind::Choice,
                     RuntimeInteractionLevel::Warning,
-                    Some(format!("Verify {provider} account ({account_display})")),
+                    Some(verification_card_copy(
+                        "verification_title",
+                        &[("provider", &provider), ("account", &account_display)],
+                    )),
                     card_body,
                     vec![
                         choice(
                             "retry",
-                            "Retry after verifying",
+                            &verification_card_copy("verification_retry_label", &[]),
                             RuntimeInteractionChoiceStyle::Primary,
                         ),
                         choice(
                             "cancel",
-                            "Dismiss (switch provider)",
+                            &verification_card_copy("verification_dismiss_label", &[]),
                             RuntimeInteractionChoiceStyle::Secondary,
                         ),
                     ],
@@ -878,6 +881,18 @@ fn format_account_display(label: &str, identity_summary: Option<&str>, profile_i
     }
 }
 
+fn verification_card_copy(key: &str, vars: &[(&str, &str)]) -> String {
+    let template = crate::session::runtime_card_copy("provider_auth_recovery", key)
+        .unwrap_or_else(|| {
+            panic!("provider_auth_recovery copy `{key}` must be registered in docs/runtime-card-types.json")
+        });
+    let mut rendered = template.to_string();
+    for (name, value) in vars {
+        rendered = rendered.replace(&format!("{{{name}}}"), value);
+    }
+    rendered
+}
+
 fn build_verification_card_message(
     provider: &str,
     account_display: &str,
@@ -885,11 +900,22 @@ fn build_verification_card_message(
     verification_url: Option<&str>,
 ) -> String {
     match verification_url {
-        Some(url) => format!(
-            "{provider} account `{account_display}` on {machine} requires verification before continuing.\n\nOpen {url} in your browser to verify this account, then choose Retry — or dismiss this card to switch the agent to another provider or account."
+        Some(url) => verification_card_copy(
+            "verification_body_with_link",
+            &[
+                ("provider", provider),
+                ("account", account_display),
+                ("machine", machine),
+                ("url", url),
+            ],
         ),
-        None => format!(
-            "{provider} account `{account_display}` on {machine} requires verification before continuing.\n\nComplete account verification in your browser (or Provider Accounts), then choose Retry — or dismiss this card to switch the agent to another provider or account."
+        None => verification_card_copy(
+            "verification_body",
+            &[
+                ("provider", provider),
+                ("account", account_display),
+                ("machine", machine),
+            ],
         ),
     }
 }
@@ -915,6 +941,18 @@ mod tests {
 
     #[test]
     fn row_1184_verification_card_copy_names_account_link_and_switch_option() {
+        for key in [
+            "verification_title",
+            "verification_body_with_link",
+            "verification_body",
+            "verification_retry_label",
+            "verification_dismiss_label",
+        ] {
+            assert!(
+                crate::session::runtime_card_copy("provider_auth_recovery", key).is_some(),
+                "provider_auth_recovery copy `{key}` must be registered in docs/runtime-card-types.json"
+            );
+        }
         let display =
             format_account_display("Work Google", Some("alice@example.test"), "antigravity-1");
         assert_eq!(display, "Work Google (alice@example.test)");

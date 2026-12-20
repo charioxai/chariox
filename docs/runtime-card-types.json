@@ -60,7 +60,14 @@
   },
   {
     "type": "provider_auth_recovery",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "verification_title": "Verify {provider} account ({account})",
+      "verification_body_with_link": "{provider} account `{account}` on {machine} requires verification before continuing.\n\nOpen {url} in your browser to verify this account, then choose Retry — or dismiss this card to switch the agent to another provider or account.",
+      "verification_body": "{provider} account `{account}` on {machine} requires verification before continuing.\n\nComplete account verification in your browser (or Provider Accounts), then choose Retry — or dismiss this card to switch the agent to another provider or account.",
+      "verification_retry_label": "Retry after verifying",
+      "verification_dismiss_label": "Dismiss (switch provider)"
+    }
   },
   {
     "type": "portable_claude_login",
