@@ -18,9 +18,9 @@ export function kioskWindow(view: Window, href: string): boolean {
   } catch { return start }
 }
 
-/** Home and new kiosk windows carry the inset but only the launch URL identifies this device.
+/** Home and new kiosk windows carry the inset but only the launch URL (or local Mode A session) identifies this device.
  * Read the remembered identity only in a kiosk window. Ordinary tabs never opt in by sharing storage. */
-export function kioskPhone(view: Window, href: string) {
+export function kioskPhone(view: Window, href: string, fallbackMachine?: string | null) {
   if (!kioskWindow(view, href)) return null
   const params = new URL(href).searchParams
   const start = params.get("kiosk") === "1"
@@ -31,27 +31,30 @@ export function kioskPhone(view: Window, href: string) {
     if (start) view.sessionStorage.setItem("chariox.kiosk.wifi", localWifi && machine ? machine : "")
     if (machine) view.localStorage.setItem("chariox.kiosk.machine", machine)
     else machine = view.localStorage.getItem("chariox.kiosk.machine")
+    if (!machine && fallbackMachine?.trim()) machine = fallbackMachine.trim()
     if (!start) localWifi = view.sessionStorage.getItem("chariox.kiosk.wifi") === machine
     if (inset) view.localStorage.setItem("chariox.kiosk.inset", inset)
     else inset = view.localStorage.getItem("chariox.kiosk.inset")
-  } catch { /* Storage disabled: use just this launch URL. */ }
+  } catch {
+    if (!machine && fallbackMachine?.trim()) machine = fallbackMachine.trim()
+  }
   const height = Number(inset)
   return machine ? { machine, localWifi, height: height > 0 && height <= 128 ? height : null } : null
 }
 
 // The managed Home page can open before the launch window has saved this phone's identity.
-export function useKioskPhone(view: Window | null, href: string) {
-  const [phone, setPhone] = useState(() => view && kioskPhone(view, href))
+export function useKioskPhone(view: Window | null, href: string, fallbackMachine?: string | null) {
+  const [phone, setPhone] = useState(() => view && kioskPhone(view, href, fallbackMachine))
   useLayoutEffect(() => {
     if (!view || phone) return
-    const read = () => setPhone(kioskPhone(view, href))
+    const read = () => setPhone(kioskPhone(view, href, fallbackMachine))
     const changed = (event: StorageEvent) => {
       if (event.key === "chariox.kiosk.machine") read()
     }
     view.addEventListener("storage", changed)
     read()
     return () => view.removeEventListener("storage", changed)
-  }, [view, href, phone])
+  }, [view, href, phone, fallbackMachine])
   return phone
 }
 

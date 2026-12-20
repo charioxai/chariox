@@ -9,14 +9,17 @@ import { KernelStatus } from "./kernel-status.js"
 import { Overlay } from "./overlay.js"
 
 export function SettingsKernelLastSeen({ kernel, now }: { readonly kernel: OutlineKernel; readonly now: number }) {
-  const { label } = kernelManagementStatus(kernel)
+  const { label, connected } = kernelManagementStatus(kernel)
   const heartbeat = kernel.heartbeatAt ?? null
+  if (heartbeat === null && connected) return <small>{label}</small>
   const moment = heartbeat === null ? undefined : new Date(heartbeat).toLocaleString()
   return <small title={moment}>{label} · {kernelLastSeenText(heartbeat, now)}</small>
 }
 
-export function SettingsKernelInventory({ kernels, remove, watchRemovals, undo, restart }: {
+export function SettingsKernelInventory({ kernels, localKernelId, remove, watchRemovals, undo, restart }: {
   readonly kernels: readonly OutlineKernel[]
+  /** This client's own same-machine kernel, which cannot be unlinked from itself. */
+  readonly localKernelId?: KernelId | null | undefined
   readonly remove: ((id: KernelId) => Promise<void>) | undefined
   readonly watchRemovals?: (() => () => void) | undefined
   readonly undo?: ((removal: PendingKernelRemoval) => Promise<void>) | undefined
@@ -64,7 +67,7 @@ export function SettingsKernelInventory({ kernels, remove, watchRemovals, undo, 
         {needsUpdate(kernel) ? <small data-update-hint>{updateThenRestartHint}</small> : null}
       </span>
       {restart ? <KernelRestartButton kernel={kernel} restart={restart} /> : null}
-      {remove ? <button type="button" className="button-danger" aria-label={`Remove ${kernel.name}`} onClick={() => requestRemove(kernel)}>Remove</button> : null}
+      {remove && kernel.id !== localKernelId ? <button type="button" className="button-danger" aria-label={`Remove ${kernel.name}`} onClick={() => requestRemove(kernel)}>Remove</button> : null}
     </div>
   }
   return <div className="settings-kernel-inventory">
