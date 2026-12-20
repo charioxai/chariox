@@ -17,6 +17,23 @@ function visible({ remoteId, source, ...event }) {
   return event;
 }
 
+// Confirmation cards allow twelve rows of 400 characters. Keep addresses whole.
+function recipients(label, addresses) {
+  const rows = [];
+  for (const [index, address] of addresses.entries()) {
+    const current = rows.at(-1);
+    if (current && current.value.length + address.length + 2 <= 380) {
+      current.value += ', ' + address;
+    } else if (rows.length === 3 || address.length > 380) {
+      const count = addresses.length - index;
+      if (current) current.value += ' … +' + count + ' more';
+      else rows.push({ label, value: count + ' addresses' });
+      break;
+    } else rows.push({ label, value: address });
+  }
+  return rows;
+}
+
 export function createCalendar({ file, schedule, notifications, remote, now = Date.now, warn = () => {} }) {
   const store = new Store(file);
   let tail = Promise.resolve();
@@ -117,38 +134,46 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
     const name = 'calendar_' + suffix;
     tools[name + '_preview'] = (input) => {
       const { calendar, event: e, old } = prepare(action, input, true);
+      const actions = {
+        invite: 'Invite guests',
+        update_meeting: 'Update meeting',
+        cancel_meeting: 'Cancel meeting',
+        respond: 'Reply to invitation',
+      };
       const fields = {
-        Action: action,
+        Action: actions[suffix],
         Calendar: [calendar.account, calendar.name].filter(Boolean).join(' · '),
         Event: e.title,
         When: new Date(e.startMs).toISOString() + ' – ' + new Date(e.endMs).toISOString(),
+        Organizer: e.organizer,
+        Response: action === 'respond' && e.response,
+      };
+      const rows = [];
+      function addFields(values) {
+        for (const [label, raw] of Object.entries(values)) {
+          if (!raw || rows.length === 12) continue;
+          const value = String(raw)
+            .replace(/\p{Cc}/gu, ' ')
+            .trim();
+          if (value) rows.push({ label, value: value.length > 400 ? value.slice(0, 399) + '…' : value });
+        }
+      }
+      addFields(fields);
+      rows.push(...recipients('Guests', e.guests));
+      if (old)
+        rows.push(
+          ...recipients(
+            'Removed',
+            old.guests.filter((g) => !e.guests.includes(g)),
+          ),
+        );
+      addFields({
         Location: e.location,
-        Guests: e.guests.join(', '),
-        Removed: old?.guests.filter((g) => !e.guests.includes(g)).join(', '),
-        Response: e.response,
         Notes: e.notes,
-        Repeats: e.repeat && e.repeat + ' through ' + e.until,
-
         Availability: e.free ? 'Free' : 'Busy',
-        Alerts:
-          [e.reminderMinutes, e.secondReminderMinutes]
-            .filter((m) => m >= 0)
-            .map((m) => m + ' min before')
-            .join(', ') || 'None',
-        Travel: e.travelMinutes && e.travelMinutes + ' min',
-      };
-      return {
-        rows: Object.entries(fields)
-          .filter(([, v]) => v)
-          .map(([label, v]) => ({
-            label,
-            value: String(v)
-              .replace(/\p{Cc}/gu, ' ')
-              .trim()
-              .slice(0, 380),
-          }))
-          .filter(({ value }) => value),
-      };
+        Alerts: e.reminderMinutes >= 0 ? e.reminderMinutes + ' min before' : 'None',
+      });
+      return { rows };
     };
     tools[name] = (input) => serial(() => apply(action, input, true));
   }

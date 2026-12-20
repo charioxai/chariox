@@ -45,7 +45,13 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
           source.style,
       });
       await page.evaluate(() => {
-        window.chariox = { call: window.invoke };
+        window.chariox = {
+          call: window.invoke,
+          changes: () =>
+            new Promise((resolve) => {
+              window.notifyChange = resolve;
+            }),
+        };
       });
       await page.addScriptTag({ content: source.script });
       const click = (selector) => page.locator(selector).first().click();
@@ -66,6 +72,21 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
       await page.fill('#title', 'Planning');
       await capture('sheet');
       await click('#save');
+      await page.locator('.event').first().waitFor();
+      const span = { startMs: 0, endMs: Date.now() + 2 * 86400000 };
+      const [original] = app.tools.calendar_events(span).events;
+      await app.tools.calendar_edit({
+        id: original.id,
+        revision: original.revision,
+        title: 'Moved by agent',
+        startMs: original.startMs - 600000,
+        endMs: original.endMs - 600000,
+      });
+      await page.evaluate((feed) => window.notifyChange(feed), app.tools.view_changes());
+      await page.getByText('Moved by agent', { exact: false }).first().waitFor();
+      await click('#undo');
+      await page.getByText('Planning', { exact: false }).first().waitFor();
+      assert.equal(app.tools.calendar_events(span).events[0].startMs, original.startMs);
       await click('.event');
       await click('#edit');
       await page.fill('#title', 'Next steps');

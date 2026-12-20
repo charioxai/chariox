@@ -30,6 +30,7 @@ function event(calendar, item, graph) {
     location: (graph ? item.location?.displayName : item.location) ?? '',
     notes: (graph ? item.body?.content : item.description) ?? '',
     guests: people.map((a) => (graph ? a.emailAddress.address : a.email)),
+    organizer: graph ? item.organizer?.emailAddress?.address : item.organizer?.email,
     invited: graph ? item.isOrganizer === false : Boolean(self && !self.organizer && !item.organizer?.self),
     response: status === 'tentativelyAccepted' ? 'tentative' : status,
     reminderMinutes: graph
@@ -157,7 +158,11 @@ export function apiProvider(account, request) {
       const date = (ms) => (!graph && e.allDay ? { date: iso(ms).slice(0, 10) } : stamp(ms));
       body.start = date(e.startMs);
       body.end = date(e.endMs);
-      return event(c, await send(url, create ? 'POST' : 'PATCH', body, e.revision), graph);
+      return event(
+        c,
+        await send(url, create ? 'POST' : 'PATCH', body, create ? undefined : e.revision),
+        graph,
+      );
     },
   };
 }

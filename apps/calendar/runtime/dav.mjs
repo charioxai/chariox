@@ -32,6 +32,7 @@ function readResource(c, href, revision, source, now) {
     const component = item.component;
     const field = (name) => component.getFirstProperty(name) ?? master.getFirstProperty(name);
     const attendees = (component.hasProperty('attendee') ? component : master).getAllProperties('attendee');
+    const organizer = field('organizer') && email(field('organizer'));
     const self = attendees.find((p) => email(p).toLowerCase() === c.username?.toLowerCase());
     const alarm = component.getFirstSubcomponent('valarm') ?? master.getFirstSubcomponent('valarm');
     const trigger = alarm?.getFirstPropertyValue('trigger');
@@ -49,7 +50,8 @@ function readResource(c, href, revision, source, now) {
       notes: item.description ?? series.description ?? '',
       allDay: startDate.isDate,
       guests: attendees.map(email),
-      invited: Boolean(self),
+      organizer,
+      invited: Boolean(self && organizer?.toLowerCase() !== c.username?.toLowerCase()),
       response: self?.getParameter('partstat')?.toLowerCase(),
       reminderMinutes: trigger?.toSeconds ? -trigger.toSeconds() / 60 : -1,
       free: field('transp')?.getFirstValue() === 'TRANSPARENT',

@@ -154,6 +154,7 @@ async function render() {
   if (list.undo) {
     const { changeId, title, action } = list.undo;
     el('undo').title = 'Undo ' + action + ' · ' + title;
+    el('undo').setAttribute('aria-label', el('undo').title);
     el('undo').onclick = async () => {
       try {
         await invoke('undo', { changeId });

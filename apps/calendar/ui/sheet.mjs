@@ -109,6 +109,7 @@ export function eventSheet(invoke, refresh) {
       event.location,
       date(event.startMs) + ' – ' + date(event.endMs - (event.allDay ? 86400000 : 0)),
       calendar?.name,
+      event.organizer && 'Organizer · ' + event.organizer,
       event.guests.join(', '),
       event.response,
       event.repeat,
