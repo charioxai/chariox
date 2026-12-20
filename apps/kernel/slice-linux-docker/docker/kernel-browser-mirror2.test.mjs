@@ -5075,3 +5075,117 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('Row 1449: nearImages reports visible area and materializeWorld prioritizes in-viewport images (largest visible area first) ahead of off-screen near images', async () => {
+  const vm = await import('node:vm');
+  const { Mirror2 } = await import('./kernel-browser-mirror2.mjs');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+
+  const mkEl = (tag, attrs = {}, rect = { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }) => {
+    const map = new Map(Object.entries(attrs));
+    return {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      src: attrs.src ?? '', currentSrc: attrs.src ?? '', complete: true, naturalWidth: 300, naturalHeight: 200,
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false, addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => rect,
+    };
+  };
+  const html = mkEl('html'), body = mkEl('body');
+  // Off-screen carousel and below-fold images appear FIRST in DOM order, as on Spotify/TechCrunch.
+  const imgOffRight = mkEl('img', { src: 'https://example.test/off-right.png' }, { x: 1400, y: 100, width: 300, height: 200, top: 100, left: 1400, right: 1700, bottom: 300 });
+  const imgOffBelow = mkEl('img', { src: 'https://example.test/off-below.png' }, { x: 100, y: 1000, width: 500, height: 400, top: 1000, left: 100, right: 600, bottom: 1400 });
+  const imgDupVisible = mkEl('img', { src: 'https://example.test/dup.png' }, { x: 50, y: 500, width: 200, height: 150, top: 500, left: 50, right: 250, bottom: 650 });
+  const imgDupOffscreen = mkEl('img', { src: 'https://example.test/dup.png' }, { x: 1500, y: 100, width: 100, height: 100, top: 100, left: 1500, right: 1600, bottom: 200 });
+  const imgSmallVis = mkEl('img', { src: 'https://example.test/small.png' }, { x: 20, y: 20, width: 40, height: 40, top: 20, left: 20, right: 60, bottom: 60 });
+  const imgHeroVis = mkEl('img', { src: 'https://example.test/hero.png' }, { x: 100, y: 200, width: 600, height: 300, top: 200, left: 100, right: 700, bottom: 500 });
+  const imgSliverVis = mkEl('img', { src: 'https://example.test/sliver.png' }, { x: 1279.6, y: 799.6, width: 10, height: 10, top: 799.6, left: 1279.6, right: 1289.6, bottom: 809.6 });
+  const imgs = [imgOffRight, imgOffBelow, imgDupVisible, imgDupOffscreen, imgSmallVis, imgHeroVis, imgSliverVis];
+  html.childNodes.push(body); body.parentNode = html;
+  for (const img of imgs) { body.childNodes.push(img); img.parentNode = body; }
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body, ...imgs],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc; for (const n of [html, body, ...imgs]) n.ownerDocument = doc;
+  const win = {
+    document: doc,
+    MutationObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  const keyByUrl = new Map(snap.resources.map(r => [r.url, r.key]));
+  const view = obs.nearImages(800);
+  obs.dispose();
+
+  const nearByKey = new Map(view.near.map(item => [item[0], item]));
+  assert.equal(nearByKey.size, view.near.length, 'nearImages must deduplicate repeated resource keys');
+  assert.equal(nearByKey.get(keyByUrl.get('https://example.test/off-right.png'))?.[3], 0, 'off-screen right image has 0 visible area');
+  assert.equal(nearByKey.get(keyByUrl.get('https://example.test/off-below.png'))?.[3], 0, 'off-screen below-fold image has 0 visible area');
+  assert.equal(nearByKey.get(keyByUrl.get('https://example.test/dup.png'))?.[3], 30000, 'duplicate key keeps max visible area even when off-screen copy follows in DOM');
+  assert.equal(nearByKey.get(keyByUrl.get('https://example.test/hero.png'))?.[3], 180000, 'hero visible area matches viewport intersection');
+  assert.equal(nearByKey.get(keyByUrl.get('https://example.test/sliver.png'))?.[3], 1, 'sub-pixel viewport intersection rounds up to >= 1 so it stays ranked visible');
+
+  // Verify materializeWorld sends in-viewport images (largest visible area first) before off-screen near images and CSS images.
+  const makeEntry = (key, url) => ({
+    key, kind: 'image', url, state: 'ok', sent: false,
+    resource: { key, resource_id: key, mime_type: 'image/png', data_base64: 'AAAA'.repeat(10) },
+  });
+  const due = [
+    makeEntry(keyByUrl.get('https://example.test/off-right.png'), 'https://example.test/off-right.png'),
+    makeEntry(keyByUrl.get('https://example.test/off-below.png'), 'https://example.test/off-below.png'),
+    makeEntry(keyByUrl.get('https://example.test/dup.png'), 'https://example.test/dup.png'),
+    makeEntry(keyByUrl.get('https://example.test/small.png'), 'https://example.test/small.png'),
+    makeEntry(keyByUrl.get('https://example.test/hero.png'), 'https://example.test/hero.png'),
+    makeEntry(keyByUrl.get('https://example.test/sliver.png'), 'https://example.test/sliver.png'),
+    makeEntry('r99', 'https://example.test/css-bg.png'),
+  ];
+  const mirror = new Mirror2({ host: {} });
+  mirror.evaluate = async (_w, expr) => expr.includes('nearImages') ? view : [];
+  const stream = { issued: 1, movedAt: 0, loadedCount: 1, pageScroll: '[0,0]', scrollEpoch: 0, resources: new Map(due.map(e => [e.key, e])) };
+  // Budget fits exactly 2 images (80 base64 chars): must pick hero (180000) and dup (30000).
+  const firstPacket = await mirror.materializeWorld({ ref: 'm' }, due, 0, 80, stream);
+  assert.deepEqual(
+    firstPacket.map(r => r.key),
+    [keyByUrl.get('https://example.test/hero.png'), keyByUrl.get('https://example.test/dup.png')],
+    'tight first packet must deliver largest in-viewport images ahead of earlier off-screen DOM images',
+  );
+  // Full budget orders: visible desc (hero, dup, small, sliver), then off-screen near (off-right, off-below), then CSS-only (r99).
+  for (const e of due) { e.sent = false; e.offset = 0; }
+  stream.nearStamp = null;
+  const fullPacket = await mirror.materializeWorld({ ref: 'm' }, due, 0, 10000, stream);
+  assert.deepEqual(
+    fullPacket.map(r => r.key),
+    [
+      keyByUrl.get('https://example.test/hero.png'),
+      keyByUrl.get('https://example.test/dup.png'),
+      keyByUrl.get('https://example.test/small.png'),
+      keyByUrl.get('https://example.test/sliver.png'),
+      keyByUrl.get('https://example.test/off-right.png'),
+      keyByUrl.get('https://example.test/off-below.png'),
+      'r99',
+    ],
+    'resource order must rank visible area desc > off-screen near > non-near CSS images',
+  );
+
+  // Legacy 3-tuple nearImages mocks remain compatible and keep insertion order ahead of non-near CSS images.
+  const legacyDue = [makeEntry('r10', 'https://example.test/css.png'), makeEntry('r1', 'https://example.test/a.png'), makeEntry('r2', 'https://example.test/b.png')];
+  mirror.evaluate = async (_w, expr) => expr.includes('nearImages') ? { near: [['r1', 10, 10], ['r2', 400, 300]], all: ['r1', 'r2'] } : [];
+  const legacyOut = await mirror.materializeWorld({ ref: 'm' }, legacyDue, 0, 10000, { issued: 1, movedAt: 0, loadedCount: 1, pageScroll: '[0,0]', scrollEpoch: 0, resources: new Map(legacyDue.map(e => [e.key, e])) });
+  assert.deepEqual(legacyOut.map(r => r.key), ['r1', 'r2', 'r10'], '3-tuple nearImages mocks preserve insertion order ahead of CSS images');
+});

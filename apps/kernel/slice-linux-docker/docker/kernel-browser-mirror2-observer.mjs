@@ -2734,16 +2734,24 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Changes when the page loads something (an image may complete without a new entry).
     const loadedCount = () => { let complete = 0; for (const img of resourceImages()) if (img.complete) complete++; return timed.size + resourceEntries().length + complete; };
     // MP-10 wheel bytes: images (by element) near the viewport, with their CSS
-    // size; element images elsewhere wait until the view comes near them.
+    // size and visible viewport intersection area; element images elsewhere wait until the view comes near them.
     const nearImages = margin => {
-      const near = [], all = [];
+      const near = new Map(), all = [];
       for (const [id, key] of resOf) {
         const node = nodes.get(id); if (!node?.isConnected) continue;
         if (!cssKeys.has(key)) all.push(key);
         const r = node.getBoundingClientRect(), view = node.ownerDocument.defaultView ?? window;
-        if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin) near.push([key, Math.ceil(r.width), Math.ceil(r.height)]);
+        if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin) {
+          const w = Math.ceil(r.width), h = Math.ceil(r.height);
+          const vw = Math.max(0, Math.min(r.right, view.innerWidth || 0) - Math.max(r.left, 0));
+          const vh = Math.max(0, Math.min(r.bottom, view.innerHeight || 0) - Math.max(r.top, 0));
+          const area = vw > 0 && vh > 0 ? Math.max(1, Math.round(vw * vh)) : 0;
+          const prev = near.get(key);
+          if (!prev) near.set(key, [key, w, h, area]);
+          else { prev[1] = Math.max(prev[1], w); prev[2] = Math.max(prev[2], h); if (area > prev[3]) prev[3] = area; }
+        }
       }
-      return { near, all };
+      return { near: [...near.values()], all };
     };
     // Protocol 501: an external sprite file as the viewer may use it: its SVG shapes, paint servers and styles
     // rebuilt element by element (no scripts, foreign content, images, links or animation; url() only to

@@ -1358,8 +1358,17 @@ export class Mirror2 {
       stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}`;
       if (stamp === stream.nearStamp) return [];
       const view = await this.evaluate(world, `${world.ref}.nearImages(${NEAR_PX})`);
-      near = new Map(view.near.map(([key, width, height]) => [key, [width, height]])); const elements = new Set(view.all);
-      due = due.filter(entry => !elements.has(entry.key) || near.has(entry.key)).sort((a, b) => fontsFirst(a, b) || near.has(b.key) - near.has(a.key));
+      near = new Map();
+      for (const [key, width, height, area] of view.near) {
+        const visibleArea = typeof area === 'number' ? area : 1;
+        const prev = near.get(key);
+        if (!prev) near.set(key, [width, height, visibleArea]);
+        else { prev[0] = Math.max(prev[0], width); prev[1] = Math.max(prev[1], height); if (visibleArea > prev[2]) prev[2] = visibleArea; }
+      }
+      const elements = new Set(view.all);
+      const nearRank = key => { const info = near.get(key); return !info ? 0 : info[2] > 0 ? 2 : 1; };
+      const nearArea = key => near.get(key)?.[2] ?? 0;
+      due = due.filter(entry => !elements.has(entry.key) || near.has(entry.key)).sort((a, b) => fontsFirst(a, b) || (nearRank(b.key) - nearRank(a.key)) || (nearArea(b.key) - nearArea(a.key)));
       moving = Date.now() - stream.movedAt < SETTLE_MS;
     }
     if (!due.length) { if (stamp) stream.nearStamp = stamp; return []; }

@@ -4359,3 +4359,52 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: in-viewport images stream ahead of off-screen horizontal carousel images under tight packet budget', () => {
+  const paddedSvg = (label, color, padBytes) => {
+    const head = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect width="400" height="300" fill="${color}"/><text x="20" y="60" fill="#fff">${label}</text><!--`;
+    const tail = '--></svg>';
+    return head + 'x'.repeat(Math.max(0, padBytes - head.length - tail.length)) + tail;
+  };
+  // Each off-screen carousel image is ~100 KiB (~133 KiB base64), so 4 of them exceed the 256 KiB packet budget.
+  // Without viewport-area priority, the off-screen Row 1 carousel cards starve the visible Row 2 hero & card.
+  const files = {
+    '/img/off1.svg': { type: 'image/svg+xml', body: paddedSvg('OFF1', '#111', 100_000) },
+    '/img/off2.svg': { type: 'image/svg+xml', body: paddedSvg('OFF2', '#222', 100_000) },
+    '/img/off3.svg': { type: 'image/svg+xml', body: paddedSvg('OFF3', '#333', 100_000) },
+    '/img/off4.svg': { type: 'image/svg+xml', body: paddedSvg('OFF4', '#444', 100_000) },
+    '/img/vis-card.svg': { type: 'image/svg+xml', body: paddedSvg('VIS_CARD', '#08c', 40_000) },
+    '/img/vis-hero.svg': { type: 'image/svg+xml', body: paddedSvg('VIS_HERO', '#c40', 40_000) },
+  };
+  return mirrored(
+    `<style>
+      body { margin: 0; overflow-x: hidden; }
+      .off { position: absolute; top: 40px; width: 160px; height: 160px; }
+      #vis-card { position: absolute; left: 40px; top: 480px; width: 180px; height: 120px; }
+      #vis-hero { position: absolute; left: 40px; top: 80px; width: 640px; height: 320px; }
+    </style>
+    <img class="off" style="left:1350px" src="/img/off1.svg">
+    <img class="off" style="left:1520px" src="/img/off2.svg">
+    <img class="off" style="left:1690px" src="/img/off3.svg">
+    <img class="off" style="left:1860px" src="/img/off4.svg">
+    <img id="vis-card" src="/img/vis-card.svg">
+    <img id="vis-hero" src="/img/vis-hero.svg">`,
+    async ({ next }) => {
+      await settle(400);
+      const firstImageKeys = [];
+      for (let i = 0; i < 8 && firstImageKeys.length === 0; i++) {
+        const packet = await next(1000);
+        for (const r of packet.resources ?? []) {
+          if (r.mime_type === 'image/svg+xml' && r.data_base64) {
+            const text = Buffer.from(r.data_base64, 'base64').toString('utf8');
+            const m = text.match(/fill="#fff">([^<]+)</);
+            if (m) firstImageKeys.push(m[1]);
+          }
+        }
+      }
+      assert.equal(firstImageKeys[0], 'VIS_HERO', `largest visible hero must arrive first (got ${JSON.stringify(firstImageKeys)})`);
+      assert.equal(firstImageKeys[1], 'VIS_CARD', `second visible card must arrive before off-screen carousel images (got ${JSON.stringify(firstImageKeys)})`);
+    },
+    files,
+  );
+});
