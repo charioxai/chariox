@@ -42,7 +42,9 @@ impl OutboundBoundary {
     {
         let sent = self.write(writer, payload).await;
         if !sent {
-            self.connection.lock().await.outside_wait_requests.clear();
+            let mut connection = self.connection.lock().await;
+            connection.outside_wait_requests.clear();
+            connection.local_owner_cloud_bootstrap_requests.clear();
         }
         sent
     }
@@ -115,11 +117,27 @@ impl OutboundBoundary {
                     if let KernelOutgoingFrame::Event { event, .. } = &frame {
                         classify_event(event);
                     }
+                    let allow_cloud_bootstrap = match &frame {
+                        KernelOutgoingFrame::Response { request_id, .. } => self
+                            .connection
+                            .lock()
+                            .await
+                            .local_owner_cloud_bootstrap_requests
+                            .remove(request_id),
+                        _ => false,
+                    };
                     let value = match serde_json::to_value(&frame) {
                         Ok(v) => v,
                         Err(_) => return false,
                     };
-                    let payload = match project_payload(value) {
+                    let projected = if allow_cloud_bootstrap
+                        && is_local_owner_cloud_bootstrap_response(&value)
+                    {
+                        Ok(value)
+                    } else {
+                        project_payload(value)
+                    };
+                    let payload = match projected {
                         Ok(value) => {
                             match crate::transport::kernel_protocol::serialize_frame_value(value) {
                                 Ok(s) => s,
@@ -214,6 +232,23 @@ impl OutboundBoundary {
         *error = None;
         true
     }
+}
+
+fn is_local_owner_cloud_bootstrap_response(frame: &Value) -> bool {
+    let Some(response) = frame.get("response").and_then(Value::as_object) else {
+        return false;
+    };
+    response.len() == 1
+        && matches!(
+            response.keys().next().map(String::as_str),
+            Some(
+                "CloudRelayStatus"
+                    | "RelayStatus"
+                    | "CloudRelayLoginStarted"
+                    | "CloudRelayLoginPolled"
+                    | "CloudRelayConnected"
+            )
+        )
 }
 
 fn withheld_error() -> KernelTransportError {

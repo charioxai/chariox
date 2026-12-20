@@ -672,19 +672,32 @@ pub(super) async fn admit_frame(
         (grant, verdict)
     };
     // A same-machine owner/root diagnostic shell may read local GetDaemonHealth without
-    // requesting a grant, while unapproved provider agents, sandboxes, kernel-launched
-    // children, revoked holders, remote kernels, and all other requests stay refused.
-    if matches!(
-        (&verdict, frame),
+    // requesting a grant, and on an unlinked kernel (no configured relay / Cloud owner yet)
+    // may also complete initial local Cloud enrollment without blocking on an ownerless
+    // access request. Unapproved provider agents, sandboxes, kernel-launched children,
+    // revoked holders, remote kernels, and all other requests stay refused.
+    let local_owner_caller_prefix = match (&verdict, frame) {
         (
             Err(Refusal::NotCovered),
             KernelIncomingFrame::Request {
                 request: crate::local::LocalDaemonRequest::GetDaemonHealth(_),
                 kernel: None,
                 ..
-            }
-        )
-    ) {
+            },
+        ) => Some("local-owner-health"),
+        (
+            Err(Refusal::NotCovered),
+            KernelIncomingFrame::Request {
+                request,
+                kernel: None,
+                ..
+            },
+        ) if router.allows_local_owner_unlinked_cloud_request(request) => {
+            Some("local-owner-cloud-bootstrap")
+        }
+        _ => None,
+    };
+    if let Some(caller_prefix) = local_owner_caller_prefix {
         match runtime_state.is_local_owner_diagnostic_peer(peer) {
             Ok(true) => {
                 let mut caller = router
@@ -693,7 +706,7 @@ pub(super) async fn admit_frame(
                         KernelConnectionClass::Unauthenticated,
                     )
                     .await;
-                caller.caller_id = format!("local-owner-health:{}", peer.pid);
+                caller.caller_id = format!("{caller_prefix}:{}", peer.pid);
                 caller.user_id = None;
                 return Ok(caller);
             }
@@ -2427,6 +2440,448 @@ mod tests {
             .await
             .expect("server task should exit promptly after close")
             .unwrap();
+    }
+
+    #[test]
+    fn row_1475_unlinked_local_owner_shell_can_start_poll_and_connect_cloud_login_without_grant() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        crate::test_support::isolated_env_test!();
+        let _guard = crate::env_lock::lock();
+        let temp = crate::test_temp_dir::TestTempDir::new("row-1475-unlinked-cloud");
+        std::env::set_var("CHARIOX_HOME", temp.path());
+
+        let mut config = crate::DaemonConfig::for_tests();
+        config.daemon_id = "kernel-unlinked-1475".into();
+        config.host_machine_id = "machine-unlinked-1475".into();
+        config.user_config.state.path = Some(
+            temp.path()
+                .join("kernel-unlinked-1475")
+                .join("state.db")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let key_thumbprint =
+            crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let claims = {
+            use base64::Engine;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::json!({
+                    "public_key_thumbprint": key_thumbprint,
+                    "exp": 4102444800_u64
+                })
+                .to_string(),
+            )
+        };
+        let profile_json = serde_json::json!({
+            "email": "owner@example.test",
+            "accountId": "account-1475",
+            "userId": "owner-1475",
+            "accountSlug": "owner-1475",
+            "realmId": "realm-1475",
+            "relayUrl": "wss://relay.example.test",
+            "issuerId": "issuer-1475",
+            "kernelId": "kernel-unlinked-1475",
+            "machineId": "machine-unlinked-1475",
+            "publicKeyThumbprint": key_thumbprint,
+        });
+        let mock_cloud_url = api_url.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                let mut content_len = 0usize;
+                let mut header = String::new();
+                while reader.read_line(&mut header).is_ok() {
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = header.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    header.clear();
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let payload = match path {
+                    "/auth/device/start" => serde_json::json!({
+                        "deviceCode": "device-1475",
+                        "userCode": "LINK-1475",
+                        "verificationUrl": format!("{mock_cloud_url}/activate?user_code=LINK-1475"),
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                        "intervalSeconds": 1
+                    }),
+                    "/auth/device/poll" => serde_json::json!({
+                        "status": "approved",
+                        "kernelCredential": "synthetic-kernel-grant-1475",
+                        "profile": profile_json
+                    }),
+                    "/relay/token" => serde_json::json!({
+                        "token": format!("header.{claims}.signature"),
+                        "expiresAt": "2099-01-01T00:00:00Z"
+                    }),
+                    other => panic!("unexpected mock cloud path: {other}"),
+                };
+                let body = payload.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = DaemonApp::bootstrap(config).unwrap();
+                let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+                    Arc::new(Mutex::new(app)),
+                    crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+                ));
+                let runtime =
+                    Arc::new(KernelTransportRuntime::new(router.transport_health_store()));
+                let admission = InboundRequestAdmission::new(CONNECTION_INBOUND_REQUEST_LIMIT);
+                let (client, server_sock) = tokio::net::UnixStream::pair().unwrap();
+                let server_task =
+                    tokio::spawn(serve_connection(runtime, router, admission, server_sock));
+
+                let (mut socket, _) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client_async("ws://localhost/", client),
+                )
+                .await
+                .expect("handshake should not hang")
+                .expect("same-namespace same-UID peer should complete websocket handshake");
+
+                // Unlinked status checks work without a grant.
+                for (id, request) in [
+                    ("req-cloud-status", serde_json::json!({ "CloudRelayStatus": null })),
+                    ("req-relay-status", serde_json::json!({ "RelayStatus": null })),
+                ] {
+                    socket
+                        .send(Message::Text(
+                            serde_json::json!({ "type": "request", "request_id": id, "request": request })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    let reply = read_json_response(&mut socket).await;
+                    assert!(
+                        reply["error"].is_null(),
+                        "{id} should succeed on unlinked kernel without grant, got: {reply}"
+                    );
+                }
+
+                // LogoutCloudRelay, ListSessions, and remote StartCloudRelayLogin stay refused even while unlinked.
+                for (id, frame) in [
+                    (
+                        "req-unlinked-logout",
+                        serde_json::json!({ "type": "request", "request_id": "req-unlinked-logout", "request": { "LogoutCloudRelay": {} } }),
+                    ),
+                    (
+                        "req-unlinked-sessions",
+                        serde_json::json!({ "type": "request", "request_id": "req-unlinked-sessions", "request": { "ListSessions": null } }),
+                    ),
+                    (
+                        "req-remote-cloud-login",
+                        serde_json::json!({ "type": "request", "request_id": "req-remote-cloud-login", "kernel": "other-kernel", "request": { "StartCloudRelayLogin": { "api_url": api_url } } }),
+                    ),
+                ] {
+                    socket
+                        .send(Message::Text(frame.to_string().into()))
+                        .await
+                        .unwrap();
+                    let reply = read_json_response(&mut socket).await;
+                    assert_eq!(
+                        reply["error"]["code"], "kernel_access_not_covered",
+                        "{id} must stay refused without grant, got: {reply}"
+                    );
+                }
+
+                // Step 1: StartCloudRelayLogin succeeds on unlinked kernel.
+                socket
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "type": "request",
+                            "request_id": "req-start-login",
+                            "request": { "StartCloudRelayLogin": { "api_url": api_url } }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                let start_reply = read_json_response(&mut socket).await;
+                assert!(
+                    start_reply["error"].is_null(),
+                    "StartCloudRelayLogin should succeed on unlinked kernel, got: {start_reply}"
+                );
+                assert_eq!(
+                    start_reply["response"]["CloudRelayLoginStarted"]["login"]["device_code"],
+                    "device-1475"
+                );
+
+                // Step 2: PollCloudRelayLogin approves & persists the Cloud profile.
+                socket
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "type": "request",
+                            "request_id": "req-poll-login",
+                            "request": {
+                                "PollCloudRelayLogin": {
+                                    "api_url": api_url,
+                                    "device_code": "device-1475"
+                                }
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                let poll_reply = read_json_response(&mut socket).await;
+                assert!(
+                    poll_reply["error"].is_null(),
+                    "PollCloudRelayLogin should succeed on unlinked kernel, got: {poll_reply}"
+                );
+                assert_eq!(
+                    poll_reply["response"]["CloudRelayLoginPolled"]["result"]["status"],
+                    "approved"
+                );
+
+                // Step 3: ConnectCloudRelay finishes bringing the newly linked kernel online.
+                socket
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "type": "request",
+                            "request_id": "req-connect-cloud",
+                            "request": { "ConnectCloudRelay": null }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                let connect_reply = read_json_response(&mut socket).await;
+                assert!(
+                    connect_reply["error"].is_null(),
+                    "ConnectCloudRelay should finish initial bootstrap, got: {connect_reply}"
+                );
+
+                // Once linked & connected, the unlinked bootstrap window closes immediately.
+                for (id, request) in [
+                    (
+                        "req-post-link-start",
+                        serde_json::json!({ "StartCloudRelayLogin": { "api_url": api_url } }),
+                    ),
+                    (
+                        "req-post-link-poll",
+                        serde_json::json!({ "PollCloudRelayLogin": { "api_url": api_url, "device_code": "device-1475" } }),
+                    ),
+                    (
+                        "req-post-link-connect",
+                        serde_json::json!({ "ConnectCloudRelay": null }),
+                    ),
+                    (
+                        "req-post-link-status",
+                        serde_json::json!({ "CloudRelayStatus": null }),
+                    ),
+                ] {
+                    socket
+                        .send(Message::Text(
+                            serde_json::json!({ "type": "request", "request_id": id, "request": request })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    let reply = read_json_response(&mut socket).await;
+                    assert_eq!(
+                        reply["error"]["code"], "kernel_access_not_covered",
+                        "{id} must be refused once kernel is linked, got: {reply}"
+                    );
+                }
+
+                let _ = socket.close(None).await;
+                tokio::time::timeout(Duration::from_secs(5), server_task)
+                    .await
+                    .expect("server task should exit promptly after close")
+                    .unwrap();
+            });
+
+        let _ = server.join();
+    }
+
+    #[test]
+    fn row_1475_provider_harness_cannot_use_unlinked_cloud_bootstrap() {
+        crate::test_support::isolated_env_test!();
+        let current_exe = std::env::current_exe().unwrap();
+        std::env::set_var("CHARIOX_CODEX_BIN", &current_exe);
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (runtime, router, admission) = test_transport_parts();
+                let (client, server) = tokio::net::UnixStream::pair().unwrap();
+                let server_task =
+                    tokio::spawn(serve_connection(runtime, router, admission, server));
+
+                let (mut socket, _) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client_async("ws://localhost/", client),
+                )
+                .await
+                .expect("handshake should not hang")
+                .expect("same-namespace same-UID peer should complete websocket handshake");
+
+                for (id, request) in [
+                    (
+                        "req-agent-start-cloud",
+                        serde_json::json!({ "StartCloudRelayLogin": { "api_url": "https://cloud.example.test" } }),
+                    ),
+                    (
+                        "req-agent-cloud-status",
+                        serde_json::json!({ "CloudRelayStatus": null }),
+                    ),
+                ] {
+                    socket
+                        .send(Message::Text(
+                            serde_json::json!({ "type": "request", "request_id": id, "request": request })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    let reply = read_json_response(&mut socket).await;
+                    assert_eq!(
+                        reply["error"]["code"], "kernel_access_not_covered",
+                        "unapproved provider harness must stay refused for {id}: {reply}"
+                    );
+                }
+
+                let _ = socket.close(None).await;
+                tokio::time::timeout(Duration::from_secs(5), server_task)
+                    .await
+                    .expect("server task should exit promptly after close")
+                    .unwrap();
+            });
+    }
+
+    #[test]
+    fn row_1475_private_relay_and_separate_pid_namespace_refuse_cloud_bootstrap() {
+        crate::test_support::isolated_env_test!();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                // Case 1: kernel already configured with a private self-hosted relay.
+                let mut private_config = crate::DaemonConfig::for_tests();
+                private_config.relay_url = Some("wss://private-relay.example.test".into());
+                private_config.relay_token = Some("synthetic-private-token".into());
+                let app = DaemonApp::bootstrap(private_config).unwrap();
+                let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+                    Arc::new(Mutex::new(app)),
+                    crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+                ));
+                let runtime =
+                    Arc::new(KernelTransportRuntime::new(router.transport_health_store()));
+                let admission = InboundRequestAdmission::new(CONNECTION_INBOUND_REQUEST_LIMIT);
+                let (client, server) = tokio::net::UnixStream::pair().unwrap();
+                let server_task =
+                    tokio::spawn(serve_connection(runtime, router, admission, server));
+
+                let (mut socket, _) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client_async("ws://localhost/", client),
+                )
+                .await
+                .expect("handshake should not hang")
+                .expect("handshake should succeed");
+                socket
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "type": "request",
+                            "request_id": "req-private-start-cloud",
+                            "request": { "StartCloudRelayLogin": { "api_url": "https://cloud.example.test" } }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                let reply = read_json_response(&mut socket).await;
+                assert_eq!(
+                    reply["error"]["code"], "kernel_access_not_covered",
+                    "private-relay kernel must refuse unlinked cloud bootstrap: {reply}"
+                );
+                let _ = socket.close(None).await;
+                tokio::time::timeout(Duration::from_secs(5), server_task)
+                    .await
+                    .expect("server task should exit promptly after close")
+                    .unwrap();
+
+                // Case 2: separate PID namespace (provider sandbox) must stay refused with local_only.
+                let (runtime, router, admission) = test_transport_parts();
+                let (client, server) = tokio::net::UnixStream::pair().unwrap();
+                let server_task = tokio::spawn(serve_connection_with_peer(
+                    runtime,
+                    router,
+                    admission,
+                    server,
+                    Err(PeerIdentityError::SeparatePidNamespace),
+                ));
+                let (mut socket, _) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client_async("ws://localhost/", client),
+                )
+                .await
+                .expect("handshake should not hang")
+                .expect("handshake should succeed");
+                socket
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "type": "request",
+                            "request_id": "req-sep-ns-cloud-login",
+                            "request": { "StartCloudRelayLogin": { "api_url": "https://cloud.example.test" } }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                let reply = read_json_response(&mut socket).await;
+                assert_eq!(
+                    reply["error"]["code"], "kernel_access_local_only",
+                    "separate PID namespace must stay refused for StartCloudRelayLogin: {reply}"
+                );
+                let _ = socket.close(None).await;
+                tokio::time::timeout(Duration::from_secs(5), server_task)
+                    .await
+                    .expect("server task should exit promptly after close")
+                    .unwrap();
+            });
     }
 }
 

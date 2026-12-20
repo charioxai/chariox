@@ -58,6 +58,36 @@ impl CommandRouter {
         self.config_projection.snapshot().local_socket_path
     }
 
+    /// Row 1475: true when this kernel is not yet linked to Cloud (and has no configured relay
+    /// owner), so a verified same-machine owner shell over `ws+unix://` can complete initial
+    /// Cloud enrollment without blocking on `chariox access request` for a non-existent owner.
+    ///
+    /// Once `ConnectCloudRelay` establishes a relay token (or if a private relay is already
+    /// configured), this bootstrap window closes immediately.
+    pub(crate) fn allows_local_owner_unlinked_cloud_request(
+        &self,
+        request: &LocalDaemonRequest,
+    ) -> bool {
+        let config = self.config_projection.snapshot();
+        if config.relay_url.is_some() && config.relay_token.is_some() {
+            return false;
+        }
+        let active_cloud = crate::runtime::cloud_relay_control::active_cloud_profile(&config);
+        match request {
+            LocalDaemonRequest::StartCloudRelayLogin(_)
+            | LocalDaemonRequest::PollCloudRelayLogin(_) => active_cloud.is_none(),
+            // Immediately after PollCloudRelayLogin approves enrollment, the profile is persisted
+            // with `token_expires_at_ms == None` and no relay token yet. Keep ConnectCloudRelay
+            // (and read-only status checks) open until that first relay token connects the kernel.
+            LocalDaemonRequest::ConnectCloudRelay(_)
+            | LocalDaemonRequest::CloudRelayStatus(_)
+            | LocalDaemonRequest::RelayStatus(_) => {
+                active_cloud.is_none_or(|profile| profile.token_expires_at_ms.is_none())
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn session_id_for_attachment_access(&self, id: &str) -> Option<String> {
         self.session_projection.session_id_for_attachment(id)
     }
