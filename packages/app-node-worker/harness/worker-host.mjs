@@ -1895,7 +1895,9 @@ const agents = Object.freeze({
     if (opts?.kind !== undefined && opts?.kind !== null) payload.kind = String(opts.kind);
     if (opts?.roomId !== undefined && opts?.roomId !== null) payload.roomId = String(opts.roomId);
     const res = await brokerCall('agents.prompt', payload);
-    return { ok: Boolean(res?.ok), promptId: String(res?.promptId ?? '') };
+    const answer = { ok: Boolean(res?.ok), promptId: String(res?.promptId ?? '') };
+    // Held for the person's first-use answer: nothing was sent yet, and the App must not say it was.
+    return res?.awaiting === 'person' ? { ...answer, awaiting: 'person' } : answer;
   },
 });
 
