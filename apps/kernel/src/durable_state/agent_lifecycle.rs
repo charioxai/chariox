@@ -520,6 +520,7 @@ impl DurableKernelStateStore {
             transition_log::log_step(step, &outcome);
         }
         self.agent_lifecycle_committed.notify_one();
+        self.wake_scheduler_notify.notify_one();
         Ok(outcome)
     }
 
