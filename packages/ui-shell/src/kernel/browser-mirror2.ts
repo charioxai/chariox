@@ -1732,7 +1732,7 @@ export class BrowserMirror2Renderer {
             let excluded = false
             for (let cur: Element | null = el, depth = 0; cur && cur !== html && depth < 64; cur = cur.parentElement, depth++) {
               const st = view.getComputedStyle(cur)
-              if (st.overflowAnchor === 'none' || st.position === 'fixed' || st.position === 'sticky' || (cur === el && st.position === 'absolute')) { excluded = true; break }
+              if (st.overflowAnchor === 'none' || st.position === 'fixed' || st.position === 'sticky' || st.position === 'absolute') { excluded = true; break }
             }
             if (excluded) continue
             const rect = el.getBoundingClientRect()
@@ -3200,7 +3200,7 @@ export class BrowserMirror2Renderer {
       if (packet.reset) { this.resetSerial++; this.gutterStale = true; this.gutterSheetsStale = true; this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
       mark('apply_build')
       const hasLayoutOps = !packet.reset && (complete.length > 0 || (packet.ops ?? []).some(op => op.op === 'children' || op.op === 'attr' || op.op === 'css' || op.op === 'adopted' || op.op === 'size' || op.op === 'text'))
-      const scrollAnchors = hasLayoutOps && !this.navigation.holding && this.targetScrolling(this.doc) ? this.pickScrollAnchors(this.doc) : []
+      const scrollAnchors = hasLayoutOps && !this.navigation.holding ? this.pickScrollAnchors(this.doc) : []
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       for (const resource of complete) for (const entry of this.styled.values()) if (entry.keys.includes(resource.key)) { this.restyle(entry); this.gutterStale = true; this.gutterSheetsStale = true }
@@ -3236,31 +3236,32 @@ export class BrowserMirror2Renderer {
         this.applyDeferredScrolls(force)
         const view = this.frame.contentWindow!, position = rootScroll ?? packet.scroll, prevRoot = this.applied.get(this.doc)
         const kernelRootChanged = !prevKernelRoot || prevKernelRoot[0] !== packet.scroll[0] || prevKernelRoot[1] !== packet.scroll[1]
+        const applyScrollAnchor = (syncKernel: boolean): boolean => {
+          if (!scrollAnchors.length) return false
+          const chosen = scrollAnchors.find(a => a.el.isConnected && a.el.getBoundingClientRect().height > 0)
+          const dy = chosen ? chosen.el.getBoundingClientRect().top - chosen.top : 0
+          if (Math.abs(dy) < 1) return false
+          const beforeY = view.scrollY
+          scrollInstantly(view, view.scrollX, Math.max(0, beforeY + dy))
+          const actualDy = view.scrollY - beforeY
+          if (Math.abs(actualDy) < 0.5) return false
+          this.wheel.shift(this.doc!, 0, actualDy)
+          this.applied.set(this.doc!, [view.scrollX, view.scrollY])
+          if (syncKernel && (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1)) {
+            anchoredRoot = [view.scrollX, view.scrollY]
+          }
+          return true
+        }
         if (force || !this.targetScrolling(this.doc)) {
           this.deferredRoot = null
-          if (force || rootScroll || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
+          if (!force && !rootScroll && !kernelRootChanged && applyScrollAnchor(false)) {
+            // Keep at-rest viewport content anchored in the same frame as an above-the-fold layout delta
+            // while Blink's deferred scroll reconciliation confirms the new offset on the next packet.
+          } else if (force || rootScroll || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
             scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY])
           }
         } else {
-          let anchored = false
-          if (scrollAnchors.length) {
-            const chosen = scrollAnchors.find(a => a.el.isConnected && a.el.getBoundingClientRect().height > 0)
-            const dy = chosen ? chosen.el.getBoundingClientRect().top - chosen.top : 0
-            if (Math.abs(dy) >= 1) {
-              const beforeY = view.scrollY
-              scrollInstantly(view, view.scrollX, Math.max(0, beforeY + dy))
-              const actualDy = view.scrollY - beforeY
-              if (Math.abs(actualDy) >= 0.5) {
-                anchored = true
-                this.wheel.shift(this.doc, 0, actualDy)
-                this.applied.set(this.doc, [view.scrollX, view.scrollY])
-                if (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1) {
-                  anchoredRoot = [view.scrollX, view.scrollY]
-                }
-              }
-            }
-          }
-          if (anchored) this.deferredRoot = null
+          if (applyScrollAnchor(true)) this.deferredRoot = null
           else if (kernelRootChanged && !this.targetScrollPending(this.doc)) {
             this.deferredRoot = [position[0]!, position[1]!]
           }

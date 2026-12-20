@@ -104,8 +104,18 @@ test('MP-08/MP-10/MP-11: viewer anchors above-the-fold ad expand/collapse while 
     await r.apply({ ...base('d3', [150, 0]), base_sequence: 1, sequence: 2, reset: false, ops: [{ op: 'attr', id: 'n8', name: 'style', value: 'height:250px' }] })
     const atTopAfter = { x: Math.round(win3.scrollX), y: Math.round(win3.scrollY) }
 
+    // 4. At-rest (not actively scrolling): above-the-fold expansion with unchanged kernel scroll anchors in the same frame without echoing scroll_to.
+    await r.apply({ ...base('d4', [0, 1200]), base_sequence: null, sequence: 1, reset: true, snapshot_complete: true, root: 'n1', page_wheel: false, nodes: mkNodes() })
+    await waitPainted()
+    const win4 = r.frame.contentWindow, doc4 = r.frame.contentDocument
+    const restBeforeTop = Math.round(doc4.getElementById('p14').getBoundingClientRect().top)
+    const sentBeforeRest = sent.length
+    await r.apply({ ...base('d4', [0, 1200]), base_sequence: 1, sequence: 2, reset: false, ops: [{ op: 'attr', id: 'n8', name: 'style', value: 'height:250px' }] })
+    await wait(10)
+    const restAfter = { y: Math.round(win4.scrollY), top: Math.round(doc4.getElementById('p14').getBoundingClientRect().top), beforeTop: restBeforeTop, extraInputs: sent.length - sentBeforeRest }
+
     r.close()
-    return { beforeTop, afterExpand, afterCollapse, afterAcc, optAfter, atTopAfter }
+    return { beforeTop, afterExpand, afterCollapse, afterAcc, optAfter, atTopAfter, restAfter }
   })
 
   assert.equal(out.afterExpand.y, 1570, 'viewer anchors scrollY by +250px during cooldown')
@@ -119,4 +129,7 @@ test('MP-08/MP-10/MP-11: viewer anchors above-the-fold ad expand/collapse while 
   assert.equal(out.optAfter.y, 1320, 'html overflow-anchor: none opt-out does not anchor')
   assert.equal(out.optAfter.top, out.optAfter.beforeTop + 250, 'opt-out lets content shift like native Chrome')
   assert.equal(out.atTopAfter.y, 0, 'scrollY === 0 with scrollX > 0 does not vertically anchor')
+  assert.equal(out.restAfter.y, 1450, 'at-rest above-the-fold expansion anchors scrollY in the same frame')
+  assert.equal(out.restAfter.top, out.restAfter.beforeTop, 'at-rest visible paragraph stays stationary before Blink scroll reconcile arrives')
+  assert.equal(out.restAfter.extraInputs, 0, 'at-rest anchoring does not echo scroll_to back to kernel')
 })

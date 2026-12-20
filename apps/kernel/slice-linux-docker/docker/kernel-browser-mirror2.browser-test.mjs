@@ -4415,7 +4415,7 @@ test('MP-08/MP-10/MP-11: decoded images emit chariox-intrinsic, pending/broken o
   );
 });
 
-test('MP-08/MP-10/MP-11: above-the-fold layout mutation while scrolled carries anchored scroll in the same delta packet', () => mirrored(
+test('MP-08/MP-10/MP-11: above-the-fold layout mutation while scrolled reconciles Blink anchored scroll promptly without forcing sync layout on the urgent echo', () => mirrored(
   `<style>*{margin:0}#ad{height:0;overflow:hidden}.p{height:100px}</style><div class="p">Top</div><div id="ad"></div>${Array.from({ length: 30 }, (_, i) => `<div id="p${i}" class="p">P${i}</div>`).join('')}`,
   async ({ next, evaluate }) => {
     await next();
@@ -4432,7 +4432,12 @@ test('MP-08/MP-10/MP-11: above-the-fold layout mutation while scrolled carries a
       adPacket = await next(500);
     }
     assert.ok((adPacket.ops ?? []).some(op => op.op === 'attr' && op.name === 'style'), 'ad expansion style op received');
-    assert.equal(adPacket.scroll?.[1], 1450, 'anchored scrollY must travel in the same packet as the above-the-fold DOM expansion');
+    let scrollY = adPacket.scroll?.[1];
+    for (let i = 0; i < 4 && scrollY !== 1450; i++) {
+      const p = await next(500);
+      if (p.scroll) scrollY = p.scroll[1];
+    }
+    assert.equal(scrollY, 1450, 'Blink anchored scrollY must reconcile promptly after above-the-fold DOM expansion');
   },
   {},
 ));
