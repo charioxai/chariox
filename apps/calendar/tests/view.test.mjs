@@ -116,9 +116,19 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
       await swipe(120);
       await click('.date:not(.outside)');
       await page.locator('#grid.day').waitFor();
-      await swipe(-120);
+      const expectDay = (label) =>
+        page.getByRole('heading', { name: label, exact: true, level: 1 }).waitFor();
+      await expectDay('Tuesday, Jan 1');
       await swipe(120);
+      await expectDay('Monday, Dec 31');
+      await click('#previous');
+      await expectDay('Sunday, Dec 30');
+      await swipe(-120);
+      await expectDay('Monday, Dec 31');
+      await click('#next');
+      await expectDay('Tuesday, Jan 1');
       await click('#today');
+      await expectDay('Wednesday, Jan 2');
       await click('#add');
       await click('#save');
       assert.ok(await page.locator('#title:invalid').isVisible());
@@ -152,6 +162,10 @@ test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) 
       assert.equal(await page.locator('#grid .slot').count(), 168);
       assert.equal(await page.locator('#grid .event').count(), 1);
       await capture('week');
+      await click('#next');
+      await page.locator('#grid .date[aria-pressed=true][aria-label="Wednesday, Jan 9"]').waitFor();
+      await click('#previous');
+      await page.locator('#grid .date[aria-pressed=true][aria-label="Wednesday, Jan 2"]').waitFor();
       await click('#grid .slots:nth-child(2) .slot:nth-child(9)');
       assert.equal(await page.inputValue('#start'), '2029-12-31T08:00');
       await click('#cancel');

@@ -44,7 +44,7 @@ function openDate(date, view = mode) {
 }
 function move(step) {
   if (mode === 'year') return openDate(new Date(selected.getFullYear() + step, selected.getMonth(), 1));
-  if (mode !== 'month') return openDate(plus(selected, step * { day: 7, week: 7, list: 31 }[mode]));
+  if (mode !== 'month') return openDate(plus(selected, step * { day: 1, week: 7, list: 31 }[mode]));
   const last = new Date(selected.getFullYear(), selected.getMonth() + step + 1, 0);
   last.setDate(Math.min(selected.getDate(), last.getDate()));
   openDate(last);
