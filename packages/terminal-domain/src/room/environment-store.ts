@@ -25,7 +25,7 @@ import {
   type RoomEnvironmentMode,
   type RoomEnvironmentSnapshot,
   type RoomEnvironmentTab,
-} from "../requests/room-environment-requests.js"
+} from "@chariox/kernel-transport/room-environment-requests"
 
 export const roomEnvironmentReplayRefreshIntervalMs = 5_000
 

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // early and mounted clients share the same relay identity and local carrier.
-import type { RelayAccess } from "@chariox/terminal-domain"
+import type { LocalLeaseIssuer } from "./local-lease.js"
 import { BrowserKernelLocalDirect } from "./browser-kernel-local-direct.js"
 import { BrowserRoomDisplayClient } from "./browser-room-display-client.js"
 import { loadBrowserRelayIdentity, loadTargetBrowserRelayIdentity, replaceRevokedBrowserRelayIdentity, type BrowserRelayKeyStore } from "./browser-relay-identity.js"
 
 export function createPageKernelTransports(
-  relayAccess: Pick<RelayAccess, "localLease">,
+  relayAccess: LocalLeaseIssuer,
   store: BrowserRelayKeyStore | null,
   environment: Partial<ConstructorParameters<typeof BrowserKernelLocalDirect>[0]> = {},
 ) {

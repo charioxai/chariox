@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { clearKernelTargetAway, isKernelTargetAway, markKernelTargetAway } from "../failure/kernel-target-away.js"
+import { clearKernelTargetAway, isKernelTargetAway, markKernelTargetAway } from "@chariox/kernel-transport/kernel-target-away"
 import { startNavigator } from "../navigator/navigator.js"
 import { entry, FakeDirectory, FakeLink, kernelId, virtualClock } from "../navigator/test-support.js"
 import { startRoomSession } from "./room-session.js"

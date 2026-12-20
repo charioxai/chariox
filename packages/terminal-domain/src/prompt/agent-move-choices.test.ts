@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { webMinimumKernelProtocol } from "../platform/kernel-protocol-minimum.js"
+import { webMinimumKernelProtocol } from "@chariox/kernel-transport/kernel-protocol-minimum"
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { KernelItem, KernelsState } from "../navigator/kernels-store.js"

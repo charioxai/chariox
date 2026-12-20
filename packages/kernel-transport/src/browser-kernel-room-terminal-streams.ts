@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import type { RoomTerminalTarget } from "@chariox/kernel-client/room-terminal"
 import type { RoomTerminalSummary } from "@chariox/kernel-client/room-terminal-types"
-import type { RoomTerminalFollow, RoomTerminalPush, RoomTerminalStreamHandlers } from "@chariox/terminal-domain"
+import type { RoomTerminalFollow, RoomTerminalPush, RoomTerminalStreamHandlers } from "./room-terminal-stream.js"
 import { createRelayKeypair, decryptRelayEvent, type DecryptableRelayPayload, type RelayKeypair } from "./relay-crypto.js"
 import type { BrowserKernelRequestCorrelation } from "./browser-kernel-request-correlation.js"
 import type { RelayEventFrame, RelayTarget } from "./browser-kernel-transport.js"

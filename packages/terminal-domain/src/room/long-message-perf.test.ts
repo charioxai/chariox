@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { fullReplyPending, longMessages, unfinishedLatestMessages } from "./long-message.js"
-import type { SessionHistoryOutlineTurn } from "./history-requests.js"
+import type { SessionHistoryOutlineTurn } from "@chariox/kernel-transport/session-history-requests"
 import type { RoomTranscript } from "./room-session.js"
 
 function emptyTranscript(turns: readonly SessionHistoryOutlineTurn[], blobs: RoomTranscript["blobs"] = {}): RoomTranscript {

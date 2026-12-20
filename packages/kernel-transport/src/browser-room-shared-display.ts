@@ -2,7 +2,7 @@
 // Room presentation on the shared producer/ACK/resumption path.
 // Pointer, keyboard and takeover stay in the existing Room action ledger.
 import {roomDisplayTiming} from "./browser-room-display-timing.js"
-import type {RoomSharedDisplayBinding} from "@chariox/terminal-domain"
+import type { RoomSharedDisplayBinding } from "./room-display-types.js"
 import type {UserAppKernelClient} from "./app-client.js"
 import type {BrowserRoomDisplaySessionOptions, BrowserRoomDisplaySession} from "./browser-room-display-client.js"
 type Hint={subscription_id:string;generation:number;targetKey:string;desktop:boolean;device_scale_factor:number;expiresAt:number}

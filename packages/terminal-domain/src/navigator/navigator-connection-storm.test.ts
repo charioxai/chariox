@@ -6,7 +6,7 @@ import test from "node:test"
 
 import { connectivityLabel, kernelConnectivity } from "./kernels-store.js"
 import type { KernelId } from "../platform/kernel-link.js"
-import { withRetryJitter } from "../platform/retry-delays.js"
+import { withRetryJitter } from "@chariox/kernel-transport/retry-delays"
 import { startNavigator } from "./navigator.js"
 import { entry, FakeDirectory, FakeLink, virtualClock } from "./test-support.js"
 import { stagingLike } from "./storm-fixture.js"

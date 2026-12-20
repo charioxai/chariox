@@ -6,7 +6,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { kernelAvailability, shownKernelIds } from "./kernels-store.js"
 import { offlineMachines } from "./machines-store.js"
-import { KernelNeedsUpdate, requireWebKernelProtocol, webMinimumKernelProtocol } from "../platform/kernel-protocol-minimum.js"
+import { KernelNeedsUpdate, requireWebKernelProtocol, webMinimumKernelProtocol } from "@chariox/kernel-transport/kernel-protocol-minimum"
 import { startNavigator } from "./navigator.js"
 import { entry, FakeDirectory, FakeLink, kernelId, manualTimers, settle } from "./test-support.js"
 

@@ -2,7 +2,7 @@
 // One kernel's Project Environment as one window shows it: the last record the kernel answered, the setup operation being watched, and every change as a Save against the revision the kernel last reported.
 import { refusedByKernel, type KernelLink, type KernelRequest } from "../platform/kernel-link.js"
 import { createStore } from "../store.js"
-import { listCredentialsRequest } from "../requests/extension-requests.js"
+import { listCredentialsRequest } from "@chariox/kernel-transport/extension-requests"
 import { vaultEntries, type VaultEntry } from "../vault/entries.js"
 import type { RememberedEnvironment } from "./remembered-environment.js"
 import { draftOf, type EnvironmentEntryRef, type EnvironmentExtensionSource, type EnvironmentOperationView, type ProjectEnvironmentDraft, type ProjectEnvironmentView } from "./project-environment.js"

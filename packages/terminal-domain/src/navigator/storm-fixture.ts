@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The owner's staging inventory as a Navigator fixture, run on a virtual clock so a minute costs milliseconds.
 import type { KernelId } from "../platform/kernel-link.js"
-import { withRetryJitter } from "../platform/retry-delays.js"
+import { withRetryJitter } from "@chariox/kernel-transport/retry-delays"
 import { startNavigator } from "./navigator.js"
 import { entry, FakeDirectory, FakeLink, virtualClock } from "./test-support.js"
 

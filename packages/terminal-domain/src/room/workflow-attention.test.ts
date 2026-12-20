@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { readRoomSnapshot } from "./room-state.js"
-import { clearWorkflowRunAttentionRequest, setWorkflowResponsibleRequest } from "../requests/workflow-requests.js"
+import { clearWorkflowRunAttentionRequest, setWorkflowResponsibleRequest } from "@chariox/kernel-transport/workflow-requests"
 
 // Owner247894: the run remains in Workflows; no automatic agent-pane row or card.
 for (const outcome of [

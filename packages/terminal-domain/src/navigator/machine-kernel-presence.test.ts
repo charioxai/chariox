@@ -8,7 +8,7 @@ import { kernelRemovable } from "./kernel-management.js"
 import { applyMachines, machineKernelMembership, readMachines } from "./machines-store.js"
 import { startNavigator } from "./navigator.js"
 import { entry, FakeDirectory, FakeLink, kernelId, settle, virtualClock } from "./test-support.js"
-import { webMinimumKernelProtocol } from "../platform/kernel-protocol-minimum.js"
+import { webMinimumKernelProtocol } from "@chariox/kernel-transport/kernel-protocol-minimum"
 import { createDataStore } from "../data/store.js"
 
 const current = webMinimumKernelProtocol

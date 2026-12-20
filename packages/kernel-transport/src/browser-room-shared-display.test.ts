@@ -3,7 +3,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { connectRoomSharedDisplay } from "./browser-room-shared-display.js"
-import { type RoomSharedDisplayBinding } from "@chariox/terminal-domain"
+import type { RoomSharedDisplayBinding } from "./room-display-types.js"
 const binding:RoomSharedDisplayBinding={generation:1,subscription_id:"room-display-old",codec:"avc1.420033",bitrate:8000000,device_scale_factor:2,source:{kind:"desktop",surface_id:"slice:one",generation:"desktop-one",width:1920,height:1080}}
 const settle=async(check:()=>boolean)=>{for(let i=0;i<100&&!check();i++)await new Promise(resolve=>setTimeout(resolve,2));assert(check())}
 for(const protocol of [525,535])test(`Room protocol${protocol} uses the home-admitted binding and pins its worker on the existing shared relay subscription`,async()=>{

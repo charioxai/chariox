@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { SessionHistoryOutlineTurn } from "./history-requests.js"
+import type { SessionHistoryOutlineTurn } from "@chariox/kernel-transport/session-history-requests"
 import type { RoomTranscript as Transcript } from "./room-session.js"
 import { record } from "./room-state.js"
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { RoomSharedDisplayBinding } from "@chariox/terminal-domain"
+import type { RoomSharedDisplayBinding } from "./room-display-types.js"
 import type { UserAppKernelClient } from "./app-client.js"
 import { connectRoomSharedDisplay } from "./browser-room-shared-display.js"
 

@@ -15,7 +15,6 @@
   },
   "dependencies": {
     "@chariox/kernel-client": "workspace:*",
-    "@chariox/terminal-domain": "workspace:*",
     "@chariox/time": "workspace:*"
   },
   "devDependencies": {

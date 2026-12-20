@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { RoomBrowserPage, RoomBrowserControl } from "./room-browser-page.js"
-import type {RoomEnvironmentSnapshot,RoomEnvironmentInputTarget} from "@chariox/terminal-domain"
+import type { RoomEnvironmentSnapshot, RoomEnvironmentInputTarget } from "./room-environment-requests.js"
 
 function fixture() {
   const binding = { session_id:"room", environment_id:"environment" }
@@ -132,7 +132,7 @@ test("closing the crop cannot release control acquired by its full-tab continuat
 
 test("card input refreshes the measured binding before converting document CSS to Room desktop actions",async()=>{
   const f=fixture(),frame=f.page.frame(await f.page.read())
-  const region={tab_id:"leased-tab",generation:5,document_id:"browser-doc",viewport_width:1280,viewport_height:800} as import("@chariox/terminal-domain").RoomBrowserRegion
+  const region={tab_id:"leased-tab",generation:5,document_id:"browser-doc",viewport_width:1280,viewport_height:800} as import("./room-display-types.js").RoomBrowserRegion
   const shown=await f.page.presentation(region)
   await f.page.inputRegion(frame,region,{kind:"click",x:100,y:50},shown.presentation)
   const input=f.requests.find(r=>r.SubmitRoomEnvironmentAction)!.SubmitRoomEnvironmentAction as Record<string,unknown>
@@ -177,7 +177,7 @@ test("cleanup does not release replacement actor or restarted-runtime control",a
 
 test("same-document native movement refuses input until its new measurement is presented",async()=>{
  const f=fixture(),frame=f.page.frame(await f.page.read())
- const region={tab_id:"leased-tab",generation:5,document_id:"browser-doc",viewport_width:1280,viewport_height:800} as import("@chariox/terminal-domain").RoomBrowserRegion
+ const region={tab_id:"leased-tab",generation:5,document_id:"browser-doc",viewport_width:1280,viewport_height:800} as import("./room-display-types.js").RoomBrowserRegion
  const shown=await f.page.presentation(region)
  f.contentRect={...f.contentRect,x:240,y:200}
  await assert.rejects(()=>f.page.inputRegion(frame,region,{kind:"click",x:100,y:50},shown.presentation),/moved|presented/)

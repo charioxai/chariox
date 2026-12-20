@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { publicationOptions } from "../room/workflow-publication.js"
-import type { WorkflowScheduleOverlapPolicy, WorkflowScheduleTrigger } from "./workflow-requests.js"
+import type { WorkflowScheduleOverlapPolicy, WorkflowScheduleTrigger } from "@chariox/kernel-transport/workflow-requests"
 
 /** The HTTP trigger fields of the Workflows panel, without the publication's name and trace exposure. */
 export type HttpTriggerChoice = {

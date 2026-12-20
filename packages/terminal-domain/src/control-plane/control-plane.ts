@@ -3,6 +3,7 @@
 // (packages/control-plane-cloud) and the no-Cloud adapter
 // (packages/control-plane-none) implement them; the terminal layers above
 // never know which one they run on.
+import type { LocalLeaseIssuer } from "@chariox/kernel-transport/local-lease"
 import type { KernelId, RelayTokenIssuer } from "../platform/kernel-link.js"
 
 export type ControlPlaneKind = "cloud" | "selfhosted"
@@ -91,12 +92,10 @@ export interface RelayGrant {
 /** The issuer confirmed that its owning session ended, rather than a relay grant expiring. */
 export class RelayAccessEndedError extends Error {}
 
-export interface RelayAccess<TGrant extends RelayGrant = RelayGrant> {
+export interface RelayAccess<TGrant extends RelayGrant = RelayGrant> extends LocalLeaseIssuer {
   readonly issuer: RelayTokenIssuer
   /** A fresh grant for one kernel; renewal asks again before the token expires. */
   grant(request: RelayGrantRequest): Promise<TGrant>
-  /** A token for the same-machine connection to a kernel, bound to this client's relay key. */
-  localLease(target: { readonly daemonId?: string }, publicKeyThumbprint: string): Promise<{ readonly relayToken: string }>
 }
 
 /** What this person may do in hosted terms. Without Cloud nothing is hosted and every local capability is allowed. */
