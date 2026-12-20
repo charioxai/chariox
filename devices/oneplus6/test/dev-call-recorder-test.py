@@ -404,6 +404,111 @@ class TestDevCallRecorderDBus(unittest.TestCase):
             self.assertEqual([ln["call_id"] for ln in sidecar["calls_audio_lines"]], ["call-curr-b"])
             conn.close()
 
+    def test_resumed_call_reuses_its_kernel_id_across_a_b_a_switch(self) -> None:
+        """Row 1434 r3 review P2: holding Call A, answering Call B, then switching back
+        to Call A must keep A's kernel_call_id on A's resumed segment and exclude B's logs."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            rec_dir = td_path / "recs"
+            db_path = td_path / "kernel.db"
+            logs_dir = td_path / "logs"
+            logs_dir.mkdir()
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE durable_calls (call_id TEXT PRIMARY KEY NOT NULL, started_at_ms INTEGER NOT NULL, snapshot_json TEXT NOT NULL)"
+            )
+            now_ms = int(rec_mod.utc_now().timestamp() * 1000)
+
+            def insert_call(cid: str, number: str, started_ms: int) -> None:
+                snap = {
+                    "call_id": cid,
+                    "direction": "incoming",
+                    "number": number,
+                    "state": {"phase": "active"},
+                    "started_at_ms": started_ms,
+                    "answered_at_ms": started_ms + 100,
+                    "ended_at_ms": None,
+                }
+                conn.execute(
+                    "INSERT INTO durable_calls (call_id, started_at_ms, snapshot_json) VALUES (?, ?, ?)",
+                    (cid, started_ms, json.dumps(snap)),
+                )
+                conn.commit()
+
+            insert_call("call-aaa", "555-0100", now_ms - 500)
+            insert_call("call-bbb", "555-0199", now_ms + 500)
+
+            log_file = logs_dir / "20261220-daemon-1.ndjson"
+            log_file.write_text(
+                "\n".join([
+                    json.dumps({"timestamp_ms": now_ms, "component": "calls.audio", "call_id": "call-aaa", "msg": "seg1-a"}),
+                    json.dumps({"timestamp_ms": now_ms + 600, "component": "calls.audio", "call_id": "call-bbb", "msg": "seg-b"}),
+                    json.dumps({"timestamp_ms": now_ms + 1200, "component": "calls.audio", "call_id": "call-aaa", "msg": "seg2-a"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            calls_db = {
+                "/org/freedesktop/ModemManager1/Call/50": {
+                    "mm_path": "/org/freedesktop/ModemManager1/Call/50",
+                    "mm_id": "50",
+                    "direction": "incoming",
+                    "number": "555-0100",
+                    "state": rec_mod.MM_CALL_STATE_ACTIVE,
+                },
+                "/org/freedesktop/ModemManager1/Call/51": {
+                    "mm_path": "/org/freedesktop/ModemManager1/Call/51",
+                    "mm_id": "51",
+                    "direction": "incoming",
+                    "number": "555-0199",
+                    "state": rec_mod.MM_CALL_STATE_ACTIVE,
+                },
+            }
+
+            # Advance stem clock slightly per call segment so distinct sidecar files are written.
+            tick = [0]
+            base_dt = rec_mod.utc_now()
+            def fake_now():
+                import datetime
+                tick[0] += 1
+                return base_dt + datetime.timedelta(seconds=tick[0])
+
+            ctrl = rec_mod.CallRecorderController(
+                recordings_dir=rec_dir,
+                db_path=db_path,
+                logs_dir=logs_dir,
+                fetch_call_info=lambda p: calls_db.get(p),
+                snapshot_fn=lambda: {"utc": "2026-12-20T14:25:00Z"},
+                pick_sources_fn=lambda _s: ("dl", "ul"),
+                start_rec_fn=lambda s, w: (w.write_bytes(b"1234"), f"p:{s}")[1],
+                stop_rec_fn=lambda _p: None,
+                profile_settle_s=0.0,
+                post_end_settle_s=0.0,
+            )
+
+            with mock.patch.object(rec_mod, "utc_now", side_effect=fake_now):
+                # Segment 1: Call A active
+                ctrl.on_call_added("/org/freedesktop/ModemManager1/Call/50")
+                # Hold A, switch to Call B active
+                ctrl.on_call_state_changed("/org/freedesktop/ModemManager1/Call/50", 4, 5)
+                ctrl.on_call_state_changed("/org/freedesktop/ModemManager1/Call/51", 3, 4)
+                # Hold B, switch back to Call A active
+                ctrl.on_call_state_changed("/org/freedesktop/ModemManager1/Call/51", 4, 5)
+                ctrl.on_call_state_changed("/org/freedesktop/ModemManager1/Call/50", 5, 4)
+                # Terminate held Call B in the background while A is active, then terminate Call A
+                ctrl.on_call_state_changed("/org/freedesktop/ModemManager1/Call/51", 5, 7)
+                ctrl.on_call_state_changed("/org/freedesktop/ModemManager1/Call/50", 4, 7)
+
+            sidecars = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(rec_dir.glob("*.json"))]
+            self.assertEqual(len(sidecars), 3)
+            # Seg 1 of A, Seg of B, Seg 2 (resumed) of A
+            self.assertEqual([s["kernel_call_id"] for s in sidecars], ["call-aaa", "call-bbb", "call-aaa"])
+            self.assertEqual([ln["call_id"] for ln in sidecars[2]["calls_audio_lines"]], ["call-aaa", "call-aaa"])
+            self.assertEqual(ctrl.call_ids_by_path, {})
+            self.assertEqual(ctrl.ended_call_ids, {"call-aaa", "call-bbb"})
+            conn.close()
+
     def test_real_dbus_session_signal_delivery_and_zero_idle_cpu(self) -> None:
         """Spins up a private D-Bus daemon via dbus-run-session, mocks
         org.freedesktop.ModemManager1 with 28 terminated calls, emits real

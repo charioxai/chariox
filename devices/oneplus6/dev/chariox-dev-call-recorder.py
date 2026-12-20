@@ -512,14 +512,33 @@ class CallRecorderController:
         self.profile_settle_s = profile_settle_s
         self.post_end_settle_s = post_end_settle_s
         self.active_rec: dict[str, Any] | None = None
-        self.claimed_call_ids: set[str] = set()
+        self.call_ids_by_path: dict[str, str] = {}
+        self.ended_call_ids: set[str] = set()
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.recordings_dir, 0o700)
         except OSError:
             pass
 
+    def _excluded_call_ids(self, *, except_path: str | None = None) -> set[str]:
+        excluded = set(self.ended_call_ids)
+        for path, cid in self.call_ids_by_path.items():
+            if path != except_path:
+                excluded.add(cid)
+        return excluded
+
+    def _retire_call_path(self, call_path: str) -> None:
+        cid = self.call_ids_by_path.pop(call_path, None)
+        if cid is not None:
+            self.ended_call_ids.add(cid)
+
+    def _retire_all_calls(self) -> None:
+        self.ended_call_ids.update(self.call_ids_by_path.values())
+        self.call_ids_by_path.clear()
+
     def on_call_added(self, call_path: str) -> None:
+        if self.active_rec is None or self.active_rec["mm"]["mm_path"] != call_path:
+            self._retire_call_path(call_path)
         info = self.fetch_call_info(call_path)
         if not info:
             return
@@ -558,6 +577,8 @@ class CallRecorderController:
             and self.active_rec["mm"]["mm_path"] == call_path
         ):
             self._stop_recording(reason=f"state:{old_state}->{new_state}")
+        else:
+            self._retire_call_path(call_path)
 
     def on_call_deleted(self, call_path: str) -> None:
         if (
@@ -565,14 +586,18 @@ class CallRecorderController:
             and self.active_rec["mm"]["mm_path"] == call_path
         ):
             self._stop_recording(reason="call_deleted")
+        else:
+            self._retire_call_path(call_path)
 
     def on_modem_manager_lost(self) -> None:
         if self.active_rec is not None:
             self._stop_recording(reason="modem_manager_lost")
+        self._retire_all_calls()
 
     def shutdown(self) -> None:
         if self.active_rec is not None:
             self._stop_recording(reason="shutdown")
+        self._retire_all_calls()
 
     def _start_recording(self, current: dict[str, Any]) -> None:
         if self.active_rec is not None:
@@ -584,15 +609,20 @@ class CallRecorderController:
         snap_start = self.snapshot_fn()
         dl_src, ul_src = self.pick_sources_fn(snap_start)
         slug = utc_slug(start_dt)
-        resolved_kcid = find_kernel_call_id(
-            start_ms,
-            start_ms,
-            call_info=current,
-            require_active=True,
-            exclude_call_ids=self.claimed_call_ids,
-            db_path=self.db_path,
-            logs_dir=self.logs_dir,
-        )
+        call_path = current["mm_path"]
+        resolved_kcid = self.call_ids_by_path.get(call_path)
+        if resolved_kcid is None:
+            resolved_kcid = find_kernel_call_id(
+                start_ms,
+                start_ms,
+                call_info=current,
+                require_active=True,
+                exclude_call_ids=self._excluded_call_ids(except_path=call_path),
+                db_path=self.db_path,
+                logs_dir=self.logs_dir,
+            )
+            if resolved_kcid is not None:
+                self.call_ids_by_path[call_path] = resolved_kcid
         kcid = resolved_kcid or f"mm-call-{current['mm_id']}"
         safe_cid = re.sub(r"[^A-Za-z0-9_.-]+", "_", kcid)
         direction = re.sub(r"[^A-Za-z0-9_-]+", "_", current["direction"])
@@ -635,19 +665,25 @@ class CallRecorderController:
             time.sleep(self.post_end_settle_s)
         # Preserve an already-correlated kernel call ID; only retry correlation if
         # start ran before the kernel persisted the call row.
+        is_switch = reason.startswith("switched_to:")
+        call_path = rec["mm"]["mm_path"]
         resolved_kcid = rec["resolved_call_id"]
         if resolved_kcid is None:
             resolved_kcid = find_kernel_call_id(
                 rec["start_ms"],
                 end_ms,
                 call_info=rec["mm"],
-                require_active=False,
-                exclude_call_ids=self.claimed_call_ids,
+                require_active=is_switch,
+                exclude_call_ids=self._excluded_call_ids(except_path=call_path),
                 db_path=self.db_path,
                 logs_dir=self.logs_dir,
             )
-        if resolved_kcid is not None:
-            self.claimed_call_ids.add(resolved_kcid)
+            if resolved_kcid is not None:
+                self.call_ids_by_path[call_path] = resolved_kcid
+        if not is_switch:
+            self._retire_call_path(call_path)
+            if resolved_kcid is not None:
+                self.ended_call_ids.add(resolved_kcid)
         kcid = resolved_kcid or rec["initial_call_id"]
         daemon_lines = extract_daemon_call_lines(
             rec["start_ms"], end_ms, resolved_kcid, logs_dir=self.logs_dir
