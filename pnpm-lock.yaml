@@ -178,6 +178,22 @@ importers:
         specifier: ^8.18.1
         version: 8.18.1
 
+  packages/kernel-transport:
+    dependencies:
+      '@chariox/kernel-client':
+        specifier: workspace:*
+        version: link:../kernel-client
+      '@chariox/terminal-domain':
+        specifier: workspace:*
+        version: link:../terminal-domain
+      '@chariox/time':
+        specifier: workspace:*
+        version: link:../time
+    devDependencies:
+      ws:
+        specifier: ^8.18.3
+        version: 8.20.0
+
   packages/terminal-domain:
     dependencies:
       '@chariox/kernel-client':
