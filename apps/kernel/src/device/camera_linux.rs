@@ -39,9 +39,13 @@ const VIEWFINDER_IDLE: Duration = Duration::from_secs(5);
 /// A viewfinder pipeline ends itself after this many pictures (about 4-5 minutes at 30 fps), so one that outlives
 /// the kernel cannot hold the camera for good; the next request starts a new one.
 const VIEWFINDER_MAX_PICTURES: u32 = 8000;
-/// Live viewfinder frame-rate cap applied upstream of pixel conversion and scaling so 30 fps sensors never burn
-/// CPU scaling and JPEG-encoding frames faster than the viewfinder displays them.
+/// Live viewfinder frame-rate cap applied upstream on `libcamerasrc` (`framerate=15/1` -> `FrameDurationLimits`)
+/// and via `videorate` so 30 fps sensors never run software ISP debayering or pixel transforms faster than preview.
 pub(crate) const VIEWFINDER_MAX_FPS: u32 = 15;
+/// Hard upper bound on viewfinder source resolution negotiated from `libcamerasrc` so digital zoom (`> 2.0x`)
+/// never asks the software ISP to debayer full-sensor frames (e.g. 4K/12MP).
+const VIEWFINDER_MAX_SOURCE_W: u32 = 1280;
+const VIEWFINDER_MAX_SOURCE_H: u32 = 960;
 /// Software thread caps for GStreamer pixel transforms: keep viewfinder and one-shot captures thermally bounded
 /// on mobile SoCs instead of spawning wide multi-stage thread pools across big cores.
 const VIEWFINDER_CONVERT_THREADS: u32 = 1;
@@ -296,16 +300,17 @@ impl LinuxCameraBackend {
         let preview_scale = oriented_resolution(node.device.rotation_degrees, plan.preview_res);
         let source_target = preview_source_resolution(preview_scale, zoom_tenths);
         // Single lightweight viewfinder stream (Row 1443):
-        // - Negotiate preview-sized native `jpegenc`-compatible frames directly on `libcamerasrc` so sensors that
-        //   advertise preview sizes (e.g. OnePlus 6 imx376/imx371 640x360, 960x540, 1280x720 in RGB/BGRx) skip
-        //   full-sensor debayering, conversion, and downscaling altogether.
-        // - Rate-limit to `VIEWFINDER_MAX_FPS` BEFORE `videoconvert` and `videoscale` so fallback sensors drop
-        //   excess frames at zero pixel cost.
+        // - Request `src::stream-role=view-finder` and `framerate=15/1` directly on `libcamerasrc` so
+        //   `libgstlibcamera` sets `FrameDurationLimits` upstream inside `libcamera` SoftISP and picks the
+        //   smallest binned sensor mode matching `source_target` (`<= 1280x960`) in a `jpegenc`-native format.
+        // - Keep `videorate drop-only=true max-rate=15` BEFORE `videoconvert` and `videoscale` so sensors that
+        //   ignore upstream `framerate=15/1` still drop excess frames at zero pixel cost.
         // - Use one bilinear `videoscale` (`method=1`, `n-threads=2`) with a zero-copy `videocrop` for digital zoom
         //   and one `videoflip` + `jpegenc` (no dual-branch `tee`/`funnel` or Lanczos `method=3` in live preview).
         let mut args = vec![
             "libcamerasrc".to_owned(),
             format!("camera-name={libcamera_name}"),
+            "src::stream-role=view-finder".to_owned(),
         ];
         args.extend(colour.source_properties().iter().cloned());
         args.extend([
@@ -1076,10 +1081,10 @@ fn preview_resolution(resolution: CameraResolution) -> CameraResolution {
     }
 }
 
-/// Even-aligned pre-crop resolution in the sensor's native orientation for the live viewfinder.
-/// At 1.0x zoom this equals `preview_scale` (e.g. 640x360); at >1.0x zoom it scales up by `zoom_tenths / 10`
-/// (e.g. 960x540 at 1.5x, 1280x720 at 2.0x) so a single zero-copy `videocrop` yields `preview_scale` without a
-/// second `videoscale` stage.
+/// Even-aligned pre-crop resolution in the sensor's native orientation for the live viewfinder, clamped inside
+/// `VIEWFINDER_MAX_SOURCE_W x VIEWFINDER_MAX_SOURCE_H` (`1280x960`) while preserving aspect ratio.
+/// At 1.0x zoom this equals `preview_scale` (e.g. 640x360); at 1.5x it is `960x540`; at >=2.0x it caps at `1280x720`
+/// so a single zero-copy `videocrop` zooms cleanly without a second `videoscale` or 4K SoftISP debayering.
 fn preview_source_resolution(
     preview_scale: CameraResolution,
     zoom_tenths: u16,
@@ -1088,10 +1093,15 @@ fn preview_source_resolution(
         return preview_scale;
     }
     let zoom = f64::from(zoom_tenths) / 10.0;
+    let raw_w = f64::from(preview_scale.width) * zoom;
+    let raw_h = f64::from(preview_scale.height) * zoom;
+    let clamp = (f64::from(VIEWFINDER_MAX_SOURCE_W) / raw_w)
+        .min(f64::from(VIEWFINDER_MAX_SOURCE_H) / raw_h)
+        .min(1.0);
     let pre_w =
-        (((f64::from(preview_scale.width) * zoom).round() as u32) & !1).max(preview_scale.width);
-    let pre_h =
-        (((f64::from(preview_scale.height) * zoom).round() as u32) & !1).max(preview_scale.height);
+        (((raw_w * clamp).round() as u32) & !1).clamp(preview_scale.width, VIEWFINDER_MAX_SOURCE_W);
+    let pre_h = (((raw_h * clamp).round() as u32) & !1)
+        .clamp(preview_scale.height, VIEWFINDER_MAX_SOURCE_H);
     CameraResolution {
         width: pre_w,
         height: pre_h,
@@ -1099,17 +1109,24 @@ fn preview_source_resolution(
 }
 
 /// Ordered GStreamer `capsfilter` preference string placed immediately after `libcamerasrc`:
-/// 1. Exact preview/pre-crop size in a `jpegenc`-native pixel format (zero-copy `videoconvert` + `videoscale`
-///    passthrough on sensors like OnePlus 6 `imx376`/`imx371` that advertise `640x360`, `960x540`, `1280x720`
-///    in `RGB`/`BGRx`).
-/// 2. Exact preview/pre-crop size in any raw format.
-/// 3. Bounded size within the preview/pre-crop envelope (e.g. 4:3-only sensors pick `640x480` instead of 4K).
-/// 4. Unconstrained `video/x-raw` fallback so unusual sensors never fail caps negotiation.
+/// 1. Exact preview/pre-crop size in a `jpegenc`-native pixel format at `framerate=15/1` (throttles `libcamera`
+///    SoftISP via `controls::FrameDurationLimits` and avoids `videoconvert` + `videoscale` copies).
+/// 2. Exact preview/pre-crop size in any raw format at `framerate=15/1`.
+/// 3. Exact preview/pre-crop size in a `jpegenc`-native format at any sensor framerate (for discrete-fps cameras).
+/// 4. Bounded size (`<= 1280x960`) at `framerate=15/1` (e.g. 4:3-only sensors pick `640x480@15`).
+/// 5. Bounded size (`<= 1280x960`) at any framerate.
+/// 6. Unconstrained `video/x-raw` fallback so unusual sensors never fail caps negotiation.
 fn preview_source_caps(target: CameraResolution) -> String {
-    let cap_w = target.width.max(640);
-    let cap_h = target.height.max(480);
+    let cap_w = target.width.clamp(640, VIEWFINDER_MAX_SOURCE_W);
+    let cap_h = target.height.clamp(480, VIEWFINDER_MAX_SOURCE_H);
+    let fps = VIEWFINDER_MAX_FPS;
     format!(
-        "caps=\"video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},width={w},height={h};video/x-raw,width={w},height={h};video/x-raw,width=[1,{cap_w}],height=[1,{cap_h}];video/x-raw\"",
+        "caps=\"video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},width={w},height={h},framerate={fps}/1;\
+video/x-raw,width={w},height={h},framerate={fps}/1;\
+video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},width={w},height={h};\
+video/x-raw,width=[1,{cap_w}],height=[1,{cap_h}],framerate={fps}/1;\
+video/x-raw,width=[1,{cap_w}],height=[1,{cap_h}];\
+video/x-raw\"",
         w = target.width,
         h = target.height,
     )
@@ -1201,8 +1218,13 @@ fn build_preview_transform_args(
         ),
     ];
     if zoom_tenths > 10 {
-        let diff_w = source_target.width.saturating_sub(preview_scale.width);
-        let diff_h = source_target.height.saturating_sub(preview_scale.height);
+        let zoom = f64::from(zoom_tenths) / 10.0;
+        let cropped_w = (((f64::from(source_target.width) / zoom).round() as u32) & !1)
+            .clamp(2, source_target.width);
+        let cropped_h = (((f64::from(source_target.height) / zoom).round() as u32) & !1)
+            .clamp(2, source_target.height);
+        let diff_w = source_target.width.saturating_sub(cropped_w);
+        let diff_h = source_target.height.saturating_sub(cropped_h);
         let crop_left = diff_w / 2;
         let crop_right = diff_w - crop_left;
         let crop_top = diff_h / 2;
