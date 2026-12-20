@@ -850,3 +850,66 @@ async fn the_rentals_toggle_alone_decides_even_for_a_sudo_task() {
     );
     waiting.abort();
 }
+
+#[tokio::test]
+async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_after_revoke() {
+    let f = fixture_with_options(None, true);
+    let backend = Arc::new(crate::messages::sms_backend::MockSmsBackend::capable(
+        "mock-modem",
+    ));
+    f.state.set_messages_backend(Arc::clone(&backend) as _);
+
+    // Without /sudo or a standing grant, sending an SMS waits on an sms_reply_approval card.
+    let gated = f
+        .state
+        .dispatch_meta_runtime_tool_call_for_agent(
+            f.session.id(),
+            f.agent.id(),
+            crate::transport::runtime_tools::MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000424", "body": "Before sudo" }),
+        )
+        .await
+        .expect("gated send returns approval_requested");
+    assert_eq!(gated.payload["kind"], "approval_requested");
+    assert!(
+        backend.sent_messages().is_empty(),
+        "nothing sent without /sudo or standing grant"
+    );
+
+    // Inside a live /sudo turn, chariox.messages.send skips sms_reply_approval and sends at once.
+    let turn = running(&f);
+    let sent = f
+        .state
+        .dispatch_meta_runtime_tool_call_for_agent(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::transport::runtime_tools::MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000424", "body": "Sent under sudo" }),
+        )
+        .await
+        .expect("sudo send succeeds without approval card");
+    assert_eq!(sent.payload["kind"], "sent", "{}", sent.payload);
+    assert_eq!(backend.sent_messages().len(), 1);
+    assert_eq!(backend.sent_messages()[0].body, "Sent under sudo");
+
+    // Once /sudo ends, the sms_reply_approval gate returns immediately.
+    f.state
+        .revoke_sudo(None, Some(&turn.entry_id), "test_done")
+        .unwrap();
+    let gated_again = f
+        .state
+        .dispatch_meta_runtime_tool_call_for_agent(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::transport::runtime_tools::MESSAGES_SEND,
+            serde_json::json!({ "to": "+15550000424", "body": "After sudo" }),
+        )
+        .await
+        .expect("post-sudo send asks for approval again");
+    assert_eq!(gated_again.payload["kind"], "approval_requested");
+    assert_eq!(
+        backend.sent_messages().len(),
+        1,
+        "post-sudo send must not bypass approval"
+    );
+}
