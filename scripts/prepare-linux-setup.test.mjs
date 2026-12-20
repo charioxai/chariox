@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import test from "node:test"
+import { createMinimalLinuxElfFixture } from "./lib/linux-elf-fixture.mjs"
 import { PLATFORMS, verifyBundle } from "./release-bundle.mjs"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
@@ -29,12 +30,12 @@ test("Linux Setup is prepared, signed using only documents, then assembled and v
   const executables = join(scratch, "executables"), output = join(scratch, "output")
   await mkdir(join(executables, "bin"), { recursive: true })
   for (const name of PLATFORMS["linux-x64"].bin) {
-    await writeFile(join(executables, "bin", name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    await writeFile(join(executables, "bin", name), createMinimalLinuxElfFixture("linux-x64", "executable", name), { mode: 0o755 })
   }
   for (const rel of PLATFORMS["linux-x64"].lib) {
     const dest = join(executables, "lib", rel)
     await mkdir(join(dest, ".."), { recursive: true })
-    await writeFile(dest, "stub-codec\n", { mode: 0o644 })
+    await writeFile(dest, /\.so(?:\.\d+)*$/.test(rel) ? createMinimalLinuxElfFixture("linux-x64", "codec", rel) : "stub-codec\n", { mode: 0o644 })
   }
   const builtinApps = await mailFixture(scratch)
   const version = "0.1.0-staging.1"
@@ -83,12 +84,12 @@ test("Linux arm64 Setup is prepared, signed using only documents, then assembled
   const executables = join(scratch, "executables"), output = join(scratch, "output")
   await mkdir(join(executables, "bin"), { recursive: true })
   for (const name of PLATFORMS["linux-arm64"].bin) {
-    await writeFile(join(executables, "bin", name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    await writeFile(join(executables, "bin", name), createMinimalLinuxElfFixture("linux-arm64", "executable", name), { mode: 0o755 })
   }
   // Row 1348: the arm64 bundle ships the display codec libraries beside the kernel, like linux-x64.
   for (const path of PLATFORMS["linux-arm64"].lib) {
     await mkdir(join(executables, "lib", dirname(path)), { recursive: true })
-    await writeFile(join(executables, "lib", path), `CODEC-${path}\n`, { mode: 0o644 })
+    await writeFile(join(executables, "lib", path), /\.so(?:\.\d+)*$/.test(path) ? createMinimalLinuxElfFixture("linux-arm64", "codec", path) : `CODEC-${path}\n`, { mode: 0o644 })
   }
   const builtinApps = await mailFixture(scratch)
   const version = "0.1.0-arm64.1"
@@ -125,10 +126,10 @@ test("a release's installer routes only the Linux platforms it provides, and fin
   const stage = async (platform, platforms) => {
     const executables = join(scratch, `executables-${platform}`), output = join(scratch, `output-${platform}-${platforms}`)
     await mkdir(join(executables, "bin"), { recursive: true })
-    for (const name of PLATFORMS[platform].bin) await writeFile(join(executables, "bin", name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    for (const name of PLATFORMS[platform].bin) await writeFile(join(executables, "bin", name), createMinimalLinuxElfFixture(platform, "executable", name), { mode: 0o755 })
     for (const rel of PLATFORMS[platform].lib) {
       await mkdir(join(executables, "lib", rel, ".."), { recursive: true })
-      await writeFile(join(executables, "lib", rel), "stub-codec\n", { mode: 0o644 })
+      await writeFile(join(executables, "lib", rel), /\.so(?:\.\d+)*$/.test(rel) ? createMinimalLinuxElfFixture(platform, "codec", rel) : "stub-codec\n", { mode: 0o644 })
     }
     const common = ["--platform", platform, "--version", version, "--public-key", pin, "--output", output]
     run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--platforms", platforms, "--executables", executables,

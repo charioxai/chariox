@@ -1,13 +1,29 @@
 #!/usr/bin/env node
 // MP-08 / MP-10 / MP-11 (Row 1452): one Linux release must run across every supported Linux distro.
-// Inspects Linux ELF binaries and display codec libraries with `readelf` and refuses host-built
-// artifacts whose GLIBC/GLIBCXX symbols, ELF machine, DT_NEEDED libraries, or codec RPATH break portability.
-import { spawnSync } from 'node:child_process';
-import { open } from 'node:fs/promises';
+// Parses Linux ELF64 headers, dynamic entries, and GNU version requirements directly and refuses
+// non-ELF files or host-built artifacts whose GLIBC/GLIBCXX symbols, machine architecture,
+// DT_NEEDED libraries, or codec RPATH break cross-distro portability.
+import { readFile } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const ELF_MAGIC = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
+const ELFCLASS64 = 2;
+const ELFDATA2LSB = 1;
+const EM_X86_64 = 62;
+const EM_AARCH64 = 183;
+const SHT_STRTAB = 3;
+const SHT_DYNAMIC = 6;
+const SHT_GNU_VERNEED = 0x6ffffffe;
+const DT_NULL = 0n;
+const DT_NEEDED = 1n;
+const DT_RPATH = 15n;
+const DT_RUNPATH = 29n;
+
+const MACHINE_NAMES = new Map([
+  [EM_X86_64, 'Advanced Micro Devices X86-64'],
+  [EM_AARCH64, 'AArch64'],
+]);
 
 export const LINUX_ELF_CONTRACTS = {
   'linux-x64': {
@@ -69,34 +85,145 @@ function assertValidVersion(value, label) {
   return String(value);
 }
 
-export async function isElfFile(filePath) {
-  const handle = await open(filePath, 'r');
-  try {
-    const header = Buffer.alloc(4);
-    const { bytesRead } = await handle.read(header, 0, 4, 0);
-    return bytesRead === 4 && header.equals(ELF_MAGIC);
-  } finally {
-    await handle.close();
+function safeNumber(value, label) {
+  if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error(`malformed ELF64 ${label}`);
   }
+  return Number(value);
 }
 
-export function parseReadelfOutput(output) {
-  const elfClass = /^\s*Class:\s+(.+)$/m.exec(output)?.[1]?.trim() ?? null;
-  const data = /^\s*Data:\s+(.+)$/m.exec(output)?.[1]?.trim() ?? null;
-  const machine = /^\s*Machine:\s+(.+)$/m.exec(output)?.[1]?.trim() ?? null;
-  const needed = [...output.matchAll(/\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]/g)].map(m => m[1]);
-  const rpath = /\(RPATH\)\s+Library rpath:\s+\[([^\]]*)\]/.exec(output)?.[1] ?? null;
-  const runpath = /\(RUNPATH\)\s+Library runpath:\s+\[([^\]]*)\]/.exec(output)?.[1] ?? null;
+function readCString(bytes, start, end, offset) {
+  const pos = start + offset;
+  if (pos < start || pos >= end) return '';
+  let stop = pos;
+  while (stop < end && bytes[stop] !== 0) stop += 1;
+  return bytes.subarray(pos, stop).toString('utf8');
+}
 
-  const glibcVersions = [];
-  const glibcxxVersions = [];
-  const needsMatch = /Version needs section '\.gnu\.version_r'[\s\S]*?(?=\n\n|\nVersion |\n*$)/.exec(output);
-  if (needsMatch) {
-    for (const match of needsMatch[0].matchAll(/Name:\s+(GLIBC|GLIBCXX)_([0-9]+(?:\.[0-9]+)*)/g)) {
-      if (match[1] === 'GLIBC') glibcVersions.push(match[2]);
-      else if (match[1] === 'GLIBCXX') glibcxxVersions.push(match[2]);
+export function parseElfBuffer(bytes) {
+  if (bytes.length < 4 || !bytes.subarray(0, 4).equals(ELF_MAGIC)) {
+    return { isElf: false };
+  }
+  if (bytes.length < 16) {
+    throw new Error('truncated ELF header');
+  }
+  const eiClass = bytes[4];
+  const eiData = bytes[5];
+  const elfClass = eiClass === ELFCLASS64 ? 'ELF64' : eiClass === 1 ? 'ELF32' : `class(${eiClass})`;
+  const data = eiData === ELFDATA2LSB ? "2's complement, little endian" : eiData === 2 ? "2's complement, big endian" : `data(${eiData})`;
+  if (eiClass !== ELFCLASS64 || eiData !== ELFDATA2LSB) {
+    return {
+      isElf: true,
+      elfClass,
+      data,
+      machine: null,
+      needed: [],
+      rpath: null,
+      runpath: null,
+      maxGlibc: null,
+      maxGlibcxx: null,
+    };
+  }
+  if (bytes.length < 64) {
+    throw new Error('truncated ELF64 header');
+  }
+  const eMachine = bytes.readUInt16LE(18);
+  const machine = MACHINE_NAMES.get(eMachine) ?? `machine(${eMachine})`;
+  const phoff = safeNumber(bytes.readBigUInt64LE(32), 'program header offset');
+  const shoff = safeNumber(bytes.readBigUInt64LE(40), 'section header offset');
+  const phentsize = bytes.readUInt16LE(54);
+  const phnum = bytes.readUInt16LE(56);
+  const shentsize = bytes.readUInt16LE(58);
+  const shnum = bytes.readUInt16LE(60);
+
+  const sections = [];
+  if (shoff > 0 && shnum > 0) {
+    if (shentsize < 64 || shoff + shnum * shentsize > bytes.length) {
+      throw new Error('ELF64 section header table exceeds file length');
+    }
+    for (let i = 0; i < shnum; i += 1) {
+      const base = shoff + i * shentsize;
+      const shType = bytes.readUInt32LE(base + 4);
+      const shOffset = safeNumber(bytes.readBigUInt64LE(base + 24), 'section offset');
+      const shSize = safeNumber(bytes.readBigUInt64LE(base + 32), 'section size');
+      const shLink = bytes.readUInt32LE(base + 40);
+      const shInfo = bytes.readUInt32LE(base + 44);
+      sections.push({ shType, shOffset, shSize, shLink, shInfo });
+    }
+  } else if (phoff > 0 && phnum > 0) {
+    if (phentsize < 56 || phoff + phnum * phentsize > bytes.length) {
+      throw new Error('ELF64 program header table exceeds file length');
+    }
+    for (let i = 0; i < phnum; i += 1) {
+      if (bytes.readUInt32LE(phoff + i * phentsize) === 2) {
+        throw new Error('ELF64 has PT_DYNAMIC without section headers; cannot verify symbol versions');
+      }
     }
   }
+
+  const getStrtab = (index) => {
+    const sec = sections[index];
+    if (!sec || sec.shType !== SHT_STRTAB || sec.shOffset + sec.shSize > bytes.length) {
+      throw new Error(`ELF64 string table section ${index} is missing or out of bounds`);
+    }
+    return [sec.shOffset, sec.shOffset + sec.shSize];
+  };
+
+  const needed = [];
+  let rpath = null;
+  let runpath = null;
+  const glibcVersions = [];
+  const glibcxxVersions = [];
+
+  for (const sec of sections) {
+    if (sec.shType === SHT_DYNAMIC && sec.shSize > 0) {
+      if (sec.shOffset + sec.shSize > bytes.length) {
+        throw new Error('ELF64 SHT_DYNAMIC section exceeds file length');
+      }
+      const [strStart, strEnd] = getStrtab(sec.shLink);
+      for (let off = sec.shOffset; off + 16 <= sec.shOffset + sec.shSize; off += 16) {
+        const tag = bytes.readBigInt64LE(off);
+        const val = bytes.readBigUInt64LE(off + 8);
+        if (tag === DT_NULL) break;
+        if (tag === DT_NEEDED) {
+          needed.push(readCString(bytes, strStart, strEnd, safeNumber(val, 'DT_NEEDED')));
+        } else if (tag === DT_RPATH) {
+          rpath = readCString(bytes, strStart, strEnd, safeNumber(val, 'DT_RPATH'));
+        } else if (tag === DT_RUNPATH) {
+          runpath = readCString(bytes, strStart, strEnd, safeNumber(val, 'DT_RUNPATH'));
+        }
+      }
+    } else if (sec.shType === SHT_GNU_VERNEED && sec.shSize > 0) {
+      if (sec.shOffset + sec.shSize > bytes.length) {
+        throw new Error('ELF64 SHT_GNU_VERNEED section exceeds file length');
+      }
+      const [strStart, strEnd] = getStrtab(sec.shLink);
+      const secEnd = sec.shOffset + sec.shSize;
+      let vnOff = sec.shOffset;
+      const maxEntries = sec.shInfo > 0 ? sec.shInfo : Math.floor(sec.shSize / 16);
+      for (let i = 0; i < maxEntries && vnOff + 16 <= secEnd; i += 1) {
+        const vnCnt = bytes.readUInt16LE(vnOff + 2);
+        const vnAux = bytes.readUInt32LE(vnOff + 8);
+        const vnNext = bytes.readUInt32LE(vnOff + 12);
+        let auxOff = vnOff + vnAux;
+        for (let j = 0; j < vnCnt && auxOff + 16 <= secEnd; j += 1) {
+          const vnaName = bytes.readUInt32LE(auxOff + 8);
+          const vnaNext = bytes.readUInt32LE(auxOff + 12);
+          const name = readCString(bytes, strStart, strEnd, vnaName);
+          const match = /^(GLIBC|GLIBCXX)_([0-9]+(?:\.[0-9]+)*)$/.exec(name);
+          if (match) {
+            if (match[1] === 'GLIBC') glibcVersions.push(match[2]);
+            else glibcxxVersions.push(match[2]);
+          }
+          if (vnaNext === 0) break;
+          auxOff += vnaNext;
+        }
+        if (vnNext === 0) break;
+        vnOff += vnNext;
+      }
+    }
+  }
+
   return {
     isElf: true,
     elfClass,
@@ -112,20 +239,8 @@ export function parseReadelfOutput(output) {
 
 export async function inspectLinuxElf(filePath) {
   const resolved = resolve(filePath);
-  if (!(await isElfFile(resolved))) {
-    return { isElf: false, path: resolved };
-  }
-  const result = spawnSync('readelf', ['-W', '-h', '-d', '-V', resolved], {
-    encoding: 'utf8',
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  if (result.error) {
-    throw new Error(`readelf is required to verify Linux ELF portability of ${basename(resolved)}: ${result.error.message}`);
-  }
-  if (result.status !== 0) {
-    throw new Error(`readelf failed on ${basename(resolved)}: ${(result.stderr || '').trim()}`);
-  }
-  return { ...parseReadelfOutput(result.stdout), path: resolved };
+  const bytes = await readFile(resolved);
+  return { ...parseElfBuffer(bytes), path: resolved };
 }
 
 export async function assertLinuxElfPortability(filePath, options = {}) {
@@ -141,10 +256,7 @@ export async function assertLinuxElfPortability(filePath, options = {}) {
   const inspected = await inspectLinuxElf(filePath);
 
   if (!inspected.isElf) {
-    if (options.requireElf) {
-      throw new Error(`${label} is not a Linux ELF binary: ${filePath}`);
-    }
-    return inspected;
+    throw new Error(`Linux portability check failed for ${label}: not a Linux ELF binary (${filePath})`);
   }
 
   const problems = [];
@@ -191,7 +303,6 @@ if (typeof Bun === 'undefined' && process.argv[1] && import.meta.url === pathToF
   let platform = 'linux-x64';
   let glibcFloor;
   let glibcxxFloor;
-  let requireElf = false;
   const files = [];
   const args = process.argv.slice(2);
   for (let i = 0; i < args.length; i += 1) {
@@ -205,8 +316,9 @@ if (typeof Bun === 'undefined' && process.argv[1] && import.meta.url === pathToF
       if (arg === '--platform') platform = value;
       else if (arg === '--glibc-floor') glibcFloor = value;
       else glibcxxFloor = value;
-    } else if (arg === '--require-elf') { requireElf = true; }
-    else if (arg.startsWith('--')) {
+    } else if (arg === '--require-elf') {
+      // ELF binaries are always required; kept as an accepted flag for CLI callers.
+    } else if (arg.startsWith('--')) {
       process.stderr.write(`linux-elf-portability: unknown option ${arg}\n`);
       process.exit(2);
     } else {
@@ -214,13 +326,13 @@ if (typeof Bun === 'undefined' && process.argv[1] && import.meta.url === pathToF
     }
   }
   if (!files.length) {
-    process.stderr.write('usage: linux-elf-portability.mjs [--platform linux-x64|linux-arm64] [--glibc-floor X.Y] [--glibcxx-floor X.Y.Z] [--require-elf] <elf...>\n');
+    process.stderr.write('usage: linux-elf-portability.mjs [--platform linux-x64|linux-arm64] [--glibc-floor X.Y] [--glibcxx-floor X.Y.Z] <elf...>\n');
     process.exit(2);
   }
   try {
     const results = [];
     for (const file of files) {
-      const inspected = await assertLinuxElfPortability(file, { platform, glibcFloor, glibcxxFloor, requireElf });
+      const inspected = await assertLinuxElfPortability(file, { platform, glibcFloor, glibcxxFloor });
       results.push({
         file: basename(file),
         isElf: inspected.isElf,

@@ -9,8 +9,11 @@ import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { createMinimalLinuxElfFixture } from './lib/linux-elf-fixture.mjs';
+
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const commit = 'b'.repeat(40);
+const MACHO_64_STUB = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
 
 async function put(filePath, contents, mode = 0o644) {
   await mkdir(dirname(filePath), { recursive: true });
@@ -57,24 +60,25 @@ test('Row 1452: linux-elf-portability rejects ELFs exceeding GLIBC/GLIBCXX floor
   const inspected = await inspectLinuxElf(hostElf);
   assert.equal(inspected.isElf, true);
   assert.ok(inspected.maxGlibc, 'compiled ELF reports its max GLIBC symbol version');
+  assert.equal(inspected.maxGlibc, highestGlibcOf(hostElf), 'pure-JS ELF64 parser matches readelf max GLIBC');
 
   // Strict floor (2.0) must reject any dynamically linked glibc ELF with actionable guidance.
   await assert.rejects(
-    assertLinuxElfPortability(hostElf, { platform: 'linux-x64', glibcFloor: '2.0', kind: 'executable', requireElf: true }),
+    assertLinuxElfPortability(hostElf, { platform: 'linux-x64', glibcFloor: '2.0', kind: 'executable' }),
     /GLIBC_.*exceeds linux-x64 floor 2\.0.*managed-release-artifacts/s,
   );
 
   // Wrong platform architecture must be rejected.
   const wrongPlatform = inspected.machine === 'AArch64' ? 'linux-x64' : 'linux-arm64';
   await assert.rejects(
-    assertLinuxElfPortability(hostElf, { platform: wrongPlatform, glibcFloor: '99.0', kind: 'executable', requireElf: true }),
+    assertLinuxElfPortability(hostElf, { platform: wrongPlatform, glibcFloor: '99.0', kind: 'executable' }),
     /ELF machine .* does not match/,
   );
 
   // Codec shared library without DT_RPATH=$ORIGIN must be rejected.
   const badCodec = compileC(root, 'libavcodec.so.61', 'int cx_stub(void) { return 42; }\n', ['-shared', '-fPIC']);
   await assert.rejects(
-    assertLinuxElfPortability(badCodec, { platform: inspected.machine === 'AArch64' ? 'linux-arm64' : 'linux-x64', glibcFloor: '99.0', kind: 'codec', requireElf: true }),
+    assertLinuxElfPortability(badCodec, { platform: inspected.machine === 'AArch64' ? 'linux-arm64' : 'linux-x64', glibcFloor: '99.0', kind: 'codec' }),
     /DT_RPATH=\[\$ORIGIN\]/,
   );
 
@@ -86,18 +90,22 @@ test('Row 1452: linux-elf-portability rejects ELFs exceeding GLIBC/GLIBCXX floor
     ['-shared', '-fPIC', '-Wl,--disable-new-dtags,-rpath,$ORIGIN'],
   );
   const currentPlatform = inspected.machine === 'AArch64' ? 'linux-arm64' : 'linux-x64';
-  const ok = await assertLinuxElfPortability(goodCodec, { platform: currentPlatform, glibcFloor: '99.0', kind: 'codec', requireElf: true });
+  const ok = await assertLinuxElfPortability(goodCodec, { platform: currentPlatform, glibcFloor: '99.0', kind: 'codec' });
   assert.equal(ok.isElf, true);
 
-  // Non-ELF file is rejected when requireElf is true and skipped when false.
+  // Non-ELF files (shell script or macOS Mach-O binary) are always rejected.
   const textStub = join(root, 'stub.sh');
   await put(textStub, '#!/bin/sh\nexit 0\n', 0o755);
   await assert.rejects(
-    assertLinuxElfPortability(textStub, { platform: 'linux-x64', requireElf: true }),
+    assertLinuxElfPortability(textStub, { platform: 'linux-x64' }),
     /not a Linux ELF binary/,
   );
-  const skipped = await assertLinuxElfPortability(textStub, { platform: 'linux-x64', requireElf: false });
-  assert.equal(skipped.isElf, false);
+  const machoStub = join(root, 'macos-setup');
+  await put(machoStub, MACHO_64_STUB, 0o755);
+  await assert.rejects(
+    assertLinuxElfPortability(machoStub, { platform: 'linux-x64' }),
+    /not a Linux ELF binary/,
+  );
 });
 
 test('Row 1452: check-prebuilt-glibc.sh handles static/symbol-less ELFs and enforces CHARIOX_GLIBCXX_FLOOR', async (t) => {
@@ -139,14 +147,15 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
   t.after(() => rm(root, { recursive: true, force: true }));
 
   const hostElf = compilePortableProbe(root, 'chariox-kernel');
+  const arch = process.arch === 'arm64' ? 'linux-arm64' : 'linux-x64';
   const executables = join(root, 'executables');
   for (const name of ['chariox', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker']) {
-    await put(join(executables, 'bin', name), '#!/bin/sh\nexit 0\n', 0o755);
+    await put(join(executables, 'bin', name), createMinimalLinuxElfFixture(arch, 'executable', name), 0o755);
   }
   await copyFile(hostElf, join(executables, 'bin/chariox-kernel'));
   await chmod(join(executables, 'bin/chariox-kernel'), 0o755);
   for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt']) {
-    await put(join(executables, 'lib/chariox/display-codecs', name), `CODEC-${name}\n`, 0o644);
+    await put(join(executables, 'lib/chariox/display-codecs', name), /\.so(?:\.\d+)*$/.test(name) ? createMinimalLinuxElfFixture(arch, 'codec', name) : `CODEC-${name}\n`, 0o644);
   }
   const source = join(root, 'source-root');
   for (const name of ['install-browser-dependencies.sh', 'install-root.sh', 'install-user.sh', 'start-kernel.sh']) {
@@ -165,7 +174,6 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
   await put(join(sliceBuildContext, 'apps/kernel/slice-linux-docker/docker/Dockerfile'), 'FROM scratch\nCOPY deploy/runtime-release/provider-versions.env /pins/\n');
   await put(join(sliceBuildContext, 'deploy/runtime-release/provider-versions.env'), '# pins\n');
 
-  const arch = process.arch === 'arm64' ? 'linux-arm64' : 'linux-x64';
   await assert.rejects(
     assemble({
       platform: arch,
@@ -192,6 +200,22 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
     output: join(root, 'out-ok'),
   });
   assert.equal(ok.platform, arch);
+
+  // Replacing a Linux binary with a non-ELF (e.g. Mach-O) must be rejected at assembly time.
+  await put(join(executables, 'bin/chariox-kernel'), MACHO_64_STUB, 0o755);
+  await assert.rejects(
+    assemble({
+      platform: arch,
+      version: '0.2.0',
+      sourceCommit: commit,
+      executables,
+      sliceBuildContext,
+      sourceRoot: source,
+      glibcFloor: '99.0',
+      output: join(root, 'out-non-elf'),
+    }),
+    /not a Linux ELF binary/,
+  );
 });
 
 test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC exceeds 2.36', async (t) => {
@@ -204,12 +228,13 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
   const inputs = join(root, 'inputs');
   await mkdir(inputs, { recursive: true });
   await copyFile(hostElf, join(inputs, 'chariox-kernel'));
-  for (const name of [
-    'chariox-managed-bootstrap', 'enrollment-observer.mjs', 'chariox-managed-bootstrap.service',
-    'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'chariox-relay',
-    'libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2',
-    'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt',
-  ]) {
+  for (const name of ['chariox-managed-bootstrap', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'chariox-relay']) {
+    await put(join(inputs, name), createMinimalLinuxElfFixture('linux-x64', 'executable', name), 0o755);
+  }
+  for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2']) {
+    await put(join(inputs, name), createMinimalLinuxElfFixture('linux-x64', 'codec', name), 0o644);
+  }
+  for (const name of ['enrollment-observer.mjs', 'chariox-managed-bootstrap.service', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt']) {
     await put(join(inputs, name), `stub-${name}\n`, 0o644);
   }
   const builtinApps = join(root, 'builtin-apps');
@@ -255,6 +280,38 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
   );
   assert.notEqual(res.status, 0, 'package-runtime-release.mjs must refuse ELFs above the GLIBC floor');
   assert.match(res.stderr, /GLIBC_.*exceeds/);
+
+  // Non-ELF (Mach-O) binary must also be refused by package-runtime-release.mjs.
+  await put(join(inputs, 'chariox-kernel'), MACHO_64_STUB, 0o755);
+  const machoRes = spawnSync(
+    process.execPath,
+    [
+      join(repository, 'scripts/package-runtime-release.mjs'),
+      '--kernel', join(inputs, 'chariox-kernel'),
+      '--bootstrap', join(inputs, 'chariox-managed-bootstrap'),
+      '--enrollment-observer', join(inputs, 'enrollment-observer.mjs'),
+      '--bootstrap-unit', join(inputs, 'chariox-managed-bootstrap.service'),
+      '--app-package', join(inputs, 'chariox-app-package'),
+      '--worker', join(inputs, 'chariox-app-wasm-worker'),
+      '--node-worker', join(inputs, 'chariox-app-node-worker'),
+      '--relay', join(inputs, 'chariox-relay'),
+      '--avcodec', join(inputs, 'libavcodec.so.61'),
+      '--avutil', join(inputs, 'libavutil.so.59'),
+      '--libva', join(inputs, 'libva.so.2'),
+      '--libva-drm', join(inputs, 'libva-drm.so.2'),
+      '--libdrm', join(inputs, 'libdrm.so.2'),
+      '--ffmpeg-license', join(inputs, 'COPYING.LGPLv2.1'),
+      '--vaapi-license', join(inputs, 'COPYING.VAAPI-MIT'),
+      '--ffmpeg-notice', join(inputs, 'FFMPEG-NOTICE.txt'),
+      '--builtin-apps-dir', builtinApps,
+      '--signing-key', keyPem,
+      '--source', srcRepo,
+      '--output', join(root, 'out-macho'),
+    ],
+    { encoding: 'utf8' },
+  );
+  assert.notEqual(machoRes.status, 0, 'package-runtime-release.mjs must refuse non-ELF binaries');
+  assert.match(machoRes.stderr, /not a Linux ELF binary/);
 });
 
 test('Row 1452: Dockerfile managed-release-artifacts and release-bundle workflow enforce ELF portability across all Linux artifacts', async () => {
@@ -287,9 +344,17 @@ test('Row 1452: package-chariox-setup-linux rejects ELFs with wrong architecture
     /ELF machine .* does not match/,
   );
 
+  // Supplying a macOS Mach-O Setup binary to the Linux .deb packager must fail closed.
+  const machoSetup = join(root, 'macos-chariox-setup');
+  await put(machoSetup, MACHO_64_STUB, 0o755);
+  await assert.rejects(
+    packageSetupLinux(machoSetup, join(root, 'macho.deb'), '0.3.0', 'amd64'),
+    /not a Linux ELF binary/,
+  );
+
   const cliReject = spawnSync(
     process.execPath,
-    [join(repository, 'scripts/lib/linux-elf-portability.mjs'), '--platform', 'linux-x64', '--glibc-floor', '2.0', '--require-elf', hostElf],
+    [join(repository, 'scripts/lib/linux-elf-portability.mjs'), '--platform', 'linux-x64', '--glibc-floor', '2.0', hostElf],
     { encoding: 'utf8' },
   );
   assert.equal(cliReject.status, 1, 'CLI must exit non-zero on GLIBC above floor');
