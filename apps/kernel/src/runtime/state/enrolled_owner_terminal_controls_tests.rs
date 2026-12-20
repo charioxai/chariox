@@ -302,7 +302,8 @@ fn row_1455_owner_authorized_agents_can_start_and_control_goals() {
         )
         .expect_err("missing goal should reach goal lookup");
         assert!(
-            err.to_string().contains("goal unavailable in this room"),
+            err.to_string()
+                .contains("no active goal on the focused agent"),
             "{class:?} owner caller must not be blocked by Terminal-only check; got: {err}"
         );
 
@@ -311,7 +312,7 @@ fn row_1455_owner_authorized_agents_can_start_and_control_goals() {
         assert!(
             !guest_err
                 .to_string()
-                .contains("goal unavailable in this room"),
+                .contains("no active goal on the focused agent"),
             "{class:?} guest caller must still be refused by owner check; got: {guest_err}"
         );
     }
