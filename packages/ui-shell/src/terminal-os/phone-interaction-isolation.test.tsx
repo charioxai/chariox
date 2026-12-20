@@ -413,8 +413,10 @@ test("shell and phone stylesheets avoid global universal sibling, inert, and inh
   assert.ok(kbdHiddenRule.includes("clip-path:"), "hidden keyboard must clip hit-testing without inherited pointer-events")
   assert.ok(!kbdHiddenRule.includes("pointer-events"), "hidden keyboard must not toggle inherited pointer-events")
 
-  assert.doesNotMatch(phonePromptStyles, /\.dock\[data-phone-typing="true"\][^}]*visibility\s*:\s*hidden/)
-  assert.doesNotMatch(phoneShellStyles, /\[data-phone-window="true"\]\s*>\s*\.dock[^}]*visibility\s*:\s*hidden/)
+  assert.doesNotMatch(phonePromptStyles, /\.dock\[data-phone-typing="true"\][^}]*(?<!-)visibility\s*:\s*hidden/)
+  assert.match(phonePromptStyles, /\.dock\[data-phone-typing="true"\][^}]*content-visibility\s*:\s*hidden/)
+  assert.doesNotMatch(phoneShellStyles, /\[data-phone-window="true"\]\s*>\s*\.dock[^}]*(?<!-)visibility\s*:\s*hidden/)
+  assert.match(phoneShellStyles, /\[data-phone-window="true"\]\s*>\s*\.dock[^}]*content-visibility\s*:\s*hidden/)
   assert.doesNotMatch(phoneShellStyles, /\[data-phone-switcher="true"\][^}]*pointer-events\s*:\s*none/)
 
   // Hover/focus-within rules on room-agent-item avoid universal `> *` descendant wildcards.
