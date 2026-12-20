@@ -3,6 +3,10 @@
 //! secondary, imx371 front, qcom-camss, leds_qcom_flash white:flash / yellow:flash).
 use super::camera::{CameraBackend, CaptureOutput};
 use super::camera_colour::SensorColourProfile;
+use super::camera_thermal::{
+    thermal_stop_error, CameraThermalGuard, ThermalAction, VIEWFINDER_THERMAL_DOWNSHIFT_FPS,
+    VIEWFINDER_THERMAL_DOWNSHIFT_MAX_H, VIEWFINDER_THERMAL_DOWNSHIFT_MAX_W,
+};
 use super::camera_viewfinder::{StreamFailure, ViewfinderStream};
 use crate::error::DaemonError;
 use crate::local::{CameraDevice, CameraFacing, CameraFlashMode, CameraResolution};
@@ -94,6 +98,9 @@ pub(crate) struct LinuxCameraBackend {
     viewfinder: ViewfinderStream,
     /// Deadline for one viewfinder picture (startup or fresh frame after a mid-stream stall).
     preview_timeout: Duration,
+    /// Linux thermal guard: downshifts live preview to `640x360 @ 10 fps` after 20 s >= 60 C and
+    /// stops preview cleanly at >= 70 C.
+    thermal: CameraThermalGuard,
 }
 
 impl LinuxCameraBackend {
@@ -112,7 +119,14 @@ impl LinuxCameraBackend {
             libcamerasrc: std::sync::OnceLock::new(),
             viewfinder: ViewfinderStream::new(VIEWFINDER_IDLE),
             preview_timeout: PREVIEW_TIMEOUT,
+            thermal: CameraThermalGuard::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_thermal_guard(mut self, thermal: CameraThermalGuard) -> Self {
+        self.thermal = thermal;
+        self
     }
 
     #[cfg(test)]
@@ -313,14 +327,14 @@ impl LinuxCameraBackend {
         args.extend([
             "!".into(),
             "capsfilter".into(),
-            preview_source_caps(plan.source_res),
+            preview_source_caps(plan.source_res, plan.max_fps),
             "!".into(),
             "identity".into(),
             format!("eos-after={VIEWFINDER_MAX_PICTURES}"),
             "!".into(),
             "videorate".into(),
             "drop-only=true".into(),
-            format!("max-rate={VIEWFINDER_MAX_FPS}"),
+            format!("max-rate={}", plan.max_fps),
             "!".into(),
             "queue".into(),
             "max-size-buffers=2".into(),
@@ -602,9 +616,23 @@ impl CameraBackend for LinuxCameraBackend {
 
     fn stop_preview(&self) {
         self.viewfinder.stop();
+        self.thermal.reset();
+    }
+
+    fn check_viewfinder_thermal_stop(&self) -> Result<(), DaemonError> {
+        if self.thermal.evaluate() == ThermalAction::Stop {
+            self.viewfinder.stop();
+            return Err(thermal_stop_error());
+        }
+        Ok(())
     }
 
     fn warm_preview(&self, camera: &CameraDevice, resolution: CameraResolution, zoom_tenths: u16) {
+        let thermal = self.thermal.evaluate();
+        if thermal == ThermalAction::Stop {
+            self.viewfinder.stop();
+            return;
+        }
         let Ok(node) = self.resolve_node(&camera.id) else {
             return;
         };
@@ -614,7 +642,12 @@ impl CameraBackend for LinuxCameraBackend {
         let Some(name) = node.libcamera_name.as_deref() else {
             return;
         };
-        let plan = ViewfinderPlan::for_node(&node, resolution, zoom_tenths);
+        let plan = ViewfinderPlan::for_node(
+            &node,
+            resolution,
+            zoom_tenths,
+            thermal == ThermalAction::Downshift,
+        );
         let key = plan.key(name, zoom_tenths);
         self.viewfinder
             .warm(&key, || self.build_stream_preview_cmd(&node, name, plan));
@@ -630,12 +663,21 @@ impl CameraBackend for LinuxCameraBackend {
         if self.libcamerasrc.get() != Some(&true) {
             return None;
         }
+        let thermal = self.thermal.evaluate();
+        if thermal == ThermalAction::Stop {
+            return None;
+        }
         let nodes = self
             .fresh_nodes()
             .or_else(|| self.cached_pipewire_nodes())?;
         let node = nodes.into_iter().find(|n| n.device.id == camera.id)?;
         let name = node.libcamera_name.as_deref()?;
-        let plan = ViewfinderPlan::for_node(&node, resolution, zoom_tenths);
+        let plan = ViewfinderPlan::for_node(
+            &node,
+            resolution,
+            zoom_tenths,
+            thermal == ThermalAction::Downshift,
+        );
         let key = plan.key(name, zoom_tenths);
         let bytes = self.viewfinder.try_take_ready(&key)?;
         if bytes.len() > super::camera_media::MAX_APP_MEDIA_RAW_BYTES {
@@ -675,8 +717,22 @@ impl CameraBackend for LinuxCameraBackend {
         zoom_tenths: u16,
         _flash: CameraFlashMode,
     ) -> Result<CaptureOutput, DaemonError> {
+        let thermal = self.thermal.evaluate();
+        if thermal == ThermalAction::Stop {
+            self.viewfinder.stop();
+            super::log_warn(
+                "Camera viewfinder paused by thermal guard",
+                serde_json::json!({"camera": camera.id}),
+            );
+            return Err(thermal_stop_error());
+        }
         let node = self.resolve_node(&camera.id)?;
-        let plan = ViewfinderPlan::for_node(&node, resolution, zoom_tenths);
+        let plan = ViewfinderPlan::for_node(
+            &node,
+            resolution,
+            zoom_tenths,
+            thermal == ThermalAction::Downshift,
+        );
         if let (true, Some(name)) = (
             self.libcamerasrc_installed(),
             node.libcamera_name.as_deref(),
@@ -685,10 +741,17 @@ impl CameraBackend for LinuxCameraBackend {
         }
         // Switching from a libcamerasrc camera to a PipeWire/V4L2 camera must release the previous stream first.
         self.viewfinder.stop();
-        // The PipeWire/V4L2 one-shot path rescales after `videocrop`, so its output dimensions are always the
-        // full oriented preview resolution rather than the single-scaler cropped size.
-        let preview_res =
-            oriented_resolution(node.device.rotation_degrees, preview_resolution(resolution));
+        // The PipeWire/V4L2 one-shot path rescales after `videocrop`, so its output dimensions are the
+        // full oriented preview resolution (capped to 640x360 when thermal downshift is active).
+        let base_preview = preview_resolution(resolution);
+        let preview_res = oriented_resolution(
+            node.device.rotation_degrees,
+            if thermal == ThermalAction::Downshift {
+                thermal_downshift_resolution(base_preview)
+            } else {
+                base_preview
+            },
+        );
         let tmp = std::env::temp_dir().join(format!(
             "chariox-camera-preview-{}-{}.jpg",
             std::process::id(),
@@ -728,7 +791,9 @@ impl CameraBackend for LinuxCameraBackend {
         // full-resolution JPEG without tearing down or restarting the sensor pipeline (~100 ms vs ~1.05 s).
         if flash == CameraFlashMode::Off && self.libcamerasrc_installed() {
             if let Some(name) = node.libcamera_name.as_deref() {
-                let plan = ViewfinderPlan::for_node(&node, resolution, zoom_tenths);
+                let thermal_downshift = self.thermal.evaluate() == ThermalAction::Downshift;
+                let plan =
+                    ViewfinderPlan::for_node(&node, resolution, zoom_tenths, thermal_downshift);
                 if plan.zsl_res == Some(out_res) {
                     let key = plan.key(name, zoom_tenths);
                     let zsl_timeout = self.capture_timeout.min(Duration::from_secs(3));
@@ -1032,47 +1097,85 @@ fn build_source_args(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewfinderPlan {
-    /// Pre-crop, pre-rotation resolution negotiated on `libcamerasrc` and `videoscale` (`<= 1280x960`).
+    /// Pre-crop, pre-rotation resolution negotiated on `libcamerasrc` and `videoscale` (`<= 1280x960`, or
+    /// `<= 640x360` when thermal downshift is active).
     source_res: CameraResolution,
     /// Actual post-crop, pre-rotation resolution emitted by `videocrop` (equals `source_res` at 1.0x zoom).
     cropped_res: CameraResolution,
     /// Actual post-crop, post-rotation preview dimensions reported to clients.
     preview_res: CameraResolution,
+    /// Viewfinder frame-rate cap (`15` normally, `10` under thermal downshift).
+    max_fps: u32,
     /// Non-`None` only when the actual viewfinder JPEG matches the requested oriented photo dimensions.
-    /// High-zoom (`> 2.0x`) frames clamped below the requested size return `None` so photo capture falls back
-    /// to the dedicated one-shot full-resolution pipeline instead of silently saving an undersized frame.
+    /// High-zoom (`> 2.0x`) and thermally downshifted frames smaller than the requested size return `None`
+    /// so photo capture falls back to the dedicated one-shot full-resolution pipeline instead of silently
+    /// saving an undersized frame.
     zsl_res: Option<CameraResolution>,
 }
 
 impl ViewfinderPlan {
-    fn for_node(node: &LinuxCameraNode, requested: CameraResolution, zoom_tenths: u16) -> Self {
+    fn for_node(
+        node: &LinuxCameraNode,
+        requested: CameraResolution,
+        zoom_tenths: u16,
+        thermal_downshift: bool,
+    ) -> Self {
         let rot = node.device.rotation_degrees;
         let base_sensor = preview_resolution(requested);
-        let source_res = preview_source_resolution(base_sensor, zoom_tenths);
+        let source_res = if thermal_downshift {
+            thermal_downshift_resolution(base_sensor)
+        } else {
+            preview_source_resolution(base_sensor, zoom_tenths)
+        };
         let cropped_res = preview_cropped_resolution(source_res, zoom_tenths);
         let preview_res = oriented_resolution(rot, cropped_res);
+        let max_fps = if thermal_downshift {
+            VIEWFINDER_THERMAL_DOWNSHIFT_FPS
+        } else {
+            VIEWFINDER_MAX_FPS
+        };
         let requested_oriented = oriented_resolution(rot, requested);
         // Zero-Shutter-Lag reuses the single lightweight viewfinder stream only when the actual
         // post-crop, post-rotation viewfinder frame matches the requested photo dimensions;
-        // larger photo resolutions (720p/1080p) and clamped high-zoom frames (>2.0x) stop preview
-        // cleanly on shutter and run the dedicated one-shot quality=85 photo pipeline.
+        // larger photo resolutions (720p/1080p), clamped high-zoom frames (>2.0x), and thermally
+        // downshifted streams stop preview cleanly on shutter and run the dedicated photo pipeline.
         let zsl_res = (requested_oriented == preview_res).then_some(preview_res);
         Self {
             source_res,
             cropped_res,
             preview_res,
+            max_fps,
             zsl_res,
         }
     }
 
     fn key(&self, libcamera_name: &str, zoom_tenths: u16) -> String {
         format!(
-            "{libcamera_name}|{}x{}->{}x{}|{zoom_tenths}",
+            "{libcamera_name}|{}x{}->{}x{}|{zoom_tenths}|{}fps",
             self.source_res.width,
             self.source_res.height,
             self.preview_res.width,
-            self.preview_res.height
+            self.preview_res.height,
+            self.max_fps,
         )
+    }
+}
+
+/// Aspect-preserving even resolution clamped inside `640x360` when thermal downshift is active.
+fn thermal_downshift_resolution(base: CameraResolution) -> CameraResolution {
+    let w = base.width.max(2);
+    let h = base.height.max(2);
+    if w <= VIEWFINDER_THERMAL_DOWNSHIFT_MAX_W && h <= VIEWFINDER_THERMAL_DOWNSHIFT_MAX_H {
+        return CameraResolution {
+            width: (w & !1).max(2),
+            height: (h & !1).max(2),
+        };
+    }
+    let scale = (f64::from(VIEWFINDER_THERMAL_DOWNSHIFT_MAX_W) / f64::from(w))
+        .min(f64::from(VIEWFINDER_THERMAL_DOWNSHIFT_MAX_H) / f64::from(h));
+    CameraResolution {
+        width: (((f64::from(w) * scale).round() as u32) & !1).max(2),
+        height: (((f64::from(h) * scale).round() as u32) & !1).max(2),
     }
 }
 
@@ -1142,23 +1245,26 @@ fn preview_cropped_resolution(source_res: CameraResolution, zoom_tenths: u16) ->
 }
 
 /// Ordered GStreamer `capsfilter` preference string placed immediately after `libcamerasrc`:
-/// 1. Exact preview/pre-crop size in a `jpegenc`-native pixel format at `framerate=15/1` (throttles `libcamera`
-///    SoftISP via `controls::FrameDurationLimits` and avoids `videoconvert` + `videoscale` copies).
-/// 2. Exact preview/pre-crop size in any raw format at `framerate=15/1`.
+/// 1. Exact preview/pre-crop size in a `jpegenc`-native pixel format at `framerate={max_fps}/1`.
+/// 2. Exact preview/pre-crop size in any raw format at `framerate={max_fps}/1`.
 /// 3. Exact preview/pre-crop size in a `jpegenc`-native format at any sensor framerate (for discrete-fps cameras).
-/// 4. Bounded size (`<= 1280x960`) at `framerate=15/1` (e.g. 4:3-only sensors pick `640x480@15`).
+/// 4. Bounded size (`<= 1280x960`) at `framerate={max_fps}/1` (e.g. 4:3-only sensors pick `640x480@15`).
 /// 5. Bounded size (`<= 1280x960`) at any framerate.
-/// 6. Unconstrained `video/x-raw` fallback so unusual sensors never fail caps negotiation.
-fn preview_source_caps(target: CameraResolution) -> String {
+/// 6. Any fixed sensor size in a `jpegenc`-native format at `framerate={max_fps}/1` (keeps upstream framerate
+///    active on fixed-mode SoftISP sensors like OnePlus 6 `imx376` `2560x1600` / `imx371` `4096x2160`).
+/// 7. Any fixed sensor size in any raw format at `framerate={max_fps}/1`.
+/// 8. Unconstrained `video/x-raw` fallback so unusual sensors never fail caps negotiation.
+fn preview_source_caps(target: CameraResolution, max_fps: u32) -> String {
     let cap_w = target.width.clamp(640, VIEWFINDER_MAX_SOURCE_W);
     let cap_h = target.height.clamp(480, VIEWFINDER_MAX_SOURCE_H);
-    let fps = VIEWFINDER_MAX_FPS;
     format!(
-        "caps=\"video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},width={w},height={h},framerate={fps}/1;\
-video/x-raw,width={w},height={h},framerate={fps}/1;\
+        "caps=\"video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},width={w},height={h},framerate={max_fps}/1;\
+video/x-raw,width={w},height={h},framerate={max_fps}/1;\
 video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},width={w},height={h};\
-video/x-raw,width=[1,{cap_w}],height=[1,{cap_h}],framerate={fps}/1;\
+video/x-raw,width=[1,{cap_w}],height=[1,{cap_h}],framerate={max_fps}/1;\
 video/x-raw,width=[1,{cap_w}],height=[1,{cap_h}];\
+video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},framerate={max_fps}/1;\
+video/x-raw,framerate={max_fps}/1;\
 video/x-raw\"",
         w = target.width,
         h = target.height,
@@ -1228,12 +1334,10 @@ fn build_preview_transform_args(
     let aspect_gcd = gcd_u32(plan.source_res.width.max(1), plan.source_res.height.max(1));
     let aspect_w = plan.source_res.width.max(1) / aspect_gcd;
     let aspect_h = plan.source_res.height.max(1) / aspect_gcd;
-    // Live viewfinder uses one bilinear scaler (`method=1`, `n-threads=2`) and a single-thread `videoconvert`
-    // (both act as zero-copy passthrough when `capsfilter` negotiates native preview size and format).
+    // Live viewfinder scales and crops BEFORE `videoconvert` (`n-threads=1`) so fixed-mode SoftISP sensors
+    // that output 4-9 MP `RGBA` frames (e.g. OnePlus 6 `imx376` 2560x1600, `imx371` 4096x2160) only convert
+    // the small `<= 640x360` post-scale frame instead of millions of raw pixels every frame.
     let mut args = vec![
-        "!".into(),
-        "videoconvert".into(),
-        format!("n-threads={VIEWFINDER_CONVERT_THREADS}"),
         "!".into(),
         "aspectratiocrop".into(),
         format!("aspect-ratio={aspect_w}/{aspect_h}"),
@@ -1266,6 +1370,11 @@ fn build_preview_transform_args(
             format!("bottom={crop_bottom}"),
         ]);
     }
+    args.extend([
+        "!".into(),
+        "videoconvert".into(),
+        format!("n-threads={VIEWFINDER_CONVERT_THREADS}"),
+    ]);
     args.extend(colour.transform_elements());
     args.extend(videoflip_args(rotation_degrees));
     args
