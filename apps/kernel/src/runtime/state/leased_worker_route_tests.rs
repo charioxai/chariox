@@ -88,7 +88,8 @@ async fn prompt_completion_uses_the_connected_worker_without_new_discovery() {
     use crate::session::{PromptCompletion, PromptQueueItem, PromptStatus};
 
     let mut home = leased_home("leased-route-completion").await;
-    home.state
+    let prompt_id = home
+        .state
         .with_app_side_effect(|app| {
             let attachment = crate::app::KernelSessionService::new(app)
                 .attach(crate::attachment::AttachRequest::new(
@@ -98,23 +99,28 @@ async fn prompt_completion_uses_the_connected_worker_without_new_discovery() {
                 ))
                 .unwrap();
             let prompt = PromptQueueItem::new(
-                "home-prompt",
+                app.sessions_mut().reserve_prompt_id(),
                 attachment.id(),
                 home.agent_id.as_str(),
                 "finish",
                 PromptStatus::Queued,
             );
-            app.prompt_owner_submit_prepared_prompt(&home.session_id, prompt, false)
-                .unwrap();
+            let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+                .prompt_owner_submit_prepared_prompt(&home.session_id, prompt, false)
+                .unwrap()
+            else {
+                panic!("the worker prompt must be active");
+            };
             app.mark_active_prompt_delivery(
                 &home.session_id,
                 &home.agent_id,
-                "home-prompt",
+                prompt.id(),
                 crate::session::DurablePromptDeliveryPhase::Delivered,
                 Some(WORKER_RUN.into()),
                 None,
             )
             .unwrap();
+            prompt.id().to_owned()
         })
         .await;
     let complete = home.state.complete_remote_agent_prompt_if_remote(
@@ -148,8 +154,8 @@ async fn prompt_completion_uses_the_connected_worker_without_new_discovery() {
         request,
         RelayPeerRequest::CompleteLeasedPrompt {
             leased_agent_id, home_prompt_id, worker_provider_run_id,
-        } if leased_agent_id == LEASED_AGENT && home_prompt_id == "home-prompt"
+        } if leased_agent_id == LEASED_AGENT && home_prompt_id == prompt_id
             && worker_provider_run_id == WORKER_RUN
     ));
-    assert_eq!(result.unwrap().unwrap().completed.id(), "home-prompt");
+    assert_eq!(result.unwrap().unwrap().completed.id(), prompt_id);
 }
