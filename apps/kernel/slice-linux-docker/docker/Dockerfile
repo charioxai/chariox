@@ -136,14 +136,21 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
 FROM node:22.17.1-bookworm@sha256:37ff334612f77d8f999c10af8797727b731629c26f2e83caa6af390998bdc49c AS cli-builder
 # The artifact builder supplies the full, immutable repository checkout.
 # Slice image builds consume the resulting prebuilt CLI from their signed context.
+ARG TARGETARCH
 WORKDIR /opt/chariox-source
 RUN npm install --global bun@1.4.2 pnpm@9.15.0
 RUN --mount=type=bind,from=cli-source,target=/src \
-    cp -a /src/. . \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) cli_target="linux-x64"; expected_e_machine=62 ;; \
+      arm64|aarch64) cli_target="linux-arm64"; expected_e_machine=183 ;; \
+      *) echo "unsupported CLI target architecture: ${TARGETARCH:-$(uname -m)}" >&2; exit 2 ;; \
+    esac \
+    && cp -a /src/. . \
     && pnpm install --frozen-lockfile \
     && pnpm --filter @chariox/cli run build \
     && version="$(awk -F '"' '/^version = / {print $2; exit}' apps/kernel/Cargo.toml)" \
-    && bun apps/cli/scripts/compile.mjs --target linux-x64 --outfile /out/chariox --version "$version" \
+    && bun apps/cli/scripts/compile.mjs --target "$cli_target" --outfile /out/chariox --version "$version" \
+    && node -e 'const fs=require("fs");const b=fs.readFileSync("/out/chariox");if(b.subarray(0,4).toString("hex")!=="7f454c46"||b.readUInt16LE(18)!==Number(process.argv[1])){console.error("unexpected CLI ELF machine:", b.readUInt16LE(18), "expected:", process.argv[1]);process.exit(1)}' "$expected_e_machine" \
     && test "$(/out/chariox --version)" = "chariox $version"
 
 FROM scratch AS managed-release-artifacts

@@ -39,6 +39,7 @@ fn option(class_id: &str, vcpu: u32, amount_micros: u64) -> MachineOption {
             currency: "EUR".into(),
         },
         available: true,
+        architecture: None,
         note: None,
     }
 }

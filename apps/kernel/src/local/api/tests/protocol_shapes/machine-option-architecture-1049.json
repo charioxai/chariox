@@ -1,0 +1,11 @@
+{
+  "protocol_version": 1049,
+  "relay_peer_protocol_version": 464,
+  "requests": [
+    { "MachineAcquisition": { "action": "options", "architecture": "arm64" } },
+    { "MachineAcquisition": { "action": "options", "query": "arm64", "region": "fsn1", "architecture": "aarch64", "min_vcpu": 4, "min_ram_gb": 8, "max_rate_per_minute_micros": 1000 } }
+  ],
+  "responses": [
+    { "MachineAcquisition": { "result": { "options": [ { "class_id": "agent-arm-s", "region": "fsn1", "vcpu": 4, "ram_gb": 8.0, "disk_gb": 80, "rate_per_minute": { "amount_micros": 100, "currency": "EUR" }, "available": true, "architecture": "arm64", "note": "Architecture: arm64 (aarch64)." }, { "class_id": "agent-vm-s", "region": "auto", "vcpu": 2, "ram_gb": 4.0, "disk_gb": 51, "rate_per_minute": { "amount_micros": 284, "currency": "EUR" }, "available": true } ], "default": null } } }
+  ]
+}

@@ -299,6 +299,9 @@ pub struct MachineOption {
     pub disk_gb: u32,
     pub rate_per_minute: JobMachineRate,
     pub available: bool,
+    /// CPU architecture of the machine (e.g. `"x86_64"` or `"arm64"`); omitted defaults to `"x86_64"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
     /// A display note from the service, shown beside the option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,

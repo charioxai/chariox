@@ -111,8 +111,8 @@ test("machine needs a known verb and a class", async () => {
 const reading = { limits: { account: { machines_at_once: 4, spend_per_day_micros: 10_000_000, currency: "EUR", version: 1 }, no_ask: { enabled: true, spend_per_day_micros: 15_000_000, effective_spend_per_day_micros: 10_000_000, clamped: true } } }
 
 test("machine options sends the search filters that were named", async () => {
-  const result = await run(["machine", "options", "--query", "gpu north", "--min-vcpu", "8", "--min-ram-gb", "32", "--max-rate", "0.05"], answer({ options: [], default: null }))
-  assert.deepEqual(result.requests, [{ MachineAcquisition: { action: "options", query: "gpu north", min_vcpu: 8, min_ram_gb: 32, max_rate_per_minute_micros: 50_000 } }])
+  const result = await run(["machine", "options", "--query", "gpu north", "--arch", "arm64", "--min-vcpu", "8", "--min-ram-gb", "32", "--max-rate", "0.05"], answer({ options: [], default: null }))
+  assert.deepEqual(result.requests, [{ MachineAcquisition: { action: "options", query: "gpu north", architecture: "arm64", min_vcpu: 8, min_ram_gb: 32, max_rate_per_minute_micros: 50_000 } }])
   const malformed = await run(["machine", "options", "--min-vcpu", "many"], answer({ options: [], default: null }))
   assert.deepEqual(malformed.requests, [])
   assert.notEqual(malformed.exit, undefined)

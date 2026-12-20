@@ -898,4 +898,7 @@ pub use workspace::*;
 /// Local 1041 (row 1246, relay peer unchanged): dictation `set_languages {languages, auto_detect}` replaces
 /// `set_language`, and status reports `languages`, `auto_detect` and `languages_chosen`.
 /// Local 1041 (row 1399): `PowerState.not_charging_reason` (`NotChargingReason`) explaining why a plugged-in battery is not charging.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
+/// Local 1049 (row 834, relay peer unchanged): `MachineOption` carries optional `architecture`
+/// (e.g. `"x86_64"` or `"arm64"`) and `MachineAcquisitionRequest::Options` accepts optional
+/// `architecture` filter.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1049;

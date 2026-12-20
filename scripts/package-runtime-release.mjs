@@ -58,7 +58,12 @@ for (const [name, bytes] of [['com.chariox.mail.chariox-app', mailArchive], ['co
   builtinTreeHash.update(bytes)
 }
 const builtinAppsTreeDigest = `sha256:${builtinTreeHash.digest('hex')}`
-const attestation = Buffer.from(JSON.stringify({ schemaVersion: 1, sourceCommit, sourceTree, target: 'x86_64-unknown-linux-gnu', artifacts: [
+const SUPPORTED_TARGETS = new Set(['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'])
+const target = options['--target'] ?? 'x86_64-unknown-linux-gnu'
+if (!SUPPORTED_TARGETS.has(target)) {
+  throw new Error('unsupported --target: expected x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu')
+}
+const attestation = Buffer.from(JSON.stringify({ schemaVersion: 1, sourceCommit, sourceTree, target, artifacts: [
   { name: 'chariox-kernel', sha256: sha(kernel) },
   { name: 'chariox-managed-bootstrap', sha256: sha(bootstrap) },
   { name: 'chariox-relay', sha256: sha(relay) },
