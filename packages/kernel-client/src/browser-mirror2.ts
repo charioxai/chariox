@@ -70,6 +70,13 @@ function wireBytes(packet: Mirror2WirePacket): number {
   return bytes
 }
 function bytesOf(data: string): Uint8Array { return Uint8Array.from(atob(data), c => c.charCodeAt(0)) }
+export function mirror2TileMime(bytes: Uint8Array): 'image/webp' | 'image/png' {
+  return bytes.length >= 12 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+    ? 'image/webp'
+    : 'image/png'
+}
 async function digest(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>)), b => b.toString(16).padStart(2, '0')).join('')
 }
@@ -1078,7 +1085,8 @@ export class BrowserMirror2Renderer {
   private tile(tile: Mirror2Tile): void {
     const element = this.dom.get(tile.node_id) as HTMLElement | undefined; if (!element) return
     const old = this.tileUrls.get(tile.node_id); if (old) URL.revokeObjectURL(old)
-    const url = URL.createObjectURL(new Blob([bytesOf(tile.data_base64) as Uint8Array<ArrayBuffer>], { type: 'image/png' })); this.tileUrls.set(tile.node_id, url)
+    const bytes = bytesOf(tile.data_base64) as Uint8Array<ArrayBuffer>
+    const url = URL.createObjectURL(new Blob([bytes], { type: mirror2TileMime(bytes) })); this.tileUrls.set(tile.node_id, url)
     this.tileBoxes.set(tile.node_id, { x: tile.x, y: tile.y, width: tile.width, height: tile.height })
     const record = this.records.get(tile.node_id), clear = tile.data_base64 === CLEAR_STILL, wasClear = this.clearTiles.has(tile.node_id)
     if (clear) this.clearTiles.add(tile.node_id); else this.clearTiles.delete(tile.node_id)

@@ -1802,3 +1802,37 @@ test('B3: a click right after unanswered hover moves is written at once, and the
     assert.deepEqual(await page.evaluate(() => window.sent.filter(a => a.kind !== 'move' && a.kind !== 'scroll_to').map(a => a.kind)), ['click'], 'B3: the click is written behind unanswered moves');
   } finally { await page.close(); }
 });
+
+test('Row 1449: BrowserMirror2Renderer tags WebP video tile Blobs as image/webp and paints them', async () => {
+  const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+  try {
+    await page.goto(url);
+    const webpB64 = await page.evaluate(async () => {
+      window.r = new Mirror2.BrowserMirror2Renderer(document.getElementById('c'), async () => {});
+      await window.r.ready();
+      const c = document.createElement('canvas'); c.width = 120; c.height = 80;
+      const g = c.getContext('2d'); g.fillStyle = '#e11d48'; g.fillRect(0, 0, 120, 80);
+      return c.toDataURL('image/webp', 0.85).split(',')[1];
+    });
+    await apply(page, {
+      ...snapshot(page2([{ id: 'n4', parent: 'n3', kind: 'tile', tag: 'video', attrs: { style: 'display:block;width:120px;height:80px' }, size: [120, 80] }])),
+      tiles: [{ node_id: 'n4', x: 0, y: 0, width: 120, height: 80, data_base64: webpB64 }],
+    });
+    await page.waitForFunction(() => window.r.acceptsInput, {}, { timeout: 3000 });
+    const info = await page.evaluate(async () => {
+      const video = window.r.frame.contentDocument.querySelector('video');
+      const bg = getComputedStyle(video).backgroundImage;
+      const m = /url\("([^"]+)"\)/.exec(bg);
+      const blob = m ? await (await fetch(m[1])).blob() : null;
+      const img = new Image();
+      const dims = await new Promise(resolve => {
+        img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight });
+        img.onerror = () => resolve(null);
+        img.src = m?.[1] ?? '';
+      });
+      return { mime: blob?.type ?? null, dims };
+    });
+    assert.equal(info.mime, 'image/webp', 'WebP tile Blob must carry image/webp MIME type');
+    assert.deepEqual(info.dims, { w: 120, h: 80 }, 'WebP tile Blob must decode at full native size');
+  } finally { await page.close(); }
+});

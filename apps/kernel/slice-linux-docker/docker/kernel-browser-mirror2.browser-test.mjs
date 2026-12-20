@@ -4359,3 +4359,47 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test("Row 1449: opaque video Mirror2 still encodes as WebP at full DPR 2 resolution while transparent video stays lossless PNG", () => mirrored(
+  `<style>body{margin:0;background:#111}#v{display:block;width:640px;height:360px;object-fit:fill}#a{display:block;width:160px;height:90px;object-fit:fill}</style>` +
+  `<video id="v" autoplay muted playsinline></video>` +
+  `<video id="a" src="/alpha.webm" autoplay muted loop playsinline></video>` +
+  `<script>` +
+  `const c=document.createElement('canvas');c.width=1280;c.height=720;const g=c.getContext('2d');` +
+  `const d=g.createImageData(c.width,c.height);` +
+  `for(let y=0;y<c.height;y++)for(let x=0;x<c.width;x++){const i=(y*c.width+x)*4;d.data[i]=(x*13+y*7+(x^y)*3)&255;d.data[i+1]=(y*11+x*5)&255;d.data[i+2]=((x*3)^(y*17))&255;d.data[i+3]=255;}` +
+  `g.putImageData(d,0,0);` +
+  `const v=document.getElementById('v');v.srcObject=c.captureStream(10);v.play().catch(()=>{});` +
+  `</script>`,
+  async ({ host, next, evaluate, subscription_id }) => {
+    for (let i = 0; i < 20; i++) {
+      const ready = await evaluate(`document.getElementById('v').readyState >= 2 && document.getElementById('v').videoWidth === 1280 && document.getElementById('a').readyState >= 2`);
+      if (ready) break;
+      await settle(100);
+    }
+    const stills = new Map();
+    const first = await next(1200);
+    for (const tile of first.tiles ?? []) stills.set(tile.node_id, tile);
+    const stream = host.mirror.streams.get(subscription_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => ({ v: ${stream.world.ref}.idOfNode.call(document.getElementById('v')), a: ${stream.world.ref}.idOfNode.call(document.getElementById('a')) }))()`);
+    assert.ok(ids.v && ids.a, "both videos must be observed");
+    for (let i = 0; i < 8 && (!stills.has(ids.v) || !stills.has(ids.a)); i++) {
+      for (const tile of (await next(1200)).tiles) stills.set(tile.node_id, tile);
+    }
+    const opaqueTile = stills.get(ids.v);
+    const alphaTile = stills.get(ids.a);
+    assert.ok(opaqueTile, "opaque video must produce a Mirror2 still");
+    assert.ok(alphaTile, "transparent video must produce a Mirror2 still");
+    const opaqueBytes = Buffer.from(opaqueTile.data_base64, "base64");
+    assert.equal(opaqueBytes.subarray(0, 4).toString("ascii"), "RIFF", "opaque video still must encode as RIFF/WEBP");
+    assert.equal(opaqueBytes.subarray(8, 12).toString("ascii"), "WEBP", "opaque video still must encode as RIFF/WEBP");
+    assert.ok(opaqueTile.data_base64.length < 300_000, `opaque video WebP must stay well below 512 KB PNG budget (got ${opaqueTile.data_base64.length})`);
+    const alphaBytes = Buffer.from(alphaTile.data_base64, "base64");
+    assert.deepEqual([...alphaBytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10], "transparent video still must stay lossless PNG");
+    const decodedAlpha = decodePng(alphaTile.data_base64, 1);
+    assert(decodedAlpha.pixels.every((v, i) => i % 4 !== 3 || v === 0), "transparent video PNG keeps alpha=0");
+  },
+  { "/alpha.webm": alphaWebm },
+  { device_scale_factor: 2 },
+  { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" },
+));

@@ -2197,15 +2197,23 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           drawnCanvases.add(node);
           if (black) { let flat = false; try { flat = !!node.getContext('2d'); } catch {} if (!flat) return null; }
         }
+        // Row 1449: an opaque <video> frame is already lossy video; encoding its Mirror2 still as WebP
+        // preserves full DPR 2 sharpness while avoiding 512 KB PNG budget exhaustion and half-res downscaling.
+        // Transparent videos (opaque === false) and canvases keep lossless PNG.
+        const preferWebp = video && opaque;
         for (let still = canvas; ;) {
           let data_base64;
           if (typeof still.toDataURL === 'function') {
-            const url = still.toDataURL('image/png');
+            let url = preferWebp ? still.toDataURL('image/webp', 0.85) : '';
+            if (!url.startsWith('data:image/webp;base64,') && !url.startsWith('data:image/png;base64,')) url = still.toDataURL('image/png');
             const comma = url.indexOf(',');
             if (comma < 0) return null;
             data_base64 = url.slice(comma + 1);
           } else {
-            const bytes = new Uint8Array(await (await still.convertToBlob({ type: 'image/png' })).arrayBuffer());
+            const blob = preferWebp
+              ? await still.convertToBlob({ type: 'image/webp', quality: 0.85 }).catch(() => still.convertToBlob({ type: 'image/png' }))
+              : await still.convertToBlob({ type: 'image/png' });
+            const bytes = new Uint8Array(await blob.arrayBuffer());
             let binary = ''; for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
             data_base64 = btoa(binary);
           }
