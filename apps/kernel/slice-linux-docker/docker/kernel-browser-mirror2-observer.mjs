@@ -1260,6 +1260,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // collapse through it; no box (null) for display: none. Only a block-level box in normal block flow whose
     // off-screen ancestors are too, so its width comes from what stays on screen; the viewer checks every box before
     // it hands over. Values are layout units (1/64 px): rounding would add up over hundreds of boxes.
+    const isFlexColumn = style => style.display === 'flex' && style.flexDirection === 'column' && style.flexWrap === 'nowrap' && style.writingMode === 'horizontal-tb';
+    const stretchedFlexItem = (style, parentStyle) => ['normal', 'stretch'].includes(style.alignSelf === 'auto' ? parentStyle.alignItems : style.alignSelf);
     const deferredBox = (node, defer) => {
       if (!defer.scanned.has(node) || defer.shown.has(node) || node.shadowRoot || node.getRootNode() !== document) return null;
       const style = getComputedStyle(node), round = v => Math.round(v * 64) / 64;
@@ -1267,16 +1269,32 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const parent = node.parentElement; if (!parent) return null;
       if (!inFlow(parent, defer) || !['block', 'flow-root', 'list-item', 'flex', 'grid', 'table'].includes(style.display) || style.float !== 'none' || !['static', 'relative'].includes(style.position) || style.transform !== 'none') return null;
       const r = node.getBoundingClientRect(); if (!r.height) return null;
-      const top = collapsed(node, style, r, 'Top'), bottom = collapsed(node, style, r, 'Bottom'); if (top === null || bottom === null) return null;
+      const parentStyle = getComputedStyle(parent);
+      let top, bottom;
+      if (isFlexColumn(parentStyle)) {
+        // A flex-column item keeps its box when stretched across the column without flex-basis/grow/order overrides.
+        // Flex items establish a formatting context, so descendant margins never collapse through them.
+        if (!stretchedFlexItem(style, parentStyle) || style.flexBasis !== 'auto' || parseFloat(style.flexGrow) !== 0 || style.order !== '0' || style.writingMode !== 'horizontal-tb') return null;
+        const pr = parent.getBoundingClientRect();
+        const pContentW = pr.width - parseFloat(parentStyle.paddingLeft) - parseFloat(parentStyle.paddingRight) - parseFloat(parentStyle.borderLeftWidth) - parseFloat(parentStyle.borderRightWidth);
+        const expectedW = pContentW - parseFloat(style.marginLeft) - parseFloat(style.marginRight);
+        if (Math.abs(r.width - expectedW) > 1) return null;
+        top = parseFloat(style.marginTop); bottom = parseFloat(style.marginBottom);
+        if (!(top >= 0) || !(bottom >= 0)) return null;
+      } else {
+        top = collapsed(node, style, r, 'Top'); bottom = collapsed(node, style, r, 'Bottom');
+        if (top === null || bottom === null) return null;
+      }
       const edges = style.boxSizing === 'border-box' ? 0 : ['paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth'].reduce((sum, name) => sum + parseFloat(style[name]), 0);
       return [round(r.x + scrollX), round(r.y + scrollY), round(r.width), round(r.height), round(Math.max(0, r.height - edges)), round(top), round(bottom)];
     };
-    // A container whose children's widths come from it: a block container, on screen or itself sized by such a one.
+    // A container whose children's widths come from it: a block container or nowrap flex column, on screen or itself sized by such a one.
     const inFlow = (element, defer) => {
       let flow = defer.flow.get(element);
       if (flow === undefined) {
-        const style = getComputedStyle(element), parent = element.parentElement;
-        flow = ['block', 'flow-root', 'list-item'].includes(style.display) && (defer.shown.has(element) || !parent || style.float === 'none' && ['static', 'relative'].includes(style.position) && inFlow(parent, defer));
+        const style = getComputedStyle(element), parent = element.parentElement, parentStyle = parent ? getComputedStyle(parent) : null;
+        const stretched = !parentStyle || !isFlexColumn(parentStyle) || stretchedFlexItem(style, parentStyle);
+        flow = (['block', 'flow-root', 'list-item'].includes(style.display) || isFlexColumn(style)) && stretched && (defer.shown.has(element) || !parent || style.float === 'none' && ['static', 'relative'].includes(style.position) && inFlow(parent, defer));
         defer.flow.set(element, flow);
       }
       return flow;

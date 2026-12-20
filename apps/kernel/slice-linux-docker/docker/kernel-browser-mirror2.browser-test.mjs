@@ -3397,6 +3397,43 @@ test("MP-08/MP-10 protocol 629: a kept box the viewer cannot place is caught bef
   });
 });
 
+test("MP-08/MP-10 Row 1449 protocol 629: flex-direction column feeds defer off-screen items on packet 1 while keeping non-column/non-stretch flex safe", async () => {
+  const colFeed = `<ul style="display:flex;flex-direction:column;row-gap:12px;margin:0;padding:0;list-style:none">${Array.from({ length: 80 }, (_, i) => `<li style="display:flex;box-sizing:border-box;padding:12px;border:1px solid #ddd"><div style="flex:1"><h3 style="margin:24px 0 8px">Item ${i}</h3><p style="margin:0 0 16px">Detail line ${i}</p></div></li>`).join("")}</ul>`;
+  await mirrored(keyed({ n: 0 }, colFeed), async ({ subscribe, evaluate }) => {
+    const viewer = await subscribe({ viewport_first: true });
+    const first = await viewer.next();
+    assert.equal(first.snapshot_viewport_complete, true, "flex-column feed must complete viewport on packet 1");
+    assert.equal(first.snapshot_complete, false, "off-screen flex-column items must be deferred to continuation");
+    const deferred = viewportRows(first.nodes).filter(row => row.extra.deferred).map(row => [row.attrs["data-k"], row.extra.deferred]);
+    assert.ok(deferred.length >= 40, `expected >= 40 deferred flex-column items, got ${deferred.length}`);
+    let pkt = first, guard = 0, elements = viewportRows(first.nodes).filter(row => row.element).length;
+    while (!pkt.snapshot_complete && guard++ < 100) {
+      pkt = await viewer.next(300);
+      for (const op of pkt.ops) if (op.op === "children") elements += viewportRows(op.nodes).filter(row => row.element).length;
+    }
+    assert.equal(pkt.snapshot_complete, true);
+    assert.equal(elements, await evaluate("document.getElementsByTagName('*').length"));
+    const { placed, same } = await evaluate(placeholderExpression(deferred));
+    assert.deepEqual({ placed, same }, { placed: true, same: true }, "deferred flex-column boxes must lay out identically without shifting the viewport");
+  });
+  // Non-deferrable flex layouts (row, column-reverse, wrap, align-items:flex-start, flex-basis!=auto, order!=0) must stay safe.
+  const unsafeCases = {
+    flexRow: `<div style="display:flex;flex-direction:row;flex-wrap:wrap">${Array.from({ length: 60 }, (_, i) => `<div style="width:200px"><p>row ${i}</p></div>`).join("")}</div>`,
+    flexStart: `<div style="display:flex;flex-direction:column;align-items:flex-start">${Array.from({ length: 60 }, (_, i) => `<div><p>start ${i} ${i === 59 ? "very wide line" : ""}</p></div>`).join("")}</div>`,
+    flexBasis: `<div style="display:flex;flex-direction:column">${Array.from({ length: 60 }, (_, i) => `<div class="fb-item" style="flex:0 0 80px"><p>basis ${i}</p></div>`).join("")}</div>`,
+    flexReverse: `<div style="display:flex;flex-direction:column-reverse">${Array.from({ length: 60 }, (_, i) => `<div><p>rev ${i}</p></div>`).join("")}</div>`,
+  };
+  for (const [name, body] of Object.entries(unsafeCases)) await mirrored(keyed({ n: 0 }, body), async ({ subscribe, evaluate }) => {
+    const viewer = await subscribe({ viewport_first: true }), first = await viewer.next();
+    const deferredRows = viewportRows(first.nodes).filter(row => row.extra.deferred);
+    const deferred = deferredRows.map(row => [row.attrs["data-k"], row.extra.deferred]);
+    if (name === "flexBasis") assert.equal(deferredRows.filter(row => row.attrs.class === "fb-item").length, 0, "flex-basis!=auto item itself must not be deferred");
+    else assert.equal(deferred.length, 0, `${name}: unsafe flex container must not defer items`);
+    const { placed, same } = await evaluate(placeholderExpression(deferred));
+    assert(!placed || same, `${name}: unsafe flex case must never pass placement with shifted layout`);
+  });
+});
+
 test("MP-08/MP-10 protocol 629: an on-screen image travels while the off-screen rest still streams", () => mirrored(`<img src="/top.svg" width="40" height="40">${Array.from({ length: 3000 }, (_, i) => `<p>Paragraph ${i} <b>bold</b></p>`).join("")}`, async ({ subscribe }) => {
   const viewer = await subscribe({ viewport_first: true }), wanted = r => Buffer.from(r.data_base64, "base64").toString().includes("#0a0b0c");
   let packet = await viewer.next(), early = false, guard = 0;
