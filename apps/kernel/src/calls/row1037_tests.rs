@@ -485,8 +485,8 @@ fn row_1334_alsa_capture_and_playback_pass_low_latency_period_and_start_delay() 
     assert!(
         aplay_line.contains("--period-time=20000")
             && aplay_line.contains("--buffer-time=100000")
-            && aplay_line.contains("--start-delay=40000"),
-        "aplay must configure 20 ms period / 100 ms buffer / 40 ms start delay: {aplay_line}"
+            && aplay_line.contains("--start-delay=20000"),
+        "aplay must configure 20 ms period / 100 ms buffer / 20 ms start delay: {aplay_line}"
     );
     assert_eq!(sink.spawn_count(), 1);
 }

@@ -1240,6 +1240,11 @@ async fn row_1334_first_live_audio_delta_flushes_immediately_without_waiting_for
         synth_to_out.p95_ms.unwrap_or(u64::MAX) <= 5,
         "first audio delta must flush immediately without waiting for the 20 ms tick: {synth_to_out:?}"
     );
+    assert_eq!(
+        phone.voice.sink.stop_count(),
+        0,
+        "idle speech_started between clean turns must not kill and cold-respawn the playback sink"
+    );
 
     let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
 }

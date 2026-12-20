@@ -614,7 +614,9 @@ pub async fn run_live_voice(
                 }
                 Ok(DuplexAction::StopPlayback) => {
                     // The service stops its reply whenever the caller starts; it is an interruption only when the
-                    // caller talked over a reply that was still playing.
+                    // caller talked over a reply that was still playing. Only stop the ALSA sink when playback was
+                    // active so idle caller turns do not needlessly kill and cold-respawn `aplay`.
+                    let was_playing = response_active || reply_playing || !outbound.is_empty();
                     if response_active || !outbound.is_empty() {
                         conversation.barged_in();
                     }
@@ -623,8 +625,11 @@ pub async fn run_live_voice(
                     if let Some(resampler) = downlink_resampler.as_mut() {
                         resampler.reset();
                     }
-                    let _ = sink.stop_playback();
+                    if was_playing {
+                        let _ = sink.stop_playback();
+                    }
                     response_active = false;
+                    reply_playing = false;
                 }
                 Ok(DuplexAction::Transcript { role, text }) => {
                     if role.eq_ignore_ascii_case("user") {

@@ -24,9 +24,12 @@ use crate::outbound_dial::{connect_websocket, WebSocket};
 pub const DUPLEX_AGENT_TOOL_NAME: &str = "ask_chariox_agent";
 pub const OPENAI_REALTIME_URL: &str = "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1";
 pub const OPENAI_REALTIME_SAMPLE_RATE_HZ: u32 = 24_000;
-/// Semantic turn-detection eagerness for OpenAI Realtime GA (`auto` = balanced semantic completion
-/// so finished turns reply quickly without cutting off mid-sentence 400-700 ms pauses).
-pub const OPENAI_REALTIME_VAD_EAGERNESS: &str = "auto";
+/// Semantic turn-detection eagerness for OpenAI Realtime GA (`high` = fast semantic end-of-turn
+/// completion so phone call replies stay under 1.5 s at the ear without blind silence cutoffs).
+pub const OPENAI_REALTIME_VAD_EAGERNESS: &str = "high";
+/// Reasoning effort for OpenAI Realtime GA (`minimal` = skip heavy internal chain-of-thought
+/// before streaming audio; the supervising Chariox Call Agent owns deep reasoning via tool calls).
+pub const OPENAI_REALTIME_REASONING_EFFORT: &str = "minimal";
 pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 1_500;
 pub const MAX_GUIDANCE_CHARS: usize = 1_500;
 const WRITER_CHANNEL_CAPACITY: usize = 256;
@@ -295,6 +298,7 @@ impl OpenAiRealtimeCodec {
             "session": {
                 "type": "realtime",
                 "output_modalities": ["audio"],
+                "reasoning": { "effort": OPENAI_REALTIME_REASONING_EFFORT },
                 "instructions": instructions,
                 "audio": {
                     "input": {

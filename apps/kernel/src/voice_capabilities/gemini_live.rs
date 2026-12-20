@@ -28,6 +28,12 @@ pub const GEMINI_LIVE_DEFAULT_MODEL: &str = "models/gemini-2.5-flash-native-audi
 pub const GEMINI_LIVE_DEFAULT_VOICE: &str = "Puck";
 pub const GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ: u32 = 16_000;
 pub const GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ: u32 = 24_000;
+/// Disable internal thinking tokens on Gemini Live phone calls so first-audio latency stays low
+/// while the supervising Call Agent handles deep reasoning via `ask_chariox_agent`.
+pub const GEMINI_LIVE_THINKING_BUDGET: u32 = 0;
+/// High end-of-speech sensitivity with a 350 ms silence hold for snappy conversational turns.
+pub const GEMINI_LIVE_VAD_END_SENSITIVITY: &str = "END_SENSITIVITY_HIGH";
+pub const GEMINI_LIVE_VAD_SILENCE_MS: u32 = 350;
 
 const WRITER_CHANNEL_CAPACITY: usize = 256;
 
@@ -43,12 +49,21 @@ impl GeminiLiveCodec {
                 "model": model,
                 "generationConfig": {
                     "responseModalities": ["AUDIO"],
+                    "thinkingConfig": {
+                        "thinkingBudget": GEMINI_LIVE_THINKING_BUDGET,
+                    },
                     "speechConfig": {
                         "voiceConfig": {
                             "prebuiltVoiceConfig": {
                                 "voiceName": voice,
                             }
                         }
+                    }
+                },
+                "realtimeInputConfig": {
+                    "automaticActivityDetection": {
+                        "endOfSpeechSensitivity": GEMINI_LIVE_VAD_END_SENSITIVITY,
+                        "silenceDurationMs": GEMINI_LIVE_VAD_SILENCE_MS,
                     }
                 },
                 "systemInstruction": {

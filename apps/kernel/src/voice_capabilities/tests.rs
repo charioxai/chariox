@@ -683,10 +683,10 @@ fn live_voice_choice_names_only_live_voice_providers() {
     }
 }
 
-/// Row 1334: OpenAI Realtime must use semantic end-of-turn detection (`semantic_vad`,
-/// `eagerness: "auto"`) instead of a blind short `silence_duration_ms`, so finished turns reply
-/// quickly without interrupting callers during natural 400-700 ms mid-sentence pauses, while
-/// keeping `interrupt_response`, `near_field` noise reduction, and `gpt-4o-transcribe`.
+/// Row 1334: OpenAI Realtime must use high-eagerness semantic end-of-turn detection (`semantic_vad`,
+/// `eagerness: "high"`) and `reasoning.effort = "minimal"` so finished phone turns reply under 1.5 s
+/// at the ear without blind short silence cutoffs, while keeping `interrupt_response`, `near_field`
+/// noise reduction, and `gpt-4o-transcribe`.
 #[test]
 fn row_1334_openai_realtime_session_update_uses_semantic_vad_without_blind_silence_cutoff() {
     let update: serde_json::Value = serde_json::from_str(
@@ -696,13 +696,33 @@ fn row_1334_openai_realtime_session_update_uses_semantic_vad_without_blind_silen
     let input = &update["session"]["audio"]["input"];
     let vad = &input["turn_detection"];
     assert_eq!(vad["type"], "semantic_vad");
-    assert_eq!(vad["eagerness"], "auto");
+    assert_eq!(vad["eagerness"], "high");
     assert_eq!(vad["create_response"], true);
     assert_eq!(vad["interrupt_response"], true);
     assert!(
         vad.get("silence_duration_ms").is_none(),
         "semantic_vad must not carry a blind silence_duration_ms cutoff: {vad}"
     );
+    assert_eq!(update["session"]["reasoning"]["effort"], "minimal");
     assert_eq!(input["noise_reduction"]["type"], "near_field");
     assert_eq!(input["transcription"]["model"], "gpt-4o-transcribe");
+}
+
+/// Row 1334: Gemini Live setup must disable internal thinking tokens (`thinkingBudget: 0`) and
+/// configure responsive automatic activity detection (`END_SENSITIVITY_HIGH`, `silenceDurationMs: 350`).
+#[test]
+fn row_1334_gemini_live_setup_disables_thinking_and_sets_fast_vad() {
+    let setup: serde_json::Value = serde_json::from_str(&GeminiLiveCodec::setup_frame(
+        GEMINI_LIVE_DEFAULT_MODEL,
+        GEMINI_LIVE_DEFAULT_VOICE,
+        "Be concise.",
+    ))
+    .unwrap();
+    assert_eq!(
+        setup["setup"]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        0
+    );
+    let vad = &setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
+    assert_eq!(vad["endOfSpeechSensitivity"], "END_SENSITIVITY_HIGH");
+    assert_eq!(vad["silenceDurationMs"], 350);
 }

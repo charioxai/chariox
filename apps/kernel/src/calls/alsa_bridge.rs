@@ -26,9 +26,10 @@ pub const DEFAULT_ALSA_CAPTURE_BUFFER_US: u32 = 80_000;
 /// Default ALSA playback buffer duration (100 ms = 5 periods): holds the 60 ms pre-fill lead with
 /// headroom while barge-in still halts uplink speech well under 150 ms via `stop_playback`.
 pub const DEFAULT_ALSA_PLAYBACK_BUFFER_US: u32 = 100_000;
-/// Default ALSA playback start delay (40 ms = 2 periods): strictly positive so `aplay` begins
-/// hardware DMA inside the 60 ms `PlaybackPacer` pre-fill instead of holding the full 100 ms buffer.
-pub const DEFAULT_ALSA_PLAYBACK_START_DELAY_US: u32 = 40_000;
+/// Default ALSA playback start delay (20 ms = 1 period): strictly positive so `aplay` begins
+/// hardware DMA after the first frame inside the 60 ms `PlaybackPacer` pre-fill instead of holding
+/// an extra period before audio reaches the modem uplink.
+pub const DEFAULT_ALSA_PLAYBACK_START_DELAY_US: u32 = 20_000;
 
 /// The streams of one call: the PCMs and format of its [`BridgeHandle`] and the ALSA tools that move the audio.
 #[derive(Debug, Clone, PartialEq, Eq)]
