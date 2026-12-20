@@ -727,3 +727,88 @@ test("loopback server does not attest av1-restricted-chromium when launched in d
   assert.match(terminalDoc.body, /"containment":"desktop-shell"/)
   assert.doesNotMatch(terminalDoc.body, /"containment":"av1-restricted-chromium"/)
 })
+
+test("relay bridge requires Desktop session cookie, exact Host/Origin, wss:// remote target, and chariox-relay subprotocol without leaking cookies", async t => {
+  let receivedUpgradeHeaders = ""
+  const upstreamServer = createHttpServer()
+  upstreamServer.on("upgrade", (req, socket) => {
+    receivedUpgradeHeaders = `${req.url}\n${JSON.stringify(req.headers)}`
+    const key = String(req.headers["sec-websocket-key"] ?? "")
+    const accept = Buffer.from(key).toString("base64")
+    socket.end(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: chariox-relay-binary-v98\r\n\r\n`,
+    )
+  })
+  await new Promise<void>(resolveListen => upstreamServer.listen(0, "127.0.0.1", resolveListen))
+  t.after(() => new Promise<void>(resolveClose => upstreamServer.close(() => resolveClose())))
+  const upstreamPort = (upstreamServer.address() as AddressInfo).port
+
+  const bridgedTargets: string[] = []
+  const loopback = await startDesktopLoopbackServer({
+    webDistRoot: builtWebDist,
+    connectRelayBridgeSocket: target => {
+      bridgedTargets.push(target.href)
+      return createConnection({ host: "127.0.0.1", port: upstreamPort })
+    },
+  })
+  t.after(async () => { await loopback.close() })
+
+  const launched = await rawHttp({
+    port: loopback.port,
+    method: "POST",
+    path: DESKTOP_LAUNCH_PATH,
+    headers: { Host: loopback.host, Origin: "null", "Content-Type": "application/x-www-form-urlencoded" },
+    body: `nonce=${encodeURIComponent(loopback.launchNonce)}`,
+  })
+  assert.equal(launched.status, 200)
+  const setCookie = launched.headers["set-cookie"]
+  const cookieHeader = String(Array.isArray(setCookie) ? setCookie[0] : (setCookie ?? "")).split(";")[0]!
+
+  const sendUpgrade = (path: string, headers: Record<string, string>): Promise<string> =>
+    new Promise((resolveResp, rejectResp) => {
+      const sock = createConnection({ host: "127.0.0.1", port: loopback.port })
+      let buf = ""
+      sock.once("error", rejectResp)
+      sock.on("data", chunk => {
+        buf += chunk.toString("utf8")
+        if (buf.includes("\r\n\r\n")) {
+          sock.destroy()
+          resolveResp(buf)
+        }
+      })
+      const lines = [
+        `GET ${path} HTTP/1.1`,
+        ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version: 13",
+        "",
+        "",
+      ].join("\r\n")
+      sock.write(lines)
+    })
+
+  const validTarget = encodeURIComponent("wss://remote-relay.chariox.test/v1/relay?chariox_transport=chunks-v2")
+  const validPath = `${loopback.relayBridgePath}?target=${validTarget}`
+
+  // Reject missing cookie, null/foreign Origin, non-wss target, loopback target, and non-relay subprotocol.
+  assert.match(await sendUpgrade(validPath, { Host: loopback.host, Origin: loopback.origin, "Sec-WebSocket-Protocol": "chariox-relay-binary-v98" }), /^HTTP\/1\.1 403 /)
+  assert.match(await sendUpgrade(validPath, { Host: loopback.host, Origin: "null", Cookie: cookieHeader, "Sec-WebSocket-Protocol": "chariox-relay-binary-v98" }), /^HTTP\/1\.1 403 /)
+  assert.match(await sendUpgrade(`${loopback.relayBridgePath}?target=${encodeURIComponent("ws://remote-relay.chariox.test/ws")}`, { Host: loopback.host, Origin: loopback.origin, Cookie: cookieHeader, "Sec-WebSocket-Protocol": "chariox-relay-binary-v98" }), /^HTTP\/1\.1 400 /)
+  assert.match(await sendUpgrade(`${loopback.relayBridgePath}?target=${encodeURIComponent("wss://127.0.0.1:443/ws")}`, { Host: loopback.host, Origin: loopback.origin, Cookie: cookieHeader, "Sec-WebSocket-Protocol": "chariox-relay-binary-v98" }), /^HTTP\/1\.1 400 /)
+  assert.match(await sendUpgrade(validPath, { Host: loopback.host, Origin: loopback.origin, Cookie: cookieHeader, "Sec-WebSocket-Protocol": "evil-proto" }), /^HTTP\/1\.1 403 /)
+  assert.deepEqual(bridgedTargets, [])
+
+  // Valid authenticated Desktop upgrade tunnels to remote wss:// relay without forwarding Desktop cookie.
+  const ok = await sendUpgrade(validPath, {
+    Host: loopback.host,
+    Origin: loopback.origin,
+    Cookie: cookieHeader,
+    "Sec-WebSocket-Protocol": "chariox-relay-binary-v98, chariox-relay-binary-v96",
+  })
+  assert.match(ok, /^HTTP\/1\.1 101 Switching Protocols/)
+  assert.deepEqual(bridgedTargets, ["wss://remote-relay.chariox.test/v1/relay?chariox_transport=chunks-v2"])
+  assert.match(receivedUpgradeHeaders, /\/v1\/relay\?chariox_transport=chunks-v2/)
+  assert.equal(receivedUpgradeHeaders.includes(loopback.sessionCookieName), false, "Desktop session cookie must never leak to remote relay")
+})

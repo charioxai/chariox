@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Trusted local loopback asset host for Chariox Desktop (Stage 1 Plan Section 4.3.1).
-// Serves ONLY built static Web OS assets and `/assets/app-view-host/host.html` on 127.0.0.1:<port>.
-// Never proxies requests, never opens WebSockets, and never dials a kernel or relay socket (`no-runtime-proxy`).
+// Serves built static Web OS assets, `/assets/app-view-host/host.html`, local host bridges, and an
+// authenticated loopback-to-`wss://` encrypted relay tunnel on 127.0.0.1:<port> so the restricted
+// Chromium renderer keeps strict loopback-only DNS (`MAP * ~NOTFOUND`) during remote relay pairing.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { readFile, stat } from "node:fs/promises"
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
 import { extname, isAbsolute, relative, resolve } from "node:path"
+import type { Duplex } from "node:stream"
+import { connect as connectTls } from "node:tls"
 
 import { packDevFolder, readSignedCxappPackage, validateWatchDirectory, watchDevFolder, type DevFolderWatcher, type DevPackBundle } from "./dev-folder-watch.js"
 
@@ -96,6 +99,8 @@ export interface DesktopLoopbackServerOptions {
   readonly onNonceConsumed?: () => void
   /** Optional synchronous request observer attached before listening (for diagnostics and race-free testing). */
   readonly onRequest?: (record: DesktopLoopbackRequestRecord) => void
+  /** Optional upstream socket connector for the authenticated `wss://` relay bridge (defaults to TLS). */
+  readonly connectRelayBridgeSocket?: (target: URL) => Duplex
 }
 
 export interface DesktopOpenWithFile {
@@ -119,6 +124,7 @@ export interface DesktopLoopbackServer {
   readonly launchEndpoint: string
   readonly controlToken: string
   readonly terminalPath: string
+  readonly relayBridgePath: string
   readonly sessionCookieName: string
   readonly attestation: DesktopAttestation
   readonly server: Server
@@ -193,6 +199,7 @@ export function buildAttestationScript(
   attestation: DesktopAttestation,
   devFolderBasePath?: string,
   openWithPath?: string,
+  relayBridgePath?: string,
 ): string {
   const payload = JSON.stringify({
     kind: attestation.kind,
@@ -211,7 +218,10 @@ export function buildAttestationScript(
   const openWithBridge = openWithPath
     ? `(()=>{const U=${JSON.stringify(openWithPath)};const toFile=f=>{const b=atob(f.bodyBase64||"");const u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return new File([u],f.name,{type:f.mimeType||"application/octet-stream"})};const consume=async id=>{if(!id)return false;try{const r=await fetch(U+"?id="+encodeURIComponent(id),{method:"DELETE",credentials:"same-origin"});return r.ok}catch{return false}};const subscribe=(fn,onSnapshot)=>{const es=new EventSource(U);es.addEventListener("open-with-snapshot",e=>{if(typeof onSnapshot!=="function")return;try{const d=JSON.parse(e.data);if(d&&Array.isArray(d.pendingIds))onSnapshot(d.pendingIds)}catch{}});es.addEventListener("open-with",e=>{try{const d=JSON.parse(e.data);if(!d||!d.installationId||!Array.isArray(d.files))return;fn({deliveryId:d.deliveryId,installationId:d.installationId,targetWindowId:d.targetWindowId,files:d.files.map(toFile)})}catch{}});return()=>es.close()};Object.defineProperty(globalThis,"__charioxDesktopOpenWith",{value:Object.freeze({subscribe,consume}),writable:false,configurable:false,enumerable:false});})();`
     : ""
-  return hostDef + devBridge + openWithBridge
+  const relayBridge = relayBridgePath
+    ? `(()=>{const P=${JSON.stringify(relayBridgePath)};const NativeWS=globalThis.WebSocket;if(typeof NativeWS!=="function")return;const isLoop=h=>h==="127.0.0.1"||h==="localhost"||h==="[::1]"||h==="::1";function DesktopRelayWebSocket(url,protocols){let next=url;try{const parsed=new URL(String(url),location.href);if(parsed.protocol==="wss:"&&!isLoop(parsed.hostname)){next=location.origin.replace(/^http/,"ws")+P+"?target="+encodeURIComponent(parsed.href)}}catch(err){void err}return protocols===undefined?new NativeWS(next):new NativeWS(next,protocols)}DesktopRelayWebSocket.prototype=NativeWS.prototype;Object.setPrototypeOf(DesktopRelayWebSocket,NativeWS);Object.defineProperty(globalThis,"WebSocket",{value:DesktopRelayWebSocket,writable:false,configurable:false,enumerable:true});})();`
+    : ""
+  return hostDef + devBridge + openWithBridge + relayBridge
 }
 
 /** Injects the desktop attestation script right after `<head>` (or at document start) so it runs before any module script. */
@@ -220,8 +230,9 @@ export function injectDesktopAttestation(
   attestation: DesktopAttestation,
   devFolderBasePath?: string,
   openWithPath?: string,
+  relayBridgePath?: string,
 ): string {
-  const tag = `<script data-chariox-document-script="desktop-attestation">${buildAttestationScript(attestation, devFolderBasePath, openWithPath)}</script>`
+  const tag = `<script data-chariox-document-script="desktop-attestation">${buildAttestationScript(attestation, devFolderBasePath, openWithPath, relayBridgePath)}</script>`
   if (/<head[^>]*>/i.test(html)) {
     return html.replace(/<head([^>]*)>/i, `<head$1>\n    ${tag}`)
   }
@@ -354,6 +365,8 @@ export async function startDesktopLoopbackServer(options: DesktopLoopbackServerO
   const terminalPath = `${DESKTOP_TERMINAL_PATH}/desktop-${instanceId}`
   const devFolderBasePath = `${terminalPath}/dev-folder`
   const openWithPath = `${terminalPath}/open-with`
+  const relayBridgePath = `${terminalPath}/relay-bridge`
+  const activeBridgeSockets = new Set<Duplex>()
   const sessionCookieName = `${DESKTOP_SESSION_COOKIE}_${instanceId.slice(0, 8)}`
   let nonceConsumed = false
   let desktopSessionToken: string | null = null
@@ -812,7 +825,7 @@ export async function startDesktopLoopbackServer(options: DesktopLoopbackServerO
             loopbackPort: boundPort,
             controlPlane: "local",
             ...(options.localKernel ? { localKernel: options.localKernel } : {}),
-          }, devFolderBasePath, openWithPath)
+          }, devFolderBasePath, openWithPath, relayBridgePath)
           : rawHtml
         response.setHeader("Content-Security-Policy", computeDocumentCsp(htmlText, isAttestedEntry ? attestedConnectOrigins : []))
         response.setHeader("Cross-Origin-Opener-Policy", "same-origin")
@@ -829,6 +842,115 @@ export async function startDesktopLoopbackServer(options: DesktopLoopbackServerO
       const missing = typeof error === "object" && error !== null && (error as NodeJS.ErrnoException).code === "ENOENT"
       sendPlain(response, missing ? 404 : 500, missing ? "Not found" : "Internal server error")
     }
+  })
+
+  const rejectUpgrade = (socket: Duplex, status: number, message: string): void => {
+    try {
+      socket.end(`HTTP/1.1 ${status} ${message}\r\nConnection: close\r\n\r\n`)
+    } catch { /* socket may already be closed before rejection writes */ }
+    socket.destroy()
+  }
+
+  server.on("upgrade", (request, clientSocket, head) => {
+    const expectedHost = `127.0.0.1:${boundPort}`
+    const expectedOrigin = `http://${expectedHost}`
+    if (request.headers.host !== expectedHost || request.headers.origin !== expectedOrigin) {
+      rejectUpgrade(clientSocket, 403, "Forbidden")
+      return
+    }
+    const cookieToken = readCookieValue(request, sessionCookieName)
+    if (desktopSessionToken === null || cookieToken === null || !constantTimeEquals(cookieToken, desktopSessionToken)) {
+      rejectUpgrade(clientSocket, 403, "Forbidden")
+      return
+    }
+    let parsedReq: URL
+    try {
+      parsedReq = new URL(request.url ?? "/", expectedOrigin)
+    } catch {
+      rejectUpgrade(clientSocket, 400, "Bad Request")
+      return
+    }
+    if (parsedReq.pathname !== relayBridgePath) {
+      rejectUpgrade(clientSocket, 404, "Not Found")
+      return
+    }
+    const rawTarget = parsedReq.searchParams.get("target")
+    if (!rawTarget) {
+      rejectUpgrade(clientSocket, 400, "Bad Request")
+      return
+    }
+    let target: URL
+    try {
+      target = new URL(rawTarget)
+    } catch {
+      rejectUpgrade(clientSocket, 400, "Bad Request")
+      return
+    }
+    const isLoopbackHost = target.hostname === "127.0.0.1" || target.hostname === "localhost" || target.hostname === "::1" || target.hostname === "[::1]"
+    if (target.protocol !== "wss:" || !target.hostname || isLoopbackHost || target.username || target.password || /[\r\n\s]/.test(target.href)) {
+      rejectUpgrade(clientSocket, 400, "Bad Request")
+      return
+    }
+    const wsKey = request.headers["sec-websocket-key"]
+    const wsProtoHeader = request.headers["sec-websocket-protocol"]
+    if (typeof wsKey !== "string" || !/^[A-Za-z0-9+/=]{16,64}$/.test(wsKey) || typeof wsProtoHeader !== "string") {
+      rejectUpgrade(clientSocket, 400, "Bad Request")
+      return
+    }
+    const protos = wsProtoHeader.split(",").map(p => p.trim()).filter(Boolean)
+    if (protos.length === 0 || !protos.every(p => /^chariox-relay-[a-z0-9._-]+$/i.test(p))) {
+      rejectUpgrade(clientSocket, 403, "Forbidden")
+      return
+    }
+
+    let upstream: Duplex
+    try {
+      upstream = options.connectRelayBridgeSocket
+        ? options.connectRelayBridgeSocket(target)
+        : connectTls({
+          host: target.hostname,
+          port: Number(target.port || "443"),
+          servername: target.hostname,
+          rejectUnauthorized: true,
+        })
+    } catch {
+      rejectUpgrade(clientSocket, 502, "Bad Gateway")
+      return
+    }
+
+    activeBridgeSockets.add(clientSocket)
+    activeBridgeSockets.add(upstream)
+    const cleanup = () => {
+      activeBridgeSockets.delete(clientSocket)
+      activeBridgeSockets.delete(upstream)
+      if (!clientSocket.destroyed) clientSocket.destroy()
+      if (!upstream.destroyed) upstream.destroy()
+    }
+    clientSocket.once("error", cleanup)
+    clientSocket.once("close", cleanup)
+    upstream.once("error", () => {
+      if (!clientSocket.destroyed) rejectUpgrade(clientSocket, 502, "Bad Gateway")
+      cleanup()
+    })
+    upstream.once("close", cleanup)
+
+    const targetPath = `${target.pathname || "/"}${target.search}`
+    const upgradeLines = [
+      `GET ${targetPath} HTTP/1.1`,
+      `Host: ${target.host}`,
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Key: ${wsKey}`,
+      "Sec-WebSocket-Version: 13",
+      `Sec-WebSocket-Protocol: ${protos.join(", ")}`,
+      `Origin: ${expectedOrigin}`,
+      "",
+      "",
+    ].join("\r\n")
+    upstream.write(upgradeLines)
+    if (head.length > 0) upstream.write(head)
+    upstream.pipe(clientSocket)
+    clientSocket.pipe(upstream)
   })
 
   await new Promise<void>((resolveListen, rejectListen) => {
@@ -864,11 +986,14 @@ export async function startDesktopLoopbackServer(options: DesktopLoopbackServerO
     launchEndpoint: `${origin}${DESKTOP_LAUNCH_PATH}`,
     controlToken,
     terminalPath,
+    relayBridgePath,
     sessionCookieName,
     attestation,
     server,
     dispatchOpenWith,
     close: () => new Promise<void>((resolveClose, rejectClose) => {
+      for (const sock of [...activeBridgeSockets]) sock.destroy()
+      activeBridgeSockets.clear()
       for (const watchId of [...activeWatches.keys()]) stopWatch(watchId)
       for (const stream of openWithStreams) if (!stream.writableEnded) stream.end()
       openWithStreams.clear()
