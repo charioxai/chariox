@@ -1,0 +1,169 @@
+//! Generic Linux thermal guard for the live camera viewfinder.
+//!
+//! Reads `/sys/class/thermal/thermal_zone*/temp` (millidegrees Celsius, injectable for tests):
+//! - Sustained `>= 60.0 C` for `20 s`: downshift live viewfinder preview to `640x360 @ 10 fps`
+//!   (clears once cooled below `55.0 C` or when the viewfinder closes).
+//! - Any thermal zone `>= 70.0 C`: stop the viewfinder cleanly and surface a plain-language reason
+//!   to the UI so the person knows why preview paused.
+use crate::error::DaemonError;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Sustained temperature threshold (Celsius) that triggers the viewfinder resolution/FPS downshift.
+pub(crate) const THERMAL_DOWNSHIFT_C: f64 = 60.0;
+/// Hysteresis temperature (Celsius) below which a downshifted viewfinder returns to normal settings.
+pub(crate) const THERMAL_DOWNSHIFT_CLEAR_C: f64 = 55.0;
+/// Instantaneous temperature threshold (Celsius) that pauses the viewfinder cleanly.
+pub(crate) const THERMAL_STOP_C: f64 = 70.0;
+/// Duration `max_c >= THERMAL_DOWNSHIFT_C` must hold continuously before downshifting preview.
+pub(crate) const THERMAL_DOWNSHIFT_SUSTAIN: Duration = Duration::from_secs(20);
+/// Minimum interval between sysfs thermal scans during active frame polling.
+pub(crate) const THERMAL_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+/// Downshifted live viewfinder frame-rate cap (fps).
+pub(crate) const VIEWFINDER_THERMAL_DOWNSHIFT_FPS: u32 = 10;
+/// Downshifted live viewfinder maximum source envelope (16:9 `640x360`).
+pub(crate) const VIEWFINDER_THERMAL_DOWNSHIFT_MAX_W: u32 = 640;
+pub(crate) const VIEWFINDER_THERMAL_DOWNSHIFT_MAX_H: u32 = 360;
+/// Machine error code returned when thermal protection pauses the camera viewfinder.
+pub(crate) const CAMERA_THERMAL_STOP_CODE: &str = "camera_thermal_limit";
+/// Plain-language reason surfaced to the UI when thermal protection pauses the viewfinder.
+pub(crate) const CAMERA_THERMAL_STOP_MESSAGE: &str =
+    "Camera paused because this device is getting warm. Let it cool down, then try again.";
+
+const DEFAULT_THERMAL_ROOT: &str = "/sys/class/thermal";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThermalAction {
+    Normal,
+    Downshift,
+    Stop,
+}
+
+#[derive(Default)]
+struct GuardState {
+    warm_since: Option<Instant>,
+    downshifted: bool,
+    last_sample: Option<(Instant, Option<f64>)>,
+}
+
+pub(crate) struct CameraThermalGuard {
+    thermal_root: PathBuf,
+    downshift_sustain: Duration,
+    sample_interval: Duration,
+    state: Mutex<GuardState>,
+}
+
+impl CameraThermalGuard {
+    pub(crate) fn new() -> Self {
+        Self {
+            thermal_root: PathBuf::from(DEFAULT_THERMAL_ROOT),
+            downshift_sustain: THERMAL_DOWNSHIFT_SUSTAIN,
+            sample_interval: THERMAL_SAMPLE_INTERVAL,
+            state: Mutex::new(GuardState::default()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_config(
+        thermal_root: PathBuf,
+        downshift_sustain: Duration,
+        sample_interval: Duration,
+    ) -> Self {
+        Self {
+            thermal_root,
+            downshift_sustain,
+            sample_interval,
+            state: Mutex::new(GuardState::default()),
+        }
+    }
+
+    /// Evaluate current thermal state, reusing the most recent sysfs reading within `sample_interval`.
+    pub(crate) fn evaluate(&self) -> ThermalAction {
+        self.evaluate_at(Instant::now())
+    }
+
+    /// Reset sustained warm-up timers and cached readings when the viewfinder closes.
+    pub(crate) fn reset(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.warm_since = None;
+            guard.downshifted = false;
+            guard.last_sample = None;
+        }
+    }
+
+    pub(crate) fn evaluate_at(&self, now: Instant) -> ThermalAction {
+        let Ok(mut guard) = self.state.lock() else {
+            return ThermalAction::Normal;
+        };
+        let temp = match guard.last_sample {
+            Some((sampled_at, cached))
+                if !self.sample_interval.is_zero()
+                    && now.saturating_duration_since(sampled_at) < self.sample_interval =>
+            {
+                cached
+            }
+            _ => {
+                let measured = read_max_thermal_celsius(&self.thermal_root);
+                guard.last_sample = Some((now, measured));
+                measured
+            }
+        };
+        let Some(max_c) = temp else {
+            guard.warm_since = None;
+            guard.downshifted = false;
+            return ThermalAction::Normal;
+        };
+        if max_c >= THERMAL_STOP_C {
+            return ThermalAction::Stop;
+        }
+        if max_c >= THERMAL_DOWNSHIFT_C {
+            let since = *guard.warm_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= self.downshift_sustain {
+                guard.downshifted = true;
+            }
+        } else {
+            guard.warm_since = None;
+            if max_c < THERMAL_DOWNSHIFT_CLEAR_C {
+                guard.downshifted = false;
+            }
+        }
+        if guard.downshifted {
+            ThermalAction::Downshift
+        } else {
+            ThermalAction::Normal
+        }
+    }
+}
+
+pub(crate) fn thermal_stop_error() -> DaemonError {
+    DaemonError::MachineRequest {
+        code: CAMERA_THERMAL_STOP_CODE.into(),
+        message: CAMERA_THERMAL_STOP_MESSAGE.into(),
+    }
+}
+
+/// Read the highest valid thermal zone temperature (Celsius) from a Linux `/sys/class/thermal` tree.
+/// Unreadable zones and non-physical sentinel readings (`<= 0 C` or `>= 150 C`) are ignored; returns
+/// `None` on hosts without thermal sysfs zones so desktop/VM environments run unhindered.
+pub(crate) fn read_max_thermal_celsius(thermal_root: &Path) -> Option<f64> {
+    let entries = std::fs::read_dir(thermal_root).ok()?;
+    let mut max_c: Option<f64> = None;
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|s| s.starts_with("thermal_zone")) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(entry.path().join("temp")) else {
+            continue;
+        };
+        let Ok(millic) = raw.trim().parse::<i64>() else {
+            continue;
+        };
+        let celsius = (millic as f64) / 1000.0;
+        if celsius > 0.0 && celsius < 150.0 {
+            max_c = Some(max_c.map_or(celsius, |prev| prev.max(celsius)));
+        }
+    }
+    max_c
+}

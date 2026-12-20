@@ -28,6 +28,7 @@ mod camera_media;
 mod camera_mock;
 #[cfg(test)]
 mod camera_tests;
+mod camera_thermal;
 mod camera_viewfinder;
 mod contacts;
 #[cfg(test)]
@@ -329,7 +330,7 @@ impl DeviceServices {
     pub(crate) async fn preview_camera_frame_only(
         &self,
     ) -> Result<crate::local::CameraPreviewFrame, DaemonError> {
-        let result = self.camera.preview_frame_only().await;
+        let result = self.camera.preview_frame_only(&self.panels).await;
         if let Err(DaemonError::MachineRequest { code, .. }) = &result {
             log_warn(
                 "Device camera request refused",
