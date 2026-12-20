@@ -61,9 +61,11 @@ impl StoredProviderAccountProfile {
     }
 
     pub(super) fn resolved_antigravity_account_id(&self) -> Option<String> {
-        self.locator
-            .antigravity_account_id()
-            .or_else(|| self.antigravity_account_id.clone())
+        self.locator.antigravity_account_id().or_else(|| {
+            self.antigravity_account_id
+                .as_deref()
+                .and_then(normalize_antigravity_account_id)
+        })
     }
 
     pub(super) fn observe_claude_account_id(&mut self) -> Result<(), DaemonError> {
@@ -278,7 +280,9 @@ pub(super) struct ClaudeAccountMerge {
 
 pub(super) fn normalize_antigravity_account_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
+    // `agy` writes this shared placeholder for every account without its own Cloud project.
     if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default-cli-project")
         || trimmed.len() > 128
         || !trimmed
             .bytes()
@@ -301,4 +305,19 @@ pub(super) fn imported_claude_account_id(
         }
         Err(registry_error("import account profile", "The source machine sent an invalid provider account ID. Refresh the account on the source machine and try again."))
     }).transpose()
+}
+
+#[cfg(test)]
+mod placeholder_account_id_tests {
+    use super::normalize_antigravity_account_id;
+
+    #[test]
+    fn shared_default_project_is_not_an_account_identity() {
+        assert_eq!(normalize_antigravity_account_id("default-cli-project\n"), None);
+        assert_eq!(normalize_antigravity_account_id("Default-CLI-Project"), None);
+        assert_eq!(
+            normalize_antigravity_account_id("my-project-123"),
+            Some("my-project-123".to_owned())
+        );
+    }
 }
