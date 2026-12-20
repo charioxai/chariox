@@ -1404,7 +1404,7 @@ start_slice_services() {
 ensure_auth_target_container() {
   require_docker
   if ! container_exists; then
-    fail "container $SLICE_NAME does not exist"
+    fail "slice container $SLICE_NAME does not exist; start the slice before importing or removing provider auth"
   fi
   apply_container_process_limit
   verify_container_nofile_limit

@@ -3753,3 +3753,169 @@ fn row319_second_restore_of_quarantined_backup_gives_plain_reason_without_raw_en
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn row_1468_import_and_remove_provider_auth_refuse_missing_slice_container_before_provisioner() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _environment = crate::env_lock::lock();
+    let root = test_root("row-1468-missing-container-auth-guard");
+    let bin = root.join("bin");
+    let docker = bin.join("docker");
+    let provisioner = root.join("fake-provisioner.sh");
+    let provisioner_log = root.join("provisioner.log");
+    let container_present = root.join("container-present");
+    std::fs::create_dir_all(&bin).expect("fake Docker directory should create");
+
+    std::fs::write(
+        &docker,
+        r##"#!/bin/sh
+case "$*" in
+  "info") exit 0 ;;
+  "container inspect chariox-slice-dev")
+    if [ -f "$DOCKER_CONTAINER_PRESENT" ]; then
+      exit 0
+    fi
+    if [ -f "$DOCKER_INSPECT_ERROR" ]; then
+      printf 'permission denied while trying to connect to the Docker daemon socket\n' >&2
+      exit 1
+    fi
+    printf 'Error response from daemon: No such container: chariox-slice-dev\n' >&2
+    exit 1
+    ;;
+esac
+exit 0
+"##,
+    )
+    .expect("fake Docker should write");
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700))
+        .expect("fake Docker should become executable");
+
+    std::fs::write(
+        &provisioner,
+        r##"#!/bin/sh
+printf '%s\n' "$*" >> "$PROVISIONER_LOG"
+exit 0
+"##,
+    )
+    .expect("fake provisioner should write");
+    std::fs::set_permissions(&provisioner, std::fs::Permissions::from_mode(0o700))
+        .expect("fake provisioner should become executable");
+
+    let inspect_error_marker = root.join("inspect-error");
+
+    struct RestoreEnvironment {
+        path: Option<std::ffi::OsString>,
+        provisioner: Option<std::ffi::OsString>,
+        provisioner_log: Option<std::ffi::OsString>,
+        container_present: Option<std::ffi::OsString>,
+        inspect_error: Option<std::ffi::OsString>,
+        root: std::path::PathBuf,
+    }
+    impl Drop for RestoreEnvironment {
+        fn drop(&mut self) {
+            for (name, value) in [
+                ("PATH", self.path.take()),
+                ("CHARIOX_SLICE_DOCKER_PROVISIONER", self.provisioner.take()),
+                ("PROVISIONER_LOG", self.provisioner_log.take()),
+                ("DOCKER_CONTAINER_PRESENT", self.container_present.take()),
+                ("DOCKER_INSPECT_ERROR", self.inspect_error.take()),
+            ] {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    let previous_path = std::env::var_os("PATH");
+    let _restore = RestoreEnvironment {
+        path: previous_path.clone(),
+        provisioner: std::env::var_os("CHARIOX_SLICE_DOCKER_PROVISIONER"),
+        provisioner_log: std::env::var_os("PROVISIONER_LOG"),
+        container_present: std::env::var_os("DOCKER_CONTAINER_PRESENT"),
+        inspect_error: std::env::var_os("DOCKER_INSPECT_ERROR"),
+        root: root.clone(),
+    };
+    let mut joined_path = bin.as_os_str().to_os_string();
+    if let Some(existing) = previous_path {
+        joined_path.push(":");
+        joined_path.push(existing);
+    }
+    std::env::set_var("PATH", joined_path);
+    std::env::set_var("CHARIOX_SLICE_DOCKER_PROVISIONER", &provisioner);
+    std::env::set_var("PROVISIONER_LOG", &provisioner_log);
+    std::env::set_var("DOCKER_CONTAINER_PRESENT", &container_present);
+    std::env::set_var("DOCKER_INSPECT_ERROR", &inspect_error_marker);
+
+    let record = test_record();
+    let options = LocalDockerSliceOptions {
+        root: root.clone(),
+        ..test_options()
+    };
+
+    for (action, expected_verb) in [
+        (LocalDockerSliceAction::ImportProviderAuth, "importing"),
+        (LocalDockerSliceAction::RemoveProviderAuth, "removing"),
+    ] {
+        let error = run_local_docker_slice_action(
+            &record,
+            action,
+            None,
+            Some("antigravity"),
+            None,
+            &options,
+        )
+        .expect_err(
+            "unstarted slice without a Docker container must fail before running the provisioner",
+        )
+        .to_string();
+        assert!(
+            error.contains("chariox-slice-dev")
+                && error.contains("does not exist")
+                && error.contains(&format!(
+                    "start the slice before {expected_verb} provider auth"
+                )),
+            "unexpected missing-container error: {error}"
+        );
+    }
+    assert!(
+        !provisioner_log.exists(),
+        "provisioner must not run when the slice container does not exist"
+    );
+
+    // Non-missing inspect failures (e.g. daemon permission errors) must surface honestly
+    // instead of claiming the slice container does not exist.
+    std::fs::write(&inspect_error_marker, b"1").expect("inspect error marker should write");
+    let inspect_err = run_local_docker_slice_action(
+        &record,
+        LocalDockerSliceAction::ImportProviderAuth,
+        None,
+        Some("antigravity"),
+        None,
+        &options,
+    )
+    .expect_err("docker inspect permission error must fail clearly")
+    .to_string();
+    assert!(
+        inspect_err.contains("permission denied") && !inspect_err.contains("does not exist"),
+        "unexpected inspect error: {inspect_err}"
+    );
+    let _ = std::fs::remove_file(&inspect_error_marker);
+
+    std::fs::write(&container_present, b"1").expect("container marker should write");
+    run_local_docker_slice_action(
+        &record,
+        LocalDockerSliceAction::ImportProviderAuth,
+        None,
+        Some("antigravity"),
+        None,
+        &options,
+    )
+    .expect("started slice with an existing container should invoke the provisioner");
+    let invocations = std::fs::read_to_string(&provisioner_log).expect("provisioner log written");
+    assert_eq!(invocations.trim(), "import-provider-auth");
+}
