@@ -582,6 +582,11 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
     }, 180)
     pendingPersist.current = { key, draft, timer }
   }
+  const cancelPendingPersist = (key: string) => {
+    if (pendingPersist.current?.key !== key) return
+    if (pendingPersist.current.timer !== null) clearTimeout(pendingPersist.current.timer)
+    pendingPersist.current = null
+  }
   const rememberedCreations = useRef(new Set<string>())
   useEffect(() => { rememberedCreations.current.clear() }, [storage, principal])
   const put = (key: string, draft: PromptDraft, persistDraft = true, deferRender = false) => {
@@ -599,16 +604,13 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
       }
     }
     let saved = true
-    if (persistDraft) {
-      if (deferRender) {
-        schedulePersist(key, draft)
-      } else {
-        if (pendingPersist.current?.key === key) {
-          if (pendingPersist.current.timer !== null) clearTimeout(pendingPersist.current.timer)
-          pendingPersist.current = null
-        }
-        saved = persist(key, draft)
-      }
+    if (persistDraft && deferRender) {
+      schedulePersist(key, draft)
+    } else {
+      // Cancel any pending debounced write whenever this draft is replaced or cleared, including
+      // non-persisting send clears (deliver() calls put(key, emptyDraft, false) after holdUnsentPrompt).
+      cancelPendingPersist(key)
+      if (persistDraft) saved = persist(key, draft)
     }
     if (deferRender) startTransition(() => redraw(value => value + 1))
     else redraw(value => value + 1)
@@ -836,6 +838,7 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
       return
     }
     // Until it leaves for the kernel the send is kept in storage too, so a reload while it waits behind another puts it back in the Prompt bar.
+    if (!preserveDraft) cancelPendingPersist(key)
     const preservedDraft = preserveDraft ? (drafts.current.get(key) ?? readPromptDraft(storage, principal, key)) : null
     const sendId = crypto.randomUUID()
     const held = holdUnsentPrompt(storage, principal, { sendId, draftId: key, draft: sent }, restoredSends)

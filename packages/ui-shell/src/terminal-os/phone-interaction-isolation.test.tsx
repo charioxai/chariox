@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client"
 import type { ClientStorage } from "@chariox/terminal-domain"
 import { phoneKeyboardStyles } from "./phone-keyboard/keyboard-styles.js"
 import PhoneKeyboardHost from "./phone-keyboard/keyboard-view.js"
+import { codexConfigured, id, mount } from "./shell-test-support.js"
 import { useComposerSize } from "./use-composer-size.js"
 import { usePhonePrompt } from "./use-phone-prompt.js"
 import { windowPreview } from "./window-preview.js"
@@ -168,4 +169,47 @@ test("in-app keyboard stylesheet never combines height: auto with contain: stric
   assert.ok(kbdRule, "expected .phone-inapp-kbd rule")
   assert.match(kbdRule[0], /contain:\s*layout paint style;/)
   assert.doesNotMatch(kbdRule[0], /contain:\s*strict;/)
+})
+
+test("sending via Enter within the phone draft debounce cancels the pending save", async t => {
+  const shell = await mount(t, {
+    compact: true,
+    url: "https://app.test/terminal?kiosk=1&top_inset=32&machine=k1",
+    entries: [{ kernelId: id("k1"), machineId: "machine-1", displayName: "Phone", issuer: "cloud", presence: "online" } as const],
+    beforeStart: codexConfigured,
+  })
+  const { doc, kernel } = shell
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  kernel.startedPromptId = "debounce-cancel-turn"
+
+  const field = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => { field.focus() })
+  const type = (value: string) => act(async () => {
+    field.value = value
+    field.setSelectionRange(value.length, value.length)
+    field.dispatchEvent(new doc.defaultView!.Event("input", { bubbles: true }))
+  })
+  // First edit transitions empty -> non-empty; second edit is mid-word and schedules the 180 ms debounced phone draft save.
+  await type("h")
+  await type("hello sent immediately")
+
+  // Send via Ctrl+Enter inside a phone Room without blurring while the 180 ms debounced save timer is still pending.
+  await act(async () => {
+    field.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }))
+  })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "")
+
+  // Wait past the 180 ms debounce window and verify the sent text was never written back as a draft.
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  const storage = doc.defaultView!.localStorage
+  const storedDraftValues: string[] = []
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i)
+    if (!key) continue
+    const val = storage.getItem(key) ?? ""
+    if (key.includes("draft") && val.includes("hello sent immediately")) storedDraftValues.push(`${key}=${val}`)
+  }
+  assert.deepEqual(storedDraftValues, [])
 })
