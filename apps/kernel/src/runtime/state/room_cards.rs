@@ -335,13 +335,16 @@ impl KernelRuntimeState {
                     activity.get(agent.id()),
                     deadline.as_ref(),
                 )?;
+                let failure = failure.filter(|_| active_prompt_id.is_none());
                 let is_error =
                     projected.state() == crate::agent::AgentState::Error || failure.is_some();
-                let selected_task = select_agent_work_for_room_listing_with_error(
+                let selected_task = select_agent_work_for_room_listing(
                     &tasks,
                     agent.id(),
                     active_prompt_id,
-                    is_error,
+                    failure
+                        .as_ref()
+                        .and_then(|failure| failure.prompt_id.as_deref()),
                 );
                 use crate::durable_state::agent_lifecycle::ExecutionState;
                 let work_reason = selected_task
@@ -369,16 +372,15 @@ impl KernelRuntimeState {
                     }
                     work
                 });
-                let failure_reason = failure
-                    .as_ref()
-                    .and_then(|failure| failure.reason())
-                    .or_else(|| {
-                        if is_error {
+                let failure_reason =
+                    failure
+                        .as_ref()
+                        .and_then(|failure| failure.reason())
+                        .or(if is_error {
                             work_reason.as_deref()
                         } else {
                             None
-                        }
-                    });
+                        });
                 let mut row = serde_json::json!({
                     "id": projected.id(),
                     "agent_ref": projected.agent_ref(),
@@ -548,72 +550,36 @@ fn card_findings(
     findings
 }
 
-/// Picks the work row `owner_room_agents` reports for `agent_id`: the task matching the currently
-/// active prompt first, then (when the agent is in error with no active prompt) the newest failed
-/// or blocked task so a stale earlier `Working` row cannot hide why the agent stopped, then any
-/// live non-terminal task (`Working`/`Waiting`/`Blocked`), and finally the newest terminal task by
-/// `last_progress_at_ms`.
-fn select_agent_work_for_room_listing_with_error<'a>(
-    tasks: &'a [crate::durable_state::agent_lifecycle::AgentTaskExecution],
-    agent_id: &str,
-    active_prompt_id: Option<&str>,
-    is_error: bool,
-) -> Option<&'a crate::durable_state::agent_lifecycle::AgentTaskExecution> {
-    use crate::durable_state::agent_lifecycle::ExecutionState;
-    if active_prompt_id.is_none() && is_error {
-        if let Some(failed) = tasks
-            .iter()
-            .filter(|task| {
-                task.agent_id == agent_id
-                    && matches!(
-                        task.state,
-                        ExecutionState::Cancelled | ExecutionState::Blocked
-                    )
-            })
-            .max_by_key(|task| task.last_progress_at_ms)
-        {
-            return Some(failed);
-        }
-    }
-    select_agent_work_for_room_listing(tasks, agent_id, active_prompt_id)
-}
-
-/// Picks the work row `owner_room_agents` reports for `agent_id`: the task matching the currently
-/// active prompt first, then any live non-terminal task (`Working`/`Waiting`/`Blocked`), and only
-/// then the newest terminal task by `last_progress_at_ms`. Prevents an older completed task whose
-/// follow-up bumped `last_progress_at_ms` from hiding an active running turn.
+/// A failed prompt can leave its task waiting or blocked. Its identity, not
+/// task state or recency, associates work with a settlement.
 fn select_agent_work_for_room_listing<'a>(
     tasks: &'a [crate::durable_state::agent_lifecycle::AgentTaskExecution],
     agent_id: &str,
     active_prompt_id: Option<&str>,
+    failed_prompt_id: Option<&str>,
 ) -> Option<&'a crate::durable_state::agent_lifecycle::AgentTaskExecution> {
     use crate::durable_state::agent_lifecycle::ExecutionState;
-    active_prompt_id
-        .and_then(|prompt_id| {
-            tasks
-                .iter()
-                .filter(|task| {
-                    task.agent_id == agent_id
-                        && (task.prompt_id == prompt_id
-                            || task.pending_prompt_id.as_deref() == Some(prompt_id)
-                            || task.task_id == prompt_id)
-                })
-                .max_by_key(|task| task.last_progress_at_ms)
+    if let Some(prompt_id) = active_prompt_id.or(failed_prompt_id) {
+        return tasks
+            .iter()
+            .filter(|task| {
+                task.agent_id == agent_id
+                    && (task.prompt_id == prompt_id
+                        || task.pending_prompt_id.as_deref() == Some(prompt_id)
+                        || task.task_id == prompt_id)
+            })
+            .max_by_key(|task| task.last_progress_at_ms);
+    }
+    tasks
+        .iter()
+        .filter(|task| {
+            task.agent_id == agent_id
+                && matches!(
+                    task.state,
+                    ExecutionState::Working | ExecutionState::Waiting | ExecutionState::Blocked
+                )
         })
-        .or_else(|| {
-            tasks
-                .iter()
-                .filter(|task| {
-                    task.agent_id == agent_id
-                        && matches!(
-                            task.state,
-                            ExecutionState::Working
-                                | ExecutionState::Waiting
-                                | ExecutionState::Blocked
-                        )
-                })
-                .max_by_key(|task| task.last_progress_at_ms)
-        })
+        .max_by_key(|task| task.last_progress_at_ms)
         .or_else(|| {
             tasks
                 .iter()
@@ -712,6 +678,7 @@ mod card_findings_tests {
             &tasks,
             "agent-glass",
             Some("agent-event-agent-glass-388511"),
+            None,
         )
         .expect("should select task");
         assert_eq!(
@@ -721,8 +688,8 @@ mod card_findings_tests {
         assert_eq!(selected.state, ExecutionState::Working);
 
         // Without an active_prompt_id, still prefers live non-terminal work over completed work.
-        let selected_live =
-            select_agent_work_for_room_listing(&tasks, "agent-glass", None).expect("live task");
+        let selected_live = select_agent_work_for_room_listing(&tasks, "agent-glass", None, None)
+            .expect("live task");
         assert_eq!(selected_live.task_id, "agent-event-agent-glass-388511");
     }
 
@@ -762,11 +729,53 @@ mod card_findings_tests {
         );
         let tasks = vec![stale_working, failed];
 
-        let selected =
-            select_agent_work_for_room_listing_with_error(&tasks, "agent-uiplane", None, true)
-                .expect("should select failed task");
+        let selected = select_agent_work_for_room_listing(
+            &tasks,
+            "agent-uiplane",
+            None,
+            Some("prompt-failed"),
+        )
+        .expect("should select failed task");
         assert_eq!(selected.task_id, "prompt-failed");
         assert_eq!(selected.state, ExecutionState::Cancelled);
         assert!(selected.reason.contains("Antigravity stopped emitting"));
+
+        let cancelled = make_task(
+            "older",
+            ExecutionState::Cancelled,
+            "earlier cancellation",
+            1_000,
+        );
+        let waiting = make_task(
+            "prompt-failed",
+            ExecutionState::Waiting,
+            "waiting for work",
+            2_000,
+        );
+        let competing = [cancelled, waiting];
+        let selected = select_agent_work_for_room_listing(
+            &competing,
+            "agent-uiplane",
+            None,
+            Some("prompt-failed"),
+        )
+        .unwrap();
+        assert_eq!(selected.prompt_id, "prompt-failed");
+        assert_eq!(selected.state, ExecutionState::Waiting);
+        let active = select_agent_work_for_room_listing(
+            &tasks,
+            "agent-uiplane",
+            Some("prompt-old"),
+            Some("prompt-failed"),
+        )
+        .unwrap();
+        assert_eq!(active.prompt_id, "prompt-old");
+        assert!(select_agent_work_for_room_listing(
+            &competing,
+            "agent-uiplane",
+            None,
+            Some("missing")
+        )
+        .is_none());
     }
 }

@@ -487,3 +487,85 @@ async fn row1438_failed_turn_reason_redacts_registered_room_secrets_across_surfa
         );
     }
 }
+
+#[tokio::test]
+async fn row1438_failed_inbox_turn_counts_between_visible_turns() {
+    let team = team_with("row1438-offset", None, false).await;
+    let room = team
+        .runtime
+        .owned
+        .session_store
+        .get_session(&team.room)
+        .unwrap();
+    let append_visible = |id: &str| {
+        team.runtime
+            .owned
+            .operational_history_store
+            .append_operational_event(
+                crate::history::HistoryEventKind::ProviderOutput,
+                Some(crate::history::HistoryEventRole::Assistant),
+                Some(format!("Visible answer {id}")),
+                Default::default(),
+                crate::history::HistoryEventTurnContext {
+                    session_id: Some(team.room.clone()),
+                    agent_id: Some(team.parent.clone()),
+                    prompt_id: Some(id.into()),
+                    turn_id: Some(format!("native-{id}")),
+                    public_history_owner_user_id: Some(room.owner_user_id().into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    append_visible("turn-a");
+    let prompt = lead_turn_started_by_a_message(&team).await;
+    fail_turn(&team.runtime, &team.room, &team.parent, &prompt, stall()).await;
+    let token = team
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&team.child_run)
+        .unwrap()
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_owned();
+    for later in [false, true] {
+        if later {
+            append_visible("turn-c");
+        }
+        let offset = usize::from(later);
+        for (reference, back, expected) in [
+            (None, 0, later.then_some("turn-c")),
+            (None, offset, None),
+            (Some(prompt.as_str()), 0, None),
+            (None, offset + 1, Some("turn-a")),
+            (Some("native-turn-a"), 0, Some("turn-a")),
+        ] {
+            let result = team
+                .runtime
+                .dispatch_authenticated_runtime_tool_call(
+                    &token,
+                    "chariox.history.turn",
+                    serde_json::json!({
+                        "agent_ref":team.parent, "turn_ref":reference, "turns_back":back,
+                    }),
+                )
+                .await
+                .unwrap();
+            let payload = result.payload;
+            assert!(result.ok, "{payload}");
+            if let Some(id) = expected {
+                assert_eq!(payload["events"][0]["turn_id"], id, "{payload}");
+                assert!(payload.get("failure_reason").is_none(), "{payload}");
+            } else {
+                assert_eq!(payload["events"], serde_json::json!([]), "{payload}");
+                assert!(
+                    payload["failure_reason"]
+                        .as_str()
+                        .is_some_and(|s| s.contains(STALL_REASON)),
+                    "{payload}"
+                );
+            }
+        }
+    }
+}

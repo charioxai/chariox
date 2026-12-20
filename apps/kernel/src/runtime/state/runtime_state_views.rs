@@ -6,6 +6,8 @@ use super::*;
 
 #[derive(serde::Serialize)]
 pub(crate) struct AgentInspectionFailure {
+    #[serde(skip)]
+    pub(super) prompt_id: Option<String>,
     outcome: crate::provider::TurnOutcome,
     finished_at_ms: u64,
 }
@@ -192,6 +194,9 @@ impl KernelRuntimeState {
         room: &str,
         event: &crate::history::HistoryEvent,
     ) -> Option<crate::provider::TurnOutcome> {
+        if !super::public_history::is_public_history_event(event) {
+            return None;
+        }
         let value = event
             .metadata
             .get(crate::history::TURN_OUTCOME_METADATA_KEY)?;
@@ -221,8 +226,7 @@ impl KernelRuntimeState {
         }
 
         let state = crate::runtime::projection::agent_state_label(agent, activity);
-        if matches!(state, "working" | "waiting") || activity.is_some_and(|activity| activity.busy)
-        {
+        if state == "working" || activity.is_some_and(|activity| activity.busy) {
             return Ok((state, None));
         }
 
@@ -239,6 +243,7 @@ impl KernelRuntimeState {
                     .get(crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY)?
                     .as_u64()?;
                 Some(AgentInspectionFailure {
+                    prompt_id: event.prompt_id,
                     outcome,
                     finished_at_ms,
                 })

@@ -706,29 +706,34 @@ fn public_history_turn_selection_is_scoped_and_distinguishes_missing_from_null_t
     let selected = f
         .store
         .public_history_turn_locked("owner", "room", "peer", Some("shared-turn"), 99, 1)
-        .unwrap();
+        .unwrap()
+        .events;
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].event_ref, previous.event_id);
     let selected = f
         .store
         .public_history_turn_locked("owner", "room", "peer", None, 1, 200)
-        .unwrap();
+        .unwrap()
+        .events;
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].event_ref, previous.event_id);
     assert!(f
         .store
         .public_history_turn_locked("owner", "room", "peer", None, 2, 200)
         .unwrap()
+        .events
         .is_empty());
     assert!(f
         .store
         .public_history_turn_locked("owner", "room", "peer", Some("missing"), 0, 200)
         .unwrap()
+        .events
         .is_empty());
     assert!(f
         .store
         .public_history_turn_locked("another-owner", "room", "peer", Some("shared-turn"), 0, 200)
         .unwrap()
+        .events
         .is_empty());
 }
 
@@ -824,7 +829,8 @@ fn public_history_recalls_fragmented_peer_answer_as_one_message() {
     let turn = f
         .store
         .public_history_turn_locked("owner", "room", "peer", Some("prompt"), 0, 200)
-        .unwrap();
+        .unwrap()
+        .events;
     assert_eq!(
         turn.iter()
             .filter(|doc| doc.text == "The stale cursor must restart the query.")
@@ -885,7 +891,8 @@ fn public_history_previous_turn_groups_prompt_and_native_output() {
         let turn = f
             .store
             .public_history_turn_locked("owner", "room", "peer", reference, 1, 200)
-            .unwrap();
+            .unwrap()
+            .events;
         assert_eq!(
             turn.iter().map(|doc| &doc.event_ref).collect::<Vec<_>>(),
             vec![&answer.event_id, &previous.event_id]
@@ -1295,7 +1302,71 @@ fn upgrade_retires_internal_turns_from_version(stored_version: u32) {
     let turn = f
         .store
         .public_history_turn_locked("owner", "room", "peer", None, 0, 200)
-        .unwrap();
+        .unwrap()
+        .events;
     assert_eq!(turn.len(), 1);
     assert_eq!(turn[0].event_ref, public.event_id);
+}
+
+#[test]
+fn failed_turn_offsets_exclude_internal_private_and_unattributed_diagnostics() {
+    let f = Fixture::new();
+    for (prompt, agent, hidden, outcome) in [
+        ("visible", "peer", false, "other"),
+        ("goal-check-test", "peer", false, "other"),
+        ("hidden", "peer", true, "other"),
+        ("other-agent", "someone", false, "other"),
+        ("cancelled", "peer", false, "cancelled"),
+    ] {
+        f.store
+            .append_operational_event(
+                HistoryEventKind::ProviderStatus,
+                None,
+                None,
+                BTreeMap::from([
+                    ("hidden".into(), serde_json::json!(hidden)),
+                    ("prompt_settled_at_ms".into(), serde_json::json!(42)),
+                    (
+                        "turn_outcome".into(),
+                        serde_json::json!({"kind":outcome,"reason":"failure","retryable":true}),
+                    ),
+                ]),
+                HistoryEventTurnContext {
+                    session_id: Some("room".into()),
+                    agent_id: Some(agent.into()),
+                    prompt_id: Some(prompt.into()),
+                    turn_id: Some(format!("native-{prompt}")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    f.store
+        .append_operational_event(
+            HistoryEventKind::ProviderError,
+            None,
+            Some("unattributed diagnostic".into()),
+            Default::default(),
+            HistoryEventTurnContext {
+                public_history_owner_user_id: Some("owner".into()),
+                session_id: Some("room".into()),
+                agent_id: Some("peer".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let _guard = f.store.lock_public_history().unwrap();
+    for (reference, back, expected) in [
+        (None, 0, Some("visible")),
+        (Some("native-visible"), 0, Some("visible")),
+        (Some("hidden"), 0, None),
+        (None, 1, None),
+    ] {
+        let turn = f
+            .store
+            .public_history_turn_locked("owner", "room", "peer", reference, back, 200)
+            .unwrap();
+        assert_eq!(turn.prompt_id.as_deref(), expected);
+        assert!(turn.events.is_empty());
+    }
 }

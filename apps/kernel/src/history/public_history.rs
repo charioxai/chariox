@@ -61,6 +61,12 @@ pub(crate) struct PublicHistoryDocument {
     pub truncated: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct PublicHistoryTurn {
+    pub prompt_id: Option<String>,
+    pub events: Vec<PublicHistoryDocument>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PublicHistoryCoverage {
     pub index_version: u32,
@@ -390,49 +396,67 @@ impl OperationalHistoryStore {
         turn_ref: Option<&str>,
         turns_back: usize,
         limit: usize,
-    ) -> Result<Vec<PublicHistoryDocument>, DaemonError> {
+    ) -> Result<PublicHistoryTurn, DaemonError> {
         let offset = if turn_ref.is_some() {
             0
         } else {
             i64::try_from(turns_back).map_err(|_| invalid_search())?
         };
         let connection = self.lock_read_connection(Some(room))?;
-        // MP-08 / MP-10 / MP-11: one kernel prompt may have a different
-        // provider-native turn ID. Accept either reference, select the logical
-        // prompt first, then bound its messages in this one query.
+        // A failed inbox turn can have no public document. Count its settlement
+        // once alongside visible prompts, without projecting any raw event text.
+        // Unattributed provider diagnostics are not separate user turns.
         let mut statement = connection.prepare(
-            "WITH selected_turn AS (
-                SELECT COALESCE(h.prompt_id,json_extract(p.document_json,'$.turn_id')) AS turn_id
+            "WITH docs AS (
+                SELECT p.event_ref,p.sequence,h.turn_id AS native_id,
+                       COALESCE(h.prompt_id,json_extract(p.document_json,'$.turn_id')) AS logical_id
                 FROM public_history p JOIN history_events h ON h.event_id=p.event_ref AND h.sequence=p.sequence
                 WHERE p.owner_user_id=?1 AND p.session_id=?2 AND p.agent_id=?3
-                  AND (?4 IS NULL OR COALESCE(h.prompt_id,json_extract(p.document_json,'$.turn_id'))=?4 OR h.turn_id=?4)
-                GROUP BY COALESCE(h.prompt_id,json_extract(p.document_json,'$.turn_id')) ORDER BY max(p.sequence) DESC LIMIT 1 OFFSET ?5
+                  AND (p.kind!='provider_error' OR h.prompt_id IS NOT NULL OR json_extract(p.document_json,'$.turn_id') IS NOT NULL)
+             ), candidates AS (
+                SELECT logical_id,native_id,sequence FROM docs
+                UNION ALL
+                SELECT h.prompt_id,h.turn_id,h.sequence FROM history_events h
+                WHERE h.session_id=?2 AND h.agent_id=?3 AND h.kind='provider_status'
+                  AND h.prompt_id IS NOT NULL AND h.prompt_id NOT GLOB 'goal-check-*'
+                  AND json_extract(h.event_json,'$.metadata.prompt_origin') IS NOT 'completion_check'
+                  AND json_extract(h.event_json,'$.metadata.prompt_settled_at_ms') IS NOT NULL
+                  AND json_extract(h.event_json,'$.metadata.turn_outcome.kind') NOT IN ('completed','answered_in_turn','cancelled')
+                  AND COALESCE(json_extract(h.event_json,'$.metadata.visibility'),'') NOT IN ('private','protected','hidden')
+                  AND NOT EXISTS (
+                     SELECT 1 FROM json_each(h.event_json,'$.metadata')
+                     WHERE key IN ('private','protected','hidden','provider_login','handoff_input','legacy_history_import')
+                       AND type='true'
+                  )
+             ), selected_turn AS (
+                SELECT logical_id AS selected_id FROM candidates
+                WHERE ?4 IS NULL OR logical_id=?4 OR native_id=?4
+                GROUP BY logical_id ORDER BY max(sequence) DESC LIMIT 1 OFFSET ?5
              )
-             SELECT p.document_json,h.prompt_id
-             FROM public_history p
-             JOIN history_events h ON h.event_id=p.event_ref AND h.sequence=p.sequence
-             JOIN selected_turn t ON COALESCE(h.prompt_id,json_extract(p.document_json,'$.turn_id')) IS t.turn_id
-             WHERE p.owner_user_id=?1 AND p.session_id=?2 AND p.agent_id=?3
-             ORDER BY p.sequence DESC LIMIT ?6"
+             SELECT t.selected_id,p.document_json FROM selected_turn t
+             LEFT JOIN docs d ON d.logical_id IS t.selected_id
+             LEFT JOIN public_history p ON p.event_ref=d.event_ref AND p.sequence=d.sequence
+             ORDER BY d.sequence DESC LIMIT ?6"
         ).map_err(public_error)?;
-        let rows = statement
-            .query_map(
-                params![
-                    owner,
-                    room,
-                    agent,
-                    turn_ref,
-                    offset,
-                    limit.clamp(1, 200) as i64
-                ],
-                |r| Ok((r.get::<_, String>(0)?, r.get(1)?)),
-            )
+        let mut rows = statement
+            .query(params![
+                owner,
+                room,
+                agent,
+                turn_ref,
+                offset,
+                limit.clamp(1, 200) as i64
+            ])
             .map_err(public_error)?;
-        rows.map(|row| {
-            let (json, prompt) = row.map_err(public_error)?;
-            public_document(&json, prompt)
-        })
-        .collect()
+        let mut turn = PublicHistoryTurn::default();
+        while let Some(row) = rows.next().map_err(public_error)? {
+            turn.prompt_id = row.get(0).map_err(public_error)?;
+            if let Some(json) = row.get::<_, Option<String>>(1).map_err(public_error)? {
+                turn.events
+                    .push(public_document(&json, turn.prompt_id.clone())?);
+            }
+        }
+        Ok(turn)
     }
 
     /// Start/resume a bounded rebuild from sanitized source, never raw rows.

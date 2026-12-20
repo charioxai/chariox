@@ -5,30 +5,10 @@ use crate::history::{HistoryEvent, HistoryEventKind};
 use crate::session::SessionStatus;
 use crate::transport::runtime_tools::{HistorySearchArgs, RuntimeToolResult};
 
-impl room_secret_observation::RoomSecretObservations {
-    pub(super) fn public_history_document(
-        &self,
-        event: &HistoryEvent,
-        owner: &str,
-    ) -> Option<PublicHistoryDocument> {
-        if crate::history::public_history::is_internal_protocol_event(event) {
-            return None;
-        }
-        if !matches!(
-            event.kind,
-            HistoryEventKind::UserPrompt
-                | HistoryEventKind::ProviderOutput
-                | HistoryEventKind::ProviderTool
-                | HistoryEventKind::ProviderError
-        ) || event
-            .metadata
-            .get("legacy_history_import")
-            .and_then(|v| v.as_bool())
-            == Some(true)
-        {
-            return None;
-        }
-        if [
+pub(super) fn is_public_history_event(event: &HistoryEvent) -> bool {
+    !crate::history::public_history::is_internal_protocol_event(event)
+        && ![
+            "legacy_history_import",
             "private",
             "protected",
             "hidden",
@@ -37,11 +17,26 @@ impl room_secret_observation::RoomSecretObservations {
         ]
         .iter()
         .any(|key| event.metadata.get(*key).and_then(|v| v.as_bool()) == Some(true))
-            || event
-                .metadata
-                .get("visibility")
-                .and_then(|v| v.as_str())
-                .is_some_and(|v| matches!(v, "private" | "protected" | "hidden"))
+        && !matches!(
+            event.metadata.get("visibility").and_then(|v| v.as_str()),
+            Some("private" | "protected" | "hidden")
+        )
+}
+
+impl room_secret_observation::RoomSecretObservations {
+    pub(super) fn public_history_document(
+        &self,
+        event: &HistoryEvent,
+        owner: &str,
+    ) -> Option<PublicHistoryDocument> {
+        if !is_public_history_event(event)
+            || !matches!(
+                event.kind,
+                HistoryEventKind::UserPrompt
+                    | HistoryEventKind::ProviderOutput
+                    | HistoryEventKind::ProviderTool
+                    | HistoryEventKind::ProviderError
+            )
         {
             return None;
         }
@@ -533,29 +528,22 @@ impl KernelRuntimeState {
                     hit.as_ref().map_or(args.agent_ref.as_deref().unwrap_or(agent.id()), |h| h.agent_id.as_str()),
                 )?;
                 let turn_ref = hit.and_then(|h| h.turn_id).or(args.turn_ref.clone());
-                let mut events = state.owned.operational_history_store.public_history_turn_locked(
+                let turn = state.owned.operational_history_store.public_history_turn_locked(
                     room.owner_user_id(), room.id(), target.id(), turn_ref.as_deref(),
                     args.turns_back.unwrap_or(0), args.limit.unwrap_or(200),
                 )?;
+                let mut events = turn.events;
                 drop(_guard);
                 let _guard = state.finish_public_history_snapshot(&session, &agent, &room, None, revision)?;
                 for event in &mut events {
                     event.text = state.owned.room_secret_observations
                         .scrub_text_or_withhold(room.id(), &event.text);
                 }
-                // Public history normalizes a provider-native turn ID to the kernel prompt.
-                let settlement_turn_id = events.first()
-                    .and_then(|event| event.turn_id.as_deref())
-                    .or(turn_ref.as_deref());
-                let settlement = match settlement_turn_id {
+                let settlement = match turn.prompt_id.as_deref() {
                     Some(turn_id) => state
                         .owned
                         .operational_history_store
                         .load_prompt_settlement_event(room.id(), target.id(), turn_id)?,
-                    None if events.is_empty() && args.turns_back.unwrap_or(0) == 0 => state
-                        .owned
-                        .operational_history_store
-                        .load_latest_agent_settlement_event(room.id(), target.id())?,
                     None => None,
                 };
                 let error_outcome = settlement
