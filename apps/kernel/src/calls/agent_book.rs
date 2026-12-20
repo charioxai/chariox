@@ -684,8 +684,9 @@ impl CallService {
     /// Unmute resumes it.
     pub(super) fn set_agent_audio_muted(&self, call_id: &str, muted: bool) {
         if let Some(conversation) = self
-            .lock()
             .agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(call_id)
             .map(|call| Arc::clone(&call.conversation))
         {

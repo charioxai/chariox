@@ -859,12 +859,19 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
     ));
     f.state.set_messages_backend(Arc::clone(&backend) as _);
 
+    let session_id = f.run.session_id().to_string();
+    let agent_id = f
+        .run
+        .agent_instance_id()
+        .expect("fixture agent id")
+        .to_string();
+
     // Without /sudo or a standing grant, sending an SMS waits on an sms_reply_approval card.
     let gated = f
         .state
         .dispatch_meta_runtime_tool_call_for_agent(
-            f.session.id(),
-            f.agent.id(),
+            &session_id,
+            &agent_id,
             crate::transport::runtime_tools::MESSAGES_SEND,
             serde_json::json!({ "to": "+15550000424", "body": "Before sudo" }),
         )
@@ -890,7 +897,7 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
         .expect("sudo send succeeds without approval card");
     assert_eq!(sent.payload["kind"], "sent", "{}", sent.payload);
     assert_eq!(backend.sent_messages().len(), 1);
-    assert_eq!(backend.sent_messages()[0].body, "Sent under sudo");
+    assert_eq!(backend.sent_messages()[0].2, "Sent under sudo");
 
     // Once /sudo ends, the sms_reply_approval gate returns immediately.
     f.state
