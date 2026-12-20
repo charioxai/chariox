@@ -94,3 +94,21 @@ path = ["apps/kernel/vendor/font-subset/licenses/harfbuzz-COPYING"]
 precedence = "closest"
 SPDX-FileCopyrightText = "HarfBuzz contributors"
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["devices/oneplus6/call-audio/patches/*.patch"]
+precedence = "closest"
+SPDX-FileCopyrightText = "Linux kernel contributors and Chariox contributors"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = ["devices/oneplus6/bundle/ucm2/OnePlus/enchilada/VoiceCall.conf"]
+precedence = "closest"
+SPDX-FileCopyrightText = "Caleb Connolly, Joel Selvaraj, ALSA UCM contributors, and Chariox contributors"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = ["devices/oneplus6/bundle/lockdown/squeekboard/**"]
+precedence = "closest"
+SPDX-FileCopyrightText = "Purism, SPC and Chariox contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"

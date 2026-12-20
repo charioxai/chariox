@@ -40,6 +40,65 @@ class PolicyTests(unittest.TestCase):
                  "Signed-off-by: Another Contributor <test@example.invalid>")
         self.assertEqual(check("HEAD^"), 1)
 
+    def test_elk_is_rejected_even_with_permissive_metadata(self):
+        dep = self.root / "node_modules" / "elkjs"
+        dep.mkdir(parents=True)
+        (self.root / "package.json").write_text(json.dumps({"license": "AGPL-3.0-only"}))
+        (dep / "package.json").write_text(json.dumps({"name": "elkjs", "version": "1", "license": "MIT"}))
+        tree = [{"path": str(self.root), "dependencies": {"elkjs": {"path": str(dep)}}}]
+        result = subprocess.run(["node", HERE / "npm.mjs"], input=json.dumps(tree),
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("elkjs", result.stderr)
+
+    def test_mpl_allowed_only_for_non_sdk_platform_packages(self):
+        dep = self.root / "node_modules" / "sample-mpl"
+        dep.mkdir(parents=True)
+        (dep / "package.json").write_text(json.dumps({"name": "sample-mpl", "version": "1", "license": "MPL-2.0"}))
+        tree = [{"path": str(self.root), "dependencies": {"sample-mpl": {"path": str(dep)}}}]
+        for root_lic, expected_rc in [("AGPL-3.0-only", 0), ("MIT OR Apache-2.0", 1)]:
+            (self.root / "package.json").write_text(json.dumps({"license": root_lic}))
+            result = subprocess.run(["node", HERE / "npm.mjs"], input=json.dumps(tree),
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, expected_rc)
+
+    def test_device_third_party_and_interface_reuse_annotations(self):
+        import fnmatch
+        import tomllib
+
+        repo_root = HERE.parent.parent
+        rules = tomllib.loads((repo_root / "REUSE.toml").read_text())["annotations"]
+
+        def resolve(rel_path):
+            for rule in reversed(rules):
+                paths = rule["path"]
+                if isinstance(paths, str):
+                    paths = [paths]
+                if any(fnmatch.fnmatchcase(rel_path, pat) for pat in paths):
+                    return rule["SPDX-License-Identifier"]
+            raise AssertionError(f"Unmapped path {rel_path}")
+
+        self.assertEqual(
+            resolve("devices/oneplus6/call-audio/patches/0001-soc-qcom-apr-keep-a-service-registered-when-its-driv.patch"),
+            "GPL-2.0-only",
+        )
+        self.assertEqual(
+            resolve("devices/oneplus6/bundle/ucm2/OnePlus/enchilada/VoiceCall.conf"),
+            "BSD-3-Clause",
+        )
+        self.assertEqual(
+            resolve("devices/oneplus6/bundle/lockdown/squeekboard/us.yaml"),
+            "GPL-3.0-or-later",
+        )
+        self.assertEqual(
+            resolve("devices/oneplus6/bundle/lockdown/squeekboard/email/us.yaml"),
+            "GPL-3.0-or-later",
+        )
+        self.assertEqual(
+            resolve("packages/device-interface/src/lib.rs"),
+            "MIT OR Apache-2.0",
+        )
+
     def test_external_package_must_be_permissive(self):
         dep = self.root / "node_modules" / "sample"
         dep.mkdir(parents=True)

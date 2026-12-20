@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
 # Call audio for the OnePlus 6 (Mobian, sdm845, q6voice)
 
 Lets the Chariox kernel on the phone hear the far end of a cellular call and speak into it, with the phone's own
@@ -9,9 +12,9 @@ driver for it; the patches here add it.
 ## License
 
 The files in `patches/` are changes to the Linux kernel and are licensed under the **GNU General Public License,
-version 2** (GPL-2.0-only), the license of the kernel files they change, not under this repository's MIT license.
-The modules built from them are GPL-2.0 as well. The scripts and the test in this directory are MIT, like the rest
-of the repository.
+version 2** (GPL-2.0-only), the license of the kernel files they change, not under this repository's AGPL-3.0-only
+license. The modules built from them are GPL-2.0-only as well, and distributing built modules requires the matching
+GPL-2.0 source offer. The scripts and the test in this directory are AGPL-3.0-only, like the rest of the repository.
 
 ## What is here
 

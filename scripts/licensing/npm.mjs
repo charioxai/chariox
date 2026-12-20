@@ -13,6 +13,7 @@ const allowed = new Set([
 const legacy = new Map([
   ['qrcode-terminal@0.12.0', 'Apache-2.0'],
   ['exif-parser@0.1.12', 'MIT'],
+  ['khroma@2.1.0', 'MIT'],
 ])
 const projects = JSON.parse(readFileSync(0, 'utf8'))
 const workspace = new Set(projects.map(project => project.path))
@@ -24,8 +25,10 @@ function check(entry, sdk) {
   checked.add(key)
   const pkg = JSON.parse(readFileSync(join(entry.path, 'package.json'), 'utf8'))
   const id = pkg.name + '@' + pkg.version
+  if (pkg.name === 'elkjs') throw new Error('Remove elkjs from the UI dependency graph')
   const license = pkg.license ?? legacy.get(id)
-  if (!allowed.has(license) && !(workspace.has(entry.path) && !sdk && license === 'AGPL-3.0-only')) {
+  const agplCompatiblePlatformDep = !sdk && license === 'MPL-2.0'
+  if (!allowed.has(license) && !agplCompatiblePlatformDep && !(workspace.has(entry.path) && !sdk && license === 'AGPL-3.0-only')) {
     throw new Error(`${id} needs licence review (${license ?? 'missing'})`)
   }
   for (const group of [entry.dependencies, entry.optionalDependencies, entry.devDependencies]) {
