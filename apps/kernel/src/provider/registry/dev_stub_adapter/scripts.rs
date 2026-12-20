@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT
+
 use std::collections::BTreeMap;
 
 use crate::provider::LaunchProviderRequest;
@@ -90,7 +93,7 @@ pub(super) fn dev_stub_pty_env(request: &LaunchProviderRequest) -> BTreeMap<Stri
     if matches!(
         request.model.as_str(),
         "runtime-mcp-fixture"
-            | "trace"
+            | "structured-fixture"
             | "workflow-intermediate-node"
             | "workflow-delayed-output"
             | "workflow-dashboard-producer-node"

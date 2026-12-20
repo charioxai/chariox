@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -219,8 +222,8 @@ fn opencode_session_permission_rules(run: &RuntimeProviderRun) -> serde_json::Va
             run.permission_level(),
         );
     }
-    if super::is_dev_trace(run.adapter_key(), run.model()) {
-        // Generated permission steps exercise Bash without OpenCode's native rules.
+    if super::is_structured_fixture(run.adapter_key(), run.model()) {
+        // Fixtures exercise permission decisions without OpenCode's native rules.
         return serde_json::json!([{
             "permission": "*",
             "pattern": "*",
@@ -584,7 +587,7 @@ fn submit_opencode_prompt_with_policy(
         &envelope.visible_user_prompt,
         &envelope.attachments,
         Some(&envelope.hidden_system_context),
-        (!super::is_dev_trace(run.adapter_key(), run.model())).then(|| run.model()),
+        (!super::is_structured_fixture(run.adapter_key(), run.model())).then(|| run.model()),
         run.variant(),
         run.execution_mode(),
         policy.is_read_only_discovery() || opencode_prompt_should_disable_native_writes(run),
@@ -770,7 +773,7 @@ fn resolve_initial_selection(
     run: &RuntimeProviderRun,
     client: &OpenCodeClient,
 ) -> Result<OpenCodeRunSelection, DaemonError> {
-    if super::is_dev_trace(run.adapter_key(), run.model()) {
+    if super::is_structured_fixture(run.adapter_key(), run.model()) {
         return Ok(OpenCodeRunSelection::default());
     }
     let resolved = if run.model() != "default" && run.variant().is_some() {

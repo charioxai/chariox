@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT
+
 #[cfg(test)]
 use std::collections::BTreeMap;
 
@@ -9,7 +12,7 @@ use crate::provider::{
 use super::AgentEndpointAdapter;
 
 mod scripts;
-mod trace_launch;
+mod structured;
 
 use scripts::{dev_stub_pty_args, dev_stub_pty_env};
 
@@ -37,8 +40,11 @@ impl AgentEndpointAdapter for DevStubAdapter {
         &self,
         request: &LaunchProviderRequest,
     ) -> Result<ProviderLaunchResult, DaemonError> {
-        if crate::provider::is_dev_trace(request.adapter_key.as_str(), request.model.as_str()) {
-            return trace_launch::plan(request);
+        if crate::provider::is_structured_fixture(
+            request.adapter_key.as_str(),
+            request.model.as_str(),
+        ) {
+            return structured::plan(request);
         }
         let pty_args = dev_stub_pty_args(request.model.as_str());
         let pty_env = dev_stub_pty_env(request);

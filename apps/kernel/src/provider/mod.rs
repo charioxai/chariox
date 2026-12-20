@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT
+
 mod skill_ack;
 pub(crate) use skill_ack::completed_native_skill_tool;
 #[cfg(test)]
@@ -426,12 +429,12 @@ pub(crate) fn provider_run_uses_claude_permission_prompt_tool(run: &RuntimeProvi
             || run.permission_level() == AgentPermissionLevel::Required)
 }
 
-pub(crate) fn is_dev_trace(adapter: &str, model: &str) -> bool {
-    adapter == "dev-stub" && model == "trace"
+pub(crate) fn is_structured_fixture(adapter: &str, model: &str) -> bool {
+    adapter == "dev-stub" && model == "structured-fixture"
 }
 
 pub(crate) fn provider_run_uses_opencode_io(run: &RuntimeProviderRun) -> bool {
-    run.adapter_key() == "opencode" || is_dev_trace(run.adapter_key(), run.model())
+    run.adapter_key() == "opencode" || is_structured_fixture(run.adapter_key(), run.model())
 }
 
 pub(crate) fn provider_run_uses_structured_prompt_io(run: &RuntimeProviderRun) -> bool {
