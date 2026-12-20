@@ -172,7 +172,7 @@ export function dataChannelSupported(): boolean {
 }
 
 /** Creates the peer and its one ordered channel; resolves once host candidates are in the offer. */
-export async function createDataChannelOffer(iceServers: readonly RTCIceServer[] = []): Promise<DataChannelOffer> {
+export async function createDataChannelOffer(iceServers: readonly RTCIceServer[] = [], gatherMs = gatherTimeoutMs): Promise<DataChannelOffer> {
   const peer = new RTCPeerConnection({ iceServers: [...iceServers] })
   const channel = peer.createDataChannel("chariox", { ordered: true })
   channel.binaryType = "arraybuffer"
@@ -180,7 +180,7 @@ export async function createDataChannelOffer(iceServers: readonly RTCIceServer[]
     await peer.setLocalDescription(await peer.createOffer())
     await new Promise<void>((resolve) => {
       if (peer.iceGatheringState === "complete") { resolve(); return }
-      const timer = setTimeout(done, gatherTimeoutMs)
+      const timer = setTimeout(done, gatherMs)
       function done() { clearTimeout(timer); peer.removeEventListener("icegatheringstatechange", changed); resolve() }
       function changed() { if (peer.iceGatheringState === "complete") done() }
       peer.addEventListener("icegatheringstatechange", changed)
@@ -221,7 +221,7 @@ export class DataChannelSocket extends EventTarget {
   private readonly encoder = new TextEncoder()
   private readonly decoder = new TextDecoder("utf-8", { fatal: true })
 
-  constructor(private readonly peer: RTCPeerConnection, private readonly channel: RTCDataChannel) {
+  constructor(private readonly peer: RTCPeerConnection, private readonly channel: RTCDataChannel, connectMs = directAttemptBudgetMs) {
     super()
     channel.binaryType = "arraybuffer"
     channel.addEventListener("open", () => {
@@ -242,7 +242,7 @@ export class DataChannelSocket extends EventTarget {
         this.graceTimer ??= setTimeout(() => this.fail("direct path disconnected"), disconnectedGraceMs)
       } else if (state === "connected") { clearTimeout(this.graceTimer); this.graceTimer = undefined }
     })
-    this.connectTimer = setTimeout(() => this.fail("direct path did not connect"), directAttemptBudgetMs)
+    this.connectTimer = setTimeout(() => this.fail("direct path did not connect"), connectMs)
   }
 
   /** The lane code only sends text frames. */

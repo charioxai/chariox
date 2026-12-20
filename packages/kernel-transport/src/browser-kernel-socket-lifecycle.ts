@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import { screenSignalProtocol } from "./browser-kernel-direct-signal.js"
 import { relayResponseInProgress, relayResponseRemainingGraceMs } from './browser-relay-frame-transport.js'
 import { parseFrame, redactedRelayUrl } from "./browser-kernel-transport.js"
 import { isKernelTargetAwayMessage } from "./browser-kernel-errors.js"
@@ -354,7 +355,10 @@ export class BrowserKernelSocketLifecycle {
 
   private async freshIceServers(): Promise<readonly RelayIceServer[]> {
     const nowMs = this.dependencies.nowMs?.() ?? Date.now()
-    if (hasExpiredTurnCredentials(this.relayIceServers, nowMs)) {
+    // A cold direct screen needs no relay. Drop stale entries below and
+    // use any fresh settings already delivered by the control plane.
+    const directSignal = (this.dependencies.localDaemonProtocolVersion?.() ?? 0) >= screenSignalProtocol
+    if (!directSignal && hasExpiredTurnCredentials(this.relayIceServers, nowMs)) {
       const hasOpenRelay = (["control", "event", "inventory_event"] as const).some(
         (lane) => this.isOpen(lane) && !this.localLanes.has(lane),
       )

@@ -487,6 +487,7 @@ class Harness {
   readonly timers: { readonly callback: () => void; readonly delayMs: number }[] = []
   connectedKey: string | null = null
   readonly relaySockets: FakeSocket[] = []
+  readonly iceAttempts: RTCIceServer[][] = []
   readonly peers: FakePeer[] = []
   readonly channels: FakeChannel[] = []
   private answeredRelay: FakeSocket | null = null
@@ -518,7 +519,8 @@ class Harness {
         input.onConnected(socket as unknown as WebSocket, kernel.publicKeyBase64)
         return socket as unknown as WebSocket
       },
-      createDataChannelOffer: async () => {
+      createDataChannelOffer: async (servers) => {
+        this.iceAttempts.push([...servers])
         const peer = new FakePeer()
         const channel = new FakeChannel()
         this.peers.push(peer)
@@ -1144,24 +1146,23 @@ test("losing signed renewal authority closes the screen without sending a relay 
   assert.notEqual(socket.readyState, WebSocket.OPEN)
 })
 
-test("an authorized screen starts on the LAN without any relay traffic", async (t) => {
+async function screenHarness(t: import("node:test").TestContext) {
   const h: Harness = await Harness.create({
     requestLease: async () => ({
       relayToken: "lease-token", directLease: "renewal",
-      directSignal: { url: "https://desk.example/v1/direct/signal", publicKey: h.kernel.publicKeyBase64, admission: "screen-admission", network: "lan" as const },
+      directSignal: { url: "https://desk.example/direct/v1/signal", publicKey: h.kernel.publicKeyBase64, admission: "screen-admission", network: "lan" as const },
     }),
   })
-  let signals = 0
-  let yielded = false
+  const phases: string[] = []
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
-    signals++
-    assert.equal(url, "https://desk.example/v1/direct/signal")
+    assert.equal(url, "https://desk.example/direct/v1/signal")
     assert.equal(init.credentials, "omit")
     assert.equal(init.redirect, "error")
     const envelope = JSON.parse(String(init.body))
     assert.equal(envelope.sender_public_key, h.binding.publicKeyBase64)
     const request = JSON.parse(await decryptRelayPayload(h.kernel.privateKey, envelope))
-    assert.deepEqual(request, { kind: "screen_offer_v1", target: "daemon-1", admission: "screen-admission", offer: "v=0 offer" })
+    phases.push(request.ice)
+    assert.deepEqual(request, { ice: request.ice, kind: "screen_offer_v1", target: "daemon-1", admission: "screen-admission", offer: "v=0 offer" })
     return Response.json(await encryptRelayPayloadWithKeypair(h.binding.publicKeyBase64, h.kernel, JSON.stringify({
       kind: "screen_answer_v1", offer_nonce: envelope.nonce, LocalBrowserConnectIssued: {
         answer: "v=0 answer", grant: "grant-1", kernel_id: "daemon-1", endpoint_epoch: "epoch-1",
@@ -1169,10 +1170,17 @@ test("an authorized screen starts on the LAN without any relay traffic", async (
       },
     })))
   })
+  return { h, phases }
+}
+
+test("an authorized screen starts on the LAN without any relay traffic", async (t) => {
+  const { h, phases } = await screenHarness(t)
+  let yielded = false
   const opening = h.open({ localDaemonProtocolVersion: 1045, onDiscoveryPending: () => { yielded = true } })
   await waitFor(() => h.peers[0]?.remote != null || h.relaySockets.length > 0)
   assert.equal(h.relaySockets.length, 0)
-  assert.equal(signals, 1)
+  assert.deepEqual(phases, ["host"])
+  assert.deepEqual(h.iceAttempts, [[]])
   await h.answerHandshake()
   const socket = await opening
   assert.ok(socket)
@@ -1186,7 +1194,7 @@ test("an insecure signalling URL cannot receive a sealed offer", async (t) => {
   const h: Harness = await Harness.create({
     requestLease: async () => ({
       relayToken: "lease-token", directLease: "renewal",
-      directSignal: { url: "http://192.0.2.1/v1/direct/signal", publicKey: h.kernel.publicKeyBase64, admission: "screen-admission", network: "lan" as const },
+      directSignal: { url: "http://192.0.2.1/direct/v1/signal", publicKey: h.kernel.publicKeyBase64, admission: "screen-admission", network: "lan" as const },
     }),
   })
   const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected request") })
@@ -1194,5 +1202,50 @@ test("an insecure signalling URL cannot receive a sealed offer", async (t) => {
   assert.equal(fetch.mock.callCount(), 0)
   assert.equal(h.direct.status("daemon-1"), "blocked")
   assert.equal(h.relaySockets.length, 0)
+  assert.equal(h.peers[0]?.closed, true)
+})
+
+test("failed host and STUN paths advance to TURN before relay, retiring each peer", async (t) => {
+  const { h, phases } = await screenHarness(t)
+  const opening = h.open({
+    localDaemonProtocolVersion: 1045,
+    iceServers: [{ urls: ["stun:relay.example:3478", "turn:relay.example:3478"], username: "test", credential: "test" }],
+  })
+  for (const index of [0, 1]) {
+    await waitFor(() => h.peers[index]?.remote != null)
+    h.peers[index]!.fail()
+  }
+  await h.answerHandshake({ channelIndex: 2 })
+  const socket = await opening
+  assert.ok(socket)
+  assert.deepEqual(phases, ["host", "stun", "turn"])
+  assert.deepEqual(h.iceAttempts, [
+    [], [{ urls: "stun:relay.example:3478" }],
+    [{ urls: "turn:relay.example:3478", username: "test", credential: "test" }],
+  ])
+  assert.deepEqual(h.peers.map(peer => peer.closed), [true, true, false])
+  assert.equal(h.relaySockets.length, 0)
+  socket.close()
+})
+
+test("failed admission never advances to another ICE attempt", async (t) => {
+  const { h, phases } = await screenHarness(t)
+  const opening = h.open({ localDaemonProtocolVersion: 1045 })
+  await h.answerHandshake({ kernelId: "different" })
+  assert.equal(await opening, null)
+  assert.deepEqual(phases, ["host"])
+  assert.equal(h.direct.status("daemon-1"), "blocked")
+  assert.equal(h.peers[0]?.closed, true)
+})
+
+test("retiring a lane during direct signalling prevents any late connection", async (t) => {
+  const { h, phases } = await screenHarness(t)
+  const controller = new AbortController()
+  const opening = h.open({ localDaemonProtocolVersion: 1045, signal: controller.signal })
+  await waitFor(() => h.peers[0]?.remote != null)
+  controller.abort()
+  assert.equal(await opening, null)
+  assert.deepEqual(phases, ["host"])
+  assert.equal(h.connectedKey, null)
   assert.equal(h.peers[0]?.closed, true)
 })
