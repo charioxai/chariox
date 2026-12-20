@@ -1059,7 +1059,9 @@ fn row_1371_live_voice_instructions_allow_taking_appointment_requests_without_ag
         ..brief
     };
     let composed = super::live_voice::live_voice_instructions(&with_additions);
-    let rules_pos = composed.find(super::agent_call::LIVE_VOICE_CALL_RULES).unwrap();
+    let rules_pos = composed
+        .find(super::agent_call::LIVE_VOICE_CALL_RULES)
+        .unwrap();
     let extra_pos = composed
         .find("Speak Finnish if the caller starts in Finnish.")
         .unwrap();
