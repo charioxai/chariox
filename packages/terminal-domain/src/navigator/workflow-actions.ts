@@ -2,7 +2,7 @@
 // What the person does about a workflow's owner, from any view of its Room: one kernel request on the Room's kernel.
 import type { RoomRef } from "../prompt-target.js"
 import type { KernelId } from "../platform/kernel-link.js"
-import { setWorkflowResponsibleRequest } from "../requests/workflow-requests.js"
+import { setWorkflowResponsibleRequest } from "@chariox/kernel-transport/workflow-requests"
 import type { ResponsibleTarget } from "../room/workflow-responsible.js"
 
 export interface WorkflowActions {

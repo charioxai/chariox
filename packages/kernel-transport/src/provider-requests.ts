@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { kernelSupportsProviderAccounts } from "@chariox/terminal-domain"
+import { kernelSupportsProviderAccounts } from "./provider-account-requests.js"
 export {
   providerAccountsMinimumProtocolVersion,
   providerLoginMethodMinimumProtocolVersion,
@@ -21,7 +21,7 @@ export {
   sendProviderLoginInputRequest,
   cancelProviderLoginRequest,
   logoutProviderRequest,
-} from "@chariox/terminal-domain"
+} from "./provider-account-requests.js"
 
 export function launchProviderRunRequest(
   sessionId: string,

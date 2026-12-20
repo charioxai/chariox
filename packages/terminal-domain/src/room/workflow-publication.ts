@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { CreateWorkflowPublicationOptions } from "../requests/workflow-requests.js"
+import type { CreateWorkflowPublicationOptions } from "@chariox/kernel-transport/workflow-requests"
 
 type PublicationType = "human_http" | "schedule_only" | "event_based"
 type HumanHttpMethod = "GET" | "POST" | "GET_POST"

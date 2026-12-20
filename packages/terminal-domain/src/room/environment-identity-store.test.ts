@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import type { RoomEnvironmentSnapshot } from "../requests/room-environment-requests.js"
+import type { RoomEnvironmentSnapshot } from "@chariox/kernel-transport/room-environment-requests"
 import { RoomEnvironmentIdentityStore } from "./environment-identity-store.js"
 
 const environment: RoomEnvironmentSnapshot = {

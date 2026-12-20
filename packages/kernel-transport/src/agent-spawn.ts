@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * The kernel reserves `agent-<number>` and `agent-<32 hex>` for agent identities
  * and names an agent itself when no alias is sent, so the web's default labels

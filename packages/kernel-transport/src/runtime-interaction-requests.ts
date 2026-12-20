@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-export { respondToInteractionRequest, UNTIL_AGENT_EXITS, type AccessLifetime, type InteractionPasskeyProof } from "@chariox/terminal-domain"
+export { respondToInteractionRequest, UNTIL_AGENT_EXITS, type AccessLifetime, type InteractionPasskeyProof } from "./interaction.js"
 export function armDeploymentCredentialEnrollmentRequest(
   sessionId: string,
   attachmentId: string,

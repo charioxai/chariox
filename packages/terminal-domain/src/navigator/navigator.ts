@@ -24,8 +24,8 @@ import { readCompletePublicSnapshot, type InventorySessionSource, type ProjectSo
 import { applyConfirmedChange, applyRowsChanged, readRowsChanged, type RowsChange } from "../inventory/rows-delta.js"
 import { announcesMissedEvents, KernelRefusal, refusedByKernel, type KernelRequest, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus } from "../platform/kernel-link.js"
 import { pageVisibility, shareKernelLinks, type LinkLiveness, type LinkVisibility } from "../platform/shared-kernel-links.js"
-import { kernelLinkRetryDelaysMs, withRetryJitter } from "../platform/retry-delays.js"
-import { acknowledgeAgentOutputSeenRequest } from "../requests/agent-output.js"
+import { kernelLinkRetryDelaysMs, withRetryJitter } from "@chariox/kernel-transport/retry-delays"
+import { acknowledgeAgentOutputSeenRequest } from "@chariox/kernel-transport/agent-output"
 import { roomPinRequest } from "../requests/room-pin.js"
 import { projectPinRequest } from "../requests/project-pin.js"
 import { roomChangeRequest, type RoomChange } from "../requests/room-lifecycle.js"
@@ -54,7 +54,7 @@ import { startKernelResourceFeed, type FeedParams, type FeedWatcher, type Kernel
 import { kernelsResource, type RememberedKernelEntry, launchCatalogResource, pendingKernelRemovalsResource, roomListResource, roomViewResource } from "../data/resources.js"
 import { startKernelInventoryStore, type KernelInventoryStore } from "./kernel-inventory-store.js"
 import { isKernelAwayMessage } from "../failure/plain-kernel-failure.js"
-import { clearKernelTargetAway } from "../failure/kernel-target-away.js"
+import { clearKernelTargetAway } from "@chariox/kernel-transport/kernel-target-away"
 
 export type DirectoryPhase =
   | { readonly state: "loading" }

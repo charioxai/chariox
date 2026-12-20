@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import type { RoomSharedDisplayBinding } from "@chariox/kernel-transport/room-display-types"
+export type { RoomSharedDisplayBinding } from "@chariox/kernel-transport/room-display-types"
 // How the web reads a kernel display endpoint: its shape, whether it can be embedded, and the checks on what the kernel returned.
 import { validateSliceResponseTarget } from "../requests/slice-response-validation.js"
-
-export type RoomSharedDisplayBinding = {
-  generation:number; subscription_id:string; codec:string; bitrate:number; device_scale_factor:1|2
-  source:{kind:"desktop";surface_id:string;generation:string;width:number;height:number}; resumed?:boolean
-}
 
 export type ViewSliceDisplayEndpoint = {
   readonly slice_id?: string | null

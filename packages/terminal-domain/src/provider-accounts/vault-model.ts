@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { VaultChange } from "../vault/entries-model.js"
-import { lockCredentialVaultRequest } from "../requests/extension-requests.js"
+import { lockCredentialVaultRequest } from "@chariox/kernel-transport/extension-requests"
 import { createStore, type Store } from "../store.js"
 import type { KernelId } from "../platform/kernel-link.js"
 import type { ProviderAccountPort } from "./types.js"

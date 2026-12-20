@@ -6,7 +6,7 @@ import type { NewRoomOptions } from "./new-room-form.js"
 import { prepareRoomSlice } from "./new-room-slices.js"
 import type { Collaboration } from "../control-plane/control-plane.js"
 import { inviteRoomCollaborators } from "./new-room-collaborations.js"
-import { kernelSupportsServiceTier } from "../requests/agent-configuration.js"
+import { kernelSupportsServiceTier } from "@chariox/kernel-transport/agent-configuration"
 
 /** Preparation succeeded, so correcting a refused Room need not create another slice or worktree. */
 export class PreparedRoomCreationError extends Error {

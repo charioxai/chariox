@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {
   createProviderAccountProfileRequest,
-} from "./requests.js"
+} from "@chariox/kernel-transport/provider-account-requests"
 
 import type { VaultEntry } from "../vault/entries.js"
 import type { ProviderAccountPort, ProviderLoginStart } from "./types.js"

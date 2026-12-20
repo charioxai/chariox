@@ -4,7 +4,7 @@ import { defineResource, noParams } from "../data/resource.js"
 import { isRecord, withoutSecretShapedFields } from "../data/sanitize.js"
 import type { OutlineKernel } from "../navigator/outline.js"
 import type { KernelId, KernelRequest } from "../platform/kernel-link.js"
-import { kernelAccessMinimumProtocolVersion, supportsKernelAccessProtocol } from "./kernel-access-protocol.js"
+import { kernelAccessMinimumProtocolVersion, supportsKernelAccessProtocol } from "@chariox/kernel-transport/kernel-access-protocol"
 
 /** External agent harness identifier reported by the kernel (for example a provider id from the kernel registry). */
 export type ExternalAgentHarness = string

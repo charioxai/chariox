@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { vaultUseBinding } from "./use-binding.js"
 import { createStore } from "../store.js"
-import { listCredentialsRequest } from "../requests/extension-requests.js"
+import { listCredentialsRequest } from "@chariox/kernel-transport/extension-requests"
 import type { ProviderAccountRequestPort } from "../provider-accounts/types.js"
 import { vaultEntries, type VaultEntry } from "./entries.js"
 

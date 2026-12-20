@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { kernelSudoWindowFieldsMinimumProtocolVersion } from "./kernel-access-protocol.js"
+import { kernelSudoWindowFieldsMinimumProtocolVersion } from "@chariox/kernel-transport/kernel-access-protocol"
 
 
 import { passkeyPromptContext } from "./passkey-prompt-context.js"
 const multidomainMinimumProtocol = 443
 const alreadyAnswered = "PASSKEY_ALREADY_ANSWERED"
 import type { KernelEventRecord, KernelSendOptions } from "../platform/kernel-link.js"
-import { respondToInteractionRequest, type InteractionPasskeyProof, type InteractionSecretAnswer } from "../requests/interaction.js"
+import { respondToInteractionRequest, type InteractionPasskeyProof, type InteractionSecretAnswer } from "@chariox/kernel-transport/interaction"
 import { isPaymentCardInteraction, passkeyClosuresFromEvent, passkeyLifecycleMinimumProtocolVersion, passkeyPromptsFromEvent, type PasskeyPrompt } from "./passkey-prompts.js"
 import { createKernelClock, kernelTimeFromHealth, approvalExpiredMessage, type KernelClock } from "./kernel-clock.js"
 

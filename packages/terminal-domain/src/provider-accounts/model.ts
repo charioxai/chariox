@@ -5,7 +5,7 @@ import type { ProviderAccountIdentity, ProviderAccountPort, ProviderAccountProfi
 import { chooseProviderAccount, listProviderAccounts, providerAccountGroups, removeProviderAccount, renameProviderAccount, signInProviderAccount, readProviderAccountLogin, sendProviderAccountLoginInput, sendProviderAccountLoginVaultEntry, cancelProviderAccountLogin } from "./accounts.js"
 import { enrollProviderAccount, type EnrollmentRequest } from "./enrollment.js"
 import { providerAccountFailure, ProviderAccountActionError } from "./failure.js"
-import { kernelSupportsProviderAccounts } from "./requests.js"
+import { kernelSupportsProviderAccounts } from "@chariox/kernel-transport/provider-account-requests"
 
 /** Kernel-scoped account management; renderers supply only the request port. */
 export class ProviderAccountsModel {

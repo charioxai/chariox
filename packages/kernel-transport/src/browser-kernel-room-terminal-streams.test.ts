@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { RoomTerminalPush } from "@chariox/terminal-domain"
+import type { RoomTerminalPush } from "./room-terminal-stream.js"
 import { BrowserKernelRoomTerminalStreams } from "./browser-kernel-room-terminal-streams.js"
 import { BrowserKernelRequestCorrelation } from "./browser-kernel-request-correlation.js"
 import type { RelayEventFrame } from "./browser-kernel-transport.js"

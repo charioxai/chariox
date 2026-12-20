@@ -1,5 +1,10 @@
-// SPDX-License-Identifier: AGPL-3.0-only
-import type { UsageLimitAction } from "../room/usage-limit-stop.js"
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/** The decision a person sends for a stop (`UpdateAgentConfig.usage_limit`). */
+export type UsageLimitAction =
+  | { readonly action: "resume_when_back" }
+  | { readonly action: "not_now" }
+  | { readonly action: "cancel" }
+  | { readonly action: "continue_on"; readonly account_profile: string }
 
 export function updateAgentConfigRequest(options: {
   sessionId: string
@@ -36,14 +41,6 @@ export const serviceTierMinimumProtocolVersion = 1017
 
 export function kernelSupportsServiceTier(protocol: number | null | undefined): boolean {
   return typeof protocol === "number" && Number.isInteger(protocol) && protocol >= serviceTierMinimumProtocolVersion
-}
-
-export function kernelEntrySupportsServiceTier(
-  kernel: { readonly connectivity: { readonly state: string; readonly protocol?: number | null } } | null | undefined,
-): boolean {
-  if (!kernel) return false
-  if (kernel.connectivity.state === "connected") return kernelSupportsServiceTier(kernel.connectivity.protocol)
-  return kernel.connectivity.state !== "needs-update"
 }
 
 export function updateAgentProfileRequest(options: {

@@ -21,8 +21,8 @@ export const browserStateWaitMinimumProtocol = 556
 // A person's "Show tab" (a card's button, Follow agent) makes Chrome itself show the Tab (protocol 986).
 export const browserShowTabMinimumProtocol = 986
 
-// The Room-scoped Browser command minimum (local 1015) lives in packages/terminal-domain, which the Room window also reads.
-export { kernelSpeaksRoomBrowserDownloads, roomBrowserDownloadsMinimumProtocol } from "@chariox/terminal-domain"
+// The Room-scoped Browser command minimum (local 1015) is shared with the Room window.
+export { kernelSpeaksRoomBrowserDownloads, roomBrowserDownloadsMinimumProtocol } from "./room-browser-downloads.js"
 
 // Row 871: kernel-enforced Room vs Person Tab ownership, scoped StateWait, and DisplayFocus (protocol 1041).
 export const browserRoomOwnershipMinimumProtocol = 1041

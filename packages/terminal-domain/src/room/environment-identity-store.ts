@@ -7,7 +7,7 @@ import {
   roomEnvironmentResourceInventoryMinimumProtocolVersion,
   type RoomEnvironmentIdentity,
   type RoomEnvironmentSnapshot,
-} from "../requests/room-environment-requests.js"
+} from "@chariox/kernel-transport/room-environment-requests"
 
 type KernelClient = { send<T>(request: unknown): Promise<T> }
 

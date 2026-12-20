@@ -1,8 +1,9 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { refusedByKernel, startPromptService, type KernelId, type KernelLink } from "@chariox/terminal-domain"
-import { BrowserKernelRequestError, transportLogLevel } from "./browser-kernel-errors.js"
+import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
+import { refusedByKernel, startPromptService, type KernelId, type KernelLink } from "../index.js"
+import { BrowserKernelRequestError, transportLogLevel } from "@chariox/kernel-transport/browser-kernel-errors"
 
 test("only an error the kernel answered with counts as a refusal; a timeout or a failure on the way does not", () => {
   assert.equal(refusedByKernel(new BrowserKernelRequestError({ code: "invalid_request", message: "room is archived" })), true)
@@ -30,7 +31,9 @@ for (const code of ["transport_error", "steer_unconfirmed", "prompt_steer_event_
   let attempts = 0, confirmations = 0
   const error = new BrowserKernelRequestError({ code, message: code === "prompt_steer_rejected" ? "queued prompts cannot steer a human-authorized sudo turn" : "the worker may have taken the steer" })
   const kernelId = "k" as KernelId
-  const room = { SessionState: { session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: [{ id: "q", prompt: "q" }] } } } } }
+  const room = recordedSessionStateReply({
+    session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: [{ id: "q", prompt: "q" }] } } },
+  })
   const link: KernelLink = {
     kernelId, status: () => ({ state: "ready", protocol: 1017 }), onStatus: () => () => {}, onEvent: () => () => {},
     watchRoomList: async () => {}, watchResources: async () => [], watchSession: async () => {}, unwatchSession: async () => {}, close: async () => {},

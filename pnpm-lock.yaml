@@ -183,9 +183,6 @@ importers:
       '@chariox/kernel-client':
         specifier: workspace:*
         version: link:../kernel-client
-      '@chariox/terminal-domain':
-        specifier: workspace:*
-        version: link:../terminal-domain
       '@chariox/time':
         specifier: workspace:*
         version: link:../time
@@ -199,6 +196,9 @@ importers:
       '@chariox/kernel-client':
         specifier: 'workspace:*'
         version: link:../kernel-client
+      '@chariox/kernel-transport':
+        specifier: workspace:*
+        version: link:../kernel-transport
       '@chariox/tool-display':
         specifier: 'workspace:*'
         version: link:../tool-display

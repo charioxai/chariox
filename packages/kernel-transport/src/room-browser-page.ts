@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/terminal-domain"
+import type { RoomBrowserBinding, RoomBrowserRegion } from "./room-display-types.js"
 import {
   getRoomEnvironmentStateRequest, parseRoomEnvironmentStateResponse,
   parseRoomEnvironmentTakeoverResponse, requestRoomEnvironmentInputTakeoverRequest,
   submitRoomEnvironmentActionRequest, parseRoomEnvironmentActionSubmittedResponse,
   releaseRoomEnvironmentInputRequest, parseRoomEnvironmentReleaseResponse,
   type RoomEnvironmentSnapshot, type RoomEnvironmentHumanAction, type RoomEnvironmentInputTarget,
-} from "@chariox/terminal-domain/room-environment"
+} from "./room-environment-requests.js"
 
 import { readRoomBrowserPresentation, roomBrowserAction, RoomBrowserPresentationChanged, sameRoomBrowserPresentation, type RoomBrowserPresentation } from "./room-browser-presentation.js"
 
