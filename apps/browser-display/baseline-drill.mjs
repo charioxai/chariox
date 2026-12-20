@@ -22,7 +22,20 @@ try{
  const text=await readFile(path.resolve(here,'../../docs/MULTIDOMAIN_KERNEL_BROWSER.md'),'utf8');
  server=createServer(async(req,res)=>{const page=fixture(new URL(req.url,'http://localhost').pathname,'http://localhost',text);if(page){res.setHeader('content-type','text/html');res.end(page)}else if(req.url==='/viewer'){res.setHeader('content-type','text/html');res.end(await readFile(path.join(here,legacy?'baseline-legacy-viewer.html':'baseline-viewer.html')))}else if(['/baseline-packet.mjs','/motion-samples.mjs','/baseline-input.mjs'].includes(req.url)){res.setHeader('content-type','text/javascript');res.end(await readFile(path.join(here,req.url.slice(1))))}else res.end('ok')});await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port;
  const xvfb=await launch('/usr/bin/Xvfb',['-displayfd','3','-screen','0','1920x1080x24','-nolisten','tcp','-ac'],{stdio:['ignore','ignore','ignore','pipe']});let number='';xvfb.stdio[3].on('data',b=>number+=b);await until(()=>number.includes('\n'),'Xvfb');receipt.display=':'+number.trim();
- sourceBrowser=await browserAt(path.join(root,'source'),true,['--window-position=0,0','--window-size=1921,1081','--kiosk',`--app=${origin}/${receipt.workload}`]);const source=sourceBrowser.contexts()[0].pages()[0];await source.waitForSelector('#step');receipt.source_geometry=await source.evaluate(()=>({width:innerWidth,height:innerHeight,dpr:devicePixelRatio}));const cdp=await source.context().newCDPSession(source);await cdp.send('Emulation.setDeviceMetricsOverride',{width:1920,height:1080,deviceScaleFactor:1,mobile:false});await source.waitForFunction(()=>innerWidth===1920&&innerHeight===1080);await cdp.send('Page.bringToFront');await source.screenshot();
+ // Chrome for Testing's banner shifts the desktop relative to CDP's page coordinates.
+ sourceBrowser=await browserAt(path.join(root,'source'),true,[
+  '--window-position=0,0','--window-size=1921,1081','--kiosk','--disable-infobars',
+  `--app=${origin}/${receipt.workload}`,
+ ]);
+ const source=sourceBrowser.contexts()[0].pages()[0];
+ await source.waitForSelector('#step');
+ receipt.source_geometry=await source.evaluate(()=>({width:innerWidth,height:innerHeight,dpr:devicePixelRatio}));
+ const {width,height,dpr}=receipt.source_geometry;
+ if(width<1920||height<1080||dpr!==1)throw Error(`MP-10 baseline needs an unobstructed 1920x1080 DPR1 viewport before emulation, got ${width}x${height} DPR${dpr}`);
+ const cdp=await source.context().newCDPSession(source);
+ await cdp.send('Emulation.setDeviceMetricsOverride',{width:1920,height:1080,deviceScaleFactor:1,mobile:false});
+ await source.waitForFunction(()=>innerWidth===1920&&innerHeight===1080);
+ await cdp.send('Page.bringToFront');await source.screenshot();
  const reservation=createServer();await new Promise(r=>reservation.listen(0,'127.0.0.1',r));const port=reservation.address().port;await new Promise(r=>reservation.close(r));
  const runtime=path.join(root,'runtime');await mkdir(runtime,{mode:0o700});
  await writeFile(path.join(runtime,'rtc.json'),JSON.stringify({iceServers:[]}));
