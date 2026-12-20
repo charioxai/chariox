@@ -137,7 +137,7 @@ impl ViewfinderStream {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let mut cmd = build_command();
             cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-            configure_pdeathsig(&mut cmd);
+            configure_viewfinder_child(&mut cmd);
             let frames: SharedFrameBuffer =
                 Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
             let last_asked = Arc::new(Mutex::new(Instant::now()));
@@ -376,15 +376,78 @@ fn mark_frames_closed(frames: &SharedFrameBuffer) {
     condvar.notify_all();
 }
 
-/// Bind `PR_SET_PDEATHSIG(SIGINT)` on Linux so a kernel crash (`SIGKILL`/OOM/panic) or unexpected exec ends the
-/// persistent `gst-launch-1.0` child cleanly instead of leaving it holding libcamera. Must be spawned from the
-/// dedicated session-lived thread (never a transient Tokio `spawn_blocking` worker).
-fn configure_pdeathsig(cmd: &mut Command) {
+/// Process nice value applied to the live viewfinder `gst-launch-1.0` child so interactive UI, audio, and
+/// kernel work stay responsive while the camera streams.
+#[cfg(target_os = "linux")]
+pub(crate) const VIEWFINDER_CHILD_NICE: libc::c_int = 10;
+
+/// Detect efficiency ("little") CPU indices on asymmetric big.LITTLE Linux SoCs (e.g. Snapdragon 845
+/// `cpu0..cpu3` capacity 407 / 1.77 GHz vs `cpu4..cpu7` capacity 1024 / 2.65 GHz) from sysfs.
+/// Returns `None` on symmetric machines so desktop/server CPUs are never artificially restricted.
+pub(crate) fn detect_efficiency_cpus_from_sysfs(cpu_root: &std::path::Path) -> Option<Vec<usize>> {
+    let entries = std::fs::read_dir(cpu_root).ok()?;
+    let mut scored: Vec<(usize, u64)> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|s| s.strip_prefix("cpu")) else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(cpu_idx) = rest.parse::<usize>() else {
+            continue;
+        };
+        let path = entry.path();
+        if read_sysfs_u64(&path.join("online")) == Some(0) {
+            continue;
+        }
+        let score = read_sysfs_u64(&path.join("cpu_capacity"))
+            .or_else(|| read_sysfs_u64(&path.join("cpufreq/cpuinfo_max_freq")));
+        if let Some(score) = score.filter(|&v| v > 0) {
+            scored.push((cpu_idx, score));
+        }
+    }
+    if scored.len() < 2 {
+        return None;
+    }
+    let min_score = scored.iter().map(|&(_, s)| s).min()?;
+    let max_score = scored.iter().map(|&(_, s)| s).max()?;
+    if min_score >= max_score {
+        return None;
+    }
+    let mut little: Vec<usize> = scored
+        .into_iter()
+        .filter_map(|(idx, score)| (score == min_score).then_some(idx))
+        .collect();
+    little.sort_unstable();
+    (!little.is_empty()).then_some(little)
+}
+
+fn read_sysfs_u64(path: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+/// Configure the persistent `gst-launch-1.0` viewfinder child on Linux before `exec`:
+/// 1. Bind `PR_SET_PDEATHSIG(SIGINT)` so a kernel crash never leaves `libcamerasrc` holding the sensor.
+/// 2. Lower scheduling priority (`nice +10`).
+/// 3. On asymmetric big.LITTLE SoCs, pin the viewfinder child (and its `libcamera` SoftISP threads) to the
+///    efficiency/little cores so continuous debayering never spikes high-wattage big cores.
+///
+/// Must be spawned from the dedicated session-lived thread (never a transient Tokio `spawn_blocking` worker).
+fn configure_viewfinder_child(cmd: &mut Command) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
         let parent_pid = unsafe { libc::getpid() };
-        // SAFETY: async-signal-safe `prctl` and `getppid` only before exec.
+        let efficiency_cpus =
+            detect_efficiency_cpus_from_sysfs(std::path::Path::new("/sys/devices/system/cpu"));
+        // SAFETY: only async-signal-safe syscalls (`prctl`, `getppid`, `setpriority`, `sched_setaffinity`)
+        // and stack `cpu_set_t` manipulation run between `fork` and `exec`.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGINT) < 0 {
@@ -392,6 +455,25 @@ fn configure_pdeathsig(cmd: &mut Command) {
                 }
                 if libc::getppid() != parent_pid {
                     libc::_exit(1);
+                }
+                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, VIEWFINDER_CHILD_NICE);
+                if let Some(ref cpus) = efficiency_cpus {
+                    let mut set: libc::cpu_set_t = std::mem::zeroed();
+                    libc::CPU_ZERO(&mut set);
+                    let mut added = false;
+                    for &cpu in cpus {
+                        if cpu < libc::CPU_SETSIZE as usize {
+                            libc::CPU_SET(cpu, &mut set);
+                            added = true;
+                        }
+                    }
+                    if added {
+                        let _ = libc::sched_setaffinity(
+                            0,
+                            std::mem::size_of::<libc::cpu_set_t>(),
+                            &set,
+                        );
+                    }
                 }
                 Ok(())
             });

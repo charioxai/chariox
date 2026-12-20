@@ -1802,7 +1802,11 @@ fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
 
     let args = std::fs::read_to_string(&args_file).unwrap();
     assert!(
-        args.contains("capsfilter caps=\"video/x-raw,format={RGB,BGR,RGBx,BGRx,NV12,I420},width=640,height=360;video/x-raw,width=640,height=360;video/x-raw,width=[1,640],height=[1,480];video/x-raw\""),
+        args.contains("libcamerasrc camera-name=/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10 src::stream-role=view-finder"),
+        "libcamerasrc viewfinder must request stream-role=view-finder: {args}"
+    );
+    assert!(
+        args.contains("capsfilter caps=\"video/x-raw,format={RGB,BGR,RGBx,BGRx,NV12,I420},width=640,height=360,framerate=15/1;video/x-raw,width=640,height=360,framerate=15/1;video/x-raw,format={RGB,BGR,RGBx,BGRx,NV12,I420},width=640,height=360;video/x-raw,width=[1,640],height=[1,480],framerate=15/1;video/x-raw,width=[1,640],height=[1,480];video/x-raw\""),
         "{args}"
     );
     assert!(
@@ -2688,9 +2692,14 @@ fn single_stream_viewfinder_caps_size_fps_single_scaler_and_threads_without_tran
     };
 
     let assert_thermal_pipeline = |args: &str, expected_src_w: u32, expected_src_h: u32| {
+        let role_pos = args
+            .find("src::stream-role=view-finder")
+            .unwrap_or_else(|| panic!("missing libcamerasrc view-finder role in: {args}"));
         let caps_pos = args
-            .find(&format!("width={expected_src_w},height={expected_src_h}"))
-            .unwrap_or_else(|| panic!("missing upstream preview caps in: {args}"));
+            .find(&format!(
+                "width={expected_src_w},height={expected_src_h},framerate=15/1"
+            ))
+            .unwrap_or_else(|| panic!("missing upstream preview size+15fps caps in: {args}"));
         let rate_pos = args
             .find("videorate drop-only=true max-rate=15")
             .unwrap_or_else(|| panic!("missing 15 fps upstream videorate cap in: {args}"));
@@ -2701,8 +2710,11 @@ fn single_stream_viewfinder_caps_size_fps_single_scaler_and_threads_without_tran
             .find("videoscale")
             .unwrap_or_else(|| panic!("missing videoscale in: {args}"));
         assert!(
-            caps_pos < rate_pos && rate_pos < conv_pos && conv_pos < scale_pos,
-            "preview caps + 15 fps rate cap must precede convert/scale: {args}"
+            role_pos < caps_pos
+                && caps_pos < rate_pos
+                && rate_pos < conv_pos
+                && conv_pos < scale_pos,
+            "view-finder role + upstream size/15fps caps + videorate must precede convert/scale: {args}"
         );
         assert_eq!(
             args.matches("videoscale").count(),
@@ -2781,6 +2793,17 @@ fn single_stream_viewfinder_caps_size_fps_single_scaler_and_threads_without_tran
         "1.5x zoomed viewfinder must zero-copy crop 960x540 -> 640x360 without a second videoscale: {args_15x}"
     );
 
+    // 2b. High 3.0x zoom must still clamp upstream source caps <= 1280x960 (1280x720 for 16:9) with one videoscale.
+    let _preview_zoom_3x = backend
+        .preview_frame(&back, res, 30, CameraFlashMode::Off)
+        .unwrap();
+    let args_30x = std::fs::read_to_string(&args_log).unwrap();
+    assert_thermal_pipeline(&args_30x, 1280, 720);
+    assert!(
+        args_30x.contains("videocrop left=427 right=427 top=240 bottom=240"),
+        "3.0x zoomed viewfinder must stay clamped at 1280x720 and crop cleanly without a second videoscale: {args_30x}"
+    );
+
     // 3. Full 720p photo cleanly stops the lightweight preview and runs dedicated one-shot capture.
     let out_photo = temp.path().join("photo-720p.jpg");
     let captured = backend
@@ -2799,4 +2822,129 @@ fn single_stream_viewfinder_caps_size_fps_single_scaler_and_threads_without_tran
     );
 
     backend.stop_preview();
+}
+
+#[test]
+fn efficiency_cpu_detection_selects_little_cores_on_asymmetric_socs_and_none_on_symmetric() {
+    use super::camera_viewfinder::detect_efficiency_cpus_from_sysfs;
+
+    // 1. Asymmetric Snapdragon 845 layout via `cpu_capacity` (cpu0..3 = 407, cpu4..7 = 1024).
+    let asym = TestTempDir::new("camera-cpu-asym-cap");
+    for idx in 0..8 {
+        let dir = asym.path().join(format!("cpu{idx}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cap = if idx < 4 { "407\n" } else { "1024\n" };
+        std::fs::write(dir.join("cpu_capacity"), cap).unwrap();
+    }
+    assert_eq!(
+        detect_efficiency_cpus_from_sysfs(asym.path()),
+        Some(vec![0, 1, 2, 3])
+    );
+
+    // Offline efficiency core is skipped rather than pinned.
+    std::fs::write(asym.path().join("cpu3/online"), "0\n").unwrap();
+    assert_eq!(
+        detect_efficiency_cpus_from_sysfs(asym.path()),
+        Some(vec![0, 1, 2])
+    );
+
+    // 2. Fallback to `cpufreq/cpuinfo_max_freq` when `cpu_capacity` is absent.
+    let freq = TestTempDir::new("camera-cpu-asym-freq");
+    for idx in 0..8 {
+        let dir = freq.path().join(format!("cpu{idx}/cpufreq"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let khz = if idx < 4 { "1766400\n" } else { "2649600\n" };
+        std::fs::write(dir.join("cpuinfo_max_freq"), khz).unwrap();
+    }
+    assert_eq!(
+        detect_efficiency_cpus_from_sysfs(freq.path()),
+        Some(vec![0, 1, 2, 3])
+    );
+
+    // 3. Symmetric machine: all cores equal -> None (no affinity restriction).
+    let sym = TestTempDir::new("camera-cpu-sym");
+    for idx in 0..8 {
+        let dir = sym.path().join(format!("cpu{idx}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cpu_capacity"), "1024\n").unwrap();
+    }
+    assert_eq!(detect_efficiency_cpus_from_sysfs(sym.path()), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn viewfinder_child_process_runs_at_lowered_nice_priority() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use super::camera_viewfinder::VIEWFINDER_CHILD_NICE;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-viewfinder-nice");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let inspect = bin.join("gst-inspect-1.0");
+    std::fs::write(&inspect, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stat_file = temp.path().join("child-stat.txt");
+    let gst = bin.join("gst-launch-1.0");
+    std::fs::write(
+        &gst,
+        format!(
+            "#!/bin/sh\n\
+             PATH=\"$PATH:/usr/bin:/bin\"\n\
+             cat /proc/$$/stat > '{}'\n\
+             trap 'exit 0' INT TERM\n\
+             while :; do\n\
+               printf '\\377\\330\\377\\376\\000\\013frame0001\\377\\331'\n\
+               sleep 0.01\n\
+             done\n",
+            stat_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gst, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new())
+    .with_viewfinder_idle(Duration::from_secs(10));
+    let back = backend
+        .discover_cameras()
+        .unwrap()
+        .into_iter()
+        .find(|camera| camera.name == "Back Camera (imx376)")
+        .unwrap();
+
+    backend
+        .preview_frame(
+            &back,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+        )
+        .unwrap();
+    backend.stop_preview();
+
+    let stat = std::fs::read_to_string(&stat_file).unwrap();
+    // `/proc/<pid>/stat` fields after `) `: field 3 is state (index 0), field 19 is nice (index 16).
+    let after_comm = stat.rsplit_once(") ").expect("valid /proc/pid/stat").1;
+    let nice: i32 = after_comm
+        .split_whitespace()
+        .nth(16)
+        .expect("nice field in /proc/pid/stat")
+        .parse()
+        .unwrap();
+    assert!(
+        nice >= VIEWFINDER_CHILD_NICE,
+        "expected viewfinder child nice >= {VIEWFINDER_CHILD_NICE}, got {nice} (stat: {stat})"
+    );
 }
