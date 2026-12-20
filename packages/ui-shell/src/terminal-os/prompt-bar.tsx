@@ -1308,8 +1308,9 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
       if (latestDraft.text !== saved.text) put(id, { ...latestDraft, text: saved.text })
     }
   }
-  // On phone, opening the + bottom sheet covers the screen; expanding the prompt bar behind it would resize --phone-prompt-height on .shell and invalidate the whole document.
-  const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || current.attachments.length > 0 || skills.chips.length > 0 || storageUnavailable || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle" || dictationProblem !== null)
+  // On phone, opening the + bottom sheet covers the screen, and dictation errors float above the composer without
+  // changing its height; expanding the prompt bar for either would resize --phone-prompt-height on .shell and shift controls.
+  const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || current.attachments.length > 0 || skills.chips.length > 0 || storageUnavailable || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle")
   const phoneExpanded = !compact || expanded
   const openNewRoomSettings = useCallback(() => { setSheet(null); setActiveReturnedDraftId(null); setPanel("newRoom") }, [])
   const onNewRoomPickedRef = useRef<(kernel: KernelId, picks: NewRoomPicks, field?: "workspace" | "worktree" | "model" | "account" | "variant" | "access" | "serviceTier") => void>(() => {})
@@ -1367,6 +1368,7 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
     }}>
     {phone.active && phone.folded ? <button type="button" className="phone-show-prompt" data-action="show-prompt" onClick={() => { phone.fold(false); plus.current?.ownerDocument.defaultView?.requestAnimationFrame(() => plus.current?.focus()) }}>Show prompt</button> : null}
     <SkillPickerMenu key={`skills:${id}`} phone={phone.active} picker={skills} />
+    {dictationProblem ? <DictationBanner problem={dictationProblem} actionLabel={dictation.canUnmuteMic ? "Unmute" : undefined} actionBusy={dictation.unmuting} onAction={dictation.canUnmuteMic ? () => { void dictation.unmuteAndRetry() } : undefined} onDismiss={() => setDictationProblem(null)} /> : null}
     <div
       ref={promptBox}
       className={`prompt-box${keyboardFocus ? " keyboard-focus" : ""}`}
@@ -1400,7 +1402,6 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
       <SkillChips chips={skills.chips} />
       {target.kind === "none" && (heldAssistant?.kind === "removed" || removedRoom) ? <p className="prompt-bar-note" role="status" data-recipient-removed>{target.reason}. Choose another.</p> : null}
       {storageUnavailable ? <p className="prompt-bar-note" role="status" data-prompt-unsaved-note>This browser does not allow saving, so drafts are lost if the page reloads.</p> : null}
-      {dictationProblem ? <DictationBanner problem={dictationProblem} actionLabel={dictation.canUnmuteMic ? "Unmute" : undefined} actionBusy={dictation.unmuting} onAction={dictation.canUnmuteMic ? () => { void dictation.unmuteAndRetry() } : undefined} onDismiss={() => setDictationProblem(null)} /> : null}
       <textarea ref={input} data-prompt-input data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={placeholder} onFocus={event => { touchRecipient(); phone.setFocused(true); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { phone.setFocused(false); setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
         onPaste={event => { const files = Array.from(event.clipboardData.files); if (files.length) { event.preventDefault(); void addFiles(files) } }}
         onKeyDown={event => {
