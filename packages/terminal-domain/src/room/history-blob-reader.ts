@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import type { KernelLink } from "../platform/kernel-link.js"
+import { getSessionHistoryBlobContentRequest, getSessionHistoryBlobContentsRequest, type SessionHistoryBlobContent, type SessionHistoryOutlineBlob } from "./history-requests.js"
+import { parseSessionHistoryBlobContentResponse } from "./history.js"
+
+type Read = { readonly blobId: string; readonly estimatedBytes: number; readonly resolve: (blob: SessionHistoryBlobContent) => void; readonly reject: (error: unknown) => void }
+
+const maxBatchEntries = 64
+// Leave room under the relay's 1 MiB cap for JSON escaping and per-entry metadata.
+const maxBatchBytes = 768 * 1024
+
+/** A pane asks for its visible outputs together, in batches the relay can carry. */
+export function historyBlobReader(link: Pick<KernelLink, "send">, sessionId: string) {
+  const queued = new Map<string, Read[]>()
+  const flush = async () => {
+    const agents = [...queued]
+    queued.clear()
+    await Promise.all(agents.flatMap(([agentId, reads]) => {
+      const batches: Read[][] = []
+      let batch: Read[] = [], bytes = 0
+      for (const read of reads) {
+        if (batch.length && (batch.length === maxBatchEntries || bytes + read.estimatedBytes > maxBatchBytes)) {
+          batches.push(batch)
+          batch = []; bytes = 0
+        }
+        batch.push(read); bytes += read.estimatedBytes
+      }
+      if (batch.length) batches.push(batch)
+      return batches.map(async batch => {
+        try {
+          const ids = batch.map(read => read.blobId)
+          const response = await link.send<Record<string, unknown>>(batch.length === 1
+            ? getSessionHistoryBlobContentRequest(sessionId, agentId, ids[0]!)
+            : getSessionHistoryBlobContentsRequest(sessionId, agentId, ids))
+          const payload = response.SessionHistoryBlobContents as { readonly blobs?: unknown } | undefined
+          const pages = payload?.blobs
+          const blobs = batch.length === 1 ? [parseSessionHistoryBlobContentResponse(response, ids[0]!)]
+            : Array.isArray(pages) && pages.length === batch.length
+              ? batch.map(read => parseSessionHistoryBlobContentResponse({ SessionHistoryBlobContent: pages.find((blob: SessionHistoryBlobContent) => blob?.blob_id === read.blobId) }, read.blobId))
+              : null
+          if (!blobs) throw new Error("The machine returned incomplete history outputs.")
+          batch.forEach((read, i) => read.resolve(blobs[i]!))
+        } catch (error) { batch.forEach(read => read.reject(error)) }
+      })
+    }))
+  }
+  return (agentId: string, blob: SessionHistoryOutlineBlob) => new Promise<SessionHistoryBlobContent>((resolve, reject) => {
+    if (queued.size === 0) queueMicrotask(() => { void flush() })
+    const reads = queued.get(agentId) ?? []
+    reads.push({ blobId: blob.blob_id, estimatedBytes: blob.total_chars * 6 + blob.entry_count * 256, resolve, reject })
+    queued.set(agentId, reads)
+  })
+}

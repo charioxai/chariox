@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Desktop tiling as a split tree: a leaf names a window frame, a branch splits
+// its rectangle in two. Minimising, closing and opening reconcile the tree.
+
+import { mergeFrames, type WindowFrame } from "./window-tabs.js"
+
+export const maximumTileDepth = 3
+export const minimumTileArea = 1 / 8
+
+export interface TileRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+export interface TileLeafNode {
+  id: string
+}
+
+export interface TileSplitNode {
+  axis: "x" | "y"
+  ratio?: number
+  first: TileNode
+  second: TileNode
+}
+
+export type TileNode = TileLeafNode | TileSplitNode
+
+export interface TileLeaf extends TileRect {
+  id: string
+  depth: number
+}
+
+export interface TileSplit extends TileRect {
+  path: string
+  axis: "x" | "y"
+  ratio: number
+  min: number
+  max: number
+}
+
+export interface TilingDesk {
+  windows: WindowFrame[]
+  tiling?: TileNode | null
+  viewport?: { width: number; height: number }
+  arrangement?: unknown
+}
+
+export type TileDropAction = "swap" | "split" | "bundle"
+
+const isLeaf = (node: TileNode): node is TileLeafNode => "id" in node
+const unitRect: TileRect = { x: 0, y: 0, w: 1, h: 1 }
+
+function splitRects(tree: TileSplitNode, rect: TileRect): [TileRect, TileRect] {
+  const horizontal = tree.axis === "x"
+  const size = horizontal ? "w" : "h"
+  const position = horizontal ? "x" : "y"
+  const ratio = tree.ratio ?? 0.5
+  return [
+    { ...rect, [size]: rect[size] * ratio },
+    { ...rect, [position]: rect[position] + rect[size] * ratio, [size]: rect[size] * (1 - ratio) },
+  ]
+}
+
+function collectLeaves(tree: TileNode, rect: TileRect, depth: number, out: TileLeaf[]): void {
+  if (isLeaf(tree)) {
+    out.push({ id: tree.id, ...rect, depth })
+    return
+  }
+  const [first, second] = splitRects(tree, rect)
+  collectLeaves(tree.first, first, depth + 1, out)
+  collectLeaves(tree.second, second, depth + 1, out)
+}
+
+export function tileLeaves(tree: TileNode | null | undefined, rect: TileRect = unitRect, depth = 0): TileLeaf[] {
+  if (!tree) return []
+  const out: TileLeaf[] = []
+  collectLeaves(tree, rect, depth, out)
+  return out
+}
+
+function smallestRelativeArea(node: TileNode): number {
+  if (isLeaf(node)) return 1
+  const ratio = node.ratio ?? 0.5
+  const firstMin = ratio * smallestRelativeArea(node.first)
+  const secondMin = (1 - ratio) * smallestRelativeArea(node.second)
+  return firstMin < secondMin ? firstMin : secondMin
+}
+
+function collectSplits(tree: TileNode, rect: TileRect, path: string, out: TileSplit[]): void {
+  if (isLeaf(tree)) return
+  const [first, second] = splitRects(tree, rect)
+  const area = rect.w * rect.h
+  const min = minimumTileArea / (area * smallestRelativeArea(tree.first))
+  const max = 1 - minimumTileArea / (area * smallestRelativeArea(tree.second))
+  out.push({ path, axis: tree.axis, ratio: tree.ratio ?? 0.5, min, max, ...rect })
+  collectSplits(tree.first, first, `${path}0`, out)
+  collectSplits(tree.second, second, `${path}1`, out)
+}
+
+export function tileSplits(tree: TileNode | null | undefined, rect: TileRect = unitRect, path = ""): TileSplit[] {
+  if (!tree || isLeaf(tree)) return []
+  const out: TileSplit[] = []
+  collectSplits(tree, rect, path, out)
+  return out
+}
+
+export function resizeDesktopSplit(desk: TilingDesk, path: string, ratio: number): number | null {
+  if (!desk.tiling || !Number.isFinite(ratio)) return null
+  let node: TileNode = desk.tiling
+  let area = 1
+  for (let i = 0; i < path.length; i += 1) {
+    if (isLeaf(node)) return null
+    const side = path[i]
+    const nodeRatio = node.ratio ?? 0.5
+    if (side === "0") {
+      area *= nodeRatio
+      node = node.first
+    } else if (side === "1") {
+      area *= 1 - nodeRatio
+      node = node.second
+    } else {
+      return null
+    }
+  }
+  if (isLeaf(node)) return null
+  const min = minimumTileArea / (area * smallestRelativeArea(node.first))
+  const max = 1 - minimumTileArea / (area * smallestRelativeArea(node.second))
+  node.ratio = Math.max(min, Math.min(max, ratio))
+  return node.ratio
+}
+
+function canSplit(leaf: TileLeaf): boolean {
+  return leaf.depth < maximumTileDepth && leaf.w * leaf.h >= minimumTileArea * 2 - 1e-9
+}
+
+function prune(tree: TileNode | null | undefined, ids: ReadonlySet<string>): TileNode | null {
+  if (!tree) return null
+  if (isLeaf(tree)) return ids.has(tree.id) ? tree : null
+  const first = prune(tree.first, ids)
+  const second = prune(tree.second, ids)
+  if (first === tree.first && second === tree.second) return tree
+  return first && second ? { ...tree, first, second } : first ?? second
+}
+
+function replace(tree: TileNode, id: string, next: TileNode): TileNode {
+  if (isLeaf(tree)) return tree.id === id ? next : tree
+  return { ...tree, first: replace(tree.first, id, next), second: replace(tree.second, id, next) }
+}
+
+const deskAspect = (desk: TilingDesk) => (desk.viewport?.width || 1200) / (desk.viewport?.height || 800)
+
+function shallowestLeaf(leaves: readonly TileLeaf[]): TileLeaf {
+  let best = leaves[0]!
+  for (let i = 1; i < leaves.length; i += 1) {
+    const candidate = leaves[i]!
+    if (candidate.depth < best.depth) best = candidate
+  }
+  return best
+}
+
+function collectLeafIds(tree: TileNode | null | undefined, out: Set<string>): void {
+  if (!tree) return
+  if (isLeaf(tree)) {
+    out.add(tree.id)
+    return
+  }
+  collectLeafIds(tree.first, out)
+  collectLeafIds(tree.second, out)
+}
+
+function insert(desk: TilingDesk, frameId: string, targetId: string | null | undefined, aspect: number): string {
+  if (!desk.tiling) {
+    desk.tiling = { id: frameId }
+    return frameId
+  }
+  const leaves = tileLeaves(desk.tiling)
+  const target = (targetId ? leaves.find(leaf => leaf.id === targetId) : undefined) ?? shallowestLeaf(leaves)
+  if (!canSplit(target)) {
+    const result = mergeFrames(desk.windows, frameId, target.id)
+    if (result) desk.windows = result.windows
+    return target.id
+  }
+  desk.tiling = replace(desk.tiling, target.id, {
+    axis: target.w * aspect >= target.h ? "x" : "y",
+    first: { id: target.id },
+    second: { id: frameId },
+  })
+  return frameId
+}
+
+// Reconcile close/minimize/pop-out with the split tree. Promoting the sibling
+// fills vacated space, and saved freeform desktops migrate once on first load.
+export function reconcileDesktopTiles(desk: TilingDesk, excluded: ReadonlySet<string> = new Set()): TileNode | null | undefined {
+  const visible: WindowFrame[] = []
+  const visibleIds = new Set<string>()
+  for (const frame of desk.windows) {
+    if (!frame.minimized && !excluded.has(frame.id)) {
+      visible.push(frame)
+      visibleIds.add(frame.id)
+    }
+  }
+  desk.tiling = prune(desk.tiling, visibleIds)
+  const presentIds = new Set<string>()
+  collectLeafIds(desk.tiling, presentIds)
+  for (const frame of visible) {
+    if (!presentIds.has(frame.id)) {
+      presentIds.add(insert(desk, frame.id, null, deskAspect(desk)))
+    }
+  }
+  delete desk.arrangement
+  desk.windows.forEach(frame => {
+    delete frame.arranged
+  })
+  return desk.tiling
+}
+
+export function openTiledWindow(desk: TilingDesk, frame: WindowFrame, focusedId?: string | null, excluded: ReadonlySet<string> = new Set()): string {
+  reconcileDesktopTiles(desk, excluded)
+  desk.windows.forEach(win => {
+    if (!win.minimized && !excluded.has(win.id)) win.maximized = false
+  })
+  desk.windows.push(frame)
+  return insert(desk, frame.id, focusedId, deskAspect(desk))
+}
+
+export function swapDesktopTiles(desk: TilingDesk, sourceId: string, targetId: string): void {
+  if (sourceId === targetId || !desk.tiling) return
+  const swap = (tree: TileNode): TileNode =>
+    isLeaf(tree)
+      ? { id: tree.id === sourceId ? targetId : tree.id === targetId ? sourceId : tree.id }
+      : { ...tree, first: swap(tree.first), second: swap(tree.second) }
+  desk.tiling = swap(desk.tiling)
+}
+
+export function tileDropAction(desk: TilingDesk, sourceId: string, targetId: string, onHeader: boolean, detachedTab: boolean): TileDropAction | null {
+  const target = tileLeaves(desk.tiling).find(leaf => leaf.id === targetId)
+  if (!target || sourceId === targetId) return null
+  if (onHeader || (detachedTab && !canSplit(target))) return "bundle"
+  return detachedTab ? "split" : "swap"
+}
+
+export function placeDetachedTile(desk: TilingDesk, frameId: string, targetId: string): string {
+  const ids = new Set(desk.windows.filter(frame => !frame.minimized && frame.id !== frameId).map(frame => frame.id))
+  desk.tiling = prune(desk.tiling, ids)
+  return insert(desk, frameId, targetId, deskAspect(desk))
+}
+
+export function tileFrameGeometry(leaf: TileRect): Record<"left" | "top" | "width" | "height", string> {
+  return {
+    left: `calc(${leaf.x * 100}% + var(--desktop-tile-gap))`,
+    top: `calc(${leaf.y * 100}% + var(--desktop-tile-gap))`,
+    width: `calc(${leaf.w * 100}% - var(--desktop-tile-gap) * 2)`,
+    height: `calc(${leaf.h * 100}% - var(--desktop-tile-gap) * 2)`,
+  }
+}

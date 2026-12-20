@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+import type { ProviderAccountProfile } from "../provider-accounts/types.js"
+import { readRoomSnapshot } from "./room-state.js"
+import { isStripeUsageLimitCard, readUsageLimit, usageLimitAlternatives, usageLimitWording, type RoomUsageLimit } from "./usage-limit-stop.js"
+
+const stop = (state: unknown, extra: Record<string, unknown> = {}) => ({ prompt_id: "p1", provider: "codex", account_profile: "work", account_label: "Work", stopped_at_ms: 1_000, resumes_at_ms: Date.UTC(2026, 10, 15, 14, 5), state, ...extra })
+const snapshot = (usage_limit_stop?: unknown) => ({ SessionState: { session: { id: "r", alias: "Room", agents: [{ id: "a", alias: "one", provider: "codex", model: "gpt-0-demo", ...(usage_limit_stop === undefined ? {} : { usage_limit_stop }) }] }, agent_activity: { a: {} } } })
+
+test("an agent the kernel stopped on a usage limit carries what the stripe shows", () => {
+  const asking = readRoomSnapshot(snapshot(stop({ state: "asking" })), "r").agents[0]!.usageLimit
+  assert.deepEqual(asking, { provider: "codex", accountProfile: "work", accountLabel: "Work", resumesAtMs: Date.UTC(2026, 10, 15, 14, 5), decision: { state: "asking" } })
+  const armed = readRoomSnapshot(snapshot(stop({ state: "armed", at_ms: Date.UTC(2026, 10, 15, 14, 6) })), "r").agents[0]!.usageLimit
+  assert.deepEqual(armed?.decision, { state: "armed", atMs: Date.UTC(2026, 10, 15, 14, 6) })
+})
+
+test("a stop the person left paused still says paused; a resuming one, a missing stop and an unknown state show nothing", () => {
+  assert.deepEqual(readUsageLimit(stop({ state: "declined" }))?.decision, { state: "declined" })
+  for (const value of [stop({ state: "resuming", since_ms: 5 }), stop({ state: "later" }), stop({ state: "armed" }), null, "x"]) assert.equal(readUsageLimit(value), undefined, JSON.stringify(value))
+  assert.equal(readRoomSnapshot(snapshot(), "r").agents[0]!.usageLimit, undefined)
+  assert.equal(readUsageLimit(stop({ state: "asking" }, { resumes_at_ms: null }))?.resumesAtMs, null)
+})
+
+const limit = (decision: RoomUsageLimit["decision"], resumesAtMs: number | null = Date.UTC(2026, 10, 15, 14, 5)): RoomUsageLimit => ({ provider: "codex", accountProfile: "work", accountLabel: "Work", resumesAtMs, decision })
+
+test("the row says paused and when usage resets, in UTC with the date when it is not today", () => {
+  assert.equal(usageLimitWording(limit({ state: "asking" })), "Paused, Work hit its usage limit, resets Nov 15 14:05 UTC")
+  assert.equal(usageLimitWording(limit({ state: "asking" }, null)), "Paused, Work hit its usage limit")
+  assert.equal(usageLimitWording(limit({ state: "armed", atMs: Date.UTC(2026, 10, 16, 0, 7) })), "Paused, resets Nov 16 00:07 UTC")
+  assert.equal(usageLimitWording(limit({ state: "declined" })), "Paused, left paused: resume with `agent resume`")
+})
+
+const profile = (profile_id: string, label: string, extra: Partial<ProviderAccountProfile> = {}): ProviderAccountProfile => ({ owner_user_id: "u", provider: "codex", profile_id, label, origin: "linked", is_default: false, auth_state: "authenticated", ...extra })
+// The picker blocks an account only when its allowance and its credits are both used up.
+const exhausted = { availability: "available", meters: [{ meter_id: "5h", label: "5h", kind: "rolling_limit", state: "exhausted", resets_at_ms: Date.now() + 3_600_000 }, { meter_id: "credits", label: "Credits", kind: "credit_balance", state: "exhausted" }] } as const
+
+test("another signed-in account of the same provider that has room is offered; the stopped, signed-out, exhausted and other-provider ones are not", () => {
+  const accounts = [profile("work", "Work"), profile("home", "Home"), profile("out", "Out", { auth_state: "not_configured" }), profile("full", "Full", { usage: exhausted }), profile("c", "Claude", { provider: "claude" }), profile("default", "Main", { is_default: true })]
+  assert.deepEqual(usageLimitAlternatives(limit({ state: "asking" }), "gpt-0-demo", accounts, Date.now()).map(account => [account.profileId, account.label]), [["home", "Home"], ["default", "Main"]])
+})
+
+test("the kernel's default account is the stopped one when the stop names it as default", () => {
+  const accounts = [profile("codex-1", "Main", { is_default: true }), profile("home", "Home")]
+  assert.deepEqual(usageLimitAlternatives({ ...limit({ state: "asking" }), accountProfile: "default" }, null, accounts, Date.now()).map(account => account.profileId), ["home"])
+  assert.deepEqual(usageLimitAlternatives(limit({ state: "armed", atMs: 1 }), null, accounts, Date.now()), [], "a decided stop offers nothing to continue on")
+})
+
+test("a usage stop stays in its existing paused status without an automatic reset card", () => {
+  const snap = (id: string) => ({ SessionState: { session: { id: "r", alias: "Room", agents: [{ id: "a", alias: "one", provider: "codex", model: "gpt-0-demo", usage_limit_stop: stop({ state: "asking" }) }], active_interactions: [{ surface: "hidden", id, kernel_operation_id: id, related_agent_id: "a", title: "Usage is back", message: "one: usage is back.", choices: [{ id: "resume_when_back", label: "Resume", style: "primary" }, { id: "not_now", label: "Leave paused", style: "secondary" }], requested_at_ms: 1 }] }, agent_activity: { a: {} } } })
+  const back = readRoomSnapshot(snap("usage-limit-a-1000-0-back"), "r")
+  assert.deepEqual(back.decisions.map(decision => decision.id), [])
+  assert.equal(isStripeUsageLimitCard("usage-limit-a-1000-0-back"), true, "usage-limit decisions never surface as cards")
+  assert.deepEqual(back.agents[0]!.usageLimit, limit({ state: "asking" }), "display changes never decide the actual stop or suppress stripe controls")
+  const atStop = readRoomSnapshot(snap("usage-limit-a-1000-0"), "r")
+  assert.deepEqual(atStop.decisions.map(decision => decision.id), [], "the decision the stripe carries is not a second card")
+  assert.equal(isStripeUsageLimitCard("usage-limit-a-1000-0"), true)
+  assert.deepEqual(atStop.agents[0]!.usageLimit, limit({ state: "asking" }))
+})

@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// TEMPORARY (Landing 18): the agents panel's conversation search requests (agents-search.ts holds the hit and its resource). The
+// panel asks each Room the person has on a connected machine (`SearchRecall` with that Room: a kernel refuses recall without a Room
+// to anyone but its owner), pages each Room's answer by its cursor to the end and keeps every agent's newest line. Only the panel's
+// own chunk uses this, so it stays out of the first load.
+import { isRecord, text } from "../data/sanitize.js"
+import { throwIfAborted } from "../files/concurrency.js"
+import type { Navigator } from "../navigator/navigator.js"
+import type { KernelId } from "../platform/kernel-link.js"
+import { lineChars, type AgentSearchHit } from "./agents-search.js"
+
+/** The Rooms of one machine a search asks at once. A kernel answers at most 32 requests in flight per browser connection and refuses
+ *  the rest (target_backpressure), the page's health question and Inbox watch included; a search leaves that queue to them (row 1214). */
+export const searchRoomsAtOnce = 4
+
+/** The most events the kernel answers in one recall page. */
+const pageSize = 500
+/** The events that are the conversation: what the person (or another agent) asked, and what the agent answered. */
+const conversationKinds = new Set(["user_prompt", "prompt_input", "provider_output"])
+
+/** The match's line: the message's line that holds the text, trimmed to a readable length around it. */
+export function matchLine(content: string, query: string): string | null {
+  const needle = query.trim().toLowerCase()
+  const line = content.split("\n").find(each => each.toLowerCase().includes(needle))?.trim()
+  if (!line) return null
+  if (line.length <= lineChars) return line
+  const at = line.toLowerCase().indexOf(needle)
+  const start = Math.max(0, at - 60)
+  return line.slice(start, start + lineChars)
+}
+
+export function searchConversationsRequest(query: string, room: string, afterSequence: number | null = null) {
+  return {
+    SearchRecall: {
+      query: query.trim(), session_id: room, agent_id: null, provider: null, model: null, workflow_id: null, machine_id: null,
+      repo_root: null, worktree_path: null, kind: null, after_sequence: afterSequence, limit: pageSize,
+    },
+  }
+}
+
+const newestFirst = (left: AgentSearchHit, right: AgentSearchHit) => right.timestamp_ms - left.timestamp_ms
+
+/** The conversation lines of one recall page for the search text, newest first; events that are not conversation are left out. */
+export function conversationHits(reply: unknown, query: string): readonly AgentSearchHit[] {
+  const events = isRecord(reply) && isRecord(reply.RecallEvents) && Array.isArray(reply.RecallEvents.events) ? reply.RecallEvents.events : null
+  if (events === null) throw new Error(isRecord(reply) && isRecord(reply.Error) && typeof reply.Error.message === "string" ? reply.Error.message : "The machine did not answer the search.")
+  return events.flatMap((event): AgentSearchHit[] => {
+    if (!isRecord(event) || !conversationKinds.has(String(event.kind))) return []
+    const room = text(event.session_id), agent = text(event.agent_id), content = text(event.content)
+    if (!room || !agent || !content || typeof event.sequence !== "number" || typeof event.timestamp_ms !== "number") return []
+    const line = matchLine(content, query)
+    return line ? [{ room_id: room, agent_id: agent, sequence: event.sequence, timestamp_ms: event.timestamp_ms, line }] : []
+  }).sort(newestFirst)
+}
+
+/** One Room's newest line per agent. The kernel answers a search oldest first and names the next page's cursor while a page is
+ *  full, so the Room is read page by page to its end: only the whole Room knows each agent's newest line. An aborted search asks
+ *  for no further page. */
+async function searchRoom(navigator: Pick<Navigator, "requestKernel">, kernelId: KernelId, room: string, query: string, signal?: AbortSignal): Promise<readonly AgentSearchHit[]> {
+  const newest = new Map<string, AgentSearchHit>()
+  let after: number | null = null
+  for (;;) {
+    throwIfAborted(signal)
+    const reply = await navigator.requestKernel(kernelId, searchConversationsRequest(query, room, after))
+    for (const hit of conversationHits(reply, query)) {
+      const known = newest.get(hit.agent_id)
+      if (!known || hit.sequence > known.sequence) newest.set(hit.agent_id, hit)
+    }
+    const next = isRecord(reply.RecallEvents) && typeof reply.RecallEvents.next_sequence === "number" ? reply.RecallEvents.next_sequence : null
+    // The cursor only moves forward; one that does not is the end, not a page to ask again.
+    if (next === null || (after !== null && next <= after)) return [...newest.values()]
+    after = next
+  }
+}
+
+export interface ConversationSearch {
+  /** Called as each Room answers, with that Room's lines (none when it holds none): no Room waits for another, and a Room's
+   *  earlier lines can be replaced by its own answer only. */
+  readonly onRoom?: (room: string, hits: readonly AgentSearchHit[]) => void
+  /** A Room that failed, when another Room answered. */
+  readonly onRoomFailure?: (error: unknown) => void
+  /** A replaced search: no Room asks for a further page, nothing more is passed on, and the search rejects with the abort. */
+  readonly signal?: AbortSignal
+}
+
+/** Asks one machine, a few Rooms at a time, for each agent's newest conversation line that holds the text, newest first; the answer is the
+ *  machine's whole answer. A Room that fails is passed to `onRoomFailure` and the others still answer; the search fails only when
+ *  every Room it asked failed. */
+export async function searchConversations(
+  navigator: Pick<Navigator, "requestKernel">, kernelId: KernelId, query: string, rooms: readonly string[], search: ConversationSearch = {},
+): Promise<readonly AgentSearchHit[]> {
+  const { onRoom, onRoomFailure = () => {}, signal } = search
+  const found: AgentSearchHit[] = []
+  const failures: unknown[] = []
+  let next = 0
+  const askRooms = async () => {
+    while (next < rooms.length && !signal?.aborted) {
+      const room = rooms[next++]!
+      await searchRoom(navigator, kernelId, room, query, signal).then(hits => {
+        if (signal?.aborted) return
+        found.push(...hits)
+        onRoom?.(room, hits)
+      }, (error: unknown) => { failures.push(error) })
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(searchRoomsAtOnce, rooms.length) }, askRooms))
+  found.sort(newestFirst)
+  throwIfAborted(signal)
+  if (rooms.length > 0 && failures.length === rooms.length) throw failures[0]
+  failures.forEach(onRoomFailure)
+  return found
+}

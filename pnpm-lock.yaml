@@ -157,6 +157,12 @@ importers:
 
   packages/app-view-host: {}
 
+  packages/control-plane-none:
+    dependencies:
+      '@chariox/terminal-domain':
+        specifier: 'workspace:*'
+        version: link:../terminal-domain
+
   packages/domain: {}
 
   packages/kernel-client:
@@ -171,6 +177,21 @@ importers:
       '@types/ws':
         specifier: ^8.18.1
         version: 8.18.1
+
+  packages/terminal-domain:
+    dependencies:
+      '@chariox/kernel-client':
+        specifier: 'workspace:*'
+        version: link:../kernel-client
+      '@chariox/tool-display':
+        specifier: 'workspace:*'
+        version: link:../tool-display
+
+  packages/terminal-os-model:
+    dependencies:
+      '@chariox/terminal-domain':
+        specifier: 'workspace:*'
+        version: link:../terminal-domain
 
   packages/time: {}
 
