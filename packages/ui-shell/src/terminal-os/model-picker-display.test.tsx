@@ -106,25 +106,30 @@ test("Row 1167: Desktop ModelChooser shows uniform clean names in both Claude gr
   document.body.appendChild(anchor)
   t.after(() => anchor.remove())
 
-  await act(async () => {
-    render(
-      <ModelChooser
-        anchor={anchor}
-        launch={buildLaunch(false)}
-        selectedProvider="claude-headless"
-        selectedModel="claude-sonnet-5-5"
-        onClose={() => {}}
-        onChoose={() => {}}
-      />,
-    )
-  })
+  // Row 1416: the model list offers one execution mode per provider family (the agent's own); the other
+  // Claude mode is chosen in the separate Execution mode control. Render each Claude mode in turn.
+  for (const [backend, heading, other] of [["claude-headless", "Claude", "Claude interactive"], ["claude-p", "Claude interactive", "Claude"]] as const) {
+    let view: ReturnType<typeof render> | undefined
+    await act(async () => {
+      view = render(
+        <ModelChooser
+          anchor={anchor}
+          launch={buildLaunch(false)}
+          selectedProvider={backend}
+          selectedModel="claude-sonnet-5-5"
+          onClose={() => {}}
+          onChoose={() => {}}
+        />,
+      )
+    })
 
-  const sections = [...document.querySelectorAll<HTMLElement>(".model-chooser-section")]
-  for (const heading of ["Claude", "Claude interactive"]) {
+    const sections = [...document.querySelectorAll<HTMLElement>(".model-chooser-section")]
     const section = sections.find(el => el.querySelector(".choice-section-label")?.textContent === heading)
     assert.ok(section, `missing desktop section "${heading}"`)
     const labels = [...section.querySelectorAll<HTMLButtonElement>("[role='menuitemradio'] > span")].map(el => el.textContent)
     assert.deepEqual(labels, expectedClaudeLabels, `${heading} must render uniform names without mixed "Claude " prefix`)
+    assert.equal(sections.some(el => el.querySelector(".choice-section-label")?.textContent === other), false, `${other} stays out of the model list while ${heading} is the execution mode`)
+    view?.unmount()
   }
 })
 
@@ -153,22 +158,24 @@ test("Row 1167: PhoneModelSheet renders clean display names with zero raw model 
     ensureAccountCatalog: () => {},
   } as unknown as Navigator)
 
-  const view = render(
+  const renderSheet = (provider: string) => (
     <PhoneModelSheet
       mode="newRoom"
       host={host}
       navigator={makeNav(buildLaunch(false))}
       kernel={kernelId}
-      selection={{ kernel: kernelId, picks: { provider: "claude-headless", model: "claude-sonnet-5-5" } }}
+      selection={{ kernel: kernelId, picks: { provider, model: "claude-sonnet-5-5" } }}
       change={() => {}}
       picked={() => {}}
       openNewRoom={() => {}}
       onClose={() => {}}
-    />,
+    />
   )
-
-  const groups = [...host.querySelectorAll<HTMLElement>(".phone-model-sheet-group")]
-  for (const heading of ["Claude", "Claude interactive"]) {
+  // Row 1416: one Claude execution mode is listed at a time (the selected one); render each in turn.
+  const view = render(renderSheet("claude-p"))
+  for (const [backend, heading] of [["claude-p", "Claude interactive"], ["claude-headless", "Claude"]] as const) {
+    view.rerender(renderSheet(backend))
+    const groups = [...host.querySelectorAll<HTMLElement>(".phone-model-sheet-group")]
     const group = groups.find(el => el.querySelector(".phone-model-sheet-section-label")?.textContent === heading)
     assert.ok(group, `missing phone section "${heading}"`)
     const rows = [...group.querySelectorAll<HTMLButtonElement>(".phone-model-sheet-row[data-sheet-model]")]
