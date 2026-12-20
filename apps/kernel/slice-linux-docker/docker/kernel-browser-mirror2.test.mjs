@@ -5075,3 +5075,59 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('Row 1449: active region video displays and 0x0 closed_shadow overlays do not starve unbacked Mirror2 stills via regionOverBudget', async () => {
+  const { encodePng } = await import('./kernel-browser-pixels.mjs');
+  const size = { width: 768, height: 842 };
+  const shots = [];
+  const host = {
+    pageSize: () => size,
+    scales: new Map([['tab', 1]]),
+    chromium: { display: { active: true } },
+    async screenshot(_tab, clip) {
+      shots.push(clip);
+      return { data_base64: encodePng(clip.width, clip.height, Buffer.alloc(clip.width * clip.height * 4, 200)) };
+    },
+  };
+  const mirror = new Mirror2({ host });
+  const active = new Set(['n227']);
+  mirror.regions = { hasActiveDisplay: (_stream, id) => active.has(id) };
+  mirror.frames = { opaqueBoxes: async () => [] };
+  mirror.evaluate = async () => null;
+  const world = { ref: 'world', connection: { send: async () => ({}) }, sessionId: 's' };
+  const tab = { tab_id: 'tab' };
+
+  // 1. datadoghq.com geometry: playing <video> (45%) with active display + overlapping 0x0 closed_shadow banner (44%)
+  //    total 89% raw area, yet only the closed_shadow needs a still.
+  mirror.opaqueBoxes = async () => [
+    { id: 'n227', box: [24, 261, 720, 405] },
+    { id: 'n671', box: [0, 0, 0, 0], ink: [5, 441, 758, 379] },
+  ];
+  const stream = { frames: new Map(), movedAt: 0, tilesAt: 0 };
+  const tiles1 = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(tiles1.length, 1, '0x0 closed_shadow banner receives its still even while an overlapping video has an active display');
+  assert.equal(tiles1[0].node_id, 'n671');
+  assert.deepEqual([tiles1[0].x, tiles1[0].y, tiles1[0].width, tiles1[0].height], [5, 441, 758, 379]);
+
+  // 2. A 0x0 closed_shadow overlay larger than 60% of the viewport cannot open a region display, so it still gets a still.
+  mirror.opaqueBoxes = async () => [{ id: 'n9', box: [0, 0, 0, 0], ink: [0, 0, 768, 700] }];
+  const tiles2 = await mirror.tiles(world, tab, { frames: new Map(), movedAt: 0, tilesAt: 0 }, false, true, false, true);
+  assert.equal(tiles2.length, 1, 'large 0x0 closed_shadow overlay still captures its ink still');
+  assert.equal(tiles2[0].node_id, 'n9');
+
+  // 3. Row 448 guard preserved: an unbacked full-viewport <canvas> with a positive box still defers to its video lease.
+  const shotsBefore = shots.length;
+  mirror.opaqueBoxes = async () => [{ id: 'n10', box: [0, 0, 768, 842] }];
+  const tiles3 = await mirror.tiles(world, tab, { frames: new Map(), movedAt: 0, tilesAt: 0 }, false, true, false, true);
+  assert.equal(tiles3.length, 0, 'full-viewport display-eligible canvas still skips lossless still on headed display');
+  assert.equal(shots.length, shotsBefore, 'no screenshot taken for over-budget display-eligible canvas');
+
+  // 4. Full-viewport unbacked <canvas> + 0x0 closed_shadow overlay: canvas defers to lease while closed_shadow gets its still.
+  mirror.opaqueBoxes = async () => [
+    { id: 'n10', box: [0, 0, 768, 842] },
+    { id: 'n671', box: [0, 0, 0, 0], ink: [5, 441, 758, 379] },
+  ];
+  const tiles4 = await mirror.tiles(world, tab, { frames: new Map(), movedAt: 0, tilesAt: 0 }, false, true, false, true);
+  assert.equal(tiles4.length, 1, '0x0 closed_shadow overlay still captures its still over an over-budget canvas');
+  assert.equal(tiles4[0].node_id, 'n671');
+});
