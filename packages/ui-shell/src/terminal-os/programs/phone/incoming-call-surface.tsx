@@ -91,7 +91,7 @@ const noopActions: InteractionActions = {
   passkey: () => false,
 }
 
-const incomingCallStyles = `
+export const incomingCallStyles = `
 .terminal-os dialog.call-layer { position: fixed; inset: 0 auto auto 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; color: var(--ink); background: var(--paper); }
 .terminal-os dialog.call-layer.incoming-call-screen[open] { display: flex; flex-direction: column; align-items: center; justify-content: space-between; box-sizing: border-box; padding: calc(var(--density-gap) * 2 + env(safe-area-inset-top, 0px)) calc(var(--density-gap) * 2.5) calc(var(--density-gap) * 2 + env(safe-area-inset-bottom)); background: var(--paper); color: var(--ink); }
 .terminal-os .incoming-call-screen-top { flex: 0 1 46%; min-height: 0; overflow: auto; width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); align-content: safe center; gap: calc(var(--density-gap) * 2.5); justify-items: center; text-align: center; }
@@ -142,7 +142,7 @@ const incomingCallStyles = `
 
 .terminal-os .center-view.incoming-call-banners { --call-banners-top: calc(var(--system-row-h) + var(--density-gap) * 1.5); position: fixed; margin: 0; padding: 0; border: 0; inset: auto; overflow-x: visible; overflow-y: auto; overscroll-behavior: contain; max-height: calc(100dvh - var(--call-banners-top) - var(--density-gap) * 1.5); background: transparent; color: var(--ink); z-index: calc(var(--z-toast) + 1); top: var(--call-banners-top); right: calc(var(--density-gap) * 1.5); display: grid; align-content: start; gap: var(--density-gap); width: min(calc(var(--px) * 380), calc(100vw - var(--density-gap) * 3)); pointer-events: none; }
 .terminal-os .shell[data-has-call-dock="true"] .center-view.incoming-call-banners,
-.terminal-os:has([data-person-call-dock-layer]) .center-view.incoming-call-banners { --call-banners-top: calc(var(--system-row-h) + var(--call-dock-h, calc(var(--density-row-compact) + var(--density-gap) * 1.2 + var(--px))) + var(--density-gap) * 1.5); }
+.terminal-os[data-has-call-dock="true"] .center-view.incoming-call-banners { --call-banners-top: calc(var(--system-row-h) + var(--call-dock-h, calc(var(--density-row-compact) + var(--density-gap) * 1.2 + var(--px))) + var(--density-gap) * 1.5); }
 @media (max-width: 700px) { .terminal-os .center-view.incoming-call-banners { --call-banners-top: calc(max(var(--system-row-h, 0px), env(safe-area-inset-top, 0px)) + var(--density-gap)); left: var(--density-gap); right: var(--density-gap); width: auto; } }
 .terminal-os .center-view.incoming-call-banners > .incoming-call-banner-wrap { pointer-events: auto; }
 .terminal-os .center-view.incoming-call-banners > .live-call-panel { pointer-events: auto; display: grid; gap: var(--density-gap); min-width: 0; max-height: 80dvh; overflow: auto; padding: calc(var(--density-gap) * 1.5); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); text-align: start; box-shadow: var(--window-shadow); }

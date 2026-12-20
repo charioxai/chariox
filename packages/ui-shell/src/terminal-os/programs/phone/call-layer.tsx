@@ -151,7 +151,9 @@ export function CallDock({ children }: { readonly children: ReactNode }) {
     resizeObserver?.observe(panel)
     const observedNotices = new Set<Element>()
     const shell = spacer.closest<HTMLElement>(".shell")
+    const terminalOs = spacer.closest<HTMLElement>(".terminal-os")
     if (shell) shell.dataset.hasCallDock = "true"
+    if (terminalOs) terminalOs.dataset.hasCallDock = "true"
     const syncNoticeObservers = () => {
       if (!shell || !resizeObserver) return
       const current = new Set<Element>(shell.querySelectorAll(":scope > .toast"))
@@ -183,6 +185,7 @@ export function CallDock({ children }: { readonly children: ReactNode }) {
         delete shell.dataset.hasCallDock
         shell.style.removeProperty("--call-dock-h")
       }
+      if (terminalOs) delete terminalOs.dataset.hasCallDock
       if (rafId) win.cancelAnimationFrame?.(rafId)
       resizeObserver?.disconnect()
       shellObserver?.disconnect()

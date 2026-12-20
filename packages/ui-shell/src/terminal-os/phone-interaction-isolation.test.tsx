@@ -25,6 +25,12 @@ import { phoneTypeStyles } from "./phone-type-styles.js"
 import { promptBarStyles } from "./prompt-bar-styles.js"
 import { terminalOsStyles } from "./styles.js"
 import { paneStripStyles } from "./pane-strip-styles.js"
+import { phoneMaterial } from "./phone-material.js"
+import { phoneTerminalStyles } from "./phone-terminal-styles.js"
+import { filesStyles } from "./programs/files/files-styles.js"
+import { vaultStyles } from "./programs/vault-styles.js"
+import { CallDock } from "./programs/phone/call-layer.js"
+import { incomingCallStyles } from "./programs/phone/incoming-call-surface.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -496,4 +502,31 @@ test("CallerAvatar and CallTranscript hoist styles once to document.head without
   assert.equal(host.querySelectorAll("style").length, 0)
   assert.equal(document.head.querySelectorAll('style[data-chariox-sheet="phone-conversation"]').length, 1)
   assert.equal(document.head.querySelectorAll('style[data-chariox-sheet="phone-call-transcript"]').length, 1)
+})
+
+test("phoneMaterial beats lazy head-hoisted backdrop-filter rules and avoids root/sibling :has() traps", async t => {
+  assert.match(phoneMaterial, /\.terminal-os\[data-look\]\s*:is\([\s\S]*?\.phone-bottom-pill[\s\S]*?\.phone-bottom-search[\s\S]*?\)\s*\{\s*backdrop-filter:\s*none;/)
+  assert.doesNotMatch(incomingCallStyles, /\.terminal-os:has\(/)
+  assert.doesNotMatch(phoneTerminalStyles, /\.phone-bar-host:has\(/)
+  assert.doesNotMatch(filesStyles, /\.phone-bar-host:has\(/)
+  assert.doesNotMatch(phoneShellStyles, /\.phone-controls:has\(/)
+  assert.doesNotMatch(vaultStyles, /:has\(\[data-vault-table\]\)/)
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = '<div class="shell"><div id="dock-slot"></div></div>'
+  document.body.append(host)
+  const slot = host.querySelector<HTMLElement>("#dock-slot")!
+  const root = createRoot(slot)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  await act(async () => root.render(<CallDock><span>Active call</span></CallDock>))
+  assert.equal(host.dataset.hasCallDock, "true", "CallDock marks .terminal-os with data-has-call-dock")
+  assert.equal(host.querySelector<HTMLElement>(".shell")?.dataset.hasCallDock, "true", "CallDock marks .shell with data-has-call-dock")
+
+  await act(async () => root.unmount())
+  assert.equal(host.dataset.hasCallDock, undefined, "CallDock clears data-has-call-dock on .terminal-os on unmount")
 })

@@ -83,7 +83,7 @@ export const vaultStyles = `
 .terminal-os .vault-new-actions > button:last-child:hover:not(:disabled) { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .vault-new-form .vault-action-notice { grid-column: 1 / -1; }
 @container (max-width: 704px) {
-  .terminal-os :is(.vault-table-scroll, .inventory-table-scroll):has([data-vault-table]), .terminal-os [data-vault-table], .terminal-os [data-vault-table] > tbody { display: block; min-width: 0; overflow: visible; }
+  .terminal-os .vault-credentials-page :is(.vault-table-scroll, .inventory-table-scroll), .terminal-os [data-vault-table], .terminal-os [data-vault-table] > tbody { display: block; min-width: 0; overflow: visible; }
   .terminal-os [data-vault-table] > thead { display: none; }
   .terminal-os [data-vault-table] > tbody > tr { display: flex; align-items: center; border-bottom: var(--rule); }
   .terminal-os [data-vault-table] > tbody > tr[aria-selected=true] { border-radius: var(--density-radius); border-bottom-color: transparent; }

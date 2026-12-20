@@ -60,7 +60,8 @@ export const phoneMaterial = `
     backdrop-filter: none;
   }
   ${shell} .agents-panel[data-phone-start-panel] { background: var(--lens); border-radius: var(--pane-curve); }
-  .terminal-os :is(
+  /* Match with [data-look] so backdrop-filter: none strictly beats lazy <head> stylesheets appended after phoneMaterial. */
+  ${host} :is(
     .phone-agents-backdrop,
     .phone-controls > :not(.phone-switch-edge),
     .phone-switcher-layer,

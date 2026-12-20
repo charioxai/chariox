@@ -83,8 +83,8 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
     {agentPresence ? <div className="phone-agent-presence">{agentPresence}</div> : null}
     <PhoneConnectivityPill selected={selectedMachine} outline={outline} chipVisible={!(frame && folded)} />
     {localBack && <WindowPageHistory button={localBack} />}
-    <div className="phone-bar-host" style={{ display: "contents" }}>
-    {frame ? <div className="phone-controls" data-folded={folded || undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
+    <div className="phone-bar-host" data-has-window-menu={frame && (windowMenu || folded) ? "true" : undefined} style={{ display: "contents" }}>
+    {frame ? <div className="phone-controls" data-folded={folded || undefined} data-has-menu-trigger={windowMenu ? "true" : undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
       {windowMenu && <button className="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu" aria-haspopup="menu" aria-expanded={menu === "tabs"} onClick={e => { if (direct) { e.currentTarget.focus(); direct.open() } else toggle("tabs", e.currentTarget) }}><Icon name="menu" /></button>}
       {folded && more(windowMenu ? "more-vertical" : "menu")}
       <button ref={switcherButton} type="button" className="phone-window-title" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${windowTitle(frame)}, all windows and Desk`} onClick={() => setSwitcher(true)}>

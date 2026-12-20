@@ -3,9 +3,9 @@ export const phoneTerminalStyles = `
 @media (max-width: 700px) {
   .terminal-os .workspace-terminal-window { box-sizing: border-box;  }
   .terminal-os .workspace-terminal .room-terminal-screens { grid-row: 2; }
-  .terminal-os .shell > .phone-bar-host:has(> .phone-controls [data-phone-window-menu]) ~ .desktop [data-terminal-window] .phone-terminal-chooser { display: none; }
-  .terminal-os .shell > .phone-bar-host:has(> .phone-controls [data-phone-window-menu]) ~ .desktop [data-terminal-window] .workspace-terminal { grid-template-rows: minmax(0, 1fr) auto; }
-  .terminal-os .shell > .phone-bar-host:has(> .phone-controls [data-phone-window-menu]) ~ .desktop [data-terminal-window] .room-terminal-screens { grid-row: 1; }
+  .terminal-os .shell > .phone-bar-host[data-has-window-menu="true"] ~ .desktop [data-terminal-window] .phone-terminal-chooser { display: none; }
+  .terminal-os .shell > .phone-bar-host[data-has-window-menu="true"] ~ .desktop [data-terminal-window] .workspace-terminal { grid-template-rows: minmax(0, 1fr) auto; }
+  .terminal-os .shell > .phone-bar-host[data-has-window-menu="true"] ~ .desktop [data-terminal-window] .room-terminal-screens { grid-row: 1; }
   .terminal-os .workspace-terminal > [data-terminal-footer] { display: none; }
   .terminal-os .room-terminal-screens > .terminal-screen > .room-terminal-surface { inset-inline: calc(var(--density-gap) * 2); }
   .terminal-os .phone-terminal-chooser { min-height: var(--touch-target); }
