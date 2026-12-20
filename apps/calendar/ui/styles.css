@@ -53,6 +53,13 @@ button:hover,
 select:hover {
   background: var(--chariox-surface-hover);
 }
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--chariox-accent, var(--cal-0));
+  outline-offset: -2px;
+}
 button:disabled {
   opacity: 0.55;
 }
@@ -186,6 +193,9 @@ h1 {
   text-align: left;
   font-size: 15px;
 }
+.mini[aria-pressed='true'] {
+  background: var(--chariox-surface-selected);
+}
 .mini span {
   border-radius: var(--chariox-button-curve);
 }
@@ -241,6 +251,18 @@ aside {
 h2 {
   font-size: 16px;
   margin: 16px 0 10px;
+}
+.agenda-day {
+  padding: 4px 6px;
+  margin-left: -6px;
+  min-height: 36px;
+  font: inherit;
+  text-align: left;
+}
+.empty-add {
+  background: var(--chariox-panel);
+  font-size: 14px;
+  margin-bottom: 12px;
 }
 .event {
   display: block;

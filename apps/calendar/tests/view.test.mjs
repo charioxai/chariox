@@ -1070,3 +1070,96 @@ test('Week view renders multi-day all-day span bars, side-by-side timed overlaps
     await context.close();
   }
 });
+
+test('Year view highlights selected month, Agenda jumps to date with empty-state CTA, and dialogs restore focus at 360x780 and 1280x800 DPR 1/2', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = Date.UTC(2030, 0, 2, 9, 0);
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+
+  // Leave Jan 2 empty (triggers empty-state CTA in Agenda), put an event on Jan 5
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Weekend Brunch',
+    startMs: Date.UTC(2030, 0, 5, 11, 0),
+    endMs: Date.UTC(2030, 0, 5, 12, 30),
+  });
+
+  for (const [width, height, deviceScaleFactor] of [
+    [360, 780, 1],
+    [360, 780, 2],
+    [1280, 800, 1],
+    [1280, 800, 2],
+  ]) {
+    const context = await browser.newContext({
+      timezoneId: 'UTC',
+      locale: 'en-US',
+      viewport: { width, height },
+      deviceScaleFactor,
+    });
+    const page = await context.newPage();
+    await page.clock.setFixedTime(new Date(fixedNow));
+    page.setDefaultTimeout(2500);
+    await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+    await page.route('https://calendar.test/', (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+        body: '<!doctype html><div id="' + source.rootId + '"></div>',
+      }),
+    );
+    await page.goto('https://calendar.test/');
+    await page.addStyleTag({ content: source.style });
+    await page.evaluate(() => {
+      window.chariox = { call: window.invoke };
+    });
+    await page.addScriptTag({ content: source.script });
+    await page.locator('#grid.month').waitFor();
+
+    // Agenda empty state for Jan 2 offers quick New Event button
+    await page.locator('#agenda .empty-add').click();
+    await page.locator('#editor').waitFor({ state: 'visible' });
+    await page.click('#cancel');
+    await page.locator('#editor').waitFor({ state: 'hidden' });
+
+    // Clicking Jan 5 heading button in Agenda jumps directly to Jan 5 Day timeline
+    await page.locator('#agenda .agenda-day', { hasText: /Jan 5/ }).click();
+    await page.locator('#grid.day').waitFor();
+    assert.match(await page.locator('#period').innerText(), /Jan 5/);
+    await page.locator('#grid.day .event', { hasText: 'Weekend Brunch' }).waitFor();
+
+    // Year view marks January as the selected month (aria-pressed="true") and jumps cleanly to March
+    await page.click('#period');
+    await page.locator('#grid.year').waitFor();
+    assert.equal(
+      await page.locator('#grid.year .mini[aria-pressed="true"] strong').innerText(),
+      'January',
+    );
+    await page.locator('#grid.year .mini[aria-label="March 2030"]').click();
+    await page.locator('#grid.month').waitFor();
+    assert.match(await page.locator('#period').innerText(), /March 2030/);
+
+    // Opening and closing Search restores focus to #search
+    await page.click('#search');
+    await page.locator('#searchDialog').waitFor({ state: 'visible' });
+    await page.click('#searchClose');
+    await page.locator('#searchDialog').waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'search');
+
+    // Zero horizontal document overflow
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.equal(overflow, 0);
+    await context.close();
+  }
+});

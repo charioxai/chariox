@@ -53,12 +53,13 @@ function move(step) {
   last.setDate(Math.min(selected.getDate(), last.getDate()));
   openDate(last);
 }
+function defaultStart(d) {
+  const start = day(d);
+  start.setHours(same(d, new Date()) ? Math.min(new Date().getHours() + 1, 23) : 9);
+  return start;
+}
 function add(start) {
-  if (!start) {
-    start = day(selected);
-    start.setHours(same(selected, new Date()) ? Math.min(new Date().getHours() + 1, 23) : 9);
-  }
-  sheet.editor(start, visible().some((c) => !c.readOnly) ? visible() : calendars);
+  sheet.editor(start ?? defaultStart(selected), visible().some((c) => !c.readOnly) ? visible() : calendars);
 }
 function eventRow(entry) {
   const row = element('button', entry.title, 'event');
@@ -86,8 +87,20 @@ function agenda(container, days, events, showEmpty = false) {
   for (const d of days) {
     const entries = onDay(d, events);
     if (!entries.length && !showEmpty) continue;
-    container.append(element('h2', dateLabel(d)));
-    if (!entries.length) container.append(element('p', 'No events'));
+    const heading = element('h2', '');
+    const jump = element('button', dateLabel(d), 'agenda-day');
+    jump.type = 'button';
+    jump.setAttribute('aria-label', 'Open ' + dateLabel(d));
+    jump.onclick = () => openDate(d, 'day');
+    heading.append(jump);
+    container.append(heading);
+    if (!entries.length) {
+      container.append(element('p', 'No events'));
+      const create = element('button', 'New event', 'empty-add');
+      create.type = 'button';
+      create.onclick = () => add(defaultStart(d));
+      container.append(create);
+    }
     for (const entry of entries) container.append(eventRow(entry));
   }
 }
@@ -95,6 +108,8 @@ function yearGrid() {
   for (let i = 0; i < 12; i++) {
     const date = new Date(selected.getFullYear(), i, 1);
     const button = element('button', '', 'mini');
+    button.setAttribute('aria-label', format(date, { month: 'long', year: 'numeric' }));
+    button.setAttribute('aria-pressed', String(i === selected.getMonth()));
     button.append(element('strong', format(date, { month: 'long' })));
     button.onclick = () => openDate(date, 'month');
     for (let d = date; d.getMonth() === i; d = plus(d, 1)) {
@@ -206,7 +221,13 @@ async function render() {
   else if (timed) schedule(days, events, scroll);
   else if (mode === 'list') {
     agenda(grid, days, events);
-    if (!grid.children.length) grid.append(element('p', 'No events in the next 31 days'));
+    if (!grid.children.length) {
+      grid.append(element('p', 'No events in the next 31 days'));
+      const create = element('button', 'New event', 'empty-add');
+      create.type = 'button';
+      create.onclick = () => add();
+      grid.append(create);
+    }
   } else monthGrid(days, events);
   const pane = el('agenda');
   pane.replaceChildren();
@@ -272,13 +293,16 @@ function renderChoices() {
   }
   if (visibilityPending) disableChoices();
 }
+let panelReturnFocus = null;
 el('calendars').onclick = () => {
+  panelReturnFocus = el('calendars');
   renderChoices();
   el('feedback').textContent = '';
   el('sync').hidden = false;
   panel.showModal();
 };
 el('inbox').onclick = async () => {
+  panelReturnFocus = el('inbox');
   try {
     const { events } = await invoke('inbox');
     el('choices').replaceChildren(...events.map(eventRow));
@@ -289,6 +313,10 @@ el('inbox').onclick = async () => {
     showError(error);
   }
 };
+panel.addEventListener('close', () => {
+  if (panelReturnFocus?.isConnected) panelReturnFocus.focus();
+  panelReturnFocus = null;
+});
 el('done').onclick = () => panel.close();
 el('sync').onclick = async () => {
   el('feedback').textContent = '';
@@ -338,7 +366,9 @@ async function runSearch() {
     if (token === searchSeq) searchStatus.textContent = error.message || 'Unable to search Calendar.';
   }
 }
+let searchReturnFocus = null;
 el('search').onclick = () => {
+  searchReturnFocus = el('search');
   ++searchSeq;
   searchInput.value = '';
   searchResults.replaceChildren();
@@ -348,6 +378,8 @@ el('search').onclick = () => {
 };
 searchDialog.addEventListener('close', () => {
   ++searchSeq;
+  if (searchReturnFocus?.isConnected) searchReturnFocus.focus();
+  searchReturnFocus = null;
 });
 el('searchClose').onclick = () => searchDialog.close();
 searchInput.oninput = () => {
