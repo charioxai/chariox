@@ -387,3 +387,52 @@ test("Week drags go through each day's own hours across a clock change", { skip:
   );
   assert.deepEqual(await saved(), [est(1), edt(3, 30)]);
 });
+
+test('Week drags land on the second 01:00 when the clock falls back', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  // New York repeats 01:00 on Sunday 2027-11-07: 01:00 EDT is 05:00Z, the second 01:00 (EST) is 06:00Z.
+  const now = Date.UTC(2027, 10, 3, 14);
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => now,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  const utc = (h, m = 0) => Date.UTC(2027, 10, 7, h, m);
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Night Shift',
+    startMs: utc(5),
+    endMs: utc(5, 30),
+  });
+  const saved = async () => {
+    const { events } = await app.tools.calendar_events({ startMs: utc(3), endMs: utc(12) });
+    const [shift] = events.filter((e) => e.title === 'Night Shift');
+    return [shift.startMs, shift.endMs];
+  };
+  const { context, page } = await open(
+    browser,
+    app,
+    [],
+    { width: 1280, height: 800 },
+    { now, timezoneId: 'America/New_York' },
+  );
+  t.after(() => context.close());
+  await page.click('[data-mode=week]');
+  await page.locator('#grid.week').waitFor();
+  const hour = (await page.locator('.axis > div').first().boundingBox()).height;
+
+  // One row down is the repeated 01:00 (EST), not 01:00 EDT again or 02:00.
+  await mouseDrag(page, row(page, 'Night Shift'), 0, hour);
+  for (let n = 0; n < 30 && (await saved())[0] === utc(5); n++) await page.waitForTimeout(100);
+  assert.deepEqual(await saved(), [utc(6), utc(6, 30)]);
+  // The end stretched by three quarters lands at 02:15 EST, a quarter-hour of the wall clock.
+  await mouseDrag(page, row(page, 'Night Shift'), 0, (hour * 45) / 60, { handle: true });
+  for (let n = 0; n < 30 && (await saved())[1] === utc(6, 30); n++) await page.waitForTimeout(100);
+  assert.deepEqual(await saved(), [utc(6), utc(7, 15)]);
+});

@@ -4,12 +4,12 @@ const holdMs = 400;
 const slop = 8;
 const edge = 40;
 
-// Times land on the quarter-hour grid of the local wall clock.
+// Times land on the quarter-hour grid of the local wall clock. The rounding moves the instant itself, so a
+// time in a repeated hour (the clock falling back) keeps its own offset instead of being read again as wall time.
 export function snap(ms) {
   const date = new Date(ms);
-  date.setSeconds(0, 0);
-  date.setMinutes(Math.round(date.getMinutes() / quarter) * quarter);
-  return +date;
+  const into = date.getMinutes() + (date.getSeconds() + date.getMilliseconds() / 1000) / 60;
+  return ms + Math.round((Math.round(into / quarter) * quarter - into) * minute);
 }
 
 // A refresh replaces the rows: one that arrives during a drag waits until the drop is saved, or the
