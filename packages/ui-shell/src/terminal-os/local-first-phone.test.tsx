@@ -6,6 +6,7 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
+import { kioskPhone } from "./kiosk-links.js"
 import { FakeKernel, id, mount } from "./shell-test-support.js"
 
 const phoneEntry = {
@@ -217,4 +218,27 @@ test("row 1124: startup-target URL cleanup preserves Mode A local_ui and kiosk q
   assert.equal(nextUrl.searchParams.get("kiosk"), "1", "kiosk=1 is preserved")
   assert.equal(nextUrl.searchParams.get("top_inset"), "32", "top_inset is preserved")
   assert.equal(nextUrl.searchParams.get("machine"), "phone-1", "machine is preserved")
+})
+
+test("row 1124: kioskPhone resolves live localKernelId before persisting local_wifi and overrides stale localStorage machine", async t => {
+  const phone = new FakeKernel(id("phone-1"))
+  const { doc } = await mount(t, {
+    compact: true,
+    url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32&local_wifi=1",
+    localKernelId: id("phone-1"),
+    principal: "local-ui:phone-1",
+    viewerUserId: () => null,
+    kernels: [phone],
+    entries: [phoneEntry],
+    beforeStart: ({ doc: startDoc }) => {
+      startDoc.defaultView!.localStorage.setItem("chariox.kiosk.machine", "stale-old-phone")
+    },
+  })
+  await act(async () => phone.setStatus({ state: "ready", protocol: 1041 }))
+
+  const view = doc.defaultView!
+  assert.equal(view.localStorage.getItem("chariox.kiosk.machine"), "phone-1", "live localKernelId overrides stale localStorage machine")
+  assert.equal(view.sessionStorage.getItem("chariox.kiosk.wifi"), "phone-1", "local_wifi binds to resolved localKernelId")
+  const reloaded = kioskPhone(view, "http://127.0.0.1:44123/terminal?local_ui=1", "phone-1")
+  assert.deepEqual(reloaded, { machine: "phone-1", localWifi: true, height: 32 }, "localWifi and machine survive reload without query params")
 })
