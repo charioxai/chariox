@@ -294,15 +294,12 @@ impl LinuxCameraBackend {
         node: &LinuxCameraNode,
         libcamera_name: &str,
         plan: ViewfinderPlan,
-        zoom_tenths: u16,
     ) -> Command {
         let colour = SensorColourProfile::for_sensor(&node.nick, Some(libcamera_name));
-        let preview_scale = oriented_resolution(node.device.rotation_degrees, plan.preview_res);
-        let source_target = preview_source_resolution(preview_scale, zoom_tenths);
         // Single lightweight viewfinder stream (Row 1443):
         // - Request `src::stream-role=view-finder` and `framerate=15/1` directly on `libcamerasrc` so
         //   `libgstlibcamera` sets `FrameDurationLimits` upstream inside `libcamera` SoftISP and picks the
-        //   smallest binned sensor mode matching `source_target` (`<= 1280x960`) in a `jpegenc`-native format.
+        //   smallest binned sensor mode matching `plan.source_res` (`<= 1280x960`) in a `jpegenc`-native format.
         // - Keep `videorate drop-only=true max-rate=15` BEFORE `videoconvert` and `videoscale` so sensors that
         //   ignore upstream `framerate=15/1` still drop excess frames at zero pixel cost.
         // - Use one bilinear `videoscale` (`method=1`, `n-threads=2`) with a zero-copy `videocrop` for digital zoom
@@ -316,7 +313,7 @@ impl LinuxCameraBackend {
         args.extend([
             "!".into(),
             "capsfilter".into(),
-            preview_source_caps(source_target),
+            preview_source_caps(plan.source_res),
             "!".into(),
             "identity".into(),
             format!("eos-after={VIEWFINDER_MAX_PICTURES}"),
@@ -331,8 +328,7 @@ impl LinuxCameraBackend {
         ]);
         args.extend(build_preview_transform_args(
             node.device.rotation_degrees,
-            plan.preview_res,
-            zoom_tenths,
+            plan,
             &colour,
         ));
         args.extend([
@@ -384,7 +380,7 @@ impl LinuxCameraBackend {
         zoom_tenths: u16,
     ) -> Result<CaptureOutput, DaemonError> {
         let key = plan.key(libcamera_name, zoom_tenths);
-        let build_cmd = || self.build_stream_preview_cmd(node, libcamera_name, plan, zoom_tenths);
+        let build_cmd = || self.build_stream_preview_cmd(node, libcamera_name, plan);
         match self
             .viewfinder
             .latest_picture(&key, build_cmd, self.preview_timeout)
@@ -618,11 +614,10 @@ impl CameraBackend for LinuxCameraBackend {
         let Some(name) = node.libcamera_name.as_deref() else {
             return;
         };
-        let plan = ViewfinderPlan::for_node(&node, resolution);
+        let plan = ViewfinderPlan::for_node(&node, resolution, zoom_tenths);
         let key = plan.key(name, zoom_tenths);
-        self.viewfinder.warm(&key, || {
-            self.build_stream_preview_cmd(&node, name, plan, zoom_tenths)
-        });
+        self.viewfinder
+            .warm(&key, || self.build_stream_preview_cmd(&node, name, plan));
     }
 
     fn try_ready_preview_frame(
@@ -640,7 +635,7 @@ impl CameraBackend for LinuxCameraBackend {
             .or_else(|| self.cached_pipewire_nodes())?;
         let node = nodes.into_iter().find(|n| n.device.id == camera.id)?;
         let name = node.libcamera_name.as_deref()?;
-        let plan = ViewfinderPlan::for_node(&node, resolution);
+        let plan = ViewfinderPlan::for_node(&node, resolution, zoom_tenths);
         let key = plan.key(name, zoom_tenths);
         let bytes = self.viewfinder.try_take_ready(&key)?;
         if bytes.len() > super::camera_media::MAX_APP_MEDIA_RAW_BYTES {
@@ -681,7 +676,7 @@ impl CameraBackend for LinuxCameraBackend {
         _flash: CameraFlashMode,
     ) -> Result<CaptureOutput, DaemonError> {
         let node = self.resolve_node(&camera.id)?;
-        let plan = ViewfinderPlan::for_node(&node, resolution);
+        let plan = ViewfinderPlan::for_node(&node, resolution, zoom_tenths);
         if let (true, Some(name)) = (
             self.libcamerasrc_installed(),
             node.libcamera_name.as_deref(),
@@ -690,7 +685,10 @@ impl CameraBackend for LinuxCameraBackend {
         }
         // Switching from a libcamerasrc camera to a PipeWire/V4L2 camera must release the previous stream first.
         self.viewfinder.stop();
-        let preview_res = plan.preview_res;
+        // The PipeWire/V4L2 one-shot path rescales after `videocrop`, so its output dimensions are always the
+        // full oriented preview resolution rather than the single-scaler cropped size.
+        let preview_res =
+            oriented_resolution(node.device.rotation_degrees, preview_resolution(resolution));
         let tmp = std::env::temp_dir().join(format!(
             "chariox-camera-preview-{}-{}.jpg",
             std::process::id(),
@@ -730,7 +728,7 @@ impl CameraBackend for LinuxCameraBackend {
         // full-resolution JPEG without tearing down or restarting the sensor pipeline (~100 ms vs ~1.05 s).
         if flash == CameraFlashMode::Off && self.libcamerasrc_installed() {
             if let Some(name) = node.libcamera_name.as_deref() {
-                let plan = ViewfinderPlan::for_node(&node, resolution);
+                let plan = ViewfinderPlan::for_node(&node, resolution, zoom_tenths);
                 if plan.zsl_res == Some(out_res) {
                     let key = plan.key(name, zoom_tenths);
                     let zsl_timeout = self.capture_timeout.min(Duration::from_secs(3));
@@ -1034,20 +1032,34 @@ fn build_source_args(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewfinderPlan {
+    /// Pre-crop, pre-rotation resolution negotiated on `libcamerasrc` and `videoscale` (`<= 1280x960`).
+    source_res: CameraResolution,
+    /// Actual post-crop, pre-rotation resolution emitted by `videocrop` (equals `source_res` at 1.0x zoom).
+    cropped_res: CameraResolution,
+    /// Actual post-crop, post-rotation preview dimensions reported to clients.
     preview_res: CameraResolution,
+    /// Non-`None` only when the actual viewfinder JPEG matches the requested oriented photo dimensions.
+    /// High-zoom (`> 2.0x`) frames clamped below the requested size return `None` so photo capture falls back
+    /// to the dedicated one-shot full-resolution pipeline instead of silently saving an undersized frame.
     zsl_res: Option<CameraResolution>,
 }
 
 impl ViewfinderPlan {
-    fn for_node(node: &LinuxCameraNode, requested: CameraResolution) -> Self {
+    fn for_node(node: &LinuxCameraNode, requested: CameraResolution, zoom_tenths: u16) -> Self {
         let rot = node.device.rotation_degrees;
-        let preview_res = oriented_resolution(rot, preview_resolution(requested));
+        let base_sensor = preview_resolution(requested);
+        let source_res = preview_source_resolution(base_sensor, zoom_tenths);
+        let cropped_res = preview_cropped_resolution(source_res, zoom_tenths);
+        let preview_res = oriented_resolution(rot, cropped_res);
         let requested_oriented = oriented_resolution(rot, requested);
-        // Zero-Shutter-Lag reuses the single lightweight viewfinder stream only when the requested
-        // photo matches the preview size; higher photo resolutions (720p/1080p) stop preview cleanly
-        // on shutter and run the dedicated one-shot quality=85 photo pipeline.
+        // Zero-Shutter-Lag reuses the single lightweight viewfinder stream only when the actual
+        // post-crop, post-rotation viewfinder frame matches the requested photo dimensions;
+        // larger photo resolutions (720p/1080p) and clamped high-zoom frames (>2.0x) stop preview
+        // cleanly on shutter and run the dedicated one-shot quality=85 photo pipeline.
         let zsl_res = (requested_oriented == preview_res).then_some(preview_res);
         Self {
+            source_res,
+            cropped_res,
             preview_res,
             zsl_res,
         }
@@ -1055,8 +1067,11 @@ impl ViewfinderPlan {
 
     fn key(&self, libcamera_name: &str, zoom_tenths: u16) -> String {
         format!(
-            "{libcamera_name}|{}x{}|{zoom_tenths}",
-            self.preview_res.width, self.preview_res.height
+            "{libcamera_name}|{}x{}->{}x{}|{zoom_tenths}",
+            self.source_res.width,
+            self.source_res.height,
+            self.preview_res.width,
+            self.preview_res.height
         )
     }
 }
@@ -1105,6 +1120,24 @@ fn preview_source_resolution(
     CameraResolution {
         width: pre_w,
         height: pre_h,
+    }
+}
+
+/// Actual even-aligned post-crop, pre-rotation resolution emitted by the single-scaler viewfinder after
+/// `videocrop`. Equals `source_res` at `<= 1.0x` zoom; when `source_res` was clamped at `1280x960` for high zoom
+/// (e.g. `3.0x`), this reflects the true reduced post-crop dimensions (`426x320` for 4:3, `426x240` for 16:9).
+fn preview_cropped_resolution(source_res: CameraResolution, zoom_tenths: u16) -> CameraResolution {
+    if zoom_tenths <= 10 {
+        return source_res;
+    }
+    let zoom = f64::from(zoom_tenths) / 10.0;
+    let cropped_w =
+        (((f64::from(source_res.width) / zoom).round() as u32) & !1).clamp(2, source_res.width);
+    let cropped_h =
+        (((f64::from(source_res.height) / zoom).round() as u32) & !1).clamp(2, source_res.height);
+    CameraResolution {
+        width: cropped_w,
+        height: cropped_h,
     }
 }
 
@@ -1189,15 +1222,12 @@ fn videoflip_args(rotation_degrees: u16) -> Vec<String> {
 
 fn build_preview_transform_args(
     rotation_degrees: u16,
-    output_resolution: CameraResolution,
-    zoom_tenths: u16,
+    plan: ViewfinderPlan,
     colour: &SensorColourProfile,
 ) -> Vec<String> {
-    let preview_scale = oriented_resolution(rotation_degrees, output_resolution);
-    let source_target = preview_source_resolution(preview_scale, zoom_tenths);
-    let aspect_gcd = gcd_u32(preview_scale.width.max(1), preview_scale.height.max(1));
-    let aspect_w = preview_scale.width.max(1) / aspect_gcd;
-    let aspect_h = preview_scale.height.max(1) / aspect_gcd;
+    let aspect_gcd = gcd_u32(plan.source_res.width.max(1), plan.source_res.height.max(1));
+    let aspect_w = plan.source_res.width.max(1) / aspect_gcd;
+    let aspect_h = plan.source_res.height.max(1) / aspect_gcd;
     // Live viewfinder uses one bilinear scaler (`method=1`, `n-threads=2`) and a single-thread `videoconvert`
     // (both act as zero-copy passthrough when `capsfilter` negotiates native preview size and format).
     let mut args = vec![
@@ -1214,31 +1244,27 @@ fn build_preview_transform_args(
         "!".into(),
         format!(
             "video/x-raw,width={},height={}",
-            source_target.width, source_target.height
+            plan.source_res.width, plan.source_res.height
         ),
     ];
-    if zoom_tenths > 10 {
-        let zoom = f64::from(zoom_tenths) / 10.0;
-        let cropped_w = (((f64::from(source_target.width) / zoom).round() as u32) & !1)
-            .clamp(2, source_target.width);
-        let cropped_h = (((f64::from(source_target.height) / zoom).round() as u32) & !1)
-            .clamp(2, source_target.height);
-        let diff_w = source_target.width.saturating_sub(cropped_w);
-        let diff_h = source_target.height.saturating_sub(cropped_h);
+    let diff_w = plan.source_res.width.saturating_sub(plan.cropped_res.width);
+    let diff_h = plan
+        .source_res
+        .height
+        .saturating_sub(plan.cropped_res.height);
+    if diff_w > 0 || diff_h > 0 {
         let crop_left = diff_w / 2;
         let crop_right = diff_w - crop_left;
         let crop_top = diff_h / 2;
         let crop_bottom = diff_h - crop_top;
-        if diff_w > 0 || diff_h > 0 {
-            args.extend([
-                "!".into(),
-                "videocrop".into(),
-                format!("left={crop_left}"),
-                format!("right={crop_right}"),
-                format!("top={crop_top}"),
-                format!("bottom={crop_bottom}"),
-            ]);
-        }
+        args.extend([
+            "!".into(),
+            "videocrop".into(),
+            format!("left={crop_left}"),
+            format!("right={crop_right}"),
+            format!("top={crop_top}"),
+            format!("bottom={crop_bottom}"),
+        ]);
     }
     args.extend(colour.transform_elements());
     args.extend(videoflip_args(rotation_degrees));
