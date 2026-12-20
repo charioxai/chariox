@@ -42,6 +42,7 @@ import {
 } from "./browser-controller-events.mjs";
 import {
   BrowserCompatibilityError,
+  classifyNavigationLoadError,
   navigateBrowser,
   waitForBrowserState,
 } from "./browser-controller-compatibility.mjs";
@@ -165,6 +166,10 @@ export class BrowserCdpClient {
     this.pendingNavigationByTarget = new Map();
     // Unsent deferred Open session setup (retained across a failed initial attach until Page.navigate is dispatched).
     this.deferredOpenOptionsByTarget = new Map();
+    // Main-frame document HTTP response status observed via Network.responseReceived (keyed by targetId).
+    this.documentHttpStatusByTarget = new Map();
+    // Row 1462: awaited Page.navigate outcome for agent opens so failed loads are reported instead of fire-and-forget.
+    this.openNavigationOutcomesByTarget = new Map();
     this.focusWorldsByTarget = new Map();
     this.snapshotStateByTarget = new Map();
     this.protectedValues = new Set();
@@ -558,7 +563,7 @@ export class BrowserCdpClient {
       && (connection === undefined || connection.isOpen());
   }
 
-  async configurePageTargetSession(connection, sessionId, targetId, seedFrame = false, initialLayout = null, runObserverImmediately = true, navigateUrl = null, preholdFocus = null) {
+  async configurePageTargetSession(connection, sessionId, targetId, seedFrame = false, initialLayout = null, runObserverImmediately = true, navigateUrl = null, preholdFocus = null, awaitNavigation = false) {
     let layoutOp = null;
     if (initialLayout && targetId && this.canonical && !this.applyCanonicalDisplay) {
       this.layoutByTarget.set(targetId, { width: initialLayout.width, height: initialLayout.height });
@@ -603,16 +608,64 @@ export class BrowserCdpClient {
     }
     // CDP commands on a single session execute in FIFO order: pipelining Page.navigate right after
     // viewport, scrollbar, observer, and focus-emulation setup starts the network fetch without waiting an extra RTT.
+    let navigatePromise = null;
     if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
       this.deferredOpenOptionsByTarget.delete(targetId);
-      connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
+      if (awaitNavigation) {
+        navigatePromise = connection.send("Page.navigate", { url: navigateUrl }, sessionId);
+      } else {
+        connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
+      }
     }
     const results = await Promise.allSettled(setupCalls);
     const failed = results.find((result) => result.status === "rejected");
     if (failed) {
+      if (navigatePromise) navigatePromise.catch(() => {});
       void preholdFocus?.promise?.then(release => release?.().catch(() => {}), () => {});
       throw failed.reason;
     }
+    if (navigatePromise) {
+      try {
+        const navResult = await navigatePromise;
+        const loadError = navResult?.isDownload === true
+          ? null
+          : this.inspectNavigationLoadError(targetId, navigateUrl, navResult);
+        this.openNavigationOutcomesByTarget.set(targetId, {
+          loader_id: typeof navResult?.loaderId === "string" && navResult.loaderId ? navResult.loaderId : null,
+          load_error: loadError,
+        });
+      } catch (error) {
+        this.openNavigationOutcomesByTarget.set(targetId, {
+          loader_id: null,
+          load_error: classifyNavigationLoadError({
+            errorText: error?.message || "navigation_failed",
+            url: navigateUrl,
+          }),
+        });
+      }
+    }
+  }
+
+  documentHttpStatusFor(targetId, loaderId) {
+    if (typeof targetId !== "string" || typeof loaderId !== "string" || !loaderId) return null;
+    const entry = this.documentHttpStatusByTarget.get(targetId);
+    return entry && entry.loader_id === loaderId ? entry : null;
+  }
+
+  inspectNavigationLoadError(targetId, url, navResult) {
+    const http = this.documentHttpStatusFor(targetId, navResult?.loaderId);
+    return classifyNavigationLoadError({
+      errorText: typeof navResult?.errorText === "string" ? navResult.errorText : "",
+      httpStatus: http?.status,
+      statusText: http?.status_text,
+      url,
+    });
+  }
+
+  consumeOpenNavigationOutcome(targetId) {
+    const outcome = this.openNavigationOutcomesByTarget.get(targetId) ?? null;
+    this.openNavigationOutcomesByTarget.delete(targetId);
+    return outcome;
   }
 
   async configureWriterTargetSession(connection, sessionId) {
@@ -738,6 +791,7 @@ export class BrowserCdpClient {
     this.sessionsByTarget.delete(targetId);
     this.viewportByTarget.delete(targetId); this.layoutByTarget.delete(targetId); this.layoutQueue.delete(targetId);
     this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
+    this.documentHttpStatusByTarget.delete(targetId); this.openNavigationOutcomesByTarget.delete(targetId);
     if (deleteDeferredOpen) this.deferredOpenOptionsByTarget.delete(targetId);
     this.historyEntryDocumentsByTarget?.delete(targetId);
     this.focusWorldsByTarget.delete(targetId);
@@ -1283,6 +1337,8 @@ export class BrowserCdpClient {
         documentId,
         url: rawRequest?.url,
         signal,
+        reportLoadError: rawRequest?.reportLoadError === true,
+        getDocumentHttpStatus: (loaderId) => this.documentHttpStatusFor(targetId, loaderId),
       });
       this.documentIdsByTarget.set(targetId, result.document_id);
       if (result.document_id !== documentId && typeof result.url === "string" && result.url) {
@@ -1641,7 +1697,7 @@ export class BrowserCdpClient {
     };
   }
 
-  async ensureTargetSession(connection, targetId, { seedFrame = false, initialLayout = null, runObserverImmediately = true, navigateUrl = null, preholdFocus = null } = {}) {
+  async ensureTargetSession(connection, targetId, { seedFrame = false, initialLayout = null, runObserverImmediately = true, navigateUrl = null, preholdFocus = null, awaitNavigation = false } = {}) {
     if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
       this.deferredOpenOptionsByTarget.set(targetId, { seedFrame, initialLayout, runObserverImmediately, navigateUrl });
     }
@@ -1653,7 +1709,7 @@ export class BrowserCdpClient {
     return this.ensureTargetSessionFor(
       connection,
       targetId,
-      (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, effectiveSeedFrame, effectiveInitialLayout, effectiveRunObserver, effectiveNavigateUrl, preholdFocus),
+      (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, effectiveSeedFrame, effectiveInitialLayout, effectiveRunObserver, effectiveNavigateUrl, preholdFocus, awaitNavigation),
     );
   }
 
@@ -1705,6 +1761,20 @@ export class BrowserCdpClient {
       requests.add(message.params.requestId);
       this.networkRequestsBySession.set(message.sessionId, requests);
     }
+    if (message?.method === "Network.responseReceived" && typeof message.sessionId === "string"
+        && message.params?.type === "Document"
+        && typeof message.params?.loaderId === "string"
+        && typeof message.params?.response?.status === "number") {
+      const targetId = this.targetsBySession.get(message.sessionId);
+      if (targetId) {
+        this.documentHttpStatusByTarget.set(targetId, {
+          loader_id: message.params.loaderId,
+          status: message.params.response.status,
+          status_text: typeof message.params.response.statusText === "string" ? message.params.response.statusText : "",
+          url: typeof message.params.response.url === "string" ? message.params.response.url : "",
+        });
+      }
+    }
     if (["Network.loadingFinished", "Network.loadingFailed"].includes(message?.method)
         && typeof message.sessionId === "string" && typeof message.params?.requestId === "string") {
       const requests = this.networkRequestsBySession.get(message.sessionId);
@@ -1742,6 +1812,8 @@ export class BrowserCdpClient {
         this.pagePermissions?.dropTarget(targetId);
         this.pageFonts.dropTarget(targetId);
         this.dialogDefaults.delete(targetId);
+        this.documentHttpStatusByTarget.delete(targetId);
+        this.openNavigationOutcomesByTarget.delete(targetId);
         this.targetsByFrame.removeTarget(targetId);
         void this.frameSessions.removeTarget(targetId);
       }

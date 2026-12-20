@@ -173,3 +173,83 @@ test("row 1219: navigateBrowser accepts about:blank and rejects other about URLs
     );
   }
 });
+
+test("row 1462: navigateBrowser with reportLoadError reports DNS, connection, and HTTP error pages", async () => {
+  const makeConnection = (navReply, committedFrame) => {
+    let navigated = false;
+    return {
+      send: async (method) => {
+        if (method === "Page.navigate") {
+          navigated = true;
+          return navReply;
+        }
+        return { frameTree: { frame: navigated ? committedFrame : { loaderId: "current" } } };
+      },
+    };
+  };
+
+  // 1. DNS error committing chrome-error page
+  const dns = await navigateBrowser({
+    connection: makeConnection(
+      { loaderId: "doc-dns", errorText: "net::ERR_NAME_NOT_RESOLVED" },
+      { loaderId: "doc-dns", url: "chrome-error://chromewebdata/", unreachableUrl: "https://nonexistent.invalid/" },
+    ),
+    sessionId: "s",
+    targetId: "t",
+    documentId: "current",
+    url: "https://nonexistent.invalid/",
+    reportLoadError: true,
+  });
+  assert.equal(dns.load_error?.kind, "dns");
+  assert.equal(dns.load_error?.error_text, "net::ERR_NAME_NOT_RESOLVED");
+  assert.match(dns.load_error?.message ?? "", /ERR_NAME_NOT_RESOLVED/);
+
+  // 2. Connection refused committing chrome-error page
+  const connRefused = await navigateBrowser({
+    connection: makeConnection(
+      { loaderId: "doc-conn", errorText: "net::ERR_CONNECTION_REFUSED" },
+      { loaderId: "doc-conn", url: "chrome-error://chromewebdata/", unreachableUrl: "http://127.0.0.1:1/" },
+    ),
+    sessionId: "s",
+    targetId: "t",
+    documentId: "current",
+    url: "http://127.0.0.1:1/",
+    reportLoadError: true,
+  });
+  assert.equal(connRefused.load_error?.kind, "connection");
+  assert.equal(connRefused.load_error?.error_text, "net::ERR_CONNECTION_REFUSED");
+
+  // 3. HTTP 500 with body (no Chrome errorText, reported via document HTTP status)
+  const http500 = await navigateBrowser({
+    connection: makeConnection(
+      { loaderId: "doc-500" },
+      { loaderId: "doc-500", url: "https://example.test/boom" },
+    ),
+    sessionId: "s",
+    targetId: "t",
+    documentId: "current",
+    url: "https://example.test/boom",
+    reportLoadError: true,
+    getDocumentHttpStatus: (loaderId) =>
+      loaderId === "doc-500" ? { status: 500, status_text: "Internal Server Error" } : null,
+  });
+  assert.equal(http500.load_error?.kind, "http");
+  assert.equal(http500.load_error?.http_status, 500);
+  assert.match(http500.load_error?.message ?? "", /HTTP 500/);
+
+  // 4. HTTP 200 OK must not set load_error
+  const ok200 = await navigateBrowser({
+    connection: makeConnection(
+      { loaderId: "doc-200" },
+      { loaderId: "doc-200", url: "https://example.test/ok" },
+    ),
+    sessionId: "s",
+    targetId: "t",
+    documentId: "current",
+    url: "https://example.test/ok",
+    reportLoadError: true,
+    getDocumentHttpStatus: (loaderId) =>
+      loaderId === "doc-200" ? { status: 200, status_text: "OK" } : null,
+  });
+  assert.equal(ok200.load_error, undefined);
+});
