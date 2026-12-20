@@ -3016,10 +3016,10 @@ fn viewfinder_child_process_runs_at_lowered_nice_priority() {
 }
 
 #[test]
-fn thermal_guard_state_machine_requires_20s_at_60c_to_downshift_clears_below_55c_and_stops_at_70c()
-{
+fn thermal_guard_state_machine_smooths_5s_average_ignores_single_spikes_and_instant_stops_at_80c() {
     use super::camera_thermal::{
-        read_max_thermal_celsius, CameraThermalGuard, ThermalAction, THERMAL_DOWNSHIFT_SUSTAIN,
+        read_max_thermal_celsius, CameraThermalGuard, ThermalAction, THERMAL_AVG_WINDOW,
+        THERMAL_DOWNSHIFT_SUSTAIN, THERMAL_SAMPLE_INTERVAL,
     };
     use std::time::Instant;
 
@@ -3034,72 +3034,160 @@ fn thermal_guard_state_machine_requires_20s_at_60c_to_downshift_clears_below_55c
         std::fs::write(zone0.join("temp"), format!("{}\n", (c * 1000.0) as i64)).unwrap();
     };
 
+    let t0 = Instant::now();
+
+    // 1. Cold-start single-sample 72 C spike (e.g. Chromium page load on Camera open) must NOT trip.
+    let cold_guard = CameraThermalGuard::with_config(
+        temp.path().to_path_buf(),
+        THERMAL_DOWNSHIFT_SUSTAIN,
+        THERMAL_AVG_WINDOW,
+        THERMAL_SAMPLE_INTERVAL,
+    );
+    set_c(72.0);
+    assert_eq!(read_max_thermal_celsius(temp.path()), Some(72.0));
+    assert_eq!(cold_guard.evaluate_at(t0), ThermalAction::Normal);
+    // Throttled follow-up calls within sample_interval must not fabricate extra spike samples.
+    assert_eq!(
+        cold_guard.evaluate_at(t0 + Duration::from_millis(200)),
+        ThermalAction::Normal
+    );
+    // Phone settles back to 55 C across the 5 s window -> stays Normal.
+    set_c(55.0);
+    for s in 1..=6 {
+        assert_eq!(
+            cold_guard.evaluate_at(t0 + Duration::from_secs(s)),
+            ThermalAction::Normal
+        );
+    }
+
+    // 2. Mid-stream single-sample 72 C spike on a 55 C phone must NOT trip or downshift.
+    set_c(72.0);
+    assert_eq!(
+        cold_guard.evaluate_at(t0 + Duration::from_secs(7)),
+        ThermalAction::Normal
+    );
+    set_c(55.0);
+    assert_eq!(
+        cold_guard.evaluate_at(t0 + Duration::from_secs(8)),
+        ThermalAction::Normal
+    );
+
+    // 3. Sustained >= 60 C (5 s rolling avg) for 20 s transitions to Downshift; dips below 60 C reset
+    // the sustain timer; hysteresis holds between 55 C and 60 C and clears once avg < 55 C.
     let guard = CameraThermalGuard::with_config(
         temp.path().to_path_buf(),
         THERMAL_DOWNSHIFT_SUSTAIN,
+        THERMAL_AVG_WINDOW,
         Duration::ZERO,
     );
-    let t0 = Instant::now();
-
     set_c(54.0);
-    assert_eq!(read_max_thermal_celsius(temp.path()), Some(54.0));
     assert_eq!(guard.evaluate_at(t0), ThermalAction::Normal);
 
-    // Transient spike >= 60 C for 19 s must NOT downshift; dipping below 60 C resets the sustain timer.
+    // Warm up to 62 C: once the 5 s rolling average crosses 60 C (at t+6 s), hold 14 s, then cool to
+    // 58.5 C so the 5 s rolling average drops below 60 C at t+24 s (18 s < 20 s) and resets warm_since.
     set_c(62.0);
-    assert_eq!(
-        guard.evaluate_at(t0 + Duration::from_secs(1)),
-        ThermalAction::Normal
-    );
-    assert_eq!(
-        guard.evaluate_at(t0 + Duration::from_secs(20)),
-        ThermalAction::Normal
-    );
+    for s in 6..=20 {
+        assert_eq!(
+            guard.evaluate_at(t0 + Duration::from_secs(s)),
+            ThermalAction::Normal,
+            "must not downshift before 20 s sustained at t+{s}s"
+        );
+    }
     set_c(58.5);
-    assert_eq!(
-        guard.evaluate_at(t0 + Duration::from_secs(21)),
-        ThermalAction::Normal
-    );
+    for s in 21..=26 {
+        assert_eq!(
+            guard.evaluate_at(t0 + Duration::from_secs(s)),
+            ThermalAction::Normal,
+            "rolling avg should drop below 60 C before 20 s at t+{s}s"
+        );
+    }
 
-    // Sustained >= 60 C for a full 20 s transitions to Downshift.
+    // Sustained 60.0 C across 5 s window (avg reaches 60.0 C at t+32 s) for a full 20 s -> Downshift at t+52 s.
     set_c(60.0);
+    for s in 27..=51 {
+        assert_eq!(
+            guard.evaluate_at(t0 + Duration::from_secs(s)),
+            ThermalAction::Normal,
+            "expected Normal before 20 s sustain completes at t+{s}s"
+        );
+    }
     assert_eq!(
-        guard.evaluate_at(t0 + Duration::from_secs(22)),
-        ThermalAction::Normal
-    );
-    assert_eq!(
-        guard.evaluate_at(t0 + Duration::from_secs(41)),
-        ThermalAction::Normal
-    );
-    assert_eq!(
-        guard.evaluate_at(t0 + Duration::from_secs(42)),
+        guard.evaluate_at(t0 + Duration::from_secs(52)),
         ThermalAction::Downshift
     );
 
-    // Hysteresis keeps Downshift active between 55 C and 60 C, and clears below 55 C.
+    // Hysteresis keeps Downshift active while 5 s rolling avg is between 55 C and 60 C.
     set_c(57.0);
+    for s in 53..=59 {
+        assert_eq!(
+            guard.evaluate_at(t0 + Duration::from_secs(s)),
+            ThermalAction::Downshift
+        );
+    }
+    // Once 5 s rolling avg cools below 55 C, Downshift clears back to Normal.
+    set_c(54.0);
+    for s in 60..=65 {
+        let _ = guard.evaluate_at(t0 + Duration::from_secs(s));
+    }
     assert_eq!(
-        guard.evaluate_at(t0 + Duration::from_secs(45)),
-        ThermalAction::Downshift
-    );
-    set_c(54.9);
-    assert_eq!(
-        guard.evaluate_at(t0 + Duration::from_secs(46)),
+        guard.evaluate_at(t0 + Duration::from_secs(66)),
         ThermalAction::Normal
     );
 
-    // >= 70 C stops preview immediately without waiting 20 s.
-    set_c(70.0);
+    // 4. Sustained >= 70 C across the 5 s rolling window trips Stop (even with 1.3 s frame jitter).
+    let hot_guard = CameraThermalGuard::with_config(
+        temp.path().to_path_buf(),
+        THERMAL_DOWNSHIFT_SUSTAIN,
+        THERMAL_AVG_WINDOW,
+        THERMAL_SAMPLE_INTERVAL,
+    );
+    set_c(70.5);
+    assert_eq!(hot_guard.evaluate_at(t0), ThermalAction::Normal);
     assert_eq!(
-        guard.evaluate_at(t0 + Duration::from_secs(47)),
+        hot_guard.evaluate_at(t0 + Duration::from_millis(1300)),
+        ThermalAction::Normal
+    );
+    assert_eq!(
+        hot_guard.evaluate_at(t0 + Duration::from_millis(2600)),
+        ThermalAction::Normal
+    );
+    assert_eq!(
+        hot_guard.evaluate_at(t0 + Duration::from_millis(3900)),
+        ThermalAction::Normal
+    );
+    assert_eq!(
+        hot_guard.evaluate_at(t0 + Duration::from_millis(5200)),
+        ThermalAction::Stop
+    );
+    // Resetting after a stop preserves recent window samples so an immediate retry while still hot refuses.
+    hot_guard.reset();
+    assert_eq!(
+        hot_guard.evaluate_at(t0 + Duration::from_millis(6200)),
         ThermalAction::Stop
     );
 
-    // Empty / absent sysfs tree returns Normal cleanly.
+    // 5. Raw instantaneous >= 80 C stops immediately on sample 1 (cold start AND mid-stream).
+    let instant_cold = CameraThermalGuard::with_config(
+        temp.path().to_path_buf(),
+        THERMAL_DOWNSHIFT_SUSTAIN,
+        THERMAL_AVG_WINDOW,
+        THERMAL_SAMPLE_INTERVAL,
+    );
+    set_c(80.0);
+    assert_eq!(instant_cold.evaluate_at(t0), ThermalAction::Stop);
+
+    // Mid-stream 80 C on a cool 55 C phone also stops immediately without waiting 5 s.
+    assert_eq!(
+        cold_guard.evaluate_at(t0 + Duration::from_secs(9)),
+        ThermalAction::Stop
+    );
+
+    // 6. Empty / absent sysfs tree returns Normal cleanly.
     let empty = TestTempDir::new("camera-thermal-empty");
     let empty_guard = CameraThermalGuard::with_config(
         empty.path().to_path_buf(),
         THERMAL_DOWNSHIFT_SUSTAIN,
+        THERMAL_AVG_WINDOW,
         Duration::ZERO,
     );
     assert_eq!(empty_guard.evaluate_at(t0), ThermalAction::Normal);
@@ -3171,7 +3259,8 @@ async fn thermal_guard_downshifts_live_viewfinder_to_640x360_10fps_and_stops_wit
         .with_viewfinder_idle(Duration::from_secs(10))
         .with_thermal_guard(CameraThermalGuard::with_config(
             thermal_dir.clone(),
-            Duration::from_millis(40),
+            Duration::from_millis(100),
+            Duration::from_millis(250),
             Duration::ZERO,
         )),
     );
@@ -3210,7 +3299,9 @@ async fn thermal_guard_downshifts_live_viewfinder_to_640x360_10fps_and_stops_wit
         .await
         .unwrap();
 
-    // 1. Cool (45 C): starts normally at 960x540 @ 15 fps.
+    // 1. Cold-start transient 72 C spike must NOT refuse StartViewfinder; once settled to 45 C,
+    // preview starts normally at 960x540 @ 15 fps.
+    set_temp_c(72.0);
     controller
         .run(
             CameraCommand::StartViewfinder {
@@ -3222,6 +3313,8 @@ async fn thermal_guard_downshifts_live_viewfinder_to_640x360_10fps_and_stops_wit
         )
         .await
         .unwrap();
+    set_temp_c(45.0);
+    tokio::time::sleep(Duration::from_millis(280)).await;
     let frame_normal = controller.preview_frame_only(&panels).await.unwrap();
     assert_eq!((frame_normal.width, frame_normal.height), (360, 640));
     let args_normal = std::fs::read_to_string(&args_log).unwrap();
@@ -3233,10 +3326,12 @@ async fn thermal_guard_downshifts_live_viewfinder_to_640x360_10fps_and_stops_wit
     );
     assert_eq!(count_event("start"), 1);
 
-    // 2. Sustained >= 60 C (past injected 40 ms sustain window): automatically restarts at 640x360 @ 10 fps!
+    // 2. Sustained >= 60 C (rolling avg crosses 60 C after 250 ms window, then holds 100 ms sustain):
+    // automatically restarts at 640x360 @ 10 fps!
     set_temp_c(61.5);
+    tokio::time::sleep(Duration::from_millis(280)).await;
     let _ = controller.preview_frame_only(&panels).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::sleep(Duration::from_millis(130)).await;
     let frame_down = controller.preview_frame_only(&panels).await.unwrap();
     assert_eq!(
         (frame_down.width, frame_down.height),
@@ -3261,8 +3356,18 @@ async fn thermal_guard_downshifts_live_viewfinder_to_640x360_10fps_and_stops_wit
         "downshifted 10 fps pipeline must start cleanly"
     );
 
-    // 3. >= 70 C: stops viewfinder immediately, clears in_use/viewfinder_open, and surfaces plain reason!
+    // 3. Sustained >= 70 C across the rolling window stops viewfinder cleanly, clears in_use/viewfinder_open,
+    // and surfaces the plain-language reason!
     set_temp_c(70.5);
+    // Single-sample jump right after 61.5 C averages < 70 C and must not stop on sample 1.
+    let _ = controller.preview_frame_only(&panels).await.unwrap();
+    // Wait past the 250 ms window so earlier 61.5 C samples age out, then feed samples every 140 ms
+    // (< 250 ms window) so the rolling average stays >= 70 C across a full 250 ms observation span.
+    tokio::time::sleep(Duration::from_millis(280)).await;
+    let _ = controller.preview_frame_only(&panels).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    let _ = controller.preview_frame_only(&panels).await;
+    tokio::time::sleep(Duration::from_millis(140)).await;
     let err = controller.preview_frame_only(&panels).await.unwrap_err();
     match err {
         DaemonError::MachineRequest { code, message } => {
@@ -3292,7 +3397,8 @@ async fn thermal_guard_downshifts_live_viewfinder_to_640x360_10fps_and_stops_wit
         "camera in_use pill must clear on thermal stop"
     );
 
-    // 4. While still >= 70 C, StartViewfinder is refused with the same plain message and spawns nothing.
+    // 4. While still >= 70 C immediately after stopping, StartViewfinder is refused with the same plain
+    // message and spawns nothing.
     let start_err = controller
         .run(
             CameraCommand::StartViewfinder {
@@ -3317,8 +3423,9 @@ async fn thermal_guard_downshifts_live_viewfinder_to_640x360_10fps_and_stops_wit
         "refused StartViewfinder must not spawn pipeline"
     );
 
-    // 5. Once cooled to 48 C, StartViewfinder + PreviewFrame recovers cleanly at 15 fps.
+    // 5. Once cooled to 48 C past the rolling window, StartViewfinder + PreviewFrame recovers cleanly at 15 fps.
     set_temp_c(48.0);
+    tokio::time::sleep(Duration::from_millis(280)).await;
     controller
         .run(
             CameraCommand::StartViewfinder {
