@@ -32,6 +32,7 @@ const currentSnapshots = [
   "apps/kernel/src/local/api/tests/protocol_shapes/agent-kernel-access.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/program-stdin-1014.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/machine-acquire-1015.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/voice-conversation-1041.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/machine-option-architecture-1049.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/machine-billed-cost-1041.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/pane-feed-1015.json",

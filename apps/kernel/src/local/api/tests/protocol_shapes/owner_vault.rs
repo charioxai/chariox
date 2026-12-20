@@ -29,6 +29,6 @@ fn owner_vault_protocol_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&fixture).unwrap())
         ),
-        "1575f3cc2e582e90a8c6c82ab6f3a32388c58e7eb92fd6506df3de267e02a9f9"
+        "97d9b36857741e20793e5370dc4b72f58df042606aace0e296dd8ca67874f170"
     );
 }
