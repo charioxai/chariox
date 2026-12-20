@@ -15,6 +15,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS events(
         id TEXT PRIMARY KEY, calendar TEXT REFERENCES calendars(id) ON DELETE CASCADE,
         data TEXT, start INTEGER, end INTEGER, series TEXT, travel INTEGER, due INTEGER, second INTEGER, notified INTEGER DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS by_series ON events(series);
       CREATE INDEX IF NOT EXISTS span ON events(end,start);
       CREATE INDEX IF NOT EXISTS pending ON events(due) WHERE notified=0;
       CREATE TABLE IF NOT EXISTS undo(calendar TEXT REFERENCES calendars(id) ON DELETE CASCADE,data TEXT);
@@ -100,7 +101,7 @@ export class Store {
   cursor(id) {
     return JSON.parse(this.db.prepare('SELECT cursor FROM calendars WHERE id=?').get(id)?.cursor ?? 'null');
   }
-  replace(calendar, { events, cursor, full }) {
+  replace(calendar, { events, cursor, full, resources }) {
     this.commit(() => {
       this.db
         .prepare(
@@ -112,6 +113,14 @@ export class Store {
         const keep = new Set(events.map((e) => e.id));
         for (const { id } of this.db.prepare('SELECT id FROM events WHERE calendar=?').all(calendar.id)) {
           if (!keep.has(id)) this.remove(id);
+        }
+      } else if (resources?.length) {
+        // Each changed DAV resource replaces its complete set of occurrences.
+        // Leave unchanged ids in place so upsert preserves delivered alarms.
+        const keep = new Set(events.map((e) => e.id));
+        const rows = this.db.prepare('SELECT id FROM events WHERE id=? OR series=?');
+        for (const resource of resources) {
+          for (const { id } of rows.all(resource, resource)) if (!keep.has(id)) this.remove(id);
         }
       }
       for (const event of events) event.deleted ? this.remove(event.id) : this.put(event);

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import ICAL from 'ical.js';
+import { instant } from '../ui/time.mjs';
 import { key } from './store.mjs';
 
 const xml = new XMLParser({ removeNSPrefix: true, parseTagValue: false, trimValues: true });
@@ -8,33 +9,70 @@ const ns = 'xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"';
 const array = (value) => (value == null ? [] : [].concat(value));
 const email = (property) => String(property.getFirstValue()).replace(/^mailto:/i, '');
 const stamp = (ms) => ICAL.Time.fromJSDate(new Date(ms), true);
-function readEvent(c, href, revision, source, username) {
-  const component = new ICAL.Component(ICAL.parse(source)).getFirstSubcomponent('vevent');
-  if (!component || !revision) throw Error('Incomplete calendar item.');
-  const item = new ICAL.Event(component);
-  const attendees = component.getAllProperties('attendee');
-  const self = attendees.find((p) => email(p).toLowerCase() === username?.toLowerCase());
-  const trigger = component.getFirstSubcomponent('valarm')?.getFirstPropertyValue('trigger');
-  const id = key(c.id, href);
-  if (component.getFirstPropertyValue('status') === 'CANCELLED') return { id, deleted: true };
-  return {
-    id,
-    calendarId: c.id,
-    remoteId: href,
-    revision,
-    source,
-    title: item.summary || 'Untitled',
-    startMs: item.startDate.toJSDate().getTime(),
-    endMs: item.endDate.toJSDate().getTime(),
-    location: item.location ?? '',
-    notes: item.description ?? '',
-    allDay: item.startDate.isDate,
-    guests: attendees.map(email),
-    invited: Boolean(self),
-    response: self?.getParameter('partstat')?.toLowerCase(),
-    reminderMinutes: trigger?.toSeconds ? -trigger.toSeconds() / 60 : -1,
-    free: component.getFirstPropertyValue('transp') === 'TRANSPARENT',
-  };
+const day = 86400000;
+function milliseconds(time, property) {
+  if (time.isDate) return Date.UTC(time.year, time.month - 1, time.day);
+  // Some servers send an IANA name without a VTIMEZONE definition.
+  const zone = property?.getParameter('tzid');
+  if (zone && time.zone === ICAL.Timezone.localTimezone)
+    return instant(time.toString().slice(0, 16), zone) + time.second * 1000;
+  return time.toJSDate().getTime();
+}
+
+function readResource(c, href, revision, source, now) {
+  const root = new ICAL.Component(ICAL.parse(source));
+  const master = root.getAllSubcomponents('vevent').find((v) => !v.hasProperty('recurrence-id'));
+  if (!master || !revision) throw Error('Incomplete calendar item.');
+  const series = new ICAL.Event(master, { strictExceptions: true });
+  const resource = key(c.id, href);
+  const cancelled = (component) => component?.getFirstPropertyValue('status') === 'CANCELLED';
+  if (cancelled(master)) return [{ id: resource, deleted: true }];
+
+  function read({ item, startDate, endDate }, occurrence) {
+    const component = item.component;
+    const field = (name) => component.getFirstProperty(name) ?? master.getFirstProperty(name);
+    const attendees = (component.hasProperty('attendee') ? component : master).getAllProperties('attendee');
+    const self = attendees.find((p) => email(p).toLowerCase() === c.username?.toLowerCase());
+    const alarm = component.getFirstSubcomponent('valarm') ?? master.getFirstSubcomponent('valarm');
+    const trigger = alarm?.getFirstPropertyValue('trigger');
+    return {
+      ...(occurrence
+        ? { id: key(resource, occurrence.toString()), seriesId: resource, readOnly: true }
+        : { id: resource, source }),
+      calendarId: c.id,
+      remoteId: href,
+      revision,
+      title: item.summary || series.summary || 'Untitled',
+      startMs: milliseconds(startDate, field('dtstart')),
+      endMs: milliseconds(endDate, field('dtend') ?? field('dtstart')),
+      location: item.location ?? series.location ?? '',
+      notes: item.description ?? series.description ?? '',
+      allDay: startDate.isDate,
+      guests: attendees.map(email),
+      invited: Boolean(self),
+      response: self?.getParameter('partstat')?.toLowerCase(),
+      reminderMinutes: trigger?.toSeconds ? -trigger.toSeconds() / 60 : -1,
+      free: field('transp')?.getFirstValue() === 'TRANSPARENT',
+    };
+  }
+  if (!series.isRecurring())
+    return [read({ item: series, startDate: series.startDate, endDate: series.endDate })];
+  const result = [];
+  const iterator = series.iterator();
+  let steps = 0;
+  for (let next = iterator.next(); next; next = iterator.next()) {
+    if (++steps > 50000) throw Error('Too many CalDAV occurrences to sync.');
+    if (next.toJSDate().getTime() > now + 366 * day) break;
+    // A cancelled override may have only RECURRENCE-ID and STATUS, without DTSTART.
+    const exception =
+      series.exceptions[next.toString()] ??
+      series.exceptions[next.convertToZone(ICAL.Timezone.utcTimezone).toString()] ??
+      series.exceptions[series.findRangeException(next)];
+    if (cancelled(exception?.component)) continue;
+    const event = read(series.getOccurrenceDetails(next), next);
+    if (event.endMs > now - 90 * day && event.startMs < now + 365 * day) result.push(event);
+  }
+  return result;
 }
 
 function encodeEvent(e, action, username) {
@@ -90,7 +128,7 @@ function encodeEvent(e, action, username) {
   return root.toString() + '\r\n';
 }
 
-export function davProvider(account, request) {
+export function davProvider(account, request, clock = Date.now) {
   const origin = 'https://' + account.host;
   async function report(url, method, body, depth = 0) {
     const result = await request(account, url, {
@@ -150,7 +188,9 @@ export function davProvider(account, request) {
     },
     async read(c, previous) {
       const fields = '<d:prop><d:getetag/><c:calendar-data/></d:prop>';
-      const token = previous?.token;
+      // Re-expand even unchanged resources as the rolling occurrence window advances.
+      const now = clock();
+      const token = c.supportsSync && previous?.expandedAt > now - 30 * day ? previous.token : undefined;
       const body = c.supportsSync
         ? '<d:sync-collection ' +
           ns +
@@ -172,12 +212,18 @@ export function davProvider(account, request) {
           throw Object.assign(Error('Expired sync cursor.'), { status: 410 });
         throw error;
       }
-      const events = response.entries.map(({ url, prop, deleted }) =>
+      const resources = response.entries.map(({ url }) => key(c.id, url));
+      const events = response.entries.flatMap(({ url, prop, deleted }, i) =>
         deleted
-          ? { id: key(c.id, url), deleted: true }
-          : readEvent(c, url, prop.getetag, prop['calendar-data'], c.username),
+          ? [{ id: resources[i], deleted: true }]
+          : readResource(c, url, prop.getetag, prop['calendar-data'], now),
       );
-      return { events, full: !token, cursor: { token: response.token } };
+      return {
+        events,
+        resources,
+        full: !token,
+        cursor: { token: response.token, expandedAt: token ? previous.expandedAt : now },
+      };
     },
     async mutate(c, action, e) {
       const create = action === 'create';
@@ -193,9 +239,9 @@ export function davProvider(account, request) {
         headers: { ...headers, 'Content-Type': 'text/calendar; charset=utf-8' },
         body,
       });
-      if (result.headers.etag) return readEvent(c, url, result.headers.etag, body, c.username);
+      if (result.headers.etag) return readResource(c, url, result.headers.etag, body, clock())[0];
       const fresh = await request(account, url);
-      return readEvent(c, url, fresh.headers.etag, fresh.text, c.username);
+      return readResource(c, url, fresh.headers.etag, fresh.text, clock())[0];
     },
   };
 }

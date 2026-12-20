@@ -81,6 +81,7 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
 
   function prepare(action, input, confirmed) {
     const old = action === 'create' ? null : store.event(input.id);
+    if (old?.readOnly) throw Error('Change this recurring event in its source calendar.');
     if (old?.seriesId && old.seriesId !== old.id) throw Error('Edit the first event to change the series.');
     if (action !== 'create' && (!old || input.revision !== old.revision))
       throw Error('Event changed. Refresh and try again.');

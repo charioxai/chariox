@@ -112,6 +112,7 @@ export function eventSheet(invoke, refresh) {
       event.guests.join(', '),
       event.response,
       event.repeat,
+      event.readOnly && 'Change this recurring event in its source calendar.',
       event.url,
       event.notes,
     ]) {
@@ -120,8 +121,8 @@ export function eventSheet(invoke, refresh) {
       line.textContent = text;
       summary.append(line);
     }
-    el('responses').hidden = !event.invited;
-    el('edit').hidden = event.invited || calendar?.readOnly;
+    el('responses').hidden = !event.invited || event.readOnly || calendar?.readOnly;
+    el('edit').hidden = event.invited || event.readOnly || calendar?.readOnly;
     el('edit').onclick = () => {
       detail.close();
       editor(null, calendars, event);

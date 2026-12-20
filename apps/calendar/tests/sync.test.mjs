@@ -128,7 +128,7 @@ test('CalDAV discovery, conditional writes with an alarm and incremental deletio
       event.remoteId +
       '</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response><d:sync-token>v3</d:sync-token>',
   );
-  const delta = await dav.read(cal, { token: 'v2' });
+  const delta = await dav.read(cal, { token: 'v2', expandedAt: Date.now() });
   assert.equal(delta.events[0].id, event.id);
   assert.equal(delta.events[0].deleted, true);
   assert.equal(delta.cursor.token, 'v3');
@@ -205,4 +205,124 @@ test('transport binds the approved account on the TLS stream only', async () => 
   const res = await send(google, 'https://www.googleapis.com/calendar/v3/users/me/calendarList');
   assert.equal(res.text, '{}');
   assert.match(writes[0], /Authorization: Bearer opaque/);
+});
+
+test('CalDAV series keep moved instances and alarms, pruning cancelled or removed meetings on delta', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.db.close());
+  const cal = { id: 'team', account: 'work', remoteId: 'https://dav.example.org/team/', supportsSync: true };
+  const source = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'BEGIN:VEVENT',
+    'UID:weekly',
+    'DTSTART:20300101T100000Z',
+    'DTEND:20300101T110000Z',
+    'RRULE:FREQ=WEEKLY;COUNT=5',
+    'EXDATE:20300108T100000Z',
+    'SUMMARY:Planning',
+    'BEGIN:VALARM',
+    'ACTION:DISPLAY',
+    'TRIGGER:-PT15M',
+    'END:VALARM',
+    'END:VEVENT',
+    'BEGIN:VEVENT',
+    'UID:weekly',
+    'RECURRENCE-ID:20300115T100000Z',
+    'DTSTART:20300116T120000Z',
+    'DTEND:20300116T130000Z',
+    'SUMMARY:Moved',
+    'END:VEVENT',
+    'BEGIN:VEVENT',
+    'UID:weekly',
+    'RECURRENCE-ID:20300122T100000Z',
+    'STATUS:CANCELLED',
+    'END:VEVENT',
+    'END:VCALENDAR',
+    '',
+  ].join('\r\n');
+  const pages = [source, source.replace('COUNT=5', 'COUNT=4'), null];
+  const dav = davProvider(
+    { host: 'dav.example.org' },
+    async () => {
+      const data = pages.shift();
+      const props = data
+        ? '<d:propstat><d:prop><d:getetag>v1</d:getetag><c:calendar-data>' +
+          data +
+          '</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>'
+        : '<d:status>HTTP/1.1 404 Not Found</d:status>';
+      return {
+        text:
+          '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/team/a.ics</d:href>' +
+          props +
+          '</d:response><d:sync-token>v1</d:sync-token></d:multistatus>',
+      };
+    },
+    () => Date.parse(start),
+  );
+  const read = async () => store.replace(cal, await dav.read(cal, store.cursor(cal.id)));
+  const month = () => store.range({ startMs: Date.parse('2030-01-01'), endMs: Date.parse('2030-02-01') });
+  await read();
+  assert.deepEqual(
+    month().map((e) => [e.title, e.startMs]),
+    [
+      ['Planning', Date.parse(start)],
+      ['Moved', Date.parse('2030-01-16T12:00Z')],
+      ['Planning', Date.parse('2030-01-29T10:00Z')],
+    ],
+  );
+  const alerts = [];
+  const remind = () =>
+    store.remind(
+      Date.parse('2030-01-16T11:45Z'),
+      { raise: async (a) => alerts.push(a.itemId) },
+      { set: async () => {}, cancel: async () => {} },
+    );
+  await remind();
+  assert.deepEqual(alerts, [month()[1].id]);
+  await read();
+  assert.equal(month().length, 2);
+  await remind();
+  assert.equal(alerts.length, 1);
+  await read();
+  assert.deepEqual(month(), []);
+});
+
+test('CalDAV recurring wall time crosses DST and the rolling window renews without edits', async () => {
+  let now = Date.parse('2030-03-01T00:00Z');
+  const source = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'BEGIN:VEVENT',
+    'UID:daily',
+    'DTSTART;TZID=America/Los_Angeles:20300309T090000',
+    'DTEND;TZID=America/Los_Angeles:20300309T100000',
+    'RRULE:FREQ=DAILY',
+    'SUMMARY:Check-in',
+    'END:VEVENT',
+    'END:VCALENDAR',
+    '',
+  ].join('\r\n');
+  const dav = davProvider(
+    { host: 'dav.example.org' },
+    async (a, url, opts) => {
+      assert.match(opts.body, /<d:sync-token><\/d:sync-token>/);
+      return {
+        text:
+          '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/team/daily.ics</d:href><d:propstat><d:prop><d:getetag>v1</d:getetag><c:calendar-data>' +
+          source +
+          '</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:sync-token>v1</d:sync-token></d:multistatus>',
+      };
+    },
+    () => now,
+  );
+  const c = { id: 'team', remoteId: 'https://dav.example.org/team/', supportsSync: true };
+  const first = await dav.read(c);
+  assert.equal(first.events[0].startMs, Date.parse('2030-03-09T17:00Z'));
+  assert.equal(first.events[1].startMs, Date.parse('2030-03-10T16:00Z'));
+  now += 35 * 86400000;
+  const next = await dav.read(c, first.cursor);
+  assert.equal(next.full, true);
+  assert.ok(next.events.at(-1).startMs > first.events.at(-1).startMs);
+  assert.equal(next.events[0].id, first.events[0].id);
 });
