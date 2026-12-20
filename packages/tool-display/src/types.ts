@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 export type ToolTranscriptUpdate = {
   id: string
   tool?: string
@@ -7,6 +8,8 @@ export type ToolTranscriptUpdate = {
   text?: string
   input?: unknown
   output?: string
+  images?: readonly string[]
+  images_omitted?: number
   error?: string
   raw?: string
   placement?: "worker-local" | "home-proxy" | "skill snapshot" | string
@@ -22,6 +25,7 @@ export type InlineCodeSpan = {
 export type ToolDisplayStatus = "running" | "completed" | "error" | "cancelled" | string
 
 export type ToolDisplayBlock =
+  | { kind: "image"; src: string; alt?: string }
   | { kind: "text"; text: string }
   | { kind: "code"; language: string; text: string }
   | { kind: "patch"; files: ToolDisplayPatchFile[] }
@@ -39,6 +43,7 @@ export type ApplyPatchFile = {
 
 export type ToolDisplayPatchLine = {
   kind: "context" | "added" | "removed" | "meta"
+  lineNumber?: number
   text: string
 }
 

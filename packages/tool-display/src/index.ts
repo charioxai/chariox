@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import {
   parseEmbeddedFileBlock,
   renderLabeledCodeBlock,
@@ -20,6 +21,8 @@ import {
 import { formatToolStatusBadge } from "./status.js"
 import {
   nonEmpty,
+  isObjectValue,
+  normalizeJsonLike,
   renderDetail,
   trimTrailingNewlines,
 } from "./strings.js"
@@ -95,7 +98,7 @@ export function formatToolTranscriptUpdate(update: ToolTranscriptUpdate) {
   const title = nonEmpty(update.title)
   const description = nonEmpty(update.description)
   const text = nonEmpty(update.text)
-  const output = nonEmpty(trimTrailingNewlines(renderDetail(update.output)))
+  const output = nonEmpty(trimTrailingNewlines(stripToolImageSourceLines(renderDetail(unwrapMcpResult(update.output)))))
   const error = nonEmpty(update.error)
   const raw = nonEmpty(renderDetail(update.raw))
 
@@ -152,7 +155,7 @@ export function formatToolDisplay(update: ToolTranscriptUpdate): ToolDisplay {
     blocks.push(readBlock)
   } else {
     const command = readCommand(update.input)
-    const output = nonEmpty(trimTrailingNewlines(renderDetail(update.output)))
+    const output = nonEmpty(trimTrailingNewlines(stripToolImageSourceLines(renderDetail(unwrapMcpResult(update.output)))))
     const text = nonEmpty(update.text)
     const error = nonEmpty(update.error)
     const named = readNamedEditFile(update)
@@ -176,7 +179,8 @@ export function formatToolDisplay(update: ToolTranscriptUpdate): ToolDisplay {
       }])
     }
     if (error && trimTrailingNewlines(error) !== output) {
-      blocks.push({ kind: "code", language: "text", text: error })
+      const sentence = mcpFailureSentence(error)
+      blocks.push(sentence ? { kind: "text", text: sentence } : { kind: "code", language: "text", text: error })
     }
     if (blocks.length === 0 && named) {
       blocks.push({ kind: "patch", files: [{ ...named, previewLines: buildApplyPatchNewPreview(named) }] })
@@ -186,6 +190,14 @@ export function formatToolDisplay(update: ToolTranscriptUpdate): ToolDisplay {
     if (blocks.length === 0 && raw) {
       blocks.push({ kind: "code", language: guessCodeFenceLanguage(raw), text: raw })
     }
+  }
+
+  for (const src of readToolImages(update)) {
+    blocks.push({ kind: "image", src })
+  }
+  const omitted = readOmittedToolImages(update)
+  if (omitted > 0) {
+    blocks.push({ kind: "text", text: omitted === 1 ? "Image omitted (too large)" : `${omitted} images omitted (too large)` })
   }
 
   const summary = summarizeToolDisplay(update, patchFiles, markdown)
@@ -203,6 +215,52 @@ export function formatToolDisplay(update: ToolTranscriptUpdate): ToolDisplay {
     },
     blocks,
   }
+}
+
+// A tool result arrives as [{"type":"text","text":...}] or {"content":[...],"_meta":...}; a person reads only the text.
+function unwrapMcpResult(output: unknown): unknown {
+  const value = normalizeJsonLike(output)
+  const parts = Array.isArray(value) ? value : isObjectValue(value) ? value.content : null
+  if (!Array.isArray(parts) || parts.length === 0 || !parts.every(isObjectValue)) return output
+  const texts = parts.flatMap((part) => {
+    if (part.type === "text" && typeof part.text === "string" && part.text.trim()) return [part.text]
+    // An embedded resource is part of the answer: its address and, when it carries text, that text.
+    const resource = part.type === "resource" && isObjectValue(part.resource) ? part.resource : null
+    if (!resource) return []
+    const lines = [resource.uri, resource.text].filter((line): line is string => typeof line === "string" && line.trim().length > 0)
+    return lines.length > 0 ? [lines.join("\n")] : []
+  })
+  return texts.length > 0 ? texts.join("\n\n") : output
+}
+
+// Claude Code prepends synthetic "[Image: source: <local path>]" lines to tool result text alongside image blocks.
+function stripToolImageSourceLines(value: string): string {
+  if (!value.includes("[Image:")) return value
+  return value
+    .split(/\r?\n/)
+    .filter((line) => !/^\[Image:\s*source:\s*(?:\/|[A-Za-z]:\\|~\/)[^\]]+\]$/.test(line.trim()))
+    .join("\n")
+    .trim()
+}
+
+// A transport failure ("Mcp error: -32000: local transport ... failed: ...") is the runtime's wording, not the person's.
+function mcpFailureSentence(error: string): string | null {
+  if (!/^Mcp error\b/i.test(error.trim())) return null
+  return /invalid tool arguments/i.test(error) ? "The tool could not run: its arguments were not valid." : "The tool call failed."
+}
+
+function readToolImages(update: ToolTranscriptUpdate): string[] {
+  const images = update.images
+  if (!Array.isArray(images)) {
+    return []
+  }
+  return images.filter((image): image is string => typeof image === "string" && /^data:image\/(?:png|jpe?g|gif|webp);base64,/i.test(image)).slice(0, 4)
+}
+
+// The kernel counts the images of a result it could not carry whole.
+function readOmittedToolImages(update: ToolTranscriptUpdate): number {
+  const omitted = update.images_omitted
+  return typeof omitted === "number" && Number.isSafeInteger(omitted) && omitted > 0 ? omitted : 0
 }
 
 function toolDisplayTitleWithPlacement(title: string, placement: unknown) {
@@ -268,11 +326,17 @@ function plainMarkdownLine(value: string | null) {
 }
 
 function readCommand(input: unknown) {
-  if (!input || typeof input !== "object" || !("command" in input)) {
+  if (!input || typeof input !== "object") {
     return null
   }
-  const command = (input as { command?: unknown }).command
-  return typeof command === "string" && command.trim() ? command : null
+  // Codex's own `exec_command` takes `cmd`; an imported history has no other command field.
+  const { command, cmd } = input as { command?: unknown; cmd?: unknown }
+  const text = command ?? cmd
+  if (Array.isArray(text)) {
+    const parts = text.filter((part): part is string => typeof part === "string")
+    return parts.length > 0 ? parts.join(" ") : null
+  }
+  return typeof text === "string" && text.trim() ? text : null
 }
 
 function renderInput(input: unknown) {
