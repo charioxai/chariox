@@ -2,18 +2,20 @@
 // The prototype's full setting line, folding into its provider menu when it no longer fits.
 import { KernelStatus } from "./kernel-status.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
-import { accessModeLabel, accessModeOf, agentMoveChoices, cancelMoveChoice, formatBackendProviderLabel, formatServiceTierLabel, retryMoveChoice, executionRouteView, launchOf, type KernelId, type AgentUsageSnapshot, type AgentRef, type Navigator, type PromptAgentConfiguration } from "@chariox/terminal-domain"
+import { accessModeLabel, accessModeOf, agentMoveChoices, backendExecutionModeLabel, cancelMoveChoice, formatBackendProviderLabel, formatServiceTierLabel, retryMoveChoice, executionRouteView, launchOf, type KernelId, type AgentUsageSnapshot, type AgentRef, type Navigator, type PromptAgentConfiguration } from "@chariox/terminal-domain"
 import { accessModeIcon, AgentChoices, applicablePromptFields, hasNamedProvider, substitutesApplicable, useAgentSettings } from "./agent-settings.js"
 import { Icon } from "./icon.js"
 import { OptionChooser, PromptOptionsMenu, SubstitutesDialog } from "./lazy-surfaces.js"
 import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { useStore } from "./use-store.js"
+import { useProviderRegistry } from "./use-provider-registry.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { reportUiError } from "./ui-error.js"
 import { PromptWorkspace } from "./prompt-workspace.js"
 
 /** `reported`: the configuration of an agent the person only reads (a sub-agent's, from the kernel's tree): the same line, with nothing to change. */
 export const PromptSettings = memo(function PromptSettings({ navigator, agent, kernelName, route, workspaceLocation, working, reported, machineNote, phone = false, assistantMode = false, onPhoneSheetChange }: { /** Machine status, beside its name. */ readonly machineNote?: string | null; readonly reported?: PromptAgentConfiguration; readonly navigator: Navigator; readonly agent: AgentRef; readonly route?: AgentUsageSnapshot["route"]; readonly kernelName: string; readonly workspaceLocation?: { readonly kind: "branch" | "directory"; readonly label: string }; readonly working: boolean; readonly phone?: boolean; readonly assistantMode?: boolean; readonly onPhoneSheetChange?: (open: boolean) => void }) {
+  useProviderRegistry()
   const kernels = useStore(navigator.kernels)
   const readOnly = reported !== undefined
   const settings = useAgentSettings(navigator, agent, !readOnly, reported)
@@ -79,11 +81,13 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
   if (phone && !readOnly) {
     const config = settings.config
     const modelLabel = settings.label("model") ?? "Loading…"
+    const modeLabel = config && hasNamedProvider(config.provider) ? backendExecutionModeLabel(config.provider) : null
     const accessLabel = config ? accessModeLabel(accessModeOf(config.mode, config.permission)) : null
     const effortSummary = config && hasNamedProvider(config.provider)
       ? (config.effort || (config.serviceTier && config.serviceTier !== "standard" ? formatServiceTierLabel([], config.serviceTier) : null))
       : null
     const summary = assistantMode ? "" : [accessLabel, effortSummary].filter(Boolean).join(" / ")
+    const ariaDetails = [modeLabel, summary].filter(Boolean).join(" · ")
 
     return <span ref={root} className="prompt-settings prompt-settings-phone" aria-label="Prompt configuration">
       <button
@@ -93,12 +97,13 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
         data-phone-model-trigger="true"
         aria-haspopup="dialog"
         aria-expanded={phoneSheetOpen && Boolean(config)}
-        aria-label={`Select model: ${modelLabel}${summary ? ` (${summary})` : ""}`}
+        aria-label={`Select model: ${modelLabel}${ariaDetails ? ` (${ariaDetails})` : ""}`}
         disabled={!config}
         onClick={() => { if (config) setSheetOpen(true) }}
       >
         {config && hasNamedProvider(config.provider) ? <ProviderIcon provider={config.provider} /> : null}
         <span className="phone-model-trigger-name">{modelLabel}</span>
+        {modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
         {summary ? <small className="phone-model-summary">{summary}</small> : null}
       </button>
       {phoneSheetOpen && config ? (
@@ -126,7 +131,9 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
         const config = settings.config!
         const access = accessModeOf(config.mode, config.permission)
         const text = field === "access" ? accessModeLabel(access) : settings.label(field)
+        const modeLabel = field === "model" && hasNamedProvider(config.provider) ? backendExecutionModeLabel(config.provider) : null
         const tipName = field === "effort" ? "Variant" : field === "account" ? "Account" : field === "access" ? "Mode" : "Model"
+        const tipValue = modeLabel && text ? `${text} (${modeLabel})` : (text ?? "Loading…")
         const effortTier = field === "effort" && config.serviceTier && config.serviceTier !== "standard" ? formatServiceTierLabel([], config.serviceTier) : null
         return (
           <button
@@ -134,11 +141,11 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
             key={field}
             className={`prompt-setting prompt-setting-${field}`}
             data-prompt-config-field={field}
-            aria-label={`${tipName}: ${text ?? "Loading…"}`}
+            aria-label={`${tipName}: ${tipValue}`}
             aria-haspopup="menu"
             aria-expanded={settings.open?.field === field}
             disabled={readOnly}
-            data-tooltip={`${tipName}: ${text ?? "Loading…"}`}
+            data-tooltip={`${tipName}: ${tipValue}`}
             onClick={event => { setKernelMenu(null); settings.toggle(field, event.currentTarget, field === "model") }}
           >
             {field === "model" ? (hasNamedProvider(config.provider) ? <ProviderIcon provider={config.provider} /> : null) : <Icon name={field === "account" ? "agent" : field === "effort" ? "sliders" : accessModeIcon(access)} />}
@@ -149,7 +156,10 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
                 <span>{effortTier}</span>
               </>
             ) : (
-              <span>{text ?? <span className="agent-inline-pending" aria-hidden="true" />}</span>
+              <>
+                <span>{text ?? <span className="agent-inline-pending" aria-hidden="true" />}</span>
+                {modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
+              </>
             )}
           </button>
         )
@@ -157,7 +167,18 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
       {canConfigureSubstitutes && substitutesApplicable(settings.config!, settings.launch) ? <button type="button" className="prompt-setting prompt-setting-substitutes" data-action="open-substitutes" aria-haspopup="dialog" aria-expanded={substitutesOpen} data-tooltip="Fallback substitutes" onClick={() => { setKernelMenu(null); settings.close(); setSubstitutesOpen(true) }}><Icon name="return" /><span>{settings.config!.substitutes?.length ? `Substitutes (${settings.config!.substitutes.length})` : "Substitutes"}</span></button> : null}
     </span>
     {compact ? <span className="prompt-settings-collapsed">{kernel}{assistantMode ? null : place}{settings.config || settings.readFailed ? <span className="prompt-setting-slot">
-      <button type="button" ref={compactTrigger} className="prompt-settings-compact" data-prompt-configuration-menu data-tooltip={settings.config && hasNamedProvider(settings.config.provider) ? `${formatBackendProviderLabel(settings.config.provider)} prompt configuration` : "Prompt configuration"} aria-label={settings.config && hasNamedProvider(settings.config.provider) ? `${formatBackendProviderLabel(settings.config.provider)} prompt configuration` : "Prompt configuration"} aria-haspopup="menu" aria-expanded={menu} onClick={() => { settings.close(); setMenu(value => !value) }}><ProviderIcon provider={settings.config?.provider ?? ""} /></button>
+      {(() => {
+        const compactMode = settings.config && hasNamedProvider(settings.config.provider) ? backendExecutionModeLabel(settings.config.provider) : null
+        const compactTip = settings.config && hasNamedProvider(settings.config.provider)
+          ? `${formatBackendProviderLabel(settings.config.provider)}${compactMode ? ` (${compactMode})` : ""} prompt configuration`
+          : "Prompt configuration"
+        return (
+          <button type="button" ref={compactTrigger} className="prompt-settings-compact" data-prompt-configuration-menu data-tooltip={compactTip} aria-label={compactTip} aria-haspopup="menu" aria-expanded={menu} onClick={() => { settings.close(); setMenu(value => !value) }}>
+            <ProviderIcon provider={settings.config?.provider ?? ""} />
+            {compactMode ? <small className="prompt-model-mode" data-execution-mode-badge>{compactMode}</small> : null}
+          </button>
+        )
+      })()}
       {menu ? <PromptOptionsMenu settings={settings} assistantMode={assistantMode} trigger={compactTrigger.current!} substitutes={canConfigureSubstitutes && substitutesApplicable(settings.config!, settings.launch) ? settings.config!.substitutes?.length ?? 0 : null} close={closeMenu} openSubstitutes={() => { setMenu(false); setSubstitutesOpen(true) }} /> : null}
     </span> : null}</span> : null}
     {kernelMenu ? <OptionChooser anchor={kernelMenu} label="Choose machine" selected={kernelChoices.selected} choices={kernelChoices.choices} renderLabel={choice => <>{kernels.byId[choice.value] ? <KernelStatus connectivity={kernels.byId[choice.value]!.connectivity} /> : null}{choice.label}</>} onClose={() => setKernelMenu(null)} onChoose={chooseKernel} /> : null}

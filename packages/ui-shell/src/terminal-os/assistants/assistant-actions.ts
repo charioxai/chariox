@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy user-triggered assistant actions (Row 1135) — deferred out of the cold-Room initial bundle.
-import { launchOf, plainFailureText, providerAccountProfilesForProvider, type AssistantsController, type KernelId, type Navigator, type OutlineKernel, type PersonAssistantRow, type PromptDraft, type ProviderAccountProfile } from "@chariox/terminal-domain"
+import { defaultCatalogBackendProvider, launchOf, plainFailureText, providerAccountProfilesForProvider, type AssistantsController, type KernelId, type Navigator, type OutlineKernel, type PersonAssistantRow, type PromptDraft, type ProviderAccountProfile } from "@chariox/terminal-domain"
 import { tabsForFrame, type ShellState } from "@chariox/terminal-os-model"
 import { featureId } from "../programs/open-program.js"
 import type { EnsureDefaultAssistantInput } from "../prompt-bar.js"
@@ -54,7 +54,7 @@ export async function runCreateAssistant(options: {
     return
   }
   const launch = launchOf(options.navigator.launch.get(), target.id)
-  const provider = launch.defaults?.provider ?? launch.catalog?.catalog.connected[0] ?? "claude"
+  const provider = launch.defaults?.provider ?? defaultCatalogBackendProvider(launch.catalog?.catalog ?? null) ?? "claude"
   const model = launch.defaults?.model ?? undefined
   const accountProfile = assistantAccountProfile(provider, launch.catalog?.accounts)
   try {
@@ -114,7 +114,7 @@ export async function resolveAndEnsureDefaultAssistant(options: {
   readonly ensure: (draft: EnsureDefaultAssistantInput) => Promise<PersonAssistantRow | null>
 }): Promise<PersonAssistantRow | null> {
   const rowValue = (key: string) => options.formRows?.find(row => row.key === key)?.value
-  const provider = rowValue("provider") || options.picks.provider || options.launch?.defaults?.provider || options.launch?.catalog?.catalog.connected[0] || "claude"
+  const provider = rowValue("provider") || options.picks.provider || options.launch?.defaults?.provider || defaultCatalogBackendProvider(options.launch?.catalog?.catalog ?? null) || "claude"
   const model = rowValue("model") || options.picks.model || options.launch?.defaults?.model || undefined
   const preferredAccount = rowValue("account") || options.picks.account || null
   const accounts = options.launch?.catalog?.accounts

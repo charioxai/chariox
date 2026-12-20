@@ -11,12 +11,16 @@ import {
   executionRouteView,
   formatServiceTierLabel,
   kernelEntrySupportsServiceTier,
+  launchCatalogScopeKey,
   launchOf,
+  modelIdForBackend,
   normalizeBackendProviderId,
   profileChoices,
+  providerExecutionModeOptions,
   providerModelChoices,
   resolveNewRoom,
   retryMoveChoice,
+  selectConfiguredModel,
   serviceTierChoices,
   type AccessMode,
   type AgentRef,
@@ -61,7 +65,7 @@ interface PhoneSheetWorkspaceEditor {
 }
 
 interface PhoneSheetSettingRow {
-  readonly key: "effort" | "serviceTier" | "access" | "machine" | "workspace" | "worktree" | "account"
+  readonly key: "effort" | "serviceTier" | "access" | "machine" | "workspace" | "worktree" | "account" | "runtime"
   readonly group: "primary" | "context"
   readonly label: string
   readonly value: string
@@ -391,7 +395,8 @@ function SheetBody({
     sheet.focus({ preventScroll: true })
   }, [subKey])
 
-  const hasSub = Boolean(activeSetting)
+  const hasSubRef = useRef(Boolean(activeSetting))
+  hasSubRef.current = Boolean(activeSetting)
   useEffect(() => {
     const doc = sheetRef.current?.ownerDocument
     if (!doc) return
@@ -401,7 +406,7 @@ function SheetBody({
       if (event.key === "Escape") {
         event.preventDefault()
         event.stopPropagation()
-        if (hasSub) setSubKey(null)
+        if (hasSubRef.current) setSubKey(null)
         else onCloseRef.current()
         return
       }
@@ -422,7 +427,7 @@ function SheetBody({
       doc.removeEventListener("keydown", onKeyDown, true)
       doc.removeEventListener("beforeinput", onBeforeInput, true)
     }
-  }, [hasSub])
+  }, [])
 
   const openSetting = (row: PhoneSheetSettingRow) => {
     if (row.disabled) return
@@ -538,7 +543,10 @@ function SheetBody({
                           data-sheet-choice={option.value}
                           className={`phone-model-sheet-row${option.selected ? " selected" : ""}`}
                           disabled={option.disabled}
-                          onClick={() => { activeSetting.onChoose?.(option.value); setSubKey(null) }}
+                          onClick={() => {
+                            activeSetting.onChoose?.(option.value)
+                            setSubKey(null)
+                          }}
                         >
                           <span className="phone-model-sheet-row-copy">
                             <span className="phone-model-sheet-model-name">
@@ -594,7 +602,10 @@ function SheetBody({
                             data-catalog-id={choice.catalogId}
                             className={`phone-model-sheet-row${isSelected ? " selected" : ""}`}
                             onMouseDown={event => event.preventDefault()}
-                            onClick={() => { onChooseModel({ provider: choice.provider, model: choice.model, catalogId: choice.catalogId }); onClose() }}
+                            onClick={() => {
+                              onChooseModel({ provider: choice.provider, model: choice.model, catalogId: choice.catalogId })
+                              onClose()
+                            }}
                           >
                             <span className="phone-model-sheet-row-copy">
                               <span className="phone-model-sheet-model-name">
@@ -640,6 +651,7 @@ function SheetBody({
 
 function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" }>) {
   const { navigator, agent, settings, kernelName, route, workspaceLocation, working, host, onClose } = props
+  useProviderRegistry()
   const kernels = useStore(navigator.kernels)
   const launches = useStore(navigator.launch)
   const config = settings.config
@@ -761,6 +773,22 @@ function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" 
       choices: accountChoices.map(choice => ({ value: choice.value, label: choice.label, selected: choice.value === config.accountProfile || choice.label === settings.label("account") })),
       onChoose: value => { void settings.chooseField("account", value) },
     })
+    const baseCatalog = config.workerKernelId
+      ? settings.launch.accountCatalogs?.[launchCatalogScopeKey({ provider: "", account: "", workerKernelId: config.workerKernelId })]?.catalog ?? null
+      : settings.launch.catalog?.catalog ?? null
+    const modeOptions = providerExecutionModeOptions(baseCatalog, config.provider)
+    if (modeOptions.length > 1) {
+      const activeBackend = normalizeBackendProviderId(config.provider)
+      const currentMode = modeOptions.find(mode => mode.id === activeBackend) ?? modeOptions[0]!
+      rows.push({
+        key: "runtime",
+        group: "context",
+        label: "Execution mode",
+        value: currentMode.label,
+        choices: modeOptions.map(mode => ({ value: mode.id, label: mode.label, caption: mode.caption, selected: mode.id === activeBackend })),
+        onChoose: value => { void settings.chooseExecutionMode(value) },
+      })
+    }
   }
 
   return (
@@ -772,7 +800,7 @@ function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" 
       selectedAccount={config.accountProfile}
       selectedModel={config.model}
       workerKernelId={config.workerKernelId}
-      settings={props.assistantMode ? rows.filter(row => row.key === "account") : rows}
+      settings={props.assistantMode ? rows.filter(row => row.key === "account" || row.key === "runtime") : rows}
       onChooseModel={choice => { void settings.chooseModel(choice) }}
       onClose={onClose}
     />
@@ -883,6 +911,25 @@ function NewRoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "new
       onChoose: value => applyPicks(pickNewRoomOption(selection.picks, "account", value, accountRow.value)),
     })
   }
+  const modeOptions = provider ? providerExecutionModeOptions(launch.catalog?.catalog ?? null, provider) : []
+  if (modeOptions.length > 1) {
+    const activeBackend = normalizeBackendProviderId(provider)
+    const currentMode = modeOptions.find(mode => mode.id === activeBackend) ?? modeOptions[0]!
+    rows.push({
+      key: "runtime",
+      group: "context",
+      label: "Execution mode",
+      value: currentMode.label,
+      choices: modeOptions.map(mode => ({ value: mode.id, label: mode.label, caption: mode.caption, selected: mode.id === activeBackend })),
+      onChoose: value => {
+        if (normalizeBackendProviderId(value) === activeBackend) return
+        const scopedCatalog = account ? launch.accountCatalogs?.[launchCatalogScopeKey({ provider: value, account })]?.catalog ?? null : null
+        const targetCatalog = scopedCatalog ?? launch.catalog?.catalog ?? null
+        const matched = modelRow.value ? selectConfiguredModel(targetCatalog, modelIdForBackend(modelRow.value, provider), value) : null
+        applyPicks({ ...selection.picks, provider: value, model: matched?.id, variant: undefined, serviceTier: undefined })
+      },
+    })
+  }
 
   return (
     <SheetBody
@@ -892,7 +939,7 @@ function NewRoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "new
       selectedProvider={provider}
       selectedAccount={account}
       selectedModel={modelRow.value}
-      settings={props.assistantMode ? rows.filter(row => row.key === "account") : rows}
+      settings={props.assistantMode ? rows.filter(row => row.key === "account" || row.key === "runtime") : rows}
       onChooseModel={chooseModel}
       onClose={onClose}
     />

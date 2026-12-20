@@ -6,19 +6,26 @@ import {
   accessModeConfig,
   accessModeLabel,
   accessModeOf,
+  backendExecutionModeLabel,
   catalogModelOptions,
+  clearProviderRegistry,
+  defaultCatalogBackendProvider,
   formatServiceTierLabel,
+  isAlternateBackendProvider,
   kernelEntrySupportsServiceTier,
   kernelSupportsServiceTier,
   launchCatalogScopeKey,
   profileChoices,
+  providerExecutionModeOptions,
   providerModelChoices,
   readNewRoomPicks,
+  registeredProviders,
   rememberCreatedRoom,
   rememberPromptPicks,
   resolveNewRoom,
   serviceTierChoices,
   serviceTierMinimumProtocolVersion,
+  setProviderRegistry,
   updateAgentProfileRequest,
   type KernelId,
   type KernelLaunch,
@@ -286,5 +293,150 @@ test("kernelEntrySupportsServiceTier keeps Speed stable before connection while 
   assert.equal(kernelEntrySupportsServiceTier({ connectivity: { state: "needs-update", protocol: 1016 } }), false)
   for (const state of ["unknown", "connecting", "reconnecting", "offline", "unreachable", "access-expired"]) {
     assert.equal(kernelEntrySupportsServiceTier({ connectivity: { state } }), true, `state ${state} keeps Speed visible until protocol says otherwise`)
+  }
+})
+
+test("row 1416: providerModelChoices deduplicates multi-backend families and providerExecutionModeOptions + backendExecutionModeLabel separate execution modes", () => {
+  const m = (id: string, name: string) => ({ id, name, status: "active" as const, variants: { high: {} } })
+  const dualClaudeCatalog: ProviderCatalog = {
+    connected: ["claude-headless", "claude-p", "codex"],
+    default: { "claude-headless": "claude-sonnet-5-5", "claude-p": "claude-sonnet-5-5", codex: "gpt-6.2-sol" },
+    all: [
+      { id: "claude-headless", name: "Claude interactive", models: { "claude-sonnet-5-5": m("claude-sonnet-5-5", "Sonnet 5.5"), "claude-opus-5-5": m("claude-opus-5-5", "Opus 5.5") } },
+      { id: "claude-p", name: "Claude", models: { "claude-sonnet-5-5": m("claude-sonnet-5-5", "Sonnet 5.5"), "claude-opus-5-5": m("claude-opus-5-5", "Opus 5.5") } },
+      { id: "codex", name: "Codex", models: { "gpt-6.2-sol": m("gpt-6.2-sol", "GPT-6.2 Sol") } },
+    ],
+  }
+  const dualLaunch: KernelLaunch = {
+    ...launch,
+    catalog: { catalog: dualClaudeCatalog, accounts: null, revisions: null },
+  }
+
+  // Default claude-p agent sees ONLY claude-p models for the Claude family (zero claude-headless duplicates).
+  const onStandard = providerModelChoices(dualLaunch, { provider: "claude-p", model: "claude-sonnet-5-5" })
+  assert.deepEqual(
+    onStandard.map(item => [item.provider, item.model]),
+    [["claude-p", "claude-opus-5-5"], ["claude-p", "claude-sonnet-5-5"], ["codex", "gpt-6.2-sol"]],
+  )
+
+  // Agent on another provider (codex) sees only Claude's default backend (claude-p), never claude-headless.
+  const onCodex = providerModelChoices(dualLaunch, { provider: "codex", model: "gpt-6.2-sol" })
+  assert.deepEqual(
+    onCodex.map(item => [item.provider, item.model]),
+    [["claude-p", "claude-opus-5-5"], ["claude-p", "claude-sonnet-5-5"], ["codex", "gpt-6.2-sol"]],
+  )
+
+  // Agent intentionally on claude-headless keeps claude-headless in the Claude group while mode helpers flag it clearly.
+  const onInteractive = providerModelChoices(dualLaunch, { provider: "claude-headless", model: "claude-sonnet-5-5" })
+  assert.deepEqual(
+    onInteractive.map(item => [item.provider, item.model]),
+    [["claude-headless", "claude-opus-5-5"], ["claude-headless", "claude-sonnet-5-5"], ["codex", "gpt-6.2-sol"]],
+  )
+
+  assert.equal(isAlternateBackendProvider("claude-p"), false)
+  assert.equal(isAlternateBackendProvider("claude"), false)
+  assert.equal(isAlternateBackendProvider("codex"), false)
+  assert.equal(isAlternateBackendProvider("claude-headless"), true)
+
+  const savedRegistry = registeredProviders()
+  try {
+    // Authoritative kernel registry (OSS Row 1167 / R3): claude-p is "Claude" and claude-headless is "Claude interactive".
+    setProviderRegistry([
+      {
+        id: "claude",
+        display_name: "Claude",
+        backends: [
+          { id: "claude-p", label: "Claude" },
+          { id: "claude-headless", label: "Claude interactive" },
+        ],
+        hosts_third_party_models: false,
+      },
+      {
+        id: "codex",
+        display_name: "Codex",
+        backends: [{ id: "codex", label: "Codex" }],
+        hosts_third_party_models: false,
+      },
+    ])
+
+    assert.equal(backendExecutionModeLabel("claude-p"), null)
+    assert.equal(backendExecutionModeLabel("claude"), null)
+    assert.equal(backendExecutionModeLabel("codex"), null)
+    assert.equal(backendExecutionModeLabel("claude-headless"), "Interactive")
+
+    assert.deepEqual(
+      providerExecutionModeOptions(dualClaudeCatalog, "claude-p").map(mode => ({ id: mode.id, label: mode.label, isDefault: mode.isDefault })),
+      [
+        { id: "claude-p", label: "Standard", isDefault: true },
+        { id: "claude-headless", label: "Interactive", isDefault: false },
+      ],
+    )
+    assert.deepEqual(providerExecutionModeOptions(dualClaudeCatalog, "codex"), [])
+  } finally {
+    setProviderRegistry(savedRegistry)
+  }
+})
+
+test("row 1416 follow-ups: cold-boot/reconnect keeps Interactive badge without flicker, never silently picks claude-headless, and partial catalogs never flip execution mode", () => {
+  const m = (id: string, name: string) => ({ id, name, status: "active" as const, variants: { high: {} } })
+  const dualClaudeCatalog: ProviderCatalog = {
+    connected: ["claude-headless", "claude-p", "codex"],
+    default: { "claude-headless": "claude-sonnet-5-5", "claude-p": "claude-sonnet-5-5", codex: "gpt-6.2-sol" },
+    all: [
+      { id: "claude-headless", name: "Claude interactive", models: { "claude-sonnet-5-5": m("claude-sonnet-5-5", "Sonnet 5.5") } },
+      { id: "claude-p", name: "Claude", models: { "claude-sonnet-5-5": m("claude-sonnet-5-5", "Sonnet 5.5") } },
+      { id: "codex", name: "Codex", models: { "gpt-6.2-sol": m("gpt-6.2-sol", "GPT-6.2 Sol") } },
+    ],
+  }
+
+  // 1. defaultCatalogBackendProvider never selects claude-headless when a standard backend is connected.
+  assert.equal(defaultCatalogBackendProvider(dualClaudeCatalog), "claude-p")
+
+  // 2. Partial catalog where claude-p is temporarily offline: another-provider agent (codex) must NOT see claude-headless in the flat model picker.
+  const headlessOnlyCatalog: ProviderCatalog = {
+    connected: ["claude-headless", "codex"],
+    default: { "claude-headless": "claude-sonnet-5-5", codex: "gpt-6.2-sol" },
+    all: dualClaudeCatalog.all,
+  }
+  const headlessOnlyLaunch: KernelLaunch = { ...launch, catalog: { catalog: headlessOnlyCatalog, accounts: null, revisions: null } }
+  assert.deepEqual(
+    providerModelChoices(headlessOnlyLaunch, { provider: "codex", model: "gpt-6.2-sol" }).map(item => [item.provider, item.model]),
+    [["codex", "gpt-6.2-sol"]],
+    "flat model picker must never silently route a Codex agent into claude-headless when claude-p is absent",
+  )
+
+  // 3. Partial catalog where claude-headless is transiently absent: a claude-headless agent must NOT get claude-p rows injected that would silently flip execution mode on a model click.
+  const standardOnlyCatalog: ProviderCatalog = {
+    connected: ["claude-p", "codex"],
+    default: { "claude-p": "claude-sonnet-5-5", codex: "gpt-6.2-sol" },
+    all: dualClaudeCatalog.all,
+  }
+  const standardOnlyLaunch: KernelLaunch = { ...launch, catalog: { catalog: standardOnlyCatalog, accounts: null, revisions: null } }
+  assert.deepEqual(
+    providerModelChoices(standardOnlyLaunch, { provider: "claude-headless", model: "claude-sonnet-5-5" }).map(item => [item.provider, item.model]),
+    [["codex", "gpt-6.2-sol"]],
+    "flat model picker must not silently substitute claude-p models for a claude-headless agent during a transient partial catalog",
+  )
+
+  // 4. resolveNewRoom prefers non-alternate codex over claude-headless when no explicit provider is configured/picked.
+  const resolved = resolveNewRoom({
+    kernelId: "k1" as KernelId,
+    kernelName: "phone",
+    launch: { ...headlessOnlyLaunch, defaults: { provider: "", model: "", effort: "" }, catalog: { catalog: headlessOnlyCatalog, accounts: [], revisions: null } },
+    alias: "",
+    picks: {},
+    now: 0,
+  })
+  assert.equal(resolved.rows.find(row => row.key === "provider")?.value, "codex")
+
+  // 5. Cold boot / reconnect before providerRegistry populates: claude-headless matches the authoritative kernel label ("Interactive") with zero badge flicker, reports isAlternateBackendProvider=true, and defaultCatalogBackendProvider skips it.
+  const saved = registeredProviders()
+  try {
+    clearProviderRegistry()
+    assert.equal(isAlternateBackendProvider("claude-headless"), true)
+    assert.equal(backendExecutionModeLabel("claude-headless"), "Interactive")
+    assert.equal(defaultCatalogBackendProvider(dualClaudeCatalog), "claude-p")
+  } finally {
+    setProviderRegistry(saved)
   }
 })

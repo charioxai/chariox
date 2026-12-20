@@ -55,6 +55,7 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .phone-model-trigger { max-width: 100%; min-width: 0; gap: var(--density-gap); height: var(--density-row); padding: 0 var(--density-pad-inline); border-radius: 999px; }
 .terminal-os .prompt-bar .phone-model-trigger-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .prompt-bar .phone-model-summary { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
+.terminal-os .prompt-model-mode { flex: 0 0 auto; padding: 0 var(--density-pad-block); border: var(--rule); border-radius: var(--tooltip-radius); background: var(--surface-selected); color: var(--ink); font-weight: 500; white-space: nowrap; }
 @media (max-width: 700px) {
 .terminal-os .prompt-bar { padding: 4px 8px max(8px, env(safe-area-inset-bottom)); }
 .terminal-os .prompt-bar .prompt-context-ring { display: none; }
@@ -69,5 +70,10 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-toolbar { flex-wrap: nowrap; }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 8px 7px 12px; border-radius: 16px; }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-plus { margin-left: -2px; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; align-items: center; align-content: center; column-gap: var(--density-gap); row-gap: 0; padding: 0 var(--density-pad-block); border-radius: var(--density-radius); text-align: left; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .provider-icon { grid-column: 1; grid-row: 1 / -1; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .phone-model-trigger-name { grid-column: 2; grid-row: 1; line-height: 1.15; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .prompt-model-mode { grid-column: 2; grid-row: 2; justify-self: start; line-height: 1.1; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .phone-model-summary { display: none; }
 }
 `

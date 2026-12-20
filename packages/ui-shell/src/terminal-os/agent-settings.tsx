@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's agent settings and their choosers, shared by the pane and Prompt bar; their menu rows load with the menus (agent-setting-rows.tsx).
 import { useEffect, useRef, useState } from "react"
-import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, AgentLeftRoom, createWorktreeValue, formatBackendProviderLabel, formatServiceTierLabel, isKernelAwayMessage, kernelEntrySupportsServiceTier, launchCatalogScopeKey, launchOf, modelDisplayName, normalizeBackendProviderId, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration } from "@chariox/terminal-domain"
+import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, AgentLeftRoom, createWorktreeValue, formatBackendProviderLabel, formatServiceTierLabel, isKernelAwayMessage, kernelEntrySupportsServiceTier, launchCatalogScopeKey, launchOf, modelDisplayName, modelIdForBackend, normalizeBackendProviderId, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, selectConfiguredModel, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration } from "@chariox/terminal-domain"
 import { ModelChooser, OptionChooser, SettingRefusalNotice, VariantChooser } from "./lazy-surfaces.js"
 import type { SettingRefusalEntry } from "./setting-refusal.js"
 import { pointerAim } from "./submenu-aim.js"
@@ -144,6 +144,20 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
       await navigator.prompts.updateProfile(agent, sameProvider ? { model: choice.model } : { provider: choice.provider, model: choice.model })
     } catch (error) { reportUiError("agent-settings.write", error) }
   }
+  const chooseExecutionMode = async (provider: BackendProviderId) => {
+    if (!config) return
+    setOpen(null)
+    if (normalizeBackendProviderId(provider) === normalizeBackendProviderId(config.provider)) return
+    const scoped = config.accountProfile
+      ? launch.accountCatalogs?.[launchCatalogScopeKey({ provider, account: config.accountProfile, workerKernelId: config.workerKernelId })]?.catalog ?? null
+      : null
+    const targetCatalog = scoped ?? baseCatalogOf(launch, config.workerKernelId)?.catalog ?? null
+    const matched = config.model ? selectConfiguredModel(targetCatalog, modelIdForBackend(config.model, config.provider), provider) : null
+    const nextModel = matched ? modelIdForBackend(matched.id, provider) : (!targetCatalog ? config.model : undefined)
+    try {
+      await navigator.prompts.updateProfile(agent, { provider, ...(nextModel ? { model: nextModel } : {}) })
+    } catch (error) { reportUiError("agent-settings.write", error) }
+  }
   const chooseServiceTier = async (tierId: string) => {
     if (!config) return
     setOpen(null)
@@ -174,7 +188,7 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
     if (field === "effort") return navigator.prompts.appliesAfterTurn(agent, "effort") || navigator.prompts.appliesAfterTurn(agent, "serviceTier")
     return navigator.prompts.appliesAfterTurn(agent, field === "account" ? "accountProfile" : field === "permissions" ? "permission" : field)
   }
-  return { config, launch, supportsServiceTier, readFailed, label, afterTurn, open, choices, choose, chooseField, chooseModel, chooseServiceTier, warm, cancelClose,
+  return { config, launch, supportsServiceTier, readFailed, label, afterTurn, open, choices, choose, chooseField, chooseModel, chooseExecutionMode, chooseServiceTier, warm, cancelClose,
     close: () => { cancelClose(); setOpen(null) },
     // The prototype's hover and click both open a row's choices; a second one on the open row leaves them open.
     show: (field: AgentMenuField, anchor: HTMLElement, focus: boolean, unifiedModel = false) => {
@@ -207,7 +221,7 @@ export function AgentChoices({ settings, hover = false }: { readonly settings: A
   const owner = open.anchor.closest(submenuParents)
   const pointer = hover ? { onPointerEnter: settings.cancelClose, onPointerLeave: (to: EventTarget | null) => settings.leave(to, owner) } : {}
   if (open.field === "model" && open.unifiedModel) {
-    return <ModelChooser {...pointer} takeFocus={open.focus} anchor={open.anchor} label="Choose model" launch={settings.launch} selectedProvider={settings.config.provider} selectedAccount={settings.config.accountProfile} selectedModel={settings.config.model} workerKernelId={settings.config.workerKernelId} onClose={settings.close} onChoose={choice => { void settings.chooseModel(choice) }} />
+    return <ModelChooser {...pointer} takeFocus={open.focus} anchor={open.anchor} label="Choose model" launch={settings.launch} selectedProvider={settings.config.provider} selectedAccount={settings.config.accountProfile} selectedModel={settings.config.model} workerKernelId={settings.config.workerKernelId} onClose={settings.close} onChoose={choice => { void settings.chooseModel(choice) }} onChooseExecutionMode={provider => { void settings.chooseExecutionMode(provider) }} />
   }
   if (open.field === "effort") {
     return <VariantChooser {...pointer} takeFocus={open.focus} anchor={open.anchor} label="Choose variant" launch={settings.launch} provider={settings.config.provider} accountProfile={settings.config.accountProfile} model={settings.config.model} workerKernelId={settings.config.workerKernelId} variants={settings.choices} selectedVariant={settings.config.effort} selectedServiceTier={settings.config.serviceTier ?? ""} supportsServiceTier={settings.supportsServiceTier} onClose={settings.close} onChooseVariant={value => { void settings.choose(value) }} onChooseServiceTier={tierId => { void settings.chooseServiceTier(tierId) }} />
