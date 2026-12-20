@@ -5,6 +5,7 @@ import test from "node:test"
 import { act, useRef } from "react"
 import { createRoot } from "react-dom/client"
 import type { ClientStorage } from "@chariox/terminal-domain"
+import { phoneKeyboardStyles } from "./phone-keyboard/keyboard-styles.js"
 import PhoneKeyboardHost from "./phone-keyboard/keyboard-view.js"
 import { useComposerSize } from "./use-composer-size.js"
 import { usePhonePrompt } from "./use-phone-prompt.js"
@@ -160,4 +161,11 @@ test("windowPreview.close skips live replaceChildren once surface is already det
   assert.equal(replaceCalls, 0)
 
   source.remove()
+})
+
+test("in-app keyboard stylesheet never combines height: auto with contain: strict", () => {
+  const kbdRule = phoneKeyboardStyles.match(/\.phone-inapp-kbd,\s*\.phone-inapp-kbd:popover-open\s*\{[^}]*\}/)
+  assert.ok(kbdRule, "expected .phone-inapp-kbd rule")
+  assert.match(kbdRule[0], /contain:\s*layout paint style;/)
+  assert.doesNotMatch(kbdRule[0], /contain:\s*strict;/)
 })

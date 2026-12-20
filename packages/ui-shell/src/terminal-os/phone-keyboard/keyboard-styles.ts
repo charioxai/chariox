@@ -57,7 +57,7 @@ dialog.ds-modal:has(> .phone-inapp-kbd:popover-open) > .ds-modal-inner[data-phon
   user-select: none;
   -webkit-user-select: none;
   touch-action: none;
-  contain: strict;
+  contain: layout paint style;
   will-change: transform, opacity;
   transform: translate3d(0, 0, 0);
 }
