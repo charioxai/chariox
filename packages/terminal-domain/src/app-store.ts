@@ -56,6 +56,9 @@ export interface StoreInstallOperation {
   readonly generation: string | null
   readonly interactionId: string | null
   readonly failure: string | null
+  readonly progress?: number | null
+  readonly receivedBytes?: number | null
+  readonly totalBytes?: number | null
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v)
@@ -213,6 +216,10 @@ export async function installStoreApp(
   if (!op) {
     throw new Error("Could not start App installation")
   }
+  const optNum = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null)
+  const receivedBytes = optNum(op.downloaded_bytes ?? op.received_bytes ?? op.downloadedBytes ?? op.receivedBytes)
+  const totalBytes = optNum(op.total_bytes ?? op.package_bytes ?? op.totalBytes ?? op.packageBytes)
+  const progress = optNum(op.progress)
   return {
     requestId: str(op.request_id) || options.requestId,
     phase: str(op.phase) || "preparing",
@@ -220,5 +227,8 @@ export async function installStoreApp(
     generation: optStr(op.generation),
     interactionId: optStr(op.interaction_id),
     failure: optStr(op.failure),
+    ...(progress !== null ? { progress } : {}),
+    ...(receivedBytes !== null ? { receivedBytes } : {}),
+    ...(totalBytes !== null ? { totalBytes } : {}),
   }
 }

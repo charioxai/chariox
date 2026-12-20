@@ -12,6 +12,41 @@ import { ensureStoreStyles } from "./store-styles.js"
 
 type FilterTab = "all" | "installed"
 
+const RING_RADIUS = 13
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
+const INDETERMINATE_OFFSET = RING_CIRCUMFERENCE * 0.72
+
+function StoreInstallRing({ busy }: { readonly busy: StoreInstallTracker }) {
+  const determinate = busy.progress !== null
+  const clamped = determinate ? Math.max(0, Math.min(1, busy.progress!)) : null
+  const dashOffset = clamped !== null ? RING_CIRCUMFERENCE * (1 - clamped) : INDETERMINATE_OFFSET
+  return (
+    <span
+      className="store-install-progress"
+      role="progressbar"
+      aria-label={busy.label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      {...(clamped !== null ? { "aria-valuenow": Math.round(clamped * 100) } : {})}
+      data-store-install-progress={determinate ? "determinate" : "indeterminate"}
+      data-store-progress-value={clamped !== null ? clamped.toFixed(3) : undefined}
+      onClick={event => event.stopPropagation()}
+    >
+      <svg className="store-progress-ring" viewBox="0 0 36 36" aria-hidden="true" data-indeterminate={determinate ? undefined : "true"}>
+        <circle className="store-progress-track" cx="18" cy="18" r={RING_RADIUS} />
+        <circle
+          className="store-progress-fill"
+          cx="18"
+          cy="18"
+          r={RING_RADIUS}
+          strokeDasharray={RING_CIRCUMFERENCE}
+          strokeDashoffset={dashOffset}
+        />
+      </svg>
+    </span>
+  )
+}
+
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return ""
   if (bytes < 1024) return `${bytes} B`
@@ -185,6 +220,8 @@ export function StoreWindow({
                     >
                       Open
                     </button>
+                  ) : activeBusyFor(detail.appId) ? (
+                    <StoreInstallRing busy={activeBusyFor(detail.appId)!} />
                   ) : detail.status === "update_available" ? (
                     <button
                       type="button"
@@ -193,7 +230,7 @@ export function StoreWindow({
                       disabled={Boolean(installing)}
                       onClick={() => void startInstall(detail)}
                     >
-                      {activeBusyFor(detail.appId)?.label ?? `Update on ${targetKernel.name}`}
+                      {`Update on ${targetKernel.name}`}
                     </button>
                   ) : (
                     <button
@@ -203,17 +240,11 @@ export function StoreWindow({
                       disabled={Boolean(installing)}
                       onClick={() => void startInstall(detail)}
                     >
-                      {activeBusyFor(detail.appId)?.label ?? `Install on ${targetKernel.name}`}
+                      {`Install on ${targetKernel.name}`}
                     </button>
                   )}
                 </div>
               </div>
-
-              {activeBusyFor(detail.appId) ? (
-                <div className="store-progress-banner" role="status" data-store-progress>
-                  {activeBusyFor(detail.appId)!.label}
-                </div>
-              ) : null}
 
               {actionError && actionError.appId === detail.appId ? (
                 <small className="store-action-error" role="alert" data-store-action-error>{actionError.message}</small>
@@ -242,12 +273,6 @@ export function StoreWindow({
               <button type="button" className="store-filter-chip" aria-pressed={filter === "all"} data-store-filter="all" onClick={() => setFilter("all")}>All</button>
               <button type="button" className="store-filter-chip" aria-pressed={filter === "installed"} data-store-filter="installed" onClick={() => setFilter("installed")}>Installed</button>
             </div>
-
-            {installing ? (
-              <div className="store-progress-banner" role="status" data-store-progress>
-                {installing.label}
-              </div>
-            ) : null}
 
             {error && apps.length === 0 && !notConfigured ? (
               <div className="store-empty">
@@ -317,6 +342,8 @@ export function StoreWindow({
                           >
                             Open
                           </button>
+                        ) : busy ? (
+                          <StoreInstallRing busy={busy} />
                         ) : app.status === "update_available" ? (
                           <button
                             type="button"
@@ -328,7 +355,7 @@ export function StoreWindow({
                               void startInstall(app)
                             }}
                           >
-                            {busy ? "Updating…" : "Update"}
+                            Update
                           </button>
                         ) : (
                           <button
@@ -341,7 +368,7 @@ export function StoreWindow({
                               void startInstall(app)
                             }}
                           >
-                            {busy ? "Installing…" : "Get"}
+                            Get
                           </button>
                         )}
                       </div>

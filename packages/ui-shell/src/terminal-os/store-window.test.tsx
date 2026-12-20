@@ -773,17 +773,308 @@ test("Store install clears waiting banner and restores Get cleanly when approval
   await settle()
 
   const getBtn = "[data-store-card='com.chariox.github'] [data-store-card-action='install']"
+  const ringSel = "[data-store-card='com.chariox.github'] [data-store-install-progress]"
   assert.equal(shell.doc.querySelector(getBtn)?.textContent?.trim(), "Get")
 
   await shell.click(getBtn)
   await settle()
-  assert.match(shell.doc.querySelector("[data-store-progress]")?.textContent ?? "", /Waiting for your approval/)
+  assert.ok(!shell.doc.querySelector("[data-store-progress]"), "top progress banner must not render")
+  assert.ok(!shell.doc.querySelector(".store-progress-banner"), "top progress banner class must not render")
+  assert.ok(!shell.doc.querySelector(getBtn), "Get button is replaced by circular progress ring while installing")
+  const ring = shell.doc.querySelector(ringSel)
+  assert.ok(ring !== null, "circular progress ring replaces Get button")
+  assert.equal(ring.textContent?.trim(), "", "progress ring shows no number text")
+  assert.equal(ring.getAttribute("data-store-install-progress"), "determinate")
+  assert.equal(ring.getAttribute("aria-label"), "Waiting for your approval…")
 
-  // Wait for poll #2 ("cancelled") to clear the waiting banner and restore "Get" cleanly.
-  for (let i = 0; i < 80 && shell.doc.querySelector("[data-store-progress]"); i++) await settle()
-  assert.ok(!shell.doc.querySelector("[data-store-progress]"), "waiting banner clears once cancelled")
+  // Wait for poll #2 ("cancelled") to clear the progress ring and restore "Get" cleanly.
+  for (let i = 0; i < 80 && shell.doc.querySelector(ringSel); i++) await settle()
+  assert.ok(!shell.doc.querySelector(ringSel), "progress ring clears once cancelled")
   assert.equal(shell.doc.querySelector(getBtn)?.textContent?.trim(), "Get", "button returns to Get after cancel")
   assert.ok(!shell.doc.querySelector("[data-store-action-error]"), "owner cancellation does not show a red error alert")
+})
+
+test("Row 1419: Store install replaces Install button with real-progress circular ring (no number, no top banner) and renders cleanly at 360x780 and 1280x800", async t => {
+  const { readStoreInstallProgress } = await import("./data/use-app-store.js")
+  // Pure unit checks for real progress extraction (bytes, explicit progress, lifecycle phases, unknown -> indeterminate).
+  assert.equal(readStoreInstallProgress(null), null)
+  assert.equal(readStoreInstallProgress({ phase: "unknown" }), null)
+  assert.equal(readStoreInstallProgress({ downloaded_bytes: 250_000, total_bytes: 1_000_000, phase: "preparing" }), 0.25)
+  assert.equal(readStoreInstallProgress({ received_bytes: 750_000, package_bytes: 1_000_000, phase: "preparing" }), 0.75)
+  assert.equal(readStoreInstallProgress({ progress: 1.5 }), 1)
+  assert.equal(readStoreInstallProgress({ phase: "preparing" }), 0.25)
+  assert.equal(readStoreInstallProgress({ phase: "awaiting_approval" }), 0.45)
+  assert.equal(readStoreInstallProgress({ phase: "queued" }), 0.65)
+  assert.equal(readStoreInstallProgress({ phase: "starting" }), 0.85)
+  assert.equal(readStoreInstallProgress({ phase: "committed" }), 1)
+
+  const shell = await mount(t)
+  const original = shell.kernel.send.bind(shell.kernel)
+  let appStatus: "not_installed" | "installed" = "not_installed"
+  let resolveInstallStart: ((value: unknown) => void) | null = null
+  let pollStep = 0
+  const pollSteps: Array<Record<string, unknown>> = [
+    { phase: "preparing", downloaded_bytes: 250_000, total_bytes: 1_000_000 },
+    { phase: "preparing", downloaded_bytes: 750_000, total_bytes: 1_000_000 },
+    { phase: "starting" },
+    { phase: "committed", installation_id: "inst-mail-1" },
+  ]
+
+  shell.kernel.send = async <T,>(request: Record<string, unknown>) => {
+    if ("Store" in request) {
+      const action = (request.Store as { action?: string }).action
+      if (action === "list") {
+        return {
+          Store: {
+            result: {
+              kind: "listed",
+              store_url: "https://store.chariox.com",
+              generated_at_ms: 1_800_000_000_000,
+              expires_at_ms: 1_802_592_000_000,
+              publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+              apps: [
+                {
+                  app_id: "com.chariox.mail",
+                  display_name: "Mail",
+                  summary: "Read and triage email.",
+                  category: "Communication",
+                  version: "2.1.0",
+                  publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+                  runtime_engine: "node",
+                  icon_data_url: svg("#2563eb"),
+                  status: appStatus,
+                  ...(appStatus === "installed" ? { installation_id: "inst-mail-1", installed_version: "2.1.0", generation: "1" } : {}),
+                },
+                {
+                  app_id: "com.chariox.todo",
+                  display_name: "Todo",
+                  summary: "Tasks and checklists.",
+                  category: "Productivity",
+                  version: "1.0.0",
+                  publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+                  runtime_engine: "node",
+                  icon_data_url: svg("#111"),
+                  status: "not_installed",
+                },
+              ],
+            },
+          },
+        } as T
+      }
+      if (action === "get") {
+        return {
+          Store: {
+            result: {
+              kind: "app",
+              store_url: "https://store.chariox.com",
+              app: {
+                app_id: "com.chariox.mail",
+                display_name: "Mail",
+                summary: "Read and triage email.",
+                description: "Read and compose email with your assistant.",
+                category: "Communication",
+                version: "2.1.0",
+                publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+                min_kernel_protocol: 1040,
+                required_features: ["node-v8"],
+                runtime_engine: "node",
+                package_bytes: 1_000_000,
+                icon_data_url: svg("#2563eb"),
+                access_summary: ["Isolated App data"],
+                status: appStatus,
+                ...(appStatus === "installed" ? { installation_id: "inst-mail-1", installed_version: "2.1.0", generation: "1" } : {}),
+              },
+            },
+          },
+        } as T
+      }
+      if (action === "install") {
+        const reqId = (request.Store as { request_id: string }).request_id
+        return await new Promise<T>(resolve => {
+          resolveInstallStart = () => resolve({
+            Store: {
+              result: {
+                kind: "install_started",
+                operation: {
+                  request_id: reqId,
+                  phase: "preparing",
+                  downloaded_bytes: 100_000,
+                  total_bytes: 1_000_000,
+                  installation_id: null,
+                  generation: null,
+                  package_digest: "sha256:00",
+                  interaction_id: null,
+                  failure: null,
+                },
+              },
+            },
+          } as T)
+        })
+      }
+    }
+    if ("GetAppInstallOperation" in request) {
+      const reqId = (request.GetAppInstallOperation as { request_id: string }).request_id
+      const step = pollSteps[Math.min(pollStep, pollSteps.length - 1)]!
+      pollStep += 1
+      if (step.phase === "committed") appStatus = "installed"
+      return {
+        AppInstallOperationStatus: {
+          operation: {
+            request_id: reqId,
+            installation_id: null,
+            generation: null,
+            package_digest: "sha256:00",
+            interaction_id: null,
+            failure: null,
+            ...step,
+          },
+        },
+      } as T
+    }
+    return original<T>(request)
+  }
+
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await settle()
+  await shell.click("[data-desktop-builtin='store']")
+  await settle()
+  await settle()
+
+  const cardRingSel = "[data-store-card='com.chariox.mail'] [data-store-install-progress]"
+  const cardFillSel = "[data-store-card='com.chariox.mail'] .store-progress-fill"
+
+  // 1) Click Get -> while install RPC is in flight (no real progress yet), button morphs to indeterminate spinning ring, zero top banner, zero "Downloading package".
+  await shell.click("[data-store-card='com.chariox.mail'] [data-store-card-action='install']")
+  await settle()
+  assert.ok(!shell.doc.querySelector("[data-store-card='com.chariox.mail'] [data-store-card-action='install']"), "Get button replaced while installing")
+  assert.ok(!shell.doc.querySelector("[data-store-progress]"), "no top progress banner")
+  assert.ok(!shell.doc.querySelector(".store-progress-banner"), "no top progress banner class")
+  assert.ok(!shell.doc.querySelector("[data-store-window]")!.textContent!.includes("Downloading package"), "no 'Downloading package' copy")
+  const indetRing = shell.doc.querySelector(cardRingSel)!
+  assert.ok(indetRing, "indeterminate progress ring rendered")
+  assert.equal(indetRing.getAttribute("data-store-install-progress"), "indeterminate")
+  assert.equal(indetRing.textContent?.trim(), "", "no percentage or number text inside ring")
+  assert.equal(shell.doc.querySelector<HTMLButtonElement>("[data-store-card='com.chariox.todo'] [data-store-card-action='install']")?.disabled, true, "other app install button stays disabled while installing")
+
+  // 2) Resolve install_started (10% real bytes) -> ring switches to determinate fill.
+  await act(async () => { resolveInstallStart?.(undefined) })
+  await settle()
+  assert.equal(shell.doc.querySelector(cardRingSel)?.getAttribute("data-store-install-progress"), "determinate")
+  assert.equal(shell.doc.querySelector(cardRingSel)?.getAttribute("data-store-progress-value"), "0.100")
+  const offset10 = Number(shell.doc.querySelector(cardFillSel)?.getAttribute("stroke-dashoffset"))
+  const markup10 = shell.doc.querySelector("[data-store-window]")!.outerHTML
+
+  // Wait for 25% real bytes poll
+  for (let i = 0; i < 60 && shell.doc.querySelector(cardRingSel)?.getAttribute("data-store-progress-value") === "0.100"; i++) await settle()
+  assert.equal(shell.doc.querySelector(cardRingSel)?.getAttribute("data-store-progress-value"), "0.250")
+  const offset25 = Number(shell.doc.querySelector(cardFillSel)?.getAttribute("stroke-dashoffset"))
+  assert.ok(offset25 < offset10, `25% offset (${offset25}) must be smaller than 10% offset (${offset10})`)
+
+  // Wait for 75% real bytes poll and capture detail view markup too (also no top banner, ring replaces Install button)
+  for (let i = 0; i < 60 && shell.doc.querySelector(cardRingSel)?.getAttribute("data-store-progress-value") === "0.250"; i++) await settle()
+  assert.equal(shell.doc.querySelector(cardRingSel)?.getAttribute("data-store-progress-value"), "0.750")
+  const offset75 = Number(shell.doc.querySelector(cardFillSel)?.getAttribute("stroke-dashoffset"))
+  assert.ok(offset75 < offset25, `75% offset (${offset75}) must be smaller than 25% offset (${offset25})`)
+  assert.equal(shell.doc.querySelector(cardRingSel)?.textContent?.trim(), "", "determinate ring shows no number text")
+  const markup75 = shell.doc.querySelector("[data-store-window]")!.outerHTML
+
+  // Open Detail view mid-install -> detail view also replaces Install button with ring and shows no top banner.
+  await shell.click("[data-store-card='com.chariox.mail']")
+  await settle()
+  const detailRing = shell.doc.querySelector("[data-store-detail='com.chariox.mail'] [data-store-install-progress]")
+  assert.ok(detailRing !== null, "detail view renders circular progress ring in place of Install button")
+  assert.ok(!shell.doc.querySelector("[data-store-detail='com.chariox.mail'] [data-store-action='install']"), "detail Install button replaced while installing")
+  assert.ok(!shell.doc.querySelector("[data-store-progress]"), "detail view has no top progress banner")
+  assert.equal(detailRing.textContent?.trim(), "", "detail ring shows no number text")
+  const detailBusyMarkup = shell.doc.querySelector("[data-store-window]")!.outerHTML
+
+  // 3) Wait for committed -> ring clears and Open button renders cleanly.
+  for (let i = 0; i < 120 && !shell.doc.querySelector("[data-store-detail='com.chariox.mail'] [data-store-action='open']"); i++) await settle()
+  assert.ok(!shell.doc.querySelector("[data-store-install-progress]"), "progress ring clears on completion")
+  assert.equal(shell.doc.querySelector("[data-store-detail='com.chariox.mail'] [data-store-action='open']")?.textContent?.trim(), "Open")
+
+  // 4) Real Chromium rendering verification at 360x780 (phone compact) and 1280x800 (desktop) across opal-light & opal-dark.
+  const fs = await import("node:fs")
+  const chromePath = ["/opt/google/chrome/chrome", "/usr/bin/chromium", "/usr/bin/google-chrome"].find(p => fs.existsSync(p))
+  if (!chromePath) return
+  const { stylesheet } = await import("../styles.js")
+  const { terminalOsStyles } = await import("./styles.js")
+  const { materialStyles } = await import("./material-styles.js")
+  const { phoneShellStyles } = await import("./phone-shell-styles.js")
+  const { themeById, themeDeclarations, tokenDeclarations } = await import("@chariox/terminal-os-model")
+  const storeCss = shell.doc.getElementById("chariox-store-styles")?.textContent ?? ""
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+  t.after(async () => { await browser.close() })
+
+  const wrapHtml = (markup: string, look: "opal-light" | "opal-dark", compact: boolean) => {
+    const theme = themeById(look)!
+    const vars = themeDeclarations(theme).map(([k, v]) => `--${k}:${v};`).join("")
+    const adjusted = markup.replace(/data-compact="(?:true|false)"/, `data-compact="${compact ? "true" : "false"}"`)
+    return `<!doctype html><html data-theme="${look === "opal-dark" ? "dark" : "light"}"><head><meta charset="utf-8">
+      <style>${stylesheet}${terminalOsStyles}${materialStyles}${phoneShellStyles}${storeCss}
+      :root, .terminal-os { ${tokenDeclarations()}${vars} }
+      html, body, .terminal-os, .shell { margin: 0; width: 100%; height: 100%; overflow: hidden; }</style></head>
+      <body><div class="terminal-os" data-look="${look}"><div class="shell variant-a" ${compact ? 'data-phone-window="true"' : ""}><div class="window-body" style="grid-area:desktop;height:100%;box-sizing:border-box;">${adjusted}</div></div></div></body></html>`
+  }
+
+  for (const vp of [{ width: 360, height: 780, compact: true }, { width: 1280, height: 800, compact: false }] as const) {
+    for (const look of ["opal-light", "opal-dark"] as const) {
+      const page = await browser.newPage({ viewport: { width: vp.width, height: vp.height }, deviceScaleFactor: 2 })
+      try {
+        await page.setContent(wrapHtml(markup10, look, vp.compact))
+        const m10 = await page.evaluate(() => {
+          const wrap = document.querySelector<HTMLElement>("[data-store-install-progress]")!
+          const svgEl = wrap.querySelector<SVGSVGElement>("svg")!
+          const fill = wrap.querySelector<SVGCircleElement>(".store-progress-fill")!
+          const wr = wrap.getBoundingClientRect()
+          const sr = svgEl.getBoundingClientRect()
+          return {
+            wrapW: Math.round(wr.width),
+            wrapH: Math.round(wr.height),
+            svgW: Math.round(sr.width),
+            svgH: Math.round(sr.height),
+            text: wrap.textContent?.trim() ?? "",
+            bannerCount: document.querySelectorAll(".store-progress-banner, [data-store-progress]").length,
+            hasDownloadingText: (document.body.textContent ?? "").includes("Downloading package"),
+            stroke: getComputedStyle(fill).stroke,
+            offset: parseFloat(getComputedStyle(fill).strokeDashoffset),
+            overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+          }
+        })
+        await page.setContent(wrapHtml(markup75, look, vp.compact))
+        const m75 = await page.evaluate(() => {
+          const fill = document.querySelector<SVGCircleElement>(".store-progress-fill")!
+          return { offset: parseFloat(getComputedStyle(fill).strokeDashoffset) }
+        })
+        await page.setContent(wrapHtml(detailBusyMarkup, look, vp.compact))
+        const mDetail = await page.evaluate(() => ({
+          hasRing: document.querySelector("[data-store-detail] [data-store-install-progress]") !== null,
+          bannerCount: document.querySelectorAll(".store-progress-banner, [data-store-progress]").length,
+          text: document.querySelector("[data-store-detail] [data-store-install-progress]")?.textContent?.trim() ?? "missing",
+          overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+        }))
+
+        const expectedWrap = vp.compact ? 44 : 36
+        assert.equal(m10.wrapW, expectedWrap, `${vp.width}x${vp.height} ${look}: ring slot width`)
+        assert.equal(m10.wrapH, expectedWrap, `${vp.width}x${vp.height} ${look}: ring slot height`)
+        assert.equal(m10.svgW, 28, `${vp.width}x${vp.height} ${look}: circular svg width`)
+        assert.equal(m10.svgH, 28, `${vp.width}x${vp.height} ${look}: circular svg height`)
+        assert.equal(m10.text, "", `${vp.width}x${vp.height} ${look}: no number inside ring`)
+        assert.equal(m10.bannerCount, 0, `${vp.width}x${vp.height} ${look}: no top banner`)
+        assert.equal(m10.hasDownloadingText, false, `${vp.width}x${vp.height} ${look}: no 'Downloading package' text`)
+        assert.notEqual(m10.stroke, "none", `${vp.width}x${vp.height} ${look}: accent stroke applied`)
+        assert.ok(m75.offset < m10.offset, `${vp.width}x${vp.height} ${look}: 75% stroke-dashoffset (${m75.offset}) < 10% (${m10.offset})`)
+        assert.equal(m10.overflowX, false, `${vp.width}x${vp.height} ${look}: no horizontal overflow`)
+        assert.equal(mDetail.hasRing, true, `${vp.width}x${vp.height} ${look}: detail view shows circular progress ring`)
+        assert.equal(mDetail.bannerCount, 0, `${vp.width}x${vp.height} ${look}: detail view has no top banner`)
+        assert.equal(mDetail.text, "", `${vp.width}x${vp.height} ${look}: detail ring has no number`)
+        assert.equal(mDetail.overflowX, false, `${vp.width}x${vp.height} ${look}: detail view has no horizontal overflow`)
+      } finally {
+        await page.close()
+      }
+    }
+  }
 })
 
 test("Row 1464: Store listing surfaces untrusted publisher pin cleanly instead of claiming the Store is unreachable", async t => {
