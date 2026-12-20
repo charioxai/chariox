@@ -1681,13 +1681,14 @@ export class BrowserMirror2Renderer {
     return target === this.doc ? null : this.ids.get(target)
   }
   private targetScrollPending(target: Node): boolean {
-    if (this.scrollTargets.has(target)) return true
+    if (this.scrollTargets.has(target) || this.wheel.active(target)) return true
     const key = this.scrollTargetKey(target)
     if (key === undefined) return false
     return [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId && q.action.kind === 'scroll_to' && q.action.node_id === key)
       || this.queue.some(q => q.action.kind === 'scroll_to' && q.action.node_id === key && q.epoch.document_id === this.documentId)
   }
   private targetScrollRemainingMs(target: Node, now = performance.now()): number {
+    if (this.wheel.active(target)) return 500
     const localAt = this.localScrollByTarget.get(target) ?? (target === this.doc ? this.localRootScrollAt : -Infinity)
     let remaining = localAt + 500 - now
     if (this.kernelOwnsByTarget.get(target) === false) {

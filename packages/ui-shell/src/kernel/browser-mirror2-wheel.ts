@@ -200,6 +200,15 @@ export class Mirror2Wheel {
     for (const glide of this.glides.values()) if (glide.el.ownerDocument === doc && root(glide.el)) return [glide.x + glide.rx, glide.y + glide.ry]
     return null
   }
+  // True while a wheel glide for `target` (document or overflow element) still has remaining travel.
+  active(target: Node): boolean {
+    for (const glide of this.glides.values()) {
+      if (!glide.el.isConnected) continue
+      const owner: Node = root(glide.el) ? glide.el.ownerDocument : glide.el
+      if (owner === target) return true
+    }
+    return false
+  }
   // Ends every glide at its target and names the scrollers it moved: a wheel step the kernel's page takes must find them where
   // the steps before it would have left them.
   settle(): Element[] {
