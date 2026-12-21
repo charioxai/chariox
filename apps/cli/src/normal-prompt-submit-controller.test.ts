@@ -410,6 +410,7 @@ function createHarness(options: {
   inlineLocalFiles?: boolean
   focusedAgentId?: string | null
   session?: RuntimeSession
+  getSessionId?: () => string
   hasAgent?: (agentId: string) => boolean
   submitPrompt?: NormalPromptSubmitControllerDeps["submitPrompt"]
   formatError?: NormalPromptSubmitControllerDeps["formatError"]
@@ -456,7 +457,7 @@ function createHarness(options: {
     setProviderActivityLabel: () => {},
     setActiveStatusLabel: () => {},
     getAttachment: () => options.attachment === undefined ? { id: "attachment-1", session_id: "session-1" } : options.attachment,
-    getSessionId: () => "session-1",
+    getSessionId: options.getSessionId ?? (() => "session-1"),
     clearPromptText: () => {
       clearPromptCount += 1
     },
@@ -807,4 +808,48 @@ test("Continue consumes the command before waiting so the next draft survives", 
   release()
   await pending
   assert.equal(harness.submissions().length, 1)
+})
+
+test("normal prompt submit skips applying stale session state or restoring draft after Room switch", async () => {
+  let sessionId = "session-1"
+  let markOkEntered!: () => void
+  const okEntered = new Promise<void>((resolve) => { markOkEntered = resolve })
+  let releaseOk!: () => void
+  const okGate = new Promise<void>((resolve) => { releaseOk = resolve })
+  const okHarness = createHarness({
+    getSessionId: () => sessionId,
+    submitPrompt: async () => {
+      markOkEntered()
+      await okGate
+      return promptSubmissionResult("session-1", "agent-1", "PromptSubmitted")
+    },
+  })
+  const okPending = okHarness.controller.submit("hello")
+  await okEntered
+  sessionId = "session-2"
+  releaseOk()
+  await okPending
+  assert.equal(okHarness.appliedSessions().length, 0)
+  assert.equal(okHarness.appendedPrompts().length, 0)
+  assert.equal(okHarness.recordedHistory().length, 0)
+
+  sessionId = "session-1"
+  let markErrEntered!: () => void
+  const errEntered = new Promise<void>((resolve) => { markErrEntered = resolve })
+  let rejectErr!: (error: Error) => void
+  const errGate = new Promise<never>((_, reject) => { rejectErr = reject })
+  const errHarness = createHarness({
+    getSessionId: () => sessionId,
+    submitPrompt: () => {
+      markErrEntered()
+      return errGate
+    },
+  })
+  const errPending = errHarness.controller.submit("boom")
+  await errEntered
+  sessionId = "session-2"
+  rejectErr(new Error("stale error"))
+  await errPending
+  assert.equal(errHarness.restoredSnapshots().length, 0)
+  assert.equal(errHarness.footerMessages().length, 0)
 })
