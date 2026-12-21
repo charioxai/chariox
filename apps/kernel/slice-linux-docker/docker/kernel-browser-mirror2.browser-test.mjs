@@ -4359,3 +4359,43 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: SVG stack :target pinning handles dotted/colon fragment IDs and preserves ::target-text, :target-within, url(), strings, and comments', () => {
+  const stack = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><style>/* :target comment */
+svg > [id] { display: none; }
+svg > [id]:target { display: inline; }
+::target-text { fill: red; }
+g:target-within { opacity: 0.5; }
+.lbl::after { content: ":target"; }
+#dot { fill: url(#paint:target); }</style><defs><linearGradient id="paint:target"><stop offset="0" stop-color="#00aa00"/></linearGradient></defs><rect id="icon.home" width="24" height="24" fill="url(#paint:target)"/><circle id="ui:dot" cx="12" cy="12" r="10" fill="url(#paint:target)"/></svg>`;
+  return mirrored(
+    `<img id="a" src="/stack.svg#icon.home" width="24" height="24"><img id="b" src="/stack.svg#ui:dot" width="24" height="24">`,
+    async ({ next }) => {
+      const resources = new Map();
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && resources.size < 2) {
+        const packet = await next(500);
+        for (const r of packet.resources ?? []) {
+          if (r.mime_type === 'image/svg+xml' && r.data_base64) {
+            const text = Buffer.from(r.data_base64, 'base64').toString('utf8');
+            if (text.includes('icon.home') && text.includes('ui:dot')) resources.set(r.key, text);
+          }
+        }
+      }
+      assert.equal(resources.size, 2, 'both fragmented SVG stack variants must materialize');
+      const bodies = [...resources.values()];
+      const home = bodies.find(s => s.includes('svg > [id][id="icon.home"]'));
+      const dot = bodies.find(s => s.includes('svg > [id][id="ui:dot"]'));
+      assert.ok(home, 'dotted fragment #icon.home must pin :target to [id="icon.home"]');
+      assert.ok(dot, 'colon fragment #ui:dot must pin :target to [id="ui:dot"]');
+      for (const svg of [home, dot]) {
+        assert.ok(svg.includes('/* :target comment */'), 'CSS comment must stay untouched');
+        assert.ok(svg.includes('::target-text { fill: red; }'), '::target-text pseudo-element must stay untouched');
+        assert.ok(svg.includes('g:target-within { opacity: 0.5; }'), ':target-within must stay untouched');
+        assert.ok(svg.includes('content: ":target";'), 'quoted string must stay untouched');
+        assert.ok(svg.includes('fill: url(#paint:target);'), 'url(#paint:target) must stay untouched');
+      }
+    },
+    { '/stack.svg': { type: 'image/svg+xml', body: stack } },
+  );
+});

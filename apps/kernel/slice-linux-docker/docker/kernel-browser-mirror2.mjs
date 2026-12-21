@@ -172,13 +172,61 @@ export function transcodableImageType(bytes) {
   return null;
 }
 
+const isCssIdentChar = ch => !!ch && (/[a-zA-Z0-9_-]/.test(ch) || ch.charCodeAt(0) >= 0x80 || ch === '\\');
+
+function replaceTargetPseudo(css, pinned) {
+  let out = '', last = 0, i = 0;
+  while (i < css.length) {
+    const c = css[i];
+    if (c === '/' && css[i + 1] === '*') {
+      const end = css.indexOf('*/', i + 2);
+      i = end < 0 ? css.length : end + 2;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      i++;
+      while (i < css.length) {
+        if (css[i] === '\\') { i += 2; continue; }
+        if (css[i] === c) { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    if (c === '\\') { i += 2; continue; }
+    if ((c === 'u' || c === 'U') && !isCssIdentChar(css[i - 1]) && css.slice(i, i + 4).toLowerCase() === 'url(') {
+      let j = i + 4;
+      while (j < css.length && /\s/.test(css[j])) j++;
+      if (css[j] !== '"' && css[j] !== "'") {
+        while (j < css.length && css[j] !== ')') {
+          if (css[j] === '\\') { j += 2; continue; }
+          j++;
+        }
+        i = j < css.length ? j + 1 : css.length;
+        continue;
+      }
+    }
+    if (c === ':' && css[i - 1] !== ':' && css.slice(i, i + 7).toLowerCase() === ':target') {
+      const next = css[i + 7];
+      if (!isCssIdentChar(next) && next !== '(') {
+        out += css.slice(last, i) + pinned;
+        i += 7;
+        last = i;
+        continue;
+      }
+    }
+    i++;
+  }
+  return last ? out + css.slice(last) : css;
+}
+
 // W0-T1 (tldraw): an 'SVG stack' shows only the element its URL's fragment names (`svg>[id]{display:none}
 // svg>[id]:target{display:inline}`). The viewer gets the bytes as a blob: URL without that fragment, so the resource
 // for `stack.svg#name` travels with its `:target` rules pinned to that element. Other SVGs, and fragments a selector
 // cannot name plainly, keep their bytes.
 export function svgTargetPinned(text, fragment) {
-  if (!/^[\w-]{1,256}$/.test(fragment) || !/:target\b/i.test(text)) return text;
-  return text.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (_, open, css, close) => `${open}${css.replace(/:target\b/gi, `[id="${fragment}"]`)}${close}`);
+  if (!/^[\w.:-]{1,256}$/.test(fragment) || !/:target/i.test(text)) return text;
+  const pinned = `[id="${fragment}"]`;
+  return text.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (_, open, css, close) => `${open}${replaceTargetPseudo(css, pinned)}${close}`);
 }
 
 // Leading @import rules of a sheet's source (only @charset/@layer statements may
