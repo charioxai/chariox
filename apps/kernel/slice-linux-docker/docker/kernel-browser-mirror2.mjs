@@ -70,12 +70,13 @@ async function pageWheelTargets(world) {
   const send = (method, params) => world.connection.send(method, params, world.sessionId, { timeoutMs: world.patience?.() });
   const objectGroup = 'chariox-mirror-wheel';
   try {
-    const [global, doc] = await Promise.all(['globalThis', 'document'].map(expression => send('Runtime.evaluate', { expression, objectGroup, silent: true })));
-    const [globalList, docList] = await Promise.all([
-      send('DOMDebugger.getEventListeners', { objectId: global.result.objectId }),
-      send('DOMDebugger.getEventListeners', { objectId: doc.result.objectId, depth: -1 }),
-    ]);
+    // Check globalThis first so pages with window-level wheel listeners (e.g. Lenis/smooth-scroll
+    // on dropbox.com) short-circuit before running the expensive depth:-1 full-DOM walk.
+    const global = await send('Runtime.evaluate', { expression: 'globalThis', objectGroup, silent: true });
+    const globalList = await send('DOMDebugger.getEventListeners', { objectId: global.result.objectId });
     if (globalList.listeners.some(isActiveWheelListener)) return { page: true, nodes: new Set() };
+    const doc = await send('Runtime.evaluate', { expression: 'document', objectGroup, silent: true });
+    const docList = await send('DOMDebugger.getEventListeners', { objectId: doc.result.objectId, depth: -1 });
     let page = false;
     const backendIds = [];
     const seen = new Set();
@@ -477,7 +478,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, ownScrolls: new Map(), reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, ownScrolls: new Map(), reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -775,7 +776,7 @@ export class Mirror2 {
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
     if (stream.document_id !== tab.document_id) {
       if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
-      stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.loadedCount = -1; stream.inputAt = 0;
+      stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
       stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
@@ -1108,9 +1109,17 @@ export class Mirror2 {
   // The viewer's own scroll position coming back is not news to that viewer.
   // Y3-C1a: whether the page takes the wheel is asked on a snapshot, after the page's script changed its DOM (a library sets
   // itself up) at most once a second, and otherwise every WHEEL_RECHECK_MS (a listener added or removed by a timer).
+  // Defer DOMDebugger.getEventListeners refreshes while the viewer is actively interacting or
+  // scrolling: Chromium walks listeners on the renderer main thread, which stalls scroll rAF loops.
+  wheelRefreshDeferred(stream) {
+    const now = Date.now();
+    return this.recentInput(stream)
+      || now - (stream.movedAt ?? 0) < QUIET_MS
+      || now - (stream.scrollInputAt ?? 0) < QUIET_MS;
+  }
   async askWheel(stream, world, reset) {
     const since = Date.now() - (stream.wheelAt ?? 0);
-    if (!reset && !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return false;
+    if (!reset && (this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS)) return false;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
     // A busy renderer that does not answer keeps the last answer (a snapshot: the viewer scrolls).
     const fallback = { page: !reset && stream.pageWheel === true, nodes: reset ? new Set() : (stream.wheelNodes ?? new Set()) };
@@ -1121,7 +1130,7 @@ export class Mirror2 {
   }
   // On delta packets, refresh pageWheelTargets off the critical echo path so DOMDebugger.getEventListeners never stalls clicks/keys.
   askWheelBackground(stream, world) {
-    if (stream.wheelPending) return;
+    if (stream.wheelPending || this.wheelRefreshDeferred(stream)) return;
     const since = Date.now() - (stream.wheelAt ?? 0);
     if (!(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
@@ -1764,6 +1773,7 @@ export class Mirror2 {
     // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
     // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
     if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) stream.inputAt = inputNow;
+    else if (action.kind === 'scroll' || action.kind === 'scroll_to') stream.scrollInputAt = inputNow;
     if (action.kind !== 'move' && action.kind !== 'leave') {
       if ((stream.tilesDirtyAt ?? 0) <= (stream.tilesInputAt ?? 0)) stream.tilesDirtyAt = inputNow;
       this.scheduleInputTileWake(stream);

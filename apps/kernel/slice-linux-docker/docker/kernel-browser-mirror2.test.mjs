@@ -4072,6 +4072,81 @@ test('row 1106: mirror2 detects subtree non-passive wheel listeners, emits chari
   }
 });
 
+test('row 1449: pageWheelTargets short-circuits before document depth:-1 walk when globalThis has active wheel listener, and defers mid-scroll/input polls', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  let globalListeners = [{ type: 'wheel', passive: false }];
+  let docEvals = 0;
+  let docDepthCalls = 0;
+  let globalCalls = 0;
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Runtime.evaluate') {
+        if (params.expression === 'globalThis') return { result: { objectId: 'obj-global' } };
+        if (params.expression === 'document') { docEvals++; return { result: { objectId: 'obj-doc' } }; }
+        return { result: { value: true } };
+      }
+      if (method === 'DOMDebugger.getEventListeners') {
+        if (params.objectId === 'obj-global') { globalCalls++; return { listeners: globalListeners }; }
+        if (params.depth === -1) docDepthCalls++;
+        return { listeners: [] };
+      }
+      return {};
+    },
+  };
+  const service = new MirrorService({
+    generation: 1,
+    protection: { unknown: false, targets: [], values: [] },
+    pageSize,
+    scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]) },
+  });
+  const stream = service.v2.stream({ id: 'm-wheel-perf', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: { unknown: false, targets: [], values: [] }, releaseRender: async () => {}, initialDocument: 'D', density: 1 });
+  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  stream.world = world;
+  try {
+    // 1. Short-circuit: active wheel listener on globalThis must not evaluate document or run depth:-1 getEventListeners.
+    await service.v2.askWheel(stream, world, true);
+    assert.equal(stream.pageWheel, true);
+    assert.equal(globalCalls, 1);
+    assert.equal(docEvals, 0, 'must not evaluate document when globalThis already has an active wheel listener');
+    assert.equal(docDepthCalls, 0, 'must not run depth:-1 DOMDebugger.getEventListeners when globalThis already has an active wheel listener');
+
+    // 2. Active scroll / movedAt / interactive input must defer non-reset wheel target refreshes without clearing wheelDirty.
+    globalCalls = 0;
+    stream.wheelAt = Date.now() - 5000;
+    stream.wheelDirty = true;
+    stream.scrollInputAt = Date.now();
+    assert.equal(await service.v2.askWheel(stream, world, false), false, 'askWheel must defer during active scroll input');
+    service.v2.askWheelBackground(stream, world);
+    assert.equal(globalCalls, 0, 'askWheelBackground must defer during active scroll input');
+    assert.equal(stream.wheelDirty, true, 'deferred refresh must preserve wheelDirty');
+
+    stream.scrollInputAt = 0;
+    stream.movedAt = Date.now();
+    service.v2.askWheelBackground(stream, world);
+    assert.equal(globalCalls, 0, 'askWheelBackground must defer during active scroll motion (movedAt)');
+
+    stream.movedAt = 0;
+    stream.inputAt = Date.now();
+    service.v2.askWheelBackground(stream, world);
+    assert.equal(globalCalls, 0, 'askWheelBackground must defer during recent interactive input');
+
+    // 3. Once input & scroll settle past QUIET_MS, background refresh runs and updates pageWheel cleanly.
+    stream.inputAt = Date.now() - 5000;
+    globalListeners = [];
+    service.v2.askWheelBackground(stream, world);
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(globalCalls, 1, 'background refresh runs once quiet');
+    assert.equal(docDepthCalls, 1, 'depth:-1 runs when globalThis has no active wheel listener');
+    assert.equal(stream.pageWheel, false);
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
+
 test('row 1106: nearImages includes horizontal carousel margin and container scroll invalidates nearStamp even when ownScrolls filters the scroll op', async () => {
   const vm = await import('node:vm');
   const { MirrorService } = await import('./kernel-browser-mirror.mjs');
