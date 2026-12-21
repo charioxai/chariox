@@ -212,17 +212,7 @@ pub(crate) fn copy_provider_account_selection(
 }
 
 fn provider_account_root_keys(provider: &str) -> &'static [&'static str] {
-    match crate::provider::canonical_provider_family(provider) {
-        Some("codex") => &["CODEX_HOME"],
-        Some("claude") => &["CLAUDE_CONFIG_DIR"],
-        Some("opencode") => &[
-            "OPENCODE_CONFIG_DIR",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-            "XDG_CACHE_HOME",
-        ],
-        Some("antigravity") => &[crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV, "GEMINI_HOME"],
-        _ => &[],
-    }
+    crate::provider::canonical_provider_family(provider)
+        .and_then(crate::provider::provider_descriptor)
+        .map_or(&[], |descriptor| descriptor.account_root_env_keys)
 }

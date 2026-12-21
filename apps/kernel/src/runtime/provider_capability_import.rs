@@ -231,13 +231,9 @@ fn compare_candidate_recency(
 }
 
 fn provider_rank(provider: &str) -> u8 {
-    match provider {
-        "codex" => 0,
-        "opencode" => 1,
-        "claude" => 2,
-        "antigravity" => 3,
-        _ => 4,
-    }
+    crate::provider::provider_descriptor(provider).map_or(4, |descriptor| {
+        descriptor.capabilities.capability_import_rank
+    })
 }
 
 fn duplicates_for_mcp(

@@ -142,7 +142,16 @@ pub fn inventory_for_binding(
                     None => filesystem(),
                 }
             }
-            "claude" | "antigravity" => filesystem(),
+            _ if crate::provider::provider_descriptor(binding.provider.as_str()).is_some_and(
+                |descriptor| {
+                    descriptor
+                        .capabilities
+                        .reads_skill_inventory_from_filesystem
+                },
+            ) =>
+            {
+                filesystem()
+            }
             _ => Err(failure("unsupported skill inventory provider")),
         }
     })

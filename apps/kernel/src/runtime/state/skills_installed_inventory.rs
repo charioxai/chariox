@@ -79,13 +79,8 @@ pub(super) fn parse_installed_execution_id(
 }
 
 fn installed_executable(provider: &str) -> Result<PathBuf, DaemonError> {
-    match provider {
-        "claude" => crate::provider::resolve_claude_executable(),
-        "codex" => crate::provider::resolve_codex_executable(),
-        "opencode" => crate::provider::resolve_opencode_executable(),
-        "antigravity" => crate::provider::resolve_antigravity_executable(),
-        _ => Err(failure("this provider has no native skills inventory")),
-    }
+    crate::provider::resolve_provider_executable(provider)
+        .unwrap_or_else(|| Err(failure("this provider has no native skills inventory")))
 }
 
 impl KernelRuntimeState {
