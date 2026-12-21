@@ -50,9 +50,15 @@ export function rememberBeforeCard(tabId: string): void {
  * chose something else since. `tabs` are the Tabs the card showed (its page, and a popup it followed): the person's choice
  * of any of them is the card's own. A Tab that is gone is refused by the kernel, and what Chrome shows now stays. */
 export async function restoreAfterCard(client: ShowClient | null | undefined, tabs: string | readonly string[]): Promise<void> {
+  const owns = (tab: string) => typeof tabs === "string" ? tab === tabs : tabs.includes(tab)
   const back = beforeCard
-  beforeCard = null
-  if (back && intent && (typeof tabs === "string" ? intent.tab === tabs : tabs.includes(intent.tab))) await claimForeground(client, back.tab, back.generation, true)
+  if (!back) return
+  if (intent && owns(intent.tab)) {
+    beforeCard = null
+    await claimForeground(client, back.tab, back.generation, true)
+  } else if (owns(back.forTab)) {
+    beforeCard = null
+  }
 }
 
 /** The card hands its Tab to a full Browser view (Open full tab): the person goes on with that Tab, so nothing is given back. */
