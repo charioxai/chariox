@@ -6,6 +6,12 @@ import { defaultKernelEndpoint } from "./cli-options.js"
 import { LocalIpcClient } from "./ipc.js"
 import { updateAgentConfigRequest } from "./ipc-requests.js"
 
+function nonBlankFlag(flags: Map<string, string | boolean>, name: string): string | undefined {
+  const value = flags.get(name)
+  if (typeof value === "string" && !value.trim()) throw new CommandFailure("usage", `${name} must not be empty`)
+  return typeof value === "string" ? value : undefined
+}
+
 /**
  * `agent resume AGENT` goes on with whatever holds the agent: a usage-limit stop resumes when usage
  * is back (at once if it is back), a blocked task is resumed. `agent resume cancel AGENT` takes
@@ -13,6 +19,8 @@ import { updateAgentConfigRequest } from "./ipc-requests.js"
  * orchestrator runs; the kernel decides which of the two the agent has.
  */
 export async function runAgentResume(reference: string, cancel: boolean, room: string | undefined, send: SendRequest): Promise<unknown> {
+  if (!reference.trim()) throw new CommandFailure("usage", usageOf("agent resume"))
+  if (room !== undefined && !room.trim()) throw new CommandFailure("usage", "--session must not be empty")
   const target = await resolveAgentTarget(reference, room, send)
   return send(updateAgentConfigRequest({
     sessionId: target.room,
@@ -25,6 +33,10 @@ export async function runAgentResume(reference: string, cancel: boolean, room: s
 export function parseAgentResumeArgv(argv: readonly string[]): { cancel: boolean; flags: Map<string, string | boolean>; positionals: string[] } {
   const cancel = argv[0] === "cancel"
   const { flags, positionals } = parseArguments("agent resume", argv.slice(cancel ? 1 : 0))
+  if (!positionals[0]?.trim()) throw new CommandFailure("usage", usageOf("agent resume"))
+  nonBlankFlag(flags, "--session")
+  nonBlankFlag(flags, "--kernel")
+  nonBlankFlag(flags, "--socket")
   return { cancel, flags, positionals }
 }
 
@@ -35,9 +47,10 @@ export async function runAgentResumeCommand(argv: string[]): Promise<boolean> {
     const rest = argv.slice(2)
     if (wantsHelp(rest)) { console.log(usageOf("agent resume")); return true }
     const { cancel, flags, positionals } = parseAgentResumeArgv(rest)
-    kernel = flags.get("--kernel") as string | undefined
-    const run = (send: SendRequest) => runAgentResume(positionals[0]!, cancel, flags.get("--session") as string | undefined, send)
-    const socket = flags.get("--socket") as string | undefined
+    kernel = nonBlankFlag(flags, "--kernel")
+    const session = nonBlankFlag(flags, "--session")
+    const socket = nonBlankFlag(flags, "--socket")
+    const run = (send: SendRequest) => runAgentResume(positionals[0]!, cancel, session, send)
     let result: unknown
     if (socket || kernel) result = await withKernel({ socket, kernel, timeoutSeconds: 30 }, run)
     else {
