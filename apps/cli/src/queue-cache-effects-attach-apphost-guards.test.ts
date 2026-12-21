@@ -52,7 +52,7 @@ test("reconcileCachedHistory handles large histories without stack overflow and 
     scope: { owner: "u", kernel: "k" },
     sessionId: "s1",
     agentId: "toString",
-    alias: null,
+    alias: "toString",
     sequence: 1,
     savedAt: 1,
     entries: [],
@@ -80,7 +80,7 @@ test("reconcileCachedHistory handles large histories without stack overflow and 
     scope: { owner: "u", kernel: "k" },
     sessionId: "s1",
     agentId: "a1",
-    alias: null,
+    alias: "a1",
     sequence: count + 9,
     savedAt: 1,
     entries: [
