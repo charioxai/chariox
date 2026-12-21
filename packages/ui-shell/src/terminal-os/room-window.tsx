@@ -22,7 +22,7 @@ import { AgentDot, AgentPane } from "./agent-pane.js"
 import { Icon } from "./icon.js"
 import { LinkDeveloperTool, useLinkCarriers } from "./link-developer-panel.js"
 import { isLinkDeveloperToolKey } from "./link-developer-tool.js"
-import { FilesRoomView, RoomExtensions } from "./lazy-surfaces.js"
+import { FilesRoomView, RoomExtensions, SlicesWindowChunk } from "./lazy-surfaces.js"
 import { RoomHidden } from "./room-hidden.js"
 import { useRoomApps } from "./room-apps.js"
 import { PlaceholderView } from "./programs/program-window.js"
@@ -682,6 +682,9 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
       case "extensions":
         if (!viewerOwnsRoom) return <section className="workspace-surface workspace-extensions" />
         return <section className="workspace-surface workspace-extensions"><RoomExtensions navigator={navigator} kernelId={kernelId} roomId={roomId} agentId={selected} onChanged={refreshAudit} /></section>
+      case "slices":
+        if (!viewerOwnsRoom) return <section className="workspace-surface workspace-slices" />
+        return <section className="workspace-surface workspace-slices"><SlicesWindowChunk navigator={navigator} kernelId={kernelId} title="Slices" current={deskActive && focused} roomId={roomId} /></section>
       case "files": {
         // The machine's files are the owner's, as its Browser and Terminal are: a collaborator is offered none of them.
         if (!files || !viewerOwnsRoom) return <section className="workspace-surface workspace-files" />

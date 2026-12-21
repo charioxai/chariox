@@ -88,16 +88,19 @@ type RoomWindowProps = ComponentProps<typeof import("./room-window.js")["RoomWin
 type RoomWorkProps = ComponentProps<typeof import("./room-work.js")["RoomWork"]>
 type RoomExtensionsProps = ComponentProps<typeof import("./room-extensions.js")["RoomExtensions"]>
 type FilesRoomViewProps = ComponentProps<typeof import("./programs/files/files-room-view.js")["FilesRoomView"]>
+type SlicesWindowProps = ComponentProps<typeof import("./programs/slices-window.js")["SlicesWindow"]>
 const appsLauncher = openedSurface("apps-launcher.load", () => import("./apps-launcher.js"), (module, props: AppsLauncherProps) => <module.AppsLauncher {...props} />, props => failedOverlay("Apps", () => props.onClose(null)))
 const roomWindow = openedSurface("room-window.load", () => import("./room-window.js"), (module, props: RoomWindowProps) => <module.RoomWindow {...props} />, () => <ChunkLoadFailed message="Room did not load." />)
 const roomWork = openedSurface("room-work.load", () => import("./room-work.js"), (module, props: RoomWorkProps) => <module.RoomWork {...props} />, () => null)
 const roomExtensions = openedSurface("room-extensions.load", () => import("./room-extensions.js"), (module, props: RoomExtensionsProps) => <module.RoomExtensions {...props} />, () => <ChunkLoadFailed message="Extensions did not load." />)
 const filesRoomView = openedSurface("files-room-view.load", () => import("./programs/files/files-room-view.js"), (module, props: FilesRoomViewProps) => <module.FilesRoomView {...props} />, () => <ChunkLoadFailed message="Files did not load." />)
+const slicesWindow = openedSurface("slices.load", () => import("./programs/slices-window.js"), (module, props: SlicesWindowProps) => <module.SlicesWindow {...props} />, () => <ChunkLoadFailed message="Slices did not load." />)
 export const AppsLauncher = appsLauncher.Surface
 export const RoomWindow = roomWindow.Surface
 export const RoomWork = roomWork.Surface
 export const RoomExtensions = roomExtensions.Surface
 export const FilesRoomView = filesRoomView.Surface
+export const SlicesWindowChunk = slicesWindow.Surface
 
 type RoomAgentMenuProps = ComponentProps<typeof import("./room-agent-menu.js")["RoomAgentMenu"]>
 type NotificationSourceMenuProps = Omit<ComponentProps<typeof import("./notification-source-menu.js")["NotificationSourceMenu"]>, "label"> & { readonly navigator: import("@chariox/terminal-domain").Navigator; readonly homeKernel: import("@chariox/terminal-domain").KernelId }

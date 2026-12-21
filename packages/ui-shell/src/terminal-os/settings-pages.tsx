@@ -20,7 +20,7 @@ import { Accounts } from "./settings-accounts.js"
 import { SettingsAgentAccess } from "./settings-agent-access.js"
 import { AppsSettings } from "./settings-apps.js"
 import { SettingsKernelInventory } from "./settings-kernel-inventory.js"
-import { KernelProgramSection, SlicesSection, type SettingsPrograms } from "./settings-kernel-programs.js"
+import { KernelProgramSection, type SettingsPrograms } from "./settings-kernel-programs.js"
 import type { SettingsRequest, SettingsServices } from "./settings-window.js"
 import { SoftwareUpdate } from "./software-update.js"
 import { reportUiError } from "./ui-error.js"
@@ -74,8 +74,7 @@ export default function SettingsSectionPage({
   }
   if (section === "apps") return <AppsSettings kernels={services.kernels} host={services.roomBrowser} navigator={programs.navigator} openApp={programs.openApp} onUninstallApp={services.onUninstallApp} />
   if (section === "accounts") return <Accounts services={services.accounts} kernels={kernels} kernel={selectedKernel} />
-  if (section === "extensions" || section === "skills") return <KernelProgramSection program={section} title={section === "skills" ? "Skills" : "Extensions"} programs={programs} kernelId={shown} />
-  if (section === "slices") return <SlicesSection />
+  if (section === "extensions" || section === "skills" || section === "slices") return <KernelProgramSection program={section} title={section === "skills" ? "Skills" : section === "slices" ? "Slices" : "Extensions"} programs={programs} kernelId={shown} />
   const callKernelId = (dictationRequest?.kernelId ?? services.dictationKernel ?? shown) as KernelId | null
   const callKernel = kernels.find(kernel => kernel.id === callKernelId) ?? voiceKernel
   const callAgents = callKernel?.projects.flatMap(project =>

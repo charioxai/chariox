@@ -6,8 +6,8 @@ import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import type { ShellState } from "@chariox/terminal-os-model"
 
 import { ExtensionsWindow } from "./programs/extensions-window.js"
-import { PlaceholderView } from "./programs/program-window.js"
 import { SkillsWindow } from "./programs/skills-window.js"
+import { SlicesWindowChunk } from "./lazy-surfaces.js"
 import type { RoomApp } from "./room-apps.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
 
@@ -20,7 +20,7 @@ export type SettingsPrograms = {
 }
 
 export function KernelProgramSection({ program, title, programs, kernelId }: {
-  readonly program: "extensions" | "skills"
+  readonly program: "extensions" | "skills" | "slices"
   readonly title: string
   readonly programs: SettingsPrograms
   /** The selected machine (top-bar chip); null while there is none. */
@@ -30,8 +30,7 @@ export function KernelProgramSection({ program, title, programs, kernelId }: {
     <h3 className="settings-window-section">{title}</h3>
     {kernelId === null ? <p className="settings-accounts-note">Add a machine in Settings &gt; Machines to see its {title.toLowerCase()}.</p>
       : program === "extensions" ? <ExtensionsWindow key={kernelId} navigator={programs.navigator} shell={programs.shell} kernelId={kernelId} title={title} current={programs.current} cachedKind="settings" open={app => programs.openApp(kernelId, app)} />
-      : <SkillsWindow key={kernelId} navigator={programs.navigator} shell={programs.shell} kernelId={kernelId} title={title} current={programs.current} cachedKind="settings" />}
+      : program === "skills" ? <SkillsWindow key={kernelId} navigator={programs.navigator} shell={programs.shell} kernelId={kernelId} title={title} current={programs.current} cachedKind="settings" />
+      : <SlicesWindowChunk key={kernelId} navigator={programs.navigator} kernelId={kernelId} title={title} current={programs.current} cachedKind="settings" />}
   </div>
 }
-
-export const SlicesSection = () => <PlaceholderView icon="slices" title="Slices" line="A slice gives a Room an isolated workspace. Choose Slice when creating a Room to set one up." data-settings-program="slices" />

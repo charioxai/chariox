@@ -118,6 +118,10 @@ export function listSlicesRequest() {
   return { ListSlices: null }
 }
 
+export function getSliceRequest(sliceRef: string) {
+  return { GetSlice: { slice_ref: sliceRef } }
+}
+
 export function createSliceRequest(options: {
   readonly name: string
   readonly workspaceId?: string | null

@@ -26,6 +26,7 @@ import { personInboxResource } from "../notification-center/person-inbox.js"
 import { skillsCatalogResource } from "../skills/skills-catalog.js"
 import { deviceAreasResource, deviceLocationResource, deviceCameraResource } from "../device/device-feeds.js"
 import { kernelAccessGrantsResource } from "../passkeys/kernel-access-grants.js"
+import type { SliceRecord } from "@chariox/kernel-transport/slice-requests"
 import { personDocResource } from "../person-doc/person-doc-resource.js"
 import { componentUpdatesResource } from "../component-updates/component-updates.js"
 import { phoneStatusResource } from "../phone/kernel-phone.js"
@@ -535,5 +536,11 @@ export const kernelSourcesResource = defineResource<KernelSources, undefined>({
   merge: mergeValue,
 })
 
+export const slicesResource = defineResource<readonly SliceRecord[], undefined>({
+  name: "kernel.slices", scope: "kernel", params: noParams, cache: "persist", maxBytes: 128 * 1024, schema: 1, revision: "kernel-request", feed: null, owners: ["settings", "room"],
+  sanitize: value => Array.isArray(value) && value.length <= 256 && value.every(item => isRecord(item) && text(item.id) && text(item.name)) ? value.map(item => withoutSecretShapedFields(item) as unknown as SliceRecord) : undefined,
+  merge: (previous, next) => mergeById<SliceRecord>(slice => slice.id)(previous, next),
+})
+
 /** Every resource the layer knows, by the name used in storage; the window resources' decoders load with their windows (window-resources.ts). */
-export const resources: readonly AnyResource[] = [kernelsResource, pendingKernelRemovalsResource, roomListResource, roomViewResource, launchCatalogResource, filesExistenceResource, remoteJobPolicyResource, offloadWithoutAskingResource, usageLimitResumeResource, assistantToolLoadingResource, roomAgentToolLoadingResource, desktopAppsResource, roomAppsResource, roomWorkflowsResource, finishedRoomWorkResource, machineRoomResources, deviceLockResource, personInboxResource, ownerViewResource, skillsCatalogResource, agentsSearchResource, personDocResource, kernelTerminalsResource, componentUpdatesResource, kernelSourcesResource, kernelAccessGrantsResource, deviceAreasResource, deviceLocationResource, deviceCameraResource, phoneStatusResource, messagesStatusResource, ...windowResources]
+export const resources: readonly AnyResource[] = [kernelsResource, pendingKernelRemovalsResource, roomListResource, roomViewResource, launchCatalogResource, filesExistenceResource, remoteJobPolicyResource, offloadWithoutAskingResource, usageLimitResumeResource, assistantToolLoadingResource, roomAgentToolLoadingResource, desktopAppsResource, roomAppsResource, roomWorkflowsResource, finishedRoomWorkResource, machineRoomResources, deviceLockResource, personInboxResource, ownerViewResource, skillsCatalogResource, slicesResource, agentsSearchResource, personDocResource, kernelTerminalsResource, componentUpdatesResource, kernelSourcesResource, kernelAccessGrantsResource, deviceAreasResource, deviceLocationResource, deviceCameraResource, phoneStatusResource, messagesStatusResource, ...windowResources]
