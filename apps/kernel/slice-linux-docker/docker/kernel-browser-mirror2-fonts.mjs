@@ -23,10 +23,17 @@ export function nativeAbsentFonts(root, installed) {
   const generic = new Set(['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'math', 'emoji', 'fangsong', '-webkit-body', 'inherit', 'initial', 'unset']);
   const faces = new Set();
   for (const font of root.fonts) faces.add(font.family.replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase());
-  const stacks = new Set(), all = root.getElementsByTagName('*'), deadline = performance.now() + 30;
-  for (let i = 0; i < all.length && i < 4000 && stacks.size < 256; i++) {
-    if ((i & 63) === 63 && performance.now() > deadline) break;
-    stacks.add(view.getComputedStyle(all[i]).fontFamily);
+  const stacks = new Set(), roots = [root], deadline = performance.now() + 30;
+  let seen = 0;
+  for (let r = 0; r < roots.length && seen < 4000 && stacks.size < 256; r++) {
+    if (performance.now() > deadline) break;
+    const list = typeof roots[r].getElementsByTagName === 'function' ? roots[r].getElementsByTagName('*') : typeof roots[r].querySelectorAll === 'function' ? roots[r].querySelectorAll('*') : [];
+    for (let i = 0; i < list.length && seen < 4000 && stacks.size < 256; i++, seen++) {
+      if ((seen & 63) === 63 && performance.now() > deadline) break;
+      const el = list[i];
+      stacks.add(view.getComputedStyle(el).fontFamily);
+      if (el.shadowRoot && roots.length < 256) roots.push(el.shadowRoot);
+    }
   }
   let context = null;
   const width = family => { context.font = `64px ${family}`; return context.measureText('mmmmmmmmmmlliWi@#').width; };

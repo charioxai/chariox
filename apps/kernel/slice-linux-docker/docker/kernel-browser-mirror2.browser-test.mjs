@@ -4359,3 +4359,28 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: nativeAbsentFonts discovers absent font families declared inside open and nested Shadow DOM trees', () => mirrored(
+  `<div id="host"></div>
+   <script>
+     const outer = document.getElementById('host').attachShadow({ mode: 'open' });
+     outer.innerHTML = '<style>.s1{font-family:"CharioxMissingOuterFont",sans-serif}</style><p class="s1">outer</p><div id="inner-host"></div>';
+     const inner = outer.getElementById('inner-host').attachShadow({ mode: 'open' });
+     inner.innerHTML = '<style>.s2{font-family:"CharioxMissingInnerFont",serif}</style><span class="s2">inner</span>';
+   </script>`,
+  async ({ subscribe }) => {
+    const viewer = await subscribe({ font_requirements: true, font_absent: true });
+    let absent = [];
+    for (let i = 0; i < 20; i++) {
+      const p = await viewer.next(300).catch(() => null);
+      if (!p) continue;
+      for (const op of p.ops ?? []) {
+        if (op.op === 'fonts' && Array.isArray(op.absent)) absent = op.absent;
+      }
+      if (absent.includes('charioxmissingouterfont') && absent.includes('charioxmissinginnerfont')) break;
+    }
+    assert(absent.includes('charioxmissingouterfont'), `absent fonts must include open-shadow family (got ${JSON.stringify(absent)})`);
+    assert(absent.includes('charioxmissinginnerfont'), `absent fonts must include nested-shadow family (got ${JSON.stringify(absent)})`);
+  },
+  {},
+));
