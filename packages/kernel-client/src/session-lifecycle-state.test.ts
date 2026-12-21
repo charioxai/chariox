@@ -385,3 +385,29 @@ test("a restored leased projection is not loaded as a local provider run", () =>
   assert.equal(decision.reason, "remote_backed_agent")
   assert.equal(decision.targetAgent, remote)
 })
+
+test("session lifecycle guards trim padded providers and reject malformed snapshot fields", () => {
+  const fallback = { provider: "codex", model: "codex/gpt-5", effort: "low" }
+  assert.deepEqual(
+    resolveSessionAgentDefaults({
+      id: "session-1",
+      agent_defaults: { provider: " default ", model: " ", effort: null },
+    }, fallback),
+    fallback,
+  )
+  assert.deepEqual(
+    resolveStoredAgentLaunch(
+      makeSession({
+        focused_agent_id: "agent-a",
+        agents: [makeAgent("agent-a", { provider: "   ", model: " ", effort: " " })],
+        agent_defaults: { provider: " claude ", model: "claude/sonnet-4.6", effort: "high" },
+      }),
+      fallback,
+      false,
+    ),
+    { provider: "claude", model: "claude/sonnet-4.6", effort: "high" },
+  )
+  assert.equal(isCompleteSessionSnapshot(makeSession({ created_at_ms: Number.NaN })), false)
+  assert.equal(isCompleteSessionSnapshot(makeSession({ connected_cli_count: -1 })), false)
+  assert.equal(isCompleteSessionSnapshot(makeSession({ config_state: [] as unknown as RuntimeSession["config_state"] })), false)
+})
