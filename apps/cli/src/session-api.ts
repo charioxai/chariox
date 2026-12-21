@@ -28,6 +28,10 @@ import { resolvePendingWaitingRoomWorktreePath } from "./waiting-room-worktrees.
 import type { SessionProjectSelection } from "@chariox/kernel-client"
 import type { SessionHistoryOutline } from "./cli-types.js"
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
 export async function attachSessionView(client: LocalIpcClient, sessionId: string, clientId: string, preferredAgentId: string | null = null) {
   const response = await client.send<Record<string, unknown>>(attachSessionViewRequest(sessionId, clientId, preferredAgentId))
   const view = expectVariant<{
@@ -35,6 +39,7 @@ export async function attachSessionView(client: LocalIpcClient, sessionId: strin
     state: Record<string, unknown>
     history: Record<string, unknown>
   }>(response, "SessionViewAttached")
+  if (!isPlainRecord(view.attachment)) throw new Error("initial view attachment malformed")
   const state = expectVariant<{
     session: RuntimeSession
     agent_activity?: RuntimeSession["agent_activity"] | null
@@ -43,20 +48,25 @@ export async function attachSessionView(client: LocalIpcClient, sessionId: strin
     processes: import("@chariox/kernel-client/kernel-events").SessionProcess[]
     jobs?: import("@chariox/kernel-client/kernel-events").JobView[]
   }>(view.state, "SessionState")
-  if (state.session.id !== sessionId || view.attachment.session_id !== sessionId) throw new Error("initial view session mismatch")
+  if (!isPlainRecord(state.session) || state.session.id !== sessionId || view.attachment.session_id !== sessionId) throw new Error("initial view session mismatch")
   const history = expectVariant<SessionHistoryOutline>(view.history, "SessionHistoryOutline")
-  if (history.agents.some(agent => !state.session.agents.some(visible => visible.id === agent.agent_id))) throw new Error("initial view history agent mismatch")
+  const historyAgents = Array.isArray(history.agents) ? history.agents : null
+  const sessionAgents = Array.isArray(state.session.agents) ? state.session.agents : []
+  if (!historyAgents) throw new Error("initial view history malformed")
+  if (historyAgents.some(agent => !sessionAgents.some(visible => visible.id === agent.agent_id))) throw new Error("initial view history agent mismatch")
   return {
     attachment: view.attachment,
     session: normalizeRoomState({ ...state, session: { ...state.session, processes: state.processes, jobs: state.jobs ?? [], room_workflows: state.room_workflows, room_workflows_fresh: true } }),
-    history: { ...history, agents: history.agents.map(agent => ({ ...agent, loadedBlobs: agent.prefetched_blobs ?? [] })) },
+    history: { ...history, agents: historyAgents.map(agent => ({ ...agent, loadedBlobs: agent.prefetched_blobs ?? [] })) },
   }
 }
 
 export async function listSessions(client: LocalIpcClient): Promise<RuntimeSession[]> {
   const response = await client.send<Record<string, unknown>>(listSessionsRequest())
   const payload = expectVariant<{ sessions: RuntimeSession[] }>(response, "SessionsListed")
-  return normalizeRuntimeSessions(payload.sessions).sort((left, right) => right.created_at_ms - left.created_at_ms)
+  if (!Array.isArray(payload.sessions)) throw new Error("The kernel returned an unexpected sessions list.")
+  const finiteMs = (value: number) => (Number.isFinite(value) ? value : 0)
+  return normalizeRuntimeSessions(payload.sessions).sort((left, right) => finiteMs(right.created_at_ms) - finiteMs(left.created_at_ms))
 }
 
 export async function createSession(
@@ -74,7 +84,11 @@ export async function createSession(
   const resolvedWorktree = await resolvePendingWaitingRoomWorktreePath(workspace, worktree, {
     createWorktree: async (workspacePath) => {
       const response = await client.send<Record<string, unknown>>(createWorkspaceWorktreeRequest(workspacePath))
-      return expectVariant<{ worktree: { path: string } }>(response, "WorkspaceWorktreeCreated").worktree.path
+      const created = expectVariant<Record<string, unknown>>(response, "WorkspaceWorktreeCreated")
+      const wt = Object.hasOwn(created, "worktree") && isPlainRecord(created.worktree) ? created.worktree : undefined
+      const wtPath = wt && Object.hasOwn(wt, "path") && typeof wt.path === "string" ? wt.path : ""
+      if (!wtPath.trim()) throw new Error("The kernel returned an unexpected worktree path.")
+      return wtPath
     },
   })
   const response = await client.send<Record<string, unknown>>(

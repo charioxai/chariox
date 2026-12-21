@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
+import { constants } from "node:fs"
 import { mkdir, open, rename, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -35,6 +36,16 @@ export function defaultRoomScreenshotOutputRoot(): string {
   return path.join(os.homedir(), "Downloads", "Chariox")
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function ownRecord(value: unknown, key: string): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value) || !Object.hasOwn(value, key)) return undefined
+  const child = value[key]
+  return isPlainRecord(child) ? child : undefined
+}
+
 export async function downloadRoomEnvironmentScreenshot(
   options: DownloadRoomEnvironmentScreenshotOptions,
 ): Promise<DownloadedRoomEnvironmentScreenshot> {
@@ -47,15 +58,16 @@ export async function downloadRoomEnvironmentScreenshot(
       minimumProtocolVersion: roomEnvironmentScreenshotMinimumProtocolVersion,
     },
   )
-  if (!captured || typeof captured !== "object" || !("RoomEnvironmentScreenshotCaptured" in captured)) {
+  const capturedEnvelope = ownRecord(captured, "RoomEnvironmentScreenshotCaptured")
+  if (!capturedEnvelope || !Object.hasOwn(capturedEnvelope, "artifact")) {
     throw new Error("Room Environment screenshot response is malformed")
   }
-  const artifact = captured.RoomEnvironmentScreenshotCaptured.artifact
+  const artifact = capturedEnvelope.artifact as RoomEnvironmentScreenshotArtifact
   validateArtifact(artifact)
   await mkdir(options.outputRoot, { recursive: true, mode: 0o700 })
   const outputPath = path.join(options.outputRoot, path.basename(artifact.display_name))
-  const partialPath = `${outputPath}.partial-${process.pid}`
-  const file = await open(partialPath, "w", 0o600)
+  const partialPath = `${outputPath}.partial-${process.pid}-${randomUUID()}`
+  const file = await open(partialPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600)
   const hasher = createHash("sha256")
   let offset = 0
   try {
@@ -75,10 +87,12 @@ export async function downloadRoomEnvironmentScreenshot(
           minimumProtocolVersion: roomEnvironmentScreenshotMinimumProtocolVersion,
         },
       )
-      if (!response || typeof response !== "object" || !("RoomEnvironmentScreenshotChunk" in response)) {
+      const chunkEnvelope = ownRecord(response, "RoomEnvironmentScreenshotChunk")
+      const chunkRecord = ownRecord(chunkEnvelope, "chunk")
+      if (!chunkRecord || !Object.hasOwn(chunkRecord, "data_base64") || typeof chunkRecord.data_base64 !== "string") {
         throw new Error("Room Environment screenshot chunk response is malformed")
       }
-      const chunk = response.RoomEnvironmentScreenshotChunk.chunk
+      const chunk = chunkRecord as unknown as RoomEnvironmentScreenshotChunkResponse["RoomEnvironmentScreenshotChunk"]["chunk"]
       if (chunk.artifact_id !== artifact.artifact_id || chunk.offset !== offset) {
         throw new Error("Room Environment screenshot chunk does not match the requested artifact offset")
       }
@@ -111,14 +125,16 @@ export async function downloadRoomEnvironmentScreenshot(
 
 function validateArtifact(artifact: RoomEnvironmentScreenshotArtifact): void {
   if (
-    !artifact
+    !isPlainRecord(artifact)
     || artifact.media_type !== "image/png"
-    || !artifact.artifact_id
-    || !/^[a-f0-9]{64}$/.test(artifact.sha256)
+    || typeof artifact.artifact_id !== "string" || !artifact.artifact_id.trim()
+    || typeof artifact.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(artifact.sha256)
     || !Number.isSafeInteger(artifact.size_bytes)
     || artifact.size_bytes <= 0
     || artifact.size_bytes > MAX_SCREENSHOT_BYTES
-    || !artifact.display_name
+    || typeof artifact.display_name !== "string" || !artifact.display_name.trim()
+    || artifact.display_name.includes("\0")
+    || artifact.display_name.includes("\\")
     || artifact.display_name === "."
     || artifact.display_name === ".."
     || path.basename(artifact.display_name) !== artifact.display_name
