@@ -48,8 +48,12 @@ const statusOf = (node: AgentTreeNode, now: number): string => {
   return node.needs_user === true && node.state === "waiting" && line === "waiting" ? "needs you" : line
 }
 
-const byCreation = (a: AgentTreeNode, b: AgentTreeNode) =>
-  a.created_at_ms - b.created_at_ms || (a.agent_id < b.agent_id ? -1 : a.agent_id > b.agent_id ? 1 : 0)
+const byCreation = (a: AgentTreeNode, b: AgentTreeNode) => {
+  const af = Number.isFinite(a.created_at_ms)
+  const bf = Number.isFinite(b.created_at_ms)
+  const delta = af && bf ? a.created_at_ms - b.created_at_ms : af ? -1 : bf ? 1 : 0
+  return delta || (a.agent_id < b.agent_id ? -1 : a.agent_id > b.agent_id ? 1 : 0)
+}
 
 /** The hierarchy under the room agent, in creation order at every level. */
 export function subAgentRows(tree: AgentTree, now: number = Date.now()): readonly SubAgentRow[] {
@@ -93,8 +97,9 @@ export function subAgentStripe(tree: AgentTree | null): SubAgentStripe | null {
   if (!tree || tree.nodes.length === 0) return null
   const words = tree.nodes.map(wordOf)
   const waiting = words.filter(word => word === "waiting").length
-  // The projection's total says who needs the user, never more than what waits.
-  const needsYou = Math.min(tree.totals.needs_user, waiting)
+  // The projection's total says who needs the user, never negative or more than what waits.
+  const reportedNeedsUser = Number.isFinite(tree.totals.needs_user) ? Math.max(0, Math.trunc(tree.totals.needs_user)) : 0
+  const needsYou = Math.min(reportedNeedsUser, waiting)
   const parts: readonly (readonly [number, string])[] = [
     [needsYou, "needs you"],
     [words.filter(word => word === "running").length, "running"],

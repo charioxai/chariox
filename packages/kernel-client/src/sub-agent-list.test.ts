@@ -127,3 +127,11 @@ test("row 816: the stripe's × stops exactly the counted turns, each through its
   })
   assert.deepEqual(cancelRunningSubAgentsRequests(subAgentStripe(tree([node("a1", null, "waiting")]))!, "room", () => "terminal"), { requests: [], unreachable: [] })
 })
+
+test("subAgentStripe and subAgentRows guard negative or non-finite counts and timestamps", () => {
+  const base = tree([node("a1", null, "waiting", { created_at_ms: Number.NaN }), node("a2", null, "waiting", { created_at_ms: 10 })])
+  assert.deepEqual(subAgentRows(base).map(r => r.id), ["a2", "a1"])
+  assert.equal(subAgentStripe({ ...base, totals: { ...base.totals, needs_user: -3 } })!.text, "2 sub-agents waiting")
+  assert.equal(subAgentStripe({ ...base, totals: { ...base.totals, needs_user: Number.NaN } })!.text, "2 sub-agents waiting")
+  assert.equal(subAgentStripe({ ...base, totals: { ...base.totals, needs_user: 1.9 } })!.text, "1 sub-agent needs you · 1 waiting")
+})
