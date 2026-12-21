@@ -48,6 +48,36 @@ pub(crate) async fn execute_start_cloud_relay_login_request(
     })
 }
 
+/// How long a client waits before asking again after Cloud failed in a way that may pass.
+const TRANSIENT_POLL_RETRY_SECONDS: u64 = 5;
+
+/// A poll failure that may pass by itself: Cloud answered 5xx, 408 or 429, or the request or
+/// response body read failed before a complete reply arrived (a timeout, a reset connection). Every
+/// other failure — a non-transient 4xx answer or a reply the kernel cannot decode — would repeat
+/// until the code expires, so the client must see it.
+fn poll_failure_may_pass(error: &DaemonError) -> bool {
+    match error {
+        DaemonError::LocalTransport {
+            operation: "cloud relay request",
+            message,
+        } => match message.strip_prefix("cloud relay request failed with ") {
+            Some(rest) => rest
+                .get(..3)
+                .and_then(|status| status.parse::<u16>().ok())
+                .is_some_and(|status| (500..600).contains(&status) || matches!(status, 408 | 429)),
+            None => true,
+        },
+        DaemonError::LocalTransport {
+            operation: "read cloud relay response",
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+/// A Cloud outage during the poll never closes the login: the person's approval may already be
+/// recorded, and a client that restarted the login would raise a second card for the same kernel.
+/// The client keeps asking until Cloud answers or the code expires.
 pub(crate) async fn execute_poll_cloud_relay_login_request(
     runtime_state: &KernelRuntimeState,
     config_projection: &DaemonConfigProjectionStore,
@@ -56,8 +86,23 @@ pub(crate) async fn execute_poll_cloud_relay_login_request(
     let api_url = normalize_cloud_api_url(&request.api_url)?;
     let supports_access_denied = request.supports_access_denied == Some(true);
     let response: CloudDevicePollResponse =
-        post_cloud_device_poll(api_url.clone(), request.device_code, supports_access_denied)
-            .await?;
+        match post_cloud_device_poll(api_url.clone(), request.device_code, supports_access_denied)
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if poll_failure_may_pass(&error) => {
+                tracing::warn!(?error, "Cloud login poll failed; the client asks again");
+                return Ok(LocalDaemonResponse::CloudRelayLoginPolled {
+                    result: CloudRelayLoginPoll {
+                        status: CloudRelayLoginPollStatus::AuthorizationPending,
+                        interval_seconds: Some(TRANSIENT_POLL_RETRY_SECONDS),
+                        expires_at: None,
+                        profile: None,
+                    },
+                });
+            }
+            Err(error) => return Err(error),
+        };
     let result = match response.status.as_str() {
         "authorization_pending" => CloudRelayLoginPoll {
             status: CloudRelayLoginPollStatus::AuthorizationPending,
@@ -292,5 +337,52 @@ mod shared_enrollment_tests {
         let mut value = response;
         value["status"] = serde_json::json!("authorization_pending");
         assert!(admit(value).is_err());
+    }
+}
+
+#[cfg(test)]
+mod poll_failure_tests {
+    use super::*;
+
+    fn cloud_error(message: &str) -> DaemonError {
+        DaemonError::LocalTransport {
+            operation: "cloud relay request",
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn only_transient_poll_answers_or_transport_failures_are_retried() {
+        for message in [
+            "cloud relay request failed with 502",
+            "cloud relay request failed with 503: cloud_api_code=dependency_unavailable",
+            "cloud relay request failed with 500: cloud_api_code=internal_error",
+            "cloud relay request failed with 408",
+            "cloud relay request failed with 429: cloud_api_code=rate_limited",
+            "io: connection reset by peer",
+            "io: timed out reading response",
+        ] {
+            assert!(poll_failure_may_pass(&cloud_error(message)), "{message}");
+        }
+        assert!(poll_failure_may_pass(&DaemonError::LocalTransport {
+            operation: "read cloud relay response",
+            message: "io: connection reset by peer".into(),
+        }));
+        for message in [
+            "cloud relay request failed with 400",
+            "cloud relay request failed with 404: cloud_api_code=not_found",
+            "cloud relay request failed with 410",
+            "cloud relay request failed with 000",
+        ] {
+            assert!(!poll_failure_may_pass(&cloud_error(message)), "{message}");
+        }
+        assert!(!poll_failure_may_pass(&DaemonError::LocalTransport {
+            operation: "decode cloud relay response",
+            message: "expected value".into(),
+        }));
+        assert!(!poll_failure_may_pass(&DaemonError::LocalTransport {
+            operation: "poll cloud relay login",
+            message: "task failed".into(),
+        }));
     }
 }
