@@ -85,3 +85,29 @@ test("MP-08 MP-10 MP-11 multiplex receiver bounds simultaneous streams and reser
   assert.throws(()=>nested.receive(chunk(1,0,text.length,text),excess))
   for(const invalid of [chunk(2,1,0,""),chunk(2,0,0,"x"),chunk(2,0,2,"")]) assert.throws(()=>nested.receive(invalid,excess))
 })
+
+test("MP-08 MP-10 MP-11 rejected chunks and assembled frames release transfer slots and reserved byte budget", () => {
+  const receipt = () => {}
+  // 1. Oversized first text chunk (bytes > total) must not leak a slot or reserved budget.
+  const firstChunk = new RelayFrameReceiver()
+  assert.throws(() => firstChunk.receive(chunk(1, 0, 2, "toolong"), receipt), /transfer start|non-contiguous/)
+  assert.equal(firstChunk.receiving(), false)
+  // Full 4 slots + full 128 MiB budget remain available.
+  assert.equal(firstChunk.receive(chunk(2, 0, relayMaxMessageBytes, "a"), receipt), null)
+  assert.equal(firstChunk.receive(chunk(3, 0, relayMaxMessageBytes, "b"), receipt), null)
+
+  // 2. Rejected assembled text frame (nested transport_ack or invalid JSON) must free slot & budget.
+  const assembledText = new RelayFrameReceiver()
+  const badNested = JSON.stringify({ kind: "transport_ack", transfer_id: 1, offset: 0 })
+  assert.throws(() => assembledText.receive(chunk(1, 0, badNested.length, badNested), receipt), /invalid assembled relay frame/)
+  assert.throws(() => assembledText.receive(chunk(2, 0, 4, "{bad"), receipt), /invalid assembled relay frame/)
+  assert.equal(assembledText.receiving(), false)
+  for (let id = 3; id <= 6; id++) assert.equal(assembledText.receive(chunk(id, 0, 17000, "x"), receipt), null)
+
+  // 3. Rejected nested CXB1 binary transfer must free its binary slot & reserved budget.
+  const assembledBin = new RelayFrameReceiver()
+  const nestedBin = new Uint8Array([67, 88, 66, 49, 0, 0, 0, 1])
+  assert.throws(() => assembledBin.receiveBinary(binaryChunk(1, 0, nestedBin.length, nestedBin), receipt), /nested transport frame/)
+  assert.equal(assembledBin.receiving(), false)
+  for (let id = 2; id <= 5; id++) assert.equal(assembledBin.receive(chunk(id, 0, 17000, "x"), receipt), null)
+})
