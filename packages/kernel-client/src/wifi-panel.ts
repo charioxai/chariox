@@ -37,7 +37,10 @@ function networkCaption(network: WifiNetwork): string {
   if (network.security === "enterprise") parts.push("Enterprise · Setup unavailable")
   else if (network.security === "password") parts.push("Password")
   else parts.push("Open")
-  parts.push(`${network.strength}%`)
+  const strength = typeof network.strength === "number" && Number.isFinite(network.strength)
+    ? Math.min(100, Math.max(0, Math.round(network.strength)))
+    : 0
+  parts.push(`${strength}%`)
   return parts.join(" · ")
 }
 
@@ -50,8 +53,13 @@ export function mergeWifiNetworksInOrder(
   previousSsids: readonly string[],
   incoming: readonly WifiNetwork[],
 ): readonly WifiNetwork[] {
+  const safePrevious = Array.isArray(previousSsids) ? previousSsids : []
+  const safeIncoming = Array.isArray(incoming)
+    ? incoming.filter((network): network is WifiNetwork =>
+      typeof network === "object" && network !== null && typeof network.ssid === "string")
+    : []
   const bySsid = new Map<string, WifiNetwork>()
-  for (const network of incoming) {
+  for (const network of safeIncoming) {
     if (!bySsid.has(network.ssid)) bySsid.set(network.ssid, network)
   }
   const ordered: WifiNetwork[] = []
@@ -61,13 +69,14 @@ export function mergeWifiNetworksInOrder(
     placed.add(network.ssid)
     ordered.push(network)
   }
-  for (const network of incoming) {
+  for (const network of safeIncoming) {
     if (network.connected) push(network)
   }
-  for (const ssid of previousSsids) {
+  for (const ssid of safePrevious) {
+    if (typeof ssid !== "string") continue
     const existing = bySsid.get(ssid)
     if (existing) push(existing)
   }
-  for (const network of incoming) push(network)
+  for (const network of safeIncoming) push(network)
   return ordered
 }

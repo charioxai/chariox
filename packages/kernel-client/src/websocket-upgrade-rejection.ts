@@ -8,7 +8,9 @@ export function kernelUpgradeRejectionHandler(
   reject: (message: string, authenticationFailed: boolean) => void,
 ) {
   return (_request: unknown, response: IncomingMessage) => {
-    const status = response.statusCode ?? 0
+    const status = typeof response.statusCode === "number" && Number.isInteger(response.statusCode)
+      ? response.statusCode
+      : 0
     if (status !== 401) {
       reject(`Unexpected server response: ${status}`, status === 403)
       response.destroy()
@@ -17,20 +19,29 @@ export function kernelUpgradeRejectionHandler(
     }
     let body = ""
     let finished = false
+    const onData = (chunk: unknown) => {
+      if (finished) return
+      const text = typeof chunk === "string"
+        ? chunk
+        : Buffer.isBuffer(chunk)
+          ? chunk.toString("utf8")
+          : ""
+      if (!text) return
+      body += text.slice(0, Math.max(0, 8192 - body.length))
+      if (body.length >= 8192) finish()
+    }
     const finish = () => {
       if (finished) return
       finished = true
       clearTimeout(timer)
+      response.removeListener?.("data", onData)
       reject(body.trim() || "Kernel authentication required (HTTP 401). Check the local token file or request access over the Unix socket.", true)
       response.destroy()
       socket.terminate()
     }
     const timer = setTimeout(finish, 1000)
     response.setEncoding("utf8")
-    response.on("data", (chunk: string) => {
-      body += chunk.slice(0, 8192 - body.length)
-      if (body.length === 8192) finish()
-    })
+    response.on("data", onData)
     response.once("end", finish)
     response.once("error", finish)
     response.once("aborted", finish)
