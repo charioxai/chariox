@@ -12,8 +12,19 @@ export function exitWhenParentPipeCloses(
   exit: () => void,
 ): boolean {
   if (env[PUBLICATION_PARENT_PIPE_ENV] !== "1") return false
-  stdin.once("end", exit)
-  stdin.once("error", exit)
+  let exited = false
+  const triggerExit = () => {
+    if (exited) return
+    exited = true
+    exit()
+  }
+  if (stdin.readableEnded || stdin.destroyed) {
+    queueMicrotask(triggerExit)
+    return true
+  }
+  stdin.once("end", triggerExit)
+  stdin.once("close", triggerExit)
+  stdin.once("error", triggerExit)
   // Nothing is sent on the pipe; drain it so `end` is delivered.
   stdin.resume()
   return true

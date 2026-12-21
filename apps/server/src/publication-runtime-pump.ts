@@ -9,6 +9,7 @@ type KernelPumpClient = {
   send: (request: Record<string, unknown>) => Promise<unknown>
 }
 
+const MAX_ATTACHED_RUNTIME_ENTRIES = 1024
 const attachedRuntimeAttachments = new Map<string, string>()
 
 export async function pumpPublicationRuntime(
@@ -22,8 +23,9 @@ export async function pumpPublicationRuntime(
       await client.send(pumpTerminalOutputRequest(publication.session_id, attachmentId))
       return
     } catch (error) {
-      if (!isAttachmentProjectionRace(error) || attempt === 4) throw error
+      if (!isAttachmentProjectionRace(error)) throw error
       attachedRuntimeAttachments.delete(publicationRuntimeAttachmentKey(publication, clientId))
+      if (attempt === 4) throw error
       attachmentId = await ensurePublicationRuntimeAttached(client, publication, clientId)
       await sleep(100)
     }
@@ -40,8 +42,18 @@ export async function ensurePublicationRuntimeAttached(
   if (existingAttachmentId) return existingAttachmentId
   const response = await client.send(attachToSessionRequest(publication.session_id, clientId))
   const attachmentId = sessionAttachedId(response) ?? clientId
-  attachedRuntimeAttachments.set(attachedKey, attachmentId)
+  rememberRuntimeAttachment(attachedKey, attachmentId)
   return attachmentId
+}
+
+function rememberRuntimeAttachment(key: string, attachmentId: string) {
+  attachedRuntimeAttachments.delete(key)
+  while (attachedRuntimeAttachments.size >= MAX_ATTACHED_RUNTIME_ENTRIES) {
+    const oldestKey = attachedRuntimeAttachments.keys().next().value
+    if (oldestKey === undefined) break
+    attachedRuntimeAttachments.delete(oldestKey)
+  }
+  attachedRuntimeAttachments.set(key, attachmentId)
 }
 
 function publicationRuntimeAttachmentKey(publication: WorkflowPublicationConfig, clientId: string) {
@@ -55,10 +67,11 @@ function publicationRuntimeClientId(publication: WorkflowPublicationConfig) {
 }
 
 function sessionAttachedId(response: unknown) {
-  return (response as { SessionAttached?: { attachment?: { id?: string } } } | undefined)
+  const id = (response as { SessionAttached?: { attachment?: { id?: unknown } } } | undefined)
     ?.SessionAttached
     ?.attachment
     ?.id
+  return typeof id === "string" && id.trim().length > 0 ? id.trim() : undefined
 }
 
 function isAttachmentProjectionRace(error: unknown) {
