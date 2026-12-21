@@ -77,3 +77,22 @@ test("finished cleanup sends DeleteFinishedAgents with dry_run support and retur
   assert.equal(applied.kept.length, 1)
   assert.deepEqual(calls.at(-1), { DeleteFinishedAgents: { session_id: "room", agent_id: "agent-1" } })
 })
+
+test("delete rejects empty references and handles missing IPC envelopes without prototype activity reads", async () => {
+  await assert.rejects(runAgentDelete("", undefined, async () => ({})), /not found/)
+  await assert.rejects(runAgentDelete("@", undefined, async () => ({})), /not found/)
+  await assert.rejects(runAgentDelete("ghost", undefined, async () => ({})), /not found/)
+
+  const sendProto = async (body: Record<string, unknown>) => {
+    if ("ListAgents" in body) return { AgentsListed: { agents: [{ id: "toString", alias: "proto", state: "Idle" }] } }
+    if ("GetSessionState" in body) {
+      return { SessionState: { agent_activity: Object.create({ toString: { status: "working" } }) } }
+    }
+    if ("ListDescendants" in body) return {}
+    return { AgentDestroyed: { agent: {} } }
+  }
+  const res = await runAgentDelete("proto", "room", sendProto, { dryRun: true }) as {
+    would_delete: Array<{ id: string; running: boolean }>
+  }
+  assert.deepEqual(res.would_delete, [{ id: "toString", alias: "proto", running: false }])
+})
