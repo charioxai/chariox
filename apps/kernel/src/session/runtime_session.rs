@@ -214,11 +214,7 @@ pub struct RuntimeSession {
     workflow_prompt_queues: Vec<WorkflowPromptQueueDefinition>,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     workflow_queued_prompts: VecDeque<WorkflowQueuedPrompt>,
-    #[serde(
-        default,
-        alias = "workflow_watchdogs",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     workflow_schedules: Vec<WorkflowScheduleDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     workflow_consoles: Vec<WorkflowConsole>,
@@ -1826,5 +1822,41 @@ mod session_activity_tests {
             serde_json::from_value(serde_json::to_value(&session).unwrap()).unwrap();
         assert_eq!(restored.last_activity_at_ms(), initial + 20);
         assert_eq!(restored.pinned_at_ms(), pinned_at);
+    }
+
+    #[test]
+    fn runtime_session_ignores_removed_workflow_watchdogs_alias() {
+        let mut session = RuntimeSession::new(
+            "session-alias-check",
+            ProjectId::test(),
+            None,
+            "workspace",
+            "worktree",
+            "machine",
+            "kernel",
+        );
+        session.add_workflow_schedule(WorkflowScheduleDefinition::new(
+            "sched-1",
+            "wf-1",
+            "ep-1",
+            60,
+            "tick",
+            crate::session::WorkflowScheduleOverlapPolicy::Skip,
+            None,
+        ));
+        let mut wire = serde_json::to_value(&session).unwrap();
+        let schedules = wire
+            .as_object_mut()
+            .unwrap()
+            .remove("workflow_schedules")
+            .expect("canonical workflow_schedules must serialize");
+        wire.as_object_mut()
+            .unwrap()
+            .insert("workflow_watchdogs".to_string(), schedules);
+        let restored: RuntimeSession = serde_json::from_value(wire).unwrap();
+        assert!(
+            restored.workflow_schedules().is_empty(),
+            "removed workflow_watchdogs alias must not populate workflow_schedules"
+        );
     }
 }

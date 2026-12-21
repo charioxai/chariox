@@ -98,9 +98,8 @@ pub(super) struct CaptureArgs {
 #[derive(serde::Deserialize, Default)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Extract {
-    /// The whole output or file (see `stored_text`).
+    /// The whole output (see `stored_text`).
     #[default]
-    #[serde(alias = "whole")]
     Stdout,
     Json {
         pointer: String,
@@ -811,5 +810,14 @@ mod unit_tests {
         for refused in ["", "https://x.com", "x.com/path", "u@x.com", "a b"] {
             assert!(service_host(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn capture_command_extract_rejects_removed_whole_alias() {
+        assert!(serde_json::from_value::<Extract>(serde_json::json!({"kind": "stdout"})).is_ok());
+        assert!(
+            serde_json::from_value::<Extract>(serde_json::json!({"kind": "whole"})).is_err(),
+            "capture_command Extract must reject removed whole alias"
+        );
     }
 }

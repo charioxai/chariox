@@ -1528,165 +1528,59 @@ fn interrupted_import_remains_recoverable_after_upload_and_restart_expiry() {
 }
 
 #[test]
-fn schema_v1_active_transfers_are_retired_without_blocking_startup() {
-    let root = test_root("schema-v1-active");
-    let archive = b"legacy development archive";
+fn persisted_transfer_rejects_missing_plan_and_pre_v3_state() {
+    let root = test_root("reject-pre-v3-transfer");
+    let archive = b"pre-v3 archive";
     let now = current_time_ms();
     let mut request = arm_request(archive, now + 10_000);
     request.destination_parent = root.join("destinations");
     let store = ManagedContextTransferStore::open(root.clone()).expect("open transfer store");
     let armed = store.arm(request, now).expect("arm transfer");
-    let caller = caller(&sha256_bytes(b"source-key"));
-    store
-        .begin(&armed.transfer_id, &armed.capability, &caller, now + 1)
-        .expect("begin transfer");
-    store
-        .upload_chunk(
-            &armed.transfer_id,
-            &armed.capability,
-            &caller,
-            ManagedContextTransferChunk {
-                offset: 0,
-                bytes: archive,
-                sha256: &sha256_bytes(archive),
-            },
-            now + 2,
-        )
-        .expect("upload archive");
-    let ready = claimed(
+    let mut entry_json = serde_json::to_value(
         store
-            .prepare_and_claim_import(&armed.transfer_id, &armed.capability, &caller, now + 3)
-            .expect("claim legacy import"),
-    );
-    fs::create_dir_all(ready.destination_root.join("repo")).expect("create legacy publication");
-    fs::write(
-        ready
-            .destination_root
-            .join(".chariox-managed-import-receipt.json"),
-        serde_json::json!({
-            "schemaVersion": 2,
-            "publicationId": armed.transfer_id,
-            "archiveSha256": sha256_bytes(archive),
-            "projectId": "project-1",
-            "destinationRoot": ready.destination_root,
-            "primaryRepositoryId": "repository-1",
-            "sourceRepositoryBindingSha256s": ["a".repeat(64)],
-            "repositories": [{"repositoryId": "repository-1", "role": "primary",
-                "targetDirectory": "repo", "destinationPath": ready.destination_root.join("repo"),
-                "headSha": "b".repeat(40)}]
-        })
-        .to_string(),
+            .lock_state()
+            .entries
+            .get(&armed.transfer_id)
+            .expect("armed entry"),
     )
-    .expect("write legacy publication receipt");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = fs::metadata(&ready.destination_root).unwrap();
-        let ownership = serde_json::json!({
-            "publication_id": armed.transfer_id,
-            "materialization_root": fs::canonicalize(&ready.destination_root).unwrap(),
-            "control_destination": fs::canonicalize(&ready.destination_root).unwrap(),
-            "control_identity": {"device": metadata.dev(), "inode": metadata.ino()},
-            "repositories": []
-        });
-        fs::write(
-            ready.destination_root.parent().unwrap().join(format!(
-                ".chariox-materialization-ownership-{}.json",
-                armed.transfer_id
-            )),
-            ownership.to_string(),
+    .expect("serialize entry");
+    entry_json
+        .as_object_mut()
+        .expect("entry object")
+        .remove("plan");
+    assert!(
+        serde_json::from_value::<PersistedTransfer>(entry_json).is_err(),
+        "PersistedTransfer without a plan binding must be rejected instead of defaulting to legacy-pending-migration"
+    );
+    drop(store);
+
+    let state_path = root.join("state.json");
+    for version in [1_u32, 2_u32] {
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).expect("read transfer state"))
+                .expect("parse transfer state");
+        state["schema_version"] = serde_json::json!(version);
+        write_private_state_file(
+            &state_path,
+            &serde_json::to_vec(&state).expect("serialize pre-v3 state"),
         )
-        .unwrap();
+        .expect("write pre-v3 state");
+        assert!(
+            ManagedContextTransferStore::open(root.clone()).is_err(),
+            "pre-v3 schema_version {version} managed context transfer state must be rejected on open"
+        );
     }
-    drop(store);
-    rewrite_state_as_v1(&root.join("state.json"));
-
-    let reopened = ManagedContextTransferStore::open(root.clone())
-        .expect("schema-v1 active transfer cannot block startup");
-    assert!(reopened.lock_state().entries.is_empty());
-    assert!(!ready.archive_path.exists());
-    assert!(!ready.destination_root.exists());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(
-            &fs::read(root.join("state.json")).expect("read migrated state")
-        )
-        .expect("parse migrated state")["schema_version"],
-        TRANSFER_STATE_SCHEMA_VERSION
-    );
     fs::remove_dir_all(root).expect("remove transfer root");
 }
 
 #[test]
-fn schema_v1_consumed_receipt_is_retired_without_blocking_startup() {
-    let root = test_root("schema-v1-consumed");
-    let archive = b"legacy development archive";
-    let now = current_time_ms();
-    let mut request = arm_request(archive, now + 10_000);
-    request.destination_parent = root.join("destinations");
-    let store = ManagedContextTransferStore::open(root.clone()).expect("open transfer store");
-    let armed = store.arm(request, now).expect("arm transfer");
-    let caller = caller(&sha256_bytes(b"source-key"));
-    store
-        .begin(&armed.transfer_id, &armed.capability, &caller, now + 1)
-        .expect("begin transfer");
-    store
-        .upload_chunk(
-            &armed.transfer_id,
-            &armed.capability,
-            &caller,
-            ManagedContextTransferChunk {
-                offset: 0,
-                bytes: archive,
-                sha256: &sha256_bytes(archive),
-            },
-            now + 2,
-        )
-        .expect("upload archive");
-    let ready = claimed(
-        store
-            .prepare_and_claim_import(&armed.transfer_id, &armed.capability, &caller, now + 3)
-            .expect("claim legacy import"),
-    );
-    let development_receipt = serde_json::json!({
-        "schemaVersion": 1,
-        "publicationId": armed.transfer_id,
-        "archiveSha256": sha256_bytes(archive),
-        "projectId": "project-1",
-        "destinationRoot": ready.destination_root,
-        "primaryRepositoryId": "p".repeat(60 * 1024),
-        "repositories": [{
-            "repositoryId": "repository-1",
-            "role": "primary",
-            "targetDirectory": "repository",
-            "destinationPath": ready.destination_root.join("repository"),
-            "headSha": "a".repeat(40)
-        }]
-    })
-    .to_string();
-    assert!(development_receipt.len() > 60 * 1024);
-    assert!(development_receipt.len() <= 64 * 1024);
-    store
-        .commit_import(&armed.transfer_id, &development_receipt, now + 4)
-        .expect("consume legacy transfer");
-    drop(store);
-    rewrite_state_as_v1(&root.join("state.json"));
-
-    let reopened = ManagedContextTransferStore::open(root.clone())
-        .expect("schema-v1 consumed transfer cannot block startup");
-    assert!(reopened
-        .get_status(&armed.transfer_id, &armed.capability, &caller, now + 5)
-        .is_err());
-    fs::remove_dir_all(root).expect("remove transfer root");
-}
-
-#[test]
-fn legacy_consumed_marker_capacity_never_persists_an_unstartable_state() {
+fn consumed_marker_capacity_never_persists_an_unstartable_state() {
     let now = current_time_ms();
 
-    let full_root = test_root("legacy-consumed-capacity-full");
-    write_legacy_consumed_state(&full_root, MAX_TRANSFER_RECORDS, now);
+    let full_root = test_root("consumed-capacity-full");
+    write_v3_consumed_state(&full_root, MAX_TRANSFER_RECORDS);
     let full = ManagedContextTransferStore::open(full_root.clone())
-        .expect("migrate a full legacy consumed-marker set");
+        .expect("open a full consumed-marker set");
     let mut rejected = arm_request(b"new archive", now + 10_000);
     rejected.plan.context_id = "context-after-full-migration".to_string();
     rejected.destination_parent = full_root.join("destinations");
@@ -1696,10 +1590,10 @@ fn legacy_consumed_marker_capacity_never_persists_an_unstartable_state() {
         .expect("full migrated marker state remains restartable");
     fs::remove_dir_all(full_root).expect("remove full marker root");
 
-    let boundary_root = test_root("legacy-consumed-capacity-boundary");
-    write_legacy_consumed_state(&boundary_root, MAX_TRANSFER_RECORDS - 1, now);
+    let boundary_root = test_root("consumed-capacity-boundary");
+    write_v3_consumed_state(&boundary_root, MAX_TRANSFER_RECORDS - 1);
     let store = ManagedContextTransferStore::open(boundary_root.clone())
-        .expect("migrate a boundary legacy consumed-marker set");
+        .expect("open a boundary consumed-marker set");
     let archive = b"boundary archive";
     let mut request = arm_request(archive, now + 10_000);
     request.plan.context_id = "context-final-marker".to_string();
@@ -1875,63 +1769,22 @@ fn startup_accepts_a_missing_workspace_parent_for_interrupted_and_failed_imports
     }
 }
 
-fn rewrite_state_as_v1(path: &std::path::Path) {
-    let mut state: serde_json::Value = serde_json::from_slice(
-        &fs::read(path).expect("read current transfer state before v1 rewrite"),
-    )
-    .expect("parse current transfer state before v1 rewrite");
-    state["schema_version"] = serde_json::json!(1);
-    for entry in state["entries"]
-        .as_object_mut()
-        .expect("transfer entries")
-        .values_mut()
-    {
-        entry
-            .as_object_mut()
-            .expect("transfer entry")
-            .remove("context_id");
-    }
-    fs::write(
-        path,
-        serde_json::to_vec(&state).expect("serialize v1 state"),
-    )
-    .expect("write v1 transfer state");
-}
-
-fn write_legacy_consumed_state(root: &std::path::Path, count: usize, now: u64) {
-    let store = ManagedContextTransferStore::open(root.to_path_buf())
-        .expect("open legacy marker fixture store");
-    let mut request = arm_request(b"legacy marker template", now + 10_000);
-    request.destination_parent = root.join("destinations");
-    store.arm(request, now).expect("arm legacy marker template");
-    let template = store
-        .lock_state()
-        .entries
-        .values()
-        .next()
-        .expect("legacy marker template")
-        .clone();
-    drop(store);
-
-    let mut state = PersistedTransferState {
+fn write_v3_consumed_state(root: &std::path::Path, count: usize) {
+    ensure_private_directory(root).expect("create v3 marker root");
+    let state = PersistedTransferState {
         owner_context_authorities: BTreeMap::new(),
-        schema_version: 2,
+        schema_version: 3,
         entries: std::collections::BTreeMap::new(),
-        consumed_context_ids: std::collections::BTreeSet::new(),
+        consumed_context_ids: (0..count)
+            .map(|index| format!("consumed-context-{index}"))
+            .collect(),
         applied_contexts: std::collections::BTreeMap::new(),
     };
-    for index in 0..count {
-        let mut entry = template.clone();
-        entry.phase = ManagedContextTransferPhase::Consumed;
-        entry.legacy_context_id = format!("legacy-context-{index}");
-        entry.completed_at_ms = Some(now);
-        state.entries.insert(format!("ctx_legacy_{index}"), entry);
-    }
     write_private_state_file(
         &root.join("state.json"),
-        &serde_json::to_vec(&state).expect("serialize legacy marker fixture"),
+        &serde_json::to_vec(&state).expect("serialize v3 marker fixture"),
     )
-    .expect("write legacy marker fixture");
+    .expect("write v3 marker fixture");
 }
 
 fn claimed(claim: ManagedContextImportClaim) -> ReadyManagedContextImport {
