@@ -104,7 +104,7 @@ test('MP-11 a queued old-connection context event cannot claim the new connectio
  } finally {await b.close();}
 });
 
-test('MP-11 a new unique context gets a fresh owner even when its numeric ID and loader are reused',async()=>{
+ test('MP-11 a new unique context gets a fresh owner even when its numeric ID and loader are reused',async()=>{
  const f=preloadedFixture();f.emit(f.context);
  const previous=await f.b.ensureFocusWorld(f.connection,'s','t',f.frame);previous.mirror2Installed=true;
  f.emit({...f.context,uniqueId:'replacement-unique-world'});
@@ -112,4 +112,47 @@ test('MP-11 a new unique context gets a fresh owner even when its numeric ID and
  assert.notEqual(current,previous);assert.equal(current.mirror2Installed,undefined);assert.equal(current.uniqueContextId,'replacement-unique-world');
  f.b.recordConnectionEvent({sessionId:'s',method:'Runtime.executionContextDestroyed',params:{executionContextId:7,executionContextUniqueId:f.context.uniqueId}});
  assert.equal(f.b.focusWorldsByTarget.get('t'),current);
+});
+
+test('Row 1449: late createIsolatedWorld rejection after observed win and navigation does not trigger unhandledRejection, and missing contextId is not cached', async () => {
+  const f = preloadedFixture();
+  const created = deferred();
+  f.connection.send = () => created.promise;
+  let unhandled = null;
+  const onUnhandled = err => { unhandled = err; };
+  process.once('unhandledRejection', onUnhandled);
+  try {
+    const first = f.b.ensureFocusWorld(f.connection, 's', 't', f.frame);
+    // Observed preload wins the race before Page.createIsolatedWorld returns.
+    f.emit(f.context);
+    const world = await first;
+    assert.equal(world.contextId, 7);
+    // Page navigates away, evicting `world` from focusWorldsByTarget.
+    f.b.recordConnectionEvent({ sessionId: 's', method: 'Page.frameNavigated', params: { frame: { id: 'top', loaderId: 'doc-2' } } });
+    assert.equal(f.b.focusWorldsByTarget.has('t'), false);
+    // Now the abandoned Page.createIsolatedWorld rejects; must NOT cause unhandledRejection!
+    created.reject(new Error('late navigation abort'));
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(unhandled, null, 'abandoned createIsolatedWorld rejection after observed win must not be unhandled');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  // Case 2: Page.createIsolatedWorld returning no valid executionContextId must reject and not cache a broken world.
+  const b2 = browser();
+  const badConn = { send: async () => ({}) };
+  await assert.rejects(
+    b2.ensureFocusWorld(badConn, 's', 't', { id: 'top', loaderId: 'doc' }),
+    /isolated focus world unavailable/,
+  );
+  assert.equal(b2.focusWorldsByTarget.has('t'), false, 'broken world without executionContextId must not be cached');
+
+  // Case 3: Inspector.targetCrashed and Inspector.detached evict the cached focus world.
+  for (const method of ['Inspector.targetCrashed', 'Inspector.detached']) {
+    const f3 = preloadedFixture();
+    f3.emit(f3.context);
+    assert.equal(f3.b.focusWorldsByTarget.has('t'), true);
+    f3.b.recordConnectionEvent({ sessionId: 's', method, params: {} });
+    assert.equal(f3.b.focusWorldsByTarget.has('t'), false, `${method} must evict cached focus world`);
+  }
 });

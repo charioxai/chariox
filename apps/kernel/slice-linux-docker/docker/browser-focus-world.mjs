@@ -13,7 +13,12 @@ export async function ensureFocusWorld(browser, connection, sessionId, targetId,
         const result = await connection.send('Page.createIsolatedWorld', {
           frameId: frame.id, worldName: FOCUS_WORLD, grantUniveralAccess: false,
         }, sessionId, { timeoutMs });
-        if (!creating.uniqueContextId) creating.contextId = result?.executionContextId;
+        if (!creating.uniqueContextId) {
+          if (!Number.isSafeInteger(result?.executionContextId) || result.executionContextId <= 0) {
+            throw new Error('MP-11: isolated focus world unavailable');
+          }
+          creating.contextId = result.executionContextId;
+        }
         return creating;
       } catch (error) {
         // A trusted creation event is sufficient even if the redundant CDP
@@ -41,7 +46,7 @@ export function recordFocusWorld(browser, message) {
   if(!targetId)return;
   const cache=browser.focusWorldsByTarget,world=cache.get(targetId);
   const owned=world?.connection===browser.connection&&world.sessionId===sessionId;
-  if(message.method==='Runtime.executionContextsCleared') {
+  if(message.method==='Runtime.executionContextsCleared'||message.method==='Inspector.targetCrashed'||message.method==='Inspector.detached') {
     if(owned)cache.delete(targetId);
     return;
   }
