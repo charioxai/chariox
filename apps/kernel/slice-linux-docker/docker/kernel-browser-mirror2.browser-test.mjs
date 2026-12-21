@@ -4359,3 +4359,36 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: observer textCodePoints and nativeAbsentFonts pierce open Shadow DOM and same-origin iframes without reading password values', () => mirrored(
+  `<meta charset="utf-8"><style>body { margin: 0; font-family: sans-serif; }</style>
+  <div id="iconHost"></div>
+  <input id="pw" type="password" value="&#xe955;" placeholder="Pass">
+  <iframe id="sameFrame" srcdoc="<!doctype html><meta charset=utf-8><style>i::before{content:'\\e902'}</style><p>&#xe903;<i></i></p>"></iframe>
+  <script>
+    const sr = document.getElementById('iconHost').attachShadow({ mode: 'open' });
+    sr.innerHTML = '<style>.ico{font-family:"CharioxAbsentShadowFace1449",sans-serif}.ico::before{content:"\\\\e901"}</style><span class="ico">Hi</span>';
+  </script>`,
+  async ({ next, host, subscription_id }) => {
+    await settle(150);
+    const snap = await next(500);
+    const stream = host.mirror.streams.get(subscription_id);
+    const cps = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.textCodePoints()`);
+    const cpSet = new Set(cps);
+    assert.equal(cpSet.has(0xe901), true, 'Shadow DOM ::before icon glyph U+E901 must be collected by textCodePoints');
+    assert.equal(cpSet.has(0xe902), true, 'same-origin iframe ::before icon glyph U+E902 must be collected by textCodePoints');
+    assert.equal(cpSet.has(0xe903), true, 'same-origin iframe text glyph U+E903 must be collected by textCodePoints');
+    assert.equal(cpSet.has(0xe955), false, 'password input value must not leak codepoints into textCodePoints');
+
+    // Verify nativeAbsentFonts reports the absent family declared only inside open Shadow DOM (arrives after the 400 ms stacks settle).
+    const absent = new Set((snap.ops ?? []).filter(op => op.op === 'fonts').flatMap(op => op.absent ?? []));
+    for (let i = 0; i < 4 && !absent.has('charioxabsentshadowface1449'); i++) {
+      const p = await next(1000).catch(() => null);
+      if (!p) break;
+      for (const op of p.ops ?? []) if (op.op === 'fonts') for (const f of op.absent ?? []) absent.add(f);
+    }
+    assert.equal(absent.has('charioxabsentshadowface1449'), true, `Shadow DOM absent font family must be reported, got ${JSON.stringify([...absent])}`);
+  },
+  {},
+  { font_requirements: true, font_absent: true },
+));

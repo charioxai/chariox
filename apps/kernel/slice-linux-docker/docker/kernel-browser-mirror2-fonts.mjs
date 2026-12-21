@@ -19,14 +19,24 @@ export function nativeFontRequirements(document, descriptor, hash) {
 // `installed` memoizes the per-machine answer. Self-contained: it is injected into the isolated world as source.
 export function nativeAbsentFonts(root, installed) {
   const view = root.defaultView;
-  if (!view || root.fonts.size > 4096) return [];
+  if (!view || typeof view.getComputedStyle !== 'function' || root.fonts.size > 4096) return [];
   const generic = new Set(['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'math', 'emoji', 'fangsong', '-webkit-body', 'inherit', 'initial', 'unset']);
   const faces = new Set();
   for (const font of root.fonts) faces.add(font.family.replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase());
-  const stacks = new Set(), all = root.getElementsByTagName('*'), deadline = performance.now() + 30;
-  for (let i = 0; i < all.length && i < 4000 && stacks.size < 256; i++) {
+  const stacks = new Set(), deadline = performance.now() + 30;
+  const walk = Boolean(root.documentElement);
+  const queue = walk ? [root.documentElement] : [...(root.getElementsByTagName?.('*') ?? [])];
+  for (let i = 0; i < queue.length && i < 4000 && stacks.size < 256; i++) {
     if ((i & 63) === 63 && performance.now() > deadline) break;
-    stacks.add(view.getComputedStyle(all[i]).fontFamily);
+    const el = queue[i];
+    stacks.add(view.getComputedStyle(el).fontFamily);
+    if (!walk) continue;
+    if (el.shadowRoot && queue.length < 4000) {
+      for (const child of el.shadowRoot.children) if (queue.length < 4000) queue.push(child);
+    }
+    if (el.children) {
+      for (const child of el.children) if (queue.length < 4000) queue.push(child);
+    }
   }
   let context = null;
   const width = family => { context.font = `64px ${family}`; return context.measureText('mmmmmmmmmmlliWi@#').width; };
