@@ -7,7 +7,7 @@ warmHeadStyle("settings-device", settingsDeviceStyles)
 // rows to pick a section and open machine setup.
 import type { KernelAccessGrantsService } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
-import { lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { KioskWifiContext } from "./shell-link.js"
 import { LocalWifiButton } from "./local-wifi.js"
 import { useSelectedMachine } from "./selected-machine.js"
@@ -228,7 +228,8 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
     const saved = saveSettingsSection(services.storage, next)
     if (!saved.saved) reportUiError("settings.section-save", saved.reason)
   }
-  useLayoutEffect(() => {
+  // Move focus after paint via useEffect so opening a subpage or tapping < Settings avoids a synchronous pre-paint layout flush (Row 1394).
+  useEffect(() => {
     if (!phone) {
       entered.current = false
       returned.current = null
@@ -278,7 +279,14 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   }, [request, destination, acknowledgeRequest, select])
   const showList = !phone || (editor ? !nodeDetail : !detail)
   const showWorkspace = !phone || (editor ? nodeDetail : detail)
-  useFastTouchTap(list, Boolean(phone && showList), "[data-settings-section], [data-phone-page-back]", ".room-panel")
+  const preloadDeviceSettings = useCallback((target: HTMLElement) => {
+    if (!target.hasAttribute("data-device-settings-section") || deviceModule) return
+    void import("./device-settings/device-settings-page.js").then(
+      module => setDeviceModule(current => current ?? module),
+      () => {},
+    )
+  }, [deviceModule])
+  useFastTouchTap(list, Boolean(phone && showList), "[data-settings-section], [data-phone-page-back]", ".room-panel", preloadDeviceSettings)
   useFastTouchTap(workspace, Boolean(phone && showWorkspace), "[data-phone-page-back]")
   useEffect(() => {
     if (!showWorkspace || !selectedKernel || !isDeviceSettingsSection(effectiveSection) || deviceModule) return

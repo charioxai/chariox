@@ -12398,3 +12398,44 @@ test("1394 Wave 133: useComposerSize skips 0-width hidden ResizeObserver reads a
     window.matchMedia = prevMatchMedia
   }
 })
+
+test("1394 Wave 134: PhoneFiles skips synchronous scrollTop=0 layout writes on initial mount and restores scrollTop on folder return", async () => {
+  const { PhoneFiles } = await import("./programs/files/phone-files.js")
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const scrollTopWrites: number[] = []
+  const origDesc = Object.getOwnPropertyDescriptor(window.Element.prototype, "scrollTop")
+  let currentScroll = 0
+  Object.defineProperty(window.Element.prototype, "scrollTop", {
+    configurable: true,
+    get() { return currentScroll },
+    set(v: number) { currentScroll = v; scrollTopWrites.push(v) },
+  })
+  const entries = [
+    { path: "/a", name: "a", kind: "directory" as const, size: 0, modifiedMs: null },
+    { path: "/b.txt", name: "b.txt", kind: "file" as const, size: 12, modifiedMs: null },
+  ]
+  const ctx = {
+    selected: new Set<string>(),
+    cut: new Set<string>(),
+    open: () => {},
+    menu: () => {},
+  } as unknown as Parameters<typeof PhoneFiles>[0]["context"]
+  const read = { listing: { entries }, loading: false, refusal: null } as unknown as Parameters<typeof PhoneFiles>[0]["read"]
+  const root = createRoot(host)
+  try {
+    await act(async () => { root.render(<PhoneFiles folder="/" active={null} read={read} context={ctx} viewer={null} restore={() => {}} />) })
+    assert.strictEqual(scrollTopWrites.length, 0, "initial cold mount must not write scrollTop=0 synchronously")
+    const listEl = host.querySelector<HTMLElement>(".phone-files-list")!
+    currentScroll = 180
+    listEl.dispatchEvent(new window.Event("scroll"))
+    await act(async () => { root.render(<PhoneFiles folder="/a" active={null} read={read} context={ctx} viewer={null} restore={() => {}} />) })
+    assert.deepEqual(scrollTopWrites, [0], "navigating to a new folder resets scrollTop to 0")
+    await act(async () => { root.render(<PhoneFiles folder="/" active={null} read={read} context={ctx} viewer={null} restore={() => {}} />) })
+    assert.deepEqual(scrollTopWrites, [0, 180], "returning to previously scrolled folder restores saved scrollTop")
+  } finally {
+    if (origDesc) Object.defineProperty(window.Element.prototype, "scrollTop", origDesc)
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})
