@@ -51,6 +51,27 @@ def warn_missing_browser_desktop_tools(*, which=None, stream=None):
     return missing
 
 
+def warn_missing_sensor_daemon(*, has_sdsp=None, which=None, stream=None):
+    """Warn clearly (read-only) on SDM845/SDSP devices if hexagonrpcd is not installed."""
+    sdsp = Path("/dev/fastrpc-sdsp").exists() if has_sdsp is None else bool(has_sdsp)
+    if not sdsp:
+        return False
+    if which is None:
+        search_path = os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+        lookup = lambda cmd: shutil.which(cmd, path=search_path)
+    else:
+        lookup = which
+    if lookup("hexagonrpcd"):
+        return False
+    out = sys.stderr if stream is None else stream
+    print(
+        "WARNING: /dev/fastrpc-sdsp is present but hexagonrpcd is missing; "
+        "in-call proximity blanking requires: apt-get install -y --no-install-recommends hexagonrpcd",
+        file=out,
+    )
+    return True
+
+
 @dataclass(frozen=True)
 class File:
     source: str
@@ -89,6 +110,12 @@ def release_files(user, home, root, *, kiosk, bundle):
     if (bundle / touch_boost).is_file() or (bundle / (touch_boost + ".service")).is_file():
         files.append(File(touch_boost, lib / "chariox-touch-boost", "chariox-touch-boost", 0o755))
         files.append(File(touch_boost + ".service", units / "chariox-touch-boost.service", "chariox-touch-boost"))
+    ssc_prox = "sensors/chariox-ssc-proximity"
+    ssc_dbus = "sensors/50-chariox-ssc-proximity.conf"
+    if (bundle / ssc_prox).is_file() or (bundle / (ssc_prox + ".service")).is_file() or (bundle / ssc_dbus).is_file():
+        files.append(File(ssc_prox, lib / "chariox-ssc-proximity", "chariox-ssc-proximity", 0o755))
+        files.append(File(ssc_prox + ".service", units / "chariox-ssc-proximity.service", "chariox-ssc-proximity"))
+        files.append(File(ssc_dbus, root / "etc/dbus-1/system.d/50-chariox-ssc-proximity.conf", "chariox-ssc-proximity"))
     for name in ("chariox-ringd", "chariox-volume-osd"):
         files.append(File("audio/" + name, lib / name, "chariox-ringd", 0o755))
     files.append(File("audio/chariox-ringd.service", root / "etc/systemd/user/chariox-ringd.service", "chariox-ringd"))
@@ -185,7 +212,7 @@ def verify_bundle(bundle, items):
         "BUILD_INFO", "provision-phone.sh", "lockdown.sh", "autologin.sh", "phone_update.py",
         "call-audio/call-audio-modules.sh", "lib/chariox/call-audio/SHA256SUMS", "lib/chariox/call-audio/MANIFEST",
         "polkit/50-chariox-device.rules", "ucm2/OnePlus/enchilada/VoiceCall.conf",
-        "camera/camera-access.sh", "power/install-touch-boost.sh",
+        "camera/camera-access.sh", "power/install-touch-boost.sh", "sensors/install-ssc-proximity.sh",
     })
     known.add("lockdown/cx-monogram.png")
     known.update("lockdown/" + name for name in KIOSK_MODULES)
@@ -423,6 +450,7 @@ def main():
     if not (bundle / "BUILD_INFO").is_file() or not installed:
         parser.error("use the complete phone image on an already provisioned phone")
     warn_missing_browser_desktop_tools()
+    warn_missing_sensor_daemon()
     items = release_files(owner.pw_name, home, Path("/"), kiosk=Path("/etc/chariox/lockdown").exists(), bundle=bundle)
 
     def interrupt(*_):

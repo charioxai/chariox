@@ -179,7 +179,8 @@ apply() {
   local PACKAGES=(phoc squeekboard chromium plymouth plymouth-label dconf-cli curl ca-certificates python3 python3-gi gir1.2-gtk-3.0
                   gir1.2-gtklayershell-0.1 gir1.2-atspi-2.0 at-spi2-core) missing=() p
   # The OnePlus 6 boot image is rebuilt with the tools Mobian's zz-qcom-bootimg uses.
-  on_oneplus6 && PACKAGES+=(mkbootimg qbootctl iio-sensor-proxy)
+  # hexagonrpcd initializes the SDM845 SLPI sensor registry so proximity reaches net.hadess.SensorProxy.
+  on_oneplus6 && PACKAGES+=(mkbootimg qbootctl iio-sensor-proxy hexagonrpcd)
   [[ $PROFILE == dev ]] && PACKAGES+=(openssh-server)
   for p in "${PACKAGES[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p"); done
   if (( ${#missing[@]} )); then

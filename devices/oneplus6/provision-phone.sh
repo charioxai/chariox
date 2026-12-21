@@ -130,7 +130,8 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          network/install-mobile-data.sh network/install-link-watch.sh network/chariox-link-watch network/chariox-link-watch.service \
          network/install-resolver-fallback.sh network/chariox-resolver-fallback.conf \
          network/nm-wifi-5ghz.sh network/nm-wifi-5ghz.conf network/install-usb-fallback.sh camera/camera-access.sh \
-         power/install-touch-boost.sh power/chariox-touch-boost power/chariox-touch-boost.service; do
+         power/install-touch-boost.sh power/chariox-touch-boost power/chariox-touch-boost.service \
+         sensors/install-ssc-proximity.sh sensors/chariox-ssc-proximity sensors/chariox-ssc-proximity.service sensors/50-chariox-ssc-proximity.conf; do
   [[ -f $here/$f ]] || die "bundle is missing $f"
 done
 # A locked-down phone has no phone shell to come back to: the way back is a reflash (fastboot).
@@ -148,6 +149,9 @@ put_user() {
 }
 
 # --- 2. Packages ------------------------------------------------------------------------------
+if [[ $(tr -d '\0' < /proc/device-tree/model 2>/dev/null || true) == "OnePlus 6" || -e /dev/fastrpc-sdsp ]]; then
+  PACKAGES+=(hexagonrpcd)
+fi
 missing=()
 for p in "${PACKAGES[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p"); done
 if (( ${#missing[@]} )); then
@@ -363,6 +367,9 @@ if (( DRY )); then bash "$here/network/nm-wifi-5ghz.sh" --dry-run; else bash "$h
 
 # --- 3l. Event-driven touchscreen CPU DVFS boost (zero idle wakeups, restores floor after tap).
 if (( DRY )); then bash "$here/power/install-touch-boost.sh" --dry-run; else bash "$here/power/install-touch-boost.sh"; fi
+
+# --- 3m. Qualcomm SSC proximity bridge (net.hadess.SensorProxy) for in-call blanking (row 1269).
+if (( DRY )); then bash "$here/sensors/install-ssc-proximity.sh" --dry-run; else bash "$here/sensors/install-ssc-proximity.sh"; fi
 
 # --- 4. Provider CLIs (official arm64 packages, pinned) -----------------------------------------
 envfile="$HOME_/.config/chariox/kernel.env"; envlines=(); env_changed=0
