@@ -10,6 +10,8 @@ import { useMarkdownLibrary } from "./markdown-library-chunk.js"
 import { PaneClipboardContext } from "./pane-clipboard.js"
 import { FileReference, isSafeLinkHref, PaneAppLinkContext, PaneMentionContext, ReferenceText } from "./pane-references.js"
 export { PaneAppLinkContext, PaneMentionContext } from "./pane-references.js"
+import { ActionControl } from "./action-control.js"
+import { useAgentPaneCommands } from "./agent-pane-commands.js"
 import { Icon } from "./icon.js"
 import { disclose } from "./use-pane-scroll.js"
 import { ImageUnavailable, PaneImage, SvgFigure, WorkspaceImage } from "./pane-images.js"
@@ -343,12 +345,34 @@ export const PaneCode = memo(function PaneCode({ text, language = "", filename =
   // Code in a language is coloured once its block is closed, and then links nothing; until then its lines are drawn as that
   // plain text, so a path is never a link that the closed block takes away.
   const coloured = Boolean(language) && language !== "text" && language !== "stacktrace" && !diff
-  const more = hidden ? <button type="button" className={`ap-code-more${output ? " top" : ""}`} onClick={event => { disclose(event.currentTarget.closest<HTMLElement>("figure") ?? event.currentTarget); setExpanded(true) }}>Show {hidden} {output ? "earlier" : "more"} lines</button> : null
-  return <figure className={`ap-code${numbered ? " numbered" : ""}${diff ? " diff" : ""}${output ? " term" : ""}${bare ? output ? " bare" : " command" : ""}${hidden ? output ? " clipped-top" : " clipped" : ""}`}>
-    {bare ? null : <figcaption className="ap-code-head"><span>{output ? "output" : language || "text"}</span>{filename ? <span className="ap-code-name" data-tooltip={filename} data-tooltip-overflow="">{filename}</span> : null}<span className="ap-code-actions"><button type="button" className="work-icon-action" aria-label={copy} title={copy} onClick={() => {
-      if (!clipboard) { setCopy("Copy unavailable"); return }
-      void clipboard.writeText(source).then(() => setCopy("Copied"), () => setCopy("Copy failed")).then(() => setTimeout(() => setCopy(offer), 1500))
-    }}><Icon name="copy" /></button></span></figcaption>}
+  const figure = useRef<HTMLElement | null>(null)
+  const copyCode = () => {
+    if (!clipboard) { setCopy("Copy unavailable"); return false }
+    void clipboard.writeText(source).then(() => setCopy("Copied"), () => setCopy("Copy failed")).then(() => setTimeout(() => setCopy(offer), 1500))
+    return true
+  }
+  useAgentPaneCommands(figure, envelope => {
+    if (envelope.handled) return
+    if (envelope.command.kind === "disclosure" && hidden) {
+      if (envelope.command.target && filename && !filename.toLowerCase().includes(envelope.command.target.toLowerCase())) return
+      const next = envelope.command.action === "collapse" ? false : true
+      setExpanded(next)
+      envelope.handled = true
+      envelope.detail = { expanded: next, ...(filename ? { filename } : {}) }
+    } else if (envelope.command.kind === "copy") {
+      const pane = figure.current?.closest("[data-room-pane], [data-sub-agent-pane], [data-carried-agent]")
+      const blocks = pane ? [...pane.querySelectorAll("figure.ap-code")] : []
+      const at = figure.current ? blocks.indexOf(figure.current) : -1
+      const wanted = envelope.command.index ?? blocks.length - 1
+      if (at !== wanted) return
+      envelope.handled = true
+      if (!copyCode()) { envelope.code = "copy_unavailable"; envelope.message = "Clipboard is unavailable in this pane." }
+      else envelope.detail = { copied: true, index: at }
+    }
+  })
+  const more = hidden ? <ActionControl action="pane.disclosure"><button type="button" className={`ap-code-more${output ? " top" : ""}`} onClick={event => { disclose(event.currentTarget.closest<HTMLElement>("figure") ?? event.currentTarget); setExpanded(true) }}>Show {hidden} {output ? "earlier" : "more"} lines</button></ActionControl> : null
+  return <figure ref={figure} className={`ap-code${numbered ? " numbered" : ""}${diff ? " diff" : ""}${output ? " term" : ""}${bare ? output ? " bare" : " command" : ""}${hidden ? output ? " clipped-top" : " clipped" : ""}`}>
+    {bare ? null : <figcaption className="ap-code-head"><span>{output ? "output" : language || "text"}</span>{filename ? <span className="ap-code-name" data-tooltip={filename} data-tooltip-overflow="">{filename}</span> : null}<span className="ap-code-actions"><ActionControl action="pane.copy"><button type="button" className="work-icon-action" aria-label={copy} title={copy} onClick={() => { copyCode() }}><Icon name="copy" /></button></ActionControl></span></figcaption>}
     {output ? more : null}
     <pre><code>{visible.map((line, index) => <span key={index} className={`l${diff ? line.startsWith("+") ? " add" : line.startsWith("-") ? " del" : line.startsWith("@@") ? " hunk" : "" : ""}`} style={{ "--i": line.match(LEADING_INDENT)?.[0].replace(/\t/g, "  ").length ?? 0 } as React.CSSProperties}>{output ? ansiLine(line) : !coloured ? <ReferenceText text={line || "\u200b"} /> : highlight ? highlightedLine(line, language) : line || "\u200b"}</span>)}</code></pre>
     {!output ? more : null}

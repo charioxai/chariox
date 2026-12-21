@@ -5,6 +5,8 @@
 // sub-agent holds for the person is an ordinary question card of the room agent, never shown here.
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import type { AgentRef, Navigator } from "@chariox/terminal-domain"
+import { ActionControl } from "./action-control.js"
+import { useAgentPaneCommands } from "./agent-pane-commands.js"
 import { useDeferredChunk } from "./deferred-chunk.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
@@ -33,15 +35,22 @@ export function SubAgentsStripe({ navigator, room, tree, onOpenSubAgent, readOnl
   const text = unreachable ? `${tree.nodes.length} ${tree.nodes.length === 1 ? "sub-agent" : "sub-agents"} not reachable` : stripe?.text
   // The stripe arrives at the top of a stack that may be scrolled to its end: show it (not scrollIntoView: the stripe's entry animation offsets its box).
   useLayoutEffect(() => { if (row.current?.parentElement) row.current.parentElement.scrollTop = 0 }, [])
+  useAgentPaneCommands(row, envelope => {
+    if (envelope.command.kind !== "subAgents") return
+    envelope.handled = true
+    const next = envelope.command.open ?? !open
+    setOpen(next)
+    envelope.detail = { open: next }
+  })
   if (!stripe) return null
   const warm = () => { void loadSubAgentUi().catch(() => {}) }
   return (
     <>
       <article ref={row} className="agent-work-item ap-enter" data-sub-agents-stripe data-needs-you={!unreachable && stripe.needsYou ? "" : undefined}>
         <span className="work-kind">Agents</span>
-        <button type="button" className="work-copy" data-action="open-sub-agents" data-tooltip={text} data-tooltip-overflow="span" aria-label={`Sub-agents: ${text}. Open the list`} aria-haspopup="dialog" onPointerEnter={warm} onFocus={warm} onClick={() => setOpen(true)}><span>{text}</span></button>
+        <ActionControl action="agent.sub_agents"><button type="button" className="work-copy" data-action="open-sub-agents" data-tooltip={text} data-tooltip-overflow="span" aria-label={`Sub-agents: ${text}. Open the list`} aria-haspopup="dialog" onPointerEnter={warm} onFocus={warm} onClick={() => setOpen(true)}><span>{text}</span></button></ActionControl>
         {!readOnly && !unreachable && stripe.running.length > 0
-          ? <button type="button" className="work-icon-action work-delete" data-action="stop-sub-agents" aria-label={`Cancel ${stripe.running.length} running ${stripe.running.length === 1 ? "sub-agent" : "sub-agents"}`} data-tooltip="Cancel all" aria-haspopup="dialog" disabled={stop.busy} onClick={() => setConfirming({ room, running: stripe.running })}><Icon name="close" /></button>
+          ? <ActionControl action="agent.sub_agents"><button type="button" className="work-icon-action work-delete" data-action="stop-sub-agents" aria-label={`Cancel ${stripe.running.length} running ${stripe.running.length === 1 ? "sub-agent" : "sub-agents"}`} data-tooltip="Cancel all" aria-haspopup="dialog" disabled={stop.busy} onClick={() => setConfirming({ room, running: stripe.running })}><Icon name="close" /></button></ActionControl>
           : null}
       </article>
       {open ? <SubAgentsCardHost navigator={navigator} room={room} tree={tree} unreachable={unreachable} onOpenSubAgent={onOpenSubAgent} onClose={() => setOpen(false)} /> : null}
@@ -59,8 +68,8 @@ export function CancelAllConfirmation({ label, action, question, keep, onClose, 
       <div className="app-popup-body">
         <p>{question}</p>
         <div className="dialog-actions">
-          <button type="button" className="button-secondary" data-autofocus data-action={`keep-${action}`} onClick={onClose}>{keep}</button>
-          <button type="button" className="button-danger" data-solid="true" data-action={`confirm-cancel-${action}`} onClick={onConfirm}>Cancel all</button>
+          <ActionControl action="agent.sub_agents"><button type="button" className="button-secondary" data-autofocus data-action={`keep-${action}`} onClick={onClose}>{keep}</button></ActionControl>
+          <ActionControl action="agent.sub_agents"><button type="button" className="button-danger" data-solid="true" data-action={`confirm-cancel-${action}`} onClick={onConfirm}>Cancel all</button></ActionControl>
         </div>
       </div>
     </Overlay>

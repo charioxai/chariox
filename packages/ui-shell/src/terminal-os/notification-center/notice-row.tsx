@@ -3,13 +3,15 @@
 import { ShellLink } from "../shell-link.js"
 import { runtimeCardClass, runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 // A for-your-information or App notification card (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 5.1 & 17).
-import { useState, type ReactNode } from "react"
+import { useRef, useState, type ReactNode } from "react"
 import type { PersonInboxNotice } from "@chariox/terminal-domain"
 
 import { useMinuteNow } from "../minute-tick.js"
+import { ActionControl } from "../action-control.js"
 import { Overlay } from "../overlay.js"
 import { formatRecentTimestamp } from "../recent-timestamp.js"
 import { ScrollableMessage } from "./scrollable-message.js"
+import { useSettingsCommands } from "../ui-actions/settings-commands.js"
 
 const webLink = (link: string | null): string | null => link && /^https?:\/\//i.test(link) ? link : null
 
@@ -52,6 +54,15 @@ export function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held
   const registered = runtimeCardClass(cardType) !== undefined
   const now = useMinuteNow(registered)
   const [reading, setReading] = useState(false)
+  const root = useRef<HTMLElement>(null)
+  useSettingsCommands(root, envelope => {
+    if (envelope.command.kind !== "notificationsCard") return
+    const { action, cardId: target } = envelope.command
+    if (target && target !== cardId) return
+    if (action === "read_detail" && notice.body) { envelope.handled = true; setReading(true); envelope.detail = { card_id: cardId, reading: true } }
+    else if (action === "close_detail" && reading) { envelope.handled = true; setReading(false); envelope.detail = { card_id: cardId, reading: false } }
+    else if (action === "mark_read" && onDismiss && !held) { envelope.handled = true; onDismiss(); envelope.detail = { card_id: cardId, dismissed: true } }
+  })
   if (!registered) return null
   const noisy = notice.folded > 0
   const fromKernel = notice.origin === "kernel"
@@ -74,15 +85,15 @@ export function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held
   </Overlay> : null
 
   if (origin === null && !originBadge) {
-    return <article className={`agent-work-item${notice.read ? "" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} aria-label={paneWords}>
+    return <article ref={root} className={`agent-work-item${notice.read ? "" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-notice-card-id={cardId} aria-label={paneWords}>
       <span className="work-kind">{paneKind}</span>
-      {notice.body ? <button type="button" className="work-copy" data-action="read-notice" data-tooltip={paneWords} data-tooltip-overflow="span" aria-label={`${paneWords}. Read it`} onClick={() => setReading(true)}><span>{paneWords}</span></button>
+      {notice.body ? <ActionControl action="notifications.card"><button type="button" className="work-copy" data-action="read-notice" data-tooltip={paneWords} data-tooltip-overflow="span" aria-label={`${paneWords}. Read it`} onClick={() => setReading(true)}><span>{paneWords}</span></button></ActionControl>
         : <span className="work-copy" data-tooltip={paneWords} data-tooltip-overflow="span"><span>{paneWords}</span></span>}
       <span className="work-actions">
         {time ? <time className="work-countdown" title={`Sent ${new Date(notice.createdAtMs).toLocaleString()}`}>{time}</time> : null}
         {link && !held ? <ShellLink className="button-secondary button-compact" data-action="open-link" href={link} target="_blank" rel="noopener noreferrer" onClick={onOpenLink}>Open link</ShellLink> : null}
-        {notice.action && onAction ? <button type="button" className="button-inverted button-compact" data-action="notice-action" disabled={held} onClick={onAction}>{actionLabel}</button> : null}
-        {onDismiss ? <button type="button" className="button-secondary button-compact" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>Dismiss</button> : null}
+        {notice.action && onAction ? <ActionControl action="settings.open"><button type="button" className="button-inverted button-compact" data-action="notice-action" disabled={held} onClick={onAction}>{actionLabel}</button></ActionControl> : null}
+        {onDismiss ? <ActionControl action="notifications.card"><button type="button" className="button-secondary button-compact" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>Dismiss</button></ActionControl> : null}
         {menu}
       </span>
       {detail}
@@ -97,7 +108,7 @@ export function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held
   const tapOpensAction = Boolean((onOpenTarget || (showAction && notice.action?.kind !== "provider_sign_in")) && !held)
   const onTapBody = onOpenTarget ?? onAction
 
-  return <article className={`center-card${notice.read ? " is-read" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-card-id={cardId} aria-label={centerWords}>
+  return <article ref={root} className={`center-card${notice.read ? " is-read" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-card-id={cardId} data-notice-card-id={cardId} aria-label={centerWords}>
     <div className="center-card-head">
       <div className="center-card-top">
         <span className="center-card-kind">
@@ -110,24 +121,24 @@ export function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held
       </div>
     </div>
     {tapOpensAction
-      ? <button type="button" className="center-card-body center-card-title" data-action="open-notice-target" aria-label={centerWords} onClick={onTapBody}>
+      ? <ActionControl action="notifications.card"><button type="button" className="center-card-body center-card-title" data-action="open-notice-target" aria-label={centerWords} onClick={onTapBody}>
           <span>{centerWords}</span>
-        </button>
+        </button></ActionControl>
       : notice.body
-        ? <button type="button" className="center-card-body center-card-title" data-action="read-notice" aria-label={`${centerWords}. Read it`} onClick={() => setReading(true)}>
+        ? <ActionControl action="notifications.card"><button type="button" className="center-card-body center-card-title" data-action="read-notice" aria-label={`${centerWords}. Read it`} onClick={() => setReading(true)}>
             <span>{centerWords}</span>
-          </button>
+          </button></ActionControl>
         : <div className="center-card-body center-card-title"><span>{centerWords}</span></div>}
     <ScrollableMessage contentKey={notice.body}>
       {notice.body ? <span className="center-card-note">{notice.body}</span> : null}
     </ScrollableMessage>
     <div className={`center-card-foot${hasFooter ? "" : " is-empty"}`}>
       {hasFooter ? <div className="center-card-actions">
-        {showAction ? <button type="button" className="work-icon-action work-choice primary" data-action="notice-action" disabled={held} onClick={onAction}>{actionLabel}</button> : null}
+        {showAction ? <ActionControl action="settings.open"><button type="button" className="work-icon-action work-choice primary" data-action="notice-action" disabled={held} onClick={onAction}>{actionLabel}</button></ActionControl> : null}
         {showOpenLink ? <ShellLink className="work-icon-action work-choice" data-action="open-link" href={link!} target="_blank" rel="noopener noreferrer" onClick={onOpenLink}>Open link</ShellLink> : null}
-        {showReadIt ? <button type="button" className="work-icon-action work-choice" data-action="read-notice-action" onClick={() => setReading(true)}>Read it</button> : null}
-        {showMarkRead ? <button type="button" className="work-icon-action work-choice" data-action="mark-read" disabled={held} onClick={onMarkRead}>Mark read</button> : null}
-        {onDismiss ? <button type="button" className="work-icon-action work-choice" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>Dismiss</button> : null}
+        {showReadIt ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="read-notice-action" onClick={() => setReading(true)}>Read it</button></ActionControl> : null}
+        {showMarkRead ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="mark-read" disabled={held} onClick={onMarkRead}>Mark read</button></ActionControl> : null}
+        {onDismiss ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>Dismiss</button></ActionControl> : null}
       </div> : null}
     </div>
     {detail}

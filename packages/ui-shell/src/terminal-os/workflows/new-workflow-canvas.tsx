@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // A workflow window opened with no Room in focus: the empty canvas, with its Room chosen on it the way New Room chooses its
 // machine. Nothing is guessed: the workflow is created only in the Room the person picks.
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import type { KernelId, OutlineKernel } from "@chariox/terminal-domain"
 
+import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { OptionChooser } from "../option-chooser.js"
 import type { WorkflowRoom } from "./new-workflow.js"
+import type { WorkflowCommandEnvelope } from "./workflow-commands.js"
 
 const newRoomChoice = "new-room"
 const roomValue = (room: WorkflowRoom) => `${room.kernelId}/${room.id}`
@@ -28,6 +30,7 @@ export function NewWorkflowCanvas({ kernels, create, newRoom }: {
   /** Opens New Room; the Room it makes is then offered here. */
   readonly newRoom: () => void
 }) {
+  const canvasRef = useRef<HTMLElement>(null)
   const [menu, setMenu] = useState<HTMLElement | null>(null)
   const [creating, setCreating] = useState(false)
   const rooms = workflowRoomChoices(kernels)
@@ -39,10 +42,40 @@ export function NewWorkflowCanvas({ kernels, create, newRoom }: {
     setCreating(true)
     void create(chosen.room).finally(() => setCreating(false))
   }
-  return <section className="workspace-surface workspace-workflow new-workflow-surface" aria-label="Empty workflow canvas" data-new-workflow-canvas>
-    <button type="button" className="prompt-setting prompt-setting-machine" data-new-workflow-room aria-label="Room: choose where this workflow lives" aria-haspopup="menu" aria-expanded={menu !== null} aria-busy={creating || undefined} disabled={creating} onClick={event => setMenu(menu ? null : event.currentTarget)}>
+  useEffect(() => {
+    const host = canvasRef.current
+    if (!host) return
+    const onCommand = (event: Event) => {
+      const envelope = (event as CustomEvent<WorkflowCommandEnvelope>).detail
+      if (envelope.command.kind !== "chooseRoom") return
+      envelope.handled = true
+      if (envelope.command.newRoom) {
+        setMenu(null)
+        newRoom()
+        envelope.detail = { new_room: true }
+        return
+      }
+      const { kernelId, roomId } = envelope.command
+      const chosen = rooms.find(choice => choice.room.id === roomId && (!kernelId || choice.room.kernelId === kernelId))
+      if (!chosen) {
+        envelope.code = "room_not_found"
+        envelope.message = `Room "${roomId ?? ""}" is not offered on this New Workflow canvas.`
+        return
+      }
+      setMenu(null)
+      setCreating(true)
+      envelope.pending = create(chosen.room).then(
+        () => { envelope.detail = { room: chosen.room.id, kernel: chosen.room.kernelId } },
+        error => { envelope.code = "workflow_create_failed"; envelope.message = error instanceof Error ? error.message : String(error) },
+      ).finally(() => setCreating(false))
+    }
+    host.addEventListener("workflow-command", onCommand)
+    return () => host.removeEventListener("workflow-command", onCommand)
+  })
+  return <section ref={canvasRef} className="workspace-surface workspace-workflow new-workflow-surface" aria-label="Empty workflow canvas" data-new-workflow-canvas>
+    <ActionControl action="workflow.choose_room"><button type="button" className="prompt-setting prompt-setting-machine" data-new-workflow-room aria-label="Room: choose where this workflow lives" aria-haspopup="menu" aria-expanded={menu !== null} aria-busy={creating || undefined} disabled={creating} onClick={event => setMenu(menu ? null : event.currentTarget)}>
       <Icon name="room" /><span>Room</span>
-    </button>
+    </button></ActionControl>
     {menu ? <OptionChooser anchor={menu} label="Choose Room" choices={[...rooms, { value: newRoomChoice, label: "New Room…" }]} selected="" onClose={() => setMenu(null)} onChoose={choose} /> : null}
   </section>
 }

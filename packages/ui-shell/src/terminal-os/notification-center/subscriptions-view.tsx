@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Notification center's Subscriptions tab (OSS docs/NOTIFICATION_CENTER_PLAN.md section 6): one row per subscription of the person's
 // machines, and the inspector that says why it exists, what it picked and what each recent event did.
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { type Navigator, type NotificationSubscriptionHealth, type NotificationSubscriptionMode, type NotificationSubscriptionRow, type NotificationTraceLine, type NotificationTraceTurn, type OutlineKernel } from "@chariox/terminal-domain"
 
+import { ActionControl } from "../action-control.js"
 import { DataTable, type DataTableColumn } from "../data-table.js"
 import { testSubscription, useSubscriptionTrace, type SubscriptionEntry, type usePersonSubscriptions } from "../data/use-person-subscriptions.js"
 import { useMinuteNow } from "../minute-tick.js"
@@ -12,6 +13,7 @@ import { ServiceInspector } from "../service-inspector.js"
 import { Icon } from "../icon.js"
 import { MachineRowMenu } from "../machines/row-menu.js"
 import { reportUiError } from "../ui-error.js"
+import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "../ui-actions/settings-commands.js"
 
 type Actions = Omit<ReturnType<typeof usePersonSubscriptions>, "entries">
 
@@ -65,7 +67,7 @@ function RowMenu({ entry, row, who, actions, test }: { readonly entry: Subscript
 
 function RowChoices({ entry, row, actions, test, close }: { readonly entry: SubscriptionEntry; readonly row: NotificationSubscriptionRow; readonly actions: Actions; readonly test: () => void; readonly close: () => void }) {
   const [moving, setMoving] = useState(false)
-  const choice = (action: string, label: string, run: () => void) => <button key={action} type="button" role="menuitem" className="agent-option-choice" data-action={action} onClick={run}>{label}</button>
+  const choice = (action: string, label: string, run: () => void) => <ActionControl key={action} action="notifications.subscription"><button type="button" role="menuitem" className="agent-option-choice" data-action={action} onClick={run}>{label}</button></ActionControl>
   if (moving) {
     const agents = entry.kernel.projects.flatMap(project => project.rooms).find(room => room.room.id === entry.roomId)?.agents ?? []
     const current = row.target.kind === "agent" ? row.target.agentId : null
@@ -85,6 +87,7 @@ export function SubscriptionsView({ navigator, entries, kernels, actions, select
   readonly selected: string | null; readonly select: (key: string | null) => void; readonly openTurn: (entry: SubscriptionEntry, turn: NotificationTraceTurn) => void
 }) {
   const now = useMinuteNow(entries.length > 0)
+  const root = useRef<HTMLDivElement>(null)
   // A dry run's words stay on its row until the center closes; they are what the person asked to see.
   const [tested, setTested] = useState<ReadonlyMap<string, string>>(new Map())
   const inspected = entries.find(entry => entry.key === selected) ?? null
@@ -92,8 +95,76 @@ export function SubscriptionsView({ navigator, entries, kernels, actions, select
   const trace = useSubscriptionTrace(navigator, inspected)
   const test = (entry: SubscriptionEntry, row: NotificationSubscriptionRow) => {
     select(entry.key)
-    void testSubscription(navigator, entry, row).then(result => setTested(previous => new Map(previous).set(entry.key, result))).catch(error => reportUiError("subscriptions.test", error))
+    return testSubscription(navigator, entry, row).then(result => { setTested(previous => new Map(previous).set(entry.key, result)); return result }).catch(error => { reportUiError("subscriptions.test", error); throw error })
   }
+  useEffect(() => {
+    const host = root.current?.closest<HTMLElement>("[data-notification-center]") ?? root.current
+    if (!host) return
+    const listener = (event: Event) => {
+      const envelope = (event as CustomEvent<SettingsCommandEnvelope>).detail
+      if (envelope.command.kind !== "notificationsSubscription") return
+      const cmd = envelope.command
+      if (cmd.action === "close_inspector") {
+        envelope.handled = true
+        select(null)
+        envelope.detail = { closed: true }
+        return
+      }
+      if (cmd.action === "open_turn") {
+        if (!inspected) { envelope.handled = true; envelope.code = "no_inspected_subscription"; envelope.message = "Inspect a subscription first."; return }
+        const line = cmd.occurrenceId
+          ? trace.find(candidate => candidate.occurrenceId === cmd.occurrenceId && candidate.outcome === "delivered" && candidate.turn)
+          : trace.find(candidate => candidate.outcome === "delivered" && candidate.turn)
+        if (!line?.turn) { envelope.handled = true; envelope.code = "turn_not_found"; envelope.message = "No delivered event with a turn to open."; return }
+        envelope.handled = true
+        openTurn(inspected, line.turn)
+        envelope.detail = { occurrence_id: line.occurrenceId, opened: true }
+        return
+      }
+      const match = cmd.subscriptionId
+        ? entries.find(entry => (!cmd.kernelId || entry.kernel.id === cmd.kernelId)
+          && (entry.line.kind === "subscription" ? entry.line.row.subscriptionId === cmd.subscriptionId : entry.line.responsibility.workflowId === cmd.subscriptionId))
+        : inspected
+      if (!match) return
+      if (cmd.action === "inspect") {
+        envelope.handled = true
+        select(match.key)
+        envelope.detail = { selected: cmd.subscriptionId ?? match.key }
+        return
+      }
+      if (match.line.kind !== "subscription") { envelope.handled = true; envelope.code = "not_a_subscription"; envelope.message = "This row is a workflow responsibility and cannot be changed here."; return }
+      if (!match.connected) { envelope.handled = true; envelope.code = "machine_disconnected"; envelope.message = `${match.kernel.name} is not connected.`; return }
+      const row = match.line.row
+      if (cmd.action === "pause" || cmd.action === "resume") {
+        const wantPaused = cmd.action === "pause"
+        envelope.handled = true
+        envelope.detail = { subscription_id: row.subscriptionId, paused: wantPaused }
+        if (row.paused !== wantPaused) envelope.pending = actions.pause.run(match, row).then(() => undefined)
+      } else if (cmd.action === "test") {
+        envelope.handled = true
+        envelope.pending = test(match, row).then(result => { envelope.detail = { subscription_id: row.subscriptionId, result } })
+      } else if (cmd.action === "set_mode" && cmd.mode) {
+        envelope.handled = true
+        envelope.detail = { subscription_id: row.subscriptionId, mode: cmd.mode }
+        if (row.mode !== cmd.mode) envelope.pending = actions.mode.run(match, row, cmd.mode).then(() => undefined)
+      } else if (cmd.action === "change_subscriber" && cmd.agentId) {
+        if (row.target.kind !== "agent" || row.responsibleFor) { envelope.handled = true; envelope.code = "cannot_change_subscriber"; envelope.message = "This subscription's subscriber cannot be changed here."; return }
+        const agents = match.kernel.projects.flatMap(project => project.rooms).find(room => room.room.id === match.roomId)?.agents ?? []
+        const targetAgent = agents.find(agent => agent.id === cmd.agentId || agent.name.trim().toLowerCase() === cmd.agentId!.trim().toLowerCase())
+        if (!targetAgent) { envelope.handled = true; envelope.code = "agent_not_found"; envelope.message = `No agent "${cmd.agentId}" in this Room.`; return }
+        envelope.handled = true
+        envelope.detail = { subscription_id: row.subscriptionId, agent: targetAgent.id }
+        envelope.pending = actions.move.run(match, row, targetAgent.id).then(() => undefined)
+      } else if (cmd.action === "remove") {
+        if (row.responsibleFor) { envelope.handled = true; envelope.code = "cannot_remove"; envelope.message = "This subscription follows a workflow's responsible agent and cannot be removed here."; return }
+        envelope.handled = true
+        envelope.detail = { subscription_id: row.subscriptionId, removed: true }
+        envelope.pending = actions.remove.run(match, row).then(() => undefined)
+      }
+    }
+    host.addEventListener(SETTINGS_COMMAND_EVENT, listener)
+    return () => host.removeEventListener(SETTINGS_COMMAND_EVENT, listener)
+  })
   const subscriptionColumns = useMemo<readonly DataTableColumn<SubscriptionEntry>[]>(() => [
     { key: "subscriber", label: "Subscriber", width: "21%", sort: { value: entry => rowWords(entry, kernels).who } },
     { key: "source", label: "Source", width: "24%", sort: { value: entry => rowWords(entry, kernels).source } },
@@ -103,7 +174,7 @@ export function SubscriptionsView({ navigator, entries, kernels, actions, select
     { key: "health", label: "Health", width: "18%", sort: { value: entry => healthWords[rowWords(entry, kernels).health] } },
     { key: "actions", label: "Actions", srOnly: true, width: "calc(var(--px) * 34)" },
   ], [kernels])
-  return <div className="center-split" role="tabpanel">
+  return <div ref={root} className="center-split" role="tabpanel" data-subscriptions-view>
     <DataTable
       columns={subscriptionColumns}
       rows={entries}
@@ -114,18 +185,18 @@ export function SubscriptionsView({ navigator, entries, kernels, actions, select
         const flagged = words.health !== "ok" && words.health !== "paused", row = entry.line.kind === "subscription" ? entry.line.row : null
         return <tr key={entry.key} data-select={row?.subscriptionId ?? (entry.line.kind === "person" ? entry.line.responsibility.workflowId : undefined)} aria-selected={entry.key === selected} onClick={event => { if (!(event.target as Element).closest("button")) event.currentTarget.querySelector<HTMLButtonElement>("[data-action=inspect]")?.click() }}>
           {/* The row opens its inspector from the keyboard too: the subscriber is its button (Enter or Space). */}
-          <th scope="row"><button type="button" className="center-row-open" data-action="inspect" aria-expanded={entry.key === selected} onClick={event => { event.currentTarget.focus(); select(entry.key) }}>{identity(words.who, words.where)}</button></th>
+          <th scope="row"><ActionControl action="notifications.subscription"><button type="button" className="center-row-open" data-action="inspect" aria-expanded={entry.key === selected} onClick={event => { event.currentTarget.focus(); select(entry.key) }}>{identity(words.who, words.where)}</button></ActionControl></th>
           <td>{identity(words.source, words.sourceDetail)}</td>
           <td>{words.filter}</td>
           <td data-align="right" data-numeric="true">{when(words.lastFiredAtMs, now)}</td>
           <td data-align="right" data-numeric="true">{words.fired}</td>
           <td>{flagged ? <span className="machines-status"><span className="machines-status-failed">{healthWords[words.health]}</span></span> : <span className={words.health === "paused" ? "machines-status machines-status-paused" : "machines-status"}>{healthWords[words.health]}</span>}</td>
-          <td>{row && entry.connected ? <RowMenu entry={entry} row={row} who={words.who} actions={actions} test={() => test(entry, row)} /> : <span className="machines-menu-slot" aria-hidden="true" />}</td>
+          <td>{row && entry.connected ? <RowMenu entry={entry} row={row} who={words.who} actions={actions} test={() => void test(entry, row).catch(() => {})} /> : <span className="machines-menu-slot" aria-hidden="true" />}</td>
         </tr>
       }}
     />
     {inspected ? <Inspector entry={inspected} words={rowWords(inspected, kernels)} now={now} tested={tested.get(inspected.key) ?? null} trace={trace}
-      close={() => select(null)} test={inspectedRow && inspected.connected ? () => test(inspected, inspectedRow) : null} pause={inspectedRow && inspected.connected ? () => void actions.pause.run(inspected, inspectedRow) : null} setMode={inspectedRow && inspected.connected ? mode => void actions.mode.run(inspected, inspectedRow, mode) : null} openTurn={openTurn} /> : null}
+      close={() => select(null)} test={inspectedRow && inspected.connected ? () => void test(inspected, inspectedRow).catch(() => {}) : null} pause={inspectedRow && inspected.connected ? () => void actions.pause.run(inspected, inspectedRow) : null} setMode={inspectedRow && inspected.connected ? mode => void actions.mode.run(inspected, inspectedRow, mode) : null} openTurn={openTurn} /> : null}
   </div>
 }
 
@@ -135,23 +206,23 @@ function Inspector({ entry, words, now, tested, trace, close, test, pause, setMo
 }) {
   const row = entry.line.kind === "subscription" ? entry.line.row : null
   return <ServiceInspector className="workflow-inspector workflow-settings-inspector center-inspector" label="Subscription" back={close}>
-    <header className="workflow-inspector-head"><span><small>Subscription</small><strong>{words.who} ← {words.source}</strong></span><button type="button" className="window-action" aria-label="Close" onClick={close}><Icon name="close" /></button></header>
+    <header className="workflow-inspector-head"><span><small>Subscription</small><strong>{words.who} ← {words.source}</strong></span><ActionControl action="notifications.subscription"><button type="button" className="window-action" aria-label="Close" onClick={close}><Icon name="close" /></button></ActionControl></header>
     <div className="workflow-inspector-body"><div className="workflow-settings">
       <section className="workflow-settings-section"><header><span>Why it exists</span></header><p className="center-text">{words.why}</p></section>
       <section className="workflow-settings-section"><header><span>Only when</span></header><p className="center-text">{words.filter}</p></section>
       {row?.mode ? <section className="workflow-settings-section"><header><span>When it arrives</span></header>
         <div className="workflow-settings-actions" role="group" aria-label="When it arrives">
-          {modeChoices.map(choice => <button key={choice.mode} type="button" className="button-secondary" data-action={`mode:${choice.mode}`} aria-pressed={row.mode === choice.mode} disabled={!setMode} onClick={() => { if (row.mode !== choice.mode) setMode?.(choice.mode) }}>{choice.label}</button>)}
+          {modeChoices.map(choice => <ActionControl key={choice.mode} action="notifications.subscription"><button type="button" className="button-secondary" data-action={`mode:${choice.mode}`} aria-pressed={row.mode === choice.mode} disabled={!setMode} onClick={() => { if (row.mode !== choice.mode) setMode?.(choice.mode) }}>{choice.label}</button></ActionControl>)}
         </div>
         <p className="center-text">{row.mode === "steer" ? "It joins the turn the agent is working on." : "It waits for the agent's turn to end. A waiting notice has a Steer button."}</p></section> : null}
       {row ? <section className="workflow-settings-section"><header><span>Recent events</span></header>
         <ol className="center-trace">
           {tested ? <li><time>Now</time><span><strong>Test</strong><small>{tested}</small></span></li> : null}
           {trace.map(line => <li key={line.occurrenceId}><time>{when(line.atMs, now)}</time><span><strong>{line.title}</strong><small>{outcomeWords(line, words.who)}</small></span>
-            {line.outcome === "delivered" && line.turn ? <button type="button" className="button-secondary" data-action="open-turn" onClick={() => openTurn(entry, line.turn!)}>Open turn</button> : null}</li>)}
+            {line.outcome === "delivered" && line.turn ? <ActionControl action="notifications.subscription"><button type="button" className="button-secondary" data-action="open-turn" onClick={() => openTurn(entry, line.turn!)}>Open turn</button></ActionControl> : null}</li>)}
         </ol>
       </section> : null}
-      {row && test && pause ? <div className="workflow-settings-actions"><button type="button" className="button-secondary" data-action="test" onClick={test}>Test</button><button type="button" className="button-secondary" data-action="pause" onClick={pause}>{row.paused ? "Resume" : "Pause"}</button></div> : null}
+      {row && test && pause ? <div className="workflow-settings-actions"><ActionControl action="notifications.subscription"><button type="button" className="button-secondary" data-action="test" onClick={test}>Test</button></ActionControl><ActionControl action="notifications.subscription"><button type="button" className="button-secondary" data-action="pause" onClick={pause}>{row.paused ? "Resume" : "Pause"}</button></ActionControl></div> : null}
     </div></div>
   </ServiceInspector>
 }

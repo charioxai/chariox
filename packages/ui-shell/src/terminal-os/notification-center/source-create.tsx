@@ -5,13 +5,15 @@ import { ServiceSection } from "../service-section.js"
 // writes the watcher with the chariox.watcher tools; the left side is that conversation, the right
 // side the watcher it made: its sentence, what it reads now and its dry run. Nothing runs on a schedule
 // and nothing is delivered until Turn on.
-import { useEffect, useState, useSyncExternalStore } from "react"
+import { useEffect, useRef, useState, useSyncExternalStore } from "react"
 import type { WatcherSummary } from "@chariox/kernel-client/notifications"
 import { launchOf, resolveNewRoom, type AgentRef, type Navigator, type OutlineKernel, type RoomSession } from "@chariox/terminal-domain"
+import { ActionControl } from "../action-control.js"
 import { sourceKernels, type SourcesInventory } from "../data/use-notification-sources.js"
 import { Icon } from "../icon.js"
 import { RoomTranscript } from "../room-transcript.js"
 import { reportUiError } from "../ui-error.js"
+import { useSettingsCommands } from "../ui-actions/settings-commands.js"
 import { useProviderRegistry } from "../use-provider-registry.js"
 import { FilesKernelPicker } from "../programs/files/files-kernel-picker.js"
 import { builderAlias, kernelName, previewSentence } from "./sources-model.js"
@@ -54,34 +56,67 @@ export function SourcePrompt({ navigator, outline, start, cancel }: { readonly n
   const kernel = kernels.find(entry => entry.id === chosen) ?? kernels[0]
   const [text, setText] = useState("")
   const [progress, setProgress] = useState<string | null>(null)
+  const root = useRef<HTMLDivElement>(null)
   const launch = useSyncExternalStore(
     kernel ? navigator.launch.subscribe : noopSubscribe,
     () => (kernel ? launchOf(navigator.launch.get(), kernel.id) : null),
   )
   useEffect(() => { if (kernel) navigator.warmLaunch(kernel.id) }, [navigator, kernel?.id])
   const form = kernel && launch ? resolveNewRoom({ kernelId: kernel.id, kernelName: kernel.name, launch, alias: "", picks: {}, now: Date.now() }) : null
-  const begin = async () => {
-    if (!kernel || !form?.create.ready || !text.trim()) return
+  const begin = async (overrideText?: string, overrideKernel?: OutlineKernel) => {
+    const targetKernel = overrideKernel ?? kernel
+    const targetLaunch = targetKernel === kernel ? null : targetKernel ? launchOf(navigator.launch.get(), targetKernel.id) : null
+    const targetForm = targetKernel === kernel ? form : targetKernel && targetLaunch ? resolveNewRoom({ kernelId: targetKernel.id, kernelName: targetKernel.name, launch: targetLaunch, alias: "", picks: {}, now: Date.now() }) : null
+    const promptText = (overrideText ?? text).trim()
+    if (!targetKernel || !targetForm?.create.ready || !promptText) return
     setProgress("Starting…")
     try {
-      const options = { ...form.create.options, alias: builderAlias(kernel, text), agentName: "Source builder" }
-      const agent = await navigator.prompts.createRoom(kernel.id, options, setProgress)
-      await navigator.prompts.submit({ kind: "agent", source: "explicit", agent }, builderPrompt(text.trim()), [])
+      const options = { ...targetForm.create.options, alias: builderAlias(targetKernel, promptText), agentName: "Source builder" }
+      const agent = await navigator.prompts.createRoom(targetKernel.id, options, setProgress)
+      await navigator.prompts.submit({ kind: "agent", source: "explicit", agent }, builderPrompt(promptText), [])
       start({ kernelId: agent.kernelId, sessionId: agent.sessionId, agentId: agent.agentId })
     } catch (error) {
       reportUiError("notification-sources.create", error)
       setProgress("Could not start the conversation. Try again.")
     }
   }
+  useSettingsCommands(root, envelope => {
+    if (envelope.command.kind !== "notificationsSource") return
+    const cmd = envelope.command
+    if (cmd.action === "cancel") {
+      envelope.handled = true
+      cancel()
+      envelope.detail = { cancelled: true }
+    } else if (cmd.action === "example") {
+      const wanted = cmd.example?.trim().toLowerCase()
+      const hit = wanted ? sourceExamples.find(([, title]) => title.toLowerCase() === wanted) : sourceExamples[0]
+      if (!hit) { envelope.handled = true; envelope.code = "example_not_found"; envelope.message = `No source example "${cmd.example}".`; return }
+      envelope.handled = true
+      setText(hit[2])
+      envelope.detail = { example: hit[1], prompt: hit[2] }
+    } else if (cmd.action === "start") {
+      const targetKernel = cmd.machine
+        ? kernels.find(entry => entry.id === cmd.machine || entry.name.trim().toLowerCase() === cmd.machine!.trim().toLowerCase())
+        : kernel
+      if (!targetKernel) { envelope.handled = true; envelope.code = "machine_not_found"; envelope.message = "No connected machine supports watchers."; return }
+      const promptText = (cmd.prompt ?? text).trim()
+      if (!promptText) { envelope.handled = true; envelope.code = "invalid_input"; envelope.message = "prompt is required to start building a source."; return }
+      if (cmd.machine) setChosen(targetKernel.id)
+      if (cmd.prompt !== undefined) setText(cmd.prompt)
+      envelope.handled = true
+      envelope.detail = { started: true, machine: targetKernel.name }
+      envelope.pending = begin(promptText, targetKernel)
+    }
+  })
   const unready = !kernel ? "Connect a machine first." : form && !form.create.ready ? form.create.reason : null
-  return <div className="center-create" role="tabpanel" data-source-create>
+  return <div ref={root} className="center-create" role="tabpanel" data-source-create>
     <h2>What do you want to watch?</h2>
     <div className="prompt-box center-prompt"><textarea className="prompt-composer" data-create-prompt rows={2} placeholder="Describe it in your own words…" value={text} onChange={event => setText(event.currentTarget.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void begin() } }} />
-      <span className="prompt-toolbar"><button type="button" className="send-button" data-action="create-send" aria-label="Start" disabled={!text.trim() || unready !== null || progress === "Starting…"} onClick={() => void begin()}><Icon name="send" /></button></span></div>
+      <span className="prompt-toolbar"><ActionControl action="notifications.source"><button type="button" className="send-button" data-action="create-send" aria-label="Start" disabled={!text.trim() || unready !== null || progress === "Starting…"} onClick={() => void begin()}><Icon name="send" /></button></ActionControl></span></div>
     {kernel ? <span className="center-runs-on">Runs on <FilesKernelPicker kernels={kernels} selected={kernel} choose={setChosen} label={`Runs on ${kernel.name}`} /></span> : null}
     {progress ?? unready ? <p className="center-text workflow-settings-muted" data-create-status>{progress ?? unready}</p> : null}
-    <div className="center-examples">{sourceExamples.map(([icon, title, prompt]) => <button type="button" key={title} className="center-example" data-example={title} onClick={() => setText(prompt)}><Icon name={icon} /><strong>{title}</strong><small>{prompt}</small></button>)}</div>
-    <button type="button" className="button-secondary" data-action="create-cancel" onClick={cancel}>Back to sources</button>
+    <div className="center-examples">{sourceExamples.map(([icon, title, prompt]) => <ActionControl key={title} action="notifications.source"><button type="button" className="center-example" data-example={title} onClick={() => setText(prompt)}><Icon name={icon} /><strong>{title}</strong><small>{prompt}</small></button></ActionControl>)}</div>
+    <ActionControl action="notifications.source"><button type="button" className="button-secondary" data-action="create-cancel" onClick={cancel}>Back to sources</button></ActionControl>
   </div>
 }
 
@@ -100,6 +135,7 @@ export function hearers(outline: readonly OutlineKernel[], building: Building): 
 
 export function SourceBuild({ navigator, outline, inventory, building, change: changeSources, done, notify }: { readonly navigator: Navigator; readonly outline: readonly OutlineKernel[]; readonly inventory: SourcesInventory | null; readonly building: Building; readonly change: SourcesChange; readonly done: () => void; readonly notify: (message: string) => void }) {
   const [session, setSession] = useState<RoomSession | null>(null)
+  const root = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const room = navigator.openRoom(building.kernelId, building.sessionId)
     const lease = room.followAgents([building.agentId])
@@ -119,9 +155,10 @@ export function SourceBuild({ navigator, outline, inventory, building, change: c
   const [busy, setBusy] = useState(false)
   const machine = kernelName(outline, building.kernelId)
   const agent: AgentRef = { kernelId: building.kernelId, sessionId: building.sessionId, agentId: building.agentId }
-  const say = async () => {
-    if (!change.trim()) return
-    try { await navigator.prompts.submit({ kind: "agent", source: "explicit", agent }, change.trim(), []); setChange("") }
+  const say = async (overrideText?: string) => {
+    const text = (overrideText ?? change).trim()
+    if (!text) return
+    try { await navigator.prompts.submit({ kind: "agent", source: "explicit", agent }, text, []); setChange("") }
     catch (error) { reportUiError("notification-sources.change", error); notify("Could not send the change. Try again.") }
   }
   const act = async (work: Parameters<SourcesChange>[0], failure: string) => {
@@ -130,21 +167,51 @@ export function SourceBuild({ navigator, outline, inventory, building, change: c
     setBusy(false)
     if (changed) done(); else notify(failure)
   }
-  const turnOn = (made: WatcherSummary) => act(sources => sources.turnOn(building.kernelId, made, name?.trim() || made.manifest.name, people.filter(entry => hear.has(entry.agentId)), following), "Could not turn it on. Try again.")
+  const turnOn = (made: WatcherSummary, overrideName?: string, overrideSubscribers?: readonly string[]) => {
+    const chosenHear = overrideSubscribers
+      ? new Set(people.filter(entry => overrideSubscribers.some(wanted => entry.agentId === wanted || entry.name.trim().toLowerCase() === wanted.trim().toLowerCase())).map(entry => entry.agentId))
+      : hear
+    return act(sources => sources.turnOn(building.kernelId, made, (overrideName ?? name)?.trim() || made.manifest.name, people.filter(entry => chosenHear.has(entry.agentId)), following), "Could not turn it on. Try again.")
+  }
   const discard = () => act(async sources => {
     if (watcher) await sources.remove(building.kernelId, watcher.watcher_id)
     const archived = await navigator.changeRoom(building.kernelId, building.sessionId, { kind: "archive" })
     if (!archived.changed) throw Error(archived.reason)
   }, "Could not discard it. Try again.")
   const dry = !building.repairing || watcher?.state === "draft" ? watcher?.dry_run : undefined
+  useSettingsCommands(root, envelope => {
+    if (envelope.command.kind !== "notificationsSource") return
+    const cmd = envelope.command
+    if (cmd.action === "cancel") {
+      envelope.handled = true
+      done()
+      envelope.detail = { cancelled: true }
+    } else if (cmd.action === "discard") {
+      if (building.watcherId) { envelope.handled = true; envelope.code = "cannot_discard"; envelope.message = "An existing source cannot be discarded; use cancel to return to sources."; return }
+      envelope.handled = true
+      envelope.detail = { discarded: true }
+      envelope.pending = discard()
+    } else if (cmd.action === "send_change") {
+      const promptText = (cmd.prompt ?? change).trim()
+      if (!promptText) { envelope.handled = true; envelope.code = "invalid_input"; envelope.message = "prompt is required for send_change."; return }
+      envelope.handled = true
+      envelope.detail = { sent: true }
+      envelope.pending = say(promptText)
+    } else if (cmd.action === "turn_on") {
+      if (!watcher || !dry) { envelope.handled = true; envelope.code = "preview_not_ready"; envelope.message = "The source preview is not ready yet."; return }
+      envelope.handled = true
+      envelope.detail = { watcher_id: watcher.watcher_id, name: (cmd.name ?? name)?.trim() || watcher.manifest.name }
+      envelope.pending = turnOn(watcher, cmd.name, cmd.subscribers)
+    }
+  })
   // A new source can be thrown away with its Room; a source being changed keeps both.
   const leave = building.watcherId
-    ? <button type="button" className="button-secondary" data-action="create-back" disabled={busy} onClick={done}>Back to sources</button>
-    : <button type="button" className="button-secondary" data-action="create-discard" disabled={busy} onClick={() => void discard()}>Discard</button>
-  return <div className="center-build" role="tabpanel" data-source-build>
+    ? <ActionControl action="notifications.source"><button type="button" className="button-secondary" data-action="create-back" disabled={busy} onClick={done}>Back to sources</button></ActionControl>
+    : <ActionControl action="notifications.source"><button type="button" className="button-secondary" data-action="create-discard" disabled={busy} onClick={() => void discard()}>Discard</button></ActionControl>
+  return <div ref={root} className="center-build" role="tabpanel" data-source-build>
     <section className="center-talk" aria-label="Conversation">
       {session ? <BuilderTalk session={session} agentId={building.agentId} /> : null}
-      <div className="prompt-box center-prompt"><textarea className="prompt-composer" data-change-prompt rows={1} placeholder="Change it: “only on weekdays”, “check less often”…" value={change} onChange={event => setChange(event.currentTarget.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void say() } }} /><span className="prompt-toolbar"><button type="button" className="send-button" aria-label="Send" disabled={!change.trim()} onClick={() => void say()}><Icon name="send" /></button></span></div>
+      <div className="prompt-box center-prompt"><textarea className="prompt-composer" data-change-prompt rows={1} placeholder="Change it: “only on weekdays”, “check less often”…" value={change} onChange={event => setChange(event.currentTarget.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void say() } }} /><span className="prompt-toolbar"><ActionControl action="notifications.source"><button type="button" className="send-button" aria-label="Send" disabled={!change.trim()} onClick={() => void say()}><Icon name="send" /></button></ActionControl></span></div>
     </section>
     <ServiceSection label="Preview"><section className="center-preview" aria-label="Preview" data-source-preview>
       {watcher && dry ? <>
@@ -156,7 +223,7 @@ export function SourceBuild({ navigator, outline, inventory, building, change: c
         <section className="workflow-settings-section"><header><span>Who should hear about it?</span></header>
           {people.length === 0 ? <p className="center-text workflow-settings-muted">No agents on {machine} yet.</p> : people.map(person => <label key={person.agentId} className="workflow-inspector-check"><input type="checkbox" data-hear={person.agentId} checked={hear.has(person.agentId)} onChange={event => { const checked = event.currentTarget.checked; const next = new Set(hear); if (checked) next.add(person.agentId); else next.delete(person.agentId); setPicked(next) }} /><span>{person.name}</span><small className="workflow-settings-muted">{person.where}</small></label>)}
         </section>
-        <div className="workflow-settings-actions">{leave}<button type="button" className="button-inverted" data-action="create-accept" disabled={busy} onClick={() => void turnOn(watcher)}>{watcher.state === "active" ? "Keep it" : "Turn on"}</button></div>
+        <div className="workflow-settings-actions">{leave}<ActionControl action="notifications.source"><button type="button" className="button-inverted" data-action="create-accept" disabled={busy} onClick={() => void turnOn(watcher)}>{watcher.state === "active" ? "Keep it" : "Turn on"}</button></ActionControl></div>
       </> : <div className="placeholder-view"><Icon name="search" /><h2>Building your source</h2><p>The preview shows what it reads and when it would have fired.</p>
         <div className="workflow-settings-actions">{leave}</div></div>}
     </section></ServiceSection>

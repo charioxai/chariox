@@ -9,6 +9,8 @@ import { reportUiError } from "./ui-error.js"
 import { type KernelId, type Navigator, type PendingUserPrompt, type RoomAgent, type RoomBanner, type RoomDecision, type RoomInteraction, type RoomLiveness, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, decisionAsRequest } from "@chariox/terminal-domain"
 import type { WindowTab } from "@chariox/terminal-os-model"
 import { AgentDot } from "./agent-dot.js"
+import { ActionControl } from "./action-control.js"
+import { useAgentPaneCommands } from "./agent-pane-commands.js"
 import { AgentConfig, SubAgentConfig } from "./agent-config.js"
 import { AgentPath } from "./agent-path.js"
 import type { AgentPathStep } from "./sub-agent-path.js"
@@ -108,6 +110,8 @@ export function AgentPane({ subAgent, interactionBrowser, creation, floating, ta
   const tail = useRef<HTMLDivElement | null>(null)
   // Find in thread: Ctrl/Cmd+F in the pane opens it (again: back into its field); Esc gives focus back to where it was.
   const [finding, setFinding] = useState(0)
+  const [findQuery, setFindQuery] = useState<{ readonly text: string; readonly seq: number }>({ text: "", seq: 0 })
+  const [findStep, setFindStep] = useState<{ readonly seq: number; readonly by: 1 | -1 } | null>(null)
   // What an App's offer left behind when the browser could not carry it out (the kernel closes the card when it hands the offer over).
   const [offerNotices, setOfferNotices] = useState<readonly OfferNotice[]>([])
   const findFrom = useRef<HTMLElement | null>(null)
@@ -315,25 +319,72 @@ export function AgentPane({ subAgent, interactionBrowser, creation, floating, ta
   // Whether the wait line shows (a running tool's footer appears once it passes the silence/long-run threshold).
   const waitNow = usePaneNow(paneLiveness?.waitingOn?.kind === "tool")
   const waitShown = waitReasonText(paneLiveness, waitNow) !== undefined
+  useAgentPaneCommands(scroll, envelope => {
+    const cmd = envelope.command
+    if (cmd.kind === "retryConnection") {
+      envelope.handled = true
+      if (!room.connectionLost || !room.manualRetry) { envelope.code = "not_disconnected"; envelope.message = "This Room is not waiting for a manual reconnect."; return }
+      void retryRoom.run()
+      envelope.detail = { retrying: true }
+    } else if (cmd.kind === "scroll") {
+      envelope.handled = true
+      if (cmd.to === "latest") follow.latest()
+      else follow.previousPrompt()
+      envelope.detail = { to: cmd.to }
+    } else if (cmd.kind === "continueTurn") {
+      envelope.handled = true
+      if (!continueTurn) { envelope.code = "cannot_continue"; envelope.message = "This agent has no retryable failed turn to continue."; return }
+      envelope.pending = continueTurn().then(() => { envelope.detail = { continued: true } }, error => { envelope.code = "continue_failed"; envelope.message = error instanceof Error ? error.message : String(error) })
+    } else if (cmd.kind === "offer") {
+      envelope.handled = true
+      const notice = cmd.notice ? offerNotices.find(item => item.id === cmd.notice) : offerNotices[0]
+      if (!notice) { envelope.code = "no_offer"; envelope.message = "No App offer notice is currently shown in this pane."; return }
+      if (cmd.action === "copy") {
+        if (notice.kind !== "clipboard_write") { envelope.code = "not_clipboard_offer"; envelope.message = "That App offer notice is not clipboard text."; return }
+        void window.navigator.clipboard?.writeText(notice.text)
+      } else {
+        setOfferNotices(current => current.filter(item => item.id !== notice.id))
+      }
+      envelope.detail = { action: cmd.action, notice: notice.id }
+    } else if (cmd.kind === "find") {
+      envelope.handled = true
+      if (cmd.action === "close") {
+        closeFind()
+        envelope.detail = { open: false }
+      } else {
+        if (!finding) setFinding(request => request + 1)
+        if (cmd.query !== undefined) setFindQuery(previous => ({ text: cmd.query!, seq: previous.seq + 1 }))
+        if (cmd.action === "next" || cmd.action === "previous") setFindStep(previous => ({ seq: (previous?.seq ?? 0) + 1, by: cmd.action === "next" ? 1 : -1 }))
+        envelope.detail = { open: true, ...(cmd.query !== undefined ? { query: cmd.query } : {}), ...(cmd.action ? { action: cmd.action } : {}) }
+      }
+    } else if (cmd.kind === "cancelWait") {
+      envelope.handled = true
+      const work = cmd.wakeId ? session.cancelWake(cmd.wakeId) : session.cancelWait(cmd.taskId!, cmd.startedAtMs!)
+      envelope.pending = work.then(result => {
+        if (!result.done) { envelope.code = "wait_cancel_failed"; envelope.message = result.reason }
+        else envelope.detail = cmd.wakeId ? { wake_id: cmd.wakeId } : { task_id: cmd.taskId, started_at_ms: cmd.startedAtMs }
+      })
+    }
+  })
   const content = (
     <>
       <header className={`agent-head${floating ? " carry-panel-head" : ""}${finding ? " finding" : ""}`} onPointerDown={floating?.drag}>
         {subAgent ? <AgentPath path={subAgent.path} open={subAgent.open} /> : agent.name ? <strong data-tooltip={agent.name} data-tooltip-overflow data-tooltip-placement="bottom">{agent.name}</strong> : <strong className="agent-inline-pending" aria-hidden="true">reviewer</strong>}
         {agent.startedBy ? <span>Started by {agent.startedBy}</span> : null}
-        {finding ? <PaneFind scroll={scroll} request={finding} close={closeFind} /> : null}
+        {finding ? <PaneFind scroll={scroll} request={finding} initialQuery={findQuery.text} querySeq={findQuery.seq} stepRequest={findStep} close={closeFind} /> : null}
         {subAgent
           ? <SubAgentConfig deskActive={deskActive} name={agent.name} settings={subAgent.settings} status={<AgentDot status={agent.status} />} />
           : <AgentConfig ready={ready} deskActive={deskActive} navigator={navigator} target={{ kernelId, sessionId: roomId, agentId: agent.id }} agent={agent} transcripts={room.transcripts} status={<AgentDot status={requestFailed && agent.status !== "unreachable" ? "error" : agent.status} />} />}
         <span className="pane-actions">
           {floating ? floating.actions : subAgent ? null : <>
-          <button type="button" className={`pane-action carry-agent-action${carry?.carried?.target.agentId === agent.id && carry.carried.target.sessionId === roomId && carry.carried.target.kernelId === kernelId ? " active" : ""}`} data-pane-action="carry" data-tooltip-shortcut="carryAgent" data-tooltip="Carry agent with you" aria-label={`Carry ${agent.name} with you`} onClick={() => carry?.start({ kernelId, sessionId: roomId, agentId: agent.id }, tab, session, interactionBrowser)}><Icon name="carry" /></button>
-          {onHide ? <button type="button" className="pane-action" data-pane-action="hide" data-tooltip-shortcut="hidePane" data-tooltip="Hide" aria-label={`Hide ${agent.name}`} onClick={onHide}><Icon name="minus" /></button> : null}
+          <ActionControl action="agent.carry"><button type="button" className={`pane-action carry-agent-action${carry?.carried?.target.agentId === agent.id && carry.carried.target.sessionId === roomId && carry.carried.target.kernelId === kernelId ? " active" : ""}`} data-pane-action="carry" data-tooltip-shortcut="carryAgent" data-tooltip="Carry agent with you" aria-label={`Carry ${agent.name} with you`} onClick={() => carry?.start({ kernelId, sessionId: roomId, agentId: agent.id }, tab, session, interactionBrowser)}><Icon name="carry" /></button></ActionControl>
+          {onHide ? <ActionControl action="room.pane_hide"><button type="button" className="pane-action" data-pane-action="hide" data-tooltip-shortcut="hidePane" data-tooltip="Hide" aria-label={`Hide ${agent.name}`} onClick={onHide}><Icon name="minus" /></button></ActionControl> : null}
           </>}
         </span>
       </header>
       <div ref={scroll} className={`agent-terminal ap ap-column${filling || (restoring && !showRememberedStripe) ? " filling" : ""}${waitShown ? " ap-waiting" : ""}`} role="log" aria-live="off" tabIndex={0} aria-label={`${agent.name} transcript`} {...follow.events} onScroll={() => { follow.events.onScroll(); page() }}>
         {agent.id === room.agents[0]?.id ? <RoomSetupRows steps={room.setup} retry={() => { void session.retrySetup().catch(error => reportUiError("room-setup.retry", error)) }} dismiss={() => { void session.dismissSetup().catch(error => reportUiError("room-setup.dismiss", error)) }} /> : null}
-        {room.connectionLost ? <p className="pane-transcript-progress" role="status" data-connection-lost>Connection lost{room.manualRetry ? <> <button type="button" className="button-secondary button-compact" disabled={retryRoom.busy} onClick={() => { void retryRoom.run() }}>Retry</button></> : null}</p> : null}
+        {room.connectionLost ? <p className="pane-transcript-progress" role="status" data-connection-lost>Connection lost{room.manualRetry ? <> <ActionControl action="room.retry"><button type="button" className="button-secondary button-compact" disabled={retryRoom.busy} onClick={() => { void retryRoom.run() }}>Retry</button></ActionControl></> : null}</p> : null}
         {agent.subscriptionErrors?.map(id => <p key={id} className="pane-transcript-progress" role="alert" data-subscription-error={id}>Subscription stopped</p>)}
         <OperationStatusLines statuses={operationStatuses} actions={interactionActions} disabled={!ready} />
         {creation?.machine ? machines?.renderProgress(creation.machine,
@@ -346,8 +397,8 @@ export function AgentPane({ subAgent, interactionBrowser, creation, floating, ta
         <SettingRefusal navigator={navigator} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} />
         <div className="ap-reserve" aria-hidden="true" />
         <div ref={tail} className="terminal-os-output-tail" aria-hidden="true" />
-        {follow.away ? <button type="button" className={`ap-jump shown${follow.unread ? " fresh" : ""}`} aria-label="Jump to latest" data-tooltip="Jump to latest · End" onClick={follow.latest}><Icon name="down" /></button> : null}
-        {follow.awayStart ? <button type="button" className="ap-jump ap-jump-up shown" aria-label="Previous prompt" data-tooltip="Previous prompt · ⌥↑" onClick={follow.previousPrompt}><Icon name="down" /></button> : null}
+        {follow.away ? <ActionControl action="agent.scroll"><button type="button" className={`ap-jump shown${follow.unread ? " fresh" : ""}`} aria-label="Jump to latest" data-tooltip="Jump to latest · End" onClick={follow.latest}><Icon name="down" /></button></ActionControl> : null}
+        {follow.awayStart ? <ActionControl action="agent.scroll"><button type="button" className="ap-jump ap-jump-up shown" aria-label="Previous prompt" data-tooltip="Previous prompt · ⌥↑" onClick={follow.previousPrompt}><Icon name="down" /></button></ActionControl> : null}
       </div>
       {hasRoomWork ? <RoomWork deskActive={deskActive} navigator={navigator} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} name={agent.name} revokeSudo={id => session.revokeSudo(id)} banners={[...banners, ...audit]} requests={requests.length > 0 || offerNotices.length > 0 ? <>{offerNotices.length > 0 ? <OfferNotices notices={offerNotices} onDismiss={id => setOfferNotices(current => current.filter(item => item.id !== id))} copy={text => { void window.navigator.clipboard?.writeText(text) }} /> : null}{requests.length > 0 ? <InteractionCards roomId={roomId} interactions={requests} actions={interactionActions} askedBy={askedBy} agentName={agent.name} roomTitle={room.title} /> : null}</> : null} usageLimit={limited.length > 0 ? <>{limited.map(entry => <UsageLimitStripe key={entry.id} navigator={navigator} session={session} agent={{ kernelId, sessionId: entry.sessionId, agentId: entry.id }} model={entry.model} limit={entry.limit} askedBy={entry.name} />)}</> : null} sudoWindows={sudo} passkeys={passkeyStripes} interactionActions={interactionActions} subAgents={subAgents} waits={{ events: agent.waitEvents ?? [], session }} readOnly={subAgent !== undefined} /> : null}
       <WaitReasonLine liveness={paneLiveness} />

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Environment window of a Project: what its processes need on one machine, and the button that sets that machine up.
 // The kernel is the authority; the window shows the record of the selected machine and saves every change to it at once.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react"
 
 import {
   offloadPolicyLabel,
@@ -12,6 +12,7 @@ import {
   environmentKernels, fileSizeText, importFailureText, importRowText, importSourceFor, missingEntries, secretPresenceText, setupStateText, updateSource, updatingText,
 } from "@chariox/terminal-domain/environment"
 
+import { ActionControl } from "./action-control.js"
 import { AddFileRow, AddSecretRow, EnvironmentEmpty, EnvironmentRow, EnvironmentSection, ProposalRow, useSavedText, type EditedText } from "./environment-parts.js"
 import { environmentStyles } from "./environment-styles.js"
 import { LoadingMark } from "./loading-mark.js"
@@ -19,6 +20,8 @@ import { vaultStyles } from "./programs/vault-styles.js"
 import { ChoiceRow } from "./choice-row.js"
 import { useRemoteJobPolicy } from "./data/use-remote-jobs.js"
 import { reportUiError } from "./ui-error.js"
+import { useSelectedMachine } from "./selected-machine.js"
+import { useFilesEnvCommands } from "./ui-actions/files-env-commands.js"
 import { useMachineEnvironments } from "./use-machine-environments.js"
 import { useStore } from "./use-store.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
@@ -50,13 +53,29 @@ export function EnvironmentWindow({ navigator, models, vaults, kernels, machine:
   const peers = environments.filter(peer => connected.some(kernel => kernel.id === peer.id))
   const loaded = environments.some(peer => peer.id === machine?.id && peer.environment !== null)
   const projectName = machines[0]?.projects.find(project => project.id === projectId)?.name ?? title
-  return <div className="vault-design env-design" data-environment-window {...cachedViewMarks("environment", loaded)} aria-label={title}>
+  const { select } = useSelectedMachine()
+  const root = useRef<HTMLDivElement>(null)
+  useFilesEnvCommands(root, "[data-environment-window]", envelope => {
+    if (envelope.command.kind !== "envMachine") return
+    const { kernelId } = envelope.command
+    envelope.handled = true
+    const target = machines.find(candidate => candidate.id === kernelId)
+    if (!target) {
+      envelope.code = "machine_not_in_environment"
+      envelope.message = `That machine is not available for ${projectName}'s Environment.`
+      return
+    }
+    select(target.id)
+    envelope.detail = { machine: target.name, kernelId: target.id }
+  })
+  return <div ref={root} className="vault-design env-design" data-environment-window {...cachedViewMarks("environment", loaded)} aria-label={title}>
     <style>{vaultStyles}{environmentStyles}</style>
-    {machine && model ? <EnvironmentPage key={machine.id} navigator={navigator} typed={typed} setTyped={setTyped} machine={machine} machines={machines} model={model} vaults={vaults} peers={peers} preferred={kernelId} projectId={projectId} projectName={projectName} /> : selected ? <div className="placeholder-view" data-environment-absent><strong>{`${projectName} is not on this machine`}</strong></div> : <LoadingMark />}
+    {machine && model ? <EnvironmentPage key={machine.id} hostRef={root} navigator={navigator} typed={typed} setTyped={setTyped} machine={machine} machines={machines} model={model} vaults={vaults} peers={peers} preferred={kernelId} projectId={projectId} projectName={projectName} /> : selected ? <div className="placeholder-view" data-environment-absent><strong>{`${projectName} is not on this machine`}</strong></div> : <LoadingMark />}
   </div>
 }
 
-function EnvironmentPage({ navigator, typed, setTyped, machine, machines, model, vaults, peers, preferred, projectId, projectName }: {
+function EnvironmentPage({ hostRef, navigator, typed, setTyped, machine, machines, model, vaults, peers, preferred, projectId, projectName }: {
+  readonly hostRef: RefObject<HTMLDivElement | null>
   readonly navigator: Navigator
   /** Typed text not yet in the record, by machine and field. */
   readonly typed: ReadonlyMap<string, EditedText>
@@ -117,11 +136,12 @@ function EnvironmentPage({ navigator, typed, setTyped, machine, machines, model,
   const startCheck = () => void model.checkWithAgent().then(settle("check"))
   const checkAction = drafting
     ? <span className="env-state">Checking with agent</span>
-    : <>{draft?.kind === "check" && draft.state === "failed" ? <span className="env-state" role="status">Check not completed</span> : null}<button type="button" className="button-secondary button-compact" disabled={environment === null || machine.connectivity.state !== "connected"} onClick={startCheck}>Check if up to date with agent</button></>
+    : <>{draft?.kind === "check" && draft.state === "failed" ? <span className="env-state" role="status">Check not completed</span> : null}<ActionControl action="environment.operation"><button type="button" className="button-secondary button-compact" disabled={environment === null || machine.connectivity.state !== "connected"} onClick={startCheck}>Check if up to date with agent</button></ActionControl></>
   const draftNoteText = draftNote ?? (draft?.state === "failed" ? draft.reason : null)
   const output = useRef<HTMLPreElement>(null)
   useEffect(() => { if (output.current) output.current.scrollTop = output.current.scrollHeight }, [operation?.outputTail])
-  const ready = environment !== null && machine.connectivity.state === "connected"
+  const connected = machine.connectivity.state === "connected"
+  const ready = environment !== null && connected
   // The kernel keeps the project-wide choice and finds the project from one of its Rooms; a project without a Room has no jobs to place.
   const projectRoom = machine.projects.find(project => project.id === projectId)?.rooms[0]?.room.id
   const addSecret = async (name: string, value: string) => {
@@ -139,8 +159,8 @@ function EnvironmentPage({ navigator, typed, setTyped, machine, machines, model,
   }
   const vaultEntriesFor = useCallback((name: string) => model.vaultEntriesFor(name), [model])
   const addFile = async (path: string) => settle("file")(await model.addFile(path)).ok
-  const secretAdd = <button type="button" className="button-secondary button-compact" disabled={!ready} onClick={() => setAdding("secret")}>Add secret</button>
-  const fileAdd = <button type="button" className="button-secondary button-compact" disabled={!ready} onClick={() => setAdding("file")}>Add file</button>
+  const secretAdd = <ActionControl action="environment.entry"><button type="button" className="button-secondary button-compact" disabled={!ready} onClick={() => setAdding("secret")}>Add secret</button></ActionControl>
+  const fileAdd = <ActionControl action="environment.entry"><button type="button" className="button-secondary button-compact" disabled={!ready} onClick={() => setAdding("file")}>Add file</button></ActionControl>
   const incomingSecrets = environment?.exists === false
     ? peers.find(peer => peer.id === updateCandidate)?.environment?.secrets
     : undefined
@@ -170,6 +190,98 @@ function EnvironmentPage({ navigator, typed, setTyped, machine, machines, model,
     entries.length > 0 || environment?.proposals.some(proposal => proposal.field === field)
       ? <EnvironmentSection label={label}><div className="env-rows" role="list" aria-label={label}>{extensionRows(field, entries, remove)}{proposalRows(field)}</div></EnvironmentSection>
       : null
+  useFilesEnvCommands(hostRef, "[data-environment-window]", envelope => {
+    const { command } = envelope
+    if (command.kind === "envOperation") {
+      envelope.handled = true
+      const finish = (what: string, run: Promise<EnvironmentChange>, detail: Readonly<Record<string, unknown>>) => {
+        envelope.pending = run.then(outcome => {
+          settle(what)(outcome)
+          if (!outcome.ok) { envelope.code = "operation_failed"; envelope.message = outcome.message }
+          else envelope.detail = detail
+        })
+      }
+      if (command.action === "run_setup") {
+        if (!ready) { envelope.code = "environment_not_ready"; envelope.message = "Environment is not ready or the machine is disconnected."; return }
+        if (updating) { envelope.code = "environment_busy"; envelope.message = "Wait for the current Environment import to finish before running setup."; return }
+        if (setup.value.trim() === "") { envelope.code = "empty_setup_script"; envelope.message = "The setup script is empty."; return }
+        finish("run", model.runSetup({ script: setup.value, variables: variables.value }), { action: "run_setup", machine: machine.name })
+      } else if (command.action === "stop") {
+        if (!connected || !stoppable) { envelope.code = "nothing_to_stop"; envelope.message = "No stoppable Environment operation is running."; return }
+        finish("stop", model.stop(), { action: "stop", machine: machine.name })
+      } else if (command.action === "update") {
+        if (running || updating) { envelope.code = "environment_busy"; envelope.message = "An Environment operation is already running."; return }
+        if (!updateFrom) { envelope.code = "nothing_to_update"; envelope.message = "No peer machine has missing Environment entries to import."; return }
+        setSourceName(machines.find(candidate => candidate.id === updateFrom)?.name ?? null)
+        finish("import", model.importEntries(updateFrom), { action: "update", machine: machine.name })
+      } else if (command.action === "draft") {
+        if (!ready) { envelope.code = "environment_not_ready"; envelope.message = "Environment is not ready or the machine is disconnected."; return }
+        setDraftNote(null)
+        envelope.pending = model.draftWithAgent().then(outcome => {
+          if (!outcome.ok) { setDraftNote(outcome.message); envelope.code = "operation_failed"; envelope.message = outcome.message }
+          else envelope.detail = { action: "draft", machine: machine.name }
+        })
+      } else {
+        if (!ready) { envelope.code = "environment_not_ready"; envelope.message = "Environment is not ready or the machine is disconnected."; return }
+        finish("check", model.checkWithAgent(), { action: "check", machine: machine.name })
+      }
+      return
+    }
+    if (command.kind === "envEntry") {
+      envelope.handled = true
+      if (command.action === "cancel_add") {
+        setAdding(null)
+        envelope.detail = { action: "cancel_add" }
+        return
+      }
+      const finish = (what: string, run: Promise<EnvironmentChange>, detail: Readonly<Record<string, unknown>>) => {
+        envelope.pending = run.then(outcome => {
+          settle(what)(outcome)
+          if (!outcome.ok) { envelope.code = "entry_change_failed"; envelope.message = outcome.message }
+          else envelope.detail = detail
+        })
+      }
+      if (command.action === "import") {
+        const entry: EnvironmentEntryRef = { kind: command.entryKind!, name: command.name! }
+        const incoming = environment?.exists === false && entry.kind === "secret" && incomingSecrets?.some(secret => secret.name === entry.name && secret.presence === "present")
+        const source = incoming ? updateFrom : sourceOf(entry)
+        if (!source) { envelope.code = "no_import_source"; envelope.message = `No connected peer machine has ${entry.kind} "${entry.name}" to import.`; return }
+        setSourceName(machines.find(candidate => candidate.id === source)?.name ?? null)
+        finish("import", model.importEntries(source, [entry]), { action: "import", kind: entry.kind, name: entry.name })
+        return
+      }
+      if (!ready) { envelope.code = "environment_not_ready"; envelope.message = "Environment is not ready or the machine is disconnected."; return }
+      if (command.action === "add_file") {
+        finish("file", model.addFile(command.name!), { action: "add_file", name: command.name! })
+      } else if (command.action === "add_secret") {
+        const op = command.vaultEntryId ? model.addSecretFromVault(command.name!, command.vaultEntryId) : model.addSecret(command.name!, "")
+        finish("secret", op, { action: "add_secret", name: command.name!, ...(command.vaultEntryId ? { fromVault: true } : {}) })
+      } else if (command.action === "remove") {
+        const name = command.name!
+        const op = command.entryKind === "secret" ? model.removeSecret(name)
+          : command.entryKind === "file" ? model.removeFile(name)
+          : command.entryKind === "mcp" ? model.removeMcp(name)
+          : model.removeSkill(name)
+        finish(command.entryKind!, op, { action: "remove", kind: command.entryKind!, name })
+      }
+      return
+    }
+    if (command.kind === "envProposal") {
+      envelope.handled = true
+      if (!ready) { envelope.code = "environment_not_ready"; envelope.message = "Environment is not ready or the machine is disconnected."; return }
+      if (!environment?.proposals.some(proposal => proposal.id === command.proposalId)) {
+        envelope.code = "proposal_not_found"
+        envelope.message = `No pending Environment proposal "${command.proposalId}".`
+        return
+      }
+      envelope.pending = model.resolveProposal(command.proposalId, command.accept).then(outcome => {
+        settle("proposal")(outcome)
+        if (!outcome.ok) { envelope.code = "proposal_failed"; envelope.message = outcome.message }
+        else envelope.detail = { proposal_id: command.proposalId, decision: command.accept ? "accept" : "dismiss" }
+      })
+    }
+  })
+
   return <>
     {noEnvironmentAnywhere ? <EnvironmentEmpty disabled={!ready || drafting && !stoppable} project={projectName} drafting={drafting} note={draftNoteText} draft={startDraft} stop={() => void model.stop().then(settle("stop"))} /> : <section className="vault-credentials-page" aria-label="Environment">
       <MachineToolbar connected={machine.connectivity.state === "connected"} stateText={updatingText(transfer, sourceName) ?? importFailureText(transfer) ?? (environment ? setupStateText(environment.setupState, Date.now()) : "")} running={running} updating={updating || (drafting && !noEnvironmentAnywhere)} stoppable={stoppable} updatable={machines.length > 1 ? updateFrom !== null : null} update={() => updateFrom && importFrom(updateFrom)} runnable={ready && !updating && (setup.value.trim() !== "")} run={() => void model.runSetup({ script: setup.value, variables: variables.value }).then(settle("run"))} stop={() => void model.stop().then(settle("stop"))} />
@@ -228,9 +340,9 @@ function MachineToolbar({ connected, stateText, running, updating, stoppable, up
   return <div className="env-toolbar" role="toolbar" aria-label="Environment">
     <div className="env-toolbar-left"><span className="env-state">{stateText}</span></div>
     <div className="env-toolbar-right">
-      {updatable !== null && !running && !updating ? <button type="button" className="button-secondary" disabled={!updatable} onClick={update}>Update</button> : null}
-      {running || updating ? <button type="button" className="button-secondary" disabled={!connected || !stoppable} onClick={stop}>Stop</button> : null}
-      {running ? null : <button type="button" className="button-inverted" disabled={!runnable} onClick={run}>Run setup</button>}
+      {updatable !== null && !running && !updating ? <ActionControl action="environment.operation"><button type="button" className="button-secondary" disabled={!updatable} onClick={update}>Update</button></ActionControl> : null}
+      {running || updating ? <ActionControl action="environment.operation"><button type="button" className="button-secondary" disabled={!connected || !stoppable} onClick={stop}>Stop</button></ActionControl> : null}
+      {running ? null : <ActionControl action="environment.operation"><button type="button" className="button-inverted" disabled={!runnable} onClick={run}>Run setup</button></ActionControl>}
     </div>
   </div>
 }

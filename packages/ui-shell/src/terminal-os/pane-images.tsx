@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useContext, useEffect, useState } from "react"
+import { useContext, useEffect, useRef, useState } from "react"
+import { ActionControl } from "./action-control.js"
+import { useAgentPaneCommands } from "./agent-pane-commands.js"
 import { reportUiError } from "./ui-error.js"
 import { Overlay } from "./overlay.js"
 import { PaneMentionContext } from "./pane-references.js"
@@ -14,32 +16,59 @@ export function PaneImage({ src, caption, drawn = false, showCaption = true }: O
   const [preview, setPreview] = useState<{ readonly pictures: readonly Picture[]; readonly index: number } | null>(null)
   const [actual, setActual] = useState(false)
   const [failed, setFailed] = useState(false)
+  const figure = useRef<HTMLSpanElement | null>(null)
+  const buttonRef = useRef<HTMLButtonElement | null>(null)
   const close = () => { setPreview(null); setActual(false) }
-  if (failed) return <ImageUnavailable caption={caption} />
   const move = (delta: number) => setPreview(current => current ? { ...current, index: (current.index + delta + current.pictures.length) % current.pictures.length } : null)
+  const openPreview = (target: HTMLButtonElement | null) => {
+    if (!src || !target) return false
+    const buttons = [...(target.closest("[data-turn-id]")?.querySelectorAll<HTMLButtonElement>("[data-pane-image]") ?? [target])]
+    const pictures = buttons.map(button => ({ src: button.dataset.paneImage!, caption: button.dataset.imageCaption ?? "Image" }))
+    setPreview({ pictures, index: Math.max(0, buttons.indexOf(target)) })
+    setActual(true)
+    return true
+  }
+  useAgentPaneCommands(figure, envelope => {
+    if (envelope.command.kind !== "imagePreview" || envelope.handled) return
+    const cmd = envelope.command
+    if (cmd.action === "open") {
+      const pane = figure.current?.closest("[data-room-pane], [data-sub-agent-pane], [data-carried-agent]")
+      const buttons = pane ? [...pane.querySelectorAll<HTMLButtonElement>("[data-pane-image]")] : []
+      const at = buttonRef.current ? buttons.indexOf(buttonRef.current) : -1
+      const wanted = cmd.index ?? buttons.length - 1
+      if (at !== wanted) return
+      envelope.handled = true
+      if (!openPreview(buttonRef.current)) { envelope.code = "image_loading"; envelope.message = "Image is still loading." }
+      else envelope.detail = { action: "open", index: at }
+    } else if (preview) {
+      envelope.handled = true
+      if (cmd.action === "close") close()
+      else if (cmd.action === "previous") move(-1)
+      else if (cmd.action === "next") move(1)
+      else if (cmd.action === "toggle_zoom") setActual(value => !value)
+      envelope.detail = { action: cmd.action }
+    }
+  })
+  if (failed) return <ImageUnavailable caption={caption} />
   const picture = preview?.pictures[preview.index]
   return <>
-    <span className={drawn ? "ap-figure drawn" : "ap-figure"}>
-      <button type="button" className={src ? "ap-thumbnail" : "ap-thumbnail ap-image-loading"} disabled={!src} aria-busy={!src} data-pane-image={src} data-image-caption={caption} aria-label={src ? `Preview ${caption || "image"}` : `Loading ${caption}`} onClick={event => {
+    <span ref={figure} className={drawn ? "ap-figure drawn" : "ap-figure"}>
+      <ActionControl action="pane.image_preview"><button ref={buttonRef} type="button" className={src ? "ap-thumbnail" : "ap-thumbnail ap-image-loading"} disabled={!src} aria-busy={!src} data-pane-image={src} data-image-caption={caption} aria-label={src ? `Preview ${caption || "image"}` : `Loading ${caption}`} onClick={event => {
         event.preventDefault(); event.stopPropagation()
-        if (!src) return
-        const buttons = [...(event.currentTarget.closest("[data-turn-id]")?.querySelectorAll<HTMLButtonElement>("[data-pane-image]") ?? [event.currentTarget])]
-        const pictures = buttons.map(button => ({ src: button.dataset.paneImage!, caption: button.dataset.imageCaption ?? "Image" }))
-        setPreview({ pictures, index: buttons.indexOf(event.currentTarget) })
-        setActual(true)
+        openPreview(event.currentTarget)
       }} onKeyDown={event => {
         // A Space typed outside a text field goes to the Prompt bar, so this button takes its own.
         if (event.key === " ") { event.preventDefault(); event.currentTarget.click() }
       }}>
         {src ? <img src={src} alt={caption} loading="lazy" decoding="async" onError={() => { reportUiError("pane-image", src); setFailed(true) }} /> : null}
-      </button>
+      </button></ActionControl>
       {showCaption && src ? <span className="ap-image-caption">{caption}</span> : null}
     </span>
     {picture ? <Overlay label="Image preview" className="app-popup ap-image-preview" layer="app-popup-layer" onClose={close}>
       <div onKeyDown={event => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); move(event.key === "ArrowLeft" ? -1 : 1) } }}>
         <div className="ap-preview-actions">
-          {preview!.pictures.length > 1 ? <><button type="button" className="window-action" aria-label="Previous image" onClick={() => move(-1)}><span style={{ display: "inline-flex", transform: "rotate(180deg)" }}><Icon name="chevron" /></span></button><span>{preview!.index + 1} / {preview!.pictures.length}</span><button type="button" className="window-action" aria-label="Next image" onClick={() => move(1)}><Icon name="chevron" /></button></> : null}
-          <button type="button" className="button-secondary button-compact" aria-pressed={actual} onClick={() => setActual(value => !value)}>{actual ? "Fit to window" : "100%"}</button>
+          {preview!.pictures.length > 1 ? <><ActionControl action="pane.image_preview"><button type="button" className="window-action" aria-label="Previous image" onClick={() => move(-1)}><span style={{ display: "inline-flex", transform: "rotate(180deg)" }}><Icon name="chevron" /></span></button></ActionControl><span>{preview!.index + 1} / {preview!.pictures.length}</span><ActionControl action="pane.image_preview"><button type="button" className="window-action" aria-label="Next image" onClick={() => move(1)}><Icon name="chevron" /></button></ActionControl></> : null}
+          <ActionControl action="pane.image_preview"><button type="button" className="button-secondary button-compact" aria-pressed={actual} onClick={() => setActual(value => !value)}>{actual ? "Fit to window" : "100%"}</button></ActionControl>
         </div>
         <div className={`ap-preview-body${actual ? " actual" : ""}`}><img key={picture.src} src={picture.src} alt={picture.caption} /></div>
       </div>

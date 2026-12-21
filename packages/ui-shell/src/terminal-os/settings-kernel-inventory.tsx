@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { kernelManagementGroups, kernelManagementStatus, kernelRemovalActivity, needsUpdate, pendingKernelRemovalsResource, updateThenRestartHint, type KernelId, type OutlineKernel, type PendingKernelRemoval } from "@chariox/terminal-domain"
 import { kernelLastSeenText, kernelRemovalIdentityText, kernelRemovalWarning, kernelUndoUntilText } from "../ui/kernel-removal-copy.js"
+import { ActionControl } from "./action-control.js"
 import { useKeyedAction } from "./data/use-action.js"
 import { useResource } from "./data/use-resource.js"
 import { KernelRestartButton } from "./kernel-restart-button.js"
 import { KernelStatus } from "./kernel-status.js"
 import { Overlay } from "./overlay.js"
+import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "./ui-actions/settings-commands.js"
 
 export function SettingsKernelLastSeen({ kernel, now }: { readonly kernel: OutlineKernel; readonly now: number }) {
   const { label, connected } = kernelManagementStatus(kernel)
@@ -27,6 +29,7 @@ export function SettingsKernelInventory({ kernels, localKernelId, remove, watchR
   /** Row 551: restart a kernel (a hot reload of it); absent where the page cannot reach kernels. */
   readonly restart?: ((id: KernelId) => Promise<void>) | undefined
 }) {
+  const root = useRef<HTMLDivElement>(null)
   const [showOffline, setShowOffline] = useState(false)
   // The line says what did not happen; Try again is the action itself, and the cause goes to the log.
   const [failure, setFailure] = useState<{ readonly text: string; readonly again: { readonly kind: "remove"; readonly kernel: OutlineKernel } | { readonly kind: "undo"; readonly entry: PendingKernelRemoval } } | null>(null)
@@ -57,6 +60,46 @@ export function SettingsKernelInventory({ kernels, localKernelId, remove, watchR
     if (warning || kernelManagementStatus(kernel).connected) setConfirmation({ kernel, warning: warning ?? `Remove ${kernel.name}?` })
     else void removal.run(kernel)
   }
+  useEffect(() => {
+    const host = root.current?.closest<HTMLElement>("[data-settings-window]") ?? root.current
+    if (!host) return
+    const listener = (event: Event) => {
+      const envelope = (event as CustomEvent<SettingsCommandEnvelope>).detail
+      if (envelope.command.kind !== "kernel") return
+      const { action, kernelId } = envelope.command
+      if (action === "remove" && remove) {
+        const target = kernels.find(kernel => kernel.id === kernelId)
+        if (!target) return
+        envelope.handled = true
+        requestRemove(target)
+        envelope.detail = { action, machine: target.name }
+      } else if (action === "confirm_remove" && confirmation) {
+        envelope.handled = true
+        const target = confirmation.kernel
+        setConfirmation(null)
+        envelope.detail = { action, machine: target.name }
+        envelope.pending = removal.run(target).then(() => undefined)
+      } else if (action === "cancel_remove" && confirmation) {
+        envelope.handled = true
+        const target = confirmation.kernel
+        setConfirmation(null)
+        envelope.detail = { action, machine: target.name }
+      } else if (action === "undo_remove" && undo && removed.state === "data") {
+        const entry = kernelId ? removed.data.find(candidate => candidate.targetId === kernelId) : (removed.data.length === 1 ? removed.data[0] : undefined)
+        if (!entry) return
+        envelope.handled = true
+        envelope.detail = { action, machine: entry.kernelName }
+        envelope.pending = undoRemoval.run(entry).then(() => undefined)
+      } else if (action === "retry" && failure) {
+        envelope.handled = true
+        const again = failure.again
+        envelope.detail = { action, kind: again.kind }
+        envelope.pending = (again.kind === "remove" ? removal.run(again.kernel) : undoRemoval.run(again.entry)).then(() => undefined)
+      }
+    }
+    host.addEventListener(SETTINGS_COMMAND_EVENT, listener)
+    return () => host.removeEventListener(SETTINGS_COMMAND_EVENT, listener)
+  })
   const row = (kernel: OutlineKernel) => {
     const status = kernelManagementStatus(kernel)
     return <div key={kernel.id} className="settings-kernel settings-kernel-management-row" data-settings-kernel={kernel.id}>
@@ -68,10 +111,10 @@ export function SettingsKernelInventory({ kernels, localKernelId, remove, watchR
         {needsUpdate(kernel) ? <small data-update-hint>{updateThenRestartHint}</small> : null}
       </span>
       {restart ? <KernelRestartButton kernel={kernel} restart={restart} /> : null}
-      {remove && kernel.id !== localKernelId ? <button type="button" className="button-danger" aria-label={`Remove ${kernel.name}`} onClick={() => requestRemove(kernel)}>Remove</button> : null}
+      {remove && kernel.id !== localKernelId ? <ActionControl action="settings.kernel"><button type="button" className="button-danger" aria-label={`Remove ${kernel.name}`} onClick={() => requestRemove(kernel)}>Remove</button></ActionControl> : null}
     </div>
   }
-  return <div className="settings-kernel-inventory">
+  return <div ref={root} className="settings-kernel-inventory" data-settings-kernel-inventory>
     {active.map(row)}
     {offline.length > 0 ? <details className="settings-kernel-offline" open={showOffline} onToggle={event => setShowOffline(event.currentTarget.open)}>
       <summary className="settings-window-section">Offline and stale ({offline.length})</summary>
@@ -81,8 +124,8 @@ export function SettingsKernelInventory({ kernels, localKernelId, remove, watchR
       <div className="settings-window-section">Removed machines</div>
       {removed.data.map(entry => <div key={entry.targetId} className="settings-kernel settings-kernel-management-row">
         <span className="kernel-choice-name"><span>{entry.kernelName}</span><small>{kernelUndoUntilText(entry.undoUntil)}</small></span>
-        <button type="button" className="button-secondary" aria-label={`Undo Remove ${entry.kernelName}`}
-          onClick={() => { void undoRemoval.run(entry) }}>Undo Remove</button>
+        <ActionControl action="settings.kernel"><button type="button" className="button-secondary" aria-label={`Undo Remove ${entry.kernelName}`}
+          onClick={() => { void undoRemoval.run(entry) }}>Undo Remove</button></ActionControl>
       </div>)}
     </> : null}
     {confirmation ? <Overlay label="Confirm remove" className="app-popup" layer="app-popup-layer" onClose={() => setConfirmation(null)}>
@@ -90,16 +133,16 @@ export function SettingsKernelInventory({ kernels, localKernelId, remove, watchR
         <p>{confirmation.warning}</p>
         <p>{kernelRemovalIdentityText(confirmation.kernel.id, kernelManagementStatus(confirmation.kernel).connected, confirmation.kernel.heartbeatAt ?? null, Date.now())}</p>
         <div className="dialog-actions">
-          <button type="button" className="button-secondary" data-action="cancel-remove-kernel" onClick={() => setConfirmation(null)}>Cancel</button>
-          <button type="button" className="button-danger" data-solid="true" data-action="confirm-remove-kernel" onClick={() => {
+          <ActionControl action="settings.kernel"><button type="button" className="button-secondary" data-action="cancel-remove-kernel" onClick={() => setConfirmation(null)}>Cancel</button></ActionControl>
+          <ActionControl action="settings.kernel"><button type="button" className="button-danger" data-solid="true" data-action="confirm-remove-kernel" onClick={() => {
             const kernel = confirmation.kernel
             setConfirmation(null)
             void removal.run(kernel)
-          }}>Remove</button>
+          }}>Remove</button></ActionControl>
         </div>
       </div>
     </Overlay> : null}
-    {failure ? <p role="status">{failure.text} <button type="button" className="button-secondary" data-action="retry-kernel-action"
-      onClick={() => { if (failure.again.kind === "remove") void removal.run(failure.again.kernel); else void undoRemoval.run(failure.again.entry) }}>Try again</button></p> : null}
+    {failure ? <p role="status">{failure.text} <ActionControl action="settings.kernel"><button type="button" className="button-secondary" data-action="retry-kernel-action"
+      onClick={() => { if (failure.again.kind === "remove") void removal.run(failure.again.kernel); else void undoRemoval.run(failure.again.entry) }}>Try again</button></ActionControl></p> : null}
   </div>
 }

@@ -5,8 +5,10 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import type { FileInfo, KernelFiles, TextPage } from "@chariox/terminal-domain"
 
+import { ActionControl } from "../../action-control.js"
 import { cachedHighlight, codeHighlightKey, highlightLanguage, requestHighlight } from "../../../markdown/code-highlight.js"
 import { Icon } from "../../icon.js"
+import { useFilesEnvCommands } from "../../ui-actions/files-env-commands.js"
 import { DelayedLoadingMark } from "./delayed-loading-mark.js"
 import { byteLabel } from "./files-format.js"
 import { useReportState, type ViewState } from "./file-viewer-shared.js"
@@ -194,6 +196,23 @@ export function TextPane({ paged, info, name, language, line = null }: { readonl
     event.preventDefault()
     goToEnd()
   }
+  useFilesEnvCommands(scroller, "[data-files-window]", envelope => {
+    if (envelope.command.kind !== "filesViewer" || !envelope.command.action) return
+    envelope.handled = true
+    if (envelope.command.action === "go_to_end") {
+      goToEnd()
+      envelope.detail = { ...(envelope.detail ?? {}), action: "go_to_end" }
+      return
+    }
+    if (current === null) {
+      envelope.code = "no_target_line"
+      envelope.message = "No line reference is currently offered in this file viewer."
+      return
+    }
+    paged.clearError()
+    setSeek({ state: "going", line: current })
+    envelope.detail = { ...(envelope.detail ?? {}), action: "go_to_line", line: current.number }
+  })
 
   if (pages.length === 0) return error === null ? <DelayedLoadingMark /> : <p className="files-viewer-error" role="alert">{error}</p>
   const shown = pages.find(page => page.index === top) ?? pages[0]!
@@ -203,8 +222,8 @@ export function TextPane({ paged, info, name, language, line = null }: { readonl
     </div>
     {total > 1 || error !== null ? <div className="files-viewer-status">
       {error !== null ? <span role="alert" className="files-viewer-error">{error}</span> : <span data-files-position>{byteLabel(shown.startOffset)} of {byteLabel(info.size)}</span>}
-      {current !== null ? <button type="button" className="button-ghost button-compact" data-files-goto-line onClick={() => { paged.clearError(); setSeek({ state: "going", line: current }) }}>Go to line {current.number}</button> : null}
-      {total > 1 && !(lastLoaded && atBottom) ? <button type="button" className="window-action" data-files-goto-end aria-label="Go to end" data-tooltip="Go to end" onClick={goToEnd}><Icon name="down" /></button> : null}
+      {current !== null ? <ActionControl action="files.viewer"><button type="button" className="button-ghost button-compact" data-files-goto-line onClick={() => { paged.clearError(); setSeek({ state: "going", line: current }) }}>Go to line {current.number}</button></ActionControl> : null}
+      {total > 1 && !(lastLoaded && atBottom) ? <ActionControl action="files.viewer"><button type="button" className="window-action" data-files-goto-end aria-label="Go to end" data-tooltip="Go to end" onClick={goToEnd}><Icon name="down" /></button></ActionControl> : null}
     </div> : null}
   </>
 }

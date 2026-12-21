@@ -8,10 +8,12 @@ import { PhoneFiles } from "./phone-files.js"
 // `state`, which belongs to the window, so switching view or machine does not lose it.
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type KeyboardEvent, type ReactNode } from "react"
 import type { KernelId, Store } from "@chariox/terminal-domain"
-import { detectFormat, FileMissing, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, type FileEntry, type FilesRegistryApi, type FolderSync } from "@chariox/terminal-domain/files"
+import { detectFormat, FileMissing, filesFolderSyncsResource, finishedTransferStates, filesHomeResource, filesTransfersResource, type FileEntry, type FilesRegistryApi, type FolderSync } from "@chariox/terminal-domain/files"
 
+import { ActionControl } from "../../action-control.js"
 import { Icon } from "../../icon.js"
 import { reportUiError } from "../../ui-error.js"
+import { useFilesEnvCommands } from "../../ui-actions/files-env-commands.js"
 import { useStore } from "../../use-store.js"
 import { useHolders, useResource } from "../../data/use-resource.js"
 import { useKeyedAction } from "../../data/use-action.js"
@@ -98,6 +100,7 @@ export function FilesBrowser({ registry, kernel, picker, names, peerMachines = [
   const root = useRef<HTMLDivElement>(null)
   const upload = useRef<HTMLInputElement>(null)
   const [pasteButton, setPasteButton] = useState<HTMLButtonElement | null>(null)
+  const [transfersButton, setTransfersButton] = useState<HTMLButtonElement | null>(null)
   const [transfersAnchor, setTransfersAnchor] = useState<HTMLElement | null>(null)
   const [syncAnchor, setSyncAnchor] = useState<HTMLElement | null>(null)
   // `text` is what the person selected in the preview: the menu of a read-only text offers only what works on it.
@@ -235,6 +238,128 @@ export function FilesBrowser({ registry, kernel, picker, names, peerMachines = [
   })
   const uploadFiles = (list: readonly File[]) => { if (folder && list.length) actions.upload(list, folder) }
 
+  useFilesEnvCommands(root, "[data-files-window]", envelope => {
+    const { command } = envelope
+    if (command.kind === "filesView") {
+      envelope.handled = true
+      if (command.view) dispatch({ type: "view", kernel: kernel.id, view: command.view })
+      if (command.mode) dispatch({ type: "mode", mode: command.mode })
+      envelope.detail = { view: command.view ?? state.view, mode: command.mode ?? state.mode }
+      return
+    }
+    if (command.kind === "filesNavigate") {
+      envelope.handled = true
+      if (!machine) { envelope.code = "files_not_ready"; envelope.message = "The Files window is still loading its starting folder."; return }
+      const known = entryOf(command.path)
+      const shouldOpen = command.open === true || (command.open !== false && known !== undefined && known.kind !== "directory")
+      if (shouldOpen) {
+        dispatch({ type: "reveal", kernel: kernel.id, path: command.path, ...(command.line !== undefined ? { line: command.line, request: state.request + 1 } : {}) })
+        envelope.detail = { path: command.path, opened: true, ...(command.line !== undefined ? { line: command.line } : {}) }
+      } else {
+        go(command.path)
+        envelope.detail = { folder: command.path }
+      }
+      return
+    }
+    if (command.kind === "filesTab") {
+      envelope.handled = true
+      if (!machine || !machine.tabs.includes(command.path)) {
+        envelope.code = "tab_not_found"
+        envelope.message = `No open Files editor tab "${command.path}".`
+        return
+      }
+      dispatch({ type: command.action === "select" ? "open" : "closeTab", kernel: kernel.id, path: command.path })
+      envelope.detail = { action: command.action, path: command.path }
+      return
+    }
+    if (command.kind === "filesEntry") {
+      envelope.handled = true
+      if (command.action === "open") {
+        const target = command.paths?.[0] ?? selection[0]
+        if (!target) { envelope.code = "no_selection"; envelope.message = "No file or folder is selected; pass paths or select one first."; return }
+        const known = entryOf(target)
+        if (known?.kind === "directory") go(target)
+        else dispatch({ type: "reveal", kernel: kernel.id, path: target })
+        envelope.detail = { action: "open", path: target }
+      } else if (command.action === "copy" || command.action === "cut") {
+        const list = command.paths?.length ? command.paths : targets
+        const items = transferItems(list)
+        if (items.length === 0) { envelope.code = "no_selection"; envelope.message = `No files are selected to ${command.action}.`; return }
+        if (command.action === "copy") actions.copy(items); else actions.cut(items)
+        envelope.detail = { action: command.action, paths: list }
+      } else if (command.action === "paste") {
+        const into = command.folder ?? folder
+        if (!clipboard) { envelope.code = "clipboard_empty"; envelope.message = "Nothing is in the Files clipboard to paste."; return }
+        if (!into) { envelope.code = "no_folder"; envelope.message = "No folder is open to paste into."; return }
+        envelope.pending = actions.paste(into).then(() => { envelope.detail = { action: "paste", folder: into } })
+      } else if (command.action === "download") {
+        const target = command.paths?.[0] ?? singleFile
+        if (!target) { envelope.code = "no_file_selected"; envelope.message = "No file is selected or open to download."; return }
+        download(target)
+        envelope.detail = { action: "download", path: target }
+      } else if (command.action === "trash") {
+        const list = command.paths?.length ? command.paths : targets
+        if (list.length === 0) { envelope.code = "no_selection"; envelope.message = "No files are selected to move to Trash."; return }
+        envelope.pending = actions.trash(list, gone => dispatch({ type: "forget", kernel: kernel.id, paths: gone })).then(() => { envelope.detail = { action: "trash", paths: list, undo: true } })
+      } else if (command.action === "undo_trash") {
+        if (!actions.trashed) { envelope.code = "no_pending_trash"; envelope.message = "No recent move to Trash can be undone."; return }
+        envelope.pending = actions.undoTrash().then(() => { envelope.detail = { action: "undo_trash", undone: true } })
+      }
+      return
+    }
+    if (command.kind === "filesConflict") {
+      envelope.handled = true
+      if (!actions.asking) { envelope.code = "no_conflict"; envelope.message = "No file conflict prompt is currently open."; return }
+      if (command.choice === "cancel") actions.cancelAsking()
+      else actions.answer(command.choice, command.all === true)
+      envelope.detail = { choice: command.choice, ...(command.all ? { all: true } : {}) }
+      return
+    }
+    if (command.kind === "filesTransfers") {
+      envelope.handled = true
+      if (command.action === "close") {
+        setTransfersAnchor(null)
+        envelope.detail = { open: false }
+        return
+      }
+      if (command.action === "open" || command.action === "toggle") {
+        if (command.action === "toggle" && transfersAnchor !== null) {
+          setTransfersAnchor(null)
+          envelope.detail = { open: false }
+          return
+        }
+        if (rows.length === 0 || !transfersButton) {
+          envelope.code = "no_transfers"
+          envelope.message = "There are no file transfers to show."
+          return
+        }
+        setTransfersAnchor(transfersButton)
+        envelope.detail = { open: true, count: rows.length }
+        return
+      }
+      const active = rows.filter(row => !finishedTransferStates.includes(row.state))
+      const row = command.transferId
+        ? active.find(candidate => candidate.id === command.transferId)
+        : active.length === 1 ? active[0] : undefined
+      if (!row) {
+        envelope.code = command.transferId ? "transfer_not_found" : active.length > 1 ? "ambiguous_transfer" : "no_active_transfer"
+        envelope.message = command.transferId
+          ? `No running transfer "${command.transferId}".`
+          : active.length > 1 ? "Several transfers are running; pass transfer_id." : "No file transfer is currently running."
+        return
+      }
+      if (row.kernelId) {
+        envelope.pending = registry.forKernel(row.kernelId).cancelTransfer(row.id).then(
+          () => { envelope.detail = { cancelled: row.id } },
+          error => { reportUiError("files.cancel", error); envelope.code = "cancel_failed"; envelope.message = error instanceof Error ? error.message : String(error) },
+        )
+      } else {
+        abortDeviceTransfer(row.id)
+        envelope.detail = { cancelled: row.id }
+      }
+    }
+  })
+
   const onKeyDown = (event: KeyboardEvent) => {
     if (!machine || isTyping(event.target) || event.defaultPrevented) return
     const command = event.ctrlKey || event.metaKey
@@ -293,8 +418,8 @@ export function FilesBrowser({ registry, kernel, picker, names, peerMachines = [
       <div className="files-editor-main">
         {machine.tabs.length ? <div className="room-view-tabs files-tabs" role="tablist" aria-label="Open files">
           {machine.tabs.map(path => <div key={path} className={`window-tab${machine.active === path ? " active" : ""}`}>
-            <button type="button" className="window-tab-main" role="tab" aria-selected={machine.active === path} data-files-tab={path} title={path} onClick={() => dispatch({ type: "open", kernel: kernel.id, path })}><span>{nameOf(path)}</span></button>
-            <button type="button" className="window-tab-action window-tab-close" aria-label={`Close ${nameOf(path)}`} onClick={() => dispatch({ type: "closeTab", kernel: kernel.id, path })}><Icon name="close" /></button>
+            <ActionControl action="files.tab"><button type="button" className="window-tab-main" role="tab" aria-selected={machine.active === path} data-files-tab={path} title={path} onClick={() => dispatch({ type: "open", kernel: kernel.id, path })}><span>{nameOf(path)}</span></button></ActionControl>
+            <ActionControl action="files.tab"><button type="button" className="window-tab-action window-tab-close" aria-label={`Close ${nameOf(path)}`} onClick={() => dispatch({ type: "closeTab", kernel: kernel.id, path })}><Icon name="close" /></button></ActionControl>
           </div>)}
         </div> : null}
         <div className="files-viewer-pane">{viewer}</div>
@@ -311,22 +436,22 @@ export function FilesBrowser({ registry, kernel, picker, names, peerMachines = [
 
   return <div ref={root} className="files-window" tabIndex={-1} data-files-window {...(ownWindow ? cachedViewMarks("files", drawn) : {})} data-files-view={state.view} data-files-finder-mode={state.mode} onKeyDown={onKeyDown}>
     <style>{inventoryTableStyles}{filesStyles}{phoneFilesStyles}</style>
-    <FilesToolbar phoneMenu={phone ? <button type="button" className="workflow-settings-button" data-phone-service-menu aria-label="Files navigation" onClick={() => setLocations(true)}><Icon name="folder" /></button> : null} picker={picker} view={state.view} mode={state.mode} setView={view => dispatch({ type: "view", kernel: kernel.id, view })} setMode={mode => dispatch({ type: "mode", mode })}
+    <FilesToolbar phoneMenu={phone ? <ActionControl action="files.navigate"><button type="button" className="workflow-settings-button" data-phone-service-menu aria-label="Files navigation" onClick={() => setLocations(true)}><Icon name="folder" /></button></ActionControl> : null} picker={picker} view={state.view} mode={state.mode} setView={view => dispatch({ type: "view", kernel: kernel.id, view })} setMode={mode => dispatch({ type: "mode", mode })}
       canCopy={clipboardItems.length > 0} canPaste={clipboard !== null && folder !== null} canDownload={singleFile !== null}
-      copy={copy} cut={cutSelection} paste={() => paste()} download={() => download()} upload={() => upload.current?.click()} pasteRef={setPasteButton}
+      copy={copy} cut={cutSelection} paste={() => paste()} download={() => download()} upload={() => upload.current?.click()} pasteRef={setPasteButton} transfersRef={setTransfersButton}
       activeSync={currentSync} showSyncControl={showSyncControl} syncOpen={syncAnchor !== null} toggleSync={button => { setSyncAnchor(anchor => { const opening = anchor === null; if (opening) void files.refreshFolderSyncs().catch(() => { /* older kernels without folder sync stay quiet */ }); return opening ? button : null }) }}
       hasTransfers={rows.length > 0} progress={runningProgress(rows)} transfersOpen={transfersAnchor !== null} toggleTransfers={button => setTransfersAnchor(anchor => anchor ? null : button)} />
     {phone && locations && <Overlay label="Files navigation" className="phone-files-navigation" onClose={() => setLocations(false)}>
       {picker}
-      {(folder || startRefusal) && <nav aria-label="Folders">{pathChain(folder ?? "/").map(path => <button key={path} type="button" className="nav-row" aria-current={path === folder ? "location" : undefined} onClick={() => {
+      {(folder || startRefusal) && <nav aria-label="Folders">{pathChain(folder ?? "/").map(path => <ActionControl key={path} action="files.navigate"><button type="button" className="nav-row" aria-current={path === folder ? "location" : undefined} onClick={() => {
         if (folder) go(path)
         else dispatch({ type: "start", kernel: kernel.id, folder: path })
         setLocations(false)
-      }}><Icon name="folder" />{path}</button>)}</nav>}
+      }}><Icon name="folder" />{path}</button></ActionControl>)}</nav>}
       <FilesLayouts view={state.view} mode={state.mode} setView={view => { dispatch({ type: "view", kernel: kernel.id, view }); setLocations(false) }} setMode={mode => { dispatch({ type: "mode", mode }); setLocations(false) }} />
       {state.view === "editor" && machine?.tabs.map(path => <div key={path} className="phone-file-row">
-        <button type="button" data-files-tab={path} onClick={() => { dispatch({ type: "reveal", kernel: kernel.id, path }); setLocations(false) }}>{nameOf(path)}</button>
-        <button type="button" aria-label={`Close ${nameOf(path)}`} onClick={() => dispatch({ type: "closeTab", kernel: kernel.id, path, followActive: true })}><Icon name="close" /></button>
+        <ActionControl action="files.tab"><button type="button" data-files-tab={path} onClick={() => { dispatch({ type: "reveal", kernel: kernel.id, path }); setLocations(false) }}>{nameOf(path)}</button></ActionControl>
+        <ActionControl action="files.tab"><button type="button" aria-label={`Close ${nameOf(path)}`} onClick={() => dispatch({ type: "closeTab", kernel: kernel.id, path, followActive: true })}><Icon name="close" /></button></ActionControl>
       </div>)}
     </Overlay>}
     <input ref={upload} type="file" multiple hidden data-files-upload-input onChange={event => { uploadFiles([...(event.target.files ?? [])]); event.target.value = "" }} />
@@ -345,7 +470,7 @@ export function FilesBrowser({ registry, kernel, picker, names, peerMachines = [
         {body}
       </div>
       {actions.notice ? <p className="files-notice" role="alert">{actions.notice}</p> : null}
-      {actions.trashed ? <p className="files-notice files-trashed" role="status" data-files-trashed>Moved to Trash{actions.trashed.kernelId !== kernel.id ? ` on ${names(actions.trashed.kernelId)}` : ""} <button type="button" className="button-ghost button-compact" data-files-undo onClick={() => void actions.undoTrash()}>Undo</button></p> : null}
+      {actions.trashed ? <p className="files-notice files-trashed" role="status" data-files-trashed>Moved to Trash{actions.trashed.kernelId !== kernel.id ? ` on ${names(actions.trashed.kernelId)}` : ""} <ActionControl action="files.entry"><button type="button" className="button-ghost button-compact" data-files-undo onClick={() => void actions.undoTrash()}>Undo</button></ActionControl></p> : null}
     </>
     {drag.hint && root.current ? <FilesDragHint host={root.current} {...drag.hint} /> : null}
     {menu && !menuExpired && root.current ? <FilesContextMenu host={root.current} at={menu} label={menu.entry?.name ?? "Files"} items={menuItems(menu.entry, menu.text)} close={() => setMenu(null)} /> : null}
