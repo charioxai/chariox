@@ -1210,6 +1210,22 @@ test("F5-R1b: a script-made face whose descriptors change later reaches the view
     assert.deepEqual(setter, ["function set family() { [native code] }", "set family", 1, false, "function set family() { [native code] }", true, true, "get family"], "F5-R1b: the descriptor setters look native");
   }, { "/f/m.woff2": { type: "font/woff2", body: "wOF2" + "\u0001".repeat(60) } }));
 
+test("Row 1449: script-made FontFace preserves variationSettings, variant, and live width/variationSettings setter updates", () => mirrored(
+  `<p style="font-family:VarFace">v</p><script>
+    window.vf = new FontFace("VarFace", "url(/f/v.woff2) format('woff2')", { variationSettings: '"wght" 600', variant: "small-caps" });
+    document.fonts.add(window.vf);
+  </script>`, async ({ next, evaluate }) => {
+    await new Promise(resolve => setTimeout(resolve, 800));
+    const initial = scriptFontsCss(await next());
+    assert.match(initial, /@font-face ?\{[^}]*VarFace[^}]*font-variation-settings: ?\\?"wght\\?" 600/, `initial variationSettings (${initial.slice(0, 800)})`);
+    assert.match(initial, /@font-face ?\{[^}]*VarFace[^}]*font-variant: ?small-caps/, `initial variant (${initial.slice(0, 800)})`);
+    await evaluate(`setTimeout(() => { window.vf.variationSettings = '"wght" 800'; window.vf.width = '75%'; }, 0)`);
+    let later = "";
+    for (let i = 0; i < 10 && !/800/.test(later); i++) later = scriptFontsCss(await next(1000).catch(() => ({})));
+    assert.match(later, /@font-face ?\{[^}]*VarFace[^}]*font-variation-settings: ?\\?"wght\\?" 800/, `updated variationSettings (${later.slice(0, 800)})`);
+    assert.match(later, /@font-face ?\{[^}]*VarFace[^}]*font-stretch: ?75%/, `updated width->stretch (${later.slice(0, 800)})`);
+  }, { "/f/v.woff2": { type: "font/woff2", body: "wOF2" + "\u0001".repeat(60) } }));
+
 test("MP-10: review #941-4 a CDP-read cross-origin sheet keeps its already-loaded imports (own base, media condition, images and fonts)", () => mirrored(
   '<link rel="stylesheet" href="http://localhost:PORT/cdn/main.css"><div class="x" style="width:20px;height:20px">a</div>', async ({ next }) => {
     await new Promise(resolve => setTimeout(resolve, 800));

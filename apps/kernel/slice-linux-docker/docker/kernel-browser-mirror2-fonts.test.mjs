@@ -124,3 +124,15 @@ test('installScriptFontRecorder records valid CSS.registerProperty calls while p
  assert.equal(reports[1].faces[0].family,'Custom');
  assert.equal(reports[1].properties.length,2);
 });
+
+test('Row 1449: scriptFontsCss serializes font-variation-settings and font-variant descriptors',()=>{
+ const css=scriptFontsCss([{
+  family:'InterVar',
+  src:'url(/inter.woff2) format("woff2") tech(variations)',
+  base:'https://example.test/',
+  variationSettings:'"wght" 600, "opsz" 14',
+  variant:'small-caps',
+ }]);
+ assert.match(css,/font-variation-settings:"wght" 600, "opsz" 14/);
+ assert.match(css,/font-variant:small-caps/);
+});
