@@ -10,7 +10,6 @@ import { Icon } from "./icon.js"
 import { reportBackgroundReadError, reportUiError } from "./ui-error.js"
 import { pollDone, pollWhileVisible } from "./visible-poll.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
-import { useStore } from "./use-store.js"
 
 export const promptProfileFields = ["model", "account", "effort", "access"] as const
 const promptDefaultProfileFields = ["model", "access"] as const
@@ -67,8 +66,8 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
   const agentKey = JSON.stringify([agent.sessionId, agent.agentId])
   const reported = given ?? (enabled ? navigator.prompts.configurationSnapshot(agent) ?? launch.agentConfigurations?.[agentKey] ?? (resolved?.key === key ? resolved.config : null) : null)
   // A setting the person chose shows at once, here and in every other view of this agent, until the kernel's answer settles it (UI-OPTIMISTIC-01).
-  useStore(navigator.prompts.pendingSettings)
-  useStore(navigator.prompts.afterTurn)
+  useSyncExternalStore(navigator.prompts.pendingSettings.subscribe, () => navigator.prompts.pendingSettings.get().get?.(key))
+  useSyncExternalStore(navigator.prompts.afterTurn.subscribe, () => navigator.prompts.afterTurn.get().get?.(key))
   const config = reported && !given ? navigator.prompts.withPendingSettings(agent, reported) : reported
   const revision = useSyncExternalStore(
     navigator.prompts.configurationChanges.subscribe,

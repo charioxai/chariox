@@ -8668,3 +8668,209 @@ test("1394 Wave 85: NotificationCenter, SystemBar, and WorkflowWorkbench replace
   assert.equal(phoneSplit.getAttribute("data-has-inspector"), "true", "desktop .center-split must set data-has-inspector=\"true\" when inspector renders inline")
   assert.ok(phoneSplit.querySelector(".center-inspector"), "desktop inspector must render inline inside .center-split")
 })
+
+test("1394 Wave 86: useAgentSettings narrows pendingSettings/afterTurn per agent and RoomWindow narrows pendingSettings to room hidden changes", async t => {
+  const { Profiler } = await import("react")
+  const { useAgentSettings } = await import("./agent-settings.js")
+  const { RoomWindow } = await import("./room-window.js")
+  const carryMod = await import("./carry-state.js")
+  const passkeyCtxMod = await import("./passkey-context.js")
+
+  const pendingListeners = new Set<() => void>()
+  const afterTurnListeners = new Set<() => void>()
+  let pendingMap: ReadonlyMap<string, ReadonlyMap<string, { readonly value: string; readonly seq: number; readonly answeredAt: null }>> = new Map()
+  let afterTurnMap: ReadonlyMap<string, ReadonlySet<string>> = new Map()
+
+  const k1Launch = {
+    catalog: null,
+    accountCatalogs: {},
+    agentConfigurations: {
+      [JSON.stringify(["r1", "a1"])]: { provider: "codex", model: "gpt-5", accountProfile: "default", effort: "", mode: "code", permission: "ask", worktree: "", workspaceId: null },
+    },
+    refreshing: false,
+  }
+  const kernelsState = {
+    byId: { k1: { id: "k1", name: "Phone", link: { state: "ready", protocol: 9999 }, connectivity: { state: "connected" }, serviceTierSupported: false } },
+    order: ["k1"],
+  }
+  const emptyArr: readonly unknown[] = []
+  const emptyObj = {}
+  const emptySubArr = { get: () => emptyArr, subscribe: () => () => {} }
+  const emptySubObj = { get: () => emptyObj, subscribe: () => () => {} }
+  const roomStateVal = {
+    phase: "ready",
+    title: "Room 1",
+    ownerUserId: null,
+    agents: [
+      { id: "a1", name: "Primary", provider: "codex", model: "gpt-5", hidden: false, status: "idle" as const, unread: false, banners: [] },
+    ],
+    transcripts: { a1: { turns: [], blobErrors: {} } },
+    interactions: [],
+    decisions: [],
+    operationStatuses: [],
+    trees: [],
+    waits: [],
+    sudoWindows: [],
+    setup: [],
+    work: [],
+    roomNotices: [],
+  }
+  const fakeSession = {
+    kernelId: "k1",
+    roomId: "r1",
+    state: { get: () => roomStateVal, subscribe: () => () => {} },
+    stops: { get: () => ({ waits: [], prompts: [] }), subscribe: () => () => {} },
+    refresh: async () => {},
+    refreshHistory: async () => {},
+    showing: () => {},
+    followAgents: () => ({ update: () => {}, release: () => {} }),
+    attachment: () => null,
+    markRead: () => {},
+    close: () => {},
+  }
+  const fakeNav = {
+    kernels: { get: () => kernelsState, subscribe: () => () => {} },
+    launch: { get: () => ({ byKernel: { k1: k1Launch } }), subscribe: () => () => {} },
+    agents: { get: () => ({ k1: { r1: roomStateVal.agents } }), subscribe: () => () => {} },
+    rooms: { get: () => ({ byKernel: {} }), subscribe: () => () => {} },
+    stops: { turns: emptySubArr, ends: emptySubArr, stop: async () => {} },
+    prompts: {
+      creationIssues: emptySubObj,
+      pending: emptySubArr,
+      failures: emptySubArr,
+      settingRefusals: emptySubArr,
+      queueChanges: emptySubArr,
+      pendingDeletes: emptySubArr,
+      pendingSpawns: emptySubArr,
+      configurationChanges: { get: () => null, subscribe: () => () => {} },
+      pendingSettings: {
+        get: () => pendingMap,
+        subscribe: (fn: () => void) => { pendingListeners.add(fn); return () => { pendingListeners.delete(fn) } },
+      },
+      afterTurn: {
+        get: () => afterTurnMap,
+        subscribe: (fn: () => void) => { afterTurnListeners.add(fn); return () => { afterTurnListeners.delete(fn) } },
+      },
+      configurationSnapshot: () => null,
+      withPendingSettings: (_a: unknown, c: unknown) => c,
+      configuration: async () => k1Launch.agentConfigurations[JSON.stringify(["r1", "a1"])],
+      removedNow: () => false,
+      hiddenNow: (a: { kernelId: string; sessionId: string; agentId: string }, reported: boolean) => {
+        const pending = pendingMap.get(JSON.stringify([a.kernelId, a.sessionId, a.agentId]))?.get("hidden")
+        return pending ? pending.value === "true" : reported
+      },
+    },
+    warmLaunch: () => {},
+    rememberAgentConfiguration: () => {},
+    openRoomSession: () => fakeSession,
+    openViewLink: () => ({
+      status: () => ({ state: "closed", protocol: null }),
+      onStatus: () => () => {},
+      onEvent: () => () => {},
+      send: async () => ({}),
+      close: () => {},
+    }),
+  } as unknown as Parameters<typeof useAgentSettings>[0]
+
+  const fakePasskeyHub = {
+    state: { get: () => ({ entries: [], focus: null }), subscribe: () => () => {} },
+    installFailures: emptySubArr,
+    retain: () => () => {},
+  } as unknown as NonNullable<ReturnType<typeof passkeyCtxMod.usePasskeyHub>>
+
+  const targetAgent = { kernelId: "k1" as never, sessionId: "r1", agentId: "a1" }
+  function AgentSettingsProbe() {
+    useAgentSettings(fakeNav, targetAgent, true)
+    return <div data-agent-settings-probe />
+  }
+
+  const prevRaf = window.requestAnimationFrame
+  const prevCancelRaf = window.cancelAnimationFrame
+  window.requestAnimationFrame = (() => 1) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCancelRaf
+  })
+
+  let settingsCommits = 0
+  let roomCommits = 0
+  const roomTab = { id: "t-r1", kind: "room", title: "Room 1", kernel: "k1", roomId: "r1" } as unknown as Parameters<typeof RoomWindow>[0]["tab"]
+  const prepared = {
+    room: fakeSession,
+  } as unknown as Parameters<typeof RoomWindow>[0]["prepared"]
+
+  await act(async () => root.render(
+    <carryMod.CarryProvider state={null} change={undefined} navigator={fakeNav as never}>
+      <passkeyCtxMod.PasskeyContext.Provider value={fakePasskeyHub}>
+        <Profiler id="agent-settings" onRender={() => { settingsCommits += 1 }}>
+          <AgentSettingsProbe />
+        </Profiler>
+        <Profiler id="room-window" onRender={() => { roomCommits += 1 }}>
+          <RoomWindow
+            navigator={fakeNav}
+            tab={roomTab}
+            focused={false}
+            deskActive={true}
+            prepared={prepared}
+            onClose={() => {}}
+            onRenamed={() => {}}
+            onTarget={() => {}}
+            storage={null}
+            viewerUserId={null}
+            principal="u1"
+            rememberedPrincipal="u1"
+            views={{} as never}
+            files={undefined}
+            roomBrowser={undefined}
+          />
+        </Profiler>
+      </passkeyCtxMod.PasskeyContext.Provider>
+    </carryMod.CarryProvider>,
+  ))
+
+  const baseSettings = settingsCommits
+  const baseRoom = roomCommits
+
+  // 1) Pending settings & afterTurn for unrelated agent k2/r2/a2 + non-hidden "model" setting for k1/r1/a2 must produce ZERO commits on both target hook and RoomWindow.
+  await act(async () => {
+    const nextPending = new Map(pendingMap)
+    nextPending.set(JSON.stringify(["k2", "r2", "a2"]), new Map([["hidden", { value: "true", seq: 1, answeredAt: null }]]))
+    nextPending.set(JSON.stringify(["k1", "r1", "a2"]), new Map([["model", { value: "gpt-5.2", seq: 2, answeredAt: null }]]))
+    pendingMap = nextPending
+    for (const fn of pendingListeners) fn()
+
+    const nextAfter = new Map(afterTurnMap)
+    nextAfter.set(JSON.stringify(["k1", "r1", "a2"]), new Set(["model"]))
+    afterTurnMap = nextAfter
+    for (const fn of afterTurnListeners) fn()
+  })
+  assert.equal(settingsCommits, baseSettings, "useAgentSettings must not commit on unrelated agents' pendingSettings or afterTurn updates")
+  assert.equal(roomCommits, baseRoom, "RoomWindow must not commit on unrelated rooms or non-hidden pendingSettings updates")
+
+  // 2) Setting "model" on target k1/r1/a1 commits useAgentSettings but NOT RoomWindow (RoomWindow only tracks hidden).
+  await act(async () => {
+    const nextPending = new Map(pendingMap)
+    nextPending.set(JSON.stringify(["k1", "r1", "a1"]), new Map([["model", { value: "gpt-5.2", seq: 3, answeredAt: null }]]))
+    pendingMap = nextPending
+    for (const fn of pendingListeners) fn()
+  })
+  assert.ok(settingsCommits > baseSettings, "useAgentSettings must commit when target agent's pendingSettings changes")
+  assert.equal(roomCommits, baseRoom, "RoomWindow must still not commit when target agent's non-hidden setting changes")
+
+  // 3) Setting "hidden" on k1/r1/a1 commits RoomWindow.
+  const roomBeforeHide = roomCommits
+  await act(async () => {
+    const nextPending = new Map(pendingMap)
+    nextPending.set(JSON.stringify(["k1", "r1", "a1"]), new Map([["hidden", { value: "true", seq: 4, answeredAt: null }]]))
+    pendingMap = nextPending
+    for (const fn of pendingListeners) fn()
+  })
+  assert.ok(roomCommits > roomBeforeHide, "RoomWindow must commit when a hidden pending setting changes in its room")
+})

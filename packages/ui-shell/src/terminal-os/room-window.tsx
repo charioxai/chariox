@@ -261,7 +261,21 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
   const showTabHandled = useCallback((nonce: number) => setShowTab(current => current?.nonce === nonce ? null : current), [])
   // A hidden agent is out of the panes while the kernel lets its work go on; the kernel brings it back when the work is over, for every client.
   // Hide and Unhide show at once; the kernel's answer settles them (UI-OPTIMISTIC-01).
-  const pendingSettings = useStore(navigator.prompts.pendingSettings)
+  const pendingRoomPrefix = `${JSON.stringify([kernelId, roomId]).slice(0, -1)},`
+  const pendingSettings = useSyncExternalStore(
+    navigator.prompts.pendingSettings.subscribe,
+    () => {
+      const map = navigator.prompts.pendingSettings.get()
+      if (!map || typeof map.forEach !== "function" || map.size === 0) return ""
+      let sig = ""
+      map.forEach((fields, entryKey) => {
+        if (!entryKey.startsWith(pendingRoomPrefix)) return
+        const hidden = fields.get("hidden")
+        if (hidden) sig += `${entryKey}:${String(hidden.value)}:${hidden.seq};`
+      })
+      return sig
+    },
+  )
   // A deleted agent is gone from every view at once; Undo (shown below) brings it back until the delete is sent.
   const deletes = useFilteredStore(
     navigator.prompts.pendingDeletes,
