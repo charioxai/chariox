@@ -66,6 +66,7 @@ export class BrowserNavigationTransition {
  private previewFailed = false
  private beganAt = 0
  private nativeRetry: {timer:ReturnType<typeof setTimeout>;resolve:()=>void}|undefined
+ private blankHold: {timer:ReturnType<typeof setTimeout>;resolve:()=>void}|undefined
  private pointerDown = false
  private blocked = ''
  private held: HeldClickKeeper
@@ -228,6 +229,7 @@ export class BrowserNavigationTransition {
   this.markSuperseded(this.options.mirror()?.renderer.documentId)
   this.superseded.delete(documentId)
   clearTimeout(this.retryTimer);this.retryTimer=undefined
+  this.cancelBlankHold()
   this.clearPendingHistory()
   this.commitEpoch++
   this.documentId=documentId;this.latest=undefined;this.serial++;this.attempts=0;this.blocked='';this.touched=false;this.previewFailed=false;this.showingHistory=preserveHistory;if(!preserveHistory)this.historyPaintPending=undefined;this.beganAt=performance.now()
@@ -285,7 +287,17 @@ export class BrowserNavigationTransition {
     if(!this.showingHistory&&changed!==false&&!showingCurrent&&this.display.documentId===this.documentId&&wait>0&&this.display.blank?.()){
      this.options.diagnostic('navigation_preview','blank')
      const next=this.display.next();frame=next
-     if(await Promise.race([next.then(()=>true),new Promise<boolean>(resolve=>setTimeout(resolve,wait,false))]))continue
+     const waited=await new Promise<boolean>((resolve,reject)=>{
+      let settled=false
+      const clear=()=>{if(this.blankHold?.timer===timer){clearTimeout(timer);this.blankHold=undefined}}
+      const finish=(ok:boolean)=>{if(settled)return;settled=true;clear();resolve(ok)}
+      const fail=(error:unknown)=>{if(settled)return;settled=true;clear();reject(error)}
+      const timer=setTimeout(()=>finish(false),wait)
+      this.blankHold={timer,resolve:()=>finish(false)}
+      next.then(()=>finish(true),fail)
+     })
+     if(this.closed||!this.active){frame=undefined;break}
+     if(waited)continue
     }else frame=undefined
     if(!this.showingHistory&&changed!==false&&this.display.documentId===this.documentId&&this.display.viewport){
      if(!showingCurrent)this.options.diagnostic('navigation_preview','shown')
@@ -330,15 +342,30 @@ export class BrowserNavigationTransition {
    if(!doc||this.superseded.has(doc)||(this.showingHistory&&(doc===this.documentId||this.pendingHistoryUrl!==undefined))||doc===this.presented?.documentId||doc===this.options.mirror()?.renderer.documentId){this.watch(display);return}
    this.pending=Promise.resolve(changed) // the run shows this frame at once
    this.options.committed?.(doc);this.beginDocument(doc)
-  },()=>{})
+  },()=>{
+   if(this.display!==display||this.pending!==frame)return
+   this.pending=undefined
+   this.display=undefined
+   void display.close({preserveFrame:true}).catch(()=>{})
+  })
+ }
+ private cancelBlankHold():void{
+  if(!this.blankHold)return
+  clearTimeout(this.blankHold.timer)
+  const wake=this.blankHold.resolve
+  this.blankHold=undefined
+  wake()
  }
  private rebound():void{for(const wake of this.rebinding.splice(0))wake()}
  input(input:KernelBrowserInput):Promise<unknown>{
   if(!this.showing)return Promise.reject(Error('Browser navigation display unavailable'))
   this.revision++;this.touched=true;this.held.clear() // the user clicked again on the visible native page
   // The preview stays on screen while its failed source rebinds: what the person does meanwhile waits for it (bounded), in order.
-  const sent=this.display?this.display.input(input):new Promise<void>(resolve=>{this.rebinding.push(resolve);setTimeout(resolve,REBIND_INPUT_MS)})
-   .then(()=>{if(this.closed||!this.showing||!this.display)throw Error('Browser navigation display unavailable');return this.display.input(input)})
+  const sent=this.display?this.display.input(input):new Promise<void>(resolve=>{
+   const wake=()=>{clearTimeout(timer);resolve()}
+   const timer=setTimeout(wake,REBIND_INPUT_MS)
+   this.rebinding.push(wake)
+  }).then(()=>{if(this.closed||!this.showing||!this.display)throw Error('Browser navigation display unavailable');return this.display.input(input)})
   const pending=sent.then(reply=>{this.parked=(reply as {parked_input?:number}|null)?.parked_input??0;return reply});this.inputs.add(pending)
   void pending.finally(()=>{this.inputs.delete(pending);void this.consider()}).catch(()=>{})
   return pending
@@ -435,6 +462,7 @@ export class BrowserNavigationTransition {
  async close():Promise<void>{
   if(this.closed)return;this.closed=true;this.rebound();this.serial++;this.documentId=undefined;this.showingHistory=false;this.historyPaintPending=undefined;this.clearPendingHistory();clearTimeout(this.retryTimer);this.retryTimer=undefined
   if(this.nativeRetry){clearTimeout(this.nativeRetry.timer);this.nativeRetry.resolve();this.nativeRetry=undefined}
+  this.cancelBlankHold()
   const doc=this.options.canvas.ownerDocument
   this.held.close()
   doc.removeEventListener('pointerdown',this.press,true);doc.removeEventListener('pointermove',this.move,true);doc.removeEventListener('pointerup',this.release,true);doc.removeEventListener('pointercancel',this.release,true);doc.defaultView?.removeEventListener('blur',this.release)
