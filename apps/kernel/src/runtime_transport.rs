@@ -74,7 +74,7 @@ const PUMP_INTERVAL_MS: u64 = 500;
 /// stops provider utilities, and must still run before the watchdog ends the process.
 const PROVIDER_OUTPUT_PUMP_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 const IDLE_PUMP_INTERVAL_MS: u64 = 5_000;
-pub(crate) const SESSION_SNAPSHOT_RECONCILIATION_INTERVAL_TICKS: u64 = 20;
+pub(crate) const SESSION_SNAPSHOT_RECONCILIATION_INTERVAL_TICKS: u64 = 300;
 const HEARTBEAT_INTERVAL_TICKS: u64 = 50;
 const RELAY_DISCOVERY_INTERVAL_TICKS: u64 = 150;
 const ROOM_LIST_INTERVAL_TICKS: u64 = 100;
@@ -1369,11 +1369,40 @@ where
     });
 
     let mut read_error = None;
-    let mut access_tick = tokio::time::interval(Duration::from_millis(100));
+    let watch_access = peer.is_some() || agent_holder.is_some();
+    let access_ended_notify = router.runtime_state().kernel_access_ended_notify();
+    // Coarse safety net for time-based grant/sudo expiry and agent-holder liveness;
+    // revocations wake immediately via `access_ended_notify` and peer exits wake
+    // immediately via `peer_exit` (Linux pidfd).
+    let mut access_tick = tokio::time::interval(Duration::from_secs(1));
+    access_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    access_tick.tick().await;
+    let peer_exit = async {
+        if let Some(peer) = peer.as_ref() {
+            peer.wait_for_exit().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(peer_exit);
+    let mut peer_exited = false;
     loop {
+        let access_ended = access_ended_notify.notified();
+        tokio::pin!(access_ended);
+        if watch_access {
+            access_ended.as_mut().enable();
+        }
         let message_result = tokio::select! {
             message = reader.next() => match message { Some(message) => message, None => break },
-            _ = access_tick.tick(), if peer.is_some() || agent_holder.is_some() => {
+            _ = async {
+                tokio::select! {
+                    _ = &mut access_ended => {}
+                    _ = &mut peer_exit, if peer.is_some() && !peer_exited => {
+                        peer_exited = true;
+                    }
+                    _ = access_tick.tick() => {}
+                }
+            }, if watch_access => {
                 if agent_holder.as_ref().is_some_and(|holder| holder.live(&router).is_none()) {
                     break;
                 }

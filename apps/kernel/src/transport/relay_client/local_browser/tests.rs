@@ -2904,3 +2904,19 @@ fn direct_renew_uses_the_open_screen_and_rechecks_its_authority() {
 }
 
 mod screen_signal;
+
+fn local_browser_revocation_uses_config_watch_without_250ms_poll() {
+    let source = std::fs::read_to_string(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/transport/relay_client/local_browser.rs"),
+    )
+    .expect("local_browser.rs should be readable");
+    assert!(
+        !source.contains("AUTHORITY_POLL_INTERVAL"),
+        "local_browser must rely on the config update observer instead of polling every 250 ms"
+    );
+    assert!(
+        source.contains("observe_relay_config_updates"),
+        "local_browser must stay subscribed to config updates for immediate revocation"
+    );
+}

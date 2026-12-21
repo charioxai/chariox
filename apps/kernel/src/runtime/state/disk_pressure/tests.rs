@@ -697,3 +697,11 @@ async fn row1435_unchanged_idle_durable_store_skips_repeated_storage_maintenance
     state.tend_disk(&mut pace).await;
     assert_eq!(count(), 4, "new disk pressure overrides an unchanged store");
 }
+
+#[test]
+fn disk_maintenance_idle_check_interval_is_at_least_30_seconds() {
+    assert!(
+        CHECK_EVERY >= Duration::from_secs(30),
+        "idle disk maintenance must not spawn_blocking every 5 s (got {CHECK_EVERY:?})"
+    );
+}

@@ -1166,3 +1166,43 @@ async fn tick_agent_deadlines_paces_deadline_clock_beats_and_beats_on_shutdown()
         "graceful shutdown must persist a fresh beat while a deadline is armed (got {shutdown_beat}, floor {shutdown_floor}, coarse {coarse_beat})"
     );
 }
+
+#[tokio::test]
+async fn tick_agent_deadlines_paces_durable_deadline_clock_beats_and_exposes_last_seen() {
+    let team = team_with("deadline-clock-pace", None, true).await;
+    let now = crate::session::unix_epoch_ms();
+    set_deadline(&team, &team.parent, now + 60 * 60_000).await;
+
+    let initial = team
+        .runtime
+        .owned
+        .durable_state_store
+        .deadline_clock_last_seen_ms()
+        .expect("arming a deadline records the durable clock heartbeat");
+
+    team.runtime
+        .tick_agent_deadlines(initial + 1_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        team.runtime
+            .owned
+            .durable_state_store
+            .deadline_clock_last_seen_ms(),
+        Some(initial),
+        "ticks within the beat interval must not rewrite and fsync agent_deadline_clock every second"
+    );
+
+    team.runtime
+        .tick_agent_deadlines(initial + 30_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        team.runtime
+            .owned
+            .durable_state_store
+            .deadline_clock_last_seen_ms(),
+        Some(initial + 30_000),
+        "after the beat interval the durable deadline clock heartbeat must advance"
+    );
+}

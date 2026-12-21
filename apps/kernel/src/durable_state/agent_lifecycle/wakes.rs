@@ -218,6 +218,29 @@ impl DurableKernelStateStore {
             .collect()
     }
 
+    /// Live (`starting`, `running`, `cancelling`) wakes that have a leased
+    /// process binding. Joins the small `agent_leased_wake_bindings` table so
+    /// the 1 s scheduler does not scan and deserialize historical `agent_wakes`.
+    pub(crate) fn live_leased_agent_wakes(&self) -> Result<Vec<AgentWake>, DaemonError> {
+        let payloads = {
+            let db = self.lock_connection("agent.lifecycle.live_leased_wakes")?;
+            let mut q = db
+                .prepare_cached(
+                    "SELECT w.payload FROM agent_leased_wake_bindings b \
+                     INNER JOIN agent_wakes w ON w.id = b.id \
+                     WHERE json_extract(w.payload,'$.state') IN ('starting','running','cancelling') \
+                     ORDER BY w.rowid",
+                )
+                .map_err(sql)?;
+            let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(sql)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
+        };
+        payloads
+            .into_iter()
+            .map(|payload| decode(&payload))
+            .collect()
+    }
+
     pub(crate) fn agent_wakes(
         &self,
         room: Option<&str>,

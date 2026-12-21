@@ -8,9 +8,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::io::WorkspaceIdentity;
 
+const ACTIVE_WATCH_INTERVAL: Duration = Duration::from_millis(750);
+const MAX_IDLE_WATCH_INTERVAL: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ArtifactExternalChangeMonitor {
     state: Arc<StdMutex<ArtifactExternalChangeMonitorState>>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Default)]
@@ -90,6 +94,8 @@ impl ArtifactExternalChangeMonitor {
                 last_observed_signature: signature,
             },
         );
+        drop(state);
+        self.wake.notify_one();
     }
 
     pub(crate) fn observe_managed_write(
@@ -117,6 +123,8 @@ impl ArtifactExternalChangeMonitor {
                 last_observed_signature: signature,
             },
         );
+        drop(state);
+        self.wake.notify_one();
     }
 
     pub(crate) fn record_external_change(
@@ -180,16 +188,35 @@ impl ArtifactExternalChangeMonitor {
         let monitor = self.clone();
         if tokio::runtime::Handle::try_current().is_ok() {
             tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_millis(750));
+                let mut delay = ACTIVE_WATCH_INTERVAL;
                 loop {
-                    interval.tick().await;
-                    monitor.scan_tracked_artifacts_once();
+                    let has_tracked = {
+                        let state = monitor
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        !state.tracked_artifacts.is_empty()
+                    };
+                    if !has_tracked {
+                        monitor.wake.notified().await;
+                        delay = ACTIVE_WATCH_INTERVAL;
+                        continue;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {
+                            let changed = monitor.scan_tracked_artifacts_once();
+                            delay = next_watch_interval(delay, changed);
+                        }
+                        _ = monitor.wake.notified() => {
+                            delay = ACTIVE_WATCH_INTERVAL;
+                        }
+                    }
                 }
             });
         }
     }
 
-    pub(crate) fn scan_tracked_artifacts_once(&self) {
+    pub(crate) fn scan_tracked_artifacts_once(&self) -> bool {
         let _cpu = crate::runtime::cpu_attribution::CpuScope::enter(
             crate::runtime::cpu_attribution::CpuSubsystem::Pollers,
         );
@@ -210,6 +237,7 @@ impl ArtifactExternalChangeMonitor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.live_watcher_scans += 1;
+        let mut any_changed = false;
         for (key, artifact) in tracked {
             let full_path = artifact.workspace_root.join(&artifact.path);
             let signature = file_signature(&full_path);
@@ -225,10 +253,12 @@ impl ArtifactExternalChangeMonitor {
                 }
             };
             if changed {
+                any_changed = true;
                 state.external_change_events += 1;
                 state.externally_changed_artifacts.insert(key);
             }
         }
+        any_changed
     }
 
     pub(crate) fn health_snapshot(&self) -> ArtifactExternalChangeHealthSnapshot {
@@ -308,6 +338,14 @@ fn file_signature(path: &Path) -> Option<FileSignature> {
                 .map(|duration| duration.as_millis()),
         }),
         Err(_) => None,
+    }
+}
+
+fn next_watch_interval(current: Duration, changed: bool) -> Duration {
+    if changed {
+        ACTIVE_WATCH_INTERVAL
+    } else {
+        current.saturating_mul(2).min(MAX_IDLE_WATCH_INTERVAL)
     }
 }
 
@@ -437,5 +475,21 @@ mod tests {
 
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].path, std::path::PathBuf::from("src/lib.rs"));
+    }
+
+    #[test]
+    fn quiet_external_change_watcher_backs_off_and_snaps_back_on_change() {
+        let d1 = super::next_watch_interval(super::ACTIVE_WATCH_INTERVAL, false);
+        let d2 = super::next_watch_interval(d1, false);
+        let d3 = super::next_watch_interval(d2, false);
+        let d4 = super::next_watch_interval(d3, false);
+        assert_eq!(d1, std::time::Duration::from_millis(1_500));
+        assert_eq!(d2, std::time::Duration::from_millis(3_000));
+        assert_eq!(d3, super::MAX_IDLE_WATCH_INTERVAL);
+        assert_eq!(d4, super::MAX_IDLE_WATCH_INTERVAL);
+        assert_eq!(
+            super::next_watch_interval(d4, true),
+            super::ACTIVE_WATCH_INTERVAL
+        );
     }
 }

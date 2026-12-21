@@ -8,7 +8,8 @@ use crate::runtime::process_resources;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const CHECK_EVERY: Duration = Duration::from_secs(5);
+const CHECK_EVERY: Duration = Duration::from_secs(60);
+const PRESSURE_CHECK_EVERY: Duration = Duration::from_secs(10);
 // Age-based retention advances even when no file has changed.
 const IDLE_RECHECK: Duration = Duration::from_secs(15 * 60);
 const TRIM_EVERY: Duration = Duration::from_secs(60);
@@ -80,7 +81,12 @@ impl KernelRuntimeState {
         let mut pace = Pace::default();
         loop {
             self.tend_disk(&mut pace).await;
-            tokio::time::sleep(CHECK_EVERY).await;
+            let wait = if pace.storage_pressure_active {
+                PRESSURE_CHECK_EVERY
+            } else {
+                CHECK_EVERY
+            };
+            tokio::time::sleep(wait).await;
         }
     }
 

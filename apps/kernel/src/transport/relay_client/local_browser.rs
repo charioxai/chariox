@@ -41,7 +41,6 @@ const GRANT_TTL_MS: u64 = 30_000;
 /// lease past the identity's expiry.
 const CLOCK_SKEW_ALLOWANCE_MS: u64 = 10_000;
 const MAX_OUTSTANDING_GRANTS: usize = 64;
-const AUTHORITY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// What a direct session was admitted under. Any change closes the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +89,6 @@ pub(crate) struct LocalBrowserDirect {
     grants: std::sync::Mutex<BTreeMap<String, LocalBrowserGrant>>,
     leases: std::sync::Mutex<BTreeMap<String, leases::LocalBrowserLease>>,
     authority: watch::Sender<Option<LocalBrowserAuthority>>,
-    authority_watch: std::sync::Once,
     pub(super) presence: std::sync::OnceLock<super::cloud_presence::DirectPresence>,
     /// Start gates of the requests every session has running; revocation cancels the ones that have not begun.
     start_gates: std::sync::Mutex<StartGateRegistry>,
@@ -178,7 +176,6 @@ impl LocalBrowserDirect {
             grants: std::sync::Mutex::new(BTreeMap::new()),
             leases: std::sync::Mutex::new(BTreeMap::new()),
             authority: watch::channel(authority.clone()).0,
-            authority_watch: std::sync::Once::new(),
             presence: std::sync::OnceLock::new(),
             start_gates: std::sync::Mutex::new(StartGateRegistry {
                 authority,
@@ -191,7 +188,7 @@ impl LocalBrowserDirect {
             ice_servers: std::sync::Mutex::new(Vec::new()),
             local_ui: std::sync::Mutex::new(None),
         });
-        // A logout, re-pairing or key change cuts the queue before its own call returns; the poll below only backstops.
+        // A logout, re-pairing or key change cuts the queue before its own call returns.
         let weak = Arc::downgrade(&direct);
         direct.router.observe_relay_config_updates(move |_| {
             if let Some(direct) = weak.upgrade() {
@@ -302,7 +299,6 @@ impl LocalBrowserDirect {
         identity: &RelayCallerIdentity,
         offer: &str,
     ) -> Result<serde_json::Value, RelayError> {
-        self.watch_authority_once();
         let (grant, authority) = self.mint_grant(identity, LocalDirectClient::Terminal)?;
         let (answer, epoch) = self
             .rtc
@@ -330,7 +326,6 @@ impl LocalBrowserDirect {
         identity: &RelayCallerIdentity,
         client: LocalDirectClient,
     ) -> Result<serde_json::Value, RelayError> {
-        self.watch_authority_once();
         let (grant, authority) = self.mint_grant(identity, client)?;
         let endpoint = self
             .ensure_endpoint()
@@ -372,7 +367,6 @@ impl LocalBrowserDirect {
         offer: &str,
         ice: rtc::IcePhase,
     ) -> Result<serde_json::Value, RelayError> {
-        self.watch_authority_once();
         let (grant, _) = self.mint_grant(identity, LocalDirectClient::Browser)?;
         let (answer, epoch) = self
             .rtc
@@ -510,36 +504,6 @@ impl LocalBrowserDirect {
             .map_err(|_| unavailable("local browser endpoint is shutting down"))?;
         *endpoint = Some(bound.clone());
         Ok(bound)
-    }
-
-    /// Starts the revocation watch with the first grant of either carrier, so
-    /// a kernel that is only reached over the data channel retires its
-    /// sessions too, and a kernel nobody connects to polls nothing.
-    fn watch_authority_once(self: &Arc<Self>) {
-        self.authority_watch.call_once(|| {
-            tokio::spawn(Self::watch_authority(Arc::downgrade(self)));
-        });
-    }
-
-    /// Revocation: logout, re-pairing to another account or realm, Cloud
-    /// origin change, or kernel key rotation retires every direct session.
-    async fn watch_authority(direct: std::sync::Weak<Self>) {
-        let Some(mut shutdown) = direct.upgrade().map(|direct| direct.shutdown.clone()) else {
-            return;
-        };
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => return,
-                _ = sleep(AUTHORITY_POLL_INTERVAL) => {}
-            }
-            if *shutdown.borrow() {
-                return;
-            }
-            let Some(direct) = direct.upgrade() else {
-                return;
-            };
-            direct.refresh_authority();
-        }
     }
 
     /// A session's request is waiting for its command lane; revocation can cancel it until the lane takes it.

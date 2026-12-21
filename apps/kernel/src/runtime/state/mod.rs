@@ -438,6 +438,7 @@ struct KernelRuntimeOwnedState {
     provider_process_tracking: ProviderProcessTrackingStore,
     provider_launch_failure_retries: ProviderLaunchFailureRetryStore,
     external_provider_sessions: ExternalProviderSessionIndexStore,
+    external_history_wake: Arc<tokio::sync::Notify>,
     attached_provider_transcript_cursors: AttachedProviderTranscriptCursorStore,
     slice_store: crate::slice::SliceStore,
     kernel_browser_host: crate::runtime::kernel_browser_host::KernelBrowserHost,
@@ -1525,6 +1526,7 @@ impl KernelRuntimeState {
                 provider_process_tracking,
                 provider_launch_failure_retries,
                 external_provider_sessions,
+                external_history_wake: Arc::new(tokio::sync::Notify::new()),
                 attached_provider_transcript_cursors,
                 slice_store,
                 kernel_browser_host,
@@ -1758,6 +1760,14 @@ impl KernelRuntimeState {
         // Access grants are process-bound and never survive a kernel restart.
         runtime.retire_notification_grants_at_start();
         runtime
+    }
+
+    pub(crate) fn notify_external_history_poller(&self) {
+        self.owned.external_history_wake.notify_one();
+    }
+
+    pub(crate) fn external_history_wake_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.owned.external_history_wake.notified()
     }
 
     #[cfg(test)]

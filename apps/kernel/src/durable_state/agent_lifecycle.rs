@@ -462,6 +462,7 @@ impl DurableKernelStateStore {
         }
         // Any commit can end the last wait of a finished task: its publisher reads what is due.
         self.agent_lifecycle_committed.notify_one();
+        self.wake_scheduler_notify.notify_one();
         Ok(outcome)
     }
 
@@ -518,7 +519,13 @@ impl DurableKernelStateStore {
             transition_log::log_step(step, &outcome);
         }
         self.agent_lifecycle_committed.notify_one();
+        self.wake_scheduler_notify.notify_one();
         Ok(outcome)
+    }
+
+    /// Wakes the agent wake scheduler when durable wake/deadline state changes.
+    pub(crate) fn wake_scheduler_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.wake_scheduler_notify.notified()
     }
 
     /// Asks the finished-task publisher for another read, as a committed step does.

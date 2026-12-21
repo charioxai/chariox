@@ -145,3 +145,20 @@ pub(super) fn worker_kept_held(
     }
     Ok(())
 }
+
+#[cfg(test)]
+impl DurableKernelStateStore {
+    pub(crate) fn deadline_clock_last_seen_ms(&self) -> Option<u64> {
+        let db = self.lock_connection("test.deadline_clock_last_seen").ok()?;
+        let value: Option<i64> = db
+            .query_row(
+                "SELECT last_seen_ms FROM agent_deadline_clock WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        value.and_then(|v| u64::try_from(v).ok())
+    }
+}

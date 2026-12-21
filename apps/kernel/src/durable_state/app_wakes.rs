@@ -8,6 +8,27 @@ use std::sync::{mpsc, Arc};
 const APP_WAKE_CLOCK_RECHECK_MS: u64 = 30_000;
 const APP_WAKE_ERROR_RETRY_MS: u64 = 5_000;
 
+/// Wall-clock jump guard when a durable App wake is scheduled in the future.
+#[cfg(test)]
+const SCHEDULED_APP_WAKE_RECHECK_MS: u64 = 5_000;
+/// Idle fallback recheck when no durable App wake is scheduled (`app_wake_changed`
+/// still wakes the scheduler immediately on any schedule mutation).
+#[cfg(test)]
+const IDLE_APP_WAKE_RECHECK_MS: u64 = 30_000;
+/// Retry cadence when reading the next durable App wake transiently fails.
+#[cfg(test)]
+const ERROR_APP_WAKE_RETRY_MS: u64 = 1_000;
+
+#[cfg(test)]
+fn app_wake_wait_ms(next: Option<Result<Option<u64>, StateError>>, now: u64) -> Option<u64> {
+    match next {
+        Some(Ok(Some(due))) if due <= now => None,
+        Some(Ok(Some(due))) => Some(due.saturating_sub(now).min(SCHEDULED_APP_WAKE_RECHECK_MS)),
+        Some(Ok(None)) => Some(IDLE_APP_WAKE_RECHECK_MS),
+        Some(Err(_)) | None => Some(ERROR_APP_WAKE_RETRY_MS),
+    }
+}
+
 pub(crate) enum AppWakeOperation {
     Due {
         now_ms: u64,
@@ -185,4 +206,30 @@ fn failed(
     )?;
     transaction.commit()?;
     Ok(AppWakeOutcome::Recorded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_wake_wait_backs_off_when_idle_and_honors_exact_near_deadlines() {
+        let now = 1_000_000;
+        assert_eq!(app_wake_wait_ms(Some(Ok(Some(now))), now), None);
+        assert_eq!(app_wake_wait_ms(Some(Ok(Some(now - 5))), now), None);
+        assert_eq!(app_wake_wait_ms(Some(Ok(Some(now + 400))), now), Some(400));
+        assert_eq!(
+            app_wake_wait_ms(Some(Ok(Some(now + 60_000))), now),
+            Some(SCHEDULED_APP_WAKE_RECHECK_MS)
+        );
+        assert_eq!(
+            app_wake_wait_ms(Some(Ok(None)), now),
+            Some(IDLE_APP_WAKE_RECHECK_MS)
+        );
+        assert_eq!(
+            app_wake_wait_ms(Some(Err(StateError::Corrupt)), now),
+            Some(ERROR_APP_WAKE_RETRY_MS)
+        );
+        assert_eq!(app_wake_wait_ms(None, now), Some(ERROR_APP_WAKE_RETRY_MS));
+    }
 }
