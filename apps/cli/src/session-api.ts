@@ -24,7 +24,7 @@ import {
   updateMetaagentTaskRequest,
 } from "./ipc-requests.js"
 import { expectVariant } from "./ipc-response.js"
-import { resolvePendingWaitingRoomWorktreePath } from "./waiting-room-worktrees.js"
+import { resolvePendingWaitingRoomWorktreePath as resolvePendingWorktreePath } from "./waiting-room-worktrees.js"
 import type { SessionProjectSelection } from "@chariox/kernel-client"
 import type { SessionHistoryOutline } from "./cli-types.js"
 
@@ -71,7 +71,7 @@ export async function createSession(
   worktreePlacement?: Record<string, unknown> | null,
   projectSelection?: SessionProjectSelection | null,
 ): Promise<RuntimeSession> {
-  const resolvedWorktree = await resolvePendingWaitingRoomWorktreePath(workspace, worktree, {
+  const resolvedWorktree = await resolvePendingWorktreePath(workspace, worktree, {
     createWorktree: async (workspacePath) => {
       const response = await client.send<Record<string, unknown>>(createWorkspaceWorktreeRequest(workspacePath))
       return expectVariant<{ worktree: { path: string } }>(response, "WorkspaceWorktreeCreated").worktree.path
