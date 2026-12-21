@@ -2362,6 +2362,59 @@ test('discoverClosedHosts batches closedChecked and skips idOfNode when no close
  assert.equal(calls.filter(c => c === 'Runtime.releaseObjectGroup').length, 1);
 });
 
+test('Row 1449: discoverClosedHosts releases objectGroup on evaluate failure and bounds batch loops', async () => {
+ const { discoverClosedHosts } = await import('./kernel-browser-mirror2-closed.mjs');
+ const released = [];
+ const failConn = {
+  async send(method, params) {
+   if (method === 'Runtime.evaluate') return { result: { objectId: 'err-obj' }, exceptionDetails: { text: 'boom' } };
+   if (method === 'Runtime.releaseObjectGroup') released.push(params.objectGroup);
+   return {};
+  },
+ };
+ await assert.rejects(
+  discoverClosedHosts({ evaluate: async () => 1 }, { connection: failConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [] }),
+  /closed-root candidates unavailable/,
+ );
+ assert.equal(released.length, 1);
+
+ const badPropsReleased = [];
+ const badPropsConn = {
+  async send(method, params) {
+   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-bad' } };
+   if (method === 'Runtime.getProperties') return { result: null };
+   if (method === 'Runtime.releaseObjectGroup') badPropsReleased.push(params.objectGroup);
+   return {};
+  },
+ };
+ await assert.rejects(
+  discoverClosedHosts({ evaluate: async () => 1 }, { connection: badPropsConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [] }),
+  /closed-root candidates unavailable/,
+ );
+ assert.equal(badPropsReleased.length, 1);
+
+ let evalBatches = 0;
+ const fullBatch = Array.from({ length: 256 }, (_, i) => ({ name: String(i), value: { objectId: `h${i}` } }));
+ const endlessConn = {
+  async send(method) {
+   if (method === 'Runtime.evaluate') {
+    evalBatches++;
+    if (evalBatches > 70) throw new Error('unbounded closed-host loop');
+    return { result: { objectId: `arr-${evalBatches}` } };
+   }
+   if (method === 'Runtime.getProperties') return { result: fullBatch };
+   if (method === 'DOM.describeNode') return { node: { shadowRoots: [] } };
+   if (method === 'Runtime.callFunctionOn') return { result: { value: true } };
+   return {};
+  },
+ };
+ await assert.rejects(
+  discoverClosedHosts({ evaluate: async () => 256 }, { connection: endlessConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [] }),
+  /closed-root candidate bounds/,
+ );
+ assert.equal(evalBatches, 64);
+});
+
 test('large background resource batches are paced to one unacked batch in flight and wake on viewer ack', async () => {
  const policy = { targets: [] }, tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
