@@ -3574,6 +3574,58 @@ test('observer preloads @media resolution/DPR CSS background images for DPR 2 vi
   dpr1.obs.dispose();
 });
 
+test('densityMediaBlocks and densityMediaCss extract @media density queries nested in CSS Nesting and @scope rules', async () => {
+  const { densityMediaBlocks, densityMediaCss } = await import('./kernel-browser-mirror2-observer.mjs');
+  const css = [
+    '.hero {',
+    '  background-image: url("mr:r1");',
+    '  @media (min-resolution: 2dppx) {',
+    '    background-image: url("mr:r2");',
+    '    &.featured { background-image: url("mr:r3"); }',
+    '    .badge { background-image: url("mr:r4"); }',
+    '    @media (min-resolution: 3dppx) { background-image: url("mr:r5"); }',
+    '  }',
+    '}',
+    '@scope (.card) to (.footer) {',
+    '  @media (min-resolution: 2dppx) {',
+    '    :scope { background-image: url("mr:r6"); }',
+    '    .active:scope { background-image: url("mr:r7"); }',
+    '    > .icon { background-image: url("mr:r8"); }',
+    '  }',
+    '}',
+    '@scope {',
+    '  @media (min-resolution: 2dppx) {',
+    '    div:scope { background-image: url("mr:r9"); }',
+    '  }',
+    '}',
+    '@media (min-resolution: 2dppx) {',
+    '  .outer {',
+    '    @media print { background-image: url("mr:r10"); }',
+    '    & .inner { background-image: url("mr:r11"); }',
+    '  }',
+    '}',
+  ].join('\n');
+
+  const blocks = densityMediaBlocks(css);
+  const flat = blocks.flatMap(b => b.rules.map(r => ({ prelude: b.prelude, selector: r.selector, decls: r.decls, media: r.media })));
+  assert.deepEqual(flat, [
+    { prelude: '(min-resolution: 2dppx)', selector: '.hero', decls: 'background-image: url("mr:r2")', media: [] },
+    { prelude: '(min-resolution: 2dppx)', selector: ':is(.hero).featured', decls: 'background-image: url("mr:r3")', media: [] },
+    { prelude: '(min-resolution: 2dppx)', selector: ':is(.hero) .badge', decls: 'background-image: url("mr:r4")', media: [] },
+    { prelude: '(min-resolution: 2dppx)', selector: '.hero', decls: 'background-image: url("mr:r5")', media: ['(min-resolution: 3dppx)'] },
+    { prelude: '(min-resolution: 2dppx)', selector: ':is(.card)', decls: 'background-image: url("mr:r6")', media: [] },
+    { prelude: '(min-resolution: 2dppx)', selector: '.active:is(.card)', decls: 'background-image: url("mr:r7")', media: [] },
+    { prelude: '(min-resolution: 2dppx)', selector: ':is(.card) > .icon', decls: 'background-image: url("mr:r8")', media: [] },
+    { prelude: '(min-resolution: 2dppx)', selector: 'div:is(*)', decls: 'background-image: url("mr:r9")', media: [] },
+    { prelude: '(min-resolution: 2dppx)', selector: '.outer', decls: 'background-image: url("mr:r10")', media: ['print'] },
+    { prelude: '(min-resolution: 2dppx)', selector: ':is(.outer) .inner', decls: 'background-image: url("mr:r11")', media: [] },
+  ]);
+
+  // densityMediaCss must round-trip cleanly through densityMediaBlocks for cross-origin sheet forwarding.
+  const roundTrip = densityMediaBlocks(densityMediaCss(css)).flatMap(b => b.rules.map(r => ({ prelude: b.prelude, selector: r.selector, decls: r.decls, media: r.media })));
+  assert.deepEqual(roundTrip, flat);
+});
+
 
 test('hover/cosmetic attribute churn does not refuse click or scroll while semantic attr changes and morphs still refuse', async () => {
   const policy = { targets: [] };

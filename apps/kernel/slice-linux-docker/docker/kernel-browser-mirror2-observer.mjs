@@ -11,16 +11,45 @@ export const mirror2ObserverExpression = () => `(${installMirror2.toString()})($
 // sheet sanitization and the isolated-world observer (`loadViewerOptions`).
 export function densityMediaBlocks(css) {
   if (!/@media\b/i.test(css) || !/(?:device-pixel-ratio|resolution)/i.test(css) || !/url\("mr:r\d+"\)/.test(css)) return [];
-  const parseBlocks = text => {
-    const out = []; let i = 0, start = 0;
+  const stripComments = text => {
+    if (!text.includes('/*')) return text;
+    let out = '', i = 0;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === '\\') { out += text.slice(i, i + 2); i += 2; continue; }
+      if (c === '"' || c === "'") {
+        const s = i;
+        for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++;
+        i = Math.min(i + 1, text.length);
+        out += text.slice(s, i);
+        continue;
+      }
+      if (c === '/' && text[i + 1] === '*') {
+        const end = text.indexOf('*/', i + 2);
+        i = end < 0 ? text.length : end + 2;
+        continue;
+      }
+      out += c; i++;
+    }
+    return out;
+  };
+  const parseBody = text => {
+    const blocks = [], declParts = [];
+    let i = 0, start = 0, paren = 0;
     while (i < text.length) {
       const c = text[i];
       if (c === '\\') { i += 2; continue; }
       if (c === '"' || c === "'") { for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++; i++; continue; }
       if (c === '/' && text[i + 1] === '*') { const end = text.indexOf('*/', i + 2); i = end < 0 ? text.length : end + 2; continue; }
-      if (c === ';') { start = i + 1; i++; continue; }
-      if (c === '{') {
-        const header = text.slice(start, i).trim();
+      if (c === '(') { paren++; i++; continue; }
+      if (c === ')') { if (paren > 0) paren--; i++; continue; }
+      if (c === ';' && paren === 0) {
+        const stmt = stripComments(text.slice(start, i)).trim();
+        if (stmt && !stmt.startsWith('@')) declParts.push(stmt);
+        start = i + 1; i++; continue;
+      }
+      if (c === '{' && paren === 0) {
+        const header = stripComments(text.slice(start, i)).trim();
         let depth = 1, j = i + 1;
         while (j < text.length && depth > 0) {
           const ch = text[j];
@@ -30,38 +59,136 @@ export function densityMediaBlocks(css) {
           if (ch === '{') depth++; else if (ch === '}') depth--;
           j++;
         }
-        out.push({ header, body: text.slice(i + 1, Math.max(i + 1, j - 1)) });
+        blocks.push({ header, body: text.slice(i + 1, Math.max(i + 1, j - 1)) });
         start = i = j; continue;
       }
       i++;
     }
-    return out;
+    const tail = stripComments(text.slice(start)).trim();
+    if (tail && !tail.startsWith('@')) declParts.push(tail);
+    return { blocks, decls: declParts.join(';') };
   };
-  const urlRules = (body, extraMedia = []) => {
+  const splitCommas = sel => {
+    const out = []; let depth = 0, start = 0;
+    for (let i = 0; i < sel.length; i++) {
+      const c = sel[i];
+      if (c === '\\') { i++; continue; }
+      if (c === '"' || c === "'") { for (i++; i < sel.length && sel[i] !== c; i++) if (sel[i] === '\\') i++; continue; }
+      if (c === '(' || c === '[') depth++;
+      else if (c === ')' || c === ']') { if (depth > 0) depth--; }
+      else if (c === ',' && depth === 0) { out.push(sel.slice(start, i).trim()); start = i + 1; }
+    }
+    out.push(sel.slice(start).trim());
+    return out.filter(Boolean);
+  };
+  const replaceUnquoted = (text, fn) => {
+    let out = '', segStart = 0;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (c === '\\') {
+        out += fn(text.slice(segStart, i)) + text.slice(i, i + 2);
+        i++;
+        segStart = Math.min(i + 1, text.length);
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        out += fn(text.slice(segStart, i));
+        const s = i;
+        for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++;
+        const end = Math.min(i + 1, text.length);
+        out += text.slice(s, end);
+        segStart = end;
+      }
+    }
+    return out + fn(text.slice(segStart));
+  };
+  const scopeRootOf = header => {
+    const rest = header.replace(/^@scope\b/i, '').trim();
+    if (!rest.startsWith('(')) return '';
+    let depth = 0;
+    for (let i = 0; i < rest.length; i++) {
+      const c = rest[i];
+      if (c === '\\') { i++; continue; }
+      if (c === '"' || c === "'") { for (i++; i < rest.length && rest[i] !== c; i++) if (rest[i] === '\\') i++; continue; }
+      if (c === '(') depth++;
+      else if (c === ')') { depth--; if (depth === 0) return rest.slice(1, i).trim(); }
+    }
+    return '';
+  };
+  const combineSelector = (parent, child, scope) => {
+    const scopeTarget = scope ? (scope.root ? `:is(${scope.root})` : ':is(*)') : '';
+    const hasScope = part => {
+      let hit = false;
+      replaceUnquoted(part, seg => { if (/(?:^|[^:]):scope(?![a-zA-Z0-9_-])/i.test(seg)) hit = true; return seg; });
+      return hit;
+    };
+    const hasAmp = part => {
+      let hit = false;
+      replaceUnquoted(part, seg => { if (seg.includes('&')) hit = true; return seg; });
+      return hit;
+    };
+    return splitCommas(child).map(part => {
+      const usedScope = Boolean(scope && hasScope(part));
+      const resolved = usedScope
+        ? replaceUnquoted(part, seg => seg.replace(/(^|[^:]):scope(?![a-zA-Z0-9_-])/gi, `$1${scopeTarget}`))
+        : part;
+      if (parent && hasAmp(resolved)) {
+        return resolved === '&' ? parent : replaceUnquoted(resolved, seg => seg.replace(/&/g, `:is(${parent})`));
+      }
+      if (scope?.own) {
+        if (usedScope) return resolved;
+        if (/^[>+~]/.test(resolved)) return `${scopeTarget} ${resolved}`;
+        return resolved;
+      }
+      if (parent) return `:is(${parent}) ${resolved}`;
+      if (scope && /^[>+~]/.test(resolved)) return `${scopeTarget} ${resolved}`;
+      return resolved;
+    }).join(', ');
+  };
+  const enterScope = (header, parent, scope) => {
+    const raw = scopeRootOf(header);
+    if (!raw) return { root: '', own: true };
+    const root = parent || scope ? combineSelector(parent, raw, scope) : raw;
+    return { root, own: true };
+  };
+  const urlRules = (body, extraMedia = [], parent = '', scope = null) => {
     const rules = [];
-    for (const { header, body: inner } of parseBlocks(body)) {
-      if (!/url\("mr:r\d+"\)/.test(inner)) continue;
+    const { blocks, decls } = parseBody(body);
+    if (decls && /url\("mr:r\d+"\)/.test(decls)) {
+      const sel = scope?.own ? (scope.root ? `:is(${scope.root})` : '*') : parent;
+      if (sel) rules.push({ selector: sel, decls, media: extraMedia });
+    }
+    for (const { header, body: inner } of blocks) {
+      if (!header || !/url\("mr:r\d+"\)/.test(inner)) continue;
       if (/^@font-face\b/i.test(header)) continue;
       const nestedMedia = /^@media\s+([\s\S]+)$/i.exec(header);
-      if (nestedMedia) { rules.push(...urlRules(inner, [...extraMedia, nestedMedia[1].trim()])); continue; }
-      if (/^@(?:supports|layer|container)\b/i.test(header)) { rules.push(...urlRules(inner, extraMedia)); continue; }
+      if (nestedMedia) { rules.push(...urlRules(inner, [...extraMedia, nestedMedia[1].trim()], parent, scope)); continue; }
+      if (/^@scope\b/i.test(header)) { rules.push(...urlRules(inner, extraMedia, parent, enterScope(header, parent, scope))); continue; }
+      if (/^@(?:supports|layer|container|starting-style)\b/i.test(header)) { rules.push(...urlRules(inner, extraMedia, parent, scope)); continue; }
       if (header.startsWith('@')) continue;
-      rules.push({ selector: header, decls: inner, media: extraMedia });
+      const childScope = scope ? { root: scope.root, own: false } : null;
+      rules.push(...urlRules(inner, extraMedia, combineSelector(parent, header, scope), childScope));
     }
     return rules;
   };
   const found = [];
-  const walk = (text, outerMedia = []) => {
-    for (const { header, body } of parseBlocks(text)) {
-      if (!/url\("mr:r\d+"\)/.test(body)) continue;
+  const walk = (text, outerMedia = [], parent = '', scope = null) => {
+    for (const { header, body } of parseBody(text).blocks) {
+      if (!header || !/url\("mr:r\d+"\)/.test(body)) continue;
+      if (/^@font-face\b/i.test(header)) continue;
       const media = /^@media\s+([\s\S]+)$/i.exec(header);
       if (media && /(?:device-pixel-ratio|resolution)/i.test(media[1])) {
-        const rules = urlRules(body, outerMedia);
+        const rules = urlRules(body, outerMedia, parent, scope);
         if (rules.length) found.push({ prelude: media[1].trim(), rules });
       } else if (media) {
-        walk(body, [...outerMedia, media[1].trim()]);
-      } else if (/^@(?:supports|layer|container)\b/i.test(header)) {
-        walk(body, outerMedia);
+        walk(body, [...outerMedia, media[1].trim()], parent, scope);
+      } else if (/^@scope\b/i.test(header)) {
+        walk(body, outerMedia, parent, enterScope(header, parent, scope));
+      } else if (/^@(?:supports|layer|container|starting-style)\b/i.test(header)) {
+        walk(body, outerMedia, parent, scope);
+      } else if (!header.startsWith('@') && /@media\b/i.test(body)) {
+        const childScope = scope ? { root: scope.root, own: false } : null;
+        walk(body, outerMedia, combineSelector(parent, header, scope), childScope);
       }
     }
   };

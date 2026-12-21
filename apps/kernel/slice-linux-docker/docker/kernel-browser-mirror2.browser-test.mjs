@@ -4359,3 +4359,61 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-10: density-2 viewer preloads @media (min-resolution: 2dppx) nested inside CSS Nesting and @scope rules', () => mirrored(
+  `<style>
+    .hero {
+      width: 30px; height: 40px;
+      background-image: url("/one.svg");
+      @media (min-resolution: 2dppx) {
+        background-image: url("/nested-2x.svg");
+        &.featured { background-image: url("/feat-2x.svg"); }
+        &.absent { background-image: url("/absent-2x.svg"); }
+      }
+    }
+    @scope (.card) {
+      @media (min-resolution: 2dppx) {
+        :scope { background-image: url("/scope-2x.svg"); }
+        > .icon { background-image: url("/icon-2x.svg"); }
+      }
+    }
+    @scope (.missing) {
+      @media (min-resolution: 2dppx) {
+        :scope { background-image: url("/missing-scope-2x.svg"); }
+      }
+    }
+  </style>
+  <link rel="stylesheet" href="http://localhost:PORT/cross-nested.css">
+  <div class="hero featured"></div>
+  <div class="card"><span class="icon"></span></div>
+  <div class="cross-box"></div>`,
+  async ({ next, requested }) => {
+    const delivered = [];
+    const fills = () => new Set(delivered.map(r => /fill="#(\w+)"/.exec(Buffer.from(r.data_base64, 'base64').toString())?.[1]).filter(Boolean));
+    const expected = ['112233', '223344', '334455', '445566', '556677'];
+    for (let i = 0; i < 24 && !expected.every(c => fills().has(c)); i++) {
+      delivered.push(...(await next(400)).resources);
+    }
+    const got = fills();
+    for (const color of expected) {
+      assert.equal(got.has(color), true, `expected 2x CSS resource #${color} to arrive (got: ${[...got].join(',')})`);
+    }
+    assert.equal(requested.includes('/absent-2x.svg'), false, 'unmatched nested selector &.absent must not preload');
+    assert.equal(requested.includes('/missing-scope-2x.svg'), false, 'unmatched @scope (.missing) must not preload');
+  },
+  {
+    ...DENSITY_ROUTES,
+    '/nested-2x.svg': SVG('112233'),
+    '/feat-2x.svg': SVG('223344'),
+    '/scope-2x.svg': SVG('334455'),
+    '/icon-2x.svg': SVG('445566'),
+    '/x-nested-2x.svg': SVG('556677'),
+    '/absent-2x.svg': SVG('aa0000'),
+    '/missing-scope-2x.svg': SVG('bb0000'),
+    '/cross-nested.css': {
+      type: 'text/css',
+      body: '.cross-box { background-image: url("/one.svg"); @media (min-resolution: 2dppx) { background-image: url("/x-nested-2x.svg"); } }',
+    },
+  },
+  { device_scale_factor: 2 },
+));
