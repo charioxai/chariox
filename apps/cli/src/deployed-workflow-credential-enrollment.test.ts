@@ -314,6 +314,23 @@ test("mismatched Cloud arm fails after the exact kernel arm", async () => {
   assert.equal(kernelCalls, 1)
 })
 
+test("Cloud arm retry failure reports both the retry error and the initial attempt reason", async () => {
+  let attempt = 0
+  await assert.rejects(
+    armClaudeCredentialEnrollment({
+      cloudRetryDelayMs: 0,
+      sendKernelRequest: async () => kernelArmResponse(binding()),
+      armCloudCallbackChannel: async () => {
+        attempt += 1
+        if (attempt === 1) throw new Error("503 upstream timeout")
+        throw new Error("409 already armed")
+      },
+    }, binding()),
+    /Cloud credential callback channel arm failed after an exact-binding retry: 409 already armed \(initial attempt: 503 upstream timeout\)/,
+  )
+  assert.equal(attempt, 2)
+})
+
 function attachedRuntime(
   order: string[],
   kernelRequests: Record<string, unknown>[],

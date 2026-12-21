@@ -26,7 +26,13 @@ export function writeClientInventory<T>(record: InventoryRecord<T>): Promise<voi
   writes = writes.catch(() => {}).then(async () => {
     if (Buffer.byteLength(JSON.stringify(record)) > maxBytes || generation !== epoch) return
     let rows: InventoryRecord<unknown>[] = []
-    try { const old = JSON.parse(await readFile(file(), "utf8")); if (Array.isArray(old)) rows = old } catch {}
+    try {
+      const old = JSON.parse(await readFile(file(), "utf8"))
+      if (Array.isArray(old)) rows = old
+    } catch {
+      // Missing or corrupt cache file is replaced atomically on this write.
+      rows = []
+    }
     rows = rows.filter(row => row.key !== record.key && row.owner === record.owner).sort((a, b) => a.savedAt - b.savedAt)
     rows.push(record)
     while (rows.length > 32 || Buffer.byteLength(JSON.stringify(rows)) > maxBytes) rows.shift()

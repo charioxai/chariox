@@ -149,7 +149,7 @@ export class BrowserMirrorRenderer {
       const field=element as HTMLInputElement;field.value=record.form.value
       if('checked'in field)field.checked=record.form.checked
       if('selectedIndex'in field)(field as unknown as HTMLSelectElement).selectedIndex=record.form.selected_index
-      if(!preserveSelection&&record.form.selection_start!==null&&record.form.selection_end!==null)try{field.setSelectionRange(record.form.selection_start,record.form.selection_end)}catch{}
+      if(!preserveSelection&&record.form.selection_start!==null&&record.form.selection_end!==null&&typeof field.setSelectionRange==='function')try{field.setSelectionRange(record.form.selection_start,record.form.selection_end)}catch{/* Input types such as email, number, and date reject setSelectionRange with InvalidStateError. */}
     }
   }
   async apply(packet:MirrorPacket):Promise<void> {

@@ -87,7 +87,10 @@ export class CharioxLogger {
 
     try {
       appendFileSync(this.sink.logPath, `${JSON.stringify(record)}\n`, "utf8")
-    } catch {}
+    } catch {
+      // Best-effort diagnostics sink: never crash the CLI if the log path is unwritable.
+      return
+    }
   }
 }
 
@@ -147,7 +150,10 @@ export function readAllLogRecords(logDir = defaultLogDir()): LogRecord[] {
       }
       try {
         records.push(JSON.parse(line) as LogRecord)
-      } catch {}
+      } catch {
+        // Skip partial or malformed NDJSON lines written concurrently.
+        continue
+      }
     }
   }
   return records.sort((left, right) => left.timestamp_ms - right.timestamp_ms)
@@ -199,7 +205,10 @@ export function readLogTail(logDir: string, offsets: Map<string, number>) {
       }
       try {
         records.push(JSON.parse(line) as LogRecord)
-      } catch {}
+      } catch {
+        // Skip partial or malformed NDJSON lines written concurrently.
+        continue
+      }
     }
   }
 
@@ -211,7 +220,10 @@ export function seedLogOffsets(logDir = defaultLogDir()) {
   for (const filePath of listLogFiles(logDir)) {
     try {
       offsets.set(filePath, statSync(filePath).size)
-    } catch {}
+    } catch {
+      // File may have been rotated or removed between listing and stat.
+      continue
+    }
   }
   return offsets
 }
@@ -265,7 +277,10 @@ function cleanupLogDir(logDir: string) {
       rmSync(entry.filePath, { force: true })
       total -= entry.size
     }
-  } catch {}
+  } catch {
+    // Retention cleanup is best-effort and can race with concurrent processes rotating logs.
+    return
+  }
 }
 
 function safeReadText(filePath: string) {

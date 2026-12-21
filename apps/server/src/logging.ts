@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, openSync, readdirSync, rmSync, statSync } from "node:fs"
+import { appendFileSync, closeSync, mkdirSync, openSync, readdirSync, rmSync, statSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import path from "node:path"
 import process from "node:process"
@@ -72,7 +72,10 @@ export class CharioxLogger {
         })}\n`,
         "utf8",
       )
-    } catch {}
+    } catch {
+      // Best-effort diagnostics sink: never crash the server if the log path is unwritable.
+      return
+    }
   }
 }
 
@@ -85,8 +88,10 @@ export function createProcessLogger(processKind: string, component = "logging") 
   const logPath = path.join(logDir, `${Date.now()}-${processKind}-${process.pid}.ndjson`)
   if (level !== "off") {
     try {
-      openSync(logPath, "a")
-    } catch {}
+      closeSync(openSync(logPath, "a"))
+    } catch {
+      // Best-effort pre-create: subsequent appendFileSync writes still proceed or degrade cleanly.
+    }
   }
 
   const logger = new CharioxLogger(
@@ -184,5 +189,8 @@ function cleanupLogDir(logDir: string) {
       rmSync(entry.filePath, { force: true })
       total -= entry.size
     }
-  } catch {}
+  } catch {
+    // Retention cleanup is best-effort and can race with concurrent processes rotating logs.
+    return
+  }
 }
