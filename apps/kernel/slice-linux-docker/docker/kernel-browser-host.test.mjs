@@ -6817,4 +6817,109 @@ test("host.secret fill and capture wake a frozen background tab directly without
   assert.equal(host.frozenTargets.has(bgTarget), false);
   assert.equal(host.mediaPausedTargets.has(bgTarget), false);
   assert.equal(host.tabUnwatchedAt.has(bgTab.tab_id), false);
+test("row 1462: agent open and navigate report DNS, connection, and HTTP load failures while human open stays fire-and-forget", () => using(async ({ host, connection, pages }) => {
+  const realCdp = new BrowserCdpClient({ connectionFactory: async () => connection });
+  host.browserFactory = () => realCdp;
+  const origSend = connection.send;
+  let nextNavReply = { loaderId: "doc-ok" };
+  let nextHttpStatus = null;
+  let nextFrameTree = null;
+  let pageNavigateCount = 0;
+  let releaseSlowHumanNavigate = null;
+  let holdHumanNavigate = false;
+  connection.send = async (method, params, session) => {
+    if (method === "Page.navigate") {
+      pageNavigateCount += 1;
+      if (holdHumanNavigate) {
+        return await new Promise((resolve) => { releaseSlowHumanNavigate = () => resolve({ loaderId: "doc-human" }); });
+      }
+      const target = session?.replace("session-", "");
+      if (target && pages.has(target)) pages.set(target, { ...pages.get(target), url: params.url });
+      if (nextHttpStatus && session) {
+        realCdp.recordConnectionEvent({
+          method: "Network.responseReceived",
+          sessionId: session,
+          params: {
+            type: "Document",
+            loaderId: nextNavReply.loaderId,
+            response: { status: nextHttpStatus.status, statusText: nextHttpStatus.statusText, url: params.url },
+          },
+        });
+      }
+      return nextNavReply;
+    }
+    if (method === "Page.getFrameTree" && nextFrameTree) {
+      return { frameTree: { frame: nextFrameTree } };
+    }
+    return origSend(method, params, session);
+  };
+
+  const started = await host.handle({ id: 9001, method: "host.browser", params: { op: "start" } });
+  assert.equal(started.ok, true);
+  const gen = started.result.generation;
+
+  // 1. Agent open with DNS failure reports load_failed + navigation_error
+  nextNavReply = { loaderId: "doc-dns", errorText: "net::ERR_NAME_NOT_RESOLVED" };
+  nextHttpStatus = null;
+  nextFrameTree = null;
+  const openDns = await host.handle({
+    id: 9002,
+    method: "host.browser",
+    params: { op: "open", url: "https://nonexistent.invalid/", focused_agent: true },
+  });
+  assert.equal(openDns.ok, true);
+  assert.equal(openDns.result.load_failed, true);
+  assert.equal(openDns.result.navigation_error?.kind, "dns");
+  assert.equal(openDns.result.navigation_error?.error_text, "net::ERR_NAME_NOT_RESOLVED");
+
+  // 2. Agent open with HTTP 404 reports load_failed + http_status 404
+  nextNavReply = { loaderId: "doc-404" };
+  nextHttpStatus = { status: 404, statusText: "Not Found" };
+  const open404 = await host.handle({
+    id: 9003,
+    method: "host.browser",
+    params: { op: "open", url: "https://example.test/missing", focused_agent: true },
+  });
+  assert.equal(open404.ok, true);
+  assert.equal(open404.result.load_failed, true);
+  assert.equal(open404.result.navigation_error?.kind, "http");
+  assert.equal(open404.result.navigation_error?.http_status, 404);
+
+  // 3. Agent navigate with connection refused committing chrome-error reports load_failed
+  const tabId = open404.result.tab_id;
+  const currentDoc = host.tabs.get(tabId)?.document_id;
+  let frameTreeCalls = 0;
+  nextNavReply = { loaderId: "doc-conn", errorText: "net::ERR_CONNECTION_REFUSED" };
+  nextHttpStatus = null;
+  const origSend2 = connection.send;
+  connection.send = async (method, params, session) => {
+    if (method === "Page.getFrameTree") {
+      frameTreeCalls += 1;
+      if (frameTreeCalls === 1) return { frameTree: { frame: { id: "frame", url: "https://example.test/missing", loaderId: currentDoc } } };
+      return { frameTree: { frame: { id: "frame", url: "chrome-error://chromewebdata/", loaderId: "doc-conn", unreachableUrl: "http://127.0.0.1:1/" } } };
+    }
+    return origSend2(method, params, session);
+  };
+  const navConn = await host.handle({
+    id: 9004,
+    method: "host.browser",
+    params: { op: "navigate", tab_id: tabId, generation: gen, url: "http://127.0.0.1:1/", focused_agent: true },
+  });
+  assert.equal(navConn.ok, true);
+  assert.equal(navConn.result.load_failed, true);
+  assert.equal(navConn.result.navigation_error?.kind, "connection");
+  assert.equal(navConn.result.navigation_error?.error_text, "net::ERR_CONNECTION_REFUSED");
+  connection.send = origSend2;
+
+  // 4. Human open does NOT block on Page.navigate (stays fire-and-forget)
+  holdHumanNavigate = true;
+  const humanOpen = await host.handle({
+    id: 9005,
+    method: "host.browser",
+    params: { op: "open", url: "https://example.test/slow" },
+  });
+  assert.equal(humanOpen.ok, true);
+  assert.equal(humanOpen.result.load_failed, undefined);
+  assert.ok(pageNavigateCount >= 4);
+  releaseSlowHumanNavigate?.();
 }));

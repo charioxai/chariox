@@ -15,6 +15,39 @@ export class BrowserCompatibilityError extends Error {
   }
 }
 
+export function classifyNavigationLoadError({ errorText, httpStatus, statusText, url } = {}) {
+  const cleanUrl = typeof url === "string" ? url : "";
+  const err = typeof errorText === "string" ? errorText.trim() : "";
+  const status = Number.isInteger(httpStatus) ? httpStatus : null;
+  const sText = typeof statusText === "string" ? statusText.trim() : "";
+  if (err) {
+    let kind = "network";
+    if (/ERR_NAME_NOT_RESOLVED|ERR_DNS_|ERR_NAME_RESOLUTION_FAILED/i.test(err)) kind = "dns";
+    else if (/ERR_HTTP_RESPONSE_CODE_FAILURE/i.test(err)) kind = "http";
+    else if (/ERR_CERT_|ERR_SSL_|ERR_TLS_|ERR_INSECURE_RESPONSE/i.test(err)) kind = "tls";
+    else if (/ERR_CONNECTION_|ERR_TIMED_OUT|ERR_ADDRESS_UNREACHABLE|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_|ERR_EMPTY_RESPONSE|ERR_SOCKET_|ERR_PROXY_|ERR_TUNNEL_/i.test(err)) kind = "connection";
+    const statusSuffix = status && status >= 400 ? ` (HTTP ${status}${sText ? ` ${sText}` : ""})` : "";
+    return {
+      kind,
+      error_text: err,
+      ...(status && status >= 400 ? { http_status: status } : {}),
+      ...(status && status >= 400 && sText ? { status_text: sText } : {}),
+      ...(cleanUrl ? { url: cleanUrl } : {}),
+      message: `Page failed to load (${err})${statusSuffix}${cleanUrl ? `: ${cleanUrl}` : ""}`,
+    };
+  }
+  if (status && status >= 400) {
+    return {
+      kind: "http",
+      http_status: status,
+      ...(sText ? { status_text: sText } : {}),
+      ...(cleanUrl ? { url: cleanUrl } : {}),
+      message: `Page returned HTTP ${status}${sText ? ` ${sText}` : ""}${cleanUrl ? `: ${cleanUrl}` : ""}`,
+    };
+  }
+  return null;
+}
+
 export async function navigateBrowser({
   connection,
   sessionId,
@@ -23,6 +56,8 @@ export async function navigateBrowser({
   url,
   signal,
   skipDocumentCheck = false,
+  reportLoadError = false,
+  getDocumentHttpStatus = null,
 }) {
   assertNotCancelled(signal);
   const normalizedUrl = normalizeNavigationUrl(url);
@@ -37,7 +72,8 @@ export async function navigateBrowser({
   if (result?.isDownload === true) return { target_id: targetId, document_id: documentId, url: normalizedUrl, download_started: true };
   // Chrome shows an error page for a failed load (an HTTP error without a body, an unknown host): that is the page now.
   // An aborted load keeps the current document and stays a failure.
-  if (typeof result?.errorText === "string" && result.errorText && !await committedErrorPage(connection, sessionId, result.loaderId)) {
+  const hasErrorText = typeof result?.errorText === "string" && result.errorText.length > 0;
+  if (hasErrorText && !await committedErrorPage(connection, sessionId, result.loaderId)) {
     throw new BrowserCompatibilityError(
       "browser_navigation_failed",
       `browser navigation failed: ${result.errorText}`,
@@ -49,10 +85,21 @@ export async function navigateBrowser({
       "browser navigation did not return a document identity",
     );
   }
+  let loadError = null;
+  if (reportLoadError) {
+    const http = typeof getDocumentHttpStatus === "function" ? getDocumentHttpStatus(result.loaderId) : null;
+    loadError = classifyNavigationLoadError({
+      errorText: hasErrorText ? result.errorText : "",
+      httpStatus: http?.status,
+      statusText: http?.status_text,
+      url: normalizedUrl,
+    });
+  }
   return {
     target_id: targetId,
     document_id: result.loaderId,
     url: normalizedUrl,
+    ...(loadError ? { load_error: loadError } : {}),
   };
 }
 
