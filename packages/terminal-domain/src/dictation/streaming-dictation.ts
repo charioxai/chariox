@@ -222,6 +222,7 @@ export function createStreamingDictationSession(
 
   const requestPartialOutOfBand = (snapshotBytes: number): Promise<PartialTranscriptUpdate | null> => {
     partialInFlight = true
+    let succeeded = false
     return (async () => {
       try {
         const reply = await send({
@@ -244,6 +245,7 @@ export function createStreamingDictationSession(
           language: typeof result.language === "string" ? result.language : "",
           processedBytes: typeof result.processed_bytes === "number" ? result.processed_bytes : snapshotBytes,
         }
+        succeeded = true
         options.onPartial?.(update)
         return update
       } catch (error) {
@@ -255,6 +257,11 @@ export function createStreamingDictationSession(
         // Always advance the watermark so transient failures or unexpected shapes respect minDelta instead of storming.
         lastPartialBytes = Math.max(lastPartialBytes, snapshotBytes)
         partialInFlight = false
+        // If another full delta uploaded while this partial was in flight, launch one catch-up pass right away
+        // so trailing words appear as soon as the person pauses instead of waiting for another audio chunk.
+        if (succeeded && !aborted && !finishing && !closed && !partialsDisabled && uploadedBytes - lastPartialBytes >= minDelta) {
+          void requestPartialOutOfBand(uploadedBytes)
+        }
       }
     })()
   }

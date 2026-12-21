@@ -448,3 +448,71 @@ test("row 1430: streaming dictation bounds append_audio/partial timeouts, maps t
   assert.equal(opens, 3, "unreachable streaming link must be dropped for next session")
   assert.equal(l2.closed(), true)
 })
+
+test("row 1397: trailing audio uploaded during an in-flight partial immediately triggers one catch-up partial on completion", async () => {
+  const ops: string[] = []
+  const partials: string[] = []
+  let partialCalls = 0
+  let releaseFirstPartial = () => {}
+  const firstPartialGate = new Promise<void>(resolve => { releaseFirstPartial = resolve })
+  const session = createStreamingDictationSession(
+    async request => {
+      const cmd = (request as { Dictation: { command: { op: string } } }).Dictation.command
+      ops.push(cmd.op)
+      if (cmd.op === "append_audio") return { Dictation: { result: { event: "audio_accepted" } } }
+      if (cmd.op === "transcribe_partial") {
+        partialCalls += 1
+        if (partialCalls === 1) {
+          await firstPartialGate
+          return { Dictation: { result: { event: "partial_transcript", text: "Check the build", stable_prefix: "", language: "en", processed_bytes: 16_000 } } }
+        }
+        return { Dictation: { result: { event: "partial_transcript", text: "Check the build status", stable_prefix: "Check the build", language: "en", processed_bytes: 32_000 } } }
+      }
+      return { Dictation: { result: { event: "transcript", text: "Check the build status.", language: "en" } } }
+    },
+    { onPartial: update => partials.push(update.text) },
+  )
+
+  const firstPush = session.pushPcm(new Uint8Array(16_000))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(partialCalls, 1)
+
+  // Another full delta uploads while partial #1 is still in flight; then speech pauses with no more pushPcm calls.
+  await session.pushPcm(new Uint8Array(16_000))
+  assert.equal(partialCalls, 1, "does not launch overlapping transcribe_partial while #1 is in flight")
+
+  releaseFirstPartial()
+  await firstPush
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  assert.equal(partialCalls, 2, "fires one immediate catch-up transcribe_partial for trailing audio already uploaded")
+  assert.deepEqual(partials, ["Check the build", "Check the build status"])
+  assert.equal(await session.finish(), "Check the build status.")
+  assert.deepEqual(ops, ["append_audio", "transcribe_partial", "append_audio", "transcribe_partial", "transcribe"])
+})
+
+test("row 1397: transient partial failure does not auto-storm a catch-up partial for audio uploaded while failing", async () => {
+  let partialCalls = 0
+  let releaseFailure = () => {}
+  const failGate = new Promise<void>(resolve => { releaseFailure = resolve })
+  const session = createStreamingDictationSession(async request => {
+    const cmd = (request as { Dictation: { command: { op: string } } }).Dictation.command
+    if (cmd.op === "append_audio") return { Dictation: { result: { event: "audio_accepted" } } }
+    if (cmd.op === "transcribe_partial") {
+      partialCalls += 1
+      await failGate
+      throw new Error("temporary busy")
+    }
+    return { Dictation: { result: { event: "transcript", text: "final ok" } } }
+  })
+
+  const firstPush = session.pushPcm(new Uint8Array(16_000))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  await session.pushPcm(new Uint8Array(16_000))
+  releaseFailure()
+  await firstPush
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  assert.equal(partialCalls, 1, "failed partial must not immediately re-fire a catch-up partial")
+  assert.equal(await session.finish(), "final ok")
+})

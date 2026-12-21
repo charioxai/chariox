@@ -704,18 +704,20 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
   startTalkRef.current = () => {
     touchRecipient()
     if (dictation.phase === "idle") {
-      if (phone.active) {
-        const range = { id, ...selectionRange(id, current.text.length) }
-        dictationAnchor.current = range
-        partialAnchor.current = range
-      }
+      dictationBaseDraft.current = { id, text: current.text }
+      const range = { id, ...selectionRange(id, current.text.length) }
+      dictationAnchor.current = range
+      partialAnchor.current = range
       dictation.toggle()
     }
   }
   const dictationBaseDraft = useRef<{ readonly id: string; readonly text: string } | null>(null)
   cancelPartialRef.current = dictation.phase !== "idle" ? dictation.cancel : null
-  if (dictation.partialText && partialAnchor.current?.id !== id) partialAnchor.current = { id, ...selectionRange(id, current.text.length) }
-  else if (dictation.phase === "idle") {
+  if (dictation.partialText && partialAnchor.current?.id !== id) {
+    partialAnchor.current = dictationAnchor.current?.id === id
+      ? dictationAnchor.current
+      : { id, ...selectionRange(id, current.text.length) }
+  } else if (dictation.phase === "idle") {
     partialAnchor.current = null
     dictationAnchor.current = null
     dictationBaseDraft.current = null
@@ -915,7 +917,14 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
     if (outcome === "started") { setPendingNewRoomSend(null); return }
     if (outcome === "blocked") { setPendingNewRoomSend(null); sendFirstPrompt.current = true; setPanel("newRoom") }
   }, [pendingNewRoomSend, target.kind, panel, creating, id, current.text, current.attachments.length, footerNewRoom, footerConnectivity, directory.state])
-  const cancelPartial = () => { if (dictation.partialText) { dictation.cancel(); partialAnchor.current = null } }
+  const cancelPartial = () => {
+    if (dictation.partialText || dictation.phase === "transcribing") {
+      dictation.cancel()
+      partialAnchor.current = null
+      dictationAnchor.current = null
+      dictationBaseDraft.current = null
+    }
+  }
   const flushingDictation = useRef(false)
   const ensuringAssistant = useRef(false)
   // The first prompt on its way: its machine, and the first-assistant draft's edit count when it left.
@@ -1287,11 +1296,9 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
   const beginDictation = () => {
     if (dictation.phase === "idle") {
       dictationBaseDraft.current = { id, text: current.text }
-      if (phone.active) {
-        const range = { id, ...selectionRange(id, current.text.length) }
-        dictationAnchor.current = range
-        partialAnchor.current = range
-      }
+      const range = { id, ...selectionRange(id, current.text.length) }
+      dictationAnchor.current = range
+      partialAnchor.current = range
     }
     if (phone.active) input.current?.blur()
     else input.current?.focus()
@@ -1420,8 +1427,8 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
             const destination = event.key === "ArrowDown" ? items[0] : items.at(-1)
             if (destination) { event.preventDefault(); event.stopPropagation(); destination.focus(); return }
           }
-          if (event.key === "ArrowUp" && !event.shiftKey && (displayedText === "" || historyIndex.current >= 0) && history.length) { event.preventDefault(); partialAnchor.current = null; cancelPartial(); if (historyIndex.current < 0) historyDraft.current = current.text; historyIndex.current = Math.min(historyIndex.current + 1, history.length - 1); put(id, { ...current, text: history[historyIndex.current]! }) }
-          if (event.key === "ArrowDown" && historyIndex.current >= 0) { event.preventDefault(); partialAnchor.current = null; cancelPartial(); historyIndex.current--; put(id, { ...current, text: historyIndex.current < 0 ? historyDraft.current : history[historyIndex.current]! }) }
+          if (event.key === "ArrowUp" && !event.shiftKey && (displayedText === "" || historyIndex.current >= 0) && history.length) { event.preventDefault(); if (historyIndex.current < 0) historyDraft.current = current.text; historyIndex.current = Math.min(historyIndex.current + 1, history.length - 1); const nextText = history[historyIndex.current]!; partialAnchor.current = null; cancelPartial(); dictationAnchor.current = dictation.phase === "listening" && !dictation.partialText ? { id, start: nextText.length, end: nextText.length } : null; put(id, { ...current, text: nextText }) }
+          if (event.key === "ArrowDown" && historyIndex.current >= 0) { event.preventDefault(); historyIndex.current--; const nextText = historyIndex.current < 0 ? historyDraft.current : history[historyIndex.current]!; partialAnchor.current = null; cancelPartial(); dictationAnchor.current = dictation.phase === "listening" && !dictation.partialText ? { id, start: nextText.length, end: nextText.length } : null; put(id, { ...current, text: nextText }) }
         }} />
       <div className="prompt-controls">
         {dictation.phase !== "idle"
