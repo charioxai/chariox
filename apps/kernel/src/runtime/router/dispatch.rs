@@ -496,11 +496,16 @@ impl CommandRouter {
         }
         if let LocalDaemonRequest::SubmitPrompt(prompt) = &request {
             if prompt.prompt.trim() == "/goal" || prompt.prompt.trim_start().starts_with("/goal ") {
-                if command.caller.connection_class
-                    != Some(crate::local::KernelConnectionClass::Terminal)
-                {
+                if !matches!(
+                    command.caller.connection_class,
+                    Some(
+                        crate::local::KernelConnectionClass::Terminal
+                            | crate::local::KernelConnectionClass::ExternalAgent
+                            | crate::local::KernelConnectionClass::KernelAgent
+                    )
+                ) {
                     return Err(crate::runtime::kernel_access::error(
-                        "only the room owner terminal can start or control a goal",
+                        "only the room owner terminal or an owner-authorized agent can start or control a goal",
                     ));
                 }
                 if let Some(response) = Box::pin(self.runtime_state.control_goal_prompt(

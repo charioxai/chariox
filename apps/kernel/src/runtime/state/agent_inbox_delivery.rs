@@ -426,6 +426,9 @@ impl KernelRuntimeState {
                 }
                 break event;
             };
+            if event.state == "submitting" {
+                return Ok(InboxDeliveryOutcome::HandedOff);
+            }
             if event.state != "pending" {
                 return Ok(InboxDeliveryOutcome::Settled);
             }

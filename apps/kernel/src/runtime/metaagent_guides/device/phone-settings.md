@@ -11,7 +11,7 @@ For quick access through `chariox.room.run_command` (see `chariox.commands.docs`
 contained commands `calls` (`calls history`, `calls read <id>`, `calls status`), `contacts`
 (`contacts search <query>`, `contacts list`, `contacts get <id>`, `contacts create`,
 `contacts update`, `contacts delete`), `notifications` (`notifications list`,
-`notifications mark_read <id>`, `notifications dismiss <id>`, `notifications snooze <id>`,
+`notifications mark_read '{"card_ids":["<id>"]}'`, `notifications dismiss '{"card_ids":["<id>"]}'`, `notifications snooze '{"card_ids":["<id>"]}'`,
 `notifications mute`), and `settings` (`settings areas`, `settings power`, `settings sound`,
 `settings display`, `settings dnd`). For installed Apps such as Camera, discover and request the
 App with `chariox.list_extensions` and `chariox.request_extension`.

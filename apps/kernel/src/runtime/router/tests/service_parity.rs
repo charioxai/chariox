@@ -1680,3 +1680,46 @@ async fn row609_machines_identity_reports_process_identity_protocol_and_executab
         .bytes()
         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
 }
+
+/// Row 1459: `notifications` command docs and phone-settings guide show JSON object syntax
+/// (`{"card_ids":[...]}`) rather than positional `mark_read <card_id>` so agents following docs
+/// never hit `arguments must be one JSON object`.
+#[tokio::test]
+async fn row_1459_notifications_docs_use_json_object_syntax() {
+    let f = fixture("row-1459-notifications-docs");
+    let docs = f
+        .call_tool(
+            "chariox.commands.docs",
+            serde_json::json!({ "command": "notifications" }),
+        )
+        .await
+        .expect("notifications docs available");
+    let examples: Vec<&str> = docs.payload["examples"]
+        .as_array()
+        .expect("notifications docs examples array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        examples
+            .iter()
+            .any(|example| *example == r#"notifications mark_read '{"card_ids":["c1"]}'"#),
+        "notifications docs must show JSON object syntax for mark_read: {examples:?}"
+    );
+    assert!(
+        !examples
+            .iter()
+            .any(|example| example.contains("notifications mark_read <card_id>")),
+        "notifications docs must not show positional mark_read <card_id>: {examples:?}"
+    );
+    let usage = docs.payload["usage"].as_str().unwrap_or("");
+    assert!(
+        !usage.contains("[card_id]"),
+        "notifications usage must not show positional [card_id]: {usage}"
+    );
+    let guide = include_str!("../../metaagent_guides/device/phone-settings.md");
+    assert!(
+        !guide.contains("notifications mark_read <id>"),
+        "phone-settings guide must not show positional mark_read <id>"
+    );
+}

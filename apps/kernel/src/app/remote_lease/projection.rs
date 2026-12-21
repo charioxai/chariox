@@ -1757,7 +1757,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         session_id,
                         workflow_run_id,
                         workflow_node_run_id,
-                        None,
+                        failed_provider.as_ref().map(Into::into),
                     )?;
                     self.app.record_notice(
                         session_id,
@@ -1883,11 +1883,15 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         workflow_run_id,
                         failure,
                     );
+                    let failed_provider = self
+                        .app
+                        .provider_run_projection
+                        .get(&projected_provider_run_id);
                     self.app.sessions_mut().fail_workflow_node_run(
                         session_id,
                         workflow_run_id,
                         workflow_node_run_id,
-                        None,
+                        failed_provider.as_ref().map(Into::into),
                     )?;
                 }
             } else if !intentionally_cancelled {

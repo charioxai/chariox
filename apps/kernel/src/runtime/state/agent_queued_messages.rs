@@ -390,6 +390,20 @@ impl KernelRuntimeState {
                 "Message was not delivered: {name} is running sudo-bound work; this message stays pending until that window ends."
             ));
         }
+        if self
+            .owned
+            .durable_state_store
+            .agent_work_inbox(&event.room_id, &event.agent_id, 0, None)?
+            .iter()
+            .any(|row| {
+                row.sequence < event.sequence
+                    && matches!(row.state.as_str(), "submitting" | "uncertain")
+            })
+        {
+            return Ok(format!(
+                "Message was not delivered: an earlier delivery to {name} is still unconfirmed."
+            ));
+        }
         if let Ok(session) = self.owned.session_store.get_session(&event.room_id) {
             if let Some(active) = self
                 .owned
@@ -415,20 +429,6 @@ impl KernelRuntimeState {
                     "Message was not delivered: {name} already has a queued prompt ahead of it."
                 ));
             }
-        }
-        if self
-            .owned
-            .durable_state_store
-            .agent_work_inbox(&event.room_id, &event.agent_id, 0, None)?
-            .iter()
-            .any(|row| {
-                row.sequence < event.sequence
-                    && matches!(row.state.as_str(), "submitting" | "uncertain")
-            })
-        {
-            return Ok(format!(
-                "Message was not delivered: an earlier delivery to {name} is still unconfirmed."
-            ));
         }
         Ok(format!(
             "Message was not delivered: {name} did not start a turn for this urgent message."

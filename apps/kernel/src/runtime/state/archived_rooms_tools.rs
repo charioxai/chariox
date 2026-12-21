@@ -12,6 +12,10 @@ pub(crate) enum ArchivedRoomsArgs {
     List {
         #[serde(default)]
         machine: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        offset: Option<usize>,
     },
     Restore {
         session_id: String,

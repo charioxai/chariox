@@ -246,3 +246,78 @@ fn uninstalling_an_app_of_the_enrolled_owner_invalidates_copies_of_a_pre_enrollm
     );
     assert_eq!(revision_now(), revision + 1);
 }
+
+/// Row 1455: owner-authorised ExternalAgent and KernelAgent callers can start, edit, and cancel
+/// `/goal` via `SubmitPrompt` just like the owner's Terminal, while non-owner and Host callers
+/// remain refused.
+#[test]
+fn row_1455_owner_authorized_agents_can_start_and_control_goals() {
+    let room = enrolled_owner_room("row-1455-goal-parity");
+    let external_grant = room.state.insert_access_grant_for_test(&room.session_id);
+    let dispatch_goal = |class: crate::local::KernelConnectionClass, user: &str, prompt: &str| {
+        let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            session_id: room.session_id.clone(),
+            attachment_id: room.attachment_id.clone(),
+            target_agent_id: Some(room.agent_id.clone()),
+            prompt: prompt.into(),
+            attachments: vec![],
+        });
+        let caller_id = if class == crate::local::KernelConnectionClass::ExternalAgent {
+            external_grant.clone()
+        } else {
+            format!("test-{user}")
+        };
+        let caller = crate::runtime::command::KernelCaller {
+            caller_kind: crate::runtime::command::KernelCallerKind::LocalClient,
+            caller_id,
+            user_id: Some(user.into()),
+            client_id: None,
+            machine_id: None,
+            realm_id: None,
+            public_key_thumbprint: None,
+            metaagent_id: None,
+            connection_class: Some(class),
+        };
+        room.harness.dispatch_with_caller(request, caller)
+    };
+
+    // Host connection class must still be refused by the /goal dispatch gate.
+    let host_err = dispatch_goal(
+        crate::local::KernelConnectionClass::Host,
+        crate::session::DEFAULT_LOCAL_USER_ID,
+        "/goal pause missing-goal 1",
+    )
+    .expect_err("Host must not control goals");
+    assert!(
+        host_err.to_string().contains("goal"),
+        "unexpected Host error: {host_err}"
+    );
+
+    // Owner-authorised ExternalAgent and KernelAgent must pass the dispatch gate (reaching
+    // goal lookup rather than failing with the Terminal-only refusal).
+    for class in [
+        crate::local::KernelConnectionClass::ExternalAgent,
+        crate::local::KernelConnectionClass::KernelAgent,
+    ] {
+        let err = dispatch_goal(
+            class,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            "/goal cancel missing-goal 1",
+        )
+        .expect_err("missing goal should reach goal lookup");
+        assert!(
+            err.to_string()
+                .contains("no active goal on the focused agent"),
+            "{class:?} owner caller must not be blocked by Terminal-only check; got: {err}"
+        );
+
+        let guest_err = dispatch_goal(class, "guest", "/goal cancel missing-goal 1")
+            .expect_err("guest caller must still be refused");
+        assert!(
+            !guest_err
+                .to_string()
+                .contains("no active goal on the focused agent"),
+            "{class:?} guest caller must still be refused by owner check; got: {guest_err}"
+        );
+    }
+}
