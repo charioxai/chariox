@@ -1,5 +1,6 @@
 export function isWebSocketEndpoint(value: string) {
-  return value.startsWith("ws+unix://") || value.startsWith("ws://") || value.startsWith("wss://")
+  return typeof value === "string"
+    && (value.startsWith("ws+unix://") || value.startsWith("ws://") || value.startsWith("wss://"))
 }
 
 export function formatTransportError(error: unknown, endpoint: string): string {
@@ -10,7 +11,7 @@ export function formatTransportError(error: unknown, endpoint: string): string {
   return `websocket error at ${endpoint}`
 }
 
-export function extractTransportErrorMessage(error: unknown): string | null {
+export function extractTransportErrorMessage(error: unknown, seen = new Set<object>()): string | null {
   if (error instanceof Error && error.message.trim()) {
     return error.message
   }
@@ -20,9 +21,13 @@ export function extractTransportErrorMessage(error: unknown): string | null {
   if (!error || typeof error !== "object") {
     return null
   }
+  if (seen.has(error)) {
+    return null
+  }
+  seen.add(error)
 
   const fields = error as Record<string, unknown>
-  const nested = extractTransportErrorMessage(fields.error)
+  const nested = extractTransportErrorMessage(fields.error, seen)
   if (nested) {
     return nested
   }
