@@ -20,10 +20,8 @@ pub struct AccountIssuer {
 }
 
 impl AccountIssuer {
-    pub fn parse(issuer: &str, keys: &str, audience: &str, realms: &str) -> Result<Self, String> {
-        if issuer.trim().is_empty() || issuer.trim() != issuer {
-            return Err("A scoped relay requires an issuer".into());
-        }
+    /// Clients and relays use the same address rules for an account grant.
+    pub fn parse_audience(audience: &str) -> Result<url::Url, String> {
         let url = url::Url::parse(audience).map_err(|_| "Invalid relay public URL")?;
         let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
         if !(url.scheme() == "wss" || (loopback && url.scheme() == "ws"))
@@ -34,6 +32,14 @@ impl AccountIssuer {
         {
             return Err("Set a public wss URL without credentials, query or fragment".into());
         }
+        Ok(url)
+    }
+
+    pub fn parse(issuer: &str, keys: &str, audience: &str, realms: &str) -> Result<Self, String> {
+        if issuer.trim().is_empty() || issuer.trim() != issuer {
+            return Err("A scoped relay requires an issuer".into());
+        }
+        let url = Self::parse_audience(audience)?;
         let realms: BTreeSet<_> = realms.split(',').map(|s| s.trim().to_owned()).collect();
         if realms.contains("") || (realms.contains("*") && realms.len() != 1) {
             return Err("List allowed realm IDs or use * for all realms of the issuer".into());

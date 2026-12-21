@@ -13,7 +13,7 @@ async fn undoing_owner_removal_recovers_the_existing_kernel_enrollment() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let expiry = crate::session::unix_epoch_ms() / 1_000 + 180;
     let claims = serde_json::json!({
-        "exp": expiry,
+        "exp": expiry, "aud": "ws://127.0.0.1:1/", "realm_id": "realm-a",
         "public_key_thumbprint": crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key),
     });
     let token = format!(
@@ -26,7 +26,8 @@ async fn undoing_owner_removal_recovers_the_existing_kernel_enrollment() {
         .to_rfc3339();
     let profile = crate::config::PersistedCloudRelayProfile {
         api_url: format!("http://{}", listener.local_addr().unwrap()),
-        relay_url: "ws://127.0.0.1:1".into(),
+        relay_url: "ws://127.0.0.1:1/".into(),
+        realm_id: "realm-a".into(),
         user_id: "cloud-owner".into(),
         kernel_id: Some(config.daemon_id.clone()),
         kernel_credential: Some("synthetic-enrollment".into()),
@@ -88,7 +89,7 @@ async fn renewal_persists_the_issued_expiry_instead_of_the_requested_lifetime() 
     let mut config = crate::config::DaemonConfig::for_tests();
     config.user_config.state.path = Some(root.path().join("state.db").display().to_string());
     let expiry = (crate::session::unix_epoch_ms() / 1_000 + 120) * 1_000;
-    let claims = serde_json::json!({"exp": expiry / 1_000,
+    let claims = serde_json::json!({"exp": expiry / 1_000, "aud": "wss://relay.example.test/", "realm_id": "realm-a",
         "public_key_thumbprint": crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key)});
     let token = format!(
         "header.{}.signature",
@@ -99,7 +100,8 @@ async fn renewal_persists_the_issued_expiry_instead_of_the_requested_lifetime() 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
         api_url: format!("http://{}", listener.local_addr().unwrap()),
-        relay_url: "wss://relay.example.test".into(),
+        relay_url: "wss://relay.example.test/".into(),
+        realm_id: "realm-a".into(),
         kernel_id: Some(config.daemon_id.clone()),
         kernel_credential: Some("synthetic-enrollment".into()),
         ..Default::default()
@@ -248,7 +250,15 @@ async fn a_later_renewal_is_saved_after_the_first_save_failed() {
     let mut ahead = durable.clone();
     ahead.token_expires_at_ms = Some(5_000);
     let mut second = durable.clone();
-    second.token_expires_at_ms = Some(9_000);
+    second.token_expires_at_ms = Some(4_000);
+    second.relay_url = "wss://changed.example.test/".into();
+    let projection = app.lock().await.config_projection_store();
+    projection
+        .install_cloud_relay_renewal(&projection.snapshot(), ahead.clone(), "first-late".into())
+        .unwrap();
+    projection
+        .install_cloud_relay_renewal(&projection.snapshot(), second.clone(), "second".into())
+        .unwrap();
     state
         .finish_cloud_relay_renewal(ahead.clone(), Some((second, "second".into())))
         .await
@@ -262,7 +272,7 @@ async fn a_later_renewal_is_saved_after_the_first_save_failed() {
                 .as_ref()
                 .unwrap()
                 .token_expires_at_ms,
-            Some(9_000)
+            Some(4_000)
         );
     }
     // The delayed first save arrives last and is older: it changes nothing.
@@ -278,7 +288,7 @@ async fn a_later_renewal_is_saved_after_the_first_save_failed() {
             .as_ref()
             .unwrap()
             .token_expires_at_ms,
-        Some(9_000)
+        Some(4_000)
     );
 }
 
@@ -301,6 +311,13 @@ async fn a_delayed_renewal_save_does_not_undo_a_recorded_removal() {
     let app = Arc::new(tokio::sync::Mutex::new(app));
     let router = crate::runtime::router::CommandRouter::with_interactive_capacity(app.clone(), 1);
     let state = router.runtime_state();
+    let projection = app.lock().await.config_projection_store();
+    let mut renewed = requested.clone();
+    renewed.token_expires_at_ms = Some(9_000);
+    renewed.relay_url = "wss://changed.example.test/".into();
+    projection
+        .install_cloud_relay_renewal(&projection.snapshot(), renewed.clone(), "late".into())
+        .unwrap();
     state
         .mark_cloud_kernel_removal(
             requested.clone(),
@@ -308,8 +325,6 @@ async fn a_delayed_renewal_save_does_not_undo_a_recorded_removal() {
         )
         .await
         .unwrap();
-    let mut renewed = requested.clone();
-    renewed.token_expires_at_ms = Some(9_000);
     state
         .finish_cloud_relay_renewal(requested, Some((renewed, "late".into())))
         .await
@@ -327,7 +342,7 @@ async fn a_delayed_renewal_save_does_not_undo_a_recorded_removal() {
 
 /// Row 563 review: after Undo Remove the app still carries the removal mark until a renewal save
 /// lands. A save whose first attempt failed must stay recoverable by the next renewal, which is
-/// accepted against the baseline the app and disk still carry (`expected` keeps the removal mark).
+/// accepted against the baseline the app and disk still carry.
 #[tokio::test]
 async fn a_renewal_save_after_undo_remove_recovers_once_storage_answers() {
     let root = crate::test_support::TestWorktree::new("relay-renew-after-undo-failed-save");
@@ -355,7 +370,19 @@ async fn a_renewal_save_after_undo_remove_recovers_once_storage_answers() {
     // The first renewal's save failed; the next one carries the baseline's removal mark.
     let mut restored = removed.clone();
     restored.kernel_removal_pending = false;
+    let projection = app.lock().await.config_projection_store();
+    restored.token_expires_at_ms = Some(5_000);
+    projection
+        .install_cloud_relay_renewal(&projection.snapshot(), restored.clone(), "unsaved".into())
+        .unwrap();
     restored.token_expires_at_ms = Some(9_000);
+    projection
+        .install_cloud_relay_renewal(
+            &projection.snapshot(),
+            restored.clone(),
+            "after-undo".into(),
+        )
+        .unwrap();
     state
         .finish_cloud_relay_renewal(removed, Some((restored, "after-undo".into())))
         .await
@@ -406,13 +433,12 @@ async fn an_intermediate_renewal_save_keeps_the_newest_renewal_projected_and_sav
             t2.relay_url = durable.relay_url.clone();
         }
         t2.token_expires_at_ms = Some(19_000);
-        // What the executor passes as `expected` for each save: the baseline at install time.
+        // Each request starts from the profile projected at that point.
         let expected_t1 = durable.clone();
         projection
             .install_cloud_relay_renewal(&projection.snapshot(), t1.clone(), "t1".into())
             .unwrap();
-        let mut expected_t2 = projection.snapshot().cloud_relay.unwrap();
-        expected_t2.kernel_removal_pending = projection.unsaved_renewal_removal_baseline().unwrap();
+        let expected_t2 = projection.snapshot().cloud_relay.unwrap();
         projection
             .install_cloud_relay_renewal(&projection.snapshot(), t2.clone(), "t2".into())
             .unwrap();
@@ -611,6 +637,9 @@ async fn explicit_connect_accepts_a_concurrent_refresh_but_keeps_the_newest_expi
     // Both connections read the just-paired profile. The automatic one saves first.
     let mut issued = expected.clone();
     issued.token_expires_at_ms = Some(5_000);
+    projection
+        .install_cloud_relay_renewal(&projection.snapshot(), issued.clone(), "auto".into())
+        .unwrap();
     state
         .finish_cloud_relay_renewal(expected.clone(), Some((issued.clone(), "auto".into())))
         .await
@@ -709,4 +738,36 @@ async fn explicit_connect_accepts_a_concurrent_refresh_but_keeps_the_newest_expi
             .unwrap()
             .kernel_removal_pending
     );
+}
+
+#[test]
+fn account_grants_require_the_enrolled_realm_and_exact_secure_audience() {
+    let profile = crate::config::PersistedCloudRelayProfile {
+        realm_id: "r1".into(),
+        ..Default::default()
+    };
+    let grant = |realm: &str, url: Option<&str>| {
+        let claims = serde_json::json!({"realm_id": realm, "aud": url, "exp": crate::session::unix_epoch_ms() / 1000 + 300});
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        crate::runtime::cloud_api_client::CloudRuntimeTokenResponse {
+            token: format!("header.{payload}.signature"),
+            expires_at: String::new(),
+        }
+    };
+    let valid = "wss://selected.example.test/path";
+    assert_eq!(
+        issued_route(&grant("r1", Some(valid)), &profile).unwrap().0,
+        valid
+    );
+    assert!(issued_route(&grant("r2", Some(valid)), &profile).is_err());
+    for invalid in [
+        None,
+        Some("ws://remote.example.test/"),
+        Some("wss://user@remote.example.test/"),
+        Some("wss://remote.example.test/?a=1"),
+        Some("wss://remote.example.test/#part"),
+        Some("wss://remote.example.test/../path"),
+    ] {
+        assert!(issued_route(&grant("r1", invalid), &profile).is_err());
+    }
 }

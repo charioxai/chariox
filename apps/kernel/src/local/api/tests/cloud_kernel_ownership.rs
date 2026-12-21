@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local protocol-478 drill through the real router and kernel-private state.
 use super::*;
 use crate::local::{
@@ -32,7 +33,7 @@ fn cloud_kernel_ownership_local_router_drill() {
     let claims = {
         use base64::Engine;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-            serde_json::json!({"public_key_thumbprint":key,"exp":4102444800_u64}).to_string(),
+            serde_json::json!({"public_key_thumbprint":key,"exp":4102444800_u64,"aud":"wss://relay.example.test/","realm_id":"realm-a"}).to_string(),
         )
     };
     let fixture = serve_cloud(

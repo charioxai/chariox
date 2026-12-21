@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +20,8 @@ use crate::runtime::cloud_api_client::{
 use crate::runtime::cloud_machine_rebind::rebind_machine_if_moved;
 use crate::runtime::cloud_relay_control::{
     cloud_kernel_removal_error, cloud_relay_profile_has_runtime_credentials,
-    cloud_relay_runtime_token_is_fresh, cloud_runtime_token_subject, relay_token_expiry_ms,
-    relay_token_payload, CLOUD_RELAY_CLIENT_TOKEN_TTL_MS,
+    cloud_relay_runtime_token_is_fresh, cloud_runtime_token_subject, relay_token_payload,
+    CLOUD_RELAY_CLIENT_TOKEN_TTL_MS,
 };
 use crate::runtime::cloud_relay_profile_store::{
     clear_cloud_profile_if_stale, migrate_legacy_kernel_profile, persist_cloud_profile,
@@ -36,11 +37,46 @@ use crate::transport::relay_client::{refresh_remote_inventory_projection, RelayC
 
 const KERNEL_CONNECTION_INVENTORY_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn issued_token_expiry_ms(token: &str) -> Result<u64, DaemonError> {
-    relay_token_expiry_ms(token).ok_or_else(|| DaemonError::LocalTransport {
-        operation: "read issued Cloud relay token expiry",
-        message: "Cloud issued a relay token without a valid expiry; retry the connection".into(),
-    })
+/// Use only the fresh response from the enrolled account service. A cached grant
+/// or an incoming peer message must never redirect this machine. The destination
+/// relay independently verifies the signature and its exact audience.
+fn issued_route(
+    issued: &crate::runtime::cloud_api_client::CloudRuntimeTokenResponse,
+    profile: &crate::config::PersistedCloudRelayProfile,
+) -> Result<(String, u64), DaemonError> {
+    let invalid = || DaemonError::LocalTransport {
+        operation: "read issued Cloud relay grant",
+        message: "Cloud issued an invalid relay address, realm or expiry. Retry the connection."
+            .into(),
+    };
+    let claims = relay_token_payload(&issued.token).ok_or_else(invalid)?;
+    if claims["realm_id"].as_str() != Some(profile.realm_id.as_str()) || profile.realm_id.is_empty()
+    {
+        return Err(invalid());
+    }
+    let audience = claims["aud"].as_str().ok_or_else(invalid)?;
+    let url =
+        chariox_relay::auth::AccountIssuer::parse_audience(audience).map_err(|_| invalid())?;
+    if url.as_str() != audience {
+        return Err(invalid());
+    }
+    let expiry = claims["exp"]
+        .as_u64()
+        .and_then(|seconds| seconds.checked_mul(1_000))
+        .filter(|ms| *ms > crate::session::unix_epoch_ms())
+        .ok_or_else(invalid)?;
+    Ok((url.into(), expiry))
+}
+
+fn apply_issued_route(
+    profile: &mut crate::config::PersistedCloudRelayProfile,
+    issued: &crate::runtime::cloud_api_client::CloudRuntimeTokenResponse,
+) -> Result<(), DaemonError> {
+    let (url, expiry) = issued_route(issued, profile)?;
+    profile.relay_url = url;
+    profile.token_expires_at_ms = Some(expiry);
+    profile.kernel_removal_pending = false;
+    Ok(())
 }
 
 fn parse_advertised_store_url(raw: Option<&str>) -> Option<String> {
@@ -148,18 +184,12 @@ pub(crate) async fn ensure_cloud_relay_connection_replacing(
         }
     };
     let mut updated_profile = profile.clone();
-    updated_profile.kernel_removal_pending = false;
-    // MP-08 / MP-09 / MP-10 / MP-11: the issuer may shorten the requested TTL.
-    updated_profile.token_expires_at_ms = Some(issued_token_expiry_ms(&issued.token)?);
+    apply_issued_route(&mut updated_profile, &issued)?;
     progress.stage("install renewed token", Duration::from_secs(2));
     // The connector reads the projection: install there first, off the app lock. The durable
     // write follows on its own task, so a slow disk under the app lock cannot stall presence.
     // The save is accepted against what the app and the disk still carry, not against a
     // projected profile that already shows an earlier unsaved renewal.
-    let mut expected = profile;
-    if let Some(unsaved_base) = config_projection.unsaved_renewal_removal_baseline() {
-        expected.kernel_removal_pending = unsaved_base;
-    }
     let cloud_store_url = parse_advertised_store_url(issued.store_url.as_deref());
     config_projection.install_cloud_relay_renewal(
         &config,
@@ -169,7 +199,7 @@ pub(crate) async fn ensure_cloud_relay_connection_replacing(
     config_projection.set_cloud_store_url(&updated_profile, cloud_store_url.clone());
     spawn_renewed_token_save(
         runtime_state.clone(),
-        expected,
+        profile,
         updated_profile,
         issued.token,
         cloud_store_url,
@@ -255,8 +285,7 @@ pub(crate) async fn execute_connect_cloud_relay_request(
         }
     };
     let expected = profile.clone();
-    profile.kernel_removal_pending = false;
-    profile.token_expires_at_ms = Some(issued_token_expiry_ms(&issued.token)?);
+    apply_issued_route(&mut profile, &issued)?;
     let cloud_store_url = parse_advertised_store_url(issued.store_url.as_deref());
     let profile = runtime_state
         .connect_cloud_relay(expected, profile, issued.token)
@@ -436,6 +465,7 @@ async fn issue_cloud_relay_client_token(
     if let Some(public_key_thumbprint) = required_public_key_thumbprint.as_deref() {
         require_cloud_relay_token_key_binding(&issued.token, public_key_thumbprint)?;
     }
+    let (relay_url, _) = issued_route(&issued, &profile)?;
     if profile.kernel_credential.is_none()
         && required_public_key_thumbprint.is_none()
         && profile.client_id.as_deref() != Some(client_id.as_str())
@@ -443,8 +473,9 @@ async fn issue_cloud_relay_client_token(
         profile.client_id = Some(client_id);
         profile = persist_cloud_profile(runtime_state, profile).await?;
     }
+    // A client grant is independent of the machine's own pending renewal.
     let token = CloudRelayRuntimeToken {
-        relay_url: profile.relay_url.clone(),
+        relay_url,
         relay_token: issued.token,
         token_expires_at: issued.expires_at,
     };

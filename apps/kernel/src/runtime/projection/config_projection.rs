@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::config::{DaemonConfig, EventGeneratorManagementTarget};
 use crate::error::DaemonError;
 use std::sync::Arc;
@@ -20,25 +21,21 @@ struct PendingRenewal {
     /// (a private relay, a recorded owner removal, a saved token) that the renewal must not undo.
     base_relay_url: Option<String>,
     base_relay_token: Option<String>,
-    base_removal_pending: bool,
+    base_profile: Option<crate::config::PersistedCloudRelayProfile>,
     /// Earlier renewals of this chain whose saves have not landed, oldest first. A save of one
     /// of them moves the baseline forward; it does not end the newer renewal.
-    unsaved_earlier: Vec<String>,
+    unsaved_earlier: Vec<(String, String)>,
 }
 
-/// How a renewal's delayed save stands against the projection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RenewalSave {
-    /// No unsaved renewal is tracked: the save is judged on the app's config alone.
-    Untracked,
-    /// The renewal is still in the unsaved chain; the app and the disk carry this removal mark.
-    Unsaved { base_removal_pending: bool },
-    /// A newer renewal was saved, or a decision (private relay, removal, new enrollment) ended
-    /// the chain: this save must not land.
-    Superseded,
+impl PendingRenewal {
+    fn matches_baseline(&self, config: &DaemonConfig) -> bool {
+        config.relay_url == self.base_relay_url
+            && config.relay_token == self.base_relay_token
+            && config.cloud_relay == self.base_profile
+    }
 }
 
-/// The same Cloud enrollment: a renewal changes only the token's expiry and the removal-pending mark.
+/// Enrollment and route must both match unless a tracked renewal explicitly moves the route.
 pub(crate) fn same_cloud_enrollment(
     left: &crate::config::PersistedCloudRelayProfile,
     right: &crate::config::PersistedCloudRelayProfile,
@@ -164,36 +161,21 @@ impl DaemonConfigProjectionStore {
                 .expect("daemon config renewal lock should not be poisoned");
             // Renewals chained over unsaved ones keep the first baseline: it is what the app and
             // the disk still carry until a save lands.
-            let (base_relay_url, base_relay_token, base_removal_pending, unsaved_earlier) =
-                match pending.take() {
-                    Some(existing) => {
-                        let mut unsaved_earlier = existing.unsaved_earlier;
-                        unsaved_earlier.push(existing.token);
-                        (
-                            existing.base_relay_url,
-                            existing.base_relay_token,
-                            existing.base_removal_pending,
-                            unsaved_earlier,
-                        )
-                    }
-                    None => (
-                        previous.relay_url.clone(),
-                        previous.relay_token.clone(),
-                        previous
-                            .cloud_relay
-                            .as_ref()
-                            .is_some_and(|profile| profile.kernel_removal_pending),
-                        Vec::new(),
-                    ),
-                };
-            *pending = Some(PendingRenewal {
-                token,
-                profile,
-                base_relay_url,
-                base_relay_token,
-                base_removal_pending,
-                unsaved_earlier,
-            });
+            if let Some(chain) = pending.as_mut() {
+                chain.unsaved_earlier.push((
+                    std::mem::replace(&mut chain.token, token),
+                    std::mem::replace(&mut chain.profile, profile).relay_url,
+                ));
+            } else {
+                *pending = Some(PendingRenewal {
+                    token,
+                    profile,
+                    base_relay_url: previous.relay_url.clone(),
+                    base_relay_token: previous.relay_token.clone(),
+                    base_profile: previous.cloud_relay.clone(),
+                    unsaved_earlier: Vec::new(),
+                });
+            }
             config.clone()
         };
         self.notify_observers(&installed);
@@ -222,38 +204,21 @@ impl DaemonConfigProjectionStore {
         self.notify_observers(&updated);
     }
 
-    /// The removal mark the app and the disk still carry while renewals are unsaved: a save is
-    /// accepted against that, not against the projected profile that already shows the renewal.
-    pub(crate) fn unsaved_renewal_removal_baseline(&self) -> Option<bool> {
-        self.renewal
-            .lock()
-            .expect("daemon config renewal lock should not be poisoned")
-            .as_ref()
-            .map(|renewal| renewal.base_removal_pending)
-    }
-
-    /// Asked under the app lock by a renewal's delayed save, before it writes `token`.
-    pub(crate) fn renewal_save(&self, token: &str) -> RenewalSave {
-        match self
+    /// Asked under the app lock. The projected address can change repeatedly while
+    /// the first save waits. Only the exact durable baseline may be overwritten.
+    pub(crate) fn can_save_renewal(&self, token: &str, config: &DaemonConfig) -> bool {
+        let pending = self
             .renewal
             .lock()
-            .expect("daemon config renewal lock should not be poisoned")
-            .as_ref()
-        {
-            None => RenewalSave::Untracked,
-            Some(renewal)
-                if renewal.token == token
-                    || renewal
+            .expect("daemon config renewal lock should not be poisoned");
+        pending.as_ref().is_some_and(|chain| {
+            chain.matches_baseline(config)
+                && (chain.token == token
+                    || chain
                         .unsaved_earlier
                         .iter()
-                        .any(|earlier| earlier == token) =>
-            {
-                RenewalSave::Unsaved {
-                    base_removal_pending: renewal.base_removal_pending,
-                }
-            }
-            Some(_) => RenewalSave::Superseded,
-        }
+                        .any(|(earlier, _)| earlier == token))
+        })
     }
 
     fn notify_observers(&self, config: &DaemonConfig) {
@@ -278,38 +243,25 @@ impl DaemonConfigProjectionStore {
                 .lock()
                 .expect("daemon config renewal lock should not be poisoned");
             if let Some(renewal) = pending.as_mut() {
-                let saved_earlier = config
-                    .relay_token
-                    .as_ref()
-                    .and_then(|token| {
-                        renewal
-                            .unsaved_earlier
-                            .iter()
-                            .position(|earlier| earlier == token)
+                let saved_earlier = renewal.unsaved_earlier.iter().position(|(token, url)| {
+                    if config.relay_token.as_ref() != Some(token)
+                        || config.relay_url.as_ref() != Some(url)
+                    {
+                        return false;
+                    }
+                    let mut expected = renewal.profile.clone();
+                    expected.relay_url = url.clone();
+                    config.cloud_relay.as_ref().is_some_and(|profile| {
+                        same_cloud_enrollment(profile, &expected) && !profile.kernel_removal_pending
                     })
-                    .filter(|_| {
-                        config.relay_url.as_deref() == Some(renewal.profile.relay_url.as_str())
-                            && config.cloud_relay.as_ref().is_some_and(|profile| {
-                                same_cloud_enrollment(profile, &renewal.profile)
-                            })
-                    });
+                });
                 if let Some(position) = saved_earlier {
-                    // An earlier renewal of the chain was saved: that is the new baseline.
                     renewal.base_relay_url = config.relay_url.clone();
                     renewal.base_relay_token = config.relay_token.clone();
-                    renewal.base_removal_pending = config
-                        .cloud_relay
-                        .as_ref()
-                        .is_some_and(|profile| profile.kernel_removal_pending);
+                    renewal.base_profile = config.cloud_relay.clone();
                     renewal.unsaved_earlier.drain(..=position);
                 }
-                let stale_publish = config.relay_url == renewal.base_relay_url
-                    && config.relay_token == renewal.base_relay_token
-                    && config.cloud_relay.as_ref().is_some_and(|profile| {
-                        same_cloud_enrollment(profile, &renewal.profile)
-                            && profile.kernel_removal_pending == renewal.base_removal_pending
-                    });
-                if stale_publish {
+                if renewal.matches_baseline(&config) {
                     config.relay_url = Some(renewal.profile.relay_url.clone());
                     config.relay_token = Some(renewal.token.clone());
                     config.cloud_relay = Some(renewal.profile.clone());
@@ -458,7 +410,7 @@ mod tests {
         projection
             .install_cloud_relay_renewal(&projection.snapshot(), second, "t2".into())
             .unwrap();
-        assert_eq!(projection.unsaved_renewal_removal_baseline(), Some(true));
+        assert!(projection.can_save_renewal("t2", &config));
         let mut unrelated = config.clone();
         unrelated.runtime_mcp_port = 4321;
         projection.update(unrelated);
