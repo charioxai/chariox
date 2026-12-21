@@ -1100,6 +1100,15 @@ impl KernelRuntimeOwnedState {
             .iter()
             .find(|prompt| prompt.id() == prompt_id)
         {
+            // A queued `/goal` starts its goal with its own turn (Row 1465); steered into the
+            // running turn it would never start.
+            if prompt.pending_goal().is_some() {
+                return Err(DaemonError::LocalTransport {
+                    operation: "steer queued prompt",
+                    message: "a queued /goal starts with its own turn; it cannot be steered into the current turn".into(),
+                }
+                .steer_not_submitted(true));
+            }
             if let Some((
                 target_home_prompt_id,
                 worker_provider_run_id,

@@ -948,7 +948,10 @@ async fn goal_objective_survives_registered_room_values() {
         refresh_projection: true,
     };
     runtime.owned.admit_agent_task(&prepared).unwrap();
-    runtime.owned.admit_goal_prompt(&mut prepared, false).unwrap();
+    runtime
+        .owned
+        .admit_goal_prompt(&mut prepared, false)
+        .unwrap();
     let goals: Vec<_> = runtime
         .owned
         .durable_state_store
@@ -959,6 +962,296 @@ async fn goal_objective_survives_registered_room_values() {
         .collect();
     assert_eq!(goals.len(), 1);
     assert_eq!(goals[0].objective, "ship the quarterly report");
+}
+
+/// Row 1465: an agent that runs a turn and the owner's `/goal` submitted through the runtime.
+struct QueuedGoal {
+    _root: crate::test_support::TestWorktree,
+    runtime: KernelRuntimeState,
+    session_id: String,
+    agent_id: String,
+    attachment_id: String,
+    provider_run_id: String,
+    queued: PromptQueueItem,
+}
+
+impl QueuedGoal {
+    async fn new() -> Self {
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let (_root, runtime, session_id, agent_id, attachment_id, _, provider_run_id) =
+            runtime_with_active_prompt_and_config(config, &[]).await;
+        let queued = match runtime
+            .submit_prepared_prompt(goal_submission(&session_id, &attachment_id, &agent_id))
+            .await
+            .unwrap()
+            .outcome
+        {
+            PromptSubmissionOutcome::Queued { prompt } => prompt,
+            outcome => panic!("the busy agent queues the goal: {outcome:?}"),
+        };
+        Self {
+            _root,
+            runtime,
+            session_id,
+            agent_id,
+            attachment_id,
+            provider_run_id,
+            queued,
+        }
+    }
+
+    fn goals(&self) -> Vec<crate::durable_state::agent_lifecycle::AgentTaskExecution> {
+        self.runtime
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(&self.session_id), Some(&self.agent_id))
+            .unwrap()
+            .into_iter()
+            .filter(|task| task.goal.is_some())
+            .collect()
+    }
+
+    fn stripe_kinds(&self) -> Vec<String> {
+        let session = self
+            .runtime
+            .owned
+            .session_snapshot(&self.session_id)
+            .unwrap();
+        let agent = self
+            .runtime
+            .owned
+            .agent_store
+            .get_agent(&self.agent_id)
+            .unwrap();
+        crate::runtime::pane_feed_stripes::stripes(&session, &agent, &[])
+            .into_iter()
+            .map(|stripe| stripe.kind)
+            .collect()
+    }
+}
+
+fn goal_submission(
+    session_id: &str,
+    attachment_id: &str,
+    agent_id: &str,
+) -> crate::app::KernelPreparedPromptSubmission {
+    crate::app::KernelPreparedPromptSubmission {
+        session_id: session_id.into(),
+        prompt: PromptQueueItem::new(
+            "pending-draft:goal",
+            attachment_id,
+            agent_id,
+            "/goal ship it",
+            PromptStatus::Queued,
+        ),
+        force_queue: false,
+        refresh_projection: true,
+    }
+}
+
+/// Row 1465: a `/goal` sent to an idle agent still starts its goal at once.
+#[tokio::test]
+async fn a_goal_sent_to_an_idle_agent_starts_at_once() {
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let (_root, runtime, session_id, agent_id, attachment_id, _, _) =
+        runtime_with_active_prompt_and_config(config, &[]).await;
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    runtime
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, &agent_id)
+        .expect("the fixture turn ends");
+    let outcome = runtime
+        .submit_prepared_prompt(goal_submission(&session_id, &attachment_id, &agent_id))
+        .await
+        .unwrap()
+        .outcome;
+    let PromptSubmissionOutcome::Started { prompt } = outcome else {
+        panic!("the idle agent starts the goal turn: {outcome:?}");
+    };
+    let goals: Vec<_> = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&session_id), Some(&agent_id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|task| task.goal)
+        .collect();
+    assert_eq!(goals.len(), 1, "{goals:?}");
+    assert_eq!(goals[0].objective, "ship it");
+    assert_eq!(goals[0].original_prompt_id, prompt.id());
+}
+
+/// Row 1465: a `/goal` sent while the agent runs a turn waits in the queue as the objective,
+/// carrying its goal; no goal works yet, so the pane shows only the queued prompt.
+#[tokio::test]
+async fn a_goal_sent_to_a_busy_agent_waits_in_the_queue_without_a_working_goal() {
+    let fixture = QueuedGoal::new().await;
+    assert_eq!(fixture.queued.prompt(), "ship it");
+    assert_eq!(
+        fixture.queued.pending_goal(),
+        Some(&crate::session::PendingGoal {
+            objective: "ship it".into(),
+            minutes: 10,
+        })
+    );
+    assert!(fixture.goals().is_empty(), "{:?}", fixture.goals());
+    let session = fixture
+        .runtime
+        .owned
+        .session_store
+        .get_session(&fixture.session_id)
+        .unwrap();
+    let (_, queued) = fixture
+        .runtime
+        .owned
+        .prompt_state_owner
+        .state_parts(&session, &fixture.agent_id);
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].pending_goal().is_some());
+    let kinds = fixture.stripe_kinds();
+    assert!(kinds.iter().any(|kind| kind == "Queued"), "{kinds:?}");
+    assert!(
+        !kinds.iter().any(|kind| kind.starts_with("/goal")),
+        "{kinds:?}"
+    );
+}
+
+/// Row 1465: when its turn starts and binds its run, the queued goal starts, Working, for that
+/// prompt; its clock starts then, not while it waited.
+#[tokio::test]
+async fn a_queued_goal_starts_when_its_turn_binds_its_run() {
+    let fixture = QueuedGoal::new().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let promoted_at = crate::session::unix_epoch_ms();
+    let completion = fixture
+        .runtime
+        .owned
+        .complete_local_prompt_with_queued_advance(
+            &fixture.session_id,
+            &fixture.agent_id,
+            Some(&fixture.provider_run_id),
+            &fixture.queued,
+        )
+        .unwrap()
+        .expect("the busy turn completes");
+    let started = completion
+        .completion
+        .started_next
+        .expect("the queued goal prompt starts");
+    assert_eq!(started.id(), fixture.queued.id());
+    fixture
+        .runtime
+        .owned
+        .mark_active_prompt_delivery(
+            &fixture.session_id,
+            &fixture.agent_id,
+            started.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(fixture.provider_run_id.clone()),
+            None,
+        )
+        .unwrap();
+    fixture
+        .runtime
+        .owned
+        .bind_agent_task_run(
+            &fixture.session_id,
+            &fixture.agent_id,
+            started.id(),
+            &fixture.provider_run_id,
+        )
+        .unwrap();
+    let goals = fixture.goals();
+    assert_eq!(goals.len(), 1, "{goals:?}");
+    let goal = goals[0].goal.as_ref().unwrap();
+    assert_eq!(
+        goals[0].state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Working
+    );
+    assert_eq!(goal.objective, "ship it");
+    assert_eq!(goal.original_prompt_id, fixture.queued.id());
+    assert!(goal.created_at_ms >= promoted_at, "{goal:?}");
+    let kinds = fixture.stripe_kinds();
+    assert!(
+        kinds.iter().any(|kind| kind == "/goal · WORKING"),
+        "{kinds:?}"
+    );
+    assert!(!kinds.iter().any(|kind| kind == "Queued"), "{kinds:?}");
+}
+
+/// Row 1465: a second `/goal` while one waits in the queue is refused, and so is steering the
+/// queued goal into the running turn (it would never start).
+#[tokio::test]
+async fn a_second_goal_while_one_is_queued_is_refused() {
+    let fixture = QueuedGoal::new().await;
+    let mut second = goal_submission(
+        &fixture.session_id,
+        &fixture.attachment_id,
+        &fixture.agent_id,
+    );
+    second.prompt = second.prompt.with_prompt_text("/goal another objective");
+    let error = fixture
+        .runtime
+        .submit_prepared_prompt(second)
+        .await
+        .err()
+        .expect("a second goal is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("already has a goal waiting in its queue"),
+        "{error}"
+    );
+    let steer = fixture.runtime.owned.prepare_local_queued_prompt_steer(
+        &fixture.session_id,
+        &fixture.agent_id,
+        &fixture.attachment_id,
+        fixture.queued.id(),
+    );
+    assert!(
+        steer
+            .err()
+            .is_some_and(|error| error.to_string().contains("starts with its own turn")),
+        "a queued goal is not steered"
+    );
+    assert!(fixture.goals().is_empty());
+}
+
+/// Row 1465: the queued goal survives a kernel restart with its prompt.
+#[test]
+fn a_queued_goal_round_trips_through_durable_prompt_state() {
+    let mut prompt = PromptQueueItem::new(
+        "goal-prompt",
+        "attachment",
+        "agent",
+        "ship it",
+        PromptStatus::Queued,
+    );
+    let goal = crate::session::PendingGoal {
+        objective: "ship it".into(),
+        minutes: 7,
+    };
+    prompt.set_pending_goal(goal.clone());
+    let private = crate::session::DurablePromptPrivateState::from_prompt("room", &prompt)
+        .expect("the pending goal is private state");
+    let stored: crate::session::DurablePromptPrivateState =
+        serde_json::from_value(serde_json::to_value(&private).unwrap()).unwrap();
+    let mut restored = PromptQueueItem::new(
+        "goal-prompt",
+        "attachment",
+        "agent",
+        "ship it",
+        PromptStatus::Queued,
+    );
+    restored.restore_durable_private_state(&stored);
+    assert_eq!(restored.pending_goal(), Some(&goal));
 }
 
 /// MP-08 / MP-09 / MP-10 / MP-11: a prompt admitted before the agent's deadline whose handoff

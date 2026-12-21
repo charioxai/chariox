@@ -97,35 +97,33 @@ impl KernelRuntimeOwnedState {
                 "only the room owner can start a goal on an ordinary room agent",
             ));
         }
-        if self
+        let tasks = self
             .durable_state_store
-            .agent_tasks(Some(session.id()), Some(agent.id()))?
-            .iter()
-            .any(|t| {
-                t.goal.is_some()
-                    && t.task_id != prepared.prompt.id()
-                    && !matches!(
-                        t.state,
-                        ledger::ExecutionState::Done | ledger::ExecutionState::Cancelled
-                    )
-            })
-        {
+            .agent_tasks(Some(session.id()), Some(agent.id()))?;
+        if tasks.iter().any(|t| {
+            t.goal.is_some()
+                && t.task_id != prepared.prompt.id()
+                && !matches!(
+                    t.state,
+                    ledger::ExecutionState::Done | ledger::ExecutionState::Cancelled
+                )
+        }) {
             return Err(ledger::error(
                 "this agent already has an unfinished goal; resume, edit or cancel it",
             ));
         }
-        let queued_goal = self
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, agent.id())
+        let (active, queued) = self.prompt_state_owner.state_parts(&session, agent.id());
+        let queued_goal = active
             .into_iter()
-            .chain(
-                session
-                    .queued_prompts_for_agent(agent.id())
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            )
-            .any(|p| p.id() != prepared.prompt.id() && p.pending_goal().is_some());
+            .chain(queued)
+            // A turn whose goal already started keeps the field; only a goal still waiting counts.
+            .any(|p| {
+                p.id() != prepared.prompt.id()
+                    && p.pending_goal().is_some()
+                    && !tasks
+                        .iter()
+                        .any(|t| t.task_id == p.id() && t.goal.is_some())
+            });
         if queued_goal {
             return Err(ledger::error(
                 "this agent already has a goal waiting in its queue; remove it from the queue first",
@@ -169,8 +167,9 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
-    /// Whether a `/goal` prompt for a local agent waits behind other work: the agent runs or
-    /// queues a turn, or the prompt itself queues (forced, provider launch or Vault unlock).
+    /// Whether a `/goal` prompt for a local agent waits behind other work: the queue owner would
+    /// queue it (the agent runs or queues a turn, or it is forced), or it waits for a provider
+    /// launch or a Vault unlock.
     /// A remote agent's goal starts at admission as before; its worker owns the queue.
     pub(super) fn goal_prompt_waits_in_queue(
         &self,
@@ -189,17 +188,15 @@ impl KernelRuntimeOwnedState {
         {
             return Ok(false);
         }
-        if prepared.force_queue || queued_for_launch {
+        if queued_for_launch {
             return Ok(true);
         }
         let session = self.session_store.get_session(&prepared.session_id)?;
-        Ok(self
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, agent_id)
-            .is_some()
-            || session
-                .queued_prompts_for_agent(agent_id)
-                .is_some_and(|queue| !queue.is_empty()))
+        Ok(self.prompt_state_owner.admission_would_queue(
+            &session,
+            &prepared.prompt,
+            prepared.force_queue,
+        ))
     }
 
     /// Starts the goal a queued `/goal` prompt carries once its turn binds its provider run.
@@ -209,7 +206,10 @@ impl KernelRuntimeOwnedState {
             .session_store
             .get_session(room)
             .ok()
-            .and_then(|session| self.prompt_state_owner.active_prompt_for_agent(&session, agent))
+            .and_then(|session| {
+                self.prompt_state_owner
+                    .active_prompt_for_agent(&session, agent)
+            })
             .filter(|active| active.id() == prompt)
             .and_then(|active| active.pending_goal().cloned());
         let Some(goal) = pending else {
