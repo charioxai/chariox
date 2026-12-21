@@ -19,34 +19,41 @@ export type GitWorktreePlacementInput = {
   from_ref?: string | null
 }
 
+function isOptionValue(value: string | undefined): value is string {
+  return typeof value === "string" && value.trim().length > 0 && !value.startsWith("--") && !value.includes("\0")
+}
+
 export function parsePlacementOptions(args: string[], allowMachine: boolean): { options: PlacementOptions; error?: string } {
   const options: PlacementOptions = { positional: [] }
+  if (!Array.isArray(args)) {
+    return { options }
+  }
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]
     const next = args[index + 1]
-    if ((arg === "--dir" || arg === "--directory") && next) {
+    if ((arg === "--dir" || arg === "--directory") && isOptionValue(next)) {
       options.directory = next
       index += 1
-    } else if (arg === "--worktree" && next) {
+    } else if (arg === "--worktree" && isOptionValue(next)) {
       options.gitWorktree = next
       index += 1
-    } else if (arg === "--branch" && next) {
+    } else if (arg === "--branch" && isOptionValue(next)) {
       options.branch = next
       index += 1
-    } else if (arg === "--from" && next) {
+    } else if (arg === "--from" && isOptionValue(next)) {
       options.fromRef = next
       index += 1
-    } else if ((arg === "--machine" || arg === "--kernel") && next && allowMachine) {
+    } else if ((arg === "--machine" || arg === "--kernel") && isOptionValue(next) && allowMachine) {
       if (arg === "--machine") {
         options.machineRef = next
       } else {
         options.kernelRef = next
       }
       index += 1
-    } else if (arg === "--slice" && next && allowMachine) {
+    } else if (arg === "--slice" && isOptionValue(next) && allowMachine) {
       options.sliceRef = next
       index += 1
-    } else if (arg === "--slice-display" && next && allowMachine) {
+    } else if (arg === "--slice-display" && isOptionValue(next) && allowMachine) {
       if (next !== "headless" && next !== "headed") {
         return { options, error: "--slice-display must be headless or headed" }
       }
@@ -119,8 +126,10 @@ function normalizePath(path: string): string {
       continue
     }
     if (part === "..") {
-      if (parts.length > 0) {
+      if (parts.length > 0 && parts.at(-1) !== "..") {
         parts.pop()
+      } else if (!absolute) {
+        parts.push("..")
       }
       continue
     }
