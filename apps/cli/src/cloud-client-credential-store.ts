@@ -31,11 +31,24 @@ export class CloudClientCredentialStore {
     try {
       const stat = await handle.stat()
       if (!stat.isFile() || stat.nlink !== 1 || stat.size > 64*1024 || (stat.mode & 0o777) !== 0o600 || (process.getuid && stat.uid !== process.getuid())) throw new CloudClientAuthError("unsafe_credential_file")
-      let value: CloudClientCredential
-      try { value = JSON.parse(await handle.readFile("utf8")) as CloudClientCredential } catch { throw new CloudClientAuthError("invalid_credential_file") }
-      if (!value.profile?.accountId || !value.profile.apiUrl || !value.clientId || !/^[0-9a-f]{64}$/.test(value.publicKeyThumbprint) || !value.refreshCredential || !value.accessToken || !Number.isFinite(value.expiresAtMs)) throw new CloudClientAuthError("invalid_credential_file")
+      let parsed: unknown
+      try { parsed = JSON.parse(await handle.readFile("utf8")) } catch { throw new CloudClientAuthError("invalid_credential_file") }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new CloudClientAuthError("invalid_credential_file")
+      const value = parsed as CloudClientCredential
+      const profile = value.profile as unknown
+      if (
+        !profile || typeof profile !== "object" || Array.isArray(profile)
+        || typeof value.profile.accountId !== "string" || !value.profile.accountId
+        || typeof value.profile.apiUrl !== "string" || !value.profile.apiUrl
+        || typeof value.clientId !== "string" || !value.clientId
+        || typeof value.publicKeyThumbprint !== "string" || !/^[0-9a-f]{64}$/.test(value.publicKeyThumbprint)
+        || typeof value.refreshCredential !== "string" || !value.refreshCredential
+        || typeof value.accessToken !== "string" || !value.accessToken
+        || typeof value.expiresAtMs !== "number" || !Number.isFinite(value.expiresAtMs)
+        || (value.pendingRotationId !== undefined && (typeof value.pendingRotationId !== "string" || !value.pendingRotationId))
+      ) throw new CloudClientAuthError("invalid_credential_file")
       if (!validCloudClientSessionScopes(value.collaborationScopes)) throw new CloudClientAuthError("invalid_credential_file")
-      if (value.loginId !== undefined && !/^[0-9a-f]{32}$/.test(value.loginId)) throw new CloudClientAuthError("invalid_credential_file")
+      if (value.loginId !== undefined && (typeof value.loginId !== "string" || !/^[0-9a-f]{32}$/.test(value.loginId))) throw new CloudClientAuthError("invalid_credential_file")
       return value
     } finally { await handle.close() }
   }
@@ -88,8 +101,10 @@ export class CloudClientCredentialStore {
           if (error instanceof CloudClientAuthError && endsCloudLogin(error.code)) await rm(this.filePath, { force: true })
           throw error
         }
-        const expiresAtMs = Date.parse(next.cloudSessionExpiresAt)
-        if (typeof next.refreshCredential !== "string" || !next.refreshCredential || typeof next.cloudSessionToken !== "string" || !next.cloudSessionToken || !Number.isFinite(expiresAtMs)) throw new CloudClientAuthError("invalid_refresh_response")
+        const expiresAtMs = next && typeof next === "object" && !Array.isArray(next) && typeof next.cloudSessionExpiresAt === "string"
+          ? Date.parse(next.cloudSessionExpiresAt)
+          : Number.NaN
+        if (!next || typeof next !== "object" || Array.isArray(next) || typeof next.refreshCredential !== "string" || !next.refreshCredential || typeof next.cloudSessionToken !== "string" || !next.cloudSessionToken || !Number.isFinite(expiresAtMs)) throw new CloudClientAuthError("invalid_refresh_response")
         value = { ...value, refreshCredential: next.refreshCredential, accessToken: next.cloudSessionToken, expiresAtMs }
         delete value.pendingRotationId
         await this.write(value)

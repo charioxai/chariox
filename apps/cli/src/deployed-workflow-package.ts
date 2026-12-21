@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
-import { readFile, readdir, stat } from "node:fs/promises"
+import { constants as fsConstants } from "node:fs"
+import { open, readdir } from "node:fs/promises"
 import { basename, join, relative, resolve, sep } from "node:path"
 import { gzipSync } from "node:zlib"
 
@@ -75,7 +76,8 @@ export async function preparePublicationReleasePackage(
 
 async function packageFiles(root: string): Promise<PackageFile[]> {
   const files: PackageFile[] = []
-  await collectPackageFiles(resolve(root), resolve(root), files)
+  const budget = { bytes: 0 }
+  await collectPackageFiles(resolve(root), resolve(root), files, budget)
   if (files.length === 0) throw new Error("publication package does not contain files")
   if (!files.some((file) => file.path === "deployment-contract.json")) {
     throw new Error("publication package is missing deployment-contract.json")
@@ -83,34 +85,54 @@ async function packageFiles(root: string): Promise<PackageFile[]> {
   return files
 }
 
-async function collectPackageFiles(root: string, directory: string, files: PackageFile[]): Promise<void> {
+async function collectPackageFiles(
+  root: string,
+  directory: string,
+  files: PackageFile[],
+  budget: { bytes: number },
+): Promise<void> {
   const entries = await readdir(directory, { withFileTypes: true })
   for (const entry of entries) {
     const absolutePath = join(directory, entry.name)
     if (entry.isDirectory()) {
-      await collectPackageFiles(root, absolutePath, files)
+      await collectPackageFiles(root, absolutePath, files, budget)
       continue
     }
+    const relPath = packagePath(root, absolutePath)
     if (!entry.isFile()) {
-      throw new Error(`publication package entry ${packagePath(root, absolutePath)} must be a regular file`)
+      throw new Error(`publication package entry ${relPath} must be a regular file`)
     }
     if (files.length >= maxFileCount) {
       throw new Error(`publication package contains more than ${maxFileCount} files`)
     }
-    const fileStat = await stat(absolutePath)
-    if (fileStat.size > maxFileBytes) {
-      throw new Error(`publication package file ${packagePath(root, absolutePath)} exceeds ${maxFileBytes} bytes`)
+    const handle = await open(absolutePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
+    try {
+      const fileStat = await handle.stat()
+      if (!fileStat.isFile()) {
+        throw new Error(`publication package entry ${relPath} must be a regular file`)
+      }
+      if (fileStat.size > maxFileBytes) {
+        throw new Error(`publication package file ${relPath} exceeds ${maxFileBytes} bytes`)
+      }
+      if (budget.bytes + fileStat.size > maxUncompressedBytes) {
+        throw new Error(`publication package exceeds ${maxUncompressedBytes} uncompressed bytes`)
+      }
+      const content = await handle.readFile()
+      if (content.byteLength > maxFileBytes) {
+        throw new Error(`publication package file ${relPath} exceeds ${maxFileBytes} bytes`)
+      }
+      budget.bytes += content.byteLength
+      if (budget.bytes > maxUncompressedBytes) {
+        throw new Error(`publication package exceeds ${maxUncompressedBytes} uncompressed bytes`)
+      }
+      files.push({
+        path: relPath,
+        content,
+        executable: (fileStat.mode & 0o111) !== 0,
+      })
+    } finally {
+      await handle.close()
     }
-    const content = await readFile(absolutePath)
-    files.push({
-      path: packagePath(root, absolutePath),
-      content,
-      executable: (fileStat.mode & 0o111) !== 0,
-    })
-  }
-  const totalBytes = files.reduce((sum, file) => sum + file.content.byteLength, 0)
-  if (totalBytes > maxUncompressedBytes) {
-    throw new Error(`publication package exceeds ${maxUncompressedBytes} uncompressed bytes`)
   }
 }
 
@@ -163,7 +185,7 @@ function sha256(value: Uint8Array): string {
 }
 
 function safeFilename(value: string): string {
-  const normalized = basename(value).trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")
+  const normalized = basename(value).trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+|[.-]+$/g, "")
   return normalized || "publication-package"
 }
 

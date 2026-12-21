@@ -227,6 +227,14 @@ function validateThemeColors(colors: Record<ThemeTokenKey, string>): ThemeTokenC
   return colors
 }
 
+function isSafeThemeId(id: string): boolean {
+  return /^[A-Za-z0-9._-]+$/.test(id)
+    && /[A-Za-z0-9]/.test(id)
+    && id !== "."
+    && id !== ".."
+    && !id.includes("..")
+}
+
 function parseThemeId(value: unknown, filePath = "<theme>") {
   if (typeof value !== "string") {
     const fromPath = themeIdFromPath(filePath)
@@ -236,15 +244,15 @@ function parseThemeId(value: unknown, filePath = "<theme>") {
     throw new Error("theme id must be a string")
   }
   const id = value.trim()
-  if (!/^[A-Za-z0-9._-]+$/.test(id)) {
-    throw new Error("theme id may only contain letters, numbers, dots, underscores, and dashes")
+  if (!isSafeThemeId(id)) {
+    throw new Error("theme id may only contain letters, numbers, dots, underscores, and dashes, and cannot be dot-only or contain '..'")
   }
   return id
 }
 
 function themeIdFromPath(filePath: string) {
   const basename = path.basename(filePath, ".json")
-  return basename && basename !== "<theme>" && /^[A-Za-z0-9._-]+$/.test(basename)
+  return basename && basename !== "<theme>" && isSafeThemeId(basename)
     ? basename
     : null
 }
@@ -257,6 +265,8 @@ function titleFromThemeId(id: string) {
     .join(" ") || id
 }
 
+const MAX_COLOR_REF_DEPTH = 32
+
 function resolveOpenCodeTuiColor(
   value: unknown,
   source: {
@@ -265,7 +275,11 @@ function resolveOpenCodeTuiColor(
   },
   field: string,
   seen = new Set<string>(),
+  depth = 0,
 ): string | null {
+  if (depth >= MAX_COLOR_REF_DEPTH) {
+    throw new Error(`${field} exceeds maximum color reference depth`)
+  }
   if (value == null) {
     return null
   }
@@ -284,20 +298,20 @@ function resolveOpenCodeTuiColor(
       throw new Error(`${field} contains a circular color reference '${value}'`)
     }
     seen.add(value)
-    if (source.defs[value] != null) {
-      return resolveOpenCodeTuiColor(source.defs[value], source, `${field}.${value}`, seen)
+    if (Object.hasOwn(source.defs, value) && source.defs[value] != null) {
+      return resolveOpenCodeTuiColor(source.defs[value], source, `${field}.${value}`, seen, depth + 1)
     }
-    if (source.theme[value] != null) {
-      return resolveOpenCodeTuiColor(source.theme[value], source, `${field}.${value}`, seen)
+    if (Object.hasOwn(source.theme, value) && source.theme[value] != null) {
+      return resolveOpenCodeTuiColor(source.theme[value], source, `${field}.${value}`, seen, depth + 1)
     }
     throw new Error(`${field} references unknown color '${value}'`)
   }
   if (isRecord(value)) {
     if (value.dark != null) {
-      return resolveOpenCodeTuiColor(value.dark, source, `${field}.dark`, seen)
+      return resolveOpenCodeTuiColor(value.dark, source, `${field}.dark`, seen, depth + 1)
     }
     if (value.light != null) {
-      return resolveOpenCodeTuiColor(value.light, source, `${field}.light`, seen)
+      return resolveOpenCodeTuiColor(value.light, source, `${field}.light`, seen, depth + 1)
     }
   }
   throw new Error(`${field} must resolve to a #rrggbb color`)
