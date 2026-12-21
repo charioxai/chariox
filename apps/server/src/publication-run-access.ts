@@ -21,15 +21,16 @@ export async function resolvePublicationRunScope(
   const workflow = (response.WorkflowResolved as { workflow?: {
     id: string; endpoints?: Array<{ id: string; alias?: string | null }>
   } } | undefined)?.workflow
-  if (!workflow?.id) throw new Error("publication workflow reference could not be resolved")
+  if (typeof workflow?.id !== "string" || !workflow.id) throw new Error("publication workflow reference could not be resolved")
   const ref = publication.endpoint_ref.trim().toLowerCase()
-  const endpoints = workflow.endpoints ?? []
+  if (!ref) throw new Error("publication endpoint reference could not be resolved")
+  const endpoints = (workflow.endpoints ?? []).filter((endpoint) => typeof endpoint?.id === "string" && endpoint.id.length > 0)
   // Same precedence as the kernel: exact ID, exact alias, unique ID prefix,
   // unique alias prefix. Ambiguous or absent references fail closed.
-  const idMatches = endpoints.filter((endpoint) => endpoint.id.startsWith(ref))
-  const aliasMatches = endpoints.filter((endpoint) => endpoint.alias?.startsWith(ref))
-  const endpoint = endpoints.find((endpoint) => endpoint.id === ref)
-    ?? endpoints.find((endpoint) => endpoint.alias === ref)
+  const idMatches = endpoints.filter((endpoint) => endpoint.id.toLowerCase().startsWith(ref))
+  const aliasMatches = endpoints.filter((endpoint) => typeof endpoint.alias === "string" && endpoint.alias.toLowerCase().startsWith(ref))
+  const endpoint = endpoints.find((endpoint) => endpoint.id.toLowerCase() === ref)
+    ?? endpoints.find((endpoint) => typeof endpoint.alias === "string" && endpoint.alias.toLowerCase() === ref)
     ?? (idMatches.length === 1 ? idMatches[0] : undefined)
     ?? (aliasMatches.length === 1 ? aliasMatches[0] : undefined)
   if (!endpoint) throw new Error("publication endpoint reference could not be resolved")

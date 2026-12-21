@@ -245,7 +245,9 @@ function latestWorkflowRunOutput(run: WorkflowRun | null) {
       artifacts: finalOutput.artifacts,
     }
   }
-  const partial = [...(run.intermediate_outputs ?? [])].sort((left, right) => (right.timestamp_ms ?? 0) - (left.timestamp_ms ?? 0))[0]
+  const partial = [...(run.intermediate_outputs ?? [])].sort(
+    (left, right) => finiteTimestamp(right.timestamp_ms) - finiteTimestamp(left.timestamp_ms),
+  )[0]
   if (!partial) return null
   return {
     kind: "partial",
@@ -256,5 +258,9 @@ function latestWorkflowRunOutput(run: WorkflowRun | null) {
 }
 
 function runSortKey(run: WorkflowRun) {
-  return run.created_at_ms ?? 0
+  return finiteTimestamp(run.created_at_ms)
+}
+
+function finiteTimestamp(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0
 }
