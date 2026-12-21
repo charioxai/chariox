@@ -86,6 +86,7 @@ const PHONE_CARD_BATCH_DELAY_MS = 340
 const PHONE_CARD_BATCH_INTERVAL_MS = 24
 const PHONE_CARD_BATCH_STEP = 5
 const PHONE_HIDDEN_TRIM_DELAY_MS = 220
+export const PHONE_SEEN_DEFER_MS = 320
 
 interface NotificationCenterCardActions {
   readonly change: ReturnType<typeof useInboxCardState>["change"]
@@ -458,6 +459,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   }, [effectiveRenderLimit, needsYou, appCards, information, reconnecting])
 
   // Opening the Notification Center records `seen_at_ms` once on visible unseen non-App notices (starting 24h retention without dismissing).
+  // On phone, defer past the slide-in transition so optimistic + reply Inbox updates never stall the opening animation (Row 1394).
   const markedSeenRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     if (!active || tab !== "inbox") return
@@ -469,9 +471,19 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
       && entry.card.notice.seenAtMs === null
       && !markedSeenRef.current.has(entry.key))
     if (unseen.length === 0) return
-    for (const entry of unseen) markedSeenRef.current.add(entry.key)
-    void change.run(unseen, { seen: true })
-  }, [active, tab, filtered, change])
+    const markSeen = () => {
+      const pending = unseen.filter(entry => !markedSeenRef.current.has(entry.key))
+      if (pending.length === 0) return
+      for (const entry of pending) markedSeenRef.current.add(entry.key)
+      void change.run(pending, { seen: true })
+    }
+    if (!phone) {
+      markSeen()
+      return
+    }
+    const timer = setTimeout(markSeen, PHONE_SEEN_DEFER_MS)
+    return () => clearTimeout(timer)
+  }, [active, tab, filtered, change, phone])
 
   // A critical approval answers with the kernel's passkey prompt, so the center follows the prompts of every kernel that waits for the person.
   const passkeys = usePasskeyHub()

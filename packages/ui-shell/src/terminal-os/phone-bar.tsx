@@ -4,7 +4,7 @@ import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { lazy, memo, Suspense, useCallback, useEffect, Fragment, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
-import { activeTabForFrame, tabsForFrame, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
+import { activeTabForFrame, tabsForFrame, visibleDeskWindows, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 import { PhoneRoomMenu, type RoomMenuVisit } from "./phone-room-menu.js"
 import { PhoneWindowSwitcher } from "./phone-window-switcher.js"
 import { usePhoneNavigation } from "./use-phone-navigation.js"
@@ -188,14 +188,20 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   </>
 })
 
-/** Subscribes to `roomsStore` only while the phone window switcher is prewarming or open so PhoneBar ignores background room churn. */
-function PhoneSwitcherWithRooms({ rooms, roomsStore, ...props }: Omit<Parameters<typeof PhoneWindowSwitcher>[0], "status"> & { readonly rooms?: RoomsState; readonly roomsStore?: Store<RoomsState> }) {
+const noRoomTabStatus = (_tab: WindowTab): string | undefined => undefined
+
+/** Subscribes to `roomsStore` only when the desk shows a Room tab while the phone window switcher is prewarming or open. */
+export function PhoneSwitcherWithRooms({ rooms, roomsStore, ...props }: Omit<Parameters<typeof PhoneWindowSwitcher>[0], "status"> & { readonly rooms?: RoomsState; readonly roomsStore?: Store<RoomsState> }) {
+  const hasRoomTab = visibleDeskWindows(props.desk).some(win => activeTabForFrame(win).kind === "room")
   const liveRooms = useSyncExternalStore(
-    roomsStore ? roomsStore.subscribe : noopSubscribe,
-    () => (roomsStore ? roomsStore.get() : rooms ?? emptyRoomsState),
+    hasRoomTab && roomsStore ? roomsStore.subscribe : noopSubscribe,
+    () => (hasRoomTab ? (roomsStore ? roomsStore.get() : rooms ?? emptyRoomsState) : emptyRoomsState),
   )
-  const status = (tab: WindowTab) => tab.kind === "room" ? liveRooms[String(tab.kernel)]?.rooms.find(room => room.id === tab.roomId)?.status : undefined
-  return <PhoneWindowSwitcher {...props} status={status} />
+  const status = useCallback(
+    (tab: WindowTab) => (hasRoomTab && tab.kind === "room" ? liveRooms[String(tab.kernel)]?.rooms.find(room => room.id === tab.roomId)?.status : undefined),
+    [hasRoomTab, liveRooms],
+  )
+  return <PhoneWindowSwitcher {...props} status={hasRoomTab ? status : noRoomTabStatus} />
 }
 
 export default PhoneBar

@@ -11494,3 +11494,77 @@ test("1394 Wave 117: NotificationCenter isolates Subscriptions/Sources live outl
   const ncWindowBody = ncSource.slice(ncSource.indexOf("export const NotificationCenterWindow"))
   assert.doesNotMatch(ncWindowBody, /usePersonSubscriptions\(/)
 })
+
+test("1394 Wave 118: NotificationCenter defers seen_at_ms past phone slide-in and PhoneSwitcherWithRooms skips roomsStore when no Room tab is open", async () => {
+  const { PhoneSwitcherWithRooms } = await import("./phone-bar.js")
+  const { PHONE_SEEN_DEFER_MS } = await import("./notification-center/notification-center-window.js")
+  const { readFileSync } = await import("node:fs")
+
+  assert.ok(PHONE_SEEN_DEFER_MS >= 250)
+  const ncSource = readFileSync(new URL("../../src/terminal-os/notification-center/notification-center-window.tsx", import.meta.url), "utf8")
+  assert.match(ncSource, /const timer = setTimeout\(markSeen, PHONE_SEEN_DEFER_MS\)/)
+  assert.match(ncSource, /if \(!phone\) \{\s*markSeen\(\)\s*return\s*\}/)
+
+  // PhoneSwitcherWithRooms must NOT subscribe to roomsStore when the desk only has non-Room windows.
+  let subscribes = 0
+  const emptyRooms = {}
+  const roomsStore = {
+    get: () => emptyRooms,
+    subscribe: () => { subscribes += 1; return () => {} },
+  } as unknown as Parameters<typeof PhoneSwitcherWithRooms>[0]["roomsStore"]
+  const nonRoomDesk = {
+    id: "d1",
+    focusedWindowId: "w1",
+    windows: [{ id: "w1", activeTabId: "t1", tabs: [{ id: "t1", kind: "feature", feature: { id: "settings" }, title: "Settings" }] }],
+  } as unknown as Parameters<typeof PhoneSwitcherWithRooms>[0]["desk"]
+  const roomDesk = {
+    id: "d1",
+    focusedWindowId: "w1",
+    windows: [{ id: "w1", activeTabId: "t1", tabs: [{ id: "t1", kind: "room", kernel: "k1", roomId: "r1", title: "Room" }] }],
+  } as unknown as Parameters<typeof PhoneSwitcherWithRooms>[0]["desk"]
+  const totals = { idle: 0, working: 0, waiting: 0, unread: 0 } as unknown as Parameters<typeof PhoneSwitcherWithRooms>[0]["totals"]
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => {
+      root.render(
+        <PhoneSwitcherWithRooms
+          prewarm
+          desk={nonRoomDesk}
+          name="Desk 1"
+          dismiss={() => {}}
+          onDesk={() => {}}
+          onChoose={() => {}}
+          closeWindow={() => {}}
+          start={() => {}}
+          totals={totals}
+          roomsStore={roomsStore}
+        />,
+      )
+    })
+    assert.strictEqual(subscribes, 0, "non-Room desk switcher must not subscribe to roomsStore")
+
+    await act(async () => {
+      root.render(
+        <PhoneSwitcherWithRooms
+          prewarm
+          desk={roomDesk}
+          name="Desk 1"
+          dismiss={() => {}}
+          onDesk={() => {}}
+          onChoose={() => {}}
+          closeWindow={() => {}}
+          start={() => {}}
+          totals={totals}
+          roomsStore={roomsStore}
+        />,
+      )
+    })
+    assert.strictEqual(subscribes, 1, "Room desk switcher must subscribe to roomsStore")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})
