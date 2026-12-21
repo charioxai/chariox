@@ -403,7 +403,7 @@ pub enum LocalDaemonResponse {
         #[serde(default)]
         app_rules: Vec<AppNotificationRuleEntry>,
     },
-    /// Local 1041 (row 1247): this kernel's answer to `ListInboxCards`. `machine` is what the
+    /// Local 1049 (row 1247): this kernel's answer to `ListInboxCards`. `machine` is what the
     /// owner calls this kernel; the entries keep the Inbox order (high priority, then newest).
     InboxCards {
         kernel_id: String,

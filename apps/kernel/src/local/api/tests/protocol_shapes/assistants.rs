@@ -6,7 +6,7 @@ fn assistants_protocol_shapes_and_hash() {
     let bytes = include_bytes!("assistants-1041.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "e26725658a8d2df1a4148dd3a42e6a058201a36aa21d301d0466f2071a09d192"
+        "a81f72df2eed0bbcfb786377cdfc93860ee8c495855cb444d2cbe5bb150f6254"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

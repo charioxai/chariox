@@ -902,4 +902,7 @@ pub use workspace::*;
 /// Local 1041 (row 1399): `PowerState.not_charging_reason` (`NotChargingReason`) explaining why a plugged-in battery is not charging.
 /// Local 1042 (row 1439): machine-local owner UI continuity state (`ReadLocalUiState` -> `LocalUiStateSnapshot`,
 /// `SaveLocalUiState` -> `LocalUiStateSaved`) carrying Desk order/selection and unsent composer drafts across origins.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1042;
+/// Local 1049 (row 1247): `ListInboxCards` -> `InboxCards`, the Inbox as the Notification Center lists it
+/// (snoozed cards hidden, each card's section, group, rank and actions), filtered by origin, App, section, unread
+/// or card, so an agent or `chariox inbox` acting for the person reads and acts on the same center.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1049;

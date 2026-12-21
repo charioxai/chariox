@@ -271,7 +271,7 @@ pub struct SetInboxMuteRequest {
     pub muted: bool,
 }
 
-/// Local 1041 (row 1247): the cards of this kernel's Inbox as the Notification Center lists
+/// Local 1049 (row 1247): the cards of this kernel's Inbox as the Notification Center lists
 /// them, for an agent or the CLI acting for the person: snoozed cards hidden, each card with its
 /// section, its group, its rank and the actions it takes. Every owned machine answers it through
 /// the gateway (`kernel: "all"`); the caller merges the answers by `rank` and sends an action's

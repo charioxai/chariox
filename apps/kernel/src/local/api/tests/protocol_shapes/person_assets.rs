@@ -12,7 +12,7 @@ fn person_assets_1031_snapshot_and_hash() {
     let bytes = include_bytes!("person-assets-1031.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "d9171eb35f9cd1a9df6a98e81510ce0b391a52107c7eac2a408c8c06977a450f"
+        "5ebb28d97795aef102324da37694cfa8bd3c06db83f573b9cdb9007537326230"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);
