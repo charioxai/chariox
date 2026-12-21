@@ -91,14 +91,21 @@ export class AppPublisherEnrollment {
         if (retry === 2) throw new Error(`Connection interrupted; publisher review ${id} is not confirmed. Check /app publisher status ${id}.`)
         await delay(200); continue
       }
-      const failure = reply.AppRequestFailed as { code?: unknown } | undefined
-      if (failure) {
+      const failure = reply && typeof reply === "object" && Object.prototype.hasOwnProperty.call(reply, "AppRequestFailed")
+        ? reply.AppRequestFailed as { code?: unknown } | undefined
+        : undefined
+      if (failure && typeof failure === "object") {
         if (failure.code === "busy" && retry < 2) { await delay(200); continue }
         const messages: Record<string, string> = { unauthorized: "This connection cannot review publishers", not_found: "Publisher review is not yet found; no cancellation or enrollment is confirmed",
           conflict: "The publisher review changed; inspect its status", limit_exceeded: "The kernel's publisher review limit has been reached", storage_unavailable: "Publisher storage is unavailable", invalid_request: "The kernel rejected the public publisher material", reserved_publisher: "local_dev is the kernel's own publisher for Apps pushed from a developer Room; it cannot be enrolled" }
-        throw new Error(`${messages[String(failure.code)] ?? "Publisher request failed"}. Review ${id}.`)
+        const code = typeof failure.code === "string" ? failure.code : ""
+        const text = Object.prototype.hasOwnProperty.call(messages, code) ? messages[code]! : "Publisher request failed"
+        throw new Error(`${text}. Review ${id}.`)
       }
-      const value = (reply.AppPublisherEnrollmentStatus as { operation?: AppPublisherEnrollmentSummary } | undefined)?.operation
+      const statusEnvelope = reply && typeof reply === "object" && Object.prototype.hasOwnProperty.call(reply, "AppPublisherEnrollmentStatus")
+        ? reply.AppPublisherEnrollmentStatus as { operation?: AppPublisherEnrollmentSummary } | undefined
+        : undefined
+      const value = statusEnvelope?.operation
       if (!value || value.request_id !== id || !["pending", ...finalPhases].includes(value.phase)) throw new Error("Kernel returned an invalid publisher review receipt")
       if (this.attempt?.requestId === id) this.attempt.terminal = finalPhases.includes(value.phase)
       return value

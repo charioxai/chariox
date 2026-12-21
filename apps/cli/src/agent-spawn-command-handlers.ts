@@ -147,9 +147,10 @@ export async function handleAgentSpawnCommand(
       const payload = await deps.spawnAgents(Array.from({ length: count }, () => ({
         ...(parsed.accountProfile ? { accountProfile: parsed.accountProfile } : {}),
       })))
+      const agents = Array.isArray(payload.agents) ? payload.agents : []
       deps.applySessionState(payload.session)
       await deps.refreshAgentPanes(payload.session)
-      const spawnedAgent = payload.agents[0]
+      const spawnedAgent = agents[0]
       const provider = spawnedAgent?.provider || deps.currentProviderId()
       const model = spawnedAgent?.model || deps.currentModelId()
       const variant = spawnedAgent?.effort || deps.currentVariantId()
@@ -157,23 +158,25 @@ export async function handleAgentSpawnCommand(
         provider,
         model,
         variant,
-        payload.agents.map((agent) => agent.id),
+        agents.map((agent) => agent.id),
         spawnedAgent?.account_profile || accountProfileForProvider(deps, provider),
       )
-      deps.setProviderRunState(launched.runs.at(-1) ?? null)
+      const runs = Array.isArray(launched.runs) ? launched.runs : []
+      const failures = Array.isArray(launched.failures) ? launched.failures : []
+      deps.setProviderRunState(runs.at(-1) ?? null)
       const refreshedSession = await deps.refreshSessionState(payload.session.id)
       deps.applySessionState(refreshedSession)
       await deps.refreshAgentPanes(refreshedSession)
       deps.rebuildTranscript()
       deps.refreshSplitPaneFocusRepaint()
-      const failureSummary = launched.failures.length
-        ? `; ${launched.failures.length} launch failure${launched.failures.length === 1 ? "" : "s"}`
+      const failureSummary = failures.length
+        ? `; ${failures.length} launch failure${failures.length === 1 ? "" : "s"}`
         : ""
       deps.flashFooter(
-        `spawned ${payload.agents.length} agent${payload.agents.length === 1 ? "" : "s"} from session defaults${failureSummary}`,
-        launched.failures.length ? "error" : "info",
+        `spawned ${agents.length} agent${agents.length === 1 ? "" : "s"} from session defaults${failureSummary}`,
+        failures.length ? "error" : "info",
       )
-      if (launched.failures.length) {
+      if (failures.length) {
         return
       }
       return
@@ -377,7 +380,7 @@ function parseSpawnCount(value: string | undefined): number | null {
     return null
   }
   const count = Number(value)
-  return Number.isInteger(count) && count > 0 ? count : null
+  return Number.isSafeInteger(count) && count > 0 && count <= 64 ? count : null
 }
 
 function formatSpawnedAgentFooter(
@@ -410,7 +413,9 @@ function formatSpawnedAgentFooter(
     agent.account_profile ? `profile ${agent.account_profile}` : null,
     agent.effort ? `effort ${agent.effort}` : null,
     agent.permission_level_override ? `permission ${agent.permission_level_override}` : null,
-    options.deadlineMs ? `deadline ${new Date(options.deadlineMs).toISOString().replace(/\.\d{3}Z$/, "Z")}` : null,
+    options.deadlineMs && Number.isFinite(options.deadlineMs) && Math.abs(options.deadlineMs) <= 8_640_000_000_000_000
+      ? `deadline ${new Date(options.deadlineMs).toISOString().replace(/\.\d{3}Z$/, "Z")}`
+      : null,
     worktree ? `worktree ${worktree}` : null,
     options.branch ? `branch ${options.branch}` : null,
     options.sliceRef && worker ? `worker ${worker}` : null,
