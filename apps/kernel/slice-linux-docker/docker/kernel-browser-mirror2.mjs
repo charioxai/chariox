@@ -698,6 +698,8 @@ export class Mirror2 {
   mediaPlaying(stream, source) { return source?.media_playing === true || [...(stream.frames?.values() ?? [])].some(entry => entry.playing === true); }
   invalidate(stream) { stream.policy = null; stream.early = null; stream.replies = null; stream.history = null; stream.historyBytes = 0; stream.resources.clear(); }
   dispose(stream) {
+    stream.disposed = true;
+    stream.staleFallbackWake?.(); stream.staleFallbackWake = null;
     if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
     this.regions.retireStream(stream);
     stream.deflate?.close(); stream.deflate = null; this.css.release(stream.id);
@@ -1134,7 +1136,26 @@ export class Mirror2 {
     };
     let resources = [], prunedOnly = false;
     if (staleBudgetFallback) {
+      // Keep stale pipelined credits off the shared socket while the viewer switches to its
+      // unparked Tab display; mirror_close disposes the stream and cancels them cleanly.
+      const holdMs = Number.isFinite(deadline) ? Math.min(this.staleFallbackHoldMs ?? 500, Math.max(0, deadline - Date.now())) : 0;
+      if (holdMs > 0 && !stream.disposed && !signal?.aborted) {
+        await new Promise(resolve => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true; clearTimeout(timer);
+            signal?.removeEventListener('abort', finish);
+            if (stream.staleFallbackWake === finish) stream.staleFallbackWake = null;
+            resolve();
+          };
+          const timer = setTimeout(finish, holdMs); timer.unref?.();
+          signal?.addEventListener('abort', finish, { once: true });
+          stream.staleFallbackWake = finish;
+        });
+      }
       assertNotCancelled(signal);
+      if (this.service.require(command.subscription_id, scope, command.generation) !== stream || this.host.generation !== command.generation) throw new Error('MP-11: stale or foreign mirror');
       assertDocument();
       fallback = stream.fallback; source = null; reset = true;
     } else {

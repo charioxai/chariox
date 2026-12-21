@@ -164,11 +164,18 @@ export class LinuxCapture {
   this.timing('native_paint_hold_end pixels',performance.timeOrigin+performance.now());
   return true;
  }
+ // Release cached pre-park / pre-lease samples so resuming never emits a seconds-old picture.
+ dropStale(){
+  this.latest?.raw.release?.();this.pending?.release?.();
+  this.latest=null;this.pending=null;
+ }
  // MP-08/MP-10 (P1): a parked Tab display reads nothing back; unparking reads the current picture at once.
  park(parked){
   parked=Boolean(parked);
   if(parked===Boolean(this.parked)||!this.valid()||!this.child||this.child.stdin.destroyed)return;
-  this.parked=parked;if(parked)this.lastPublishedSample=null;this.control({pause:parked},true);
+  this.parked=parked;
+  if(parked){this.lastPublishedSample=null;this.dropStale();}
+  this.control({pause:parked},true);
  }
  async start(){
   if(!this.valid()||!Number.isSafeInteger(this.pid)||this.pid<=1)throw Error('MD-DISPLAY: native surface not owned');
@@ -286,7 +293,7 @@ export class LinuxCapture {
    if(!this.valid())break;
    // MP-11: a projection may retire while the final lease check awaits.
    // Only a raster from the current protection can satisfy delivery/startup.
-   if(!this.valid()||revision!==this.regionRevision||raw.captured_ms<this.regions.beforeAt){this.rejected('region_revision');raw.release?.();this.publishingRaw=null;this.wake(true);continue;}
+   if(!this.valid()||this.parked||revision!==this.regionRevision||raw.captured_ms<this.regions.beforeAt){if(!this.parked)this.rejected('region_revision');raw.release?.();this.publishingRaw=null;if(!this.parked)this.wake(true);continue;}
    this.previousRegions=regions;
    // An unchanged readback (the worker refining a coarse picture) is no change: it neither extends motion nor the repair's quiet window.
    if(raw.identical!==true){this.motionStreak=performance.now()-this.changedAt<90?this.motionStreak+1:1;this.changedAt=performance.now();}
