@@ -8874,3 +8874,147 @@ test("1394 Wave 86: useAgentSettings narrows pendingSettings/afterTurn per agent
   })
   assert.ok(roomCommits > roomBeforeHide, "RoomWindow must commit when a hidden pending setting changes in its room")
 })
+
+test("1394 Wave 87: useAgentsSearch skips kernels/rooms/DataStore subscriptions while idle and useProcessSamples pauses watchKernelResource feeds and kernel churn when inactive", async t => {
+  const { Profiler } = await import("react")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { useAgentsSearch } = await import("./data/use-agents-search.js")
+  const { useProcessSamples } = await import("./machines/use-process-samples.js")
+
+  const kernelListeners = new Set<() => void>()
+  const roomListeners = new Set<() => void>()
+  const dataListeners = new Set<() => void>()
+  let kernelsState = {
+    order: ["k1"],
+    byId: {
+      k1: { id: "k1", name: "Phone", link: { state: "ready", protocol: 9999 }, connectivity: { state: "connected" }, status: "connected" },
+    },
+  }
+  let roomsState = {
+    byKernel: {
+      k1: { phase: { state: "ready" }, rooms: [{ id: "r1", title: "Room 1" }] },
+    },
+  }
+  let activeWatches = 0
+  let totalWatchStarts = 0
+  let healthRequests = 0
+  const fakeNav = {
+    kernels: {
+      get: () => kernelsState,
+      subscribe: (fn: () => void) => { kernelListeners.add(fn); return () => { kernelListeners.delete(fn) } },
+    },
+    rooms: {
+      get: () => roomsState,
+      subscribe: (fn: () => void) => { roomListeners.add(fn); return () => { roomListeners.delete(fn) } },
+    },
+    requestKernel: async (_id: string, req: Record<string, unknown>) => {
+      if ("GetDaemonHealth" in req) {
+        healthRequests += 1
+        return { DaemonHealth: { now_ms: Date.now() } }
+      }
+      return { RunCommand: { kind: "exec_listed", execs: [] } }
+    },
+    watchKernelResource: () => {
+      totalWatchStarts += 1
+      activeWatches += 1
+      let closed = false
+      return () => { if (!closed) { closed = true; activeWatches -= 1 } }
+    },
+  } as unknown as Navigator
+
+  const emptyHolders: readonly unknown[] = []
+  const fakeDataStore = {
+    subscribe: (fn: () => void) => { dataListeners.add(fn); return () => { dataListeners.delete(fn) } },
+    holders: () => emptyHolders,
+    put: () => {},
+  } as unknown as Parameters<typeof DataProvider>[0]["store"]
+
+  const outline = [{
+    id: "k1",
+    connectivity: { state: "connected" },
+    projects: [{ rooms: [{ room: { id: "r1" } }] }],
+  }] as unknown as readonly OutlineKernel[]
+
+  let searchCommits = 0
+  let processCommits = 0
+  function SearchProbe({ query }: { query: string }) {
+    useAgentsSearch(fakeNav, query)
+    return <div data-search-probe={query} />
+  }
+  function ProcessProbe({ active }: { active: boolean }) {
+    useProcessSamples(fakeNav, outline, active)
+    return <div data-process-probe={String(active)} />
+  }
+
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+  })
+
+  // 1) Mount both idle (empty search query + inactive MachinesWindow).
+  await act(async () => root.render(
+    <DataProvider store={fakeDataStore}>
+      <Profiler id="agents-search" onRender={() => { searchCommits += 1 }}>
+        <SearchProbe query="" />
+      </Profiler>
+      <Profiler id="process-samples" onRender={() => { processCommits += 1 }}>
+        <ProcessProbe active={false} />
+      </Profiler>
+    </DataProvider>,
+  ))
+
+  assert.equal(kernelListeners.size, 0, "idle useAgentsSearch and inactive useProcessSamples must register ZERO navigator.kernels listeners")
+  assert.equal(roomListeners.size, 0, "idle useAgentsSearch must register ZERO navigator.rooms listeners")
+  assert.equal(dataListeners.size, 0, "idle useAgentsSearch must register ZERO DataStore listeners")
+  assert.equal(activeWatches, 0, "inactive useProcessSamples must open ZERO watchKernelResource feeds")
+  assert.equal(healthRequests, 0, "inactive useProcessSamples must send ZERO GetDaemonHealth RPCs")
+
+  const baseSearch = searchCommits
+  const baseProcess = processCommits
+
+  // 2) Mutating kernels, rooms, and DataStore while idle produces ZERO commits.
+  await act(async () => {
+    kernelsState = { ...kernelsState, byId: { k1: { ...kernelsState.byId.k1, name: "Phone Heartbeat" } } }
+    roomsState = { byKernel: { k1: { phase: { state: "ready" }, rooms: [{ id: "r1", title: "Room 1" }, { id: "r2", title: "Room 2" }] } } }
+    for (const fn of kernelListeners) fn()
+    for (const fn of roomListeners) fn()
+    for (const fn of dataListeners) fn()
+  })
+  assert.equal(searchCommits, baseSearch, "idle useAgentsSearch must not commit on kernel/room/DataStore updates")
+  assert.equal(processCommits, baseProcess, "inactive useProcessSamples must not commit on kernel heartbeats")
+
+  // 3) Activating both subscribes cleanly and opens watchKernelResource feeds; returning to inactive closes all watches.
+  await act(async () => root.render(
+    <DataProvider store={fakeDataStore}>
+      <Profiler id="agents-search" onRender={() => { searchCommits += 1 }}>
+        <SearchProbe query="abc" />
+      </Profiler>
+      <Profiler id="process-samples" onRender={() => { processCommits += 1 }}>
+        <ProcessProbe active={true} />
+      </Profiler>
+    </DataProvider>,
+  ))
+  assert.ok(kernelListeners.size >= 2, "active useAgentsSearch and useProcessSamples must subscribe to navigator.kernels")
+  assert.equal(roomListeners.size, 1, "active useAgentsSearch must subscribe to navigator.rooms")
+  assert.equal(dataListeners.size, 1, "active useAgentsSearch must subscribe to DataStore")
+  assert.equal(activeWatches, 1, "active useProcessSamples must open watchKernelResource for connected rooms")
+  assert.ok(totalWatchStarts >= 1 && healthRequests >= 1, "active useProcessSamples must start feeds and clock sync")
+
+  await act(async () => root.render(
+    <DataProvider store={fakeDataStore}>
+      <Profiler id="agents-search" onRender={() => { searchCommits += 1 }}>
+        <SearchProbe query="" />
+      </Profiler>
+      <Profiler id="process-samples" onRender={() => { processCommits += 1 }}>
+        <ProcessProbe active={false} />
+      </Profiler>
+    </DataProvider>,
+  ))
+  assert.equal(kernelListeners.size, 0, "returning both to idle/inactive must drop all navigator.kernels listeners")
+  assert.equal(roomListeners.size, 0, "clearing search query must drop navigator.rooms listener")
+  assert.equal(dataListeners.size, 0, "clearing search query must drop DataStore listener")
+  assert.equal(activeWatches, 0, "returning MachinesWindow to inactive must close all watchKernelResource feeds")
+})
