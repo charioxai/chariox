@@ -158,7 +158,7 @@ export class BrowserMirror2Renderer {
   private applying = false
   private dom = new Map<string, Node>()
   private records = new Map<string, Mirror2Record>()
-  pressesLink(id: string): boolean { return pressesMirrorLink(this.records, id) }
+  pressesLink(id: string): boolean { return pressesMirrorLink(this.records, id, this.dom.get(id)) }
   private ids = new WeakMap<Node, string>()
   private resources = new Map<string, string>()
   private sprites = new Map<string, string>() // protocol 501: validated sprite files as blob URLs ('' when refused)

@@ -397,12 +397,26 @@ export class Mirror2Navigation {
   close(): void { this.dropSpare(); this.cancelEmpty(); this.cancelSparse(); this.cancelLoad?.(); this.clearHistory(); for (const url of this.preservedBlobs.splice(0)) URL.revokeObjectURL(url); this.frame.remove(); this.held?.remove(); this.held = undefined }
 }
 
+const HTML_NS = 'http://www.w3.org/1999/xhtml'
+
 /** Whether a click on this node presses a link. The mirror keeps an anchor's href only as '#' (its :link style; it never
  * navigates here), so the press says a navigation may follow, not where to. */
-export function pressesMirrorLink(records: ReadonlyMap<string, Mirror2Record>, id: string): boolean {
+export function pressesMirrorLink(records: ReadonlyMap<string, Mirror2Record>, id: string, node?: Node | null): boolean {
+  if (node) {
+    let cur: Element | null = node.nodeType === 1
+      ? node as Element
+      : (node as Text).assignedSlot ?? node.parentElement ?? (node.parentNode?.nodeType === 11 ? (node.parentNode as ShadowRoot).host ?? null : null)
+    for (let depth = 0; cur && depth < 64; depth++) {
+      if (cur.namespaceURI === HTML_NS && (cur.localName === 'a' || cur.localName === 'area') && cur.hasAttribute('href')) return true
+      const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null
+      cur = cur.assignedSlot ?? cur.parentElement ?? (root?.nodeType === 11 ? (root as ShadowRoot).host ?? null : null)
+    }
+    return false
+  }
   for (let at: string | null | undefined = id, depth = 0; at && depth < 64; at = records.get(at)?.parent, depth++) {
     const record = records.get(at)
-    if (record?.kind === 'element' && !record.ns && (record.tag === 'a' || record.tag === 'area') && record.attrs?.href !== undefined) return true
+    if (!record || record.kind === 'document') return false
+    if (record.kind === 'element' && !record.ns && (record.tag === 'a' || record.tag === 'area') && record.attrs?.href !== undefined) return true
   }
   return false
 }
