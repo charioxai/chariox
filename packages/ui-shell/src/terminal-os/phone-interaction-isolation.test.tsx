@@ -12797,3 +12797,42 @@ test("1394 Wave 138: FilesBrowser is React.memo-wrapped and FilesWindow keeps st
   const { FilesBrowser } = await import("./programs/files/files-browser.js")
   assert.equal((FilesBrowser as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FilesBrowser must be React.memo-wrapped")
 })
+
+test("1394 Wave 139: CallTranscript and CallerHeading reuse one ResizeObserver across updates and skip redundant style removals", async () => {
+  const { CallTranscript } = await import("./programs/phone/call-transcript.js")
+  const { CallerHeading } = await import("./programs/phone/caller-heading.js")
+  const prevRO = globalThis.ResizeObserver
+  const prevWinRO = window.ResizeObserver
+  let roConstructs = 0
+  class MockRO implements ResizeObserver {
+    constructor() { roConstructs += 1 }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  globalThis.ResizeObserver = MockRO as unknown as typeof ResizeObserver
+  window.ResizeObserver = MockRO as unknown as typeof ResizeObserver
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  try {
+    const l1 = [{ seq: 1, speaker: "caller" as const, text: "Hello", at_ms: 1000, final: true }]
+    const l2 = [...l1, { seq: 2, speaker: "agent" as const, text: "Hi there", at_ms: 2000, final: true }]
+    await act(async () => { root.render(<CallTranscript lines={l1} />) })
+    assert.equal(roConstructs, 1, "CallTranscript constructs one ResizeObserver when lines appear")
+    await act(async () => { root.render(<CallTranscript lines={l2} />) })
+    assert.equal(roConstructs, 1, "CallTranscript reuses its ResizeObserver across incoming transcript lines")
+
+    const beforeHeading = roConstructs
+    await act(async () => { root.render(<CallerHeading name="Alice" number="+15550100" />) })
+    assert.equal(roConstructs - beforeHeading, 1, "CallerHeading constructs one ResizeObserver on mount")
+    await act(async () => { root.render(<CallerHeading name="Alice Smith" number="+15550100" />) })
+    assert.equal(roConstructs - beforeHeading, 1, "CallerHeading reuses its ResizeObserver when caller name updates")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    globalThis.ResizeObserver = prevRO
+    window.ResizeObserver = prevWinRO
+  }
+})

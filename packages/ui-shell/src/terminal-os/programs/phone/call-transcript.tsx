@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useLayoutEffect, useRef } from "react"
+import { memo, useEffect, useLayoutEffect, useRef } from "react"
 import type { CallTranscriptLine } from "@chariox/terminal-domain"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 
@@ -13,16 +13,22 @@ warmHeadStyle("phone-call-transcript", transcriptStyles)
 export const CallTranscript = memo(function CallTranscript({ lines, label = "Live call transcript" }: { readonly lines: readonly CallTranscriptLine[]; readonly label?: string }) {
   useHeadStyle("phone-call-transcript", transcriptStyles)
   const log = useRef<HTMLDivElement>(null)
+  const hasLines = lines.length > 0
   useLayoutEffect(() => {
     const element = log.current
     if (!element) return
-    const follow = () => { element.scrollTop = element.scrollHeight }
-    follow()
-    // A handover request can shorten the visible log without adding any speech.
-    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(follow) : null
-    observer?.observe(element)
-    return () => observer?.disconnect()
+    element.scrollTop = element.scrollHeight
   }, [lines])
+  useEffect(() => {
+    const element = log.current
+    if (!element || typeof ResizeObserver !== "function") return
+    // A handover request can shorten the visible log without adding any speech; reuse one observer across lines.
+    const observer = new ResizeObserver(() => {
+      if (element.clientHeight > 0) element.scrollTop = element.scrollHeight
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [hasLines])
   if (!lines.length) return null
   return (
     <div ref={log} className="phone-transcript" role="log" aria-label={label} data-call-transcript>

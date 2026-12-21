@@ -3,7 +3,7 @@ import { ContactAvatar } from "../contacts/contact-avatar.js"
 import { contactAvatarStyles } from "../contacts/contacts-styles.js"
 import { Icon } from "../../icon.js"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
-import { memo, useLayoutEffect, useRef } from "react"
+import { memo, useEffect, useLayoutEffect, useRef } from "react"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 
 export const displayParty = (contactName: string | null | undefined, number: string | null | undefined) =>
@@ -12,21 +12,24 @@ export const displayParty = (contactName: string | null | undefined, number: str
 /** Fit the name to the visible screen after zoom, resizing or a change of caller. */
 export const CallerHeading = memo(function CallerHeading({ name, number }: { readonly name: string; readonly number?: string | null | undefined }) {
   const ref = useRef<HTMLHeadingElement>(null)
-  useLayoutEffect(() => {
-    const heading = ref.current!
-    const fit = () => {
-      if (!heading.clientWidth) return
-      heading.style.removeProperty("--caller-scale")
-      if (heading.scrollWidth > heading.clientWidth) {
-        const scale = Math.max(1, 2 * (heading.clientWidth - 1) / heading.scrollWidth)
-        heading.style.setProperty("--caller-scale", String(scale))
-      }
+  const fitRef = useRef<() => void>(() => {})
+  fitRef.current = () => {
+    const heading = ref.current
+    if (!heading || !heading.clientWidth) return
+    if (heading.style.getPropertyValue("--caller-scale")) heading.style.removeProperty("--caller-scale")
+    if (heading.scrollWidth > heading.clientWidth) {
+      const scale = Math.max(1, 2 * (heading.clientWidth - 1) / heading.scrollWidth)
+      heading.style.setProperty("--caller-scale", String(scale))
     }
-    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(fit) : null
-    observer?.observe(heading)
-    fit()
-    return () => observer?.disconnect()
-  }, [name])
+  }
+  useLayoutEffect(() => { fitRef.current() }, [name])
+  useEffect(() => {
+    const heading = ref.current
+    if (!heading || typeof ResizeObserver !== "function") return
+    const observer = new ResizeObserver(() => { fitRef.current() })
+    observer.observe(heading)
+    return () => observer.disconnect()
+  }, [])
   const formatted = number && formatDialNumber(number)
   return <>
     <h2 ref={ref} className="incoming-call-screen-caller">{name}</h2>
