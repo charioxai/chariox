@@ -5887,6 +5887,92 @@ test("1394 Wave 66: DeviceSettingsPage and device panels are memoized and fast-t
   })
   assert.equal(prevented, true, "DeviceSettingsPage button must fast-tap on clean touchend")
   assert.equal(refreshes, 1)
+
+  // Real <input type="checkbox" role="switch"> and its .device-switch-row > label must fast-tap synchronously,
+  // while disabled switches, range sliders, and text inputs are preserved untouched.
+  const switchChanges: boolean[] = []
+  const switchHost = {
+    selected,
+    areas: [{ area: "network", availability: { state: "available", service: "nm" } }],
+    refreshAreas: async () => {},
+  } as unknown as Parameters<typeof DeviceSettingsPage>[0]["host"]
+  await act(async () => root.render(
+    <DeviceSettingsPage
+      section="wifi"
+      navigator={fakeNav}
+      host={switchHost}
+      renderWifi={() => (
+        <div className="settings-window">
+          <div className="device-switch-row">
+            <label htmlFor="test-switch">
+              <span className="settings-kernel-name">Bluetooth</span>
+              <input id="test-switch" type="checkbox" role="switch" className="device-switch" onChange={e => switchChanges.push(e.currentTarget.checked)} />
+            </label>
+          </div>
+          <div className="device-switch-row">
+            <label htmlFor="test-switch-disabled">
+              <span className="settings-kernel-name">Busy</span>
+              <input id="test-switch-disabled" type="checkbox" role="switch" className="device-switch" disabled onChange={e => switchChanges.push(e.currentTarget.checked)} />
+            </label>
+          </div>
+          <input type="range" className="device-slider" min={1} max={100} defaultValue={50} />
+          <input type="text" className="ui-input" defaultValue="" />
+        </div>
+      )}
+    />,
+  ))
+  const sw = hostEl.querySelector<HTMLInputElement>("#test-switch")!
+  const swLabelSpan = hostEl.querySelector<HTMLElement>('label[for="test-switch"] > span')!
+  const disabledLabelSpan = hostEl.querySelector<HTMLElement>('label[for="test-switch-disabled"] > span')!
+  const slider = hostEl.querySelector<HTMLInputElement>('input[type="range"]')!
+  const textInput = hostEl.querySelector<HTMLInputElement>('input[type="text"]')!
+  assert.ok(sw && swLabelSpan && disabledLabelSpan && slider && textInput)
+
+  // Scrolling cancels switch fast-tap.
+  await act(async () => {
+    fireTouch(sw, "touchstart", 120, 200, 203)
+    viewTop = 52
+    prevented = fireTouch(sw, "touchend", 120, 200, 203)
+  })
+  assert.equal(prevented, false, "scrolling .settings-view must cancel switch fast tap")
+  assert.deepEqual(switchChanges, [])
+
+  // Direct tap on <input type="checkbox" role="switch"> toggles synchronously on touchend.
+  await act(async () => {
+    fireTouch(sw, "touchstart", 120, 200, 204)
+    prevented = fireTouch(sw, "touchend", 120, 200, 204)
+  })
+  assert.equal(prevented, true, "checkbox role=switch input must fast-tap on clean touchend")
+  assert.equal(sw.checked, true)
+  assert.deepEqual(switchChanges, [true])
+
+  // Tapping the switch row's label/span also toggles synchronously on touchend.
+  await act(async () => {
+    fireTouch(swLabelSpan, "touchstart", 80, 200, 205)
+    prevented = fireTouch(swLabelSpan, "touchend", 80, 200, 205)
+  })
+  assert.equal(prevented, true, "tapping switch label must fast-tap on clean touchend")
+  assert.equal(sw.checked, false)
+  assert.deepEqual(switchChanges, [true, false])
+
+  // Disabled switch label, range slider, and text input are never intercepted.
+  await act(async () => {
+    fireTouch(disabledLabelSpan, "touchstart", 80, 200, 206)
+    prevented = fireTouch(disabledLabelSpan, "touchend", 80, 200, 206)
+  })
+  assert.equal(prevented, false, "disabled switch label must not fast-tap")
+
+  await act(async () => {
+    fireTouch(slider, "touchstart", 100, 260, 207)
+    prevented = fireTouch(slider, "touchend", 100, 260, 207)
+  })
+  assert.equal(prevented, false, "range slider must not be intercepted by fast tap")
+
+  await act(async () => {
+    fireTouch(textInput, "touchstart", 100, 300, 208)
+    prevented = fireTouch(textInput, "touchend", 100, 300, 208)
+  })
+  assert.equal(prevented, false, "text input must not be intercepted by fast tap")
 })
 
 test("1394 Wave 67: NotificationSourceMenu skips render getBoundingClientRect on phone, and AccountMenu/RoomSettingsMenuBody/RoomHidden are memoized with fast touch tap", async t => {
