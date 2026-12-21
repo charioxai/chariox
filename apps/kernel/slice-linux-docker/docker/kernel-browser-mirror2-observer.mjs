@@ -1341,9 +1341,18 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const rootSignatures = new Map();
     const replaceNode = node => { const id = mirrored(node); if (!id) return; const parent = nodes.get(parentOf.get(id)); forget(id); if (parent) dirty.children.add(parent); };
     const insideMask = node => { for (let n = node, depth = 0; n && depth < DEPTH; depth++) { const id = mirrored(n); if (id && kindOf.get(id) === 'mask') return n; n = n.parentNode ?? n.host; } return null; };
+    const deepActive = () => {
+      let node = document.activeElement;
+      for (let depth = 0; depth < 128; depth++) {
+        let next = node?.shadowRoot?.activeElement;
+        try { next ??= node?.localName === 'iframe' ? node.contentDocument?.activeElement : null; } catch {}
+        if (!next || next === node) break;
+        node = next;
+      }
+      return node;
+    };
     const focusState = (deferStyleFlush = false) => {
-      let focused = document.activeElement;
-      for (let i = 0; i < 128; i++) { let child = focused?.shadowRoot?.activeElement; try { child ??= focused?.localName === 'iframe' ? focused.contentDocument?.activeElement : null; } catch {} if (!child || child === focused) break; focused = child; }
+      const focused = deepActive();
       // Same-origin child documents have their own selection: the one changed last, else any observed one (top first).
       // A collapsed one is the caret: it travels only inside editable content.
       // Reading Selection.rangeCount/isCollapsed or Element.matches(':focus-visible') immediately after a root/DOM
@@ -1683,8 +1692,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       else if (urgent && formNow - lastStateCheck > 2000 && stateNodes.size && !tileTimer) tileTimer = setTimeout(() => { tileTimer = 0; wake(); }, 100);
       for (const node of dirty.state) { const id = mirrored(node); if (id && kindOf.get(id) === 'element' && stateful(node)) stateOp(node, id, ops); }
       for (const node of dirty.form) { const id = mirrored(node); if (id && kindOf.get(id) === 'element' && formControl(node)) { if (secretElement(node)) { const parent = nodes.get(parentOf.get(id)); replaceNode(node); if (parent) childList(parent, out, ops); } else formOp(node, id, ops); } }
-      // Live focus may change a value without input events (programmatic writes).
-      let active = document.activeElement; while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+      // Live focus may change a value without input events (programmatic writes), including inside same-origin frames.
+      const active = deepActive();
       const activeId = active && mirrored(active);
       if (activeId && kindOf.get(activeId) === 'element' && ['input', 'textarea'].includes(active.localName) && !dirty.form.has(active)) formOp(active, activeId, ops);
       for (const node of dirty.scroll) { const id = node && mirrored(node); if (!id || node === document.documentElement) continue; if (node.nodeType === 9 && node !== document && node.defaultView) ops.push({ op: 'scroll', id, scroll: [node.defaultView.scrollX, node.defaultView.scrollY] }); else if (kindOf.get(id) === 'element') { const scroll = node === node.ownerDocument?.documentElement && node.ownerDocument.defaultView ? [node.ownerDocument.defaultView.scrollX, node.ownerDocument.defaultView.scrollY] : [node.scrollLeft, node.scrollTop]; ops.push({ op: 'scroll', id, scroll }); } }
@@ -2493,8 +2502,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       };
     };
     const activeTarget = (editable = true) => {
-      let node = document.activeElement;
-      for (let depth = 0; depth < 128; depth++) { let nested = node?.shadowRoot?.activeElement; try { nested ??= node?.localName === 'iframe' ? node.contentDocument?.activeElement : null; } catch {} if (!nested) break; node = nested; }
+      const node = deepActive();
       const id = node && mirrored(node);
       if (!id || !node.isConnected || editable && !node.isContentEditable && !['input', 'textarea'].includes(node.localName)) throw new Error('mirror2 unavailable native text focus');
       return ancestry(id);
@@ -2611,8 +2619,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // Live focus inside a cross-origin frame: the frame element's mirror id.
     const activeForeign = () => {
-      let node = document.activeElement;
-      for (let depth = 0; depth < 128; depth++) { let nested = node?.shadowRoot?.activeElement; try { nested ??= node?.localName === 'iframe' ? node.contentDocument?.activeElement : null; } catch {} if (!nested) break; node = nested; }
+      const node = deepActive();
       const id = node && mirrored(node); return id && foreign.has(id) ? id : null;
     };
     // CDP describes only these already serialized hosts. Unpublished records

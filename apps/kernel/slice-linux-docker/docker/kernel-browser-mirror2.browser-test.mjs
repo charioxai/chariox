@@ -4359,3 +4359,38 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: drain() immediately syncs programmatic value writes on focused inputs inside same-origin iframes', () => mirrored(
+  `<iframe id="f" src="/child"></iframe><span id="tick">0</span>`,
+  async ({ next, evaluate }) => {
+    const snap = await next();
+    const inputId = elements(snap).find(([, tag, attrs]) => tag === 'input' && attrs.id === 'fi')?.[0];
+    assert(inputId, 'child iframe input mirrored');
+    await evaluate(`(() => {
+      const f = document.getElementById('f');
+      const inp = f.contentDocument.getElementById('fi');
+      inp.focus();
+      return true;
+    })()`);
+    // Wait for focus packet to settle (well under the 2000 ms rotating form scan).
+    let focused = false;
+    for (let i = 0; i < 10 && !focused; i++) {
+      const p = await next(300).catch(() => null);
+      if (p?.focused === inputId) focused = true;
+    }
+    assert(focused, 'iframe input reported as focused');
+
+    // Programmatically update value without an input event, alongside a DOM tick so drain() runs immediately.
+    await evaluate(`(() => {
+      document.getElementById('f').contentDocument.getElementById('fi').value = 'programmatic-45';
+      document.getElementById('tick').textContent = '1';
+      return true;
+    })()`);
+    const delta = await next(500);
+    const formOp = (delta.ops ?? []).find(op => op.op === 'form' && op.id === inputId);
+    assert.equal(formOp?.form?.value, 'programmatic-45', `same-drain form op must sync programmatic value inside same-origin iframe (ops: ${JSON.stringify(delta.ops)})`);
+  },
+  {
+    '/child': { type: 'text/html', body: '<!doctype html><input id="fi" value="init">' },
+  },
+));
