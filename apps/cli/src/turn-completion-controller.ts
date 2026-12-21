@@ -26,10 +26,13 @@ export function createTurnCompletionController<TimerHandle>(
   options: TurnCompletionControllerOptions<TimerHandle>,
 ): TurnCompletionController {
   let pendingTimer: TimerHandle | undefined
+  let timerGeneration = 0
   let confirmed = false
-  let lastActivityAt = options.now()
+  const initialNow = options.now()
+  let lastActivityAt = typeof initialNow === "number" && Number.isFinite(initialNow) ? initialNow : 0
 
   const cancelPending = () => {
+    timerGeneration += 1
     if (pendingTimer === undefined) {
       return
     }
@@ -39,11 +42,16 @@ export function createTurnCompletionController<TimerHandle>(
 
   const scheduleCompletion = () => {
     cancelPending()
-    const delayMs = options.getDelayMs(lastActivityAt)
-    if (delayMs === null) {
+    const rawDelayMs = options.getDelayMs(lastActivityAt)
+    if (rawDelayMs === null || typeof rawDelayMs !== "number" || !Number.isFinite(rawDelayMs)) {
       return
     }
+    const delayMs = Math.max(0, rawDelayMs)
+    const epoch = timerGeneration
     pendingTimer = options.scheduleTimer(() => {
+      if (epoch !== timerGeneration) {
+        return
+      }
       pendingTimer = undefined
       finalizeCompletion()
     }, delayMs)
@@ -51,11 +59,14 @@ export function createTurnCompletionController<TimerHandle>(
 
   const finalizeCompletion = () => {
     cancelPending()
-    const delayMs = options.getDelayMs(lastActivityAt)
-    if (delayMs === null) {
+    if (!confirmed || options.hasActiveTurnWork()) {
       return
     }
-    if (delayMs > 0) {
+    const rawDelayMs = options.getDelayMs(lastActivityAt)
+    if (rawDelayMs === null || typeof rawDelayMs !== "number" || !Number.isFinite(rawDelayMs)) {
+      return
+    }
+    if (rawDelayMs > 0) {
       scheduleCompletion()
       return
     }
@@ -72,7 +83,10 @@ export function createTurnCompletionController<TimerHandle>(
 
   return {
     recordActivity() {
-      lastActivityAt = options.now()
+      const currentNow = options.now()
+      if (typeof currentNow === "number" && Number.isFinite(currentNow)) {
+        lastActivityAt = currentNow
+      }
       cancelPending()
     },
     reset() {
