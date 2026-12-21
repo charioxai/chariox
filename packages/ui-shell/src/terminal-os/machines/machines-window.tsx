@@ -27,14 +27,15 @@ type Confirmation =
 /** A waiting command the person asked to see: each request has its own sequence so asking again re-opens the row. */
 export interface MachinesFocus { readonly processId: string; readonly sequence: number }
 
-export function MachinesWindow({ navigator, outline, notify, focus = null }: {
+export function MachinesWindow({ navigator, outline, notify, focus = null, active = true }: {
   readonly focus?: MachinesFocus | null
+  readonly active?: boolean
   readonly navigator: Navigator
   readonly outline: readonly OutlineKernel[]
   readonly notify: (message: string) => void
 }) {
   useHeadStyle("machines-window", machinesStyles)
-  const feed = useProcessSamples(navigator, outline)
+  const feed = useProcessSamples(navigator, outline, active)
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set())
   const [confirm, setConfirm] = useState<Confirmation | null>(null)
   const treeOrder = useRef(new TreeOrder()), rowOrder = useRef(new RowOrder())

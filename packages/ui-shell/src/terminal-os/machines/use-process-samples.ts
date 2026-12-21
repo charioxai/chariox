@@ -11,7 +11,7 @@ import { roomKey, type RoomSamples, type RoomExecs } from "./process-tree.js"
 
 const execListMs = 5_000
 
-export function useProcessSamples(navigator: Navigator, outline: readonly OutlineKernel[]) {
+export function useProcessSamples(navigator: Navigator, outline: readonly OutlineKernel[], active = true) {
   const kernels = useStore(navigator.kernels)
   const [execs, setExecs] = useState<RoomExecs>({})
   const [samples, setSamples] = useState<RoomSamples>({}), [, tick] = useState(0)
@@ -48,9 +48,11 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
       feeds.current.set(key, close)
     }
   }, [navigator, signature])
+  const wasInactive = useRef(false)
   useEffect(() => {
+    if (!active) return
     let closed = false
-    // The kernel announces no change of its commands, so the list is read while the tab is shown and never while it is hidden.
+    // The kernel announces no change of its commands, so the list is read while the window and tab are shown and never while hidden.
     const refresh = async () => {
       const updates: Record<string, RoomExecs[string]> = {}
       const reads = commandRooms.map(([kernel, room]) => {
@@ -65,7 +67,7 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
     }
     const stop = pollWhileVisible(refresh, {intervalMs: execListMs})
     return () => { closed = true; stop() }
-  }, [navigator, commandSignature])
+  }, [navigator, commandSignature, active])
   // A terminal is named as the Terminal view names it; the kernel's list answers once per set of unnamed terminals.
   useEffect(() => {
     for (const [kernel, room] of roomIds) {
@@ -78,6 +80,10 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
     }
   }, [navigator, signature, samples, titles])
   useEffect(() => {
+    if (!active) {
+      wasInactive.current = true
+      return
+    }
     let timer: ReturnType<typeof setInterval> | undefined
     const step = () => {
       for (const clock of clocks.current.values()) if (clock.now() === null) void clock.synchronize().catch(() => {})
@@ -97,12 +103,16 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
       else { step(); start() }
     }
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+    if (wasInactive.current) {
+      wasInactive.current = false
+      if (typeof document === "undefined" || !document.hidden) step()
+    }
     start()
     return () => {
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
       stop()
     }
-  }, [])
+  }, [active])
   useEffect(() => () => { for (const close of feeds.current.values()) close(); feeds.current.clear() }, [navigator])
   return { kernels, samples, disk, execs, titles, times: new Map([...clocks.current].map(([id, clock]) => [id, clock.now()])) }
 }

@@ -116,10 +116,11 @@ export const vaultStyles = `
 }
 @media (max-width: 700px) {
   .terminal-os .vault-window-body[data-cached-window=vault] { box-sizing: border-box; }
-  .terminal-os .vault-window-toolbar:has([data-vault-unlock-at-start]) { gap: var(--density-gap); padding-block: var(--density-gap); }
-  .terminal-os .vault-window-toolbar:has([data-vault-unlock-at-start]) .vault-state { flex: 1 0 100%; }
-  .terminal-os .vault-window-toolbar:has([data-vault-unlock-at-start]) .vault-toolbar-spacer { display: none; }
-  .terminal-os .vault-window-toolbar:has([data-vault-unlock-at-start]) [data-vault-lock] { margin-left: auto; }
+  .terminal-os [data-vault-table] > tbody > tr:not(.vault-detail-row):not(.vault-new-row) { content-visibility: auto; contain-intrinsic-size: auto var(--touch-target); }
+  .terminal-os .vault-window-toolbar[data-has-unlock-at-start="true"] { gap: var(--density-gap); padding-block: var(--density-gap); }
+  .terminal-os .vault-window-toolbar[data-has-unlock-at-start="true"] .vault-state { flex: 1 0 100%; }
+  .terminal-os .vault-window-toolbar[data-has-unlock-at-start="true"] .vault-toolbar-spacer { display: none; }
+  .terminal-os .vault-window-toolbar[data-has-unlock-at-start="true"] [data-vault-lock] { margin-left: auto; }
   .terminal-os .vault-window-toolbar > :is(.button-secondary, .workflow-settings-button, .button-inverted) { min-width: var(--touch-target); min-height: var(--touch-target); height: auto; }
   .terminal-os .vault-filters > .button-inverted, .terminal-os .vault-design :is(input, select) { min-height: var(--touch-target); height: var(--touch-target); }
   .terminal-os [data-vault-table] [data-vault-menu] { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }

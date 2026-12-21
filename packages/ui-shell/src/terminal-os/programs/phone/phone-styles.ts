@@ -195,7 +195,7 @@ export const phoneProgramStyles = `
   .terminal-os .phone-body:has(> .phone-recent-detail) { padding: calc(var(--px) * 12) calc(var(--density-gap) * 2) calc(var(--density-gap) * 3); scroll-padding-bottom: calc(var(--density-gap) * 3); }
   .terminal-os .phone-body-contacts + .phone-bottom-dock,
   .terminal-os .phone-body:has(> .phone-recent-detail) + .phone-bottom-dock { margin-bottom: calc(var(--px) * 12 + max(var(--phone-prompt-reserve, var(--prompt-h)), var(--prompt-h))); }
-  .terminal-os .phone-row { min-height: calc(var(--px) * 56); }
+  .terminal-os .phone-row { min-height: calc(var(--px) * 56); content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 56); }
   .terminal-os .phone-control-btn .icon { width: calc(28 * var(--px)); height: calc(28 * var(--px)); }
   /* The visual viewport can shrink independently of the page when the keyboard
      opens or the user zooms. Measure the space left below any audio notice. */

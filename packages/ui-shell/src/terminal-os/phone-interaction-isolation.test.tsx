@@ -35,6 +35,9 @@ import { usePhoneNavigation } from "./use-phone-navigation.js"
 import { notificationCenterStyles } from "./notification-center/notification-center-styles.js"
 import { storeStyles } from "./programs/store-styles.js"
 import { vaultStyles } from "./programs/vault-styles.js"
+import { phoneProgramStyles } from "./programs/phone/phone-styles.js"
+import { useProcessSamples } from "./machines/use-process-samples.js"
+import type { Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { CallDock } from "./programs/phone/call-layer.js"
 import { incomingCallStyles } from "./programs/phone/incoming-call-surface.js"
 
@@ -680,5 +683,84 @@ test("1365 Wave 13: usePhoneNavigation preserves windowActions identity across u
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
+  }
+})
+
+test("1365 Wave 14: useProcessSamples pauses intervals and exec_list polling when inactive, and Vault/Phone rows use content-visibility:auto without :has()", async () => {
+  assert.doesNotMatch(vaultStyles, /\.vault-window-toolbar:has\(/)
+  assert.match(vaultStyles, /\.vault-window-toolbar\[data-has-unlock-at-start="true"\]/)
+  assert.match(vaultStyles, /\[data-vault-table\]\s*>\s*tbody\s*>\s*tr:not\(\.vault-detail-row\):not\(\.vault-new-row\)\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
+  assert.match(phoneProgramStyles, /@media \(max-width: 700px\)[\s\S]*\.phone-row\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
+
+  const prevSetInterval = globalThis.setInterval
+  const prevClearInterval = globalThis.clearInterval
+  let activeIntervals = 0
+  let nextHandle = 1
+  const handles = new Set<number>()
+  globalThis.setInterval = ((() => {
+    const h = nextHandle++
+    handles.add(h)
+    activeIntervals = handles.size
+    return h as unknown as ReturnType<typeof setInterval>
+  }) as unknown as typeof setInterval)
+  globalThis.clearInterval = ((h: unknown) => {
+    handles.delete(h as number)
+    activeIntervals = handles.size
+  }) as typeof clearInterval
+
+  let execListRequests = 0
+  const kernelSnapshot = {
+    order: ["k1"],
+    byId: {
+      k1: {
+        id: "k1",
+        link: { state: "ready", protocol: 9999 },
+      },
+    },
+  }
+  const kernelStore = {
+    get: () => kernelSnapshot,
+    subscribe: () => () => {},
+  }
+  const fakeNavigator = {
+    kernels: kernelStore,
+    requestKernel: async (_id: string, req: Record<string, unknown>) => {
+      if ("RunCommand" in req) {
+        execListRequests += 1
+        return { RunCommand: { kind: "exec_listed", execs: [] } }
+      }
+      return { DaemonHealth: { now_ms: Date.now() } }
+    },
+    watchKernelResource: () => () => {},
+  } as unknown as Navigator
+  const outline = [{
+    id: "k1",
+    connectivity: { state: "connected" },
+    projects: [{ rooms: [{ room: { id: "r1" } }] }],
+  }] as unknown as readonly OutlineKernel[]
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  function Harness({ active }: { active: boolean }) {
+    useProcessSamples(fakeNavigator, outline, active)
+    return null
+  }
+  try {
+    await act(async () => { root.render(<Harness active={false} />) })
+    assert.equal(activeIntervals, 0, "inactive MachinesWindow starts zero 1-second tick intervals")
+    assert.equal(execListRequests, 0, "inactive MachinesWindow sends zero exec_list RPCs")
+
+    await act(async () => { root.render(<Harness active={true} />) })
+    assert.ok(activeIntervals >= 1, "active MachinesWindow starts its 1-second tick interval")
+    assert.ok(execListRequests >= 1, "active MachinesWindow triggers exec_list RPC")
+
+    await act(async () => { root.render(<Harness active={false} />) })
+    assert.equal(activeIntervals, 0, "returning MachinesWindow to inactive clears its 1-second tick interval")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    globalThis.setInterval = prevSetInterval
+    globalThis.clearInterval = prevClearInterval
   }
 })
