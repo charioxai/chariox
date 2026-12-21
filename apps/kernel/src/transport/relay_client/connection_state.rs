@@ -788,6 +788,9 @@ pub(super) async fn publish_offline_and_set_disconnected(
 }
 
 pub(super) async fn set_disconnected(state: &Arc<RwLock<RelayClientState>>) {
+    // Drop pooled keep-alive Cloud HTTP sockets before offline/reconnect presence publishes run
+    // so an interface switch cannot stall on a half-open socket bound to the old address.
+    crate::runtime::cloud_api_client::reset_cloud_json_agent();
     let (pending_peer, pending_display_tunnels) = {
         let mut guard = state.write().await;
         guard.set_connection(false);

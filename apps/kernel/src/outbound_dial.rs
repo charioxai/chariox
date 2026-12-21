@@ -70,6 +70,17 @@ fn remember_connected_address(netloc: String, address: SocketAddr) {
         .insert(netloc, (address, Instant::now()));
 }
 
+/// Drops remembered peer addresses after a network path change so fresh dials do not bias toward
+/// an address family that only worked on the previous network.
+pub(crate) fn clear_connected_addresses() {
+    let mut families = CONNECTED_ADDRESSES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(map) = families.as_mut() {
+        map.clear();
+    }
+}
+
 /// Interleaves families, starting with the address that last connected to
 /// `netloc` (and then its family) while that memory is fresh.
 fn order_addresses(netloc: &str, mut addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
