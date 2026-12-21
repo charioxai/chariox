@@ -15,10 +15,12 @@ function codecRuntime() {
   if(!encoder||encoderShape!==shape){
    resetEncoder();
    encoder=new VideoEncoder({output:chunk=>{try{if(chunk.byteLength>3*1024*1024)throw Error('output bound');const value=new Uint8Array(chunk.byteLength);chunk.copyTo(value);finish(null,{data_base64:base64(value),key:chunk.type==='key',acceleration:config.hardwareAcceleration})}catch(error){finish(error)}},error:()=>{resetEncoder();finish(Error('encode failed'))}});
-   encoder.configure(config);encoderShape=shape;configuration=signature;needKey=true;
+   try{encoder.configure(config);}catch(error){resetEncoder();throw error;}
+   encoderShape=shape;configuration=signature;needKey=true;
   }else if(configuration!==signature){
    // Row 1218: reconfigure bitrate in place without tearing down/recreating the VideoEncoder context.
-   encoder.configure(config);configuration=signature;needKey=true;
+   try{encoder.configure(config);}catch(error){resetEncoder();throw error;}
+   configuration=signature;needKey=true;
   }
   return new Promise((resolve,reject)=>{
    pending={resolve,reject,timer:setTimeout(()=>{resetEncoder();finish(Error('encode timeout'))},timeoutMs)};
@@ -147,18 +149,37 @@ export class BrowserEncoder {
   if(frame.unreachableUrl!==undefined)return null;
   const {executionContextId}=await connection.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:this.worldName,grantUniveralAccess:false},sessionId);
   const subscribed=typeof connection.subscribe==='function';
+  let contextOff=null,invalidated=false;
   if(subscribed){
-   this.contextOff=connection.subscribe(msg=>{
+   contextOff=connection.subscribe(msg=>{
     if(msg.sessionId!==sessionId)return;
     if((msg.method==='Page.frameNavigated'&&!msg.params?.frame?.parentId)||msg.method==='Runtime.executionContextsCleared'||(msg.method==='Runtime.executionContextDestroyed'&&msg.params?.executionContextId===executionContextId)){
+     invalidated=true;
      if(this.context?.id===executionContextId){this.context=null;this.contextOff?.();this.contextOff=null;}
     }
    });
   }
+  let result;
+  try{
+   result=await connection.send('Runtime.evaluate',{expression:install,contextId:executionContextId,returnByValue:true},sessionId);
+  }catch(error){
+   contextOff?.();
+   throw error;
+  }
+  if(this.closed){
+   contextOff?.();
+   await connection.send('Runtime.callFunctionOn',{executionContextId,functionDeclaration:'function(){globalThis.charioxDisplayCodec?.close()}',returnByValue:true},sessionId).catch(()=>{ /* best-effort teardown */ });
+   throw Error('MD-DISPLAY: browser encoder closed');
+  }
+  if(invalidated||result.exceptionDetails){
+   contextOff?.();
+   if(invalidated&&!result.exceptionDetails){
+    await connection.send('Runtime.callFunctionOn',{executionContextId,functionDeclaration:'function(){globalThis.charioxDisplayCodec?.close()}',returnByValue:true},sessionId).catch(()=>{ /* best-effort teardown */ });
+   }
+   throw Error('MD-DISPLAY: browser encoder unavailable');
+  }
+  this.contextOff=contextOff;
   this.context={connection,sessionId,id:executionContextId,document:frame.loaderId,subscribed};
-  const result=await connection.send('Runtime.evaluate',{expression:install,contextId:executionContextId,returnByValue:true},sessionId);
-  if(this.closed){await this.closeContext();throw Error('MD-DISPLAY: browser encoder closed');}
-  if(result.exceptionDetails){this.contextOff?.();this.contextOff=null;this.context=null;throw Error('MD-DISPLAY: browser encoder unavailable');}
   return this.context;
  }
  async encode(image,bitrate,reset=false,codec='vp09.00.10.08',regions=[],{crop}={}){

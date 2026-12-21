@@ -338,3 +338,81 @@ test('row 1218: BrowserEncoder drops an unavailable PyAV fallback and recovers v
   assert.deepEqual(recovered,{data_base64:'Aw==',key:true});
  }finally{await enc.close();}
 });
+
+test('Row 1449: failed Runtime.evaluate during probe does not cache an uninstalled context or leak subscription',async()=>{
+ const listeners=new Set();
+ let worlds=0, evalAttempt=0;
+ const installed=new Set();
+ const connection={
+  subscribe(fn){listeners.add(fn);return ()=>listeners.delete(fn);},
+  async send(method,params){
+   if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f',loaderId:'doc1'}}};
+   if(method==='Page.createIsolatedWorld')return {executionContextId:++worlds};
+   if(method==='Runtime.evaluate'){
+    evalAttempt++;
+    if(evalAttempt===1)throw Error('CDP evaluate failed');
+    installed.add(params.contextId);
+    return {};
+   }
+   if(method==='Runtime.callFunctionOn'&&params.awaitPromise){
+    if(!installed.has(params.executionContextId))return {exceptionDetails:{text:'charioxDisplayCodec undefined'}};
+    return {result:{value:{data_base64:'AQ==',key:true}}};
+   }
+   return {};
+  },
+ };
+ const enc=new BrowserEncoder({async resolvePageTarget(){return {connection,sessionId:'s'}}},'t',null,{preferSoftware:true});
+ try{
+  assert.equal(await enc.probe('avc1.420033'),false,'probe must return false when install evaluate throws');
+  assert.equal(listeners.size,0,'failed Runtime.evaluate must unsubscribe context listener');
+  assert.equal(enc.context,null,'failed Runtime.evaluate must not cache an uninstalled context');
+  const out=await enc.encode('AA==',4000000,true,'avc1.420033');
+  assert.deepEqual(out,{data_base64:'AQ==',key:true},'subsequent encode must install a fresh world cleanly');
+  assert.equal(listeners.size,1);
+ }finally{await enc.close();assert.equal(listeners.size,0);}
+});
+
+test('Row 1449: navigation during Runtime.evaluate invalidates world instead of caching a destroyed context',async()=>{
+ const listeners=new Set();
+ let worlds=0;
+ const connection={
+  subscribe(fn){listeners.add(fn);return ()=>listeners.delete(fn);},
+  async send(method){
+   if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f',loaderId:'doc1'}}};
+   if(method==='Page.createIsolatedWorld')return {executionContextId:++worlds};
+   if(method==='Runtime.evaluate'){
+    for(const fn of [...listeners])fn({sessionId:'s',method:'Page.frameNavigated',params:{frame:{id:'f'}}});
+    return {};
+   }
+   return {};
+  },
+ };
+ const enc=new BrowserEncoder({async resolvePageTarget(){return {connection,sessionId:'s'}}},'t',null,{preferSoftware:true});
+ try{
+  await assert.rejects(enc.contextFor(),/unavailable/);
+  assert.equal(enc.context,null,'navigated world must not be cached');
+  assert.equal(listeners.size,0,'navigated world must unsubscribe listener');
+ }finally{await enc.close();}
+});
+
+test('Row 1449: synchronous VideoEncoder.configure error closes the encoder instead of leaking it',async()=>{
+ const f=fixture();await f.encoder.encode('AA==',4000000);
+ const install=f.calls.find(c=>c.method==='Runtime.evaluate').params.expression;
+ let closedCount=0;
+ const bitmap={width:8,height:8,close(){}};
+ const scope={
+  setTimeout,clearTimeout,atob,btoa,Blob,Uint8Array,performance,
+  createImageBitmap:async()=>bitmap,
+  VideoFrame:class{close(){}},
+  VideoEncoder:class{
+   static async isConfigSupported(){return {supported:true}}
+   configure(){throw Error('configure rejected')}
+   close(){closedCount++}
+  }
+ };
+ vm.runInNewContext(install,scope);
+ await assert.rejects(scope.charioxDisplayCodec.encode({image:'AA==',bitrate:4000000,codec:'avc1.420033',reset:true,preferSoftware:true}),/configure rejected/);
+ assert.equal(closedCount,1,'VideoEncoder must be closed immediately when configure() throws');
+ scope.charioxDisplayCodec.close();
+ await f.encoder.close();
+});
