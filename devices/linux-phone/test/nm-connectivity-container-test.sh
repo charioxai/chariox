@@ -2,15 +2,13 @@
 # SPDX-FileCopyrightText: Chariox contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 # Row 1086: provisioning step 3e writes NetworkManager's connectivity check. Runs the step script in a Debian
-# trixie container the way provision-phone.sh runs it (from the unpacked image layout), plus static checks that
-# provisioning calls it and requires it. Usage: test/nm-connectivity-container-test.sh [image]
+# trixie container the way the device pack's provisioning runs it (from the unpacked image layout); the pack's own
+# tests check that its provisioning calls and requires the step. Usage: test/nm-connectivity-container-test.sh [image]
 set -uo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 image=${1:-debian:trixie}
 fails=0
 check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
-check "provisioning runs the network step (3e)" "grep -q 'bash \"\$here/network/nm-connectivity.sh\"' '$here/provision-phone.sh'"
-check "provisioning refuses a bundle without it" "grep -q 'network/nm-connectivity.sh network/nm-connectivity.conf' '$here/provision-phone.sh'"
 out=$(docker run --rm -v "$here/bundle:/image:ro" "$image" bash -c '
   set -u; S=/image/network/nm-connectivity.sh; C=/etc/NetworkManager/conf.d/50-chariox-connectivity.conf
   echo "== no NetworkManager"; bash $S; [ -e /etc/NetworkManager ] && echo "WROTE-WITHOUT-NM"

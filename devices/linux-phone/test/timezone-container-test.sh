@@ -10,9 +10,7 @@ RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no
 DOCKER
 docker run --rm -i -v "$here:/phone:ro" chariox-timezone-test:trixie bash -euo pipefail <<'TEST'
 cd /phone
-shellcheck --severity=warning provision-phone.sh test/timezone-container-test.sh bundle/network/install-timezone.sh
-grep -Fq 'bash "$here/network/install-timezone.sh"' provision-phone.sh
-grep -Fq 'mobile-broadband-provider-info' provision-phone.sh
+shellcheck --severity=warning test/timezone-container-test.sh bundle/network/install-timezone.sh
 # PID 1 is bash. Have systemctl perform the real enable and stand in for the running service.
 systemctl() {
   case "$1" in

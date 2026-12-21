@@ -10,8 +10,6 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 image=${1:-debian:trixie}
 fails=0
 check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
-check "provisioning runs the step and refuses a bundle without it" \
-  "grep -q 'bash \"\$here/network/install-resolver-fallback.sh\"' '$here/provision-phone.sh' && grep -q 'network/install-resolver-fallback.sh network/chariox-resolver-fallback.conf' '$here/provision-phone.sh'"
 out=$(docker run --rm --privileged -v "$here/bundle:/image:ro" "$image" bash -c '
   set -u
   export DEBIAN_FRONTEND=noninteractive
