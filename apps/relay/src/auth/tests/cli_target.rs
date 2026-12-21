@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[test]
@@ -19,7 +20,7 @@ fn generated_machine_client_command_passes_signed_relay_target_admission() {
         serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
         fixture["claims"]
     );
-    let claims = parse_cloud_jwt_claims(&payload).unwrap();
+    let (claims, _) = parse_cloud_jwt_claims(&payload).unwrap();
     let canonical = fixture["parsedTarget"]["daemonId"].as_str().unwrap();
     let alias = fixture["requestedAlias"].as_str().unwrap();
     assert!(fixture["parsedTarget"]["daemonAlias"].is_null());

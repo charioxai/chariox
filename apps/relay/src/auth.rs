@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
@@ -10,7 +11,10 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::sync::watch;
 
+mod account_issuer;
 mod kernel_issuer;
+
+pub use account_issuer::AccountIssuer;
 
 pub use kernel_issuer::{
     encode_kernel_issued_client_token, encode_kernel_issuer_public_key, kernel_issuer_id,
@@ -392,6 +396,14 @@ impl RelayAuthVerifier {
         Self::SharedToken(SharedTokenVerifier::new(expected_token))
     }
 
+    pub fn account(issuer: AccountIssuer, now_ms: Option<u64>) -> Self {
+        Self::ScopedToken(ScopedTokenVerifier {
+            account_issuer: Some(issuer),
+            now_ms,
+            ..Default::default()
+        })
+    }
+
     pub fn scoped_hmac(issuer_secrets: BTreeMap<String, String>, now_ms: Option<u64>) -> Self {
         Self::ScopedToken(ScopedTokenVerifier::new(
             BTreeMap::new(),
@@ -493,6 +505,7 @@ impl SharedTokenVerifier {
 
 #[derive(Debug, Clone, Default)]
 pub struct ScopedTokenVerifier {
+    account_issuer: Option<AccountIssuer>,
     accepted_tokens: BTreeMap<String, RelayTokenClaims>,
     issuer_secrets: BTreeMap<String, String>,
     now_ms: Option<u64>,
@@ -506,6 +519,7 @@ impl ScopedTokenVerifier {
         now_ms: Option<u64>,
     ) -> Self {
         Self {
+            account_issuer: None,
             accepted_tokens,
             issuer_secrets,
             now_ms,
@@ -524,12 +538,19 @@ impl ScopedTokenVerifier {
         &self,
         request: RelayAuthRequest<'_>,
     ) -> Result<VerifiedRelayIdentity, RelayAuthError> {
-        if self.accepted_tokens.is_empty() && self.issuer_secrets.is_empty() {
+        if self.account_issuer.is_none()
+            && self.accepted_tokens.is_empty()
+            && self.issuer_secrets.is_empty()
+        {
             return Err(RelayAuthError::ScopedTokensUnavailable);
         }
-        let claims = match self.accepted_tokens.get(request.token) {
-            Some(claims) => claims.clone(),
-            None => self.verify_signed_token(request.token)?,
+        let claims = if let Some(issuer) = &self.account_issuer {
+            issuer.verify(request.token)?
+        } else {
+            match self.accepted_tokens.get(request.token) {
+                Some(claims) => claims.clone(),
+                None => self.verify_signed_token(request.token)?,
+            }
         };
         let now_ms = self.now_ms.unwrap_or_else(current_unix_ms);
         validate_claims(&claims, request.action, request.target, Some(now_ms))?;
@@ -562,7 +583,7 @@ impl ScopedTokenVerifier {
         }
 
         let signed = decode_jwt_hmac_token_parts(token)?;
-        let claims = parse_cloud_jwt_claims(&signed.claims_payload)?;
+        let (claims, _) = parse_cloud_jwt_claims(&signed.claims_payload)?;
         let secret = self
             .issuer_secrets
             .get(&claims.issuer)
@@ -632,6 +653,7 @@ struct JwtHeader {
 
 #[derive(Debug, Clone, Deserialize)]
 struct CloudJwtClaims {
+    aud: Option<String>,
     iss: String,
     sub: String,
     subject_kind: RelaySubjectKind,
@@ -724,33 +746,38 @@ fn decode_jwt_hmac_token_parts(token: &str) -> Result<DecodedScopedToken, RelayA
     })
 }
 
-fn parse_cloud_jwt_claims(payload: &[u8]) -> Result<RelayTokenClaims, RelayAuthError> {
+fn parse_cloud_jwt_claims(
+    payload: &[u8],
+) -> Result<(RelayTokenClaims, Option<String>), RelayAuthError> {
     let claims = serde_json::from_slice::<CloudJwtClaims>(payload)
         .map_err(|_| RelayAuthError::InvalidToken)?;
-    Ok(RelayTokenClaims {
-        issuer: claims.iss,
-        subject: claims.sub,
-        subject_kind: claims.subject_kind,
-        realm_id: claims.realm_id,
-        allowed_actions: claims
-            .allowed_actions
-            .into_iter()
-            .map(parse_cloud_action)
-            .collect::<Result<Vec<_>, _>>()?,
-        allowed_targets: claims.allowed_targets,
-        issued_at_ms: claims.iat.saturating_mul(1000),
-        expires_at_ms: claims.exp.saturating_mul(1000),
-        token_id: claims.jti,
-        account_id: claims.account_id,
-        organization_id: claims.organization_id,
-        user_id: claims.user_id,
-        device_id: claims.device_id,
-        machine_id: claims.machine_id,
-        client_id: claims.client_id,
-        session_id: claims.session_id,
-        public_key_thumbprint: claims.public_key_thumbprint,
-        entitlements_version: claims.entitlements_version,
-    })
+    Ok((
+        RelayTokenClaims {
+            issuer: claims.iss,
+            subject: claims.sub,
+            subject_kind: claims.subject_kind,
+            realm_id: claims.realm_id,
+            allowed_actions: claims
+                .allowed_actions
+                .into_iter()
+                .map(parse_cloud_action)
+                .collect::<Result<Vec<_>, _>>()?,
+            allowed_targets: claims.allowed_targets,
+            issued_at_ms: claims.iat.saturating_mul(1000),
+            expires_at_ms: claims.exp.saturating_mul(1000),
+            token_id: claims.jti,
+            account_id: claims.account_id,
+            organization_id: claims.organization_id,
+            user_id: claims.user_id,
+            device_id: claims.device_id,
+            machine_id: claims.machine_id,
+            client_id: claims.client_id,
+            session_id: claims.session_id,
+            public_key_thumbprint: claims.public_key_thumbprint,
+            entitlements_version: claims.entitlements_version,
+        },
+        claims.aud,
+    ))
 }
 
 fn parse_cloud_action(action: String) -> Result<RelayAction, RelayAuthError> {

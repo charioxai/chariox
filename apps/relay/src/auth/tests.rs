@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 mod cli_target;
@@ -228,7 +229,7 @@ fn conformance_token_carries_session_id_through_claim_parsing() {
     let claims_payload = URL_SAFE_NO_PAD
         .decode(parts[1])
         .expect("conformance claims decode");
-    let claims = parse_cloud_jwt_claims(&claims_payload).expect("conformance claims parse");
+    let (claims, _) = parse_cloud_jwt_claims(&claims_payload).expect("conformance claims parse");
     assert_eq!(claims.session_id.as_deref(), Some("session-1"));
 }
 
