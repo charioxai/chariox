@@ -4359,3 +4359,49 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-10/MP-11: image-set() with parenthesized URLs, bare strings, parameterized type(), and quoted content strings sanitizes and preloads 2x at DPR 2', () => mirrored(
+  `<link rel="stylesheet" href="http://localhost:PORT/imgset.css">
+   <div class="wiki"></div>
+   <div class="paren"></div>
+   <div class="typed"></div>
+   <div class="quoted"></div>`,
+  async ({ next }) => {
+    const delivered = [];
+    const sheets = [];
+    const fills = () => new Set(delivered.map(r => /fill="#(\w+)"/.exec(Buffer.from(r.data_base64, 'base64').toString())?.[1]).filter(Boolean));
+    const expected = ['11aa22', '33bb44', '55cc66'];
+    for (let i = 0; i < 24 && !expected.every(c => fills().has(c)); i++) {
+      const p = await next(400);
+      delivered.push(...p.resources);
+      for (const s of Object.values(p.sheets ?? {})) sheets.push(s);
+      for (const op of p.ops ?? []) if (op.op === 'css') sheets.push(op.css);
+    }
+    const got = fills();
+    for (const color of expected) {
+      assert.equal(got.has(color), true, `expected 2x image-set resource #${color} to arrive (got: ${[...got].join(',')})`);
+    }
+    const allCss = sheets.join('\n');
+    assert.equal(allCss.includes('Icon_(2x).svg'), false, 'raw image-set 2x URL must be sanitized to mr:rN');
+    assert.equal(allCss.includes('b_(2x).svg'), false, 'raw image-set URL after ) in quoted string must be sanitized to mr:rN');
+    assert.equal(allCss.includes("image-set('literal' 1x)"), true, 'image-set() inside quoted content string must not be rewritten');
+  },
+  {
+    '/Icon_(1x).svg': SVG('aa1111'),
+    '/Icon_(2x).svg': SVG('11aa22'),
+    '/a).svg': SVG('aa2222'),
+    '/b_(2x).svg': SVG('33bb44'),
+    '/t1.svg': SVG('aa3333'),
+    '/t2.svg': SVG('55cc66'),
+    '/imgset.css': {
+      type: 'text/css',
+      body: [
+        '.wiki { --bg-wiki: image-set(url("/Icon_(1x).svg") 1x, "/Icon_(2x).svg" 2x); width: 30px; height: 40px; background-image: var(--bg-wiki); }',
+        '.paren { --bg-paren: image-set("/a).svg" 1x, "/b_(2x).svg" 2x); width: 30px; height: 40px; background-image: var(--bg-paren); }',
+        '.typed { width: 30px; height: 40px; background-image: image-set(linear-gradient(rgb(1, 2, 3), rgb(4, 5, 6)) 1x, url("/t2.svg") 2x type("image/svg+xml; charset=utf-8")); }',
+        `.quoted::before { content: "image-set('literal' 1x)"; }`,
+      ].join('\n'),
+    },
+  },
+  { device_scale_factor: 2 },
+));

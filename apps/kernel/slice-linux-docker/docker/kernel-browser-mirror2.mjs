@@ -50,7 +50,37 @@ const FIRST_PAINT_SHEET = 32 * 1024;
 // user input echoes or navigations on bandwidth-limited links.
 const BULK_PACKET_BYTES = 32 * 1024;
 // The observer's own patterns: a sheet's image-set() options (loadViewerOptions) and selectors on a link's or element's value (sheetCss).
-const IMAGE_SET = /image-set\(([^()]*(?:\([^()]*\)[^()]*)*)\)/gi;
+const extractImageSets = css => {
+  if (!/image-set\(/i.test(css)) return '';
+  const openRe = /(?:-webkit-)?image-set\(/iy;
+  const out = [];
+  for (let i = 0; i < css.length;) {
+    const c = css[i];
+    if (c === '\\') { i += 2; continue; }
+    if (c === '"' || c === "'") { for (i++; i < css.length && css[i] !== c && css[i] !== '\n'; i++) if (css[i] === '\\') i++; i++; continue; }
+    if (c === '/' && css[i + 1] === '*') { const end = css.indexOf('*/', i + 2); i = end < 0 ? css.length : end + 2; continue; }
+    if ((c === '-' || c === 'i' || c === 'I') && (i === 0 || !/[a-zA-Z0-9_-]/.test(css[i - 1]))) {
+      openRe.lastIndex = i;
+      const m = openRe.exec(css);
+      if (m) {
+        let j = i + m[0].length, depth = 1;
+        while (j < css.length && depth > 0) {
+          const ch = css[j];
+          if (ch === '\\') { j += 2; continue; }
+          if (ch === '"' || ch === "'") { for (j++; j < css.length && css[j] !== ch && css[j] !== '\n'; j++) if (css[j] === '\\') j++; j = Math.min(j + 1, css.length); continue; }
+          if (ch === '/' && css[j + 1] === '*') { const end = css.indexOf('*/', j + 2); j = end < 0 ? css.length : end + 2; continue; }
+          if (ch === '(') depth++; else if (ch === ')') depth--;
+          j++;
+        }
+        if (depth === 0) out.push(css.slice(i, j));
+        i = j;
+        continue;
+      }
+    }
+    i++;
+  }
+  return out.join(' ');
+};
 const VALUE_SELECTOR = { href: /\[\s*chariox-href\s*[~|^$*]?=/i, src: /\[\s*chariox-src\s*[~|^$*]?=/i };
 // A font sent as a subset is checked against the document's characters at most this often.
 const FONT_REFRESH_MS = 1000;
@@ -1577,7 +1607,7 @@ export class Mirror2 {
     // retains: the page's usedCss would answer null for it). A url() is `mr:r<n>` (its occurrence number, the shape of a key, which the sanitizer's
     // last pass requires) until its key is known.
     const drafts = sheets.map((sheet, i) => { const urls = []; return { urls, css: sanitizeMirrorCss(bodies[i], sheet.url, (value, base, kind) => { urls.push([value, base, kind]); return `r${urls.length}`; }) }; });
-    const parts = drafts.map(({ urls, css }) => { const densityMedia = densityMediaCss(css); return { urls, imageSets: /image-set\(/i.test(css) ? [...css.matchAll(IMAGE_SET)].map(match => match[0]).join(' ') : '', ...(densityMedia ? { densityMedia } : {}), values: ['href', 'src'].filter(name => VALUE_SELECTOR[name].test(css)) }; });
+    const parts = drafts.map(({ urls, css }) => { const densityMedia = densityMediaCss(css); return { urls, imageSets: extractImageSets(css), ...(densityMedia ? { densityMedia } : {}), values: ['href', 'src'].filter(name => VALUE_SELECTOR[name].test(css)) }; });
     const resourceKeys = await this.evaluate(world, `${world.ref}.sheetKeys(${JSON.stringify(parts)})`);
     const css = drafts.map(({ css }, i) => css.replace(/url\("mr:r(\d+)"\)/g, (_, n) => resourceKeys[i][n - 1] ? `url("mr:${resourceKeys[i][n - 1]}")` : 'none')).join('');
     // A first paint prunes the rules no element uses. The page answers only which selectors are in use (usedSelectors, the

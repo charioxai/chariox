@@ -126,15 +126,63 @@ export function sanitizeMirrorCss(text, base, resource) {
     let result = '', depth = 0;
     for (let i = 0; i < body.length; i++) {
       const c = body[i];
-      if (c === '"' || c === "'") { let end = i + 1; while (end < body.length && body[end] !== c) end += body[end] === '\\' ? 2 : 1; const string = body.slice(i, end + 1); result += depth ? string : `url(${string})`; i = end; continue; }
-      if (c === '(') depth++; else if (c === ')') depth--;
+      if (c === '\\') { result += body.slice(i, i + 2); i++; continue; }
+      if (c === '/' && body[i + 1] === '*') { const end = body.indexOf('*/', i + 2), next = end < 0 ? body.length : end + 2; result += body.slice(i, next); i = next - 1; continue; }
+      if (c === '"' || c === "'") { let end = i + 1; while (end < body.length && body[end] !== c) end += body[end] === '\\' ? 2 : 1; const stop = Math.min(end + 1, body.length), string = body.slice(i, stop); result += depth ? string : `url(${string})`; i = stop - 1; continue; }
+      if (c === '(') depth++; else if (c === ')') depth = Math.max(0, depth - 1);
       result += c;
+    }
+    return result;
+  };
+  const rewriteImageSets = cssText => {
+    let result = '', i = 0;
+    const openRe = /(?:-webkit-)?image-set\(/iy;
+    while (i < cssText.length) {
+      const c = cssText[i];
+      if (c === '\\') { result += cssText.slice(i, i + 2); i += 2; continue; }
+      if (c === '"' || c === "'") {
+        const start = i;
+        for (i++; i < cssText.length && cssText[i] !== c && cssText[i] !== '\n'; i++) if (cssText[i] === '\\') i++;
+        i = Math.min(i + 1, cssText.length);
+        result += cssText.slice(start, i);
+        continue;
+      }
+      if (c === '/' && cssText[i + 1] === '*') {
+        const end = cssText.indexOf('*/', i + 2), next = end < 0 ? cssText.length : end + 2;
+        result += cssText.slice(i, next);
+        i = next;
+        continue;
+      }
+      if ((c === '-' || c === 'i' || c === 'I') && (i === 0 || !/[a-zA-Z0-9_-]/.test(cssText[i - 1]))) {
+        openRe.lastIndex = i;
+        const m = openRe.exec(cssText);
+        if (m) {
+          const bodyStart = i + m[0].length;
+          let j = bodyStart, depth = 1;
+          while (j < cssText.length && depth > 0) {
+            const ch = cssText[j];
+            if (ch === '\\') { j += 2; continue; }
+            if (ch === '"' || ch === "'") { for (j++; j < cssText.length && cssText[j] !== ch && cssText[j] !== '\n'; j++) if (cssText[j] === '\\') j++; j = Math.min(j + 1, cssText.length); continue; }
+            if (ch === '/' && cssText[j + 1] === '*') { const end = cssText.indexOf('*/', j + 2); j = end < 0 ? cssText.length : end + 2; continue; }
+            if (ch === '(') depth++;
+            else if (ch === ')') depth--;
+            j++;
+          }
+          const closed = depth === 0;
+          const body = cssText.slice(bodyStart, closed ? j - 1 : j);
+          result += `${m[0]}${imageSetUrls(body)}${closed ? ')' : ''}`;
+          i = j;
+          continue;
+        }
+      }
+      result += c;
+      i++;
     }
     return result;
   };
   // Custom properties and var()-bearing declarations keep their source tokens,
   // so every url() spelling occurs; image-set() strings are URLs too.
-  if (/image-set\(/i.test(out)) out = out.replace(/((?:-webkit-)?image-set\()([^()]*(?:\([^()]*\)[^()]*)*)\)/gi, (_, open, body) => `${open}${imageSetUrls(body)})`);
+  if (/image-set\(/i.test(out)) out = rewriteImageSets(out);
   const urls = /url\(/i.test(out), fontFaces = !urls ? [] : [...out.matchAll(/@font-face\s*\{[^}]*\}/g)].map(match => [match.index, match.index + match[0].length]);
   const unescape = value => value.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|([\s\S]))/g, (_, hex, char) => hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff) || 0xfffd) : char);
   if (urls) out = out.replace(/url\(\s*(?:"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|((?:[^)\s"'\\]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n])*))\s*\)/gi, (_, double, single, bare, at) => {
@@ -785,12 +833,51 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const image = doc.createElement('img'); image.onload = wake; image.src = url; loads.set(url, image);
       };
       const urlForKey = key => [...urlKeys.values()].find(entry => entry.key === key)?.url;
+      const scanImageSets = text => {
+        const spans = [];
+        if (!/image-set\(/i.test(text)) return spans;
+        const openRe = /(?:-webkit-)?image-set\(/iy;
+        for (let i = 0; i < text.length;) {
+          const c = text[i];
+          if (c === '\\') { i += 2; continue; }
+          if (c === '"' || c === "'") { for (i++; i < text.length && text[i] !== c && text[i] !== '\n'; i++) if (text[i] === '\\') i++; i++; continue; }
+          if (c === '/' && text[i + 1] === '*') { const end = text.indexOf('*/', i + 2); i = end < 0 ? text.length : end + 2; continue; }
+          if ((c === '-' || c === 'i' || c === 'I') && (i === 0 || !/[a-zA-Z0-9_-]/.test(text[i - 1]))) {
+            openRe.lastIndex = i;
+            const m = openRe.exec(text);
+            if (m) {
+              const bodyStart = i + m[0].length;
+              let j = bodyStart, depth = 1;
+              while (j < text.length && depth > 0) {
+                const ch = text[j];
+                if (ch === '\\') { j += 2; continue; }
+                if (ch === '"' || ch === "'") { for (j++; j < text.length && text[j] !== ch && text[j] !== '\n'; j++) if (text[j] === '\\') j++; j = Math.min(j + 1, text.length); continue; }
+                if (ch === '/' && text[j + 1] === '*') { const end = text.indexOf('*/', j + 2); j = end < 0 ? text.length : end + 2; continue; }
+                if (ch === '(') depth++; else if (ch === ')') depth--;
+                j++;
+              }
+              if (depth === 0) spans.push({ start: i, end: j, body: text.slice(bodyStart, j - 1) });
+              i = j;
+              continue;
+            }
+          }
+          i++;
+        }
+        return spans;
+      };
+      const stripImageSets = text => {
+        const spans = scanImageSets(text);
+        if (!spans.length) return text;
+        let out = '', from = 0;
+        for (const s of spans) { out += text.slice(from, s.start); from = s.end; }
+        return out + text.slice(from);
+      };
       if (/image-set\(/i.test(css)) {
-        for (const [, body] of css.matchAll(/image-set\(([^()]*(?:\([^()]*\)[^()]*)*)\)/gi)) {
+        for (const { body } of scanImageSets(css)) {
           const options = topLevel(body).flatMap(option => {
             const key = /url\("mr:(r\d+)"\)/.exec(option)?.[1], type = /type\(\s*["']([^"']*)["']\s*\)/i.exec(option)?.[1];
             const resolution = /(?:^|\s)(\d*\.?\d+)(x|dppx|dpi|dpcm)\s*$/i.exec(option.replace(/(?:url|type)\([^)]*\)/gi, ' '));
-            return key && (!type || IMAGE_TYPES.test(type.trim())) ? [{ key, scale: resolution ? resolution[1] * RESOLUTION[resolution[2].toLowerCase()] : 1 }] : [];
+            return key && (!type || IMAGE_TYPES.test(type.split(';')[0].trim())) ? [{ key, scale: resolution ? resolution[1] * RESOLUTION[resolution[2].toLowerCase()] : 1 }] : [];
           }).sort((a, b) => a.scale - b.scale);
           const pick = options.find(option => option.scale >= viewerDensity) ?? options.at(-1);
           if (pick) preload(urlForKey(pick.key));
@@ -807,7 +894,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             if (extra.some(m => !mediaMatchesAt(m, viewerDensity, doc))) continue;
             if (outerAtHost && extra.every(m => mediaMatchesAt(m, window.devicePixelRatio, doc))) continue;
             if (keep && !keep(selector)) continue;
-            for (const [, key] of decls.replace(/(?:-webkit-)?image-set\([^()]*(?:\([^()]*\)[^()]*)*\)/gi, '').matchAll(/url\("mr:(r\d+)"\)/g)) {
+            for (const [, key] of stripImageSets(decls).matchAll(/url\("mr:(r\d+)"\)/g)) {
               preload(urlForKey(key));
             }
           }
