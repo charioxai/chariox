@@ -82,6 +82,8 @@ export type SettingsServices = {
   readonly roomBrowser?: RoomBrowserHost
   /** Optional Wi-Fi page renderer (owned by row 1040 / c#1051) mounted into the Settings > Wi-Fi slot. */
   readonly renderWifi?: ((context: import("./device-settings/device-settings-page.js").WifiPageSlotContext) => ReactNode) | undefined
+  /** Optional outdated-machine upgrade action/dialog renderer mounted into Settings > Software Update (row 1470). */
+  readonly renderOutdatedUpgrade?: ((kernel: OutlineKernel) => ReactNode) | undefined
   /** Opens the shared uninstall confirmation dialog for a non-system installed App. */
   readonly onUninstallApp?: (app: UninstallAppRequest) => void
   readonly request: SettingsRequest | null
@@ -362,7 +364,7 @@ export function SettingsWindow({ services, programs, request, section: initial }
           <Suspense fallback={<div className="settings-window" data-wifi-settings role="status">Checking Wi-Fi…</div>}>
             <LazyWifiSettings key={context.kernelId} {...context} active={programs.current && (!phone || detail)} openVault={() => services.accounts.openVault(selectedKernel)} />
           </Suspense>
-        ))} /> : <div className="settings-window"><small className="nav-row-count">Loading…</small></div>) : <LazySettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} />}</Suspense></section> : null}
+        ))} /> : <div className="settings-window"><small className="nav-row-count">Loading…</small></div>) : <LazySettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} onOpenMachines={() => chooseSection("machines")} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} />}</Suspense></section> : null}
       </div>
     </section>
   )

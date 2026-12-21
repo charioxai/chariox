@@ -6,10 +6,10 @@
 // button, restart note, and "Update on all machines"); providers (Codex, Claude, Antigravity, OpenCode) follow in a
 // "Providers" list with Update all / Update all machines at the top and Update + "Update on all machines" on each line.
 // Uses the shared SettingsRow component.
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 
-import { componentName, componentUpdateFailureText, matchingUpdatesAcrossMachines, updatable, type ComponentUpdateLine } from "@chariox/terminal-domain"
+import { componentName, componentUpdateFailureText, kernelConnectivityLabel, matchingUpdatesAcrossMachines, needsUpdate, updatable, updateThenRestartHint, type ComponentUpdateLine, type OutlineKernel } from "@chariox/terminal-domain"
 
 import type { ComponentUpdates } from "./data/use-component-updates.js"
 import { Icon } from "./icon.js"
@@ -74,11 +74,21 @@ function countSummary(readyCount: number, applyingCount: number): string {
   return "Updating…"
 }
 
-export function SoftwareUpdate({ updates }: { readonly updates: ComponentUpdates }) {
+export function SoftwareUpdate({
+  updates,
+  renderOutdatedUpgrade,
+  onOpenMachines,
+}: {
+  readonly updates: ComponentUpdates
+  readonly renderOutdatedUpgrade?: ((kernel: OutlineKernel) => ReactNode) | undefined
+  readonly onOpenMachines?: (() => void) | undefined
+}) {
   // The one machine the top-bar chip selected; another machine's updates are read by selecting it there.
-  const selectedKernelId = useSelectedMachine().kernel?.id ?? null
+  const selectedKernel = useSelectedMachine().kernel
+  const selectedKernelId = selectedKernel?.id ?? null
   const { view, outcomes, check, apply, skip, ownMachinesCount, machineIdForKernel, reportedForMachine } = updates
   useEffect(check, [check])
+  const outdated = Boolean(selectedKernel && needsUpdate(selectedKernel))
 
   const selectedMachineId = machineIdForKernel(selectedKernelId)
   const lines = selectedMachineId ? view.lines.filter(line => line.entry.machineId === selectedMachineId) : []
@@ -191,7 +201,30 @@ export function SoftwareUpdate({ updates }: { readonly updates: ComponentUpdates
     <div className="settings-window" data-software-update data-selected-machine={selectedMachineId ?? ""}>
       <h2 className="settings-window-title">Software Update</h2>
 
-      {lines.length === 0 ? (
+      {outdated && selectedKernel ? (
+        <section className="software-update-system" aria-label="Machine update required" data-outdated-machine-update>
+          <div className="software-update-system-head">
+            <div className="software-update-system-title">
+              <span className="settings-kernel-name">Update needed</span>
+            </div>
+            <div className="software-update-actions">
+              {onOpenMachines ? (
+                <button
+                  type="button"
+                  className="button-secondary"
+                  data-action="open-machines-settings"
+                  onClick={onOpenMachines}
+                >
+                  Open Machines
+                </button>
+              ) : null}
+              {renderOutdatedUpgrade ? renderOutdatedUpgrade(selectedKernel) : null}
+            </div>
+          </div>
+          <p className="software-update-note">{kernelConnectivityLabel(selectedKernel)}</p>
+          <p className="software-update-note">{updateThenRestartHint}. Run Chariox Setup with --upgrade on that machine, or manage it in Machines.</p>
+        </section>
+      ) : lines.length === 0 ? (
         <div className="settings-kernels">
           <SettingsRow
             label={machineReported ? "Everything is up to date." : "No machine reports its updates yet."}

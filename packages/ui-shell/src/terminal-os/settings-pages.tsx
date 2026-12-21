@@ -43,6 +43,7 @@ export default function SettingsSectionPage({
   phone,
   PhoneBack,
   onCustomize,
+  onOpenMachines,
   updateRequest,
   dictationRequest,
   voice,
@@ -58,6 +59,7 @@ export default function SettingsSectionPage({
   readonly phone: boolean
   readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined
   readonly onCustomize: () => void
+  readonly onOpenMachines?: (() => void) | undefined
   readonly updateRequest: SettingsRequest | null
   readonly dictationRequest: SettingsRequest | null
   readonly voice: KernelVoice | undefined
@@ -66,7 +68,7 @@ export default function SettingsSectionPage({
   if (section === "appearance") return <AppearancePage services={services} onCustomize={onCustomize} phone={phone} PhoneBack={PhoneBack} />
   if (section === "notification-settings") return <Suspense fallback={null}><LazyNotificationsSettingsPage navigator={programs.navigator} kernels={kernels} storage={services.storage} principal={services.principal} /></Suspense>
   if (section === "machines") return <Machines services={services} phone={phone} updateKernelId={updateRequest?.kernelId ?? null} />
-  if (section === "updates") return <SoftwareUpdate updates={services.updates} />
+  if (section === "updates") return <SoftwareUpdate updates={services.updates} renderOutdatedUpgrade={services.renderOutdatedUpgrade} onOpenMachines={onOpenMachines} />
   if (section === "lock" && services.accounts.navigator) {
     return <Suspense fallback={null}><LazyLockSettingsPage key={shown} navigator={services.accounts.navigator} kernels={selectedTargets} storage={services.storage} principal={services.principal} /></Suspense>
   }

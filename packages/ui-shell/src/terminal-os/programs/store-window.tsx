@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chariox Store window: browse, search, inspect details, install/update on a chosen machine, and open.
 // Uninstall intentionally lives OUTSIDE the Store.
-import { useEffect, useMemo, useState } from "react"
-import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
+import { useEffect, useMemo, useRef, useState } from "react"
+import { pickDefaultStoreKernel, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { useAppStore, type StoreInstallTracker } from "../data/use-app-store.js"
 import { Icon } from "../icon.js"
 import { KernelStatusOf } from "../kernel-status.js"
@@ -67,18 +67,14 @@ export function StoreWindow({
   readonly openApp: (kernelId: KernelId, installationId: string, name: string) => void
 }) {
   ensureStoreStyles()
-  const ownKernels = useMemo(() => kernels.filter(k => !k.shared), [kernels])
-  const [selectedKernelId, setSelectedKernelId] = useState<KernelId | null>(() => {
-    if (initialKernelId && ownKernels.some(k => k.id === initialKernelId)) return initialKernelId
-    return ownKernels[0]?.id ?? null
-  })
-
-  useEffect(() => {
-    if (selectedKernelId && ownKernels.some(k => k.id === selectedKernelId)) return
-    setSelectedKernelId(ownKernels[0]?.id ?? null)
-  }, [ownKernels, selectedKernelId])
-
   const kernelStore = useStore(navigator.kernels)
+  const ownKernels = useMemo(() => kernels.filter(k => !k.shared), [kernels])
+  const userPickedRef = useRef(false)
+  const [unusableKernelIds, setUnusableKernelIds] = useState<ReadonlySet<KernelId>>(() => new Set())
+  const [selectedKernelId, setSelectedKernelId] = useState<KernelId | null>(() =>
+    pickDefaultStoreKernel(ownKernels, navigator.kernels.get(), null, initialKernelId, new Set()),
+  )
+
   const targetKernel = ownKernels.find(k => k.id === selectedKernelId) ?? null
   const [machineMenu, setMachineMenu] = useState<HTMLElement | null>(null)
   const [query, setQuery] = useState("")
@@ -89,6 +85,28 @@ export function StoreWindow({
     selectedKernelId,
     selectedAppId,
   )
+
+  useEffect(() => {
+    if (!selectedKernelId || userPickedRef.current || loading) return
+    if (!notConfigured && !error) return
+    setUnusableKernelIds(prev => {
+      if (prev.has(selectedKernelId)) return prev
+      const next = new Set(prev)
+      next.add(selectedKernelId)
+      return next
+    })
+  }, [selectedKernelId, notConfigured, error, loading])
+
+  useEffect(() => {
+    const current = selectedKernelId ? ownKernels.find(k => k.id === selectedKernelId) ?? null : null
+    if (!current) {
+      setSelectedKernelId(pickDefaultStoreKernel(ownKernels, kernelStore, null, initialKernelId, unusableKernelIds))
+      return
+    }
+    if (userPickedRef.current) return
+    const next = pickDefaultStoreKernel(ownKernels, kernelStore, selectedKernelId, initialKernelId, unusableKernelIds)
+    if (next && next !== selectedKernelId) setSelectedKernelId(next)
+  }, [ownKernels, kernelStore, initialKernelId, selectedKernelId, unusableKernelIds])
 
   const machineChoices = useMemo(
     () => ownKernels.map(kernel => ({ value: kernel.id, label: kernel.name })),
@@ -170,6 +188,7 @@ export function StoreWindow({
             )}
             onClose={() => setMachineMenu(null)}
             onChoose={value => {
+              userPickedRef.current = true
               setSelectedKernelId(value as KernelId)
               setMachineMenu(null)
             }}

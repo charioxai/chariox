@@ -412,6 +412,10 @@ const accessExpiredAdvice: Readonly<Record<RelayTokenIssuer, string>> = {
 /** Whether what a row stands for is a kernel whose state is Update needed. */
 export const needsUpdate = (source: { readonly connectivity?: KernelConnectivity | null }) => source.connectivity?.state === "needs-update"
 
+/** Human-readable connectivity label for a kernel (keeps view code off `.connectivity`). */
+export const kernelConnectivityLabel = (source: { readonly connectivity?: KernelConnectivity | null }): string =>
+  source.connectivity ? connectivityLabel(source.connectivity) : ""
+
 
 /**
  * The seam for a kernel presence event (kernel id, online, offline or degraded, since): it writes what the directory writes, and every

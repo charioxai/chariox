@@ -441,6 +441,7 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .agent-option-choices hr { margin: 4px 0; border: 0; border-top: var(--rule); }
 .terminal-os .kernel-choice-name > span, .terminal-os .kernel-choice-name > small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .kernel-choice-name > small { color: var(--muted); }
+.terminal-os [data-kernel-needs-update] .kernel-choice-name > small { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
 .terminal-os .agent-option-choices .settings-kernel { display: flex; align-items: center; width: 100%; min-width: 0; }
 .terminal-os .settings-kernel > .agent-option-choice { width: 100%; flex: 1; min-width: 0; }
 .terminal-os .icon-chevron.expanded { transform: rotate(90deg); }

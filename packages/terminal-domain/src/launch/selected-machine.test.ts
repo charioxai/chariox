@@ -5,7 +5,7 @@ import test from "node:test"
 
 import type { ClientStorage } from "../platform/client-storage.js"
 import type { KernelId } from "../platform/kernel-link.js"
-import { readSelectedMachine, resolveSelectedMachine, saveSelectedMachine, selectedMachineStoragePrefix } from "./selected-machine.js"
+import { pickDefaultStoreKernel, readSelectedMachine, resolveSelectedMachine, saveSelectedMachine, selectedMachineStoragePrefix } from "./selected-machine.js"
 
 const id = (name: string) => name as KernelId
 function memoryStorage(): ClientStorage {
@@ -47,4 +47,14 @@ test("a picked machine that no list shows any more (given up as unreachable) is 
   assert.equal(resolveSelectedMachine(id("mac"), machines)?.id, "mac")
   assert.equal(resolveSelectedMachine(null, machines)?.id, "phone", "but it is never the default")
   assert.equal(resolveSelectedMachine(id("removed"), machines)?.id, "phone")
+})
+
+test("row 1469: pickDefaultStoreKernel skips unreachable and unusable own machines for a connected Store-enabled machine", () => {
+  const lima = kernel("lima-phoneusb", "unreachable")
+  const k9afb = kernel("9afb", "connected")
+  const studio = kernel("studio", "connected")
+  const store = { order: [lima.id, k9afb.id, studio.id], byId: { [lima.id]: lima, [k9afb.id]: k9afb, [studio.id]: studio } } as never
+  assert.equal(pickDefaultStoreKernel([lima, k9afb, studio], store, null, lima.id, new Set()), k9afb.id)
+  assert.equal(pickDefaultStoreKernel([lima, k9afb, studio], store, k9afb.id, lima.id, new Set([k9afb.id])), studio.id)
+  assert.equal(pickDefaultStoreKernel([lima, k9afb, studio], store, studio.id, lima.id, new Set([k9afb.id])), studio.id)
 })

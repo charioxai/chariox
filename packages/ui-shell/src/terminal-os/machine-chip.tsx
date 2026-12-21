@@ -16,6 +16,7 @@ import { KernelStatusOf, machineChipPhoneStatus } from "./kernel-status.js"
 import { KernelChooser } from "./lazy-surfaces.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useStore } from "./use-store.js"
+import { windowKeyOf } from "./window-registry.js"
 
 export function MachineChip({ navigator, kernels: outline, desk, updateBadge, compact = false }: { readonly navigator: Navigator; readonly kernels: readonly OutlineKernel[]; readonly desk: Desk | null; /** How many updates wait on a machine (row 989): shown beside it in the menu. */ readonly updateBadge?: ((id: KernelId) => number) | undefined; readonly compact?: boolean }) {
   const kernels = useStore(navigator.kernels)
@@ -25,6 +26,7 @@ export function MachineChip({ navigator, kernels: outline, desk, updateBadge, co
   const [chooser, setChooser] = useState<HTMLElement | null>(null)
   const focusedFrame = desk?.windows.find(frame => frame.id === desk.focusedWindowId && !frame.minimized)
   const focusedTab = focusedFrame ? activeTabForFrame(focusedFrame) : null
+  const inSettings = focusedTab !== null && windowKeyOf(focusedTab) === "settings"
   // A Room follows its agent's machine; the warning icon only appears when that is not the machine the services show.
   const agentMachine = selected && focusedTab?.kind === "room" ? outline.find(candidate => candidate.id === focusedTab.kernel && candidate.id !== selected.id) : undefined
   const roomAgents = agentMachine && focusedTab?.kind === "room" && typeof focusedTab.roomId === "string" ? agentsOfRoom(agents, agentMachine.id, focusedTab.roomId).filter(agent => !agent.hidden) : []
@@ -40,6 +42,6 @@ export function MachineChip({ navigator, kernels: outline, desk, updateBadge, co
       {warningText ? <span className="machine-chip-warning" data-agent-elsewhere-warning role="img" aria-label={warningText} data-tooltip={warningText} data-tooltip-placement="bottom" data-tooltip-align="end"><Icon name="warning" /></span> : null}
       <Icon name="chevron" />
     </button> : null}
-    {chooser ? <KernelChooser anchor={chooser} kernels={outline} note={id => id === handset ? "This phone" : null} selected={selected?.id ?? ""} {...(updateBadge ? { badge: updateBadge } : {})} choose={id => { setChooser(null); select(id as KernelId) }} rename={renameMachine.run} close={() => setChooser(null)} /> : null}
+    {chooser ? <KernelChooser anchor={chooser} kernels={outline} note={id => id === handset ? "This phone" : null} selected={selected?.id ?? ""} {...(updateBadge ? { badge: updateBadge } : {})} allowOutdated={inSettings} choose={id => { setChooser(null); select(id as KernelId) }} rename={renameMachine.run} close={() => setChooser(null)} /> : null}
   </>
 }

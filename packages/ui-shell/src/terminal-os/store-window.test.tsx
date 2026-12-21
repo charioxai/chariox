@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 
-import { FakeKernel, mount } from "./shell-test-support.js"
+import { FakeKernel, id, mount } from "./shell-test-support.js"
 import { plainStoreErrorMessage } from "./data/use-app-store.js"
 import type { KernelId } from "@chariox/terminal-domain"
 
@@ -1307,4 +1307,76 @@ test("Row 1472: stalled Store package download (store_download_timeout) shows a 
   assert.match(shownErr, /download stalled/i, "StoreWindow shows stalled-download copy on store_download_timeout")
   assert.match(shownErr, /check your connection and try again/i)
   assert.doesNotMatch(shownErr, /isn't reachable/i)
+})
+
+test("row 1469: Store defaults to an online Store-enabled machine instead of an offline or unconfigured machine", async t => {
+  const lima = new FakeKernel(id("lima-phoneusb"))
+  const k9afb = new FakeKernel(id("9afb"))
+  const studio = new FakeKernel(id("studio-online"))
+  const asked: string[] = []
+
+  for (const [label, kernel, reply] of [
+    ["lima-phoneusb", lima, null],
+    ["9afb", k9afb, { Store: { result: { kind: "not_configured" } } }],
+    [
+      "studio-online",
+      studio,
+      {
+        Store: {
+          result: {
+            kind: "listed",
+            store_url: "https://store.chariox.com",
+            generated_at_ms: 1_800_000_000_000,
+            expires_at_ms: 1_802_592_000_000,
+            publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+            apps: [
+              {
+                app_id: "com.chariox.todo",
+                display_name: "Todo",
+                summary: "Tasks",
+                category: "Productivity",
+                version: "2.0.0",
+                publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+                runtime_engine: "node",
+                icon_data_url: null,
+                status: "not_installed",
+              },
+            ],
+          },
+        },
+      },
+    ],
+  ] as const) {
+    const orig = kernel.send.bind(kernel)
+    kernel.send = async <T,>(request: Parameters<typeof orig>[0]): Promise<T> => {
+      if ("Store" in request) {
+        asked.push(label)
+        if (reply) return reply as T
+        throw new Error("unreachable")
+      }
+      return orig<T>(request)
+    }
+  }
+
+  const shell = await mount(t, {
+    entries: [
+      { kernelId: id("lima-phoneusb"), displayName: "lima-phoneusb", machineId: "lima", issuer: "cloud", presence: "offline" },
+      { kernelId: id("9afb"), displayName: "9AFB", machineId: "9afb", issuer: "cloud", presence: "online" },
+      { kernelId: id("studio-online"), displayName: "Studio", machineId: "studio", issuer: "cloud", presence: "online" },
+    ],
+    kernels: [lima, k9afb, studio],
+    localKernelId: id("lima-phoneusb"),
+  })
+  await act(async () => {
+    lima.setStatus({ state: "unreachable", reason: "The machine is not answering." })
+    k9afb.setStatus(connected)
+    studio.setStatus(connected)
+  })
+  await settle()
+  await shell.click("[data-desktop-builtin='store']")
+  for (let i = 0; i < 12; i++) await settle()
+
+  assert.ok(!asked.includes("lima-phoneusb"), `must not default to unreachable lima-phoneusb; asked=${JSON.stringify(asked)}`)
+  assert.equal(shell.doc.querySelector("[data-store-machine-picker]")?.textContent?.trim(), "Studio")
+  assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.todo']"), "catalog from Studio rendered cleanly")
 })
