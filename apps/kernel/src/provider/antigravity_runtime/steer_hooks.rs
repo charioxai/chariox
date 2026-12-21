@@ -127,28 +127,6 @@ impl AntigravitySteerChannel {
         Some(modified.elapsed().unwrap_or(Duration::ZERO))
     }
 
-    pub(super) fn oldest_pending_steer_age(&self) -> Option<Duration> {
-        let entries = fs::read_dir(self.pending_dir()).ok()?;
-        let mut oldest: Option<Duration> = None;
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if !name.ends_with(".json") || name.starts_with('.') {
-                continue;
-            }
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-            let Ok(modified) = metadata.modified() else {
-                continue;
-            };
-            let age = modified.elapsed().unwrap_or(Duration::ZERO);
-            oldest = Some(oldest.map_or(age, |current| current.max(age)));
-        }
-        oldest
-    }
-
     pub(super) fn clear_pending(&self) {
         clear_directory_files(&self.pending_dir());
         clear_directory_files(&self.claimed_dir());

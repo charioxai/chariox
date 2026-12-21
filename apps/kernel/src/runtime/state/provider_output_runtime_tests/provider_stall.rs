@@ -1575,6 +1575,104 @@ async fn row1389_active_antigravity_progress_after_reconciled_background_command
     assert!(!activity[&team.child].liveness.stalled);
 }
 
+/// Row 1421: a 10+ minute quiet Antigravity command (`run_command` running `cargo`/`rsync`) keeps
+/// the active turn alive without kernel policing or raising a stall card, and completes cleanly
+/// once the provider finishes.
+#[tokio::test]
+async fn row1421_ten_minute_quiet_antigravity_command_keeps_turn_alive_and_completes_cleanly() {
+    let team = team_with("row1421-ten-min-quiet-cmd", None, true).await;
+    team.runtime.owned.note_prompt_started(&team.child_run);
+    let started_at_ms = crate::session::unix_epoch_ms();
+
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                    merge_key: Some("antigravity-tool:call_long_cargo".into()),
+                    bytes: serde_json::to_vec(&serde_json::json!({
+                        "id": "call_long_cargo",
+                        "tool": "run_command",
+                        "status": "running",
+                        "title": "cargo test",
+                        "started_at_ms": started_at_ms,
+                    }))
+                    .unwrap(),
+                }],
+                provider_activity: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Sweep at +10 min and +11 min simulated time: the quiet command must keep the turn alive.
+    for at in [
+        started_at_ms + 10 * 60 * 1000,
+        started_at_ms + 11 * 60 * 1000,
+    ] {
+        team.runtime
+            .sweep_agent_lifecycle_at_for_test(at)
+            .await
+            .unwrap();
+        let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+        assert!(
+            stall_cards(&room, &team.child).is_empty(),
+            "10+ min quiet running command must not raise a stall card"
+        );
+        let activity = team.runtime.agent_activity_for_session_at(&room, None, at);
+        assert!(
+            !activity[&team.child].liveness.stalled,
+            "10+ min quiet running command must stay non-stalled"
+        );
+        assert_eq!(
+            activity[&team.child].liveness.wait_line().as_deref(),
+            Some("running run_command")
+        );
+    }
+
+    // Once the command completes and the provider finishes the turn, it settles cleanly.
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![
+                    crate::provider::ProviderPromptChunk {
+                        kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                        merge_key: Some("antigravity-tool:call_long_cargo".into()),
+                        bytes: serde_json::to_vec(&serde_json::json!({
+                            "id": "call_long_cargo",
+                            "tool": "run_command",
+                            "status": "completed",
+                            "title": "cargo test",
+                            "started_at_ms": started_at_ms,
+                            "finished_at_ms": started_at_ms + 11 * 60 * 1000 + 5_000,
+                        }))
+                        .unwrap(),
+                    },
+                    crate::provider::ProviderPromptChunk {
+                        kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                        merge_key: None,
+                        bytes: b"cargo test passed".to_vec(),
+                    },
+                ],
+                provider_activity: true,
+                prompt_completed: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    assert!(stall_cards(&room, &team.child).is_empty());
+}
+
 fn stall_cards<'a>(
     room: &'a crate::session::RuntimeSession,
     agent: &str,

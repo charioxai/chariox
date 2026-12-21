@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use serde_json::{json, Value};
 
@@ -16,9 +15,7 @@ use crate::terminal::TerminalOutputKind;
 use crate::usage_accounting::{antigravity_usage, Usage as AccountingUsage};
 
 use super::protocol::{current_config_value, send_request, send_response};
-use super::state::{
-    ActiveAntigravityPromptRetry, AntigravityRuntimeState, AntigravityToolCallMeta,
-};
+use super::state::{AntigravityRuntimeState, AntigravityToolCallMeta};
 use super::steer_hooks::{AntigravitySteerChannel, UnclaimedAntigravitySteer};
 
 pub(super) fn apply_antigravity_message(
@@ -35,31 +32,22 @@ pub(super) fn apply_antigravity_message(
                 channel.clear_stop_allowed();
                 channel.clear_continuation_paused();
             }
-            state.steer_rejected_while_paused_at = None;
-            state.turn_watchdog.record_runtime_message(Instant::now());
         }
-        let result = handle_server_request(run, state, &message, native_interaction_bridge, batch);
-        if state.active_prompt_request_id.is_some() {
-            state.turn_watchdog.record_runtime_message(Instant::now());
-        }
-        return result;
+        return handle_server_request(run, state, &message, native_interaction_bridge, batch);
     }
 
     // 2. Response to our active `session/prompt` request.
     if let Some(id) = message.get("id").and_then(Value::as_u64) {
         if state.active_prompt_request_id == Some(id) {
             let was_cancelling = state.cancel_requested_at.take().is_some();
-            let previous_retry = state.active_prompt_retry.take();
             state.active_prompt_request_id = None;
             state.active_tool_ids.clear();
             state.turn_emitted_assistant_output = false;
             state.turn_segments.reset();
-            state.turn_watchdog.settle();
             if let Some(channel) = state.steer_channel.as_ref() {
                 channel.clear_continuation_paused();
             }
-            state.steer_rejected_while_paused_at = None;
-            apply_prompt_response(run, state, &message, was_cancelling, previous_retry, batch);
+            apply_prompt_response(run, state, &message, was_cancelling, batch);
         }
         return Ok(());
     }
@@ -101,16 +89,13 @@ fn apply_session_update(
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    // Only real turn progress resets the stall watchdog, clears Stop fences, or marks
-    // provider_activity. Session metadata notifications (`config_option_update`,
-    // `available_commands_update`, `session_info_update`) and trailing non-terminal updates for
-    // already-superseded background tools must not mask a silent stall.
+    // Only real turn progress clears Stop fences or marks provider_activity. Session metadata
+    // notifications (`config_option_update`, `available_commands_update`, `session_info_update`)
+    // and trailing non-terminal updates for already-superseded background tools must not falsely
+    // refresh liveness.
     let turn_progress = is_turn_progress_session_update(state, kind, update);
     if turn_progress {
         batch.provider_activity = true;
-        if state.active_prompt_request_id.is_some() {
-            state.turn_watchdog.record_runtime_message(Instant::now());
-        }
     }
 
     let turn_key = state
@@ -129,7 +114,6 @@ fn apply_session_update(
             channel.clear_stop_allowed();
             channel.clear_continuation_paused();
         }
-        state.steer_rejected_while_paused_at = None;
     }
 
     match kind {
@@ -237,7 +221,6 @@ fn apply_prompt_response(
     state: &mut AntigravityRuntimeState,
     message: &Value,
     was_cancelling: bool,
-    previous_retry: Option<ActiveAntigravityPromptRetry>,
     batch: &mut ProviderPromptSignalBatch,
 ) {
     let stop_reason = message
@@ -283,43 +266,19 @@ fn apply_prompt_response(
                             channel.clear_stop_allowed();
                             channel.clear_continuation_paused();
                         }
-                        state.steer_rejected_while_paused_at = None;
                         match send_request(
                             state,
                             "session/prompt",
                             json!({
                                 "sessionId": session_id,
-                                "prompt": prompt_blocks.clone(),
+                                "prompt": prompt_blocks,
                             }),
                         ) {
                             Ok(next_request_id) => {
-                                let (
-                                    session_append_context,
-                                    session_append_hash,
-                                    hidden_base,
-                                    pending_hidden_base,
-                                ) = previous_retry
-                                    .map(|retry| {
-                                        (
-                                            retry.session_append_context,
-                                            retry.session_append_hash,
-                                            retry.hidden_base,
-                                            retry.pending_hidden_base,
-                                        )
-                                    })
-                                    .unwrap_or_default();
                                 state.active_prompt_request_id = Some(next_request_id);
-                                state.active_prompt_retry = Some(ActiveAntigravityPromptRetry {
-                                    prompt_blocks,
-                                    session_append_context,
-                                    session_append_hash,
-                                    hidden_base,
-                                    pending_hidden_base,
-                                });
                                 state.active_tool_ids.clear();
                                 state.turn_emitted_assistant_output = false;
                                 state.turn_segments.reset();
-                                state.turn_watchdog.begin(Instant::now());
                                 return;
                             }
                             Err(error) => {
