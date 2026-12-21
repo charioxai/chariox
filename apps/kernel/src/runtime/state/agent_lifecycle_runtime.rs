@@ -2962,14 +2962,25 @@ impl KernelRuntimeState {
 #[cfg(test)]
 impl KernelRuntimeState {
     pub(crate) async fn sweep_agent_lifecycle_for_test(&self) -> Result<(), DaemonError> {
-        self.sweep_agent_lifecycle().await
+        let run = self.lifecycle_sweeps.acquire().await;
+        let swept = self.sweep_agent_lifecycle().await;
+        if run.finish() {
+            self.schedule_agent_lifecycle_sweep();
+        }
+        swept
     }
 
     pub(crate) async fn sweep_agent_lifecycle_at_for_test(
         &self,
         now: u64,
     ) -> Result<(), DaemonError> {
-        self.sweep_agent_lifecycle_at(now).await
+        let run = self.lifecycle_sweeps.acquire().await;
+        let swept = self.sweep_agent_lifecycle_at(now).await;
+        self.owned.agent_wakes.sweep_step.leave();
+        if run.finish() {
+            self.schedule_agent_lifecycle_sweep();
+        }
+        swept
     }
 }
 
