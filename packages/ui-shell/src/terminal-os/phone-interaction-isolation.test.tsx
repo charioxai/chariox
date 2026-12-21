@@ -11358,3 +11358,87 @@ test("1394 Wave 114: settingsBase consumes kernelChoicesOutline while Machines a
     host.remove()
   }
 })
+
+test("1394 Wave 115: usePersonInboxWithLoaded preserves entry identity across heartbeat/room churn and ReadyDesktop narrows desktopTabLabel/Status", async () => {
+  const { sameInboxKernelInputs, usePersonInboxWithLoaded } = await import("./data/use-person-inbox.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { personInboxResource } = await import("@chariox/terminal-domain")
+  const { readFileSync } = await import("node:fs")
+
+  const k1 = "k1" as Parameters<typeof sameInboxKernelInputs>[0][number]["id"]
+  const makeKernel = (overrides: { lastSeenAt?: number; roomTitle?: string; otherRoomTitle?: string; connectivityState?: "connected" | "offline" }) => ({
+    id: k1,
+    name: "Phone",
+    machineName: "oneplus6",
+    shared: false,
+    stale: false,
+    lastSeenAt: overrides.lastSeenAt ?? 1000,
+    machinePresence: "online" as const,
+    availability: { machineUp: true, shown: true, listed: true },
+    roomList: { state: "ready" as const },
+    connectivity: overrides.connectivityState === "offline"
+      ? { state: "offline" as const }
+      : { state: "connected" as const, protocol: 1041 },
+    projects: [{
+      id: null,
+      name: "Default",
+      rooms: [
+        { room: { id: "r-card", title: overrides.roomTitle ?? "Card Room", status: "idle" }, agents: [] },
+        { room: { id: "r-other", title: overrides.otherRoomTitle ?? "Other Room", status: "idle" }, agents: [] },
+      ],
+    }],
+  }) as unknown as Parameters<typeof sameInboxKernelInputs>[0][number]
+
+  const fallbackCard = {
+    kind: "notice" as const,
+    cardId: "c1",
+    roomId: "r-card",
+    snoozedUntilMs: null,
+    origin: { kind: "agent" as const, label: "Agent", appId: null, appName: null, roomTitle: null, itemTarget: null },
+    notice: { origin: "agent" as const, agentId: "a1", title: "Hello", body: null, priority: "normal" as const, read: false, createdAtMs: 500, seenAtMs: null, link: null, action: null, cardType: null },
+  }
+  const byKernel = new Map([[k1, { cards: [fallbackCard], mutes: [], appRules: [] }]]) as unknown as Parameters<typeof sameInboxKernelInputs>[2]
+
+  const base = [makeKernel({})]
+  // Connected heartbeat tick and unrelated room churn must keep inbox kernel inputs equal.
+  assert.strictEqual(sameInboxKernelInputs(base, [makeKernel({ lastSeenAt: 9999, otherRoomTitle: "Renamed Other" })], byKernel, 2000), true)
+  // Renaming the room referenced as a fallback roomTitle must invalidate.
+  assert.strictEqual(sameInboxKernelInputs(base, [makeKernel({ roomTitle: "Renamed Card Room" })], byKernel, 2000), false)
+  // Connectivity state change must invalidate.
+  assert.strictEqual(sameInboxKernelInputs(base, [makeKernel({ connectivityState: "offline" })], byKernel, 2000), false)
+
+  // Rendered hook check: entries reference stays identical across heartbeat/unrelated-room churn and updates on fallback roomTitle change.
+  const holders = [{ resource: personInboxResource, kernel: k1, params: undefined, data: byKernel.get(k1)! }]
+  const store = {
+    subscribe: () => () => {},
+    holders: (res: unknown) => (res === personInboxResource ? holders : []),
+  } as unknown as Parameters<typeof DataProvider>[0]["store"]
+  const navigator = { watchKernelResource: () => () => {} } as unknown as Parameters<typeof usePersonInboxWithLoaded>[0]
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  const seen: (readonly unknown[])[] = []
+  function Probe({ kernels }: { readonly kernels: Parameters<typeof usePersonInboxWithLoaded>[1] }) {
+    seen.push(usePersonInboxWithLoaded(navigator, kernels).entries)
+    return null
+  }
+  try {
+    await act(async () => { root.render(<DataProvider store={store}><Probe kernels={base} /></DataProvider>) })
+    await act(async () => { root.render(<DataProvider store={store}><Probe kernels={[makeKernel({ lastSeenAt: 5000, otherRoomTitle: "Other 2" })]} /></DataProvider>) })
+    assert.strictEqual(seen.length, 2)
+    assert.strictEqual(seen[1], seen[0])
+
+    await act(async () => { root.render(<DataProvider store={store}><Probe kernels={[makeKernel({ roomTitle: "Card Room 2" })]} /></DataProvider>) })
+    assert.strictEqual(seen.length, 3)
+    assert.notStrictEqual(seen[2], seen[1])
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /const roomTabMetaKey = useMemo\(/)
+  assert.match(indexSource, /const desktopTabLabel = useCallback\([\s\S]*?\[roomTabMetaKey\],/)
+  assert.match(indexSource, /const desktopTabStatus = useCallback\([\s\S]*?\[roomTabMetaKey\],/)
+})

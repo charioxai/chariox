@@ -1502,20 +1502,41 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     (app: MachineAppEntry) => openAppView(app.kernelId, app.installationId, app.name, app.windowMode),
     [openAppView],
   )
+  const outlineRef = useRef(outline)
+  outlineRef.current = outline
+  // Keep Desktop/WindowView tab callbacks stable when no open room tab's label or status changed.
+  const roomTabMetaKey = useMemo(() => {
+    const parts: string[] = []
+    const visit = (tab: WindowTab) => {
+      if (tab.kind !== "room" || typeof tab.roomId !== "string") return
+      const kernel = outline.find(candidate => candidate.id === tab.kernel)
+      const label = roomContextLabel(kernel, tab.roomId, String(tab.title ?? tab.id))
+      const rawStatus = kernel?.projects.flatMap(project => project.rooms).find(entry => entry.room.id === tab.roomId)?.room.status
+      const status = rawStatus === "waiting" || rawStatus === "unread" ? rawStatus : ""
+      parts.push(`${tab.id}\u0000${label}\u0000${status}`)
+    }
+    for (const desk of prepared.desks) {
+      for (const frame of desk.windows) {
+        for (const tab of tabsForFrame(frame)) visit(tab)
+      }
+    }
+    if (carry?.carried) visit(carry.carried.tab)
+    return parts.join("\u0001")
+  }, [outline, prepared.desks, carry?.carried])
   const desktopTabLabel = useCallback(
     (tab: WindowTab) => tab.kind === "room" && typeof tab.roomId === "string"
-      ? roomContextLabel(outline.find(kernel => kernel.id === tab.kernel), tab.roomId, String(tab.title ?? tab.id))
+      ? roomContextLabel(outlineRef.current.find(kernel => kernel.id === tab.kernel), tab.roomId, String(tab.title ?? tab.id))
       : String(tab.title ?? tab.id),
-    [outline],
+    [roomTabMetaKey],
   )
   const desktopTabStatus = useCallback(
     (tab: WindowTab) => {
       const status = tab.kind === "room"
-        ? outline.find(kernel => kernel.id === tab.kernel)?.projects.flatMap(project => project.rooms).find(entry => entry.room.id === tab.roomId)?.room.status
+        ? outlineRef.current.find(kernel => kernel.id === tab.kernel)?.projects.flatMap(project => project.rooms).find(entry => entry.room.id === tab.roomId)?.room.status
         : null
       return status === "waiting" || status === "unread" ? status : null
     },
-    [outline],
+    [roomTabMetaKey],
   )
   // A listed Room offers its star in the gear menu; the Desktop's favourite tiles show what it sets.
   const roomFavorite = (tab: WindowTab): { favorite?: RoomFavorite } => {

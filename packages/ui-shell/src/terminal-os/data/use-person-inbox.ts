@@ -21,6 +21,7 @@ import type { ActionFailureNotifier } from "./data-context.js"
 import { useOptimisticMultiResourceAction } from "./use-action.js"
 import { useOptionalHolders } from "./use-resource.js"
 import { useMinuteNow } from "../minute-tick.js"
+import { sameOutlineKernelChoices } from "../kernel-status.js"
 
 /** How long a dropped machine's cards stay, under Reconnecting with their actions off (section 4.5). */
 export const reconnectingKeepMs = 10 * 60_000
@@ -79,6 +80,40 @@ const cardTime = (card: PersonInboxCard): number => {
   }
 }
 
+function findInboxRoomTitle(kernel: OutlineKernel, roomId: string): string | null {
+  for (const project of kernel.projects) {
+    for (const entry of project.rooms) {
+      if (entry.room.id === roomId) return entry.room.title
+    }
+  }
+  return null
+}
+
+/** True when kernel outline changes cannot alter any visible InboxEntry (ignoring heartbeats and unrelated room/agent churn). */
+export function sameInboxKernelInputs(
+  prev: readonly OutlineKernel[],
+  next: readonly OutlineKernel[],
+  byKernel: ReadonlyMap<KernelId, PersonInbox>,
+  now: number,
+): boolean {
+  if (prev === next) return true
+  if (!sameOutlineKernelChoices(prev, next)) return false
+  for (let i = 0; i < next.length; i++) {
+    const a = prev[i]!
+    const b = next[i]!
+    if (!b.availability.listed) continue
+    const inbox = byKernel.get(b.id)
+    if (!inbox || inbox.cards.length === 0) continue
+    if (a.projects === b.projects) continue
+    for (const card of inbox.cards) {
+      if (card.snoozedUntilMs !== null && card.snoozedUntilMs > now) continue
+      if (card.roomId === "kernel-access" || card.origin?.roomTitle != null) continue
+      if (findInboxRoomTitle(a, card.roomId) !== findInboxRoomTitle(b, card.roomId)) return false
+    }
+  }
+  return true
+}
+
 export function usePersonInboxWithLoaded(navigator: Navigator, kernels: readonly OutlineKernel[]): {
   readonly entries: readonly InboxEntry[]
   readonly loadedKernels: ReadonlySet<KernelId>
@@ -113,7 +148,28 @@ export function usePersonInboxWithLoaded(navigator: Navigator, kernels: readonly
     const stops = kernelIds.split("\n").filter(Boolean).map(kernelId => navigator.watchKernelResource(kernelId as KernelId, personInboxResource, undefined, {}, () => {}))
     return () => { for (const stop of stops) stop() }
   }, [navigator, kernelIds])
-  const entries = useMemo(() => inboxEntries(kernels, byKernel, now, appsByKernel), [kernels, byKernel, now, appsByKernel])
+  const cachedRef = useRef<{
+    readonly kernels: readonly OutlineKernel[]
+    readonly byKernel: ReadonlyMap<KernelId, PersonInbox>
+    readonly now: number
+    readonly appsByKernel: ReadonlyMap<KernelId, readonly DesktopApp[]>
+    readonly entries: readonly InboxEntry[]
+  } | null>(null)
+  const entries = useMemo(() => {
+    const prev = cachedRef.current
+    if (
+      prev
+      && prev.byKernel === byKernel
+      && prev.now === now
+      && prev.appsByKernel === appsByKernel
+      && sameInboxKernelInputs(prev.kernels, kernels, byKernel, now)
+    ) {
+      return prev.entries
+    }
+    const next = inboxEntries(kernels, byKernel, now, appsByKernel)
+    cachedRef.current = { kernels, byKernel, now, appsByKernel, entries: next }
+    return next
+  }, [kernels, byKernel, now, appsByKernel])
   return { entries, loadedKernels }
 }
 
