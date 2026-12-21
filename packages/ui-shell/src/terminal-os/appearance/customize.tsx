@@ -4,7 +4,7 @@
 // the font list drawn in each font, every other value turns into a field in place. Each change is written to the person document at once
 // and shows live; every reset leaves the one last-change row. Loaded on the first click of Customize.
 import { Fragment, useEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent, type MutableRefObject } from "react"
-import { useHeadStyle } from "../head-style.js"
+import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { personDocResource, type PersonDocRecord } from "@chariox/terminal-domain"
 import type { ThemeDocument, Token } from "@chariox/terminal-os-model"
 import { tokenDescriptions } from "@chariox/terminal-os-model/dist/tokens/descriptions.js"
@@ -23,6 +23,8 @@ import { overridesOf, overrideWrites, paintedTheme, tokenShown, type TokenShown 
 import { ColourPicker } from "./colour-picker.js"
 import { customizeStyles } from "./customize-styles.js"
 import { PickFromScreen } from "./pick-from-screen.js"
+
+warmHeadStyle("appearance-customize", customizeStyles)
 import { customizeNodes, nodeOf, type CustomizeNode } from "./token-rows.js"
 
 const nodeByIdMap = new Map<string, CustomizeNode>(customizeNodes.map(node => [node.id, node]))

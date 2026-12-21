@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import type { ClientStorage, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { ChoiceRow } from "./choice-row.js"
-import { useHeadStyle } from "./head-style.js"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
 import { useDeviceLock, useDeviceLockHost } from "./data/use-device-lock.js"
 
@@ -16,6 +16,7 @@ const lockSettingsStyles = `
 .terminal-os .device-lock-settings-actions { display: flex; flex-wrap: wrap; gap: var(--density-gap); }
 .terminal-os .vault-unlock-form > .device-lock-sheet-notice { min-height: calc(var(--ui-text) * 3); margin: 0; color: var(--danger); }
 `
+warmHeadStyle("lock-settings", lockSettingsStyles)
 
 const autoLockOptions = [
   { value: "off", label: "Off" },

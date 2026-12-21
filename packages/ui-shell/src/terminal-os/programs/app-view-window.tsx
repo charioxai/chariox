@@ -66,6 +66,7 @@ const appViewPhoneStyles = `@media (max-width: 700px) {
   .terminal-os .app-view-agent-pane.placement-floating { max-width: calc(100% - var(--ap-gap) * 2); }
 }`
 warmHeadStyle("app-view", appViewStyles)
+warmHeadStyle("app-view-phone", appViewPhoneStyles)
 import { CAMERA_APP_ID } from "./open-camera.js"
 import { PlaceholderView } from "./program-window.js"
 

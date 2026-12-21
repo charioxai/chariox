@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared iOS-style Contacts view (row 1145): renders identically as the Contacts tab inside the
 // Phone app and as the standalone Contacts app, backed by the kernel Contacts service (`Device.Contacts`).
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   CONTACT_INDEX_LETTERS,
   contactDisplayName,
@@ -67,7 +67,7 @@ export interface ContactsViewProps {
   readonly onBack?: () => void
 }
 
-export function ContactsView({
+export const ContactsView = memo(function ContactsView({
   data,
   mode,
   searchOpen: controlledSearchOpen,
@@ -804,4 +804,4 @@ export function ContactsView({
       ) : null}
     </div>
   )
-}
+})

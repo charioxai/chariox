@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { projectFlyoutStyles } from "./project-flyout-styles.js"
-import { useHeadStyle } from "./head-style.js"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
+
+warmHeadStyle("project-flyout", projectFlyoutStyles)
 import { useMenuKeys } from "./use-choice-menu.js"
 import { moveMenuFocus, position } from "./flyout-position.js"
 import { reportUiError } from "./ui-error.js"

@@ -6609,3 +6609,38 @@ test("1394 Wave 71: Room/pane/floating assistant components are memoized and Pho
   assert.equal(prevented, true, "SwitchMenu option must fast-tap on clean touchend")
   assert.deepEqual(selected, ["a2"])
 })
+
+test("1394 Wave 72: lazy program/settings/terminal/flyout modules prewarm head stylesheets on chunk load and ContactsView is memoized", async () => {
+  // Importing each lazy surface module must pre-warm its <style> node into document.head before any component renders,
+  // avoiding a synchronous first-tap style invalidation when the chunk was already prefetched on idle.
+  // Use a fresh query suffix so modules imported by earlier tests (on a different jsdom document) re-evaluate module load.
+  for (const specifier of [
+    "./programs/store-window.js",
+    "./programs/app-view-window.js",
+    "./room-terminal.js",
+    "./environment-window.js",
+    "./room-contents-flyout.js",
+    "./lock-settings.js",
+    "./appearance/customize.js",
+  ] as const) {
+    await import(new URL(`${specifier}?wave72`, import.meta.url).href)
+  }
+  const { ContactsView } = await import("./programs/contacts/contacts-view.js")
+
+  assert.ok(document.getElementById("chariox-store-styles"), "store-window must prewarm chariox-store-styles at module load")
+  for (const styleId of [
+    "app-view",
+    "app-view-phone",
+    "phone-terminal",
+    "environment-window",
+    "project-flyout",
+    "lock-settings",
+    "appearance-customize",
+  ] as const) {
+    assert.ok(
+      document.head.querySelector(`style[data-chariox-sheet="${styleId}"]`),
+      `${styleId} stylesheet must be prewarmed into document.head at module load`,
+    )
+  }
+  assert.equal((ContactsView as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "ContactsView must be memoized")
+})

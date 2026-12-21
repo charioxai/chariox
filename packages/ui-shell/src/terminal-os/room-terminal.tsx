@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { PhoneTerminalKeys } from "./phone-terminal-keys.js"
-import { useHeadStyle } from "./head-style.js"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneTerminalStyles } from "./phone-terminal-styles.js"
+
+warmHeadStyle("phone-terminal", phoneTerminalStyles)
 import { Overlay } from "./overlay.js"
 import { useCompact } from "./use-compact.js"
 import { useServiceHistory } from "./programs/use-service-history.js"

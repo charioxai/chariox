@@ -11,6 +11,8 @@ import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { useStore } from "../use-store.js"
 import { ensureStoreStyles } from "./store-styles.js"
 
+ensureStoreStyles()
+
 type FilterTab = "all" | "installed"
 
 function formatBytes(bytes: number): string {

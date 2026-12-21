@@ -2,7 +2,7 @@
 // The Environment window of a Project: what its processes need on one machine, and the button that sets that machine up.
 // The kernel is the authority; the window shows the record of the selected machine and saves every change to it at once.
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { useHeadStyle } from "./head-style.js"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 
 import {
   offloadPolicyLabel,
@@ -16,6 +16,9 @@ import { AddFileRow, AddSecretRow, EnvironmentEmpty, EnvironmentRow, Environment
 import { environmentStyles } from "./environment-styles.js"
 import { LoadingMark } from "./loading-mark.js"
 import { vaultStyles } from "./programs/vault-styles.js"
+
+const environmentWindowStyles = vaultStyles + "\n" + environmentStyles
+warmHeadStyle("environment-window", environmentWindowStyles)
 import { ChoiceRow } from "./choice-row.js"
 import { useRemoteJobPolicy } from "./data/use-remote-jobs.js"
 import { reportUiError } from "./ui-error.js"
@@ -54,7 +57,7 @@ export const EnvironmentWindow = memo(function EnvironmentWindow({ navigator, mo
   const compact = useCompact()
   const rootRef = useRef<HTMLDivElement>(null)
   useFastTouchTap(rootRef, compact && Boolean(machine && model), ".env-toolbar button, .env-section-head button", ".vault-credentials-page")
-  useHeadStyle("environment-window", vaultStyles + "\n" + environmentStyles)
+  useHeadStyle("environment-window", environmentWindowStyles)
   const projectName = machines[0]?.projects.find(project => project.id === projectId)?.name ?? title
   return <div ref={rootRef} className="vault-design env-design" data-environment-window {...cachedViewMarks("environment", loaded)} aria-label={title}>
     {machine && model ? <EnvironmentPage key={machine.id} navigator={navigator} typed={typed} setTyped={setTyped} machine={machine} machines={machines} model={model} vaults={vaults} peers={peers} preferred={kernelId} projectId={projectId} projectName={projectName} /> : selected ? <div className="placeholder-view" data-environment-absent><strong>{`${projectName} is not on this machine`}</strong></div> : <LoadingMark />}
