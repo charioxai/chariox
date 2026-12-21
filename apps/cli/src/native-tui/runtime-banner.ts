@@ -20,6 +20,7 @@ import {
 } from "@chariox/kernel-client/slice-format"
 import { formatWorkspaceLiveSyncModeLabel } from "@chariox/kernel-client/workspace-live-sync-mode"
 import { providerRunRecoveryActions } from "@chariox/kernel-client/provider-run-recovery"
+import { sessionAgentBusyForProviderRunRecovery } from "@chariox/kernel-client/session-prompt-work"
 import { formatSessionHomeKernelLabel } from "@chariox/kernel-client/session-runtime-labels"
 
 export type NativeTuiRuntimeBannerInput = {
@@ -61,7 +62,7 @@ export function formatNativeTuiRuntimeBanner(input: NativeTuiRuntimeBannerInput)
     `  ext runtime:    ${formatNativeExtensionRuntime(extensionGrants, input.agent, remoteNativeRun)}`,
     `  ext boundary:   ${formatNativeExtensionBoundary(extensionGrants, input.agent, remoteNativeRun)}`,
     ...formatRemoteExtensionSync(input.agent, input.grantedMcps ?? [], remoteNativeRun),
-    ...formatProviderRunLines(input.agent, input.run ?? null),
+    ...formatProviderRunLines(input.session, input.agent, input.run ?? null),
     ...(input.providerLines ?? []),
     `  prompt policy:  ${input.promptPolicy}`,
     "",
@@ -170,12 +171,17 @@ function isRemoteNativeRun(agent: AgentInstance, run: RuntimeProviderRun | null)
   return Boolean(agent.remote_execution && run?.client_interface === "native_tui")
 }
 
-function formatProviderRunLines(agent: AgentInstance, run: RuntimeProviderRun | null): string[] {
+function formatProviderRunLines(
+  session: RuntimeSession,
+  agent: AgentInstance,
+  run: RuntimeProviderRun | null,
+): string[] {
   const lines = run ? [`  provider run:   ${run.id}`] : []
   lines.push(...providerRunRecoveryActions({
     agent,
     activeProviderRunId: run?.id,
     activeProviderRunAgentId: run?.agent_instance_id,
+    agentBusy: sessionAgentBusyForProviderRunRecovery(session, agent.id),
   }).map((action) => `  provider next:  ${action}`))
   return lines
 }

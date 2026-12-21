@@ -22,10 +22,6 @@ export function sessionHasAgentRuntimeProjection(session: RuntimeSession | null 
   ))
 }
 
-export function sessionAllowsLegacyAgentProcessingState(session: RuntimeSession | null | undefined): boolean {
-  return false
-}
-
 export type SessionPromptWorkSummary = {
   readonly active: number
   readonly queued: number
@@ -146,10 +142,7 @@ export function sessionAgentHasTurnWork(
 export function sessionAgentBusyForProviderRunRecovery(
   session: RuntimeSession | null | undefined,
   agentId: string | null | undefined,
-): boolean | null {
-  if (sessionAllowsLegacyAgentProcessingState(session)) {
-    return null
-  }
+): boolean {
   return sessionAgentIsBusy(session, agentId)
 }
 

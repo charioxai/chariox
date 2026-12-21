@@ -325,7 +325,6 @@ test("sessionAgentPaneStatusBadge projects explicit activity and prompt work", (
   assert.deepEqual(sessionAgentPaneStatusBadge({
     agent: { state: "Working", is_processing: true },
     activeLabel: null,
-    useLegacyAgentProcessingState: false,
   }), { label: "IDLE", tone: "idle" })
 })
 

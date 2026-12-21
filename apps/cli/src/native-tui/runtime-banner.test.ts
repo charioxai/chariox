@@ -295,24 +295,49 @@ test("native TUI runtime banner surfaces provider run recovery actions", () => {
   assert.match(mismatched, /provider run:   session-run-1/)
   assert.match(mismatched, /provider next:  run \/kernel health and \/provider processes; export a debug bundle, then close or relaunch the mismatched provider run before sending more prompts to A1/)
 
+  const busyRemoteAgent = agent({
+    state: "Working",
+    is_processing: true,
+    remote_execution: {
+      worker_kernel_id: "worker-kernel",
+      worker_machine_id: "hetzner",
+      execution_lease_id: "lease-1",
+      leased_agent_id: "leased-agent-1",
+    },
+  })
   const missingWorkerRun = formatNativeTuiRuntimeBanner({
     promptPolicy: NATIVE_PROMPT_POLICY.observed,
     surface: "opencode native-tui",
-    session: session({ workspace_live_sync_mode: "managed" }),
-    agent: agent({
-      state: "Working",
-      is_processing: true,
-      remote_execution: {
-        worker_kernel_id: "worker-kernel",
-        worker_machine_id: "hetzner",
-        execution_lease_id: "lease-1",
-        leased_agent_id: "leased-agent-1",
+    session: session({
+      workspace_live_sync_mode: "managed",
+      agents: [busyRemoteAgent],
+      agent_activity: {
+        "agent-1": {
+          status: "working",
+          prompt_status: "running",
+          busy: true,
+          unread_idle_output: false,
+        },
       },
     }),
+    agent: busyRemoteAgent,
     worktree: "/repo",
     run: providerRun("session-run-2"),
   })
   assert.match(missingWorkerRun, /provider next:  run \/kernel remote-runtime and \/machine kernels hetzner; reconnect or relaunch the remote\/slice worker before sending prompts to that remote\/slice agent if no active worker run appears/)
+
+  const staleLegacyIdleBanner = formatNativeTuiRuntimeBanner({
+    promptPolicy: NATIVE_PROMPT_POLICY.observed,
+    surface: "opencode native-tui",
+    session: session({
+      workspace_live_sync_mode: "managed",
+      agents: [busyRemoteAgent],
+    }),
+    agent: busyRemoteAgent,
+    worktree: "/repo",
+    run: providerRun("session-run-2"),
+  })
+  assert.doesNotMatch(staleLegacyIdleBanner, /provider next:/)
 })
 
 test("native TUI runtime banner has no instruction grant or sync line", () => {

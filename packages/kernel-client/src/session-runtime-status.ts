@@ -4,7 +4,6 @@ import type {
   RuntimeSession,
 } from "./kernel-types.js"
 import {
-  agentLegacyProcessingStateIsBusy,
   agentRuntimeActivityProjectionResolvedStatus,
   agentRuntimeActivityResolvedStatus,
   projectAgentRuntimeActivity,
@@ -153,7 +152,6 @@ export function sessionAgentPaneStatusBadge(options: {
   readonly hasPromptWork?: boolean
   readonly isStreaming?: boolean
   readonly busyLatch?: boolean
-  readonly useLegacyAgentProcessingState?: boolean
 }): SessionAgentPaneStatusBadge {
   const agent = options.agent
   if (!agent) {
@@ -168,12 +166,8 @@ export function sessionAgentPaneStatusBadge(options: {
   if (options.activeLabel) {
     return { label: sessionStatusLabel("working", options.activeLabel), tone: "working" }
   }
-  const useLegacyAgentProcessingState = options.useLegacyAgentProcessingState ?? true
-  const legacyAgentBusy = useLegacyAgentProcessingState
-    && agentLegacyProcessingStateIsBusy(agent)
   if (
     options.hasPromptWork === true
-    || legacyAgentBusy
     || options.isStreaming === true
     || options.busyLatch === true
   ) {
@@ -200,7 +194,6 @@ export function sessionAgentPaneStatusBadgeForSession(options: {
     hasPromptWork: runtimeState === "Working",
     isStreaming: options.isStreaming ?? false,
     busyLatch: options.busyLatch ?? false,
-    useLegacyAgentProcessingState: false,
   })
   // Current activity takes precedence over a retained wait or block.
   if (runtimeState === AGENT_ENDED_DEADLINE_LABEL || badge.tone === "working") return badge

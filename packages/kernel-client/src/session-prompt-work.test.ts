@@ -2,7 +2,6 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import {
-  sessionAllowsLegacyAgentProcessingState,
   sessionAgentHasTurnWork,
   sessionAgentBusyForProviderRunRecovery,
   sessionAgentIsBusy,
@@ -18,19 +17,21 @@ import {
   makeSession,
 } from "./shell-executor.test-support.js"
 
-test("session runtime projection helpers do not allow legacy processing state", () => {
+test("session runtime projection helpers ignore legacy processing state", () => {
   const legacyOnly = makeSession({
     agents: [makeAgent({ id: "agent-1", state: "Working", is_processing: true })],
   })
   assert.equal(sessionHasAgentRuntimeProjection(legacyOnly), false)
-  assert.equal(sessionAllowsLegacyAgentProcessingState(legacyOnly), false)
+  assert.equal(sessionAgentIsBusy(legacyOnly, "agent-1"), false)
+  assert.equal(sessionAgentBusyForProviderRunRecovery(legacyOnly, "agent-1"), false)
 
   const projectedIdle = makeSession({
     agents: [makeAgent({ id: "agent-1", state: "Working", is_processing: true })],
     prompt_states: {},
   })
   assert.equal(sessionHasAgentRuntimeProjection(projectedIdle), true)
-  assert.equal(sessionAllowsLegacyAgentProcessingState(projectedIdle), false)
+  assert.equal(sessionAgentIsBusy(projectedIdle, "agent-1"), false)
+  assert.equal(sessionAgentBusyForProviderRunRecovery(projectedIdle, "agent-1"), false)
 })
 
 test("session prompt work summary treats prompt states as runtime authority", () => {
