@@ -72,6 +72,9 @@ export function useFastTouchTap(
       if (!target || !container.contains(target) || target.hasAttribute("disabled") || target.getAttribute("aria-disabled") === "true") return cancel()
       clearPrewarm(active)
       const scroller = scrollContainerSelector ? target.closest(scrollContainerSelector) : null
+      // Read scroll position before pre-warm mutates hidden window visibility so touchstart never forces synchronous layout (Row 1394).
+      const scrollTop = scroller?.scrollTop ?? 0
+      const scrollLeft = scroller?.scrollLeft ?? 0
       const cleanup = prewarmRef.current?.(target) ?? null
       const next: NonNullable<typeof active> = {
         id: touch.identifier,
@@ -80,8 +83,8 @@ export function useFastTouchTap(
         startedAt: Date.now(),
         target,
         scroller,
-        scrollTop: scroller?.scrollTop ?? 0,
-        scrollLeft: scroller?.scrollLeft ?? 0,
+        scrollTop,
+        scrollLeft,
         moved: false,
         cleanup,
         cleanupTimer: null,

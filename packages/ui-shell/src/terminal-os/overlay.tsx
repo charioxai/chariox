@@ -18,7 +18,7 @@ function outsideOpenerOf(active: HTMLElement | null): HTMLElement | null {
   return parentOverlay && overlayOutsideOpeners.has(parentOverlay) ? (overlayOutsideOpeners.get(parentOverlay) ?? null) : null
 }
 
-export function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; readonly Sheet?: typeof PhoneSheet; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
+export function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, deferFocus = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; readonly deferFocus?: boolean; readonly Sheet?: typeof PhoneSheet; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
   const panel = useRef<HTMLDivElement | null>(null)
   const opener = useRef(document.activeElement as HTMLElement | null)
   const outsideOpener = useRef(outsideOpenerOf(opener.current))
@@ -53,10 +53,19 @@ export function Overlay({ label, className, layer = "", host, open = true, dismi
     const outside = outsideOpener.current
     const dialog = panel.current
     if (dialog) overlayOutsideOpeners.set(dialog, outside ?? before)
-    const first = panel.current?.querySelector<HTMLElement>("[data-autofocus]") ?? panel.current?.querySelector<HTMLElement>(focusable)
-    if (!panel.current?.closest("[inert]") && !panel.current?.contains(document.activeElement)) (first ?? panel.current)?.focus({ preventScroll: true })
+    let focusFrame = 0
+    const applyFocus = () => {
+      focusFrame = 0
+      if (!dialog?.isConnected) return
+      const first = dialog.querySelector<HTMLElement>("[data-autofocus]") ?? dialog.querySelector<HTMLElement>(focusable)
+      if (!dialog.closest("[inert]") && !dialog.contains(document.activeElement)) (first ?? dialog).focus({ preventScroll: true })
+    }
+    const view = dialog?.ownerDocument.defaultView
+    if (deferFocus && typeof view?.requestAnimationFrame === "function") focusFrame = view.requestAnimationFrame(applyFocus)
+    else applyFocus()
     if (!scoped) document.addEventListener("keydown", key)
     return () => {
+      if (focusFrame && typeof view?.cancelAnimationFrame === "function") view.cancelAnimationFrame(focusFrame)
       if (!scoped) document.removeEventListener("keydown", key)
       // A chosen window may already have taken focus during the same commit.
       const active = document.activeElement
@@ -65,7 +74,7 @@ export function Overlay({ label, className, layer = "", host, open = true, dismi
       const target = before?.isConnected ? before : outside?.isConnected ? outside : originStack.current
       if (!target?.closest("[inert]")) target?.focus({ preventScroll: true })
     }
-  }, [open, scoped])
+  }, [open, scoped, deferFocus])
   return createPortal(
     <div hidden={!open} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (event.target === event.currentTarget) onClose() }}>
       <div ref={panel} tabIndex={-1} className={className} role="dialog" aria-modal={scoped ? undefined : (open || undefined)} aria-label={label} onKeyDown={key}>

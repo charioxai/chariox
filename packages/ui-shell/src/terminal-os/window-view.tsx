@@ -96,12 +96,22 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
   const visitedRoomTabs = useRef<string[]>([])
   const wasHidden = useRef(hidden)
   useEffect(() => {
+    const revealed = wasHidden.current && hidden === false
+    wasHidden.current = hidden
     const control = lastControl.current
     // A view can claim its own keyboard target on reveal, including a document nested inside an iframe.
-    if (wasHidden.current && hidden === false && control?.isConnected
-      && !control.closest("[data-window-id]")?.contains(control.ownerDocument.activeElement)) control.focus({ preventScroll: true })
-    wasHidden.current = hidden
-  }, [hidden])
+    if (!revealed || !control?.isConnected) return
+    const restoreFocus = () => {
+      if (!control.isConnected || control.closest("[inert]")) return
+      if (!control.closest("[data-window-id]")?.contains(control.ownerDocument.activeElement)) control.focus({ preventScroll: true })
+    }
+    const view = control.ownerDocument.defaultView
+    if (phone && typeof view?.requestAnimationFrame === "function") {
+      const frame = view.requestAnimationFrame(restoreFocus)
+      return () => view.cancelAnimationFrame(frame)
+    }
+    restoreFocus()
+  }, [hidden, phone])
   const trackFloat = usePanelResize()
   const beginFloat = (event: ReactPointerEvent<HTMLElement>, edge = "") => {
     if (phone || actions.returnWindow || !frame.float || frame.maximized || event.button !== 0 || !edge && (event.target as Element).closest("button, input, select, textarea")) return

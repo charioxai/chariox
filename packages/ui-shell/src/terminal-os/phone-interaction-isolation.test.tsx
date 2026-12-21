@@ -2036,3 +2036,69 @@ test("1394 Wave 33: phone NotificationCenterWindow progressively mounts first vi
   assert.equal(host.querySelectorAll(".center-card").length, 24, "remaining off-screen cards flush after open transition settles")
   assert.equal(roConstructed, 1, "flushed cards continue sharing the single ResizeObserver")
 })
+
+test("1394 Wave 34: useFastTouchTap reads scroll offsets before pre-warm, and PhoneWindowSwitcher + phone WindowView defer reveal focus to rAF", async t => {
+  const { Overlay } = await import("./overlay.js")
+
+  // 1) useFastTouchTap must read scrollTop/scrollLeft before onTouchStartTarget mutates hidden frames.
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><div class="desktop-home"><div class="desktop-icon-grid"><div class="desktop-tile desktop-app-tile" data-desktop-builtin="settings">Settings</div></div></div></div>`
+  document.body.appendChild(host)
+  const scroller = host.querySelector<HTMLElement>(".desktop-home")!
+  const grid = host.querySelector<HTMLDivElement>(".desktop-icon-grid")!
+  const tile = host.querySelector<HTMLElement>('[data-desktop-builtin="settings"]')!
+  const order: string[] = []
+  Object.defineProperty(scroller, "scrollTop", { configurable: true, get() { order.push("scrollTop"); return 0 } })
+  Object.defineProperty(scroller, "scrollLeft", { configurable: true, get() { order.push("scrollLeft"); return 0 } })
+
+  const rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = []
+  let nextRafId = 1
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+    const id = nextRafId++
+    rafQueue.push({ id, cb })
+    return id
+  }
+  window.cancelAnimationFrame = (id: number) => {
+    const idx = rafQueue.findIndex(item => item.id === id)
+    if (idx >= 0) rafQueue.splice(idx, 1)
+  }
+
+  const mountNode = document.createElement("div")
+  host.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  })
+
+  function TapHarness() {
+    const ref = useRef<HTMLDivElement | null>(grid)
+    useFastTouchTap(ref, true, ".desktop-app-tile", ".desktop-home", () => {
+      order.push("prewarm")
+    })
+    return null
+  }
+  await act(async () => root.render(<TapHarness />))
+  const startEv = new window.Event("touchstart", { bubbles: true, cancelable: true })
+  Object.assign(startEv, { touches: [{ clientX: 50, clientY: 50, identifier: 7 }], changedTouches: [{ clientX: 50, clientY: 50, identifier: 7 }] })
+  tile.dispatchEvent(startEv)
+  assert.deepEqual(order, ["scrollTop", "scrollLeft", "prewarm"], "scroll offsets must be read before pre-warm mutates DOM")
+
+  // 2) Overlay with deferFocus skips synchronous mount focus and focuses on the scheduled rAF.
+  await act(async () => root.render(
+    <Overlay label="Switcher" className="phone-switcher" layer="phone-switcher-layer" deferFocus onClose={() => {}}>
+      <button type="button" data-autofocus>Card</button>
+    </Overlay>,
+  ))
+  const cardBtn = host.querySelector<HTMLButtonElement>("button[data-autofocus]")!
+  assert.notEqual(document.activeElement, cardBtn, "deferFocus overlay must not force synchronous layout via mount focus")
+  assert.equal(rafQueue.length, 1, "deferFocus overlay must schedule one rAF for focus")
+  const pending = rafQueue.splice(0, rafQueue.length)
+  for (const item of pending) item.cb(16)
+  assert.equal(document.activeElement, cardBtn, "deferred overlay focus must land on the scheduled animation frame")
+})
