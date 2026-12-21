@@ -210,8 +210,9 @@ jobs:
           - label: native display worker
             suite: display
             shard: 0
-    # MP-08/MP-10: CI does not consume DWARF; retain normal test assertions.
+    # MP-08/MP-10: CI does not consume DWARF or incremental query caches; retain normal test assertions.
     env:
+      CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
 
@@ -363,13 +364,14 @@ jobs:
       - name: Test kernel library shard
         if: matrix.suite == 'kernel'
         # The kernel contains provider processes in a cgroup of its own.
-        # Cap cargo jobs to 2 during the kernel lib compile so parallel LLVM codegen
-        # stays ~2.4 GiB lower in peak RSS (35.57 -> 33.17 GiB) on 16 GiB hosted runners.
+        # Match apps-components.yml: disable incremental query caches and cap cargo
+        # jobs to 1 so LLVM codegen stays safely inside the 16 GiB hosted runner +
+        # swap envelope without starving Runner.Worker heartbeat.
         run: scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py kernel --shard "$TEST_SHARD" --shards 3
         env:
           TEST_SHARD: ${{ matrix.shard }}
           RUST_MIN_STACK: 16777216
-          CARGO_BUILD_JOBS: '2'
+          CARGO_BUILD_JOBS: '1'
 
       - name: Native display worker
         if: ${{ !cancelled() && matrix.suite == 'display' }}
