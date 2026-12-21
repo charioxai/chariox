@@ -72,6 +72,8 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
     const doc = sheet.ownerDocument
     ensureHeadStyle(doc, "phone-work-sheet", phoneWorkSheetStyles)
     const overlay = sheet.parentElement?.matches(".shell-overlay") ? sheet.parentElement : null
+    const modal = sheet.matches(".ds-modal-inner") ? sheet.closest<HTMLElement>("dialog.ds-modal") : null
+    const isShortSheet = Boolean(overlay && sheet.matches(".short-sheet, .phone-machine-detail"))
     const layer = sheet.matches("[aria-modal=true]") && overlay ? overlay : sheet
     const viewport = doc.defaultView?.visualViewport
     // Rely on CSS fallback (calc(100dvh - var(--phone-status-height, 0px))) on Frame 1; sync visualViewport on rAF and resize/scroll
@@ -98,7 +100,11 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
     sheets.push(sheet)
     coverBackground()
     sheet.dataset.phoneSheet = ""
-    if (overlay) overlay.dataset.hasPhoneSheet = "true"
+    if (overlay) {
+      overlay.dataset.hasPhoneSheet = "true"
+      if (isShortSheet) overlay.dataset.hasShortPhoneSheet = "true"
+    }
+    if (modal) modal.dataset.hasPhoneSheet = "true"
     // A nested picker may be a sibling portal. Its layer belongs above its caller's overlay.
     const level = sheets.length
     layer.style.setProperty("--phone-sheet-level", String(level))
@@ -148,7 +154,11 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
       sheets.splice(sheets.indexOf(sheet), 1)
       coverBackground()
       delete sheet.dataset.phoneSheet
-      if (overlay) delete overlay.dataset.hasPhoneSheet
+      if (overlay) {
+        delete overlay.dataset.hasPhoneSheet
+        if (isShortSheet) delete overlay.dataset.hasShortPhoneSheet
+      }
+      if (modal) delete modal.dataset.hasPhoneSheet
       layer.style.removeProperty("--phone-sheet-level")
       viewport?.removeEventListener("resize", resize)
       viewport?.removeEventListener("scroll", resize)
@@ -169,7 +179,7 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
       ;(sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet).focus({ preventScroll: true })
     }
   }, [opener])
-  return <div ref={grip} className="phone-sheet-controls"
+  return <div ref={grip} className="phone-sheet-controls" data-has-back={back ? "true" : undefined}
       onPointerDown={dragRef.current.onPointerDown}
       onPointerMove={dragRef.current.onPointerMove}
       onPointerUp={dragRef.current.onPointerUp}

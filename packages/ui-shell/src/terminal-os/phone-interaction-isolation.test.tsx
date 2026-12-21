@@ -24,6 +24,7 @@ import { freeformStylesPart002 } from "../styles/freeform/part-002.js"
 import { phonePromptStyles } from "./phone-prompt-styles.js"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import { phoneFloatingStyles } from "./phone-floating-styles.js"
+import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import PhoneSheetControls from "./phone-sheet-controls.js"
 import { RoomTerminalList } from "./room-terminal-list.js"
 import { phoneTypeStyles } from "./phone-type-styles.js"
@@ -1034,5 +1035,37 @@ test("1365 Wave 22 / Row 1484: pollWhileVisible pauses while setPageScreenBlanke
   } finally {
     stop()
     setPageScreenBlanked(false)
+  }
+})
+
+test("1365 Wave 23: phoneWorkSheetStyles replaces all :has() selectors with explicit PhoneSheetControls data attributes", async () => {
+  assert.doesNotMatch(phoneWorkSheetStyles, /:has\(/)
+  assert.match(phoneWorkSheetStyles, /dialog\.ds-modal\[data-has-phone-sheet="true"\]/)
+  assert.match(phoneWorkSheetStyles, /\.shell-overlay\[data-has-phone-sheet="true"\]/)
+  assert.match(phoneWorkSheetStyles, /\.shell-overlay\[data-has-short-phone-sheet="true"\]/)
+  assert.match(phoneWorkSheetStyles, /\.phone-sheet-controls\[data-has-back="true"\]::before/)
+  assert.match(phoneWorkSheetStyles, /\.phone-sheet-controls:not\(\[data-has-back="true"\]\)/)
+
+  const overlay = document.createElement("div")
+  overlay.className = "shell-overlay"
+  const sheet = document.createElement("div")
+  sheet.className = "short-sheet"
+  overlay.appendChild(sheet)
+  document.body.appendChild(overlay)
+  const root = createRoot(sheet)
+  try {
+    await act(async () => { root.render(<PhoneSheetControls back={() => {}} />) })
+    assert.equal(overlay.getAttribute("data-has-phone-sheet"), "true")
+    assert.equal(overlay.getAttribute("data-has-short-phone-sheet"), "true")
+    assert.equal(sheet.querySelector(".phone-sheet-controls")?.getAttribute("data-has-back"), "true")
+
+    await act(async () => { root.render(<PhoneSheetControls />) })
+    assert.equal(sheet.querySelector(".phone-sheet-controls")?.hasAttribute("data-has-back"), false)
+
+    await act(async () => { root.unmount() })
+    assert.equal(overlay.hasAttribute("data-has-phone-sheet"), false)
+    assert.equal(overlay.hasAttribute("data-has-short-phone-sheet"), false)
+  } finally {
+    overlay.remove()
   }
 })
