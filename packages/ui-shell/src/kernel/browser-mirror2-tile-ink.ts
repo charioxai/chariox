@@ -20,7 +20,8 @@ export const paddingOrigin = (element: HTMLElement): [number, number] => {
 }
 
 type SavedStyle = { value: string; priority: string }
-const savedOverflow = new WeakMap<HTMLElement, SavedStyle>()
+const savedOverflowX = new WeakMap<HTMLElement, SavedStyle>()
+const savedOverflowY = new WeakMap<HTMLElement, SavedStyle>()
 const savedPosition = new WeakMap<HTMLElement, SavedStyle>()
 let positionGuard: ((element: HTMLElement) => void) | undefined
 
@@ -63,12 +64,14 @@ export function paintTileInk(element: HTMLElement, tile: TileBox, url: string | 
   let ink = Array.from(element.children).find(isTileInk) as HTMLElement | undefined
   if (!url) {
     ink?.remove()
-    restoreStyle(element, 'overflow', 'visible', savedOverflow)
+    restoreStyle(element, 'overflow-x', 'visible', savedOverflowX)
+    restoreStyle(element, 'overflow-y', 'visible', savedOverflowY)
     if (restoreStyle(element, 'position', 'relative', savedPosition)) positionGuard?.(element)
     return
   }
   if (!ink) { ink = element.ownerDocument.createElement('div'); ink.setAttribute(INK, ''); ink.slot = SLOT; element.append(ink) }
-  overrideStyle(element, 'overflow', 'visible', savedOverflow)
+  overrideStyle(element, 'overflow-x', 'visible', savedOverflowX)
+  overrideStyle(element, 'overflow-y', 'visible', savedOverflowY)
   element.style.removeProperty('background-image')
   keepTileInkLayout(element)
   const style = ink.style, [left, top] = paddingOrigin(element)
