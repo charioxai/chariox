@@ -31,13 +31,18 @@ type TranscriptRebuildScrollOptions = {
   viewportHeight: number
 }
 
+function finiteOrZero(value: number): number {
+  return Number.isFinite(value) ? value : 0
+}
+
 export function evaluateTranscriptScrollMonitor(
   options: TranscriptScrollMonitorOptions,
 ): TranscriptScrollMonitorDecision {
-  if (!options.hasScrollbox || options.pendingHistoryScrollRestore > 0) {
+  const safeLast = finiteOrZero(options.lastTranscriptScrollTop)
+  if (!options.hasScrollbox || options.pendingHistoryScrollRestore > 0 || !Number.isFinite(options.currentScrollTop)) {
     return {
       shouldLoadOlderHistory: false,
-      nextLastScrollTop: options.lastTranscriptScrollTop,
+      nextLastScrollTop: safeLast,
     }
   }
   if (options.historyLoadingSuppressed) {
@@ -50,7 +55,7 @@ export function evaluateTranscriptScrollMonitor(
   return {
     shouldLoadOlderHistory:
       options.currentScrollTop === 0
-      && options.lastTranscriptScrollTop > 0
+      && safeLast > 0
       && options.hasMoreHistory
       && !options.loadingHistory,
     nextLastScrollTop: options.currentScrollTop,
@@ -66,6 +71,9 @@ export function shouldLoadShortViewportHistory(
     || options.loadingHistory
     || !options.hasMoreHistory
     || options.historyLoadingSuppressed
+    || !Number.isFinite(options.scrollTop)
+    || !Number.isFinite(options.scrollHeight)
+    || !Number.isFinite(options.viewportHeight)
   ) {
     return false
   }
@@ -75,13 +83,17 @@ export function shouldLoadShortViewportHistory(
 export function computeTranscriptRebuildScrollTop(
   options: TranscriptRebuildScrollOptions,
 ): number {
-  const previousMaxScrollTop = Math.max(0, options.previousScrollHeight - options.viewportHeight)
-  const nextMaxScrollTop = Math.max(0, options.nextScrollHeight - options.viewportHeight)
-  const wasAtBottom = previousMaxScrollTop === 0 || options.previousScrollTop >= previousMaxScrollTop - 1
+  const viewportHeight = finiteOrZero(options.viewportHeight)
+  const previousScrollHeight = finiteOrZero(options.previousScrollHeight)
+  const nextScrollHeight = finiteOrZero(options.nextScrollHeight)
+  const previousScrollTop = finiteOrZero(options.previousScrollTop)
+  const previousMaxScrollTop = Math.max(0, previousScrollHeight - viewportHeight)
+  const nextMaxScrollTop = Math.max(0, nextScrollHeight - viewportHeight)
+  const wasAtBottom = previousMaxScrollTop === 0 || previousScrollTop >= previousMaxScrollTop - 1
   if (wasAtBottom) {
     return nextMaxScrollTop
   }
-  return Math.max(0, Math.min(options.previousScrollTop, nextMaxScrollTop))
+  return Math.max(0, Math.min(previousScrollTop, nextMaxScrollTop))
 }
 
 export function nextWaitingRoomIntroStep(

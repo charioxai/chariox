@@ -19,14 +19,25 @@ export type TerminalOutputRecordQueue<RecordValue> = {
   hasPendingFlush(): boolean
 }
 
+function normalizePositiveLimit(value: number | undefined, invalidFallback: number): number {
+  if (value === undefined || value === Number.POSITIVE_INFINITY) {
+    return Number.POSITIVE_INFINITY
+  }
+  if (!Number.isFinite(value)) {
+    return invalidFallback
+  }
+  return Math.max(1, Math.floor(value))
+}
+
 export function createTerminalOutputRecordQueue<TimerHandle, RecordValue>(
   options: TerminalOutputRecordQueueOptions<TimerHandle, RecordValue>,
 ): TerminalOutputRecordQueue<RecordValue> {
   let pendingTimer: TimerHandle | undefined
   let pendingRecords: RecordValue[] = []
   let lastProcessedAtMs = Number.NEGATIVE_INFINITY
-  const maxRecordsPerFlush = Math.max(1, options.maxRecordsPerFlush ?? Number.POSITIVE_INFINITY)
-  const maxPendingRecords = Math.max(1, options.maxPendingRecords ?? Number.POSITIVE_INFINITY)
+  const delayMs = Number.isFinite(options.delayMs) && options.delayMs >= 0 ? options.delayMs : 0
+  const maxRecordsPerFlush = normalizePositiveLimit(options.maxRecordsPerFlush, 1)
+  const maxPendingRecords = normalizePositiveLimit(options.maxPendingRecords, Number.POSITIVE_INFINITY)
 
   const clearPendingTimer = () => {
     if (pendingTimer === undefined) {
@@ -66,7 +77,7 @@ export function createTerminalOutputRecordQueue<TimerHandle, RecordValue>(
     pendingTimer = options.scheduleTimer(() => {
       pendingTimer = undefined
       flush()
-    }, options.delayMs)
+    }, delayMs)
   }
 
   return {
@@ -82,7 +93,7 @@ export function createTerminalOutputRecordQueue<TimerHandle, RecordValue>(
       }
       // Leading edge: a quiet stream shows its first record without waiting
       // for the coalescing window (time to first text).
-      if (options.nowMs && pendingTimer === undefined && options.nowMs() - lastProcessedAtMs >= options.delayMs) {
+      if (options.nowMs && pendingTimer === undefined && options.nowMs() - lastProcessedAtMs >= delayMs) {
         flush()
         return
       }

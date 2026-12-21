@@ -104,7 +104,11 @@ export async function settleAttachProviderRun(
     case "launch_provider_run": {
       // MP-08 / MP-10: another client may already own the launch awaiting this
       // interaction. Attach and project it without starting a competing run.
-      if (session.active_interactions?.some(interaction => interaction.agent_id === decision.targetAgentId)) {
+      if (
+        decision.targetAgentId !== null
+        && Array.isArray(session.active_interactions)
+        && session.active_interactions.some(interaction => interaction.agent_id === decision.targetAgentId)
+      ) {
         return {
           action: "skipped", session, providerRun: null, launch: decision.launch,
           reason: "pending_interaction", targetAgent: decision.targetAgent, recoveredRemotePlacement: false,
@@ -173,8 +177,9 @@ export async function settleAttachProviderRun(
           throw launchError
         }
         // Placement may commit between the attach snapshot and launch request.
+        const refreshedAgents = Array.isArray(refreshedSession?.agents) ? refreshedSession.agents : []
         const transitionedAgent = decision.targetAgentId
-          ? refreshedSession.agents.find((agent) => agent.id === decision.targetAgentId) ?? null
+          ? refreshedAgents.find((agent) => agent.id === decision.targetAgentId) ?? null
           : null
         if (!transitionedAgent?.remote_execution) {
           throw launchError
