@@ -121,7 +121,11 @@ function escapeLinkText(value: string): string {
 
 function safeUrl(value: string): URL | null {
   try {
-    return new URL(value)
+    const url = new URL(value)
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) {
+      return null
+    }
+    return url
   } catch {
     return null
   }
@@ -136,7 +140,7 @@ function decodeSafe(value: string): string {
 }
 
 function base64Bytes(data: string): number {
-  return Math.floor(data.length * 3 / 4) - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0)
+  return Math.max(0, Math.floor(data.length * 3 / 4) - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0))
 }
 
 function formatBytes(bytes: number): string {
