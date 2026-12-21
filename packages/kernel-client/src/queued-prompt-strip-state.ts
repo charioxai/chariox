@@ -223,13 +223,17 @@ export function syncQueuedPromptTranscriptEntriesByAgent<TEntry extends QueuedPr
   const agentIds = new Set(sessionAgentIds(session))
   if (sessionHasAgentRuntimeProjection(session)) {
     for (const [agentId, entries] of Object.entries(entriesByAgent)) {
-      if (entries.some((entry) => entry.queuedPrompt)) {
+      if (Array.isArray(entries) && entries.some((entry) => entry.queuedPrompt)) {
         agentIds.add(agentId)
       }
     }
   }
   for (const agentId of agentIds) {
-    const synced = syncQueuedPromptTranscriptEntriesForAgent(entriesByAgentNext[agentId] ?? [], session, agentId)
+    const existing = Object.prototype.hasOwnProperty.call(entriesByAgentNext, agentId)
+      && Array.isArray(entriesByAgentNext[agentId])
+      ? entriesByAgentNext[agentId]!
+      : []
+    const synced = syncQueuedPromptTranscriptEntriesForAgent(existing, session, agentId)
     if (synced.changed) {
       entriesByAgentNext[agentId] = synced.entries
       changedAgentIds.push(agentId)
@@ -249,7 +253,10 @@ export function syncQueuedPromptTranscriptEntriesByAgentWithPreviews<TEntry exte
   const synced = syncQueuedPromptTranscriptEntriesByAgent(entriesByAgent, session)
   const previews: Record<string, string> = {}
   for (const agentId of synced.changedAgentIds) {
-    previews[agentId] = formatTranscriptPreview(synced.entriesByAgent[agentId] ?? [])
+    const entries = Object.prototype.hasOwnProperty.call(synced.entriesByAgent, agentId)
+      ? synced.entriesByAgent[agentId] ?? []
+      : []
+    previews[agentId] = formatTranscriptPreview(entries)
   }
   return {
     entriesByAgent: synced.entriesByAgent,

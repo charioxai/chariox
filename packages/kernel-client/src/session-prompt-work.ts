@@ -84,11 +84,12 @@ export function sessionQueuedPromptCount(
     return 0
   }
   if (projected) {
+    const projectedCount = nonNegativeFiniteInt(projected.queuedPromptCount)
     if (projected.queuedPromptCountExplicit) {
-      return projected.queuedPromptCount
+      return projectedCount
     }
-    if (projected.queuedPromptCount > 0) {
-      return projected.queuedPromptCount
+    if (projectedCount > 0) {
+      return projectedCount
     }
     if (!projected.busy) {
       return 0
@@ -159,7 +160,7 @@ export function sessionHasPromptWork(session: RuntimeSession): boolean {
 }
 
 export function sessionHasTurnWork(session: RuntimeSession): boolean {
-  return session.agents.some((agent) => sessionAgentHasTurnWork(session, agent.id))
+  return Array.isArray(session?.agents) && session.agents.some((agent) => sessionAgentHasTurnWork(session, agent.id))
 }
 
 export function sessionTurnWorkJustCompleted(
@@ -175,7 +176,7 @@ export function sessionHasProcessingAgent(session: RuntimeSession): boolean {
 
 export function sessionPromptWorkByAgent(session: RuntimeSession): Record<string, boolean> {
   const state: Record<string, boolean> = {}
-  for (const agent of session.agents) {
+  for (const agent of Array.isArray(session?.agents) ? session.agents : []) {
     state[agent.id] = sessionAgentIsBusy(session, agent.id)
   }
   return state
@@ -213,7 +214,7 @@ function projectedActivePromptCount(
   promptState?: AgentPromptState,
 ): number {
   if (projection.activePromptCountExplicit) {
-    return projection.activePromptCount
+    return nonNegativeFiniteInt(projection.activePromptCount)
   }
   return agentRuntimeActivityHasActivePrompt(projection, promptState) ? 1 : 0
 }
@@ -226,7 +227,11 @@ function promptWorkCountFromProjectedActivities(
     if (!projection.queuedPromptCountExplicit) {
       return null
     }
-    count += projection.queuedPromptCount
+    count += nonNegativeFiniteInt(projection.queuedPromptCount)
   }
   return count
+}
+
+function nonNegativeFiniteInt(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0
 }
