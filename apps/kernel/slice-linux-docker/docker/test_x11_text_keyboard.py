@@ -80,4 +80,26 @@ class TextTests(unittest.TestCase):
                 self.keyboard.settle_text()
                 pending.clear()
         self.assertEqual(delivered, symbols)
+
+    def test_surrogates_invalid_keysyms_missing_shift_and_failed_settle_do_not_poison_overlay(self):
+        for bad in ('', 'ab', None, 123, '\ud800', '\udfff'):
+            self.assertIsNone(module.universal_text_keysym(bad))
+        for bad_sym in (None, 0, -1, True, 'a'):
+            with self.assertRaises(ValueError):
+                self.keyboard.press(bad_sym)
+        # Missing Shift_L keycode (0) must fall back to overlay instead of injecting keycode 0.
+        self.connection.keysym_to_keycode.return_value = 0
+        with patch.object(self.keyboard, '_settle'), patch.object(module.xtest, 'fake_input') as inject:
+            self.keyboard.press(ord('A'))
+            self.keyboard.release(ord('A'))
+            self.assertEqual([c.args[2] for c in inject.call_args_list], [8, 8])
+        # A failed _settle() must not leave keysym cached in self.overlay for the next press.
+        self.fence.wait.side_effect = [ValueError('keymap timeout'), None]
+        with patch.object(module.xtest, 'fake_input') as inject, patch.object(module.time, 'sleep'):
+            with self.assertRaises(ValueError):
+                self.keyboard.press(0x01004e16)
+            inject.assert_not_called()
+            self.assertNotIn(0x01004e16, self.keyboard.overlay)
+            self.keyboard.press(0x01004e16)
+            self.assertEqual(self.fence.wait.call_count, 2)
 if __name__=='__main__':unittest.main()

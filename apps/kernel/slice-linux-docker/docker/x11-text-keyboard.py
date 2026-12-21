@@ -13,10 +13,12 @@ from Xlib.ext import xtest
 
 
 def universal_text_keysym(character):
+    if not isinstance(character, str) or len(character) != 1:
+        return None
     if character in ('\n', '\r'): return 0xff0d
     if character == '\t': return 0xff09
     code = ord(character)
-    if code < 32 or 0x7f <= code < 0xa0: return None
+    if code < 32 or 0x7f <= code < 0xa0 or 0xd800 <= code <= 0xdfff: return None
     return code if code < 256 else 0x01000000 | code
 
 
@@ -65,20 +67,28 @@ class _XTestKeyboard:
         if not pool: raise ValueError('no safe text slot')
         code = pool[0]
         if code not in self.saved:
-            self.saved[code] = list(self.connection.get_keyboard_mapping(code, 1)[0])
+            rows = self.connection.get_keyboard_mapping(code, 1)
+            if not rows or not rows[0]: raise ValueError('no safe text slot')
+            self.saved[code] = list(rows[0])
         self.overlay = {symbol: old for symbol, old in self.overlay.items() if old != code}
         if self.fence is None: self.fence = _fence.KeymapFence(self.connection)
         self.fence.arm(code, keysym)
         self.connection.change_keyboard_mapping(code, [[keysym] * len(self.saved[code])])
-        self.overlay[keysym] = code
         self._settle()
+        self.overlay[keysym] = code
         return code
 
     def _resolve(self, keysym):
+        if type(keysym) is not int or keysym <= 0: raise ValueError('invalid keysym')
         placement = self._placement(keysym)
         if placement:
             code, shift, _ = placement
-            return code, (self.connection.keysym_to_keycode(XK.string_to_keysym('Shift_L')),) if shift else (), None
+            if shift:
+                shift_code = self.connection.keysym_to_keycode(XK.string_to_keysym('Shift_L'))
+                if type(shift_code) is not int or shift_code <= 0:
+                    return self._overlay_keycode(keysym), (), None
+                return code, (shift_code,), None
+            return code, (), None
         return self._overlay_keycode(keysym), (), None
 
     def press(self, keysym):
