@@ -2921,8 +2921,13 @@ export class BrowserMirror2Renderer {
     // Resource hydration must not turn scroll anchoring into user input.
     doc.documentElement.style.setProperty('overflow-anchor', 'none', 'important')
     const head = doc.head ?? doc.documentElement.insertBefore(doc.createElement('head'), doc.documentElement.firstChild)
-    const meta = doc.createElement('meta'); meta.httpEquiv = 'Content-Security-Policy'; meta.content = mirror2SandboxCsp; head.prepend(meta)
-    const scrollbars = doc.createElement('style'); scrollbars.setAttribute('data-chariox-native-scrollbar', ''); scrollbars.textContent = nativeScrollbarStyle(); meta.after(scrollbars)
+    let meta = Array.from(head.children).find((el): el is HTMLMetaElement => !this.ids.has(el) && el.matches('meta[http-equiv]'))
+    if (!meta) { meta = doc.createElement('meta'); meta.httpEquiv = 'Content-Security-Policy'; meta.content = mirror2SandboxCsp; head.prepend(meta) }
+    let scrollbars = Array.from(head.children).find((el): el is HTMLStyleElement => !this.ids.has(el) && el.matches('style[data-chariox-native-scrollbar]'))
+    if (!scrollbars) {
+      scrollbars = doc.createElement('style'); scrollbars.setAttribute('data-chariox-native-scrollbar', ''); scrollbars.textContent = nativeScrollbarStyle(); meta.after(scrollbars)
+      this.gutterStale = true; this.gutterSheetsStale = true
+    }
   }
   private sheets = new Map<string, string>()
   // A view hands its caches to every renderer of its navigations; a renderer without one keeps and clears its own.
@@ -3316,12 +3321,23 @@ export class BrowserMirror2Renderer {
           const record = this.records.get(this.ids.get(child) ?? ''); if (record) record.parent = op.id
         }
         const keep = new Set(desired)
-        // The renderer's own head nodes (the page policy and the scrollbar style) are not the page's: a head update keeps them.
+        const headPrefix: ChildNode[] = []
+        // The renderer's own head nodes (the page policy and the scrollbar style) are not the page's:
+        // a head update keeps them pinned at the front so @layer chariox-native-scrollbar stays first.
         // Forgotten before removal: a detached iframe no longer exposes its document.
-        for (const child of Array.from(container.childNodes)) if (!keep.has(child) && !isRegionOverlay(child) && !isTileInk(child) && (this.ids.has(child) || child.nodeType !== 1 || !(child as Element).matches?.('meta[http-equiv], style[data-chariox-native-scrollbar]'))) { this.forgetTree(child); container.removeChild(child) }
-        for (let i = 0; i < desired.length; i++) if (container.childNodes[i] !== desired[i]) container.insertBefore(desired[i]!, container.childNodes[i] ?? null)
+        for (const child of Array.from(container.childNodes)) {
+          if (keep.has(child) || isRegionOverlay(child) || isTileInk(child)) continue
+          if (!this.ids.has(child) && child.nodeType === 1 && (child as Element).matches?.('meta[http-equiv], style[data-chariox-native-scrollbar]')) { headPrefix.push(child); continue }
+          this.forgetTree(child); container.removeChild(child)
+        }
+        const ordered = headPrefix.length ? [...headPrefix, ...desired] : desired
+        for (let i = 0; i < ordered.length; i++) if (container.childNodes[i] !== ordered[i]) container.insertBefore(ordered[i]!, container.childNodes[i] ?? null)
         for (const id of shadowIds) { const record = this.records.get(id)!; const fragment = fresh.get(id); if (fragment && node.nodeType === 1) this.attachShadow(node as Element, record, fragment as DocumentFragment) }
-        if (node.nodeType === 9 && !(node as Document).head?.querySelector('meta[http-equiv]')) this.csp(node as Document)
+        const ownerDoc = node.nodeType === 9 ? node as Document : node.ownerDocument
+        if (ownerDoc && (node.nodeType === 9 || node === ownerDoc.documentElement) && ownerDoc.documentElement) {
+          const headChildren = Array.from(ownerDoc.head?.children ?? [])
+          if (!headChildren.some(el => !this.ids.has(el) && el.matches('meta[http-equiv]')) || !headChildren.some(el => !this.ids.has(el) && el.matches('style[data-chariox-native-scrollbar]'))) this.csp(ownerDoc)
+        }
         // Changed options (also beneath an optgroup) reset a select's selection: restore its recorded state.
         const select = node.nodeType === 1 ? (node as Element).closest('select') : null, selected = select && this.records.get(this.ids.get(select) ?? '')?.form
         if (selected) this.form(select!, selected)
