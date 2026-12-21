@@ -4359,3 +4359,36 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: regionShape clips position:fixed tiles inside fixed-containing-block overflow ancestors', () => mirrored(
+  `<style>*{margin:0;box-sizing:border-box}
+    .card{position:absolute;width:120px;height:60px;overflow:hidden}
+    #wc{left:20px;top:20px;will-change:transform}
+    #tr{left:20px;top:120px;translate:0px 0px}
+    #plain{left:20px;top:220px;position:relative}
+    canvas{position:fixed;width:240px;height:140px}
+    #cWc{left:0;top:0}
+    #cTr{left:0;top:0}
+    #cPlain{left:20px;top:220px}
+  </style>
+  <div id="wc" class="card"><canvas id="cWc" width="240" height="140"></canvas></div>
+  <div id="tr" class="card"><canvas id="cTr" width="240" height="140"></canvas></div>
+  <div id="plain" class="card"><canvas id="cPlain" width="240" height="140"></canvas></div>
+  <script>for (const c of document.querySelectorAll('canvas')) { const x = c.getContext('2d'); x.fillStyle = '#336699'; x.fillRect(0, 0, 240, 140); }</script>`,
+  async ({ next, host, subscription_id }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const shapes = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        wc: [...obs.regionShape(obs.idOfNode.call(document.getElementById('cWc'))).clip],
+        tr: [...obs.regionShape(obs.idOfNode.call(document.getElementById('cTr'))).clip],
+        plain: [...obs.regionShape(obs.idOfNode.call(document.getElementById('cPlain'))).clip],
+      };
+    })()`);
+    assert.deepEqual(shapes.wc, [20, 20, 120, 60], 'will-change:transform overflow:hidden must clip position:fixed canvas');
+    assert.deepEqual(shapes.tr, [20, 120, 120, 60], 'translate overflow:hidden must clip position:fixed canvas');
+    assert.deepEqual(shapes.plain, [20, 220, 240, 140], 'plain position:relative overflow:hidden must NOT clip position:fixed canvas');
+  },
+  {},
+));

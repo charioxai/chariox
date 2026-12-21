@@ -1785,7 +1785,16 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // iframe absolute in the root): the region covers that ink, as opaqueBoxes reports it.
       // The host's own box stays the origin (element offset, input); only the captured area grows to the root's ink.
       const clipsOverflow = v => v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll';
-      const createsContainingBlock = s => (s.transform && s.transform !== 'none') || (s.filter && s.filter !== 'none') || (s.perspective && s.perspective !== 'none') || /\b(?:paint|layout|strict|content)\b/.test(s.contain ?? '');
+      const createsContainingBlock = s => (s.transform && s.transform !== 'none')
+        || (s.translate && s.translate !== 'none')
+        || (s.rotate && s.rotate !== 'none')
+        || (s.scale && s.scale !== 'none')
+        || (s.filter && s.filter !== 'none')
+        || (s.perspective && s.perspective !== 'none')
+        || (s.backdropFilter && s.backdropFilter !== 'none')
+        || /\b(?:paint|layout|strict|content)\b/.test(s.contain ?? '')
+        || s.contentVisibility === 'auto' || s.contentVisibility === 'hidden'
+        || /\b(?:transform|translate|rotate|scale|filter|backdrop-filter|perspective)\b/.test(s.willChange ?? '');
       const axisAlignedScale = el => {
         for (let at = el, depth = 0; at && depth < DEPTH; depth++, at = at.assignedSlot ?? at.parentElement ?? (at.getRootNode?.()?.nodeType === 11 ? at.getRootNode().host : null) ?? at.ownerDocument?.defaultView?.frameElement) {
           if (at.nodeType !== 1) continue;
@@ -1807,17 +1816,21 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const clipAncestors = (target, rect) => {
         if (closedRoots.has(target)) return rect;
         const doc = target.ownerDocument, view = doc?.defaultView;
-        const pos = view?.getComputedStyle(target).position ?? 'static';
-        if (pos === 'fixed') return rect;
-        let abs = pos === 'absolute';
+        let curPos = view?.getComputedStyle(target).position ?? 'static';
         const step = el => el.assignedSlot ?? el.parentElement ?? (el.getRootNode?.()?.nodeType === 11 ? el.getRootNode().host : null);
         for (let at = step(target), depth = 0; at && depth < DEPTH; depth++, at = step(at)) {
           if (at.nodeType !== 1 || at === doc.documentElement || at === doc.body) continue;
           const s = view?.getComputedStyle(at);
           if (!s) continue;
-          if (abs) {
-            if (s.position === 'static' && !createsContainingBlock(s)) continue;
-            abs = false;
+          const fixedCb = createsContainingBlock(s);
+          if (curPos === 'fixed') {
+            if (!fixedCb) continue;
+            curPos = s.position || 'static';
+          } else if (curPos === 'absolute') {
+            if (s.position === 'static' && !fixedCb) continue;
+            curPos = s.position || 'static';
+          } else {
+            curPos = s.position || 'static';
           }
           if (s.display !== 'inline') {
             const cx = clipsOverflow(s.overflowX), cy = clipsOverflow(s.overflowY);
@@ -1835,8 +1848,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
               }
             }
           }
-          if (s.position === 'fixed') break;
-          if (s.position === 'absolute') abs = true;
         }
         return rect;
       };
