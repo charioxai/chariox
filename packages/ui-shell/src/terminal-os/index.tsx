@@ -53,6 +53,7 @@ const idleEnvironment: EnvironmentPopoutsState = {
 import type { RoomLaunch } from "./prepared-rooms.js"
 import type { PromptCaptureHost } from "../platform/prompt-capture.js"
 import type { VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
+import type { LiveAudioDriver } from "./data/browser-live-audio.js"
 import type { DataStore, PromptNotesHost } from "@chariox/terminal-domain"
 import { restartKernelThrough } from "./data/restart-kernel-through.js"
 import { agentAccessThrough } from "./data/use-agent-access.js"
@@ -172,6 +173,7 @@ export type TerminalOsOptions = {
   readonly invites?: InviteHost
   readonly dictation?: DictationRecorder
   readonly voicePlayer?: VoicePlayer
+  readonly voiceAudioDriver?: LiveAudioDriver
   /** The open kernel links and their carriers, for the developer tool; absent when this build has no direct link. */
   readonly linkCarriers?: LinkCarriers
   /** Optional shell UI extensions contributed by the composition root (top-bar controls, Settings sections/subsections, Machines window, shell overlays). */
@@ -228,7 +230,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   }
 }
 
-function TerminalOs({ data, look, localKernelId: local, assistants: providedAssistants, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
+function TerminalOs({ data, look, localKernelId: local, assistants: providedAssistants, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
   useEffect(() => { prefetchLazySurfaces() }, [])
   useCloseShellRegistries(navigator)
   const filesRegistry = useShellFilesRegistry(navigator, data)
@@ -1014,7 +1016,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         // Leave an already-open or edge-parked floating window where the person put it (Row 1366).
         onAssistantPromptSubmitted={floating ? row => {
           setPhoneAssistant(current => ({ key: assistantKey(row), sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
-        } : openAssistant} registerCancelMachine={registerCancelMachine} openAccounts={openAccounts} openDictationSettings={openDictationSettings} dictationRecorder={dictation} voicePlayer={voicePlayer} capture={promptCapture} notes={promptNotes} request={promptRequest} notify={announce} key={session.principal} navigator={navigator} state={shown ?? session.state} storage={storage} principal={session.principal}
+        } : openAssistant} registerCancelMachine={registerCancelMachine} openAccounts={openAccounts} openDictationSettings={openDictationSettings} dictationRecorder={dictation} voicePlayer={voicePlayer} voiceAudioDriver={voiceAudioDriver} capture={promptCapture} notes={promptNotes} request={promptRequest} notify={announce} key={session.principal} navigator={navigator} state={shown ?? session.state} storage={storage} principal={session.principal}
         creation={{
           begin: (kernelId, creating, title) => popouts.changeWindows({ kind: "room", tab: { id: "", title, kind: "room", kernel: kernelId, roomId: `creating:${creating.id}`, creating } }),
           update: (creatingId, progress) => popouts.changeWindows({ kind: "update", creatingId, progress }),

@@ -65,6 +65,8 @@ export interface PromptSoundProps {
   readonly speakerBridgeRef?: MutableRefObject<VoicePlaybackBridge | null> | undefined
   /** True while prompt dictation is already listening or transcribing. */
   readonly isDictating?: boolean | undefined
+  /** True while a live voice conversation owns the voice feed; suspends read-aloud without changing the person's mute choice. */
+  readonly suspended?: boolean | undefined
   /** Invoked immediately after speech onset interrupts active TTS playback. */
   readonly onBargeIn?: ((handoff: BargeInHandoff) => void) | undefined
 }
@@ -82,6 +84,7 @@ export default function PromptSound({
   dictationRecorder,
   speakerBridgeRef,
   isDictating = false,
+  suspended = false,
   onBargeIn,
 }: PromptSoundProps) {
   const soundKey = useMemo(() => promptSoundKey(principal), [principal])
@@ -103,6 +106,8 @@ export default function PromptSound({
   mutedRef.current = muted
   const screenLockedRef = useRef(screenLocked)
   screenLockedRef.current = screenLocked
+  const suspendedRef = useRef(suspended)
+  suspendedRef.current = suspended
 
   useEffect(() => {
     setBargeInEnabled(readVoiceBargeInEnabled(storage, principal))
@@ -133,7 +138,7 @@ export default function PromptSound({
     })
     speakerRef.current = controller
     if (focusedAgent) controller.setFocusedAgent(focusedAgent)
-    controller.setMuted(mutedRef.current || screenLockedRef.current)
+    controller.setMuted(mutedRef.current || screenLockedRef.current || suspendedRef.current)
     return () => {
       controller.dispose()
       if (speakerRef.current === controller) speakerRef.current = null
@@ -151,7 +156,7 @@ export default function PromptSound({
     speakerBridgeRef.current = {
       isSpeaking: () => speakerRef.current?.isSpeaking() ?? false,
       stopNow: () => speakerRef.current?.stopNow(),
-      isBargeInEnabled: () => !mutedRef.current && !screenLockedRef.current && readVoiceBargeInEnabled(storage, principal),
+      isBargeInEnabled: () => !mutedRef.current && !screenLockedRef.current && !suspendedRef.current && readVoiceBargeInEnabled(storage, principal),
     }
     return () => { speakerBridgeRef.current = null }
   }, [speakerBridgeRef, storage, principal])
@@ -161,17 +166,17 @@ export default function PromptSound({
     speakerRef.current?.setFocusedAgent(focusedAgent)
   }, [focusedAgent?.kernelId, focusedAgent?.sessionId, focusedAgent?.agentId])
 
-  // Sync effective mute state into the controller (ends the feed on mute or screen lock, and resumes on unlock when unmuted).
+  // Sync effective mute state into the controller (ends the feed on mute, screen lock, or active Talk, and resumes afterward when unmuted).
   useEffect(() => {
-    const effectivelyMuted = muted || screenLocked
+    const effectivelyMuted = muted || screenLocked || suspended
     speakerRef.current?.setMuted(effectivelyMuted)
     if (effectivelyMuted) setMenuKernel(null)
-  }, [muted, screenLocked])
+  }, [muted, screenLocked, suspended])
 
   // Conversation-mode barge-in: while the agent is speaking aloud and barge-in is enabled,
   // watch live microphone PCM and immediately stop playback + hand off to streaming dictation on speech onset.
   useEffect(() => {
-    if (screenLocked || !speaking || muted || !bargeInEnabled || isDictating || !dictationRecorder?.beginLive) return
+    if (screenLocked || suspended || !speaking || muted || !bargeInEnabled || isDictating || !dictationRecorder?.beginLive) return
     if (!readVoiceBargeInEnabled(storage, principal)) return
     let active = true
     let handedOff = false
@@ -300,7 +305,7 @@ export default function PromptSound({
         current.abort()
       }
     }
-  }, [screenLocked, speaking, muted, bargeInEnabled, isDictating, dictationRecorder, storage, principal])
+  }, [screenLocked, suspended, speaking, muted, bargeInEnabled, isDictating, dictationRecorder, storage, principal])
 
   // Close setup menu when clicking unmute discovers voice is ready or unconfigured.
   const checkSetupOnUnmute = (targetKernel: KernelId | null) => {
@@ -337,9 +342,11 @@ export default function PromptSound({
       speakerRef.current?.setMuted(true)
     } else {
       getPlayer()?.unlock?.()
-      speakerRef.current?.setMuted(false)
-      const targetKernel = speakerRef.current?.activeTarget()?.kernelId ?? focusedAgent?.kernelId ?? kernelId
-      checkSetupOnUnmute(targetKernel)
+      if (!suspendedRef.current && !screenLockedRef.current) {
+        speakerRef.current?.setMuted(false)
+        const targetKernel = speakerRef.current?.activeTarget()?.kernelId ?? focusedAgent?.kernelId ?? kernelId
+        checkSetupOnUnmute(targetKernel)
+      }
     }
   }
 

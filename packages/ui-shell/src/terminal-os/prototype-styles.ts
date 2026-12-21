@@ -573,7 +573,11 @@ export const prototypeStyles = `
   .files-sync-badge,
   .files-sync-peer,
   .files-sync-note,
-  .files-sync-field
+  .files-sync-field,
+  .voice-pill-state,
+  .voice-pill-mode,
+  .voice-pill-captions,
+  .voice-pill-error
 ) {
   font-size: var(--ui-text-small) !important;
   line-height: 1.33;
