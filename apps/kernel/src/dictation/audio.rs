@@ -273,6 +273,148 @@ const SPEECH_AGC_FRAME_SAMPLES: usize = crate::local::DICTATION_SAMPLE_RATE_HZ a
 /// tightly-cropped utterances keep clean acoustic boundaries.
 pub(crate) const WHISPER_PAD_SAMPLES: usize = crate::local::DICTATION_SAMPLE_RATE_HZ as usize / 4;
 
+/// Leading/trailing silence padding (160 ms at 16 kHz) added around pause-split Parakeet segments.
+pub(crate) const PARAKEET_SEGMENT_PAD_SAMPLES: usize =
+    crate::local::DICTATION_SAMPLE_RATE_HZ as usize * 160 / 1000;
+
+/// 20 ms frame size at 16 kHz used for pause-valley segmentation.
+const PAUSE_FRAME_SAMPLES: usize = crate::local::DICTATION_SAMPLE_RATE_HZ as usize / 50;
+/// Minimum quiet valley length (120 ms = 6 × 20 ms) required to split clauses.
+const MIN_PAUSE_FRAMES: usize = 6;
+/// Minimum clause duration before a pause split (3.0 s = 150 × 20 ms).
+const MIN_SEGMENT_FRAMES: usize = 150;
+/// Minimum trailing speech duration after the final split (1.5 s = 75 × 20 ms).
+const MIN_TAIL_FRAMES: usize = 75;
+/// Quiet edge margin retained on each side of a pause midpoint (20 ms = 320 samples).
+const PAUSE_EDGE_MARGIN_SAMPLES: usize = PAUSE_FRAME_SAMPLES;
+/// Adaptive pause-valley threshold bounds in dBFS (noisy beds above -38 dBFS are never split).
+const PAUSE_MIN_THRESHOLD_DBFS: f32 = -44.0;
+const PAUSE_MAX_THRESHOLD_DBFS: f32 = -38.0;
+const PAUSE_FLOOR_MARGIN_DB: f32 = 5.0;
+/// Frames at or below -80 dBFS are treated as synthetic outer silence padding when estimating the
+/// recording's noise floor so outer zero-padding does not bias `p10`.
+const OUTER_SILENCE_FLOOR_DBFS: f32 = -80.0;
+
+/// Splits a multi-clause 16 kHz mono float buffer at clear inter-clause silence pauses (`>= 120 ms`)
+/// so bilingual utterances can decode each language clause without cross-language encoder bleed.
+/// Returns `[(0, samples.len())]` untouched for short utterances or continuous background noise
+/// whose floor stays above `-38 dBFS`.
+pub(crate) fn split_pause_segments(samples: &[f32]) -> Vec<(usize, usize)> {
+    let n_frames = samples.len() / PAUSE_FRAME_SAMPLES;
+    if n_frames < MIN_SEGMENT_FRAMES + MIN_PAUSE_FRAMES + MIN_TAIL_FRAMES {
+        return vec![(0, samples.len())];
+    }
+
+    let mut frame_db = Vec::with_capacity(n_frames);
+    let (frames, _) = samples.as_chunks::<PAUSE_FRAME_SAMPLES>();
+    for frame in frames {
+        let sum_sq: f64 = frame
+            .iter()
+            .map(|&sample| f64::from(sample) * f64::from(sample))
+            .sum();
+        let rms = (sum_sq / PAUSE_FRAME_SAMPLES as f64).sqrt() as f32;
+        let db = if rms <= 1e-9 {
+            -96.0
+        } else {
+            20.0 * rms.log10()
+        };
+        frame_db.push(db);
+    }
+
+    // Ignore outer zero-padding frames when estimating the recording's noise floor (`p10`).
+    let first_non_pad = frame_db
+        .iter()
+        .position(|&db| db > OUTER_SILENCE_FLOOR_DBFS)
+        .unwrap_or(0);
+    let last_non_pad = frame_db
+        .iter()
+        .rposition(|&db| db > OUTER_SILENCE_FLOOR_DBFS)
+        .map_or(0, |idx| idx + 1);
+    if last_non_pad <= first_non_pad {
+        return vec![(0, samples.len())];
+    }
+
+    let mut interior_sorted = frame_db[first_non_pad..last_non_pad].to_vec();
+    interior_sorted.sort_by(f32::total_cmp);
+    let p10 = interior_sorted[interior_sorted.len() / 10];
+    let threshold_db =
+        (p10 + PAUSE_FLOOR_MARGIN_DB).clamp(PAUSE_MIN_THRESHOLD_DBFS, PAUSE_MAX_THRESHOLD_DBFS);
+
+    let mut cuts = vec![0usize];
+    let mut idx = 0usize;
+    while idx < n_frames {
+        if frame_db[idx] <= threshold_db {
+            let mut end = idx;
+            while end < n_frames && frame_db[end] <= threshold_db {
+                end += 1;
+            }
+            if end - idx >= MIN_PAUSE_FRAMES {
+                let mid = (idx + end) / 2;
+                let last_cut = *cuts.last().unwrap_or(&0);
+                if mid >= last_cut + MIN_SEGMENT_FRAMES && n_frames >= mid + MIN_TAIL_FRAMES {
+                    cuts.push(mid);
+                }
+            }
+            idx = end;
+        } else {
+            idx += 1;
+        }
+    }
+    cuts.push(n_frames);
+
+    if cuts.len() <= 2 {
+        return vec![(0, samples.len())];
+    }
+
+    cuts.windows(2)
+        .map(|pair| {
+            let a = pair[0];
+            let b = pair[1];
+            let start = if a == 0 {
+                0
+            } else {
+                (a * PAUSE_FRAME_SAMPLES).saturating_sub(PAUSE_EDGE_MARGIN_SAMPLES)
+            };
+            let end = if b == n_frames {
+                samples.len()
+            } else {
+                (b * PAUSE_FRAME_SAMPLES + PAUSE_EDGE_MARGIN_SAMPLES).min(samples.len())
+            };
+            (start, end)
+        })
+        .collect()
+}
+
+/// Merges adjacent `(start, end)` spans that share the same detected language into maximal
+/// contiguous `(start, end, language)` runs. A monolingual utterance collapses to a single run.
+pub(crate) fn merge_same_language_spans(
+    spans: &[(usize, usize)],
+    languages: &[String],
+) -> Vec<(usize, usize, String)> {
+    debug_assert_eq!(spans.len(), languages.len());
+    let mut merged: Vec<(usize, usize, String)> = Vec::new();
+    for (&(start, end), lang) in spans.iter().zip(languages.iter()) {
+        if let Some(last) = merged.last_mut().filter(|last| last.2 == *lang) {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end, lang.clone()));
+        }
+    }
+    merged
+}
+
+/// Wraps a split segment in `pad_samples` of leading and trailing silence.
+pub(crate) fn pad_segment_silence(slice: &[f32], pad_samples: usize) -> Vec<f32> {
+    if pad_samples == 0 {
+        return slice.to_vec();
+    }
+    let mut padded = Vec::with_capacity(slice.len() + pad_samples * 2);
+    padded.resize(pad_samples, 0.0);
+    padded.extend_from_slice(slice);
+    padded.resize(padded.len() + pad_samples, 0.0);
+    padded
+}
+
 /// Converts little-endian signed 16-bit PCM to the float samples local engines expect.
 pub(crate) fn pcm16_to_f32(pcm: &[u8]) -> Vec<f32> {
     pcm.as_chunks::<2>()

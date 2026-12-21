@@ -1042,3 +1042,185 @@ async fn phone_stt_parakeet_call_filters_unsupported_remote_languages() {
         "hola mundo"
     );
 }
+
+fn synthetic_voiced_buffer(segments_ms: &[(usize, f32)]) -> Vec<f32> {
+    let mut out = Vec::new();
+    let mut sample_index = 0usize;
+    for &(ms, amp) in segments_ms {
+        let count = (DICTATION_SAMPLE_RATE_HZ as usize) * ms / 1000;
+        for _ in 0..count {
+            let t = sample_index as f32 / DICTATION_SAMPLE_RATE_HZ as f32;
+            let s = if amp > 0.0 {
+                amp * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+            } else {
+                0.0
+            };
+            out.push(s);
+            sample_index += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn split_pause_segments_splits_bilingual_clauses_and_preserves_noisy_speech() {
+    // 3 clauses (4.0 s, 4.5 s, 4.0 s) separated by 160 ms pauses -> 3 spans.
+    let clean = synthetic_voiced_buffer(&[
+        (4_000, 0.14),
+        (160, 0.0),
+        (4_500, 0.14),
+        (160, 0.0),
+        (4_000, 0.14),
+    ]);
+    let spans = audio::split_pause_segments(&clean);
+    assert_eq!(
+        spans.len(),
+        3,
+        "expected 3 clause spans across two 160 ms pauses, got {spans:?}"
+    );
+    assert_eq!(spans[0].0, 0);
+    assert_eq!(spans[2].1, clean.len());
+    for pair in spans.windows(2) {
+        assert!(pair[0].0 < pair[0].1 && pair[1].0 < pair[1].1);
+        assert!(pair[0].1 >= pair[1].0, "adjacent spans must not skip audio");
+    }
+
+    // Adding continuous -26 dBFS background noise (+6 dB SNR) keeps noise floor above -38 dBFS,
+    // so noisy speech must NEVER be chopped mid-utterance.
+    let mut noisy = clean.clone();
+    for (idx, sample) in noisy.iter_mut().enumerate() {
+        let t = idx as f32 / DICTATION_SAMPLE_RATE_HZ as f32;
+        *sample =
+            (*sample + 0.07 * (2.0 * std::f32::consts::PI * 130.0 * t).sin()).clamp(-1.0, 1.0);
+    }
+    let noisy_spans = audio::split_pause_segments(&noisy);
+    assert_eq!(
+        noisy_spans,
+        vec![(0, noisy.len())],
+        "continuous cafe/street noise above -38 dBFS must stay one untouched span"
+    );
+}
+
+#[test]
+fn merge_same_language_spans_collapses_monolingual_and_preserves_switches() {
+    let spans = vec![(0, 40_000), (39_680, 90_000), (89_680, 140_000)];
+    let mono = audio::merge_same_language_spans(&spans, &["en".into(), "en".into(), "en".into()]);
+    assert_eq!(mono, vec![(0, 140_000, "en".to_string())]);
+
+    let switched = audio::merge_same_language_spans(
+        &[
+            (0, 40_000),
+            (39_680, 75_000),
+            (74_680, 110_000),
+            (109_680, 150_000),
+        ],
+        &["en".into(), "es".into(), "es".into(), "en".into()],
+    );
+    assert_eq!(
+        switched,
+        vec![
+            (0, 40_000, "en".to_string()),
+            (39_680, 110_000, "es".to_string()),
+            (109_680, 150_000, "en".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn parakeet_multilang_splits_clauses_only_when_multiple_languages_allowed() {
+    let bilingual = synthetic_voiced_buffer(&[
+        (4_000, 0.14),
+        (160, 0.0),
+        (4_500, 0.14),
+        (160, 0.0),
+        (4_000, 0.14),
+    ]);
+    let single = languages::RecognitionLanguages::Only(vec!["en".into()]);
+    assert_eq!(
+        parakeet::decode_spans_for_languages(&bilingual, &single),
+        vec![(0, bilingual.len())],
+        "single-language dictation must keep whole-utterance decoding"
+    );
+
+    let dual = languages::RecognitionLanguages::Only(vec!["en".into(), "es".into()]);
+    assert_eq!(
+        parakeet::decode_spans_for_languages(&bilingual, &dual).len(),
+        3,
+        "bilingual dictation must split on inter-clause pauses to prevent Conformer language bleed"
+    );
+
+    assert_eq!(
+        parakeet::decode_spans_for_languages(&bilingual, &languages::RecognitionLanguages::Auto)
+            .len(),
+        3,
+        "auto-detect dictation must also split pause-separated clauses"
+    );
+}
+
+#[test]
+fn whisper_multilang_collapses_monolingual_to_single_decode_and_splits_code_switches() {
+    let samples = synthetic_voiced_buffer(&[
+        (4_000, 0.14),
+        (160, 0.0),
+        (4_500, 0.14),
+        (160, 0.0),
+        (4_000, 0.14),
+    ]);
+    let spans = audio::split_pause_segments(&samples);
+    assert_eq!(spans.len(), 3);
+
+    // Monolingual utterance: all 3 spans detect "en" -> collapses to 1 whole-buffer decode.
+    let mut mono_calls = Vec::new();
+    let mut unit_ctx = ();
+    let mono_out = engine::transcribe_multilang_spans(
+        &mut unit_ctx,
+        &samples,
+        &spans,
+        |_ctx, _span| Ok("en".to_string()),
+        |_ctx, slice, lang| {
+            mono_calls.push((slice.len(), lang.to_string()));
+            Ok(Transcription {
+                text: "whole utterance".to_string(),
+                language: lang.to_string(),
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(mono_calls, vec![(samples.len(), "en".to_string())]);
+    assert_eq!(mono_out.text, "whole utterance");
+    assert_eq!(mono_out.language, "en");
+
+    // Code-switched EN -> ES -> EN: decodes each language run separately with its own language.
+    let detected_seq = ["en", "es", "en"];
+    let mut detect_idx = 0usize;
+    let mut switch_calls = Vec::new();
+    let switch_out = engine::transcribe_multilang_spans(
+        &mut unit_ctx,
+        &samples,
+        &spans,
+        |_ctx, _span| {
+            let lang = detected_seq[detect_idx].to_string();
+            detect_idx += 1;
+            Ok(lang)
+        },
+        |_ctx, _slice, lang| {
+            switch_calls.push(lang.to_string());
+            let phrase = match lang {
+                "es" => "Esto parece tener sentido.",
+                _ if switch_calls.len() == 1 => "Many people don't think about them.",
+                _ => "The find also grants insight.",
+            };
+            Ok(Transcription {
+                text: phrase.to_string(),
+                language: lang.to_string(),
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(switch_calls, vec!["en", "es", "en"]);
+    assert_eq!(
+        switch_out.text,
+        "Many people don't think about them. Esto parece tener sentido. The find also grants insight."
+    );
+    assert_eq!(switch_out.language, "es");
+}
