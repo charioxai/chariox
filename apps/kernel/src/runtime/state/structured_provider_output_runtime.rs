@@ -1101,6 +1101,13 @@ impl KernelRuntimeState {
                     failure.clone(),
                 );
             }
+            if prompt_completed
+                && !(leased_notification_released
+                    && !owned.provider_run_has_bound_prompt(session_id, provider_run_id)?)
+            {
+                owned.mark_prompt_completion_recorded(provider_run_id);
+                owned.note_prompt_settlement_requested(provider_run_id);
+            }
         }
         if !settle_prompt
             || owned

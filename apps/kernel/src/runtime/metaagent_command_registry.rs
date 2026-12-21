@@ -476,7 +476,7 @@ pub(crate) fn execution_policy(tokens: &[String]) -> MetaCommandExecutionPolicy 
             .get(1)
             .map(|subcommand| format!("session {}", subcommand.to_lowercase()))
             .unwrap_or_else(|| "session".to_string())
-    } else if matches!(first.as_str(), "agent" | "workflow" | "kernel") {
+    } else if matches!(first.as_str(), "agent" | "workflow" | "kernel" | "goal") {
         tokens
             .get(1)
             .map(|subcommand| format!("{first} {}", subcommand.to_lowercase()))

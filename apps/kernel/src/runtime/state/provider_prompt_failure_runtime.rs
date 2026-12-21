@@ -316,11 +316,23 @@ impl KernelRuntimeState {
         // cleared `active_prompt`, before any `.await` (such as run retirement) can yield
         // to a concurrent `deliver_agent_inbox` that would otherwise observe an idle agent
         // with a still-`Working` task and orphan the task into a duplicate turn.
+        let mut goal_retry_to_spawn: Option<(
+            crate::durable_state::agent_lifecycle::AgentTaskExecution,
+            String,
+            u64,
+        )> = None;
+        let mut unresponsive_retry_to_spawn: Option<(
+            String,
+            String,
+            crate::session::PromptQueueItem,
+            u64,
+        )> = None;
         let task_settlement = if !failure.is_error() {
             // A stop the person made (from Health) ends the task as a Stop does.
+            owned.clear_unresponsive_turn_retries(&agent_id);
             owned.settle_stopped_agent_task(session_id, &agent_id, &active_prompt, provider_run_id)
         } else if owned.config_projection.snapshot().room_agent_tools {
-            let settle = || -> Result<Option<(crate::durable_state::agent_lifecycle::AgentTaskExecution, bool)>, DaemonError> {
+            let mut settle = || -> Result<Option<(crate::durable_state::agent_lifecycle::AgentTaskExecution, bool)>, DaemonError> {
                 let prepared = crate::app::KernelPreparedPromptSubmission {
                     session_id: session_id.into(),
                     prompt: active_prompt.clone(),
@@ -361,6 +373,61 @@ impl KernelRuntimeState {
                     };
                     return Ok(Some((settled, correction)));
                 }
+                // Row 1477: retryable provider errors on `/goal` work turns retry with
+                // bounded backoff before transitioning the goal to `Blocked`.
+                if active_prompt.workflow_run_id().is_none() && failure.retryable {
+                    if let Some((retrying, delay_ms)) = owned
+                        .try_schedule_goal_continuation_retry(
+                            &task,
+                            active_prompt.id(),
+                            &safe_message,
+                        )?
+                    {
+                        goal_retry_to_spawn = Some((
+                            retrying.clone(),
+                            active_prompt.source_attachment_id().to_string(),
+                            delay_ms,
+                        ));
+                        return Ok(Some((retrying, false)));
+                    }
+                }
+                // Row 1477: when a provider stops responding (`StreamEnded`) on a non-goal turn,
+                // retry the same request with backoff before recording a `"stopped, send again"`
+                // failure notice.
+                if active_prompt.workflow_run_id().is_none()
+                    && task.goal.is_none()
+                    && failure.retryable
+                    && failure.kind == crate::provider::TurnOutcomeKind::StreamEnded
+                {
+                    if let Some((attempt, delay_ms)) = owned.next_unresponsive_turn_retry(&agent_id)
+                    {
+                        crate::logging::info_with_fields(
+                            "daemon.provider",
+                            "retrying unresponsive provider request with backoff before surfacing stopped notice",
+                            serde_json::json!({
+                                "session_id": session_id,
+                                "agent_id": agent_id,
+                                "prompt_id": active_prompt.id(),
+                                "attempt": attempt,
+                                "delay_ms": delay_ms,
+                            }),
+                        );
+                        crate::durable_state::agent_lifecycle::end_failed_turn(
+                            &owned.durable_state_store,
+                            &task,
+                            safe_message.clone(),
+                        )?;
+                        unresponsive_retry_to_spawn = Some((
+                            session_id.to_string(),
+                            agent_id.clone(),
+                            active_prompt.clone(),
+                            delay_ms,
+                        ));
+                        return Ok(None);
+                    }
+                }
+                owned.clear_goal_continuation_retries(&task.task_id);
+                owned.clear_unresponsive_turn_retries(&agent_id);
                 crate::durable_state::agent_lifecycle::end_failed_turn(
                     &owned.durable_state_store,
                     &task,
@@ -383,10 +450,13 @@ impl KernelRuntimeState {
         } else {
             None
         };
+        let goal_retrying = goal_retry_to_spawn.is_some();
+        let unresponsive_retrying = unresponsive_retry_to_spawn.is_some();
         let settled_to_waiting = task_settlement.as_ref().is_some_and(|(task, _)| {
             task.state == crate::durable_state::agent_lifecycle::ExecutionState::Waiting
         });
-        if settled_to_waiting {
+        let suppressed_failure = settled_to_waiting || goal_retrying || unresponsive_retrying;
+        if suppressed_failure {
             owned.agent_store.clear_local_prompt_error(&agent_id)?;
             owned
                 .agent_store
@@ -396,7 +466,7 @@ impl KernelRuntimeState {
         if !attempt_recorded {
             self.record_failed_provider_attempt(&failed_attempt).await?;
         }
-        if failure.is_error() && !settled_to_waiting {
+        if failure.is_error() && !suppressed_failure {
             let _ = self.inject_metaagent_turn_failure_event(
                 session_id,
                 &agent_id,
@@ -408,7 +478,7 @@ impl KernelRuntimeState {
         // The turn's removal carried its workflow step's failure.
         let workflow_failed = active_prompt.workflow_run_id().is_some();
         let completion = expected_completion;
-        if !settled_to_waiting {
+        if !suppressed_failure {
             self.note_usage_limit_stop(&agent_id, &active_prompt, &failure, &provider_run)
                 .await;
             self.call_agent_turn_failed(session_id, &agent_id, &failure, &provider_run);
@@ -419,9 +489,18 @@ impl KernelRuntimeState {
             Some(&failure),
         ))
         .await?;
+        if let Some((retrying, source_attachment_id, delay_ms)) = goal_retry_to_spawn {
+            self.publish_task_change(session_id);
+            self.spawn_goal_continuation_retry(retrying, source_attachment_id, delay_ms);
+        }
+        if let Some((retry_room, retry_agent, retry_prompt, delay_ms)) = unresponsive_retry_to_spawn
+        {
+            self.publish_task_change(session_id);
+            self.spawn_unresponsive_turn_retry(retry_room, retry_agent, retry_prompt, delay_ms);
+        }
         // Recorded before any queued prompt or substitute is started, so the
-        // agent's next turn carries the note (skip when an accepted yield settled cleanly).
-        if failure.is_error() && !settled_to_waiting {
+        // agent's next turn carries the note (skip when an accepted yield settled cleanly or a retry is armed).
+        if failure.is_error() && !suppressed_failure {
             owned.record_failed_request(
                 session_id,
                 provider_run_id,

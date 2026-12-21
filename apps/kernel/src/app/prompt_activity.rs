@@ -285,6 +285,7 @@ pub(crate) struct ActiveTurnState {
     pub(crate) trace_id: String,
     pub(crate) started_at_ms: u64,
     pub(crate) phase: ActiveTurnPhase,
+    pub(crate) settling_since_ms: Option<u64>,
     pub(crate) settlement_requested: bool,
     // A durable completion failed after authoritative completion was accepted.
     // Unlike assistant-message completion, this allows retry without another
@@ -314,6 +315,7 @@ impl ActiveTurnState {
             trace_id,
             started_at_ms: crate::session::unix_epoch_ms(),
             phase: ActiveTurnPhase::Accepted,
+            settling_since_ms: None,
             settlement_requested: false,
             completion_retry_observed_at_ms: None,
             completion_retry_attempt: 0,
@@ -423,10 +425,12 @@ impl ActiveTurnStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(provider_run_id)
         {
+            let now_ms = crate::session::unix_epoch_ms();
             if turn.phase.rank() < ActiveTurnPhase::Settling.rank() {
-                log_long_wait_before_output(turn, crate::session::unix_epoch_ms());
+                log_long_wait_before_output(turn, now_ms);
                 turn.phase = ActiveTurnPhase::Settling;
             }
+            turn.settling_since_ms.get_or_insert(now_ms);
             turn.settlement_requested = true;
             record_active_turn_event(turn, "active_turn_mark_settling", true);
         }
@@ -623,6 +627,7 @@ fn merge_active_turn_start(
             incoming.external_observed_id = existing.external_observed_id.clone();
         }
         incoming.settlement_requested |= existing.settlement_requested;
+        incoming.settling_since_ms = incoming.settling_since_ms.or(existing.settling_since_ms);
         if existing.completion_retry_observed_at_ms.is_some() {
             incoming.completion_retry_observed_at_ms = existing.completion_retry_observed_at_ms;
             incoming.completion_retry_attempt = existing.completion_retry_attempt;

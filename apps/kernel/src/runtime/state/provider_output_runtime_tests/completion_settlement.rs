@@ -4020,3 +4020,247 @@ async fn g18_completed_turn_settles_after_a_refused_durable_write() {
     assert_ne!(task.state, ExecutionState::Working, "{task:?}");
     let _ = std::fs::remove_dir_all(&faults);
 }
+
+/// Row 1477 Blocker #1 (RC1.1): a mid-turn output batch while an MCP runtime tool call is in
+/// flight (`prompt_completed = false`) must NOT flip `ActiveTurnPhase::Settling`.
+#[tokio::test]
+async fn row1477_mid_turn_in_flight_tool_does_not_flip_turn_into_settling() {
+    let worktree = crate::test_support::TestWorktree::new("row1477-mid-turn-tool");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row1477-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "claude-code",
+                "default",
+                "sonnet",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    app.update_provider_run_projection(run.clone());
+    app.submit_prompt(
+        session.id(),
+        attachment.id(),
+        Some(agent.id()),
+        "check status\n",
+        Vec::new(),
+    )
+    .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let in_flight_tool = runtime.owned.runtime_tool_call_activity.begin(
+        [run.id().to_string()],
+        runtime.owned.provider_output_deadlines.clone(),
+    );
+
+    let summary = runtime
+        .settle_owned_provider_prompt(session.id(), run.id(), false, false, false)
+        .await
+        .expect("mid-turn settlement check should succeed");
+    assert!(summary.had_active_prompt);
+    let turn = runtime
+        .owned
+        .active_turns
+        .get(run.id())
+        .expect("active turn stays tracked");
+    assert_ne!(
+        turn.phase,
+        crate::app::ActiveTurnPhase::Settling,
+        "mid-turn output during an in-flight MCP tool call must not flip phase to Settling"
+    );
+    assert!(!turn.settlement_requested);
+    drop(in_flight_tool);
+}
+
+/// Row 1477 Blocker #1 (RC1.2 + RC1.3): a turn in `Settling` with zero in-flight tools and an idle
+/// provider must resolve within the bounded settling deadline (never stuck for hours), and
+/// `mark_prompt_completion_recorded` must latch even if no prior `prompt_activity` entry existed.
+#[tokio::test]
+async fn row1477_settling_turn_resolves_within_deadline_and_latches_completion() {
+    let worktree = crate::test_support::TestWorktree::new("row1477-settling-deadline");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row1477-settle-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "claude-code",
+                "default",
+                "sonnet",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    app.update_provider_run_projection(run.clone());
+    app.submit_prompt(
+        session.id(),
+        attachment.id(),
+        Some(agent.id()),
+        "finish fast\n",
+        Vec::new(),
+    )
+    .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+
+    // RC1.2: mark_prompt_completion_recorded must latch even with no prior entry.
+    runtime.owned.prompt_activity.write().remove(run.id());
+    runtime.owned.mark_prompt_completion_recorded(run.id());
+    assert!(
+        runtime.owned.prompt_completion_recorded(run.id()),
+        "completion_recorded must not be silently dropped when prompt_activity had no entry"
+    );
+
+    // RC1.3: clear completion_recorded and force Settling with no further provider signals,
+    // verifying the bounded settling deadline resolves the turn promptly.
+    runtime.owned.prompt_activity.write().remove(run.id());
+    runtime
+        .owned
+        .settling_deadline_ms
+        .store(80, std::sync::atomic::Ordering::Relaxed);
+    runtime.owned.note_prompt_settlement_requested(run.id());
+    assert_eq!(
+        runtime.owned.active_turns.get(run.id()).unwrap().phase,
+        crate::app::ActiveTurnPhase::Settling
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let _ = runtime
+        .settle_owned_provider_prompt(session.id(), run.id(), false, false, false)
+        .await
+        .expect("settling deadline resolution should succeed");
+
+    let snapshot = runtime
+        .owned
+        .session_store
+        .get_session(session.id())
+        .unwrap();
+    assert!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&snapshot, agent.id())
+            .is_none(),
+        "settling turn must resolve once the bounded settling deadline passes"
+    );
+}
+
+/// Row 1477 (Mac 18:29Z): steering into a running turn via `steer_active_metaagent_prompt` must
+/// record `merge_key: "steering-prompt:<id>"` so outline projection keeps it inline inside the
+/// open turn instead of splitting a finished `0s` turn.
+#[tokio::test]
+async fn row1477_steer_active_metaagent_prompt_stays_inline_in_open_turn() {
+    let worktree = crate::test_support::TestWorktree::new("row1477-steer-inline");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row1477-steer-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "claude-code",
+                "default",
+                "sonnet",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    app.update_provider_run_projection(run.clone());
+    app.submit_prompt(
+        session.id(),
+        attachment.id(),
+        Some(agent.id()),
+        "Initial running turn\n",
+        Vec::new(),
+    )
+    .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+
+    let steer_prompt = crate::session::PromptQueueItem::new(
+        "steer-1477",
+        attachment.id(),
+        agent.id(),
+        "Please include the final table too",
+        crate::session::PromptStatus::Queued,
+    );
+    let dispatches = runtime
+        .owned
+        .steer_active_metaagent_prompt(session.id(), &steer_prompt)
+        .expect("steer_active_metaagent_prompt should succeed")
+        .expect("should produce a steering dispatch");
+    assert_eq!(dispatches.local.len(), 1);
+    assert!(dispatches.local[0].steering);
+
+    let outline = crate::runtime::history_requests::execute_session_history_outline_request(
+        runtime.owned.operational_history_store.clone(),
+        crate::local::GetSessionHistoryOutlineRequest {
+            session_id: session.id().to_string(),
+            agent_ids: Some(vec![agent.id().to_string()]),
+            latest_prompt_count: Some(5),
+            cursor: None,
+            after_sequence: None,
+            include_prefetched_content: false,
+        },
+    )
+    .await
+    .expect("outline should load");
+    let crate::local::LocalDaemonResponse::SessionHistoryOutline { agents, .. } = outline else {
+        panic!("expected SessionHistoryOutline");
+    };
+    assert_eq!(agents.len(), 1);
+    assert_eq!(
+        agents[0].turns.len(),
+        1,
+        "steered prompt must stay inside the running open turn and never split into a second 0s completed turn: {:?}",
+        agents[0].turns
+    );
+    assert_eq!(
+        agents[0].turns[0].lifecycle,
+        crate::local::SessionHistoryOutlineTurnLifecycle::Open
+    );
+    let entries = &agents[0].turns[0].entries;
+    assert!(
+        entries.iter().any(|entry| {
+            entry.entry.merge_key.as_deref() == Some("steering-prompt:steer-1477")
+        }),
+        "inline steer entry must carry merge_key steering-prompt:steer-1477: {entries:?}"
+    );
+}

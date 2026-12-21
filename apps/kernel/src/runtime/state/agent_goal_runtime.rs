@@ -4,6 +4,24 @@ use crate::durable_state::agent_lifecycle::{
     self as ledger, AgentTaskExecution, ExecutionState, Operation, Outcome,
 };
 
+/// Row 1477: default base backoff in milliseconds before retrying a retryable provider error on a
+/// `/goal` continuation turn (`2s`, `4s`, `8s`).
+pub(super) const DEFAULT_GOAL_CONTINUATION_RETRY_BASE_MS: u64 = 2_000;
+/// Row 1477: maximum automatic retries on retryable provider errors before a `/goal` blocks.
+pub(super) const GOAL_CONTINUATION_MAX_RETRIES: u32 = 3;
+/// Row 1477: maximum automatic retries when a provider stops responding (`StreamEnded`) on an
+/// ordinary non-goal turn before emitting a `"stopped, send again"` failure notice.
+pub(super) const UNRESPONSIVE_TURN_MAX_RETRIES: u32 = 2;
+
+/// Whether `prompt_id` belongs to an active, unpaused `/goal` work turn (initial or continuation,
+/// excluding completion checks) that should retry with backoff on retryable provider errors.
+pub(super) fn is_goal_continuation_turn(task: &AgentTaskExecution, prompt_id: &str) -> bool {
+    if task.state != ExecutionState::Working || ledger::goals::is_check(task, prompt_id) {
+        return false;
+    }
+    task.goal.as_ref().is_some_and(|goal| !goal.paused)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct GoalPrompt {
     pub objective: String,
@@ -142,9 +160,369 @@ impl KernelRuntimeOwnedState {
         prepared.prompt = prepared.prompt.clone().with_prompt_text(goal.objective);
         Ok(())
     }
+
+    pub(super) fn clear_goal_continuation_retries(&self, task_id: &str) {
+        self.goal_continuation_retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(task_id);
+    }
+
+    pub(super) fn clear_unresponsive_turn_retries(&self, agent_id: &str) {
+        self.unresponsive_turn_retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id);
+    }
+
+    pub(super) fn next_unresponsive_turn_retry(&self, agent_id: &str) -> Option<(u32, u64)> {
+        let mut retries = self
+            .unresponsive_turn_retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = retries
+            .get(agent_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        if next > UNRESPONSIVE_TURN_MAX_RETRIES {
+            retries.remove(agent_id);
+            return None;
+        }
+        retries.insert(agent_id.to_string(), next);
+        let base_ms = self
+            .goal_continuation_retry_base_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let shift = next.saturating_sub(1).min(4);
+        let delay_ms = base_ms.saturating_mul(1u64 << shift);
+        Some((next, delay_ms))
+    }
+
+    pub(super) fn next_goal_continuation_retry_attempt(&self, task_id: &str) -> Option<(u32, u64)> {
+        let mut retries = self
+            .goal_continuation_retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = retries.get(task_id).copied().unwrap_or(0).saturating_add(1);
+        if next > GOAL_CONTINUATION_MAX_RETRIES {
+            retries.remove(task_id);
+            return None;
+        }
+        retries.insert(task_id.to_string(), next);
+        let base_ms = self
+            .goal_continuation_retry_base_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let shift = next.saturating_sub(1).min(4);
+        let delay_ms = base_ms.saturating_mul(1u64 << shift);
+        Some((next, delay_ms))
+    }
+
+    pub(super) fn try_schedule_goal_continuation_retry(
+        &self,
+        task: &AgentTaskExecution,
+        prompt_id: &str,
+        reason: &str,
+    ) -> Result<Option<(AgentTaskExecution, u64)>, DaemonError> {
+        if !is_goal_continuation_turn(task, prompt_id) {
+            return Ok(None);
+        }
+        let Some((attempt, delay_ms)) = self.next_goal_continuation_retry_attempt(&task.task_id)
+        else {
+            return Ok(None);
+        };
+        let Outcome::Task(next) =
+            self.durable_state_store
+                .agent_lifecycle(Operation::RetryGoalContinuation {
+                    task: task.task_id.clone(),
+                    prompt: prompt_id.to_string(),
+                    attempt,
+                    max_attempts: GOAL_CONTINUATION_MAX_RETRIES,
+                    reason: reason.to_string(),
+                    now: crate::session::unix_epoch_ms(),
+                })?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((next, delay_ms)))
+    }
+}
+
+pub(crate) struct GoalControlInput<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) owner: &'a str,
+    pub(crate) target_agent_id: Option<&'a str>,
+    pub(crate) goal_id: &'a str,
+    pub(crate) revision: u64,
+    pub(crate) action: &'a str,
+    pub(crate) value: Option<String>,
+    pub(crate) sudo: Option<&'a crate::local::KernelSudoTurn>,
 }
 
 impl KernelRuntimeState {
+    pub(super) fn spawn_unresponsive_turn_retry(
+        &self,
+        room_id: String,
+        agent_id: String,
+        original_prompt: crate::session::PromptQueueItem,
+        delay_ms: u64,
+    ) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            let Ok(agent) = state.owned.agent_store.get_agent(&agent_id) else {
+                state.owned.clear_unresponsive_turn_retries(&agent_id);
+                return;
+            };
+            if agent.archived() || agent.session_id() != room_id {
+                state.owned.clear_unresponsive_turn_retries(&agent_id);
+                return;
+            }
+            let Ok(session) = state.owned.session_store.get_session(&room_id) else {
+                state.owned.clear_unresponsive_turn_retries(&agent_id);
+                return;
+            };
+            if session.status() == crate::session::SessionStatus::Ended
+                || state
+                    .owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, &agent_id)
+                    .is_some()
+            {
+                return;
+            }
+            if let Err(error) = state
+                .retry_stalled_prompt(&agent, &original_prompt, None)
+                .await
+            {
+                state.owned.clear_unresponsive_turn_retries(&agent_id);
+                crate::logging::warn_with_fields(
+                    "daemon.provider",
+                    "automatic retry after unresponsive provider failed",
+                    serde_json::json!({
+                        "session_id": room_id,
+                        "agent_id": agent_id,
+                        "prompt_id": original_prompt.id(),
+                        "error": crate::secret_redaction::redact_secrets(&error.to_string()).into_owned(),
+                    }),
+                );
+            }
+        });
+    }
+
+    pub(super) fn spawn_goal_continuation_retry(
+        &self,
+        task: AgentTaskExecution,
+        source_attachment_id: String,
+        delay_ms: u64,
+    ) {
+        let state = self.clone();
+        let task_id = task.task_id.clone();
+        let expected_pending_prompt_id = task.pending_prompt_id.clone();
+        let expected_objective_revision = task.goal.as_ref().map(|g| g.objective_revision);
+        let room_id = task.room_id.clone();
+        tokio::spawn(async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            let Ok(Some(current)) = state.owned.durable_state_store.agent_task(&task_id) else {
+                state.owned.clear_goal_continuation_retries(&task_id);
+                return;
+            };
+            // An owner control (pause/cancel/edit/resume) or another transition supersedes this
+            // scheduled retry, while a harmless `goal interval` update preserves the same pending
+            // continuation prompt and objective revision.
+            if expected_pending_prompt_id.is_none()
+                || current.pending_prompt_id != expected_pending_prompt_id
+                || current.state != ExecutionState::Working
+                || current.goal.as_ref().is_none_or(|g| {
+                    g.paused || Some(g.objective_revision) != expected_objective_revision
+                })
+            {
+                return;
+            }
+            let context = state
+                .owned
+                .goal_continuation_context(&current)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "Continue working toward the goal.".to_string());
+            let attachment = state
+                .owned
+                .agent_store
+                .get_agent(&current.agent_id)
+                .ok()
+                .and_then(|agent| {
+                    state
+                        .ensure_agent_message_attachment(&current.room_id, &agent)
+                        .ok()
+                })
+                .unwrap_or(source_attachment_id);
+            if let Err(error) =
+                Box::pin(state.dispatch_task_continuation(&current, &attachment, context)).await
+            {
+                let safe_error =
+                    crate::secret_redaction::redact_secrets(&error.to_string()).into_owned();
+                let prompt = state
+                    .owned
+                    .durable_state_store
+                    .agent_task(&current.task_id)
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| current.prompt_id.clone(), |t| t.prompt_id);
+                if let Ok(Some((next, next_delay_ms))) = state
+                    .owned
+                    .try_schedule_goal_continuation_retry(&current, &prompt, &safe_error)
+                {
+                    state.publish_task_change(&room_id);
+                    state.spawn_goal_continuation_retry(next, attachment, next_delay_ms);
+                    return;
+                }
+                state
+                    .owned
+                    .clear_goal_continuation_retries(&current.task_id);
+                let _ = state
+                    .owned
+                    .durable_state_store
+                    .agent_lifecycle(Operation::Block {
+                        task: current.task_id.clone(),
+                        prompt,
+                        reason: format!(
+                            "Goal continuation retry failed after {GOAL_CONTINUATION_MAX_RETRIES} attempts: {safe_error}; inspect and resume"
+                        ),
+                    });
+                state.publish_task_change(&room_id);
+            }
+        });
+    }
+
+    pub(crate) fn goal_status_for_room(
+        &self,
+        session_id: &str,
+        target_agent_id: Option<&str>,
+    ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+        Ok(self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(session_id), target_agent_id)?
+            .into_iter()
+            .filter(|task| task.goal.is_some())
+            .collect())
+    }
+
+    pub(crate) async fn control_goal_for_owner(
+        &self,
+        input: GoalControlInput<'_>,
+    ) -> Result<AgentTaskExecution, DaemonError> {
+        let GoalControlInput {
+            session_id,
+            owner,
+            target_agent_id,
+            goal_id,
+            revision,
+            action,
+            value,
+            sudo,
+        } = input;
+        let started = std::time::Instant::now();
+        let session = self.owned.session_store.get_session(session_id)?;
+        if session.owner_user_id() != owner {
+            return Err(ledger::error("only the room owner controls a goal"));
+        }
+        let task = self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(session.id()), target_agent_id)?
+            .into_iter()
+            .find(|t| t.goal.as_ref().is_some_and(|g| g.id == goal_id))
+            .ok_or_else(|| ledger::error("goal unavailable in this room"))?;
+        if action == "resume" {
+            self.ensure_goal_resume_ready(&session, &task)?;
+        }
+        let looked_up = std::time::Instant::now();
+        if action != "interval" {
+            self.owned.clear_goal_continuation_retries(&task.task_id);
+        }
+        // A goal's cancel ends its task as any cancellation does, decided with queued activation.
+        let Outcome::Task(next) = self.owned.commit_task_cancellation(
+            session.id(),
+            &task.agent_id,
+            Operation::ControlGoal {
+                task: task.task_id.clone(),
+                owner: owner.into(),
+                revision,
+                action: action.into(),
+                value,
+                now: crate::session::unix_epoch_ms(),
+            },
+        )?
+        else {
+            unreachable!()
+        };
+        let committed = std::time::Instant::now();
+        self.retract_stale_task_owner_interactions(&next.room_id)
+            .await;
+        if action == "resume" {
+            let resumed = async {
+                if let Some(sudo) = sudo {
+                    self.bind_sudo_goal_resume(sudo, &next)?;
+                }
+                let agent = self.owned.agent_store.get_agent(&next.agent_id)?;
+                let attachment = self.ensure_agent_message_attachment(&next.room_id, &agent)?;
+                Box::pin(
+                    self.dispatch_task_continuation_with_context(
+                        &next,
+                        &attachment,
+                        self.owned
+                            .goal_continuation_context(&next)?
+                            .unwrap_or_default(),
+                        sudo.map(|_| "The owner explicitly resumed this existing goal with /sudo /goal resume and authorized a fresh task-bound sudo window with a passkey. This kernel continuation is the receipt of that owner action; no separate inbox receipt is required. The existing live sudo window applies to this task and its correlated continuations. Use chariox_kernel_request for the remaining kernel operations while the window is live. The continuation itself does not mint authority, and cannot answer approvals. Never ask for or accept a passkey in agent output.".to_owned()),
+                    ),
+                )
+                .await
+            }
+            .await;
+            if let Err(error) = resumed {
+                // A failed authorization or dispatch cannot leave resumed work
+                // claiming to run without an executor. Keep the original task.
+                self.owned.durable_state_store.agent_lifecycle(Operation::Block {
+                    task: next.task_id.clone(), prompt: next.prompt_id.clone(),
+                    reason: format!("Goal resume failed: {}. Retry /sudo /goal resume when the provider is ready.", crate::secret_redaction::redact_secrets(&error.to_string())),
+                })?;
+                self.owned.session_snapshot(session.id())?;
+                self.owned
+                    .terminal_stream
+                    .notify_terminal_projection_change(session.id());
+                return Err(error);
+            }
+        } else if action == "cancel" {
+            Box::pin(self.cancel_agent_task_resources(&next)).await?;
+        } else if action == "pause" || action == "edit" {
+            self.stop_goal_turn(&task).await?;
+        }
+        let effects_completed = std::time::Instant::now();
+        let snapshot = self.owned.session_snapshot(session.id())?;
+        self.owned
+            .terminal_stream
+            .notify_terminal_projection_change(session.id());
+        let task = snapshot
+            .agent_tasks()
+            .iter()
+            .find(|t| t.task_id == next.task_id)
+            .cloned()
+            .ok_or_else(|| ledger::error("controlled task projection unavailable"))?;
+        crate::runtime::command_latency::log_goal_control_phases(
+            &task.task_id,
+            action,
+            looked_up.duration_since(started),
+            committed.duration_since(looked_up),
+            effects_completed.duration_since(committed),
+            effects_completed.elapsed(),
+        );
+        Ok(task)
+    }
+
     pub(super) async fn stop_goal_turn(
         &self,
         task: &AgentTaskExecution,
@@ -573,7 +951,6 @@ impl KernelRuntimeState {
         if !matches!(action, "pause" | "resume" | "cancel" | "interval" | "edit") {
             return Ok(None);
         }
-        let started = std::time::Instant::now();
         let id = words
             .next()
             .ok_or_else(|| ledger::error("usage: /goal <control> <goal-id> <revision> [value]"))?;
@@ -596,94 +973,18 @@ impl KernelRuntimeState {
         {
             return Err(ledger::error("only the room owner controls a goal"));
         }
-        let value = raw_value.map(str::to_owned);
         let task = self
-            .owned
-            .durable_state_store
-            .agent_tasks(Some(session.id()), request.target_agent_id.as_deref())?
-            .into_iter()
-            .find(|t| t.goal.as_ref().is_some_and(|g| g.id == id))
-            .ok_or_else(|| ledger::error("goal unavailable in this room"))?;
-        if action == "resume" {
-            self.ensure_goal_resume_ready(&session, &task)?;
-        }
-        let looked_up = std::time::Instant::now();
-        // A goal's cancel ends its task as any cancellation does, decided with queued activation.
-        let Outcome::Task(next) = self.owned.commit_task_cancellation(
-            session.id(),
-            &task.agent_id,
-            Operation::ControlGoal {
-                task: task.task_id.clone(),
-                owner: owner.into(),
+            .control_goal_for_owner(GoalControlInput {
+                session_id: session.id(),
+                owner,
+                target_agent_id: request.target_agent_id.as_deref(),
+                goal_id: id,
                 revision,
-                action: action.into(),
-                value,
-                now: crate::session::unix_epoch_ms(),
-            },
-        )?
-        else {
-            unreachable!()
-        };
-        let committed = std::time::Instant::now();
-        self.retract_stale_task_owner_interactions(&next.room_id)
-            .await;
-        if action == "resume" {
-            let resumed = async {
-                if let Some(sudo) = sudo {
-                    self.bind_sudo_goal_resume(sudo, &next)?;
-                }
-                let agent = self.owned.agent_store.get_agent(&next.agent_id)?;
-                let attachment = self.ensure_agent_message_attachment(&next.room_id, &agent)?;
-                Box::pin(
-                    self.dispatch_task_continuation_with_context(
-                        &next,
-                        &attachment,
-                        self.owned
-                            .goal_continuation_context(&next)?
-                            .unwrap_or_default(),
-                        sudo.map(|_| "The owner explicitly resumed this existing goal with /sudo /goal resume and authorized a fresh task-bound sudo window with a passkey. This kernel continuation is the receipt of that owner action; no separate inbox receipt is required. The existing live sudo window applies to this task and its correlated continuations. Use chariox_kernel_request for the remaining kernel operations while the window is live. The continuation itself does not mint authority, and cannot answer approvals. Never ask for or accept a passkey in agent output.".to_owned()),
-                    ),
-                )
-                .await
-            }
-            .await;
-            if let Err(error) = resumed {
-                // A failed authorization or dispatch cannot leave resumed work
-                // claiming to run without an executor. Keep the original task.
-                self.owned.durable_state_store.agent_lifecycle(Operation::Block {
-                    task: next.task_id.clone(), prompt: next.prompt_id.clone(),
-                    reason: format!("Goal resume failed: {}. Retry /sudo /goal resume when the provider is ready.", crate::secret_redaction::redact_secrets(&error.to_string())),
-                })?;
-                self.owned.session_snapshot(session.id())?;
-                self.owned
-                    .terminal_stream
-                    .notify_terminal_projection_change(session.id());
-                return Err(error);
-            }
-        } else if action == "cancel" {
-            Box::pin(self.cancel_agent_task_resources(&next)).await?;
-        } else if action == "pause" || action == "edit" {
-            self.stop_goal_turn(&task).await?;
-        }
-        let effects_completed = std::time::Instant::now();
-        let snapshot = self.owned.session_snapshot(session.id())?;
-        self.owned
-            .terminal_stream
-            .notify_terminal_projection_change(session.id());
-        let task = snapshot
-            .agent_tasks()
-            .iter()
-            .find(|t| t.task_id == next.task_id)
-            .cloned()
-            .ok_or_else(|| ledger::error("controlled task projection unavailable"))?;
-        crate::runtime::command_latency::log_goal_control_phases(
-            &task.task_id,
-            action,
-            looked_up.duration_since(started),
-            committed.duration_since(looked_up),
-            effects_completed.duration_since(committed),
-            effects_completed.elapsed(),
-        );
+                action,
+                value: raw_value.map(str::to_owned),
+                sudo,
+            })
+            .await?;
         Ok(Some(LocalDaemonResponse::AgentTaskUpdated {
             session_id: session.id().to_owned(),
             task: Box::new(task),

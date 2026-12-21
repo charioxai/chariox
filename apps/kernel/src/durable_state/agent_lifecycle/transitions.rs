@@ -223,6 +223,14 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             value,
             now,
         } => super::goals::control(tx, task, owner, revision, action, value, now),
+        Operation::RetryGoalContinuation {
+            task,
+            prompt,
+            attempt,
+            max_attempts,
+            reason,
+            now,
+        } => super::goals::retry_continuation(tx, task, prompt, attempt, max_attempts, reason, now),
         Operation::Begin {
             owner,
             room,

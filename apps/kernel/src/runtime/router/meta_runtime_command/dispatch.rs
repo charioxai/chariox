@@ -170,6 +170,24 @@ impl CommandRouter {
             .await;
             return Ok(result);
         }
+        if tokens
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case("goal"))
+        {
+            let result = self
+                .dispatch_meta_goal_command(&session, &metaagent, &args.command, &tokens)
+                .await;
+            self.audit_meta_run_command(
+                Some(provider_run.id()),
+                &session,
+                &metaagent,
+                &args.command,
+                if result.ok { "succeeded" } else { "failed" },
+                result.payload.clone(),
+            )
+            .await;
+            return Ok(result);
+        }
         if let Some(parsed) = crate::transport::runtime_tools::camera::command_request(&tokens) {
             let result = match parsed {
                 Ok(request_args) => match self
@@ -559,6 +577,24 @@ impl CommandRouter {
             };
             self.audit_service_command(None, &session, &metaagent, &args.command, &result)
                 .await;
+            return Ok(result);
+        }
+        if tokens
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case("goal"))
+        {
+            let result = self
+                .dispatch_meta_goal_command(&session, &metaagent, &args.command, &tokens)
+                .await;
+            self.audit_meta_run_command(
+                None,
+                &session,
+                &metaagent,
+                &args.command,
+                if result.ok { "succeeded" } else { "failed" },
+                result.payload.clone(),
+            )
+            .await;
             return Ok(result);
         }
         if let Some(parsed) = crate::transport::runtime_tools::camera::command_request(&tokens) {
