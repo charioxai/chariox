@@ -132,3 +132,26 @@ function parsedFile(filePath: string, filename: string, kind: ParsedPromptAttach
     kind,
   }
 }
+
+test("prompt attachment intake drops stale file upload and screenshot when Room switches mid-flight", async () => {
+  let sessionId = "session-1"
+  let resolveUpload!: (artifact: StoredTransferArtifact) => void
+  let resolveShot!: (result: { status: "Captured"; artifact_path: string; message: string }) => void
+  const harness = createHarness()
+  const controller = createPromptAttachmentIntakeController({
+    ...harness.deps,
+    sessionState: () => ({ id: sessionId }),
+    storeTransferredFile: () => new Promise((resolve) => { resolveUpload = resolve }),
+    captureScreenshot: () => new Promise((resolve) => { resolveShot = resolve }),
+  })
+
+  const uploading = controller.attachFiles([parsedFile("/tmp/a.txt", "a.txt", "text")])
+  const shooting = controller.capturePromptScreenshot()
+  sessionId = "session-2"
+  resolveUpload({ artifact_id: "a1", stored_path: "/tmp/a.txt", display_name: "a.txt" })
+  resolveShot({ status: "Captured", artifact_path: "/tmp/cap.png", message: "ok" })
+  await Promise.all([uploading, shooting])
+
+  assert.deepEqual(harness.addedAttachments(), [])
+  assert.deepEqual(harness.footerMessages(), [])
+})

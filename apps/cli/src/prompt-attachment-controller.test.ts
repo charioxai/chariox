@@ -154,3 +154,17 @@ function pendingFile(
     token,
   }
 }
+
+test("prompt attachment controller clamps negative and NaN insert offsets instead of slicing from end", () => {
+  const negHarness = createHarness({ text: "hello" })
+  const negController = createPromptAttachmentController(negHarness.deps)
+  negController.insertTokens(["[file 1]"], -1)
+  assert.equal(negHarness.text(), "[file 1] hello")
+  assert.equal(negHarness.cursorOffset(), 8)
+
+  const nanHarness = createHarness({ text: "hello" })
+  const nanController = createPromptAttachmentController(nanHarness.deps)
+  nanController.insertTokens(["[file 1]"], Number.NaN)
+  assert.equal(nanHarness.text(), "hello [file 1]")
+  assert.equal(nanHarness.cursorOffset(), 14)
+})

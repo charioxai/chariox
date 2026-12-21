@@ -60,9 +60,14 @@ export function createPromptAttachmentIntakeController(deps: PromptAttachmentInt
     files: ParsedPromptAttachment[],
     at = deps.promptInsertOffset(),
   ) => {
+    const sessionId = deps.sessionState().id
+    const attachmentId = deps.attachmentState()?.id ?? null
     const stored: StoredPromptAttachment[] = []
     for (const file of files) {
       stored.push(await storePromptAttachment(file))
+      if (deps.sessionState().id !== sessionId || (deps.attachmentState()?.id ?? null) !== attachmentId) {
+        return
+      }
     }
     deps.addPendingPromptAttachments(stored, at)
     if (files.length > 0) {
@@ -71,13 +76,17 @@ export function createPromptAttachmentIntakeController(deps: PromptAttachmentInt
   }
 
   const capturePromptScreenshot = async () => {
+    const sessionId = deps.sessionState().id
     const attachment = deps.attachmentState()
     if (!attachment) {
       deps.flashFooter("attach to a session before capturing screenshots", "error")
       return
     }
-    const result = await captureScreenshot(deps.client, deps.sessionState().id, attachment.id)
-    if (result.status !== "Captured" || !result.artifact_path) {
+    const result = await captureScreenshot(deps.client, sessionId, attachment.id)
+    if (deps.sessionState().id !== sessionId || deps.attachmentState()?.id !== attachment.id) {
+      return
+    }
+    if (result.status !== "Captured" || typeof result.artifact_path !== "string" || !result.artifact_path.trim()) {
       deps.flashFooter(result.message, "error")
       return
     }
