@@ -407,6 +407,6 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "the person's open screens for this turn's sender",
         routed: true,
-        description: "Run 1 to 16 steps in order on one screen: `{target?, steps: [{action, input?}|{tool:\"point\"|\"highlight\", control?, x?, y?, label?}]}`. Every step is checked before the first runs; stops at the first failure without rollback. Actions change only your own Room on this machine, and a step that acts on a window cannot follow one that changes what the screen shows. Pass raw JSON (`ui batch {...}`) or escape apostrophes as `'\\''` inside single quotes.",
+        description: "Run 1 to 16 steps in order on one screen: `{target?, steps: [{action, input?}|{tool:\"point\"|\"highlight\", control?, x?, y?, label?}]}`. Every step is checked before the first runs; stops at the first failure without rollback. Steps may act on any of your Rooms and machines, and a step may act on a window an earlier step opened. Pass raw JSON (`ui batch {...}`) or escape apostrophes as `'\\''` inside single quotes.",
     },
 ];
