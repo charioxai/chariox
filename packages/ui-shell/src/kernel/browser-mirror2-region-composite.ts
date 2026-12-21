@@ -51,10 +51,15 @@ const OVERFLOW_CLIPS = (value: string | undefined): boolean =>
 
 const createsFixedContainingBlock = (style: CSSStyleDeclaration): boolean =>
   (style.transform !== undefined && style.transform !== 'none')
+  || (style.translate !== undefined && style.translate !== '' && style.translate !== 'none')
+  || (style.rotate !== undefined && style.rotate !== '' && style.rotate !== 'none')
+  || (style.scale !== undefined && style.scale !== '' && style.scale !== 'none')
   || (style.filter !== undefined && style.filter !== 'none')
   || (style.perspective !== undefined && style.perspective !== 'none')
   || (style.backdropFilter !== undefined && style.backdropFilter !== '' && style.backdropFilter !== 'none')
   || /\b(?:paint|layout|strict|content)\b/.test(style.contain ?? '')
+  || style.contentVisibility === 'auto' || style.contentVisibility === 'hidden'
+  || /(?:^|[\s,])(?:transform|translate|rotate|scale|filter|perspective|backdrop-filter|contain)(?=$|[\s,])/.test(style.willChange ?? '')
 
 /**
  * Visible clip rectangle (in root mirror viewport coordinates) imposed on `element` by enclosing
@@ -132,6 +137,7 @@ export function ancestorClipRect(element: Element, owner: Document): RegionClipB
       if (!aView.frameElement || aView.frameElement.ownerDocument === owner) break
       continue
     }
+    if (aStyle.display === 'contents') continue
     const isFixedCB = createsFixedContainingBlock(aStyle)
     if (pos === 'fixed') {
       if (!isFixedCB) continue
@@ -172,7 +178,7 @@ export function compositedSize(element: HTMLElement, layout: readonly [number, n
     const view: Window | null = at.ownerDocument.defaultView
     if (view) {
       const style = view.getComputedStyle(at)
-      if (compositing(style) || (at === element && element.localName === 'video' && videoBoxInset(style))) composited = true
+      if ((at === element || style.display !== 'contents') && (compositing(style) || (at === element && element.localName === 'video' && videoBoxInset(style)))) composited = true
     }
     const root = at.getRootNode?.() as (Node & { host?: Element }) | undefined
     const frame: Element | null | undefined = view?.frameElement
