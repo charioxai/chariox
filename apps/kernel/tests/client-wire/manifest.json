@@ -1,5 +1,41 @@
 {
   "files": {
+    "client-catalog-snapshot-codex-default-account.json": {
+      "kernel": "a kernel with two Codex accounts that offer different models (tests/hot_reload/fake_codex.py; a login file and models.json in each account's CODEX_HOME, the second linked)",
+      "request": {
+        "GetClientCatalogSnapshot": {
+          "known": null,
+          "scope": {
+            "account_profiles": {
+              "codex": "<codex-profile-id>"
+            },
+            "execution_location": {
+              "kind": "local"
+            },
+            "provider": "codex"
+          }
+        }
+      },
+      "sha256": "3da17233c6058beb5b36e804125b42c3114fb3075b51f736c0ba9537798d93e2"
+    },
+    "client-catalog-snapshot-codex-linked-account.json": {
+      "kernel": "a kernel with two Codex accounts that offer different models (tests/hot_reload/fake_codex.py; a login file and models.json in each account's CODEX_HOME, the second linked)",
+      "request": {
+        "GetClientCatalogSnapshot": {
+          "known": null,
+          "scope": {
+            "account_profiles": {
+              "codex": "<codex-secondary-profile-id>"
+            },
+            "execution_location": {
+              "kind": "local"
+            },
+            "provider": "codex"
+          }
+        }
+      },
+      "sha256": "41d2a622b4b860e5128a38680c37b61c194ebf7dee5716ebd03e1761d0b57c6f"
+    },
     "client-catalog-snapshot-codex-signed-in.json": {
       "kernel": "a kernel with Codex signed in (tests/hot_reload/fake_codex.py and a login file in CODEX_HOME)",
       "request": {
@@ -15,6 +51,22 @@
         }
       },
       "sha256": "893a654f896a2fe7ff0c09452ccc05bef90e6ae5c57871fa4e8f2122533e8d11"
+    },
+    "client-catalog-snapshot-two-codex-accounts.json": {
+      "kernel": "a kernel with two Codex accounts that offer different models (tests/hot_reload/fake_codex.py; a login file and models.json in each account's CODEX_HOME, the second linked)",
+      "request": {
+        "GetClientCatalogSnapshot": {
+          "known": null,
+          "scope": {
+            "account_profiles": {},
+            "execution_location": {
+              "kind": "local"
+            },
+            "provider": null
+          }
+        }
+      },
+      "sha256": "bbac913331ab5c6bcdcb46861b2f22763c1582dffeb57fa1b9d5ca78c69fd4f6"
     },
     "client-catalog-snapshot.json": {
       "kernel": "a kernel with no provider CLI",
@@ -59,12 +111,12 @@
   "local_protocol": 1041,
   "placeholders": {
     "1767225600000": [
+      "every catalog snapshot /ClientCatalogSnapshot/snapshot/provider_accounts/*/last_validated_at_ms and */usage/observed_at_ms",
       "session-state /SessionState/session/created_at_ms",
       "session-state /SessionState/session/last_activity_at_ms",
       "session-state /SessionState/session/last_used_at_ms",
       "session-state /SessionState/session/agents/0/created_at_ms",
-      "session-state /SessionState/session/agents/0/last_activity_at_ms",
-      "client-catalog-snapshot-codex-signed-in /ClientCatalogSnapshot/snapshot/provider_accounts/1/last_validated_at_ms"
+      "session-state /SessionState/session/agents/0/last_activity_at_ms"
     ],
     "<agent-id>": [
       "session-state /SessionState/session/agents/0/id"
@@ -86,7 +138,10 @@
     ],
     "<provider-accounts-revision>": [
       "client-catalog-snapshot /ClientCatalogSnapshot/snapshot/revisions/provider_accounts",
-      "client-catalog-snapshot-codex-signed-in /ClientCatalogSnapshot/snapshot/revisions/provider_accounts"
+      "client-catalog-snapshot-codex-signed-in /ClientCatalogSnapshot/snapshot/revisions/provider_accounts",
+      "client-catalog-snapshot-two-codex-accounts /ClientCatalogSnapshot/snapshot/revisions/provider_accounts",
+      "client-catalog-snapshot-codex-default-account /ClientCatalogSnapshot/snapshot/revisions/provider_accounts",
+      "client-catalog-snapshot-codex-linked-account /ClientCatalogSnapshot/snapshot/revisions/provider_accounts"
     ],
     "<room-workflows-revision>": [
       "session-state /SessionState/room_workflows/revision"
@@ -94,8 +149,11 @@
     "<session-id>": [
       "session-state /SessionState/session/id"
     ],
+    "<{label}-profile-id>": [
+      "every catalog snapshot /ClientCatalogSnapshot/snapshot/provider_accounts/*/profile_id of any other account"
+    ],
     "<{provider}-profile-id>": [
-      "every catalog snapshot /ClientCatalogSnapshot/snapshot/provider_accounts/*/profile_id"
+      "every catalog snapshot /ClientCatalogSnapshot/snapshot/provider_accounts/*/profile_id of a default account"
     ]
   },
   "record_again": "CHARIOX_UPDATE_CLIENT_WIRE=1 cargo test -p chariox-kernel --test client_wire",
