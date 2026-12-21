@@ -5,7 +5,7 @@ import { sanitizeMirrorCss } from './kernel-browser-mirror2-observer.mjs';
 import { BrowserResponseBodies } from './browser-controller-response-bodies.mjs';
 import { inflateRawSync, constants as zlib } from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { Mirror2, ParsedSheets, sheetDigest, cssRules, prunedCss, BUSY_RENDERER_MS, KERNEL_CONTROLLER_DEADLINE_MS, mirrorResourceType, encodeMirrorRecords, dedupeMirrorSheets, regionArea, regionOverBudget, cssImports, svgTargetPinned } from './kernel-browser-mirror2.mjs';
+import { Mirror2, ParsedSheets, sheetDigest, cssRules, prunedCss, BUSY_RENDERER_MS, KERNEL_CONTROLLER_DEADLINE_MS, mirrorResourceType, transcodableImageType, encodeMirrorRecords, dedupeMirrorSheets, regionArea, regionOverBudget, cssImports, svgTargetPinned } from './kernel-browser-mirror2.mjs';
 const pageSize=()=>({width:1280,height:800});
 
 const keys = () => { const seen = []; return { seen, resource: (url, base, kind) => { const href = new URL(url, base).href; if (!/^(https?|data):/.test(href)) return null; seen.push([href, kind]); return `r${seen.length}`; } }; };
@@ -5074,4 +5074,31 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     service.clear();
     clearInterval(service.expiry);
   }
+});
+
+test('Row 1449: mirrorResourceType sniffs AVIF compatible/animated brands and transcodableImageType recognizes valid ICO/BMP headers', () => {
+  const ftyp = (major, compat = [], size = null) => {
+    const buf = Buffer.alloc(16 + compat.length * 4);
+    buf.writeUInt32BE(size ?? buf.length, 0);
+    buf.write(`ftyp${major}`, 4, 'ascii');
+    compat.forEach((b, i) => buf.write(b, 16 + i * 4, 'ascii'));
+    return buf;
+  };
+  assert.equal(mirrorResourceType(ftyp('avif'), 'image'), 'image/avif');
+  assert.equal(mirrorResourceType(ftyp('avis'), 'image'), 'image/avif');
+  assert.equal(mirrorResourceType(ftyp('mif1', ['mif1', 'avif']), 'image'), 'image/avif');
+  assert.equal(mirrorResourceType(ftyp('mif1', ['mif1', 'avis']), 'image'), 'image/avif');
+  assert.equal(mirrorResourceType(ftyp('mp42', ['isom', 'mp42']), 'image'), null);
+  assert.equal(mirrorResourceType(ftyp('heic', ['mif1', 'heic']), 'image'), null);
+  // Compatible brand past ftyp box size must not be mistaken for AVIF.
+  assert.equal(mirrorResourceType(ftyp('mp42', ['isom', 'avif'], 20), 'image'), null);
+
+  const ico = Buffer.alloc(22); ico.writeUInt16LE(1, 2); ico.writeUInt16LE(1, 4);
+  const icoZero = Buffer.alloc(22); icoZero.writeUInt16LE(1, 2); icoZero.writeUInt16LE(0, 4);
+  const bmp = Buffer.alloc(26); bmp.write('BM', 0, 'ascii');
+  assert.equal(transcodableImageType(ico), 'image/x-icon');
+  assert.equal(transcodableImageType(icoZero), null);
+  assert.equal(transcodableImageType(ico.subarray(0, 10)), null);
+  assert.equal(transcodableImageType(bmp), 'image/bmp');
+  assert.equal(transcodableImageType(bmp.subarray(0, 10)), null);
 });

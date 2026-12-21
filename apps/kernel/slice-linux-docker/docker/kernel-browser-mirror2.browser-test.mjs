@@ -4359,3 +4359,55 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: ICO, BMP, and data:image/avif|x-icon|bmp images transcode/sniff and stream cleanly instead of dropping', () => {
+  // Build a real 4x4 ICO containing an embedded PNG payload and a real 4x4 24-bit BMP.
+  const pngBytes = Buffer.from(encodePng(4, 4, Buffer.alloc(4 * 4 * 4, 200)), 'base64');
+  const icoHeader = Buffer.alloc(22);
+  icoHeader.writeUInt16LE(0, 0); icoHeader.writeUInt16LE(1, 2); icoHeader.writeUInt16LE(1, 4);
+  icoHeader[6] = 4; icoHeader[7] = 4; icoHeader.writeUInt16LE(1, 10); icoHeader.writeUInt16LE(32, 12);
+  icoHeader.writeUInt32LE(pngBytes.length, 14); icoHeader.writeUInt32LE(22, 18);
+  const icoBytes = Buffer.concat([icoHeader, pngBytes]);
+
+  const bmpHeader = Buffer.alloc(54);
+  bmpHeader.write('BM', 0, 'ascii');
+  bmpHeader.writeUInt32LE(54 + 4 * 12, 2);
+  bmpHeader.writeUInt32LE(54, 10);
+  bmpHeader.writeUInt32LE(40, 14);
+  bmpHeader.writeInt32LE(4, 18); bmpHeader.writeInt32LE(4, 22);
+  bmpHeader.writeUInt16LE(1, 26); bmpHeader.writeUInt16LE(24, 28);
+  bmpHeader.writeUInt32LE(4 * 12, 34);
+  const bmpBytes = Buffer.concat([bmpHeader, Buffer.alloc(4 * 12, 0x77)]);
+
+  // Valid ISOBMFF ftyp box with major brand 'mif1' and compatible brand 'avif'.
+  const avifStub = Buffer.alloc(24);
+  avifStub.writeUInt32BE(24, 0);
+  avifStub.write('ftypmif1', 4, 'ascii');
+  avifStub.write('mif1avif', 16, 'ascii');
+
+  return mirrored(
+    `<img id="httpIco" src="/fav.ico" width="16" height="16">` +
+    `<img id="httpBmp" src="/tile.bmp" width="16" height="16">` +
+    `<img id="dataIco" src="data:image/x-icon;base64,${icoBytes.toString('base64')}" width="16" height="16">` +
+    `<img id="dataAvif" src="data:image/avif;base64,${avifStub.toString('base64')}" width="16" height="16">`,
+    async ({ next }) => {
+      const first = await next();
+      const byId = new Map(rows(first.nodes).filter(r => r.tag === 'img' && r.attrs?.id).map(r => [r.attrs.id, r]));
+      const delivered = new Map();
+      const collect = pkt => {
+        for (const r of pkt.resources ?? []) delivered.set(r.key, r.mime_type);
+      };
+      collect(first);
+      const ready = () => ['httpIco', 'httpBmp', 'dataIco', 'dataAvif'].every(id => delivered.has(byId.get(id)?.res));
+      for (let i = 0; i < 10 && !ready(); i++) collect(await next(300));
+      assert.equal(delivered.get(byId.get('httpIco')?.res), 'image/webp', 'HTTP .ico must transcode to wire-safe image/webp');
+      assert.equal(delivered.get(byId.get('httpBmp')?.res), 'image/webp', 'HTTP .bmp must transcode to wire-safe image/webp');
+      assert.equal(delivered.get(byId.get('dataIco')?.res), 'image/webp', 'data:image/x-icon must transcode to wire-safe image/webp');
+      assert.equal(delivered.get(byId.get('dataAvif')?.res), 'image/avif', 'data:image/avif (ftypmif1+avif) must sniff and stream as image/avif');
+    },
+    {
+      '/fav.ico': { type: 'image/x-icon', binary: icoBytes },
+      '/tile.bmp': { type: 'image/bmp', binary: bmpBytes },
+    },
+  );
+});

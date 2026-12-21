@@ -339,7 +339,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const resource = (raw, base, kind) => {
       let url; try { url = new URL(raw, base); } catch { return null; }
       if (!['http:', 'https:', 'data:'].includes(url.protocol) || url.href.length > 4 * 1024 * 1024) return null;
-      if (url.protocol === 'data:' && !/^data:(image\/(png|jpeg|gif|webp|svg\+xml)|font\/|application\/(font|x-font)|application\/octet-stream)/i.test(url.href)) return null;
+      if (url.protocol === 'data:' && !/^data:(image\/(png|apng|jpeg|jpg|pjpeg|gif|webp|avif|svg\+xml|bmp|x-icon|vnd\.microsoft\.icon)|font\/|application\/(font|x-font)|application\/octet-stream)/i.test(url.href)) return null;
       const slot = kind === 'sprite' ? `sprite:${url.href}` : url.href;
       const known = urlKeys.get(slot); if (known) { urlKeys.delete(slot); urlKeys.set(slot, known); return known.key; }
       if (usedKeys.size >= 999999) return null;
