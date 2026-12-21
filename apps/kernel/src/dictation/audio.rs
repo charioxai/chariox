@@ -277,28 +277,31 @@ pub(crate) const WHISPER_PAD_SAMPLES: usize = crate::local::DICTATION_SAMPLE_RAT
 pub(crate) const PARAKEET_SEGMENT_PAD_SAMPLES: usize =
     crate::local::DICTATION_SAMPLE_RATE_HZ as usize * 160 / 1000;
 
-/// 20 ms frame size at 16 kHz used for pause-valley segmentation.
-const PAUSE_FRAME_SAMPLES: usize = crate::local::DICTATION_SAMPLE_RATE_HZ as usize / 50;
-/// Minimum quiet valley length (120 ms = 6 × 20 ms) required to split clauses.
-const MIN_PAUSE_FRAMES: usize = 6;
-/// Minimum clause duration before a pause split (3.0 s = 150 × 20 ms).
-const MIN_SEGMENT_FRAMES: usize = 150;
-/// Minimum trailing speech duration after the final split (1.5 s = 75 × 20 ms).
-const MIN_TAIL_FRAMES: usize = 75;
+/// 10 ms frame size at 16 kHz used for pause-valley segmentation.
+const PAUSE_FRAME_SAMPLES: usize = crate::local::DICTATION_SAMPLE_RATE_HZ as usize / 100;
+/// Minimum quiet valley length (80 ms = 8 × 10 ms) required to split clauses.
+const MIN_PAUSE_FRAMES: usize = 8;
+/// Minimum clause duration before or between pause splits (1.8 s = 180 × 10 ms).
+const MIN_SEGMENT_FRAMES: usize = 180;
+/// Minimum trailing speech duration after the final split (1.0 s = 100 × 10 ms).
+const MIN_TAIL_FRAMES: usize = 100;
 /// Quiet edge margin retained on each side of a pause midpoint (20 ms = 320 samples).
-const PAUSE_EDGE_MARGIN_SAMPLES: usize = PAUSE_FRAME_SAMPLES;
+const PAUSE_EDGE_MARGIN_SAMPLES: usize = PAUSE_FRAME_SAMPLES * 2;
 /// Adaptive pause-valley threshold bounds in dBFS (noisy beds above -38 dBFS are never split).
 const PAUSE_MIN_THRESHOLD_DBFS: f32 = -44.0;
 const PAUSE_MAX_THRESHOLD_DBFS: f32 = -38.0;
 const PAUSE_FLOOR_MARGIN_DB: f32 = 5.0;
+/// Per-frame valley-depth cap in dB so natural room-tone pauses and digital silence rank by
+/// duration while outscoring shallow intra-clause dips.
+const PAUSE_VALLEY_DEPTH_CAP_DB: f32 = 24.0;
 /// Frames at or below -80 dBFS are treated as synthetic outer silence padding when estimating the
 /// recording's noise floor so outer zero-padding does not bias `p10`.
 const OUTER_SILENCE_FLOOR_DBFS: f32 = -80.0;
 
-/// Splits a multi-clause 16 kHz mono float buffer at clear inter-clause silence pauses (`>= 120 ms`)
-/// so bilingual utterances can decode each language clause without cross-language encoder bleed.
-/// Returns `[(0, samples.len())]` untouched for short utterances or continuous background noise
-/// whose floor stays above `-38 dBFS`.
+/// Splits a multi-clause 16 kHz mono float buffer at clear inter-clause silence pauses (`>= 80 ms`)
+/// using deepest-valley non-maximum suppression so bilingual utterances can decode each language
+/// clause without cross-language encoder bleed. Returns `[(0, samples.len())]` untouched for short
+/// utterances or continuous background noise whose floor stays above `-38 dBFS`.
 pub(crate) fn split_pause_segments(samples: &[f32]) -> Vec<(usize, usize)> {
     let n_frames = samples.len() / PAUSE_FRAME_SAMPLES;
     if n_frames < MIN_SEGMENT_FRAMES + MIN_PAUSE_FRAMES + MIN_TAIL_FRAMES {
@@ -340,19 +343,24 @@ pub(crate) fn split_pause_segments(samples: &[f32]) -> Vec<(usize, usize)> {
     let threshold_db =
         (p10 + PAUSE_FLOOR_MARGIN_DB).clamp(PAUSE_MIN_THRESHOLD_DBFS, PAUSE_MAX_THRESHOLD_DBFS);
 
-    let mut cuts = vec![0usize];
-    let mut idx = 0usize;
-    while idx < n_frames {
+    let mut candidates: Vec<(usize, f32)> = Vec::new();
+    let mut idx = first_non_pad;
+    while idx < last_non_pad {
         if frame_db[idx] <= threshold_db {
             let mut end = idx;
-            while end < n_frames && frame_db[end] <= threshold_db {
+            while end < last_non_pad && frame_db[end] <= threshold_db {
                 end += 1;
             }
             if end - idx >= MIN_PAUSE_FRAMES {
                 let mid = (idx + end) / 2;
-                let last_cut = *cuts.last().unwrap_or(&0);
-                if mid >= last_cut + MIN_SEGMENT_FRAMES && n_frames >= mid + MIN_TAIL_FRAMES {
-                    cuts.push(mid);
+                if mid >= first_non_pad + MIN_SEGMENT_FRAMES
+                    && last_non_pad >= mid + MIN_TAIL_FRAMES
+                {
+                    let score: f32 = frame_db[idx..end]
+                        .iter()
+                        .map(|&db| (threshold_db - db).clamp(0.0, PAUSE_VALLEY_DEPTH_CAP_DB))
+                        .sum();
+                    candidates.push((mid, score));
                 }
             }
             idx = end;
@@ -360,11 +368,29 @@ pub(crate) fn split_pause_segments(samples: &[f32]) -> Vec<(usize, usize)> {
             idx += 1;
         }
     }
-    cuts.push(n_frames);
-
-    if cuts.len() <= 2 {
+    if candidates.is_empty() {
         return vec![(0, samples.len())];
     }
+
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut selected_mids: Vec<usize> = Vec::new();
+    for (mid, _score) in candidates {
+        if selected_mids
+            .iter()
+            .all(|&existing| mid.abs_diff(existing) >= MIN_SEGMENT_FRAMES)
+        {
+            selected_mids.push(mid);
+        }
+    }
+    if selected_mids.is_empty() {
+        return vec![(0, samples.len())];
+    }
+    selected_mids.sort_unstable();
+
+    let mut cuts = Vec::with_capacity(selected_mids.len() + 2);
+    cuts.push(0);
+    cuts.extend(selected_mids);
+    cuts.push(n_frames);
 
     cuts.windows(2)
         .map(|pair| {

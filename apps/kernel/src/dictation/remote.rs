@@ -602,14 +602,18 @@ pub(super) fn language_constraint_prompt(candidates: &[String]) -> String {
     let list = match names.as_slice() {
         [] => String::new(),
         [one] => one.clone(),
-        [a, b] => format!("{a} or {b}"),
+        [a, b] => format!("{a} and {b}"),
         many => format!(
-            "{}, or {}",
+            "{}, and {}",
             many[..many.len() - 1].join(", "),
             many[many.len() - 1]
         ),
     };
-    format!("Transcribe only in {list}.")
+    if names.len() >= 2 {
+        format!("Transcribe verbatim in {list}, preserving switches between them.")
+    } else {
+        format!("Transcribe only in {list}.")
+    }
 }
 
 fn is_latin_only_language(code: &str) -> bool {

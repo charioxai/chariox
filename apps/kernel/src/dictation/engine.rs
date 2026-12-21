@@ -194,33 +194,40 @@ impl SpeechEngine for WhisperEngine {
             });
         }
         let context = self.context(model)?;
-        let mut state = context
-            .create_state()
-            .map_err(|error| format!("cannot start the speech model: {error}"))?;
         let threads = std::thread::available_parallelism().map_or(2, |count| count.get().min(4));
         if languages.allows_multiple() {
             let spans = super::audio::split_pause_segments(samples);
             if spans.len() > 1 {
+                // Fresh WhisperState per LID/decode call: reusing a single state across
+                // short-span `pcm_to_mel` + `lang_detect` and a subsequent `full` decode can
+                // leak stale mel/no-speech state in whisper.cpp and drop the next span.
+                let mut ctx = context.as_ref();
                 return transcribe_multilang_spans(
-                    &mut state,
+                    &mut ctx,
                     samples,
                     &spans,
-                    |state, span| {
+                    |ctx, span| {
+                        let mut lid_state = ctx
+                            .create_state()
+                            .map_err(|error| format!("cannot start the speech model: {error}"))?;
                         let padded = super::audio::pad_segment_silence(
                             span,
                             super::audio::WHISPER_PAD_SAMPLES,
                         );
-                        detect_whisper_span_language(state, &padded, languages, threads)
+                        detect_whisper_span_language(&mut lid_state, &padded, languages, threads)
                     },
-                    |state, span, lang| {
+                    |ctx, span, lang| {
+                        let mut decode_state = ctx
+                            .create_state()
+                            .map_err(|error| format!("cannot start the speech model: {error}"))?;
                         if span.len() == samples.len() {
-                            transcribe_whisper_span(state, span, Some(lang), threads)
+                            transcribe_whisper_span(&mut decode_state, span, Some(lang), threads)
                         } else {
                             let padded = super::audio::pad_segment_silence(
                                 span,
                                 super::audio::WHISPER_PAD_SAMPLES,
                             );
-                            transcribe_whisper_span(state, &padded, Some(lang), threads)
+                            transcribe_whisper_span(&mut decode_state, &padded, Some(lang), threads)
                         }
                     },
                 );
@@ -230,10 +237,18 @@ impl SpeechEngine for WhisperEngine {
             RecognitionLanguages::Auto => None,
             RecognitionLanguages::Only(candidates) => Some(match languages.forced() {
                 Some(forced) => forced.to_string(),
-                None => most_likely(&mut state, samples, candidates, threads)?,
+                None => {
+                    let mut lid_state = context
+                        .create_state()
+                        .map_err(|error| format!("cannot start the speech model: {error}"))?;
+                    most_likely(&mut lid_state, samples, candidates, threads)?
+                }
             }),
         };
-        transcribe_whisper_span(&mut state, samples, language.as_deref(), threads)
+        let mut decode_state = context
+            .create_state()
+            .map_err(|error| format!("cannot start the speech model: {error}"))?;
+        transcribe_whisper_span(&mut decode_state, samples, language.as_deref(), threads)
     }
 
     fn release(&self) {

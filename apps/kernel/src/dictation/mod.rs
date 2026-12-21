@@ -51,6 +51,10 @@ const RELEASE_MODEL_AFTER: Duration = Duration::from_secs(300);
 const MIN_SPEECH_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3 / 10;
 const PARTIAL_SLOW_THRESHOLD: Duration = Duration::from_millis(2500);
 const SHORT_PARTIAL_AUDIO_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3;
+/// Maximum recording length (30 s, matching Whisper's encoder window) inspected for single-language
+/// remote LID forcing; longer multi-sentence recordings keep all configured languages so later
+/// mid-recording switches are not forced to the opening clause's language.
+const MAX_REMOTE_LID_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 30;
 
 /// Filters remote-saved language choices down to Parakeet's 25 supported languages for phone calls.
 pub(crate) fn parakeet_call_languages(
@@ -1051,25 +1055,40 @@ impl DictationService {
 }
 
 impl DictationService {
-    /// When the person configured 2+ specific languages and local Whisper is ready, picks the
-    /// highest-probability configured language so remote OpenAI/ElevenLabs can force that exact
-    /// ISO code instead of unconstrained auto-detect.
+    /// When the person configured 2+ specific languages and local Whisper is ready, checks whether
+    /// every pause-separated clause shares one language. Monolingual recordings force that exact
+    /// ISO code on OpenAI/ElevenLabs; mixed-language (code-switched) recordings keep all configured
+    /// languages so remote services transcribe every switch verbatim.
     fn resolve_remote_languages(
         &self,
         pcm: &[u8],
         languages: &languages::RecognitionLanguages,
     ) -> languages::RecognitionLanguages {
         if let languages::RecognitionLanguages::Only(candidates) = languages {
-            if candidates.len() >= 2 && self.model_ready() && !self.uses_parakeet() {
-                let window = &pcm[..pcm.len().min(PARTIAL_WINDOW_BYTES) & !1];
-                if engine::has_local_speech_pcm(window) {
-                    let samples = prepare_local_samples(window, false);
+            if candidates.len() >= 2
+                && pcm.len() <= MAX_REMOTE_LID_BYTES
+                && self.model_ready()
+                && !self.uses_parakeet()
+            {
+                let aligned = &pcm[..pcm.len() & !1];
+                if engine::has_local_speech_pcm(aligned) {
+                    let samples = prepare_local_samples(aligned, false);
+                    let spans = audio::split_pause_segments(&samples);
+                    let model_path = self.spec.path(&self.dir);
                     self.model_use.fetch_add(1, Ordering::SeqCst);
-                    let detected = self.engine.detect_language(
-                        &self.spec.path(&self.dir),
-                        &samples,
-                        candidates,
-                    );
+                    let detected = detect_uniform_language(&spans, |start, end| {
+                        if start == 0 && end == samples.len() {
+                            self.engine
+                                .detect_language(&model_path, &samples, candidates)
+                        } else {
+                            let padded = audio::pad_segment_silence(
+                                &samples[start..end],
+                                audio::WHISPER_PAD_SAMPLES,
+                            );
+                            self.engine
+                                .detect_language(&model_path, &padded, candidates)
+                        }
+                    });
                     self.release_model_when_idle();
                     if let Some(detected) = detected {
                         return languages::RecognitionLanguages::Only(vec![detected]);
@@ -1120,6 +1139,24 @@ impl DictationService {
             }
         });
     }
+}
+
+/// Returns `Some(lang)` only when every pause-separated span detects the same language;
+/// returns `None` as soon as two spans disagree (indicating mid-utterance code-switching).
+fn detect_uniform_language<F>(spans: &[(usize, usize)], mut detect: F) -> Option<String>
+where
+    F: FnMut(usize, usize) -> Option<String>,
+{
+    let mut uniform: Option<String> = None;
+    for &(start, end) in spans {
+        let lang = detect(start, end)?;
+        match &uniform {
+            None => uniform = Some(lang),
+            Some(first) if *first == lang => {}
+            Some(_) => return None,
+        }
+    }
+    uniform
 }
 
 /// Different authenticated users never share a speech credential, even on one kernel.

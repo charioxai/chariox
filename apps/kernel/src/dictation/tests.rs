@@ -1102,6 +1102,64 @@ fn split_pause_segments_splits_bilingual_clauses_and_preserves_noisy_speech() {
 }
 
 #[test]
+fn split_pause_segments_handles_short_clauses_tight_pauses_and_deepest_valley_nms() {
+    // 1. Short 2.0 s EN -> 80 ms silence -> 2.0 s ES must split cleanly into 2 spans.
+    let short_switch = synthetic_voiced_buffer(&[(2_000, 0.14), (80, 0.0), (2_000, 0.14)]);
+    let short_spans = audio::split_pause_segments(&short_switch);
+    assert_eq!(
+        short_spans.len(),
+        2,
+        "expected 2 spans across an 80 ms pause between 2.0 s clauses, got {short_spans:?}"
+    );
+    assert_eq!(short_spans[0].0, 0);
+    assert_eq!(short_spans[1].1, short_switch.len());
+
+    // 2. Shallow 90 ms breath (-40 dBFS, amp ~0.014) at 2.6 s followed 0.8 s later by a deep
+    //    140 ms silence at 3.4 s: deepest-valley NMS must choose the 3.4 s pause, not the earlier
+    //    shallow dip.
+    let nms_buf = synthetic_voiced_buffer(&[
+        (2_600, 0.14),
+        (90, 0.014),
+        (710, 0.14),
+        (140, 0.0),
+        (3_000, 0.14),
+    ]);
+    let nms_spans = audio::split_pause_segments(&nms_buf);
+    assert_eq!(
+        nms_spans.len(),
+        2,
+        "expected deepest-valley NMS to pick only the deep 3.4 s pause, got {nms_spans:?}"
+    );
+    let split_center_ms =
+        ((nms_spans[0].1 + nms_spans[1].0) / 2) * 1000 / DICTATION_SAMPLE_RATE_HZ as usize;
+    assert!(
+        (3_350..=3_600).contains(&split_center_ms),
+        "expected split center near 3470 ms (deep silence), got {split_center_ms} ms"
+    );
+
+    // 3. Outer zero-padding (250 ms leading/trailing) must not create spurious boundary cuts or
+    //    allow a split less than 1.0 s before actual speech ends.
+    let padded_short = synthetic_voiced_buffer(&[(250, 0.0), (2_200, 0.14), (250, 0.0)]);
+    assert_eq!(
+        audio::split_pause_segments(&padded_short),
+        vec![(0, padded_short.len())],
+        "outer zero-padding around a single clause must stay one span"
+    );
+    let padded_tiny_tail = synthetic_voiced_buffer(&[
+        (250, 0.0),
+        (2_400, 0.14),
+        (100, 0.0),
+        (800, 0.14),
+        (250, 0.0),
+    ]);
+    assert_eq!(
+        audio::split_pause_segments(&padded_tiny_tail),
+        vec![(0, padded_tiny_tail.len())],
+        "trailing outer silence must not count toward MIN_TAIL_FRAMES"
+    );
+}
+
+#[test]
 fn merge_same_language_spans_collapses_monolingual_and_preserves_switches() {
     let spans = vec![(0, 40_000), (39_680, 90_000), (89_680, 140_000)];
     let mono = audio::merge_same_language_spans(&spans, &["en".into(), "en".into(), "en".into()]);
