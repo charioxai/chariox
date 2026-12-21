@@ -1128,14 +1128,19 @@ pub enum LockScreenCardKind {
     Notice,
 }
 
-/// A banner-worthy Inbox card on a locked device screen, named only by its kind: under the row
-/// 1156 locked-privacy rule `title` and `body` are generic kernel text, never the card's own
-/// words, and `card_id` is an opaque hash (never raw user/thread ids).
+/// A banner-worthy Inbox card on a locked device screen, named only by its kind and optional
+/// non-PII source label (`origin_label`, row 1386): under the row 1156 locked-privacy rule
+/// `title` and `body` are generic kernel text, never the card's own words, `origin_label`
+/// carries only non-PII source names (e.g. `"Call agent"`, `"Assistant"`, or an App display
+/// name — never room titles, custom agent/assistant names, or card details), and `card_id` is
+/// an opaque hash (never raw user/thread ids).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockScreenCard {
     pub card_id: String,
     pub kind: LockScreenCardKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_label: Option<String>,
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body: String,
