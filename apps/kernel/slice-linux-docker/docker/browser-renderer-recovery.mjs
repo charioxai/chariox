@@ -13,6 +13,10 @@ export class BrowserRendererRecovery {
   observe(message) {
     const { method, params = {}, sessionId } = message;
     const targetId = this.browser.targetsBySession.get(sessionId) ?? params.targetId;
+    if (method === 'Target.targetDestroyed') {
+      if (targetId) this.forget(targetId);
+      return;
+    }
     if (method === 'Page.frameNavigated' && !params.frame?.parentId) {
       clearTimeout(this.crashed.get(targetId)?.timer);
       this.crashed.delete(targetId);
@@ -34,22 +38,32 @@ export class BrowserRendererRecovery {
     this.schedule(targetId, entry, Math.min(30_000, 1000 * 2 ** Math.min(attempts, 5)));
   }
   schedule(targetId, entry, delay) {
-    const current = () => this.crashed.get(targetId) === entry && this.browser.connection === entry.connection;
+    const current = () => this.crashed.get(targetId) === entry
+      && this.browser.connection === entry.connection
+      && this.browser.sessionsByTarget.get(targetId) === entry.sessionId;
+    const retireIfStale = () => {
+      if (current()) return false;
+      if (this.crashed.get(targetId) === entry) {
+        clearTimeout(entry.timer);
+        this.crashed.delete(targetId);
+      }
+      return true;
+    };
     clearTimeout(entry.timer);
     entry.timer = setTimeout(async () => {
-      if (!current()) return;
+      if (retireIfStale()) return;
       try {
         await this.browser.memory.requireHeadroom();
-        if (!current()) return;
+        if (retireIfStale()) return;
         entry.awaitingCommit = true;
         await entry.connection.send('Page.reload', {}, entry.sessionId);
         // CDP acknowledges dispatch, not a replacement document. Keep a
         // bounded retry alive until frameNavigated retires this exact attempt.
-        if (current()) this.schedule(targetId, entry, 5000);
+        if (!retireIfStale()) this.schedule(targetId, entry, 5000);
       } catch {
         // Keep a definitive crashed state while memory/CDP is unavailable.
         // A late retry cannot operate on another browser generation or tab.
-        if (current()) this.schedule(targetId, entry, 5000);
+        if (!retireIfStale()) this.schedule(targetId, entry, 5000);
       }
     }, delay);
     entry.timer.unref?.();
