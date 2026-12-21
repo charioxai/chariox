@@ -1,7 +1,6 @@
 // MP-08/MP-10/MP-11: only live Vault-filled plain fields from the shared
 // collector's recorded fill targets enter native/CDP masks.
-import {displayGeometry as geometry} from './kernel-browser-geometry.mjs';
-import {maskPng,cropProtectedPng,displayMaskRegions,displayFullMaskRegions} from './kernel-browser-pixels.mjs';
+import {maskPng,cropProtectedPng,pngDimensions,displayMaskRegions,displayFullMaskRegions} from './kernel-browser-pixels.mjs';
 import {measurePageProtection,protectionDigest} from './browser-protection-regions.mjs';
 import {locateBrowserRegions} from './browser-observation-regions.mjs';
 const retry = () => Object.assign(Error('MP-11: fill-target capture unavailable; retry'), {code:'fill_capture_retry'});
@@ -79,8 +78,9 @@ export async function captureProtectedDisplay(host,tab,clip=null,optimizeForSpee
     const {protected_regions=[],...captured}=await host.screenshot(tab,null,masked,'png',optimizeForSpeed,masked);
     frame={...captured,[displayMaskRegions]:protected_regions,data_base64:protected_regions.length?maskPng(captured.data_base64,protected_regions.map(r=>[r.x,r.y,r.width,r.height]),scale):captured.data_base64};
   }
+  const header=pngDimensions(frame.data_base64);
   const cropped=cropProtectedPng(frame.data_base64,clip,scale);
-  const full=!clip||clip.width===geometry.width&&clip.height===geometry.height;
+  const full=!clip||(Math.abs(clip.width*scale-header.width)<1e-6&&Math.abs(clip.height*scale-header.height)<1e-6);
   const regions=(frame[displayMaskRegions]??[]).map(r=>({x:(r.x-(full?0:clip.x*scale))*(clip?.scale??1),y:(r.y-(full?0:clip.y*scale))*(clip?.scale??1),width:r.width*(clip?.scale??1),height:r.height*(clip?.scale??1)}));
   return {...frame,...cropped,[displayMaskRegions]:regions,[displayFullMaskRegions]:frame[displayMaskRegions]};
 }

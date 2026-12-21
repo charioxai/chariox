@@ -100,6 +100,19 @@ test('MP-11 trusted mask metadata stays aligned through native crops and DPR2 th
   assert.equal(Object.keys(thumbnail).some(k=>k.includes('protect')||k.includes('mask')),false);
  }
 });
+test('MP-11 resized tab sub-region crops and scrolled thumbnails keep mask metadata aligned',async()=>{
+ const width=1440,height=900,png=encodePng(width,height,Buffer.alloc(width*height*4,255));
+ const mask={x:900,y:200,width:150,height:80};
+ const protectedPng=maskPng(png,[[mask.x,mask.y,mask.width,mask.height]],1);
+ const tab={tab_id:'tab',document_id:'doc'};
+ const host={protection:{values:[],targets:[],display_masked:true},scales:new Map([['tab',1]]),screenshot:async()=>({tab_id:'tab',document_id:'doc',width,height,data_base64:protectedPng,protected_regions:[mask]})};
+ const crop=await captureProtectedDisplay(host,tab,{x:100,y:50,width:1280,height:800,scale:1});
+ assert.deepEqual([crop.width,crop.height],[1280,800]);
+ assert.deepEqual(crop[displayMaskRegions],[{x:800,y:150,width:150,height:80}]);
+ const thumbnail=await captureProtectedDisplay(host,tab,{x:400,y:800,width:1440,height:900,scale:1/8});
+ assert.deepEqual([thumbnail.width,thumbnail.height],[180,113]);
+ assert.deepEqual(thumbnail[displayMaskRegions],[{x:900/8,y:200/8,width:150/8,height:80/8}]);
+});
 test('MP-11 type changes on tracked Vault fields retire native observations; generic markers do not',()=>{
  const scope={targets:true};
  assert(regionProtectionChanged({sessionId:'session',method:'DOM.attributeModified',params:{name:'type'}},'session',scope));
