@@ -500,15 +500,14 @@ for line in sys.stdin:
         use crate::provider::{usage_limit_reset_at_ms, TurnOutcome, TurnOutcomeKind};
         use std::io::Write;
         use std::process::{Command, Stdio};
-        let script = std::env::temp_dir().join(format!(
-            "chariox-mock-antigravity-r1222-idle-{}-{:08x}.py",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
+        let temp_dir = crate::test_support::TestTempDir::new("row1222-idle-stop");
+        let script = temp_dir.path().join("mock-antigravity-r1222-idle.py");
         let body = r#"#!/usr/bin/env python3
 import json, sys, time
 
 session_id = "ag-r1222-idle-sess-1"
+current_model = "gemini-4-neon"
+current_mode = "default"
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -525,9 +524,13 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
     elif method in ("session/new", "session/resume"):
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "model", "currentValue": current_model}, {"id": "mode", "currentValue": current_mode}]}})
     elif method == "session/set_config_option":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+        if params.get("configId") == "model" and params.get("value"):
+            current_model = params["value"]
+        elif params.get("configId") == "mode" and params.get("value"):
+            current_mode = params["value"]
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": "model", "currentValue": current_model}, {"id": "mode", "currentValue": current_mode}]}})
     elif method == "session/prompt":
         send({
             "jsonrpc": "2.0",
