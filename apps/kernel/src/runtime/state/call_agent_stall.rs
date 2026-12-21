@@ -143,7 +143,7 @@ impl KernelRuntimeState {
         );
         let outcome = TurnOutcome::new(
             TurnOutcomeKind::Network,
-            true,
+            false,
             &format!("The provider stopped answering during the call ({detail})."),
         );
         let failed = self
@@ -151,7 +151,7 @@ impl KernelRuntimeState {
                 session_id,
                 run.id(),
                 &outcome.reason,
-                true,
+                false,
                 None,
                 None,
                 Some(outcome.clone()),

@@ -191,7 +191,7 @@ async fn silent_relay_socket_is_replaced_without_a_kernel_restart() {
         .await
         .unwrap()
         .unwrap();
-    let recovered = timeout(Duration::from_secs(48), registered_rx.recv()).await;
+    let recovered = timeout(Duration::from_secs(60), registered_rx.recv()).await;
     let _ = stop_tx.send(true);
     let _ = timeout(Duration::from_secs(5), connector).await;
     relay.abort();

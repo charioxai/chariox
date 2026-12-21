@@ -3821,13 +3821,13 @@ mod tests {
             &serde_json::to_vec(&request).expect("serialize lease request"),
         )
         .expect("encrypt lease request");
-        handle_daemon_peer_request(
+        Box::pin(handle_daemon_peer_request(
             router,
             state,
             from_daemon_id,
             Some(identity),
             encrypted_request,
-        )
+        ))
         .await
     }
 

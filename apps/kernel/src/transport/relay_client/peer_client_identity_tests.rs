@@ -913,6 +913,8 @@ async fn row979_relay_peer_request_refreshes_cloud_identity_and_replays_once_on_
             serde_json::json!({
                 "exp": exp_secs,
                 "jti": jti,
+                "realm_id": "realm-979",
+                "aud": "wss://relay.example.test/",
                 "public_key_thumbprint": thumbprint,
                 "machine_id": machine_id,
             })
@@ -984,7 +986,7 @@ async fn row979_relay_peer_request_refreshes_cloud_identity_and_replays_once_on_
     });
 
     let mut home = home;
-    home.relay_url = Some("ws://fixture".into());
+    home.relay_url = Some("wss://relay.example.test/".into());
     home.relay_token = Some(stale_token.clone());
     home.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
         api_url,
@@ -993,7 +995,7 @@ async fn row979_relay_peer_request_refreshes_cloud_identity_and_replays_once_on_
         user_id: "user-979".into(),
         account_slug: "acct".into(),
         realm_id: "realm-979".into(),
-        relay_url: "ws://fixture".into(),
+        relay_url: "wss://relay.example.test/".into(),
         issuer_id: "issuer-979".into(),
         kernel_id: Some(home.daemon_id.clone()),
         machine_id: Some(home.host_machine_id.clone()),

@@ -590,6 +590,11 @@ fn policy_answer_starts_the_assigned_agent_and_the_owner_can_take_over() {
         bridge.audio_use(&modem_call_id),
         Some(crate::calls::CallAudioUse::KernelVoice)
     );
+    let unmuted_route = rig
+        .harness
+        .block_on_test_task(calls.set_audio_route(&answered.call_id, false, true))
+        .expect("row 1406: unmute restores agent speech before reply check");
+    assert!(!unmuted_route.audio.muted && unmuted_route.audio.speaker);
     let conversation = calls.conversation(&answered.call_id).unwrap();
     rig.signal(ModemSignal::Calls);
     rig.until("the default screening question", || {

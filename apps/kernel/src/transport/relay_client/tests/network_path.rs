@@ -319,13 +319,36 @@ async fn row_1086_network_path_change_flushes_stale_cloud_presence_connection_wi
                             ok.len()
                         );
                         let targets = r#"{"targets":[]}"#;
+                        let keep_alive_targets_reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{targets}",
+                            targets.len()
+                        );
                         let close_targets_reply = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{targets}",
                             targets.len()
                         );
+                        let mut is_warmed = false;
                         while let Some((line, body)) = read_http_post_body(&mut stream, &stop) {
                             if !line.starts_with("POST /kernels/presence ") {
-                                let _ = stream.write_all(close_targets_reply.as_bytes());
+                                // Unrelated pre-switch Cloud requests (e.g. inventory discovery's
+                                // POST /relay/token) may legitimately share the pooled keep-alive
+                                // socket before the path switches; keep the socket warm rather than
+                                // counting them as a post-switch stale presence reuse.
+                                let reply = if is_warmed {
+                                    &keep_alive_targets_reply
+                                } else {
+                                    &close_targets_reply
+                                };
+                                if stream.write_all(reply.as_bytes()).is_err() || !is_warmed {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if is_warmed {
+                                stale.fetch_add(1, Ordering::SeqCst);
+                                while !stop.load(Ordering::SeqCst) {
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
                                 break;
                             }
                             let online = serde_json::from_slice::<serde_json::Value>(&body)
@@ -345,27 +368,7 @@ async fn row_1086_network_path_change_flushes_stale_cloud_presence_connection_wi
                                     .compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst)
                                     .is_ok()
                             {
-                                let mut byte = [0_u8; 1];
-                                while !stop.load(Ordering::SeqCst) {
-                                    match stream.read(&mut byte) {
-                                        Ok(0) => break,
-                                        Ok(_) => {
-                                            stale.fetch_add(1, Ordering::SeqCst);
-                                            while !stop.load(Ordering::SeqCst) {
-                                                std::thread::sleep(Duration::from_millis(20));
-                                            }
-                                            break;
-                                        }
-                                        Err(err)
-                                            if matches!(
-                                                err.kind(),
-                                                std::io::ErrorKind::WouldBlock
-                                                    | std::io::ErrorKind::TimedOut
-                                            ) => {}
-                                        Err(_) => break,
-                                    }
-                                }
-                                break;
+                                is_warmed = true;
                             }
                         }
                     }));

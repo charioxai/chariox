@@ -33,6 +33,9 @@ const CLOUD_JSON_RETRY_THRESHOLD: std::time::Duration = std::time::Duration::fro
 const CLOUD_JSON_RETRY_MIN_REMAINING: std::time::Duration = std::time::Duration::from_secs(2);
 const CLOUD_JSON_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// General Cloud JSON POST (including non-idempotent control-plane mutations like machine
+/// acquisition and ticket consumption): never retries a lost HTTP response behind the caller's
+/// back, so callers reconcile uncertain outcomes explicitly.
 pub(crate) async fn post_cloud_json<T>(
     api_url: String,
     path: &'static str,
@@ -41,7 +44,14 @@ pub(crate) async fn post_cloud_json<T>(
 where
     T: serde::de::DeserializeOwned + Send + 'static,
 {
-    post_cloud_json_with_timeout(api_url, path, body, CLOUD_API_REQUEST_TIMEOUT).await
+    tokio::task::spawn_blocking(move || {
+        post_cloud_json_blocking_inner(api_url, path, body, CLOUD_API_REQUEST_TIMEOUT, false)
+    })
+    .await
+    .map_err(|error| DaemonError::LocalTransport {
+        operation: "post cloud relay json",
+        message: error.to_string(),
+    })?
 }
 
 pub(crate) async fn post_cloud_json_with_timeout<T>(
@@ -266,10 +276,28 @@ fn post_cloud_json_blocking_with_timeout<T>(
 where
     T: serde::de::DeserializeOwned,
 {
+    post_cloud_json_blocking_inner(
+        api_url,
+        path,
+        body,
+        timeout,
+        timeout >= CLOUD_JSON_RETRY_THRESHOLD,
+    )
+}
+
+fn post_cloud_json_blocking_inner<T>(
+    api_url: String,
+    path: &str,
+    body: serde_json::Value,
+    timeout: std::time::Duration,
+    retry_allowed: bool,
+) -> Result<T, DaemonError>
+where
+    T: serde::de::DeserializeOwned,
+{
     let url = format!("{api_url}{path}");
     let serialized = body.to_string();
     let started = std::time::Instant::now();
-    let retry_allowed = timeout >= CLOUD_JSON_RETRY_THRESHOLD;
     let first_timeout = if retry_allowed { timeout / 2 } else { timeout };
     let first = cloud_json_agent()
         .post(&url)

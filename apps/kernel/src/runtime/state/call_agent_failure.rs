@@ -70,7 +70,7 @@ impl KernelRuntimeState {
             return;
         };
         let cause = self.call_agent_failure_cause(agent_id, failure, run);
-        if is_retryable_call_agent_failure(failure.kind) {
+        if failure.retryable && is_retryable_call_agent_failure(failure.kind) {
             if let Some(attempt) = conversation.try_claim_turn_retry() {
                 crate::logging::warn_with_fields(
                     "calls.agent",
