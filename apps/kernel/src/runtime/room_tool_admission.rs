@@ -235,7 +235,9 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
         {
             Ok(())
         }
-        // What `--room` and `--slice` accept for the caller, and the owner's Rooms it creates or deletes; the slice lifecycle stays out.
+        // What `--room` and `--slice` accept for the caller, and the owner's Rooms it creates or deletes.
+        // `slice` stays list-only here; the person's Slices page (inspect/start/stop/delete, any
+        // machine) is the `slices` service command (rows 1142–1143), admitted with the service families.
         Some("room")
             if matches!(
                 tokens.get(1).map(String::as_str),
