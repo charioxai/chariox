@@ -11,49 +11,55 @@ type WorkflowSettingsControllerDeps = {
 }
 
 export function createWorkflowSettingsController(deps: WorkflowSettingsControllerDeps) {
-  const setWorkflowFlushContext = async (
+  const applyWorkflowPatch = async (
     workflowRef: string,
-    flushAgentContextBeforeRun: boolean,
+    patch: { flush_agent_context_before_run?: boolean; run_output_schema_ref?: string | null },
   ) => {
-    const workflow = await resolveWorkflow(workflowRef)
+    const expectedSessionId = deps.sessionId()
+    const workflow = await resolveWorkflow(expectedSessionId, workflowRef)
+    if (deps.sessionId() !== expectedSessionId) {
+      throw new Error("active Room changed before workflow update could be applied")
+    }
     const accepted = await deps.applyWorkflowDesignOp({
       kind: "workflow_update",
       workflow_id: workflow.id,
-      patch: { flush_agent_context_before_run: flushAgentContextBeforeRun },
+      patch,
     })
     const payload = { ...accepted, workflow: workflowFromSession(accepted.session, workflow.id) }
-    deps.applyWorkflowSessionRefresh(payload.session)
+    if (deps.sessionId() === expectedSessionId) {
+      deps.applyWorkflowSessionRefresh(payload.session)
+    }
     return payload
   }
+
+  const setWorkflowFlushContext = async (
+    workflowRef: string,
+    flushAgentContextBeforeRun: boolean,
+  ) => applyWorkflowPatch(workflowRef, { flush_agent_context_before_run: flushAgentContextBeforeRun })
 
   const setWorkflowRunOutputSchema = async (
     workflowRef: string,
     runOutputSchemaRef: string | null,
-  ) => {
-    const workflow = await resolveWorkflow(workflowRef)
-    const accepted = await deps.applyWorkflowDesignOp({
-      kind: "workflow_update",
-      workflow_id: workflow.id,
-      patch: { run_output_schema_ref: runOutputSchemaRef },
-    })
-    const payload = { ...accepted, workflow: workflowFromSession(accepted.session, workflow.id) }
-    deps.applyWorkflowSessionRefresh(payload.session)
-    return payload
-  }
+  ) => applyWorkflowPatch(workflowRef, { run_output_schema_ref: runOutputSchemaRef })
 
   return {
     setWorkflowFlushContext,
     setWorkflowRunOutputSchema,
   }
 
-  async function resolveWorkflow(workflowRef: string): Promise<WorkflowDefinition> {
-    const response = await deps.sendRequest(resolveWorkflowRequest(deps.sessionId(), workflowRef))
-    return expectVariant<{ workflow: WorkflowDefinition }>(response, "WorkflowResolved").workflow
+  async function resolveWorkflow(sessionId: string, workflowRef: string): Promise<WorkflowDefinition> {
+    const response = await deps.sendRequest(resolveWorkflowRequest(sessionId, workflowRef))
+    const workflow = expectVariant<{ workflow: WorkflowDefinition }>(response, "WorkflowResolved").workflow
+    if (!workflow || typeof workflow.id !== "string" || !workflow.id) {
+      throw new Error(`workflow resolve response did not include a valid workflow for ${workflowRef}`)
+    }
+    return workflow
   }
 }
 
 function workflowFromSession(session: RuntimeSession, workflowId: string): WorkflowDefinition {
-  const workflow = session.workflows?.find((candidate) => candidate.id === workflowId)
+  const workflows = Array.isArray(session?.workflows) ? session.workflows : []
+  const workflow = workflows.find((candidate) => candidate.id === workflowId)
   if (!workflow) throw new Error(`workflow design response did not include workflow ${workflowId}`)
   return workflow
 }

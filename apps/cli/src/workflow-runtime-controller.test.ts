@@ -163,6 +163,50 @@ test("workflow runtime controller lists every page of workflow runs", async () =
   assert.equal(requests.length, 3)
 })
 
+test("workflow runtime controller pins session across pagination, rejects multi-page cursor cycles, and skips stale refreshes", async () => {
+  let activeSession = "session-1"
+  const pageSessions: string[] = []
+  const refreshed: RuntimeSession[] = []
+  const controller = createWorkflowRuntimeController({
+    sessionId: () => activeSession,
+    applyWorkflowSessionRefresh: (nextSession) => {
+      refreshed.push(nextSession)
+    },
+    sendRequest: async (request) => {
+      if ("ListWorkflowRuns" in request) {
+        const req = request.ListWorkflowRuns as { session_id: string; cursor?: string }
+        pageSessions.push(req.session_id)
+        if (!req.cursor) {
+          activeSession = "session-2"
+          return { WorkflowRunsListed: { workflow_runs: [workflowRun("r1")], next_cursor: "c1" } }
+        }
+        return { WorkflowRunsListed: { workflow_runs: [workflowRun("r2")], next_cursor: null } }
+      }
+      activeSession = "session-3"
+      return { WorkflowRunCancelled: { workflow_run: workflowRun("r1"), session: session("session-2") } }
+    },
+  })
+
+  const runs = await controller.listWorkflowRuns()
+  assert.deepEqual(runs.map((r) => r.id), ["r1", "r2"])
+  assert.deepEqual(pageSessions, ["session-1", "session-1"])
+
+  await controller.cancelWorkflowRun("r1")
+  assert.deepEqual(refreshed, [])
+
+  const cyclic = createWorkflowRuntimeController({
+    sessionId: () => "session-1",
+    applyWorkflowSessionRefresh: () => {},
+    sendRequest: async (request) => {
+      const cursor = (request as { ListWorkflowRuns: { cursor?: string } }).ListWorkflowRuns.cursor ?? ""
+      if (cursor === "") return { WorkflowRunsListed: { workflow_runs: [], next_cursor: "a" } }
+      if (cursor === "a") return { WorkflowRunsListed: { workflow_runs: [], next_cursor: "b" } }
+      return { WorkflowRunsListed: { workflow_runs: [], next_cursor: "a" } }
+    },
+  })
+  await assert.rejects(() => cyclic.listWorkflowRuns(), /same workflow run page cursor twice/)
+})
+
 function createHarness(
   responses: Record<string, Record<string, unknown>>,
   refreshedSessions: RuntimeSession[],
