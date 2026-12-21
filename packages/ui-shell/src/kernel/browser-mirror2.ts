@@ -2537,6 +2537,7 @@ export class BrowserMirror2Renderer {
   // character used by the page (a failed face would hand the name back to the system fonts), so the stack falls
   // through to the next family here as it did natively.
   private shadows = new WeakMap<Document, CSSStyleSheet>()
+  private shadowKeys = new WeakMap<Document, string>()
   private shadowScrollbars = new WeakMap<Document, CSSStyleSheet>()
   private shadowScrollbarSheet(doc: Document | null | undefined): CSSStyleSheet | undefined {
     if (!doc) return undefined
@@ -2555,11 +2556,16 @@ export class BrowserMirror2Renderer {
   }
   private shadowFonts(doc: Document, names: readonly string[]): void {
     const held = this.shadows.get(doc), view = doc.defaultView as (Window & typeof globalThis) | null
+    if (!names.length && !held) { this.shadowKeys.delete(doc); return }
+    const key = JSON.stringify(names)
+    if (held && this.shadowKeys.get(doc) === key && doc.adoptedStyleSheets[0] === held) return
     this.shadows.delete(doc)
+    this.shadowKeys.delete(doc)
     if (names.length && view?.CSSStyleSheet) {
       const sheet = new view.CSSStyleSheet()
       sheet.replaceSync(names.map(name => `@font-face{font-family:${JSON.stringify(name)};src:url(${JSON.stringify(this.absentFont)});unicode-range:U+10FFFF}`).join(''))
       this.shadows.set(doc, sheet)
+      this.shadowKeys.set(doc, key)
     }
     this.adopt(doc, doc.adoptedStyleSheets.filter(sheet => sheet !== held))
   }
@@ -2908,7 +2914,7 @@ export class BrowserMirror2Renderer {
       const html = subtree[1] ? built.get(subtree[1].id) as Element | undefined : undefined
       if (html) { if (nested.documentElement) nested.documentElement.replaceWith(html); else nested.appendChild(html); this.csp(nested) }
       if (documentRecord.adopted?.length) this.setStyled(documentRecord.id, { kind: 'adopted', raw: documentRecord.adopted as string[], node: nested, keys: [] })
-      else { this.shadows.delete(nested); nested.adoptedStyleSheets = [] } // a replaced document's sheets do not style the new one
+      else { this.shadows.delete(nested); this.shadowKeys.delete(nested); nested.adoptedStyleSheets = [] } // a replaced document's sheets do not style the new one
       this.bind(nested); this.gutterStale = true; this.gutterSheetsStale = true
     }
   }
@@ -3277,7 +3283,7 @@ export class BrowserMirror2Renderer {
       this.csp(doc)
     }
     if (root.adopted?.length) this.setStyled(root.id, { kind: 'adopted', raw: root.adopted as string[], node: doc, keys: [] })
-    else { this.shadows.delete(doc); doc.adoptedStyleSheets = [] }
+    else { this.shadows.delete(doc); this.shadowKeys.delete(doc); doc.adoptedStyleSheets = [] }
     this.hydrateFrames(frames, records, scrolls)
   }
   private op(op: Mirror2Op, scrolls: Array<[Element, number, number]>): void {
