@@ -1098,21 +1098,35 @@ test("1394 Wave 24: bottom home-edge swipe tracks finger 1:1 on touchmove, commi
   let deskCount = 0
   function Harness() {
     const edge = useRef<HTMLDivElement>(null)
-    const home = useRef<HTMLDivElement>(null)
-    const frame = useRef<HTMLElement>(null)
-    const controls = useRef<HTMLDivElement>(null)
-    useEdgeSwipe(edge, "bottom", () => { deskCount += 1 }, () => ({
-      home: home.current,
-      frame: frame.current,
-      controls: controls.current,
-    }))
+    const shellRef = useRef<HTMLDivElement>(null)
+    useEdgeSwipe(edge, "bottom", () => { deskCount += 1 }, () => {
+      const shell = shellRef.current
+      if (!shell) return null
+      const activeDesktop = shell.querySelector<HTMLElement>(":scope > .desktop[data-desk-active='true']")
+      return {
+        home: activeDesktop?.querySelector<HTMLElement>(":scope > .desktop-home") ?? null,
+        frame: activeDesktop?.querySelector<HTMLElement>(":scope > .window-layer > .window-frame:not([hidden])") ?? null,
+        controls: shell.querySelector<HTMLElement>(".phone-controls"),
+      }
+    })
     return (
       <>
         <div ref={edge} className="phone-home-edge" />
-        <div className="shell" data-phone-window="true">
-          <div ref={controls} className="phone-controls" />
-          <div ref={home} className="desktop-home" />
-          <section ref={frame} className="window-frame" />
+        <div ref={shellRef} className="shell" data-phone-window="true">
+          <div className="phone-controls" />
+          {/* Retained inactive Desk 1 with its own unhidden focused frame must never be targeted over active Desk 2. */}
+          <main className="desktop" data-desk-active="false" inert>
+            <div className="desktop-home" inert />
+            <div className="window-layer">
+              <section className="window-frame" data-window-id="desk1-win" />
+            </div>
+          </main>
+          <main className="desktop" data-desk-active="true">
+            <div className="desktop-home" inert />
+            <div className="window-layer">
+              <section className="window-frame" data-window-id="desk2-win" />
+            </div>
+          </main>
         </div>
       </>
     )
@@ -1120,9 +1134,12 @@ test("1394 Wave 24: bottom home-edge swipe tracks finger 1:1 on touchmove, commi
 
   await act(async () => root.render(<Harness />))
   const edge = host.querySelector<HTMLElement>(".phone-home-edge")!
-  const home = host.querySelector<HTMLElement>(".desktop-home")!
-  const frame = host.querySelector<HTMLElement>(".window-frame")!
+  const inactiveHome = host.querySelector<HTMLElement>('.desktop[data-desk-active="false"] > .desktop-home')!
+  const inactiveFrame = host.querySelector<HTMLElement>('[data-window-id="desk1-win"]')!
+  const home = host.querySelector<HTMLElement>('.desktop[data-desk-active="true"] > .desktop-home')!
+  const frame = host.querySelector<HTMLElement>('[data-window-id="desk2-win"]')!
   const controls = host.querySelector<HTMLElement>(".phone-controls")!
+  Object.defineProperty(inactiveFrame, "offsetHeight", { configurable: true, value: 800 })
   Object.defineProperty(frame, "offsetHeight", { configurable: true, value: 800 })
   edge.getBoundingClientRect = () => ({ top: 896, bottom: 912, left: 0, right: 432, width: 432, height: 16, x: 0, y: 896, toJSON() {} })
 
@@ -1139,15 +1156,23 @@ test("1394 Wave 24: bottom home-edge swipe tracks finger 1:1 on touchmove, commi
     frame.dispatchEvent(ev)
   }
 
-  // First upward touchmove immediately engages 1:1 finger-following transform and reveals Desk behind the window.
+  // First upward touchmove immediately engages 1:1 finger-following transform on active Desk 2 only,
+  // revealing its inert .desktop-home (visibility: visible while staying inert) and leaving Desk 1 untouched.
   await act(async () => {
     touch("touchstart", 216, 904, 100)
     touch("touchmove", 216, 874, 300)
   })
   assert.equal(home.dataset.homeDragging, "true")
+  assert.equal(home.hasAttribute("inert"), true, "dragging home layer stays inert")
   assert.equal(frame.dataset.homeDragging, "true")
+  assert.equal(inactiveHome.dataset.homeDragging, undefined, "inactive Desk 1 home must stay untouched")
+  assert.equal(inactiveFrame.dataset.homeDragging, undefined, "inactive Desk 1 frame must stay untouched")
+  assert.equal(inactiveFrame.style.transform, "")
   assert.match(frame.style.transform, /translate3d\(0, -\d+px, 0\) scale\(0\.\d+\)/)
   assert.equal(deskCount, 0, "dragging must follow finger instead of snapping mid-drag")
+
+  // Verify production styles reveal the inert dragging home layer over prototype-styles' visibility:hidden rule.
+  assert.match(phoneShellStyles, /\[data-phone-window="true"\]\s*>\s*\.desktop\s*>\s*\.desktop-home\[inert\]\[data-home-dragging="true"\]\s*\{\s*visibility:\s*visible;\s*\}/)
 
   // Releasing below threshold (slow drag) springs back cleanly without returning to Desk.
   await act(async () => {

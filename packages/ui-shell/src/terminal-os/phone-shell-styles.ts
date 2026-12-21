@@ -82,6 +82,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-controls .phone-switch-edge { position: fixed; top: calc(3.5rem + env(safe-area-inset-top)); right: 0; width: 1rem; height: 5rem; background: transparent; border: 0; border-radius: 0; box-shadow: none !important; backdrop-filter: none; pointer-events: auto; touch-action: none; }
   .terminal-os .desktop-home, .terminal-os .dock { contain: layout style; }
   .terminal-os .shell[data-phone-window="true"] > .desktop > .desktop-home[inert]:not([data-home-dragging="true"]) { content-visibility: hidden; }
+  .terminal-os .shell[data-phone-window="true"] > .desktop > .desktop-home[inert][data-home-dragging="true"] { visibility: visible; }
   .terminal-os .shell > .desktop > .window-layer > .window-frame[data-home-dragging="true"] { will-change: transform, opacity; }
   .terminal-os .desktop-icon-grid { justify-content: center; grid-auto-rows: 1fr; }
   .terminal-os .desktop-icon-grid .desktop-tile { height: auto; padding-block: 0; padding-inline: 0; grid-template-rows: calc(80 * var(--px)) auto; }

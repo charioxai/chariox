@@ -289,3 +289,70 @@ test("1365 Wave 10: edge swipes trigger on touchmove threshold without waiting f
   })
   assert.equal(panel(), null, "crossing 48px upward in touchmove closes Quick settings before touchend")
 })
+
+test("1394 Wave 24: PhoneStatusBar bottom home-edge drag targets the active Desk when multiple Desks are retained", async t => {
+  const prevMatchMedia = window.matchMedia
+  const { doc, openRoom, kernel } = await mount(t, kiosk)
+  t.after(() => { window.matchMedia = prevMatchMedia })
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await openRoom()
+
+  // Simulate a retained inactive Desk 1 sitting ahead of the active Desk 2 in DOM order, both with unhidden focused frames.
+  const shell = doc.querySelector<HTMLElement>(".shell")!
+  const activeDesktop = shell.querySelector<HTMLElement>(":scope > .desktop[data-desk-active='true']")!
+  const activeFrame = activeDesktop.querySelector<HTMLElement>(":scope > .window-layer > .window-frame:not([hidden])")!
+  const activeHome = activeDesktop.querySelector<HTMLElement>(":scope > .desktop-home")!
+  const inactiveDesktop = doc.createElement("main")
+  inactiveDesktop.className = "desktop"
+  inactiveDesktop.dataset.deskActive = "false"
+  inactiveDesktop.inert = true
+  inactiveDesktop.innerHTML = `<div class="desktop-home" inert></div><div class="window-layer"><section class="window-frame" data-window-id="retained-desk-1"></section></div>`
+  shell.insertBefore(inactiveDesktop, activeDesktop)
+  const inactiveHome = inactiveDesktop.querySelector<HTMLElement>(".desktop-home")!
+  const inactiveFrame = inactiveDesktop.querySelector<HTMLElement>(".window-frame")!
+  Object.defineProperty(inactiveFrame, "offsetHeight", { configurable: true, value: 800 })
+  Object.defineProperty(activeFrame, "offsetHeight", { configurable: true, value: 800 })
+
+  const edge = doc.querySelector<HTMLElement>(".phone-home-edge")!
+  edge.getBoundingClientRect = () => ({ top: 896, bottom: 912, left: 0, right: 432, width: 432, height: 16, x: 0, y: 896, toJSON() {} })
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("prefers-reduced-motion: no-preference") || query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const fire = (type: string, x: number, y: number, ts: number) => {
+    const ev = new doc.defaultView!.Event(type, { bubbles: true, cancelable: true })
+    const list = [{ clientX: x, clientY: y, identifier: 1 }]
+    Object.defineProperty(ev, "timeStamp", { configurable: true, value: ts })
+    Object.assign(ev, { touches: type === "touchend" ? [] : list, changedTouches: list })
+    edge.dispatchEvent(ev)
+  }
+
+  await act(async () => {
+    fire("touchstart", 216, 904, 100)
+    fire("touchmove", 216, 840, 220)
+  })
+  assert.equal(activeHome.dataset.homeDragging, "true", "active Desk 2 inert home layer must enter dragging state")
+  assert.equal(activeHome.hasAttribute("inert"), true, "active Desk 2 home layer stays inert while dragging")
+  assert.equal(activeFrame.dataset.homeDragging, "true", "active Desk 2 frame must enter dragging state")
+  assert.match(activeFrame.style.transform, /translate3d\(0, -\d+px, 0\) scale\(0\.\d+\)/)
+  assert.equal(inactiveHome.dataset.homeDragging, undefined, "retained Desk 1 home must not be modified")
+  assert.equal(inactiveFrame.dataset.homeDragging, undefined, "retained Desk 1 frame must not be modified")
+  assert.equal(inactiveFrame.style.transform, "")
+
+  await act(async () => {
+    fire("touchend", 216, 720, 280)
+    const endEv = new doc.defaultView!.Event("transitionend", { bubbles: true })
+    Object.assign(endEv, { propertyName: "transform" })
+    activeFrame.dispatchEvent(endEv)
+  })
+  assert.equal(shell.getAttribute("data-phone-window"), null, "completing active Desk 2 swipe returns to Desk")
+  assert.equal(activeHome.dataset.homeDragging, undefined)
+  assert.equal(activeFrame.dataset.homeDragging, undefined)
+})

@@ -75,9 +75,10 @@ export default function PhoneStatusBar({ navigator, kernel, height, locked = fal
     const host = bar.current?.parentElement
     const shell = host?.querySelector<HTMLElement>(":scope > .shell[data-phone-window='true']") ?? null
     if (!shell) return null
+    const activeDesktop = shell.querySelector<HTMLElement>(":scope > .desktop[data-desk-active='true']")
     return {
-      home: shell.querySelector<HTMLElement>(":scope > .desktop > .desktop-home"),
-      frame: shell.querySelector<HTMLElement>(":scope > .desktop > .window-layer > .window-frame:not([hidden])"),
+      home: activeDesktop?.querySelector<HTMLElement>(":scope > .desktop-home") ?? null,
+      frame: activeDesktop?.querySelector<HTMLElement>(":scope > .window-layer > .window-frame:not([hidden])") ?? null,
       controls: shell.querySelector<HTMLElement>(".phone-controls"),
     }
   })
