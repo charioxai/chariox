@@ -46,6 +46,11 @@ export const COMMANDS: readonly CommandSpec[] = [
     args: ["[AGENT]", "[MESSAGE]"],
     summary: "urgently steer each running turn (or start one if idle) for a single AGENT, a --to list, all --descendants of an agent, or --all-room agents in --session ROOM; returns one JSON report with each recipient's delivery state",
   },
+  { name: "agent wait list", brief: "List active waits of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "list the active wait events of AGENT, including each independent wake id that can be stopped alone" },
+  { name: "agent wait cancel", brief: "Stop one independent wait of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "WAKE_ID"], summary: "stop one independent wait (timer, watched process, peer follow) by its cancel_wake_id without cancelling other waits" },
+  { name: "agent wait cancel-all", brief: "Stop all active waits of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "stop every active wait of AGENT without waking it" },
+  { name: "agent sub-agents hide", brief: "Hide all sub-agents of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "hide every sub-agent below AGENT in kernel state without stopping or deleting them; they stay openable from the side panel" },
+  { name: "agent sub-agents show", brief: "Show hidden sub-agents of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "bring back hidden sub-agents below AGENT in the parent pane's sub-agents stripe" },
   { name: "exec", brief: "Run a command on this kernel, another kernel, or in a Room", flags: [KERNEL, SESSION, { name: "--workspace", value: "PATH" }, DIRECTORY, HOST_AGENT, TIMEOUT, { name: "--stdin-file", value: "KERNEL_PATH" }, { name: "--stdin" }, { name: "--detach" }, SOCKET],
     summary: "run argv after -- without a PTY, streaming binary stdin, stdout and stderr separately. With no --session or --workspace it runs directly on the kernel in no Room (--directory PATH, default the kernel user's home). --workspace PATH also runs directly on that kernel in PATH without creating a Room; --session ROOM uses its Room workspace. --timeout SECONDS is the command deadline. For a kernel command, stdin is yours up to 64 KiB when it is a regular file or a pipe with data at once; idle stdin is ignored, and --stdin waits for a slow pipe to end. --stdin-file KERNEL_PATH streams a regular file already on that kernel, without the inline limit. An argument is at most 4096 bytes. An admitted command resumes cursor reads after a brief connection loss within the remaining deadline and reader lease; an uncertain open is never repeated. Everything the command starts ends when the command exits, a `&` server or `nohup` worker included; stderr then says how many processes it ended. Returns the command exit code. --detach instead starts it on the kernel as your job (as jobs run, with --directory and --timeout): prints the job at once, the command runs on after the call, and jobs show JOB_ID reads its state, exit and output" },
   {
@@ -323,6 +328,8 @@ function hasBriefGuideEntry(spec: CommandSpec): boolean {
     || spec.name.startsWith("events ")
     || spec.name.startsWith("assistant ")
     || spec.name.startsWith("notifications ")
+    || spec.name.startsWith("agent wait ")
+    || spec.name.startsWith("agent sub-agents ")
 }
 
 export function usageOf(command: string): string {

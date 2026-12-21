@@ -615,6 +615,18 @@ impl DurableKernelStateStore {
             [room],
         )
     }
+    /// Row 1256: tasks in `room` (waiting or settled) holding a cancelled `"delegate"` obligation,
+    /// so `agent_liveness` keeps suppressing that cancelled delegation after the parent settles.
+    pub(crate) fn agent_tasks_with_cancelled_delegate_waits(
+        &self,
+        room: &str,
+    ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+        self.read_tasks(
+            "agent.lifecycle.cancelled_delegate_waits",
+            "room_id=?1 AND payload LIKE '%\"delegate\"%' AND payload LIKE '%\"cancelled\"%'",
+            [room],
+        )
+    }
     pub(crate) fn room_agent_task_page(
         &self,
         room: &str,

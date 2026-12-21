@@ -526,8 +526,24 @@ fn routed_family_policy(first: &str, tokens: &[String]) -> Option<MetaCommandExe
                 | "answer" | "pass" | "withdraw" | "usage" | "profiles" | "settings" | "resume"
                 | "parent",
             ) => Some(MetaCommandExecutionPolicy::Routed),
+            Some("sub-agents")
+                if matches!(
+                    tokens.get(2).map(String::as_str),
+                    Some("hide" | "show" | "unhide")
+                ) =>
+            {
+                Some(MetaCommandExecutionPolicy::Routed)
+            }
+            Some("wait")
+                if matches!(
+                    tokens.get(2).map(String::as_str),
+                    Some("cancel" | "cancel-all")
+                ) =>
+            {
+                Some(MetaCommandExecutionPolicy::Routed)
+            }
             _ => Some(MetaCommandExecutionPolicy::NotRouted {
-                message: "only `agent list|status|spawn|move|focus|alias|delete|hide|show|cancel|steer|message|promote|withdraw-reply|deadline|children|revoke|answer|pass|withdraw|usage|profiles|settings|resume|parent` are routed for metaagent command execution yet".to_string(),
+                message: "only `agent list|status|spawn|move|focus|alias|delete|hide|show|sub-agents|wait|cancel|steer|message|promote|withdraw-reply|deadline|children|revoke|answer|pass|withdraw|usage|profiles|settings|resume|parent` are routed for metaagent command execution yet".to_string(),
             }),
         },
         "workflow" => match tokens.get(1).map(String::as_str) {

@@ -384,6 +384,10 @@ struct KernelRuntimeOwnedState {
     sudo_timers: Arc<std::sync::Mutex<BTreeMap<String, (u64, u64)>>>,
     /// Pending machine-acquisition correlation tags, purposes, and anonymous-request dedup state.
     pending_machine_acquires: Arc<machine_acquisition::pending::PendingAcquires>,
+    /// Row 1256: conditional room tools latched per provider run token `(cancel_wait, hide_sub_agents)`
+    /// so once a wait or sub-agent appears for a running provider, the tool stays listed until the run
+    /// ends (arming at most one reload for Codex and avoiding repeated list_changed churn when waits end).
+    sticky_conditional_tools: Arc<std::sync::Mutex<BTreeMap<String, (bool, bool)>>>,
     /// Row 582: machines this kernel acquired that it already asked about while they await their context.
     agent_install_attempts: Arc<crate::runtime::agent_machine_install::InstallAttempts>,
     /// Row 582: active per-allocation watchers waiting for newly acquired managed machines to finish installing logins.
@@ -1465,6 +1469,7 @@ impl KernelRuntimeState {
                 agent_auth_registrations: Default::default(),
                 sudo_timers: Default::default(),
                 pending_machine_acquires: Default::default(),
+                sticky_conditional_tools: Default::default(),
                 agent_install_attempts: Default::default(),
                 agent_install_watchers: Default::default(),
                 agent_install_contexts: Default::default(),

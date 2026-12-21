@@ -1304,9 +1304,71 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     wait.clone()
                 }
                 _ => {
+                    // Row 1256: detached wakes (declared waits / recurring timers on a Done task)
+                    // project `wait_started_at_ms = wake.created_at_ms`; allow CancelOwnerWait to
+                    // cancel matching live detached wakes cleanly without rejecting with stale wait.
+                    if t.state == ExecutionState::Done && t.goal.is_none() {
+                        let mut q = tx
+                            .prepare(
+                                "SELECT payload FROM agent_wakes WHERE task_id=?1 ORDER BY rowid",
+                            )
+                            .map_err(sql)?;
+                        let rows: Vec<AgentWake> = q
+                            .query_map([&t.task_id], |r| r.get::<_, String>(0))
+                            .map_err(sql)?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(sql)?
+                            .into_iter()
+                            .map(|raw| decode(&raw))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let mut matching: Vec<AgentWake> = rows
+                            .into_iter()
+                            .filter(|w| {
+                                !terminal(w)
+                                    && w.state != "cancelling"
+                                    && w.created_at_ms == started_at_ms
+                            })
+                            .collect();
+                        if !matching.is_empty() {
+                            let now = crate::session::unix_epoch_ms();
+                            for wake in &mut matching {
+                                if wake.kind == "process" {
+                                    wake.state = "cancelling".into();
+                                    save_wake(tx, wake)?;
+                                    retire_process_matches(tx, wake)?;
+                                } else {
+                                    if let Some(o) = t
+                                        .obligations
+                                        .iter_mut()
+                                        .find(|o| o.id == wake.id && o.outlives_turn())
+                                    {
+                                        o.dispatch_state = "cancel_requested".into();
+                                    }
+                                    cancel_settle(tx, wake, now)?;
+                                    handle_cancel_receipt(tx, wake)?;
+                                }
+                                if let Some(obligation) =
+                                    t.obligations.iter_mut().find(|o| o.id == wake.id)
+                                {
+                                    if wake.kind == "process" {
+                                        obligation.dispatch_state = "cancel_requested".into();
+                                    } else {
+                                        obligation.status = "cancelled".into();
+                                        obligation.dispatch_state = "cancelled".into();
+                                    }
+                                }
+                            }
+                            t.revision += 1;
+                            save(tx, &t)?;
+                            return Ok(Outcome::OwnerCancelled {
+                                wakes: matching,
+                                notice: true,
+                            });
+                        }
+                    }
                     return Err(error(
                         "the wait has already ended; reload its current state",
-                    ))
+                    ));
                 }
             };
             if t.goal.is_some() {

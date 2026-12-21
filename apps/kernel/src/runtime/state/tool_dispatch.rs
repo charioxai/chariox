@@ -130,6 +130,7 @@ pub(crate) fn extra_runtime_tool_specs_for_test(
     specs.extend(super::machine_acquisition::limits_tool_specs());
     specs.push(super::kernel_restart_spec());
     specs.push(super::agent_result::spec());
+    specs.extend(crate::transport::runtime_tools::on_demand_agent_event_tool_specs());
     specs
 }
 
@@ -379,10 +380,11 @@ impl KernelRuntimeState {
             specs.extend(self.slice_tool_specs_for_provider_runs(&provider_runs));
             return specs;
         }
-        if matches!(provider_runs.as_slice(), [_]) {
+        if let [run] = provider_runs.as_slice() {
             if room_tools {
                 specs.extend(crate::transport::runtime_tools::room_runtime_tool_specs());
                 specs.extend(crate::transport::runtime_tools::agent_event_tool_specs());
+                specs.extend(self.conditional_agent_event_tool_specs(run));
                 specs.extend(crate::transport::runtime_tools::agent_run_tool_specs());
             }
             specs.extend(crate::transport::runtime_tools::agent_messaging_runtime_tool_specs());
@@ -416,6 +418,66 @@ impl KernelRuntimeState {
             specs.extend(crate::transport::runtime_tools::workflow_runtime_tool_specs());
         }
         specs
+    }
+
+    fn conditional_agent_event_tool_specs(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+    ) -> Vec<crate::transport::runtime_tools::RuntimeToolSpec> {
+        let room = run.session_id();
+        let has_wait = self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(room), None)
+            .ok()
+            .is_some_and(|tasks| tasks.iter().any(|task| task.wait.is_some()))
+            || self
+                .owned
+                .durable_state_store
+                .agent_live_wakes(room)
+                .ok()
+                .is_some_and(|wakes| !wakes.is_empty());
+        let has_sub_agents = self
+            .owned
+            .agent_store
+            .get_session_agents(room)
+            .iter()
+            .any(|agent| agent.parent_agent_id().is_some());
+        let run_key = run.runtime_mcp_auth_token().unwrap_or_else(|| run.id());
+        let (list_cancel_wait, list_hide_sub_agents) = {
+            let mut sticky = self
+                .owned
+                .sticky_conditional_tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if has_wait || has_sub_agents {
+                let entry = sticky.entry(run_key.to_owned()).or_insert((false, false));
+                entry.0 |= has_wait;
+                entry.1 |= has_sub_agents;
+                *entry
+            } else {
+                sticky.get(run_key).copied().unwrap_or((false, false))
+            }
+        };
+        let mut specs = Vec::new();
+        if list_cancel_wait {
+            specs.push(crate::transport::runtime_tools::cancel_wait_tool_spec());
+        }
+        if list_hide_sub_agents {
+            specs.push(crate::transport::runtime_tools::hide_sub_agents_tool_spec());
+        }
+        specs
+    }
+
+    pub(crate) fn retain_sticky_conditional_tools(
+        &self,
+        running: &std::collections::BTreeSet<String>,
+    ) {
+        self.owned
+            .sticky_conditional_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|token, _| running.contains(token));
     }
 
     pub(crate) async fn dispatch_authenticated_runtime_tool_call(
