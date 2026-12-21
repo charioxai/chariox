@@ -54,6 +54,9 @@ function fakeEl(tag = 'div') {
       const list = listeners.get(type) ?? [];
       listeners.set(type, list.filter((f) => f !== fn));
     },
+    dispatchEvent: (ev) => {
+      for (const fn of listeners.get(ev.type) ?? []) fn(ev);
+    },
     setAttribute: (k, v) => attrs.set(k, String(v)),
     getAttribute: (k) => attrs.get(k) ?? null,
     append: (...nodes) => children.push(...nodes),
@@ -732,4 +735,267 @@ test('Row 1382 (Sol P2 #2): draft search applies query and attachment filters be
   const byAttachment = actions.mailSearch({ folder: 'drafts', hasAttachment: true, limit: 1 });
   assert.equal(byAttachment.messages.length, 1, 'older draft with attachment must be found despite newer nonmatch with limit=1');
   assert.equal(byAttachment.messages[0].draftId, olderMatch.draftId);
+});
+
+test('Row 1384: agent mail_draft / mail_open_compose / mail_send_preview open Compose visibly and close it on send or discard', async (t) => {
+  const db = makeTempDb(t);
+  const actions = new MailActions({
+    db,
+    sync: {},
+    outbox: {
+      async enqueueAndSend(row) {
+        return { outboxId: row.id || 'out-1', sent: true, status: 'sent' };
+      },
+      async dispatchOutboxRow(outboxId) {
+        return { outboxId, sent: true, status: 'sent' };
+      },
+    },
+    dns: null,
+    fetchFn: null,
+    log: null,
+  });
+  await actions.mailAccountRegister({
+    id: 'acc-1',
+    email: 'alice@example.com',
+    displayName: 'Alice',
+    vaultAccountLabel: 'alice-mail',
+    imap: { host: 'imap.example.com', port: 993, tls: true },
+    smtp: { host: 'smtp.example.com', port: 465, tls: true },
+  });
+
+  // 1. Agent calls mail_draft (openCompose defaults to true) -> emits open_compose + sets viewState().activeComposeDraft.
+  const drafted = actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['bob@example.com'],
+    subject: 'Lunch tomorrow',
+    textBody: 'Want to grab lunch at 1pm?',
+  });
+  assert.deepEqual(actions.viewState().activeComposeDraft, {
+    draftId: drafted.draftId,
+    draftVersion: drafted.draftVersion,
+  });
+  const changesAfterDraft = actions.viewChanges({ since: 0 });
+  assert.ok(
+    changesAfterDraft.changes.some(
+      (c) =>
+        c.delta.kind === 'open_compose' &&
+        c.delta.detail.draftId === drafted.draftId &&
+        c.delta.detail.draftVersion === drafted.draftVersion,
+    ),
+    'mail_draft must emit open_compose for the Mail UI to visibly open Compose',
+  );
+
+  // 2. UI autosave with openCompose: false must NOT emit open_compose or replace activeComposeDraft.
+  const revBeforeSilent = changesAfterDraft.latest;
+  const silentDraft = actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['carol@example.com'],
+    subject: 'User typing in composer',
+    textBody: 'Manual draft',
+    openCompose: false,
+  });
+  const silentChanges = actions.viewChanges({ since: revBeforeSilent });
+  assert.equal(
+    silentChanges.changes.some((c) => c.delta.kind === 'open_compose'),
+    false,
+    'UI autosave (openCompose: false) must not emit open_compose',
+  );
+  assert.equal(actions.viewState().activeComposeDraft.draftId, drafted.draftId);
+
+  // 3. mail_send_preview on a silent draft ensures it is visibly opened in Compose + returns plain rows with zero raw JSON fields.
+  const revBeforePreview = silentChanges.latest;
+  const preview = actions.mailSendPreview(silentDraft.sendSnapshot);
+  assert.deepEqual(
+    preview.rows.map((r) => r.label),
+    ['To', 'Subject', 'Text'],
+  );
+  const previewJson = JSON.stringify(preview);
+  for (const rawKey of ['identityId', 'messageDigest', 'hideUserAgent', 'hideTimezone']) {
+    assert.equal(previewJson.includes(rawKey), false, `preview must not leak raw field ${rawKey}`);
+  }
+  assert.deepEqual(actions.viewState().activeComposeDraft, {
+    draftId: silentDraft.draftId,
+    draftVersion: silentDraft.draftVersion,
+  });
+  assert.ok(
+    actions.viewChanges({ since: revBeforePreview }).changes.some(
+      (c) => c.delta.kind === 'open_compose' && c.delta.detail.draftId === silentDraft.draftId,
+    ),
+  );
+
+  // 4. mail_open_compose opens a saved draft explicitly and refuses an unknown draftId.
+  const opened = actions.mailOpenCompose({ draftId: drafted.draftId });
+  assert.deepEqual(opened, { ok: true, draftId: drafted.draftId, draftVersion: drafted.draftVersion });
+  assert.equal(actions.viewState().activeComposeDraft.draftId, drafted.draftId);
+  assert.throws(() => actions.mailOpenCompose({ draftId: 'draft-does-not-exist' }), /Draft not found/);
+
+  // 5. Completing mail_send clears activeComposeDraft and emits close_compose so Compose closes cleanly.
+  const revBeforeSend = actions.viewChanges({ since: 0 }).latest;
+  const sent = await actions.mailSend(drafted.sendSnapshot);
+  assert.equal(sent.sent, true);
+  assert.equal(actions.viewState().activeComposeDraft, null);
+  assert.ok(
+    actions.viewChanges({ since: revBeforeSend }).changes.some(
+      (c) => c.delta.kind === 'close_compose' && c.delta.detail.draftId === drafted.draftId,
+    ),
+    'mail_send must emit close_compose for the sent draft',
+  );
+
+  // 6. Discarding an active compose draft via mail_undo clears activeComposeDraft and emits close_compose.
+  actions.mailOpenCompose({ draftId: silentDraft.draftId });
+  const revBeforeUndo = actions.viewChanges({ since: 0 }).latest;
+  const undone = actions.mailUndo({ undoToken: `draft:${silentDraft.draftId}` });
+  assert.equal(undone.undone, true);
+  assert.equal(actions.viewState().activeComposeDraft, null);
+  assert.ok(
+    actions.viewChanges({ since: revBeforeUndo }).changes.some(
+      (c) => c.delta.kind === 'close_compose' && c.delta.detail.draftId === silentDraft.draftId,
+    ),
+    'discarding an active compose draft must emit close_compose',
+  );
+});
+
+test('Row 1384 (Sol r2 P2): same-draft incoming agent update saves local dirty edits as a separate copy without clobbering agent draftVersion', async (t) => {
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => fakeEl(tag),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  t.after(() => {
+    globalThis.document = prevDocument;
+  });
+
+  const db = makeTempDb(t);
+  const actions = new MailActions({
+    db,
+    sync: {},
+    outbox: {
+      async enqueueAndSend(row) {
+        return { outboxId: row.id || 'out-same-draft', sent: true, status: 'sent' };
+      },
+      async dispatchOutboxRow(outboxId) {
+        return { outboxId, sent: true, status: 'sent' };
+      },
+    },
+    dns: null,
+    fetchFn: null,
+    log: null,
+  });
+  await actions.mailAccountRegister({
+    id: 'acc-1',
+    email: 'alice@example.com',
+    displayName: 'Alice',
+    vaultAccountLabel: 'alice-mail',
+    imap: { host: 'imap.example.com', port: 993, tls: true },
+    smtp: { host: 'smtp.example.com', port: 465, tls: true },
+  });
+
+  // Agent creates draft D (v1) and Mail Compose opens it.
+  const v1 = actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['bob@example.com'],
+    subject: 'Lunch v1',
+    textBody: 'Initial draft body',
+  });
+
+  const modalEl = fakeEl('div');
+  modalEl.classList.add('hidden');
+  const subjectInputEl = fakeEl('input');
+  const plainTextareaEl = fakeEl('textarea');
+  const composer = createComposerController({
+    modalEl,
+    titleEl: fakeEl('h2'),
+    identityBtnEl: fakeEl('button'),
+    identityMenuEl: fakeEl('div'),
+    toWrapEl: fakeEl('div'),
+    toInputEl: fakeEl('input'),
+    ccWrapEl: fakeEl('div'),
+    ccInputEl: fakeEl('input'),
+    bccWrapEl: fakeEl('div'),
+    bccInputEl: fakeEl('input'),
+    subjectInputEl,
+    modeToggleBtnEl: fakeEl('button'),
+    formatBarEl: fakeEl('div'),
+    plainTextareaEl,
+    htmlEditorEl: fakeEl('div'),
+    dropzoneEl: fakeEl('div'),
+    fileInputEl: fakeEl('input'),
+    attachmentsEl: fakeEl('div'),
+    readReceiptEl: fakeEl('input'),
+    scheduleInputEl: fakeEl('input'),
+    autosaveStatusEl: fakeEl('span'),
+    correspondentDatalistEl: fakeEl('datalist'),
+    saveDraftBtnEl: fakeEl('button'),
+    discardBtnEl: fakeEl('button'),
+    sendBtnEl: fakeEl('button'),
+    closeBtnEl: fakeEl('button'),
+    outboxModalEl: fakeEl('div'),
+    outboxListEl: fakeEl('div'),
+    outboxFlushBtnEl: fakeEl('button'),
+    outboxCloseBtnEl: fakeEl('button'),
+    callBackend: async (tool, input) => {
+      if (tool === 'mail_draft_get') return actions.mailDraftGet(input);
+      if (tool === 'mail_draft') return actions.mailDraft(input);
+      throw new Error(`unexpected tool ${tool}`);
+    },
+    callbacks: { getPreferences: () => ({}) },
+  });
+
+  const uiState = {
+    accounts: [{ id: 'acc-1', email: 'alice@example.com', displayName: 'Alice' }],
+    identities: [{ id: 'ident-1', accountId: 'acc-1', email: 'alice@example.com', displayName: 'Alice', isDefault: true }],
+    correspondents: [],
+  };
+  composer.open(uiState, { restoreDraft: actions.mailDraftGet({ draftId: v1.draftId }), title: 'Compose' });
+
+  // Person makes dirty local edits to draft D inside Compose without saving.
+  subjectInputEl.value = 'User local edit to D';
+  subjectInputEl.dispatchEvent({ type: 'input' });
+  plainTextareaEl.value = 'Keep my local text safe';
+  plainTextareaEl.dispatchEvent({ type: 'input' });
+
+  // Meanwhile, the agent updates the SAME draft D to v2.
+  const v2 = actions.mailDraft({
+    draftId: v1.draftId,
+    accountId: 'acc-1',
+    to: ['bob@example.com'],
+    subject: 'Lunch v2 (agent update)',
+    textBody: 'Updated by agent at 1pm',
+  });
+  assert.equal(v2.draftId, v1.draftId);
+  assert.equal(v2.draftVersion, 2);
+
+  // Incoming openDraftById(D) path: fetch D v2, preserve local dirty edits as a separate copy
+  // because activeDraftId === D, then open D v2.
+  const hydratedV2 = actions.mailDraftGet({ draftId: v2.draftId });
+  const saveAsCopy = composer.getActiveDraftId() === v2.draftId;
+  assert.equal(saveAsCopy, true);
+  const preserved = await composer.requestClose({ saveAsCopy });
+  assert.equal(preserved, true);
+  composer.open(uiState, { restoreDraft: hydratedV2, title: 'Compose' });
+
+  // 1. Draft D in SQLite is still at v2 with the agent's exact content (never overwritten!).
+  const storedD = actions.mailDraftGet({ draftId: v2.draftId });
+  assert.equal(storedD.draftVersion, 2);
+  assert.equal(storedD.subject, 'Lunch v2 (agent update)');
+  assert.equal(storedD.textBody, 'Updated by agent at 1pm');
+
+  // 2. Compose displays D v2 cleanly.
+  assert.equal(composer.getActiveDraftId(), v2.draftId);
+  assert.equal(subjectInputEl.value, 'Lunch v2 (agent update)');
+  assert.equal(plainTextareaEl.value, 'Updated by agent at 1pm');
+
+  // 3. The person's dirty local edits were preserved in a separate draft row (never lost!).
+  const allDrafts = db.listDrafts('acc-1');
+  assert.equal(allDrafts.length, 2, 'must preserve local dirty edits as a second draft');
+  const localCopy = allDrafts.find((d) => d.id !== v2.draftId);
+  assert.ok(localCopy, 'expected separate local copy draft');
+  const hydratedCopy = actions.mailDraftGet({ draftId: localCopy.id });
+  assert.equal(hydratedCopy.subject, 'User local edit to D');
+  assert.equal(hydratedCopy.textBody, 'Keep my local text safe');
+
+  // 4. Agent sending v2's sendSnapshot succeeds with ZERO DRAFT_VERSION_MISMATCH!
+  const sent = await actions.mailSend(v2.sendSnapshot);
+  assert.equal(sent.sent, true);
 });

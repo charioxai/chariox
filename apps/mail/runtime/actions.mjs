@@ -45,6 +45,8 @@ export class MailActions {
     this.uiActions = uiActions ?? [];
     this.changeSeq = 0;
     this.changeLog = [];
+    // Active agent-prepared draft to show visibly in Mail's Compose modal until sent or discarded.
+    this.activeComposeDraft = null;
   }
 
   #clearMailNotifications(messageIds) {
@@ -110,6 +112,7 @@ export class MailActions {
         description: a.description,
         enabled: !disabled.has(a.name),
       })),
+      activeComposeDraft: this.activeComposeDraft ? { ...this.activeComposeDraft } : null,
     };
   }
 
@@ -128,6 +131,18 @@ export class MailActions {
   // ---- Backend confirmation previews (<= 12 plain text rows) ----
 
   mailSendPreview(input) {
+    if (typeof input?.draftId === 'string' && input.draftId.trim()) {
+      const existing = this.db.getDraft(input.draftId.trim());
+      if (existing) {
+        const same =
+          this.activeComposeDraft?.draftId === existing.id &&
+          this.activeComposeDraft?.draftVersion === existing.version;
+        if (!same) {
+          this.activeComposeDraft = { draftId: existing.id, draftVersion: existing.version };
+          this.recordChange('open_compose', { draftId: existing.id, draftVersion: existing.version });
+        }
+      }
+    }
     const rows = [
       { label: 'To', value: clip((input?.to ?? []).join(', ') || '(none)', 380) },
     ];
@@ -754,6 +769,10 @@ export class MailActions {
     });
 
     this.recordChange('draft_saved', { draftId: saved.id, draftVersion: saved.version });
+    if (input.openCompose !== false) {
+      this.activeComposeDraft = { draftId: saved.id, draftVersion: saved.version };
+      this.recordChange('open_compose', { draftId: saved.id, draftVersion: saved.version });
+    }
     return {
       draftId: saved.id,
       draftVersion: saved.version,
@@ -765,6 +784,24 @@ export class MailActions {
         messageDigest,
       },
     };
+  }
+
+  mailOpenCompose({ draftId } = {}) {
+    const id = typeof draftId === 'string' ? draftId.trim() : '';
+    if (!id) {
+      this.activeComposeDraft = null;
+      this.recordChange('open_compose', { draftId: null });
+      return { ok: true, draftId: null };
+    }
+    const draft = this.db.getDraft(id);
+    if (!draft) {
+      const err = new Error(`Draft not found: ${id}`);
+      err.code = 'DRAFT_NOT_FOUND';
+      throw err;
+    }
+    this.activeComposeDraft = { draftId: draft.id, draftVersion: draft.version };
+    this.recordChange('open_compose', { draftId: draft.id, draftVersion: draft.version });
+    return { ok: true, draftId: draft.id, draftVersion: draft.version };
   }
 
   mailDraftGet({ draftId } = {}) {
@@ -882,6 +919,10 @@ export class MailActions {
       if (input.draftId && input.draftVersion != null) {
         this.db.deleteDraftIfVersion(input.draftId, input.draftVersion);
       }
+      if (input.draftId && this.activeComposeDraft?.draftId === input.draftId) {
+        this.activeComposeDraft = null;
+        this.recordChange('close_compose', { draftId: input.draftId });
+      }
       this.outbox?.armScheduledTimer?.();
       this.recordChange('mail_scheduled', { outboxId, sendAfterMs, status: 'queued' });
       return {
@@ -896,6 +937,10 @@ export class MailActions {
     }
 
     const result = await this.outbox.dispatchOutboxRow(outboxId);
+    if (input.draftId && this.activeComposeDraft?.draftId === input.draftId) {
+      this.activeComposeDraft = null;
+      this.recordChange('close_compose', { draftId: input.draftId });
+    }
     this.recordChange('mail_sent', { outboxId, status: result.status });
     return result;
   }
@@ -1298,6 +1343,10 @@ export class MailActions {
       const deleted = this.db.deleteDraft(draftId);
       if (deleted) {
         this.#markActivityUndoneByToken(undoToken);
+        if (this.activeComposeDraft?.draftId === draftId) {
+          this.activeComposeDraft = null;
+          this.recordChange('close_compose', { draftId });
+        }
         this.recordChange('draft_deleted', { draftId });
         return { undone: true, kind: 'draft', draftId };
       }

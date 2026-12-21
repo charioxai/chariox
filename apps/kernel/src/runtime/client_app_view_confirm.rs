@@ -431,6 +431,37 @@ fn mail_send_plain_message(preview: Option<&[AppConfirmationPreviewRow]>) -> Str
     mail_send_card_copy("mail_send_message", &[])
 }
 
+/// Plain-words title, message, and Send/Cancel choices for Mail's `mail_send` confirmation card.
+/// Shared by both local Room/Desktop confirmations and remote-assistant confirmations so neither
+/// shows raw JSON fields or `Confirm mail_send` jargon.
+pub(crate) fn mail_send_card_parts(
+    frame: &AppConfirmationFrame,
+) -> Option<(String, String, Vec<RuntimeInteractionChoice>)> {
+    if !is_mail_send_confirmation(frame) {
+        return None;
+    }
+    let title = match mail_send_recipient(frame.preview.as_deref()) {
+        Some(recipient) => mail_send_card_copy("mail_send_title_to", &[("recipient", &recipient)]),
+        None => mail_send_card_copy("mail_send_title", &[]),
+    };
+    let message = mail_send_plain_message(frame.preview.as_deref());
+    let choices = vec![
+        RuntimeInteractionChoice::new(
+            CONFIRM_CHOICE_ID,
+            mail_send_card_copy("mail_send_send", &[]),
+            CONFIRM_CHOICE_ID,
+            Some(RuntimeInteractionChoiceStyle::Primary),
+        ),
+        RuntimeInteractionChoice::new(
+            CANCEL_CHOICE_ID,
+            mail_send_card_copy("mail_send_cancel", &[]),
+            CANCEL_CHOICE_ID,
+            Some(RuntimeInteractionChoiceStyle::Secondary),
+        ),
+    ];
+    Some((title, message, choices))
+}
+
 /// Build the kernel-owned `app-confirm-*` `RuntimeInteraction` card carrying `frame`.
 /// Shared by both `view_agent/confirmation.rs` and `build_desktop_confirmation_card` so there
 /// is a single canonical card construction path.
@@ -440,29 +471,8 @@ pub fn build_confirmation_interaction(
     frame: AppConfirmationFrame,
     timeout_sec: u64,
 ) -> RuntimeInteraction {
-    let (title, message, choices) = if is_mail_send_confirmation(&frame) {
-        let title = match mail_send_recipient(frame.preview.as_deref()) {
-            Some(recipient) => {
-                mail_send_card_copy("mail_send_title_to", &[("recipient", &recipient)])
-            }
-            None => mail_send_card_copy("mail_send_title", &[]),
-        };
-        let message = mail_send_plain_message(frame.preview.as_deref());
-        let choices = vec![
-            RuntimeInteractionChoice::new(
-                CONFIRM_CHOICE_ID,
-                mail_send_card_copy("mail_send_send", &[]),
-                CONFIRM_CHOICE_ID,
-                Some(RuntimeInteractionChoiceStyle::Primary),
-            ),
-            RuntimeInteractionChoice::new(
-                CANCEL_CHOICE_ID,
-                mail_send_card_copy("mail_send_cancel", &[]),
-                CANCEL_CHOICE_ID,
-                Some(RuntimeInteractionChoiceStyle::Secondary),
-            ),
-        ];
-        (title, message, choices)
+    let (title, message, choices) = if let Some(parts) = mail_send_card_parts(&frame) {
+        parts
     } else {
         let action_name = frame.action_name.clone();
         let app_name = frame.app_name.clone();

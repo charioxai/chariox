@@ -333,35 +333,42 @@ pub(super) fn person_card(
             }
             let id = format!("app-confirm-{:032x}", rand::random::<u128>());
             let shown = format_confirmation_input(input, None, None);
-            let mut body = names.to_vec();
-            body.extend([
-                ("publisher", frame.publisher_name.as_str()),
-                ("input", shown.as_str()),
-            ]);
-            let (title, message) = (
-                copy("remote_assistant_title", &names),
-                copy("remote_assistant_body", &body),
-            );
-            frame.input = shown;
+            frame.input = shown.clone();
+            let (title, message, choices) = if let Some(parts) =
+                crate::runtime::client_app_view_confirm::mail_send_card_parts(&frame)
+            {
+                parts
+            } else {
+                let mut body = names.to_vec();
+                body.extend([
+                    ("publisher", frame.publisher_name.as_str()),
+                    ("input", shown.as_str()),
+                ]);
+                (
+                    copy("remote_assistant_title", &names),
+                    copy("remote_assistant_body", &body),
+                    vec![
+                        choice(
+                            CONFIRM_CHOICE_ID,
+                            "confirm",
+                            CONFIRM_CHOICE_ID,
+                            RuntimeInteractionChoiceStyle::Primary,
+                        ),
+                        choice(
+                            CANCEL_CHOICE_ID,
+                            "cancel",
+                            CANCEL_CHOICE_ID,
+                            RuntimeInteractionChoiceStyle::Danger,
+                        ),
+                    ],
+                )
+            };
             RuntimeInteraction::for_kernel_operation(
                 &id,
                 format!("{REMOTE_ASSISTANT_OPERATION}{id}"),
                 title,
                 message,
-                vec![
-                    choice(
-                        CONFIRM_CHOICE_ID,
-                        "confirm",
-                        CONFIRM_CHOICE_ID,
-                        RuntimeInteractionChoiceStyle::Primary,
-                    ),
-                    choice(
-                        CANCEL_CHOICE_ID,
-                        "cancel",
-                        CANCEL_CHOICE_ID,
-                        RuntimeInteractionChoiceStyle::Danger,
-                    ),
-                ],
+                choices,
             )
             .into_choice()
             .with_app_confirmation(frame)

@@ -108,7 +108,7 @@
     },
     {
       "name": "mail_draft",
-      "description": "Create or update a draft and return its canonical sendSnapshot and messageDigest",
+      "description": "Create or update a draft, open it visibly in Mail Compose (To/Subject/Body filled in) unless openCompose is false, and return its canonical sendSnapshot and messageDigest",
       "effect": "write",
       "inputSchema": {
         "type": "object",
@@ -118,6 +118,7 @@
           "draftId": { "type": "string", "maxLength": 128 },
           "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
           "identityId": { "type": "string", "maxLength": 64 },
+          "openCompose": { "type": "boolean" },
           "replyTo": { "type": "string", "maxLength": 256 },
           "to": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
           "cc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
@@ -148,6 +149,18 @@
               }
             }
           }
+        }
+      }
+    },
+    {
+      "name": "mail_open_compose",
+      "description": "Open Mail's Compose view visibly (empty, or hydrated with a saved draftId so the person sees To, Subject, and Body before confirming send)",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "draftId": { "type": "string", "minLength": 1, "maxLength": 128 }
         }
       }
     },

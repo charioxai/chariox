@@ -555,7 +555,7 @@ export function createComposerController({
     }
   }
 
-  function buildDraftInput(preferences = {}) {
+  function buildDraftInput(preferences = {}, { omitDraftId = false } = {}) {
     const ident = selectedIdentity;
     if (!ident) throw new Error('Add an account before composing.');
     const textBody = isHtmlMode
@@ -564,9 +564,10 @@ export function createComposerController({
     const htmlBody = isHtmlMode ? (htmlEditorEl?.innerHTML || '') : undefined;
 
     const payload = {
-      ...(activeDraftId ? { draftId: activeDraftId } : {}),
+      ...(!omitDraftId && activeDraftId ? { draftId: activeDraftId } : {}),
       accountId: ident.accountId,
       identityId: ident.id,
+      openCompose: false,
       ...(ident.replyTo ? { replyTo: ident.replyTo } : {}),
       to: toField.getValues(),
       cc: ccField.getValues(),
@@ -601,10 +602,10 @@ export function createComposerController({
     return payload;
   }
 
-  async function saveDraft({ silent = false } = {}) {
+  async function saveDraft({ silent = false, asCopy = false } = {}) {
     try {
       const prefs = callbacks.getPreferences?.() ?? {};
-      const input = buildDraftInput(prefs);
+      const input = buildDraftInput(prefs, { omitDraftId: asCopy });
       if (!silent && autosaveStatusEl) autosaveStatusEl.textContent = 'Saving draft…';
       const res = await callBackend('mail_draft', input);
       activeDraftId = res.draftId;
@@ -661,7 +662,7 @@ export function createComposerController({
     );
   }
 
-  function open(state, { mode = 'new', message = null, restoreDraft = null } = {}) {
+  function open(state, { mode = 'new', message = null, restoreDraft = null, title = null } = {}) {
     populateIdentities(state);
     isOpen = true;
     dirty = false;
@@ -692,7 +693,7 @@ export function createComposerController({
           selectIdentity(identityMenuEl.children[matchedIndex]);
         }
       }
-      if (titleEl) titleEl.textContent = 'Restored Draft';
+      if (titleEl) titleEl.textContent = title || 'Draft';
       toField.setValues(restoreDraft.to ?? []);
       ccField.setValues(restoreDraft.cc ?? []);
       bccField.setValues(restoreDraft.bcc ?? []);
@@ -804,11 +805,11 @@ export function createComposerController({
     );
   }
 
-  async function requestClose() {
+  async function requestClose({ saveAsCopy = false } = {}) {
     if (!isOpen) return true;
     if (dirty && hasUnsavedContent()) {
       try {
-        await saveDraft({ silent: false });
+        await saveDraft({ silent: false, asCopy: saveAsCopy });
       } catch (err) {
         if (autosaveStatusEl) {
           autosaveStatusEl.textContent = `Could not save draft (${err?.message || 'error'}). Keep editing or Discard.`;
@@ -991,6 +992,13 @@ export function createComposerController({
   return {
     open,
     close,
+    closeIfDraft(draftId) {
+      if (!isOpen) return false;
+      if (draftId && activeDraftId !== draftId) return false;
+      close();
+      return true;
+    },
+    getActiveDraftId: () => activeDraftId,
     requestClose,
     discardDraft,
     saveDraft,
