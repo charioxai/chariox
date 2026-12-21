@@ -386,8 +386,9 @@ export function syncNativeScrollbarGutter(doc: Document, sheetsChanged = true, f
 // when it starts or stops matching the root or the body, so after element changes the viewer asks matches() for each of them
 // (no style recalc), and reads the gutter again only when an answer flipped. joinmarble.ai's own sheet has
 // html:has(.hero-motion-section){scrollbar-color:...}: its scroll animations stay free of gutter reads. Rules that set a
-// scrollbar property, display (the body's skin is ignored without a box), a custom property, or a scrollbar skin count; other
-// :has() rules (`.card:has(img)`) do not. A selector matches() cannot answer makes every element change read the gutter again.
+// scrollbar property, display (the body's skin is ignored without a box), a custom property, a scrollbar skin, or a canvas
+// gutter background input (background, background-color, color-scheme, direction) count; other :has() rules (`.card:has(img)`)
+// do not. A selector matches() cannot answer makes every element change read the gutter again.
 // A sheet the viewer cannot read (cssRules throws) gives no rules. A nested rule counts with the selector it applies with
 // (`html:has(.compact){ & {scrollbar-width:thin} }`, or a declaration inside a nested @media).
 export class RelationalGutter {
@@ -522,7 +523,19 @@ function gutterRule(selector: string, style: CSSStyleDeclaration): boolean {
   if (selector.includes('-webkit-scrollbar')) return true
   // The `all` shorthand resets scrollbar-width, scrollbar-color and display too.
   if (style.getPropertyValue('all')) return true
-  for (let i = 0; i < style.length; i++) { const name = stylePropertyName(style, i); if (name && (name.startsWith('scrollbar-') || name === 'display' || name === 'all' || name.startsWith('--'))) return true }
+  for (let i = 0; i < style.length; i++) {
+    const name = stylePropertyName(style, i)
+    if (name && (
+      name.startsWith('scrollbar-')
+      || name === 'display'
+      || name === 'all'
+      || name.startsWith('--')
+      || name === 'background'
+      || name === 'background-color'
+      || name === 'color-scheme'
+      || name === 'direction'
+    )) return true
+  }
   return false
 }
 
