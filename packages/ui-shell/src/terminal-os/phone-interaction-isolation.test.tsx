@@ -891,3 +891,75 @@ test("1365 Wave 19: phonePromptStyles hides .phone-model-summary while typing wi
   assert.match(phonePromptStyles, /\.prompt-bar\[data-phone-typing="true"\]\s+\.phone-model-summary\s*\{[^}]*visibility\s*:\s*hidden/)
   assert.match(phonePromptStyles, /\.prompt-bar\[data-phone-typing="true"\]\s+\.phone-model-summary\s*\{[^}]*pointer-events\s*:\s*none/)
 })
+
+test("1365 Wave 20 / Row 1362: hidden WindowView passes focused=false and tabActive=false to renderTab so hidden Apps pause", async () => {
+  const seen: Array<{ focused: boolean; tabActive: boolean | undefined }> = []
+  const tab = { id: "tab-app", kind: "app-view", kernel: "k1", installationId: "inst-mail", title: "Mail" }
+  const frame = { id: "win-app", kind: "app-view", kernel: "k1", installationId: "inst-mail", title: "Mail", tabs: [tab], activeTabId: "tab-app", minimized: true } as unknown as Parameters<typeof WindowView>[0]["frame"]
+  const placed = { id: "win-app", rect: { x: 0, y: 0, w: 1, h: 1 }, z: 1 }
+  const noopActions = {
+    popOutWindow: () => {},
+    setFloatRect: () => {},
+    focusWindow: () => {},
+    selectTab: () => {},
+    closeTab: () => {},
+    closeWindow: () => {},
+    maximizeWindow: () => {},
+    minimizeWindow: () => {},
+    arrangeTabs: () => {},
+  }
+  const tabDrag = { view: null, begin: () => {}, consumeClick: () => false }
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => {
+      root.render(
+        <WindowView
+          phone={true}
+          hidden={true}
+          frame={frame}
+          placed={placed}
+          deskActive={true}
+          focused={true}
+          actions={noopActions}
+          tabLabel={t => String(t.title ?? t.id)}
+          tabStatus={() => null}
+          beginSwap={() => {}}
+          tabDrag={tabDrag}
+          renderTab={(_tab, _windowId, focused, tabActive) => {
+            seen.push({ focused, tabActive })
+            return <div data-test-app-body />
+          }}
+        />,
+      )
+    })
+    assert.deepEqual(seen.at(-1), { focused: false, tabActive: false }, "hidden WindowView must pass focused=false and tabActive=false")
+
+    await act(async () => {
+      root.render(
+        <WindowView
+          phone={true}
+          hidden={false}
+          frame={{ ...frame, minimized: false }}
+          placed={placed}
+          deskActive={true}
+          focused={true}
+          actions={noopActions}
+          tabLabel={t => String(t.title ?? t.id)}
+          tabStatus={() => null}
+          beginSwap={() => {}}
+          tabDrag={tabDrag}
+          renderTab={(_tab, _windowId, focused, tabActive) => {
+            seen.push({ focused, tabActive })
+            return <div data-test-app-body />
+          }}
+        />,
+      )
+    })
+    assert.deepEqual(seen.at(-1), { focused: true, tabActive: true }, "revealed WindowView restores focused=true and tabActive=true")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})

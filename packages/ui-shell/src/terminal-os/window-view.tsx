@@ -184,7 +184,7 @@ export function WindowView({ phone, hidden, putAway = false, activeMachineId = n
                 <div key={side} className="tab-subwindow-column" hidden={colHidden} inert={colHidden} style={{ "--rows": Math.max(1, shownCount), ...(colHidden ? { display: "none" } : {}) } as CSSProperties}>
                   {placed.map(tab => {
                     const tabHidden = !putAway && isTabPutAway(tab, activeMachineId)
-                    return <section key={tab.id} className="tab-subwindow" data-tab-subwindow={tabHidden ? undefined : tab.id} data-put-away-tab={tabHidden ? tab.id : undefined} aria-label={String(tab.title ?? tab.id)} hidden={tabHidden} inert={tabHidden} style={tabHidden ? { display: "none" } : undefined} onPointerDownCapture={() => selectSubwindow(tab)} onFocusCapture={() => selectSubwindow(tab)}><div className="tab-subwindow-body">{renderTab(tab, frame.id, !tabHidden && focused && tab.id === active.id, !tabHidden)}</div></section>
+                    return <section key={tab.id} className="tab-subwindow" data-tab-subwindow={tabHidden ? undefined : tab.id} data-put-away-tab={tabHidden ? tab.id : undefined} aria-label={String(tab.title ?? tab.id)} hidden={tabHidden} inert={tabHidden} style={tabHidden ? { display: "none" } : undefined} onPointerDownCapture={() => selectSubwindow(tab)} onFocusCapture={() => selectSubwindow(tab)}><div className="tab-subwindow-body">{renderTab(tab, frame.id, !hidden && !tabHidden && focused && tab.id === active.id, !hidden && !tabHidden)}</div></section>
                   })}
                 </div>
               )
@@ -198,7 +198,7 @@ export function WindowView({ phone, hidden, putAway = false, activeMachineId = n
         const isActive = tab.id === active.id
         const tabPutAway = !putAway && isTabPutAway(tab, activeMachineId)
         const preserveTabLayout = tab.kind === "app-view"
-        return <div key={tab.id} className="window-body" data-tab-panel={tabPutAway ? undefined : tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} role={tabPutAway ? undefined : "region"} aria-label={String(tab.title ?? tab.id)} hidden={!isActive} inert={!isActive} data-put-away-tab={tabPutAway ? tab.id : undefined} style={!isActive && !preserveTabLayout ? { display: "none" } : undefined}>{renderTab(tab, frame.id, !tabPutAway && focused && isActive, isActive && !tabPutAway)}</div>
+        return <div key={tab.id} className="window-body" data-tab-panel={tabPutAway ? undefined : tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} role={tabPutAway ? undefined : "region"} aria-label={String(tab.title ?? tab.id)} hidden={!isActive} inert={!isActive} data-put-away-tab={tabPutAway ? tab.id : undefined} style={!isActive && !preserveTabLayout ? { display: "none" } : undefined}>{renderTab(tab, frame.id, !hidden && !tabPutAway && focused && isActive, !hidden && isActive && !tabPutAway)}</div>
       })}
       {frame.float && !frame.maximized && !phone && !actions.returnWindow ? ["n", "e", "s", "w", "ne", "se", "sw", "nw"].map(edge => <span key={edge} className={`window-resize-handle resize-${edge}`} data-window-resize={edge} aria-hidden="true" onPointerDown={event => beginFloat(event, edge)} />) : null}
     </section>
