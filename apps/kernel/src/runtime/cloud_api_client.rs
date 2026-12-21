@@ -81,6 +81,8 @@ pub(crate) struct CloudPairingTokenResponse {
 pub(crate) struct CloudRuntimeTokenResponse {
     pub(crate) token: String,
     pub(crate) expires_at: String,
+    #[serde(default)]
+    pub(crate) store_url: Option<String>,
 }
 
 pub(crate) const MANAGED_SLICE_RELAY_RUNTIME_ACTIONS: [&str; 5] = [

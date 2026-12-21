@@ -703,10 +703,89 @@ fn cached_key_is_trusted(entry: &CachedCatalog, trusted: &[TrustedPublisher]) ->
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreUrlSource {
+    /// Explicit owner override (`CHARIOX_STORE_URL` or `[store] url`).
+    Configured,
+    /// Advertised by the linked Cloud (e.g. via `/relay/token`).
+    CloudAdvertised,
+    /// Default Store path on the linked Cloud origin (`{cloud.api_url}/store`).
+    CloudDerived,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedStoreUrl {
+    url: String,
+    source: StoreUrlSource,
+}
+
+/// Resolves the Store base URL for this kernel:
+/// 1. Explicit owner override (`CHARIOX_STORE_URL` env var or `[store] url` in `config.toml`) wins.
+/// 2. Otherwise, when this kernel is actively linked to a Cloud (not unlinked, not pending removal,
+///    and not overridden by a private relay), use the Cloud-advertised `cloud_store_url` when set,
+///    or fall back to `{cloud.api_url}/store`.
+/// 3. Otherwise, no Store is configured.
+fn resolve_store_url(config: &DaemonConfig) -> Result<Option<ResolvedStoreUrl>, DaemonError> {
+    if let Some(url) = config.user_config.store.configured_url()? {
+        return Ok(Some(ResolvedStoreUrl {
+            url,
+            source: StoreUrlSource::Configured,
+        }));
+    }
+    let Some(profile) = crate::runtime::cloud_relay_control::active_cloud_profile(config)
+        .filter(|profile| !profile.kernel_unlinked && !profile.kernel_removal_pending)
+    else {
+        return Ok(None);
+    };
+    if let Some(raw) = config
+        .cloud_store_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if let Ok(url) = crate::config::store::parse_cloud_store_url(raw) {
+            return Ok(Some(ResolvedStoreUrl {
+                url,
+                source: StoreUrlSource::CloudAdvertised,
+            }));
+        }
+    }
+    let api_url = profile.api_url.trim().trim_end_matches('/');
+    if api_url.is_empty() {
+        return Ok(None);
+    }
+    let candidate = format!("{api_url}/store");
+    let url = crate::config::store::parse_cloud_store_url(&candidate)?;
+    Ok(Some(ResolvedStoreUrl {
+        url,
+        source: StoreUrlSource::CloudDerived,
+    }))
+}
+
+enum CatalogFetchResult {
+    Verified((String, SignedCatalogV1, TrustedPublisher)),
+    NotConfigured,
+}
+
+#[cfg(test)]
 async fn fetch_verified_catalog(
     store_url: &str,
     store_config: &UserStoreConfig,
 ) -> Result<(String, SignedCatalogV1, TrustedPublisher), DaemonError> {
+    match fetch_verified_catalog_with_policy(store_url, store_config, false).await? {
+        CatalogFetchResult::Verified(verified) => Ok(verified),
+        CatalogFetchResult::NotConfigured => Err(store_error(
+            "store_unavailable",
+            "Store catalog returned HTTP 404",
+        )),
+    }
+}
+
+async fn fetch_verified_catalog_with_policy(
+    store_url: &str,
+    store_config: &UserStoreConfig,
+    allow_not_configured_on_404: bool,
+) -> Result<CatalogFetchResult, DaemonError> {
     let store_url = store_url.to_owned();
     let trusted = trusted_store_publishers(store_config);
     let now_ms = crate::session::unix_epoch_ms();
@@ -721,7 +800,11 @@ async fn fetch_verified_catalog(
             && entry.catalog.expires_at_ms > now_ms
             && cached_key_is_trusted(entry, &trusted)
         {
-            return Ok((store_url, entry.catalog.clone(), entry.verified_key.clone()));
+            return Ok(CatalogFetchResult::Verified((
+                store_url,
+                entry.catalog.clone(),
+                entry.verified_key.clone(),
+            )));
         }
     }
 
@@ -733,6 +816,7 @@ async fn fetch_verified_catalog(
         .and_then(|e| e.etag.clone());
     enum FetchOutcome {
         NotModified,
+        NotFound,
         Fresh {
             etag: Option<String>,
             catalog_bytes: Vec<u8>,
@@ -749,6 +833,9 @@ async fn fetch_verified_catalog(
         let cat_res = match req.call() {
             Ok(res) => res,
             Err(ureq::Error::Status(304, _)) => return Ok(FetchOutcome::NotModified),
+            Err(ureq::Error::Status(404, _)) if allow_not_configured_on_404 => {
+                return Ok(FetchOutcome::NotFound);
+            }
             Err(ureq::Error::Status(code, _)) => {
                 return Err(store_error(
                     "store_unavailable",
@@ -807,7 +894,11 @@ async fn fetch_verified_catalog(
                     *catalog_cache()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry.clone());
-                    return Ok((store_url, entry.catalog, entry.verified_key));
+                    return Ok(CatalogFetchResult::Verified((
+                        store_url,
+                        entry.catalog,
+                        entry.verified_key,
+                    )));
                 }
             }
             *catalog_cache()
@@ -817,6 +908,15 @@ async fn fetch_verified_catalog(
                 "store_catalog_expired",
                 "Store returned 304 Not Modified without a valid trusted cached catalog",
             ))
+        }
+        FetchOutcome::NotFound => {
+            let mut slot = catalog_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.as_ref().is_some_and(|e| e.store_url == store_url) {
+                *slot = None;
+            }
+            Ok(CatalogFetchResult::NotConfigured)
         }
         FetchOutcome::Fresh {
             etag,
@@ -847,7 +947,11 @@ async fn fetch_verified_catalog(
                 catalog: catalog.clone(),
                 verified_key: verified_key.clone(),
             });
-            Ok((store_url, catalog, verified_key))
+            Ok(CatalogFetchResult::Verified((
+                store_url,
+                catalog,
+                verified_key,
+            )))
         }
     }
 }
@@ -1053,15 +1157,29 @@ pub(crate) async fn execute(
         )
     })?;
     let store_config = &config.user_config.store;
-    let Some(configured_url) = store_config.configured_url()? else {
+    let Some(resolved) = resolve_store_url(config)? else {
         return Ok(LocalDaemonResponse::Store {
             result: StoreResponse::NotConfigured {
                 message: STORE_NOT_CONFIGURED_MESSAGE.into(),
             },
         });
     };
-    let (store_url, catalog, verified_key) =
-        fetch_verified_catalog(&configured_url, store_config).await?;
+    let (store_url, catalog, verified_key) = match fetch_verified_catalog_with_policy(
+        &resolved.url,
+        store_config,
+        resolved.source == StoreUrlSource::CloudDerived,
+    )
+    .await?
+    {
+        CatalogFetchResult::Verified(verified) => verified,
+        CatalogFetchResult::NotConfigured => {
+            return Ok(LocalDaemonResponse::Store {
+                result: StoreResponse::NotConfigured {
+                    message: STORE_NOT_CONFIGURED_MESSAGE.into(),
+                },
+            });
+        }
+    };
     let installed = load_installed_map(runtime, &owner).await?;
 
     match request {
@@ -2451,6 +2569,555 @@ mod tests {
                 Some(val) => unsafe { std::env::set_var(key, val) },
                 None => unsafe { std::env::remove_var(key) },
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn row_1471_cloud_linked_kernel_uses_cloud_store_without_hand_configured_store_url() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let _guard = crate::env_lock::lock();
+        let previous = std::env::var_os("CHARIOX_STORE_URL");
+        // SAFETY: serialized by crate::env_lock::lock() across tests.
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[23u8; 32]);
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let now_ms = crate::session::unix_epoch_ms();
+        let payload = serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms,
+            "expires_at_ms": now_ms + 3_600_000,
+            "publisher": { "id": "com.chariox.test", "name": "Chariox Test", "key_id": "cloud-key-1" },
+            "apps": [{
+                "app_id": "com.chariox.todo",
+                "display_name": "Todo",
+                "summary": "Tasks",
+                "description": "Task manager",
+                "category": "Productivity",
+                "version": "2.0.0",
+                "publisher": { "id": "com.chariox.test", "name": "Chariox Test", "key_id": "cloud-key-1" },
+                "min_kernel_protocol": 1,
+                "required_features": [],
+                "runtime_engine": "node",
+                "package_url": "/v1/packages/com.chariox.todo/2.0.0/0000000000000000000000000000000000000000000000000000000000000000.chariox-app",
+                "package_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "package_bytes": 1024
+            }]
+        });
+        let catalog_bytes = serde_json::to_vec(&payload).unwrap();
+        let sig_text = base64::engine::general_purpose::STANDARD
+            .encode(signing.sign(&catalog_bytes).to_bytes());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener
+            .set_nonblocking(false)
+            .expect("blocking listener for test");
+        let serve_catalog = catalog_bytes.clone();
+        let serve_sig = sig_text.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    break;
+                }
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                if request_line.starts_with("GET /store/v1/catalog.json ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        serve_catalog.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&serve_catalog);
+                } else if request_line.starts_with("GET /store/v1/catalog.sig ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        serve_sig.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(serve_sig.as_bytes());
+                    break;
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig {
+            url: None,
+            publisher_id: Some("com.chariox.test".into()),
+            key_id: Some("cloud-key-1".into()),
+            public_key_base64: Some(pub_b64),
+        };
+        config.relay_url = Some("wss://relay.example.test".into());
+        config.relay_token = Some("synthetic-cloud-relay-token".into());
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: format!("http://{addr}"),
+            email: "alice@example.test".into(),
+            account_id: "acct-1".into(),
+            user_id: "alice".into(),
+            account_slug: "alice".into(),
+            realm_id: "realm-1".into(),
+            relay_url: "wss://relay.example.test".into(),
+            issuer_id: "issuer-1".into(),
+            ..crate::config::PersistedCloudRelayProfile::default()
+        });
+
+        let app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
+        let cfg_store = app.config_projection_store();
+        let sessions = app.session_state_store();
+        let agents = app.agents().clone();
+        let attachments = app.attachments().clone();
+        let providers = app.providers().clone();
+        let tracking = app.provider_process_tracking_store();
+        let slices = app.slices();
+        let projection = app.session_state_projection_store();
+        let runs = app.provider_run_projection_store();
+        let history = app.operational_history_store();
+        let durable = app.durable_state_store();
+        let prompts = app.prompt_state_owner();
+        let turns = app.active_turn_store();
+        let activity = app.prompt_activity_store();
+        let claims = app.prompt_workspace_claim_store();
+        let outputs = app.structured_output_record_store();
+        let terminal = app.terminal_stream_store();
+        let workflow = app.workflow_design_event_store();
+        let meta = app.metaagent_event_store();
+        let workspace = app.workspace_coordinator();
+        let runtime = KernelRuntimeState::new_with_owned_state(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            cfg_store,
+            sessions,
+            agents,
+            attachments,
+            providers,
+            tracking,
+            slices,
+            projection,
+            runs,
+            history,
+            durable,
+            prompts,
+            turns,
+            activity,
+            claims,
+            outputs,
+            terminal,
+            workflow,
+            meta,
+            workspace,
+        );
+        let req = LocalDaemonRequest::Store(StoreRequest::List {
+            query: None,
+            category: None,
+        });
+        let mut cmd = KernelCommand::from_local_request("store-cloud-linked", None, None, &req);
+        cmd.caller.user_id = Some("alice".into());
+
+        let result = execute(
+            &config,
+            &runtime,
+            &cmd,
+            match &req {
+                LocalDaemonRequest::Store(inner) => inner,
+                _ => unreachable!(),
+            },
+        )
+        .await;
+
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        match previous {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
+        }
+
+        match result.expect("Cloud-linked kernel must list apps from its linked Cloud Store") {
+            LocalDaemonResponse::Store {
+                result:
+                    StoreResponse::Listed {
+                        store_url, apps, ..
+                    },
+            } => {
+                assert_eq!(store_url, format!("http://{addr}/store"));
+                assert_eq!(apps.len(), 1);
+                assert_eq!(apps[0].app_id, "com.chariox.todo");
+            }
+            other => {
+                panic!("expected StoreResponse::Listed from linked Cloud Store, got {other:?}")
+            }
+        }
+        let _ = server.join();
+    }
+
+    fn build_store_test_runtime(config: &DaemonConfig) -> KernelRuntimeState {
+        let app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
+        let cfg_store = app.config_projection_store();
+        let sessions = app.session_state_store();
+        let agents = app.agents().clone();
+        let attachments = app.attachments().clone();
+        let providers = app.providers().clone();
+        let tracking = app.provider_process_tracking_store();
+        let slices = app.slices();
+        let projection = app.session_state_projection_store();
+        let runs = app.provider_run_projection_store();
+        let history = app.operational_history_store();
+        let durable = app.durable_state_store();
+        let prompts = app.prompt_state_owner();
+        let turns = app.active_turn_store();
+        let activity = app.prompt_activity_store();
+        let claims = app.prompt_workspace_claim_store();
+        let outputs = app.structured_output_record_store();
+        let terminal = app.terminal_stream_store();
+        let workflow = app.workflow_design_event_store();
+        let meta = app.metaagent_event_store();
+        let workspace = app.workspace_coordinator();
+        KernelRuntimeState::new_with_owned_state(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            cfg_store,
+            sessions,
+            agents,
+            attachments,
+            providers,
+            tracking,
+            slices,
+            projection,
+            runs,
+            history,
+            durable,
+            prompts,
+            turns,
+            activity,
+            claims,
+            outputs,
+            terminal,
+            workflow,
+            meta,
+            workspace,
+        )
+    }
+
+    fn spawn_signed_store_server(
+        path_prefix: &'static str,
+        app_id: &str,
+        signing: &SigningKey,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let now_ms = crate::session::unix_epoch_ms();
+        let payload = serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms,
+            "expires_at_ms": now_ms + 3_600_000,
+            "publisher": { "id": "com.chariox.test", "name": "Chariox Test", "key_id": "cloud-key-1" },
+            "apps": [{
+                "app_id": app_id,
+                "display_name": app_id,
+                "summary": "Test app",
+                "description": "Test app",
+                "category": "Productivity",
+                "version": "1.0.0",
+                "publisher": { "id": "com.chariox.test", "name": "Chariox Test", "key_id": "cloud-key-1" },
+                "min_kernel_protocol": 1,
+                "required_features": [],
+                "runtime_engine": "node",
+                "package_url": format!("/v1/packages/{app_id}/1.0.0/0000000000000000000000000000000000000000000000000000000000000000.chariox-app"),
+                "package_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "package_bytes": 1024
+            }]
+        });
+        let catalog_bytes = serde_json::to_vec(&payload).unwrap();
+        let sig_text = base64::engine::general_purpose::STANDARD
+            .encode(signing.sign(&catalog_bytes).to_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let cat_prefix = format!("GET {path_prefix}/v1/catalog.json ");
+            let sig_prefix = format!("GET {path_prefix}/v1/catalog.sig ");
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    break;
+                }
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                if request_line.starts_with(&cat_prefix) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        catalog_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&catalog_bytes);
+                } else if request_line.starts_with(&sig_prefix) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sig_text.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(sig_text.as_bytes());
+                    break;
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn row_1471_explicit_store_url_overrides_linked_cloud_and_advertised_store_url() {
+        let _guard = crate::env_lock::lock();
+        let previous = std::env::var_os("CHARIOX_STORE_URL");
+        // SAFETY: serialized by crate::env_lock::lock() across tests.
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[29u8; 32]);
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let (advertised_url, advertised_srv) =
+            spawn_signed_store_server("", "com.chariox.advertised", &signing);
+        let (override_url, override_srv) =
+            spawn_signed_store_server("", "com.chariox.override", &signing);
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig {
+            url: None,
+            publisher_id: Some("com.chariox.test".into()),
+            key_id: Some("cloud-key-1".into()),
+            public_key_base64: Some(pub_b64),
+        };
+        config.relay_url = Some("wss://relay.example.test".into());
+        config.relay_token = Some("synthetic-cloud-relay-token".into());
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: "https://unused-cloud.example.invalid".into(),
+            email: "alice@example.test".into(),
+            account_id: "acct-1".into(),
+            user_id: "alice".into(),
+            account_slug: "alice".into(),
+            realm_id: "realm-1".into(),
+            relay_url: "wss://relay.example.test".into(),
+            issuer_id: "issuer-1".into(),
+            ..crate::config::PersistedCloudRelayProfile::default()
+        });
+        config.cloud_store_url = Some(advertised_url.clone());
+
+        let runtime = build_store_test_runtime(&config);
+        let req = LocalDaemonRequest::Store(StoreRequest::List {
+            query: None,
+            category: None,
+        });
+        let mut cmd = KernelCommand::from_local_request("store-advertised", None, None, &req);
+        cmd.caller.user_id = Some("alice".into());
+        let inner = match &req {
+            LocalDaemonRequest::Store(inner) => inner,
+            _ => unreachable!(),
+        };
+
+        // 1. Cloud-advertised Store URL wins over `{api_url}/store` derivation.
+        match execute(&config, &runtime, &cmd, inner).await.unwrap() {
+            LocalDaemonResponse::Store {
+                result:
+                    StoreResponse::Listed {
+                        store_url, apps, ..
+                    },
+            } => {
+                assert_eq!(store_url, advertised_url);
+                assert_eq!(apps[0].app_id, "com.chariox.advertised");
+            }
+            other => panic!("expected Listed from advertised Store URL, got {other:?}"),
+        }
+
+        // 2. Explicit `[store] url` overrides both Cloud-advertised and Cloud-derived URLs.
+        config.user_config.store.url = Some(override_url.clone());
+        match execute(&config, &runtime, &cmd, inner).await.unwrap() {
+            LocalDaemonResponse::Store {
+                result:
+                    StoreResponse::Listed {
+                        store_url, apps, ..
+                    },
+            } => {
+                assert_eq!(store_url, override_url);
+                assert_eq!(apps[0].app_id, "com.chariox.override");
+            }
+            other => panic!("expected Listed from explicit [store] url override, got {other:?}"),
+        }
+
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        match previous {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
+        }
+        let _ = advertised_srv.join();
+        let _ = override_srv.join();
+    }
+
+    #[tokio::test]
+    async fn row_1471_cloud_derived_404_returns_not_configured_while_explicit_404_errors() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let _guard = crate::env_lock::lock();
+        let previous = std::env::var_os("CHARIOX_STORE_URL");
+        // SAFETY: serialized by crate::env_lock::lock() across tests.
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok() {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        config.relay_url = Some("wss://relay.example.test".into());
+        config.relay_token = Some("synthetic-cloud-relay-token".into());
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: format!("http://{addr}"),
+            email: "alice@example.test".into(),
+            account_id: "acct-1".into(),
+            user_id: "alice".into(),
+            account_slug: "alice".into(),
+            realm_id: "realm-1".into(),
+            relay_url: "wss://relay.example.test".into(),
+            issuer_id: "issuer-1".into(),
+            ..crate::config::PersistedCloudRelayProfile::default()
+        });
+        let runtime = build_store_test_runtime(&config);
+        let req = LocalDaemonRequest::Store(StoreRequest::List {
+            query: None,
+            category: None,
+        });
+        let mut cmd = KernelCommand::from_local_request("store-cloud-404", None, None, &req);
+        cmd.caller.user_id = Some("alice".into());
+        let inner = match &req {
+            LocalDaemonRequest::Store(inner) => inner,
+            _ => unreachable!(),
+        };
+
+        // Self-hosted Cloud without a Store answers 404 -> plain NotConfigured.
+        match execute(&config, &runtime, &cmd, inner).await.unwrap() {
+            LocalDaemonResponse::Store {
+                result: StoreResponse::NotConfigured { message },
+            } => assert_eq!(message, STORE_NOT_CONFIGURED_MESSAGE),
+            other => panic!("expected NotConfigured for Cloud without Store, got {other:?}"),
+        }
+
+        // Explicit `[store] url` answering 404 must still return an error.
+        config.user_config.store.url = Some(format!("http://{addr}/store"));
+        let err = execute(&config, &runtime, &cmd, inner)
+            .await
+            .expect_err("explicit broken [store] url must fail with store_unavailable");
+        assert!(err.to_string().contains("HTTP 404"), "unexpected: {err}");
+
+        match previous {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
+        }
+        let _ = server.join();
+    }
+
+    #[test]
+    fn row_1471_unlinked_and_private_relay_kernels_resolve_no_store_url() {
+        let _guard = crate::env_lock::lock();
+        let previous = std::env::var_os("CHARIOX_STORE_URL");
+        // SAFETY: serialized by crate::env_lock::lock() across tests.
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+
+        // Unlinked profile must not resolve Cloud Store.
+        let mut unlinked = DaemonConfig::for_tests();
+        unlinked.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test".into(),
+            relay_url: "wss://relay.example.test".into(),
+            kernel_unlinked: true,
+            ..Default::default()
+        });
+        unlinked.cloud_store_url = Some("https://store.example.test".into());
+        assert_eq!(resolve_store_url(&unlinked).unwrap(), None);
+
+        // Private relay override suppresses Cloud profile and Cloud Store.
+        let mut private = DaemonConfig::for_tests();
+        private.relay_url = Some("wss://private-relay.example.test".into());
+        private.relay_token = Some("synthetic-private-token".into());
+        private.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test".into(),
+            relay_url: "wss://cloud-relay.example.test".into(),
+            ..Default::default()
+        });
+        private.cloud_store_url = Some("https://store.example.test".into());
+        assert_eq!(resolve_store_url(&private).unwrap(), None);
+
+        // Active Cloud profile without cloud_store_url derives `{api_url}/store`.
+        let mut linked = DaemonConfig::for_tests();
+        linked.relay_url = Some("wss://cloud-relay.example.test".into());
+        linked.relay_token = Some("synthetic-cloud-token".into());
+        linked.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test/".into(),
+            relay_url: "wss://cloud-relay.example.test".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            resolve_store_url(&linked).unwrap(),
+            Some(ResolvedStoreUrl {
+                url: "https://cloud.example.test/store".into(),
+                source: StoreUrlSource::CloudDerived,
+            })
+        );
+
+        match previous {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
         }
     }
 }

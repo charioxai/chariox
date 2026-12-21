@@ -120,6 +120,17 @@ impl KernelRuntimeState {
         .await
     }
 
+    pub(crate) async fn persist_cloud_store_url(
+        &self,
+        expected: crate::config::PersistedCloudRelayProfile,
+        store_url: Option<String>,
+    ) -> Result<(), DaemonError> {
+        self.with_authorized_app_side_effect(move |app| {
+            app.persist_cloud_store_url(&expected, store_url)
+        })
+        .await
+    }
+
     pub(crate) async fn set_user_config_value(
         &self,
         path: String,
