@@ -18,8 +18,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const FAKE_PACK: &str = "fake-pack";
 pub const FAKE_PACK_VERSION: &str = "1.0.0";
-/// The bytes every fake picture carries (a JPEG start-of-image marker, then a label).
-pub const FAKE_JPEG: &[u8] = b"\xff\xd8\xff\xe0fake-pack-picture";
+/// Every fake preview and photo: a real 640x480 baseline JPEG of one colour (2 KB, `fixtures/fake-photo.jpg`, made with
+/// `ffmpeg -f lavfi -i color=c=0x3060a0:size=640x480 -frames:v 1 -q:v 20 -flags +bitexact`).
+pub const FAKE_JPEG: &[u8] = include_bytes!("../fixtures/fake-photo.jpg");
+/// Every fake clip: a real one-second 640x480 H.264 MP4 of the same colour (2 KB, `fixtures/fake-clip.mp4`, made with
+/// `ffmpeg -f lavfi -i color=...:rate=24:duration=1 -c:v libx264 -crf 40 -movflags +faststart -flags +bitexact`).
+pub const FAKE_MP4: &[u8] = include_bytes!("../fixtures/fake-clip.mp4");
+/// The size of both fixtures.
+pub const FAKE_MEDIA_WIDTH: u32 = 640;
+pub const FAKE_MEDIA_HEIGHT: u32 = 480;
+/// How long the fake clip is, whatever length was asked for.
+pub const FAKE_CLIP_DURATION_MS: u64 = 1000;
 
 /// What the fake records and answers.
 #[derive(Debug, Default)]
@@ -435,12 +444,17 @@ impl FakePack {
                     ));
                 }
                 let video = method == camera::VIDEO;
+                // The fixtures are what was "captured": their own size and length, not the ones asked for.
                 Ok(json!(camera::Capture {
                     mime_type: if video { "video/mp4" } else { "image/jpeg" }.into(),
-                    width: params.width,
-                    height: params.height,
-                    duration_ms: video.then(|| u64::from(params.seconds.unwrap_or(1)) * 1000),
-                    data_base64: base64::engine::general_purpose::STANDARD.encode(FAKE_JPEG),
+                    width: FAKE_MEDIA_WIDTH,
+                    height: FAKE_MEDIA_HEIGHT,
+                    duration_ms: video.then_some(FAKE_CLIP_DURATION_MS),
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(if video {
+                        FAKE_MP4
+                    } else {
+                        FAKE_JPEG
+                    }),
                 }))
             }
             _ => Err(unknown(Service::Camera, method)),
@@ -609,6 +623,88 @@ mod tests {
         assert_eq!(running.manifest.services.len(), 1);
         drop(running);
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Width and height from a JPEG's start-of-frame segment, when the bytes are a whole JPEG (SOI ... EOI).
+    fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+        if !bytes.starts_with(&[0xFF, 0xD8]) || !bytes.ends_with(&[0xFF, 0xD9]) {
+            return None;
+        }
+        let mut at = 2;
+        while at + 9 < bytes.len() {
+            if bytes[at] != 0xFF {
+                return None;
+            }
+            let marker = bytes[at + 1];
+            let length = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+            if matches!(marker, 0xC0..=0xC3) {
+                let height = u16::from_be_bytes([bytes[at + 5], bytes[at + 6]]);
+                let width = u16::from_be_bytes([bytes[at + 7], bytes[at + 8]]);
+                return Some((u32::from(width), u32::from(height)));
+            }
+            at += 2 + length;
+        }
+        None
+    }
+
+    /// The top-level boxes of an MP4 file, which must cover it exactly.
+    fn mp4_boxes(bytes: &[u8]) -> Vec<(String, &[u8])> {
+        let mut boxes = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            assert!(
+                size >= 8 && at + size <= bytes.len(),
+                "box at {at} overruns the file"
+            );
+            let kind = String::from_utf8(bytes[at + 4..at + 8].to_vec()).unwrap();
+            boxes.push((kind, &bytes[at + 8..at + size]));
+            at += size;
+        }
+        boxes
+    }
+
+    #[test]
+    fn the_fake_camera_answers_a_real_jpeg_and_a_real_mp4() {
+        assert_eq!(
+            jpeg_size(FAKE_JPEG),
+            Some((FAKE_MEDIA_WIDTH, FAKE_MEDIA_HEIGHT))
+        );
+
+        let boxes = mp4_boxes(FAKE_MP4);
+        let kinds: Vec<&str> = boxes.iter().map(|(kind, _)| kind.as_str()).collect();
+        assert_eq!(kinds.first(), Some(&"ftyp"));
+        assert!(kinds.contains(&"mdat"));
+        let moov = boxes.iter().find(|(kind, _)| kind == "moov").unwrap().1;
+        // moov starts with its mvhd (version 0); after size, type, version/flags and two times come the timescale and
+        // the duration.
+        assert_eq!(&moov[4..8], b"mvhd");
+        let field = |at: usize| u64::from(u32::from_be_bytes(moov[at..at + 4].try_into().unwrap()));
+        assert_eq!(field(24) * 1000 / field(20), FAKE_CLIP_DURATION_MS);
+        let avc = moov.windows(4).any(|window| window == b"avc1");
+        assert!(avc, "the clip's track is H.264");
+
+        let dir =
+            std::env::temp_dir().join(format!("chariox-fake-pack-media-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let running = FakePack::serving(&[Service::Camera]).listen(&dir).unwrap();
+        let path = socket_path(&dir, Service::Camera);
+        for (id, method, bytes) in [(1, camera::PHOTO, FAKE_JPEG), (2, camera::VIDEO, FAKE_MP4)] {
+            let params = json!({"camera_id": "fake-back", "width": 640, "height": 480, "zoom_tenths": 10,
+                "flash": "off", "seconds": 30});
+            let answer = ask(&path, &Request::new(id, Service::Camera, method, params));
+            let capture: camera::Capture = serde_json::from_value(answer.result.unwrap()).unwrap();
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(capture.data_base64)
+                .unwrap();
+            assert_eq!(data, bytes);
+            assert_eq!(
+                (capture.width, capture.height),
+                (FAKE_MEDIA_WIDTH, FAKE_MEDIA_HEIGHT)
+            );
+        }
+        drop(running);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

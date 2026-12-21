@@ -191,7 +191,9 @@ impl CameraBackend for SocketCameraBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device_interface::wire::fake::{FakePack, FAKE_JPEG};
+    use crate::device_interface::wire::fake::{
+        FakePack, FAKE_CLIP_DURATION_MS, FAKE_JPEG, FAKE_MEDIA_HEIGHT, FAKE_MEDIA_WIDTH, FAKE_MP4,
+    };
     use crate::device_interface::Service;
     use std::time::Duration;
 
@@ -226,7 +228,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(photo.mime_type, "image/jpeg");
-        assert_eq!(std::fs::read(&photo_path).unwrap(), FAKE_JPEG);
+        let saved = std::fs::read(&photo_path).unwrap();
+        assert_eq!(saved, FAKE_JPEG);
+        // The kernel's own JPEG reader (what sizes previews and thumbnails) reads the fake's picture.
+        assert_eq!(
+            super::super::camera_media::jpeg_dimensions(&saved),
+            Some((FAKE_MEDIA_WIDTH, FAKE_MEDIA_HEIGHT))
+        );
+        assert_eq!(
+            (photo.width, photo.height),
+            (FAKE_MEDIA_WIDTH, FAKE_MEDIA_HEIGHT)
+        );
         let clip_path = dir.path().join("clip.mp4");
         let clip = backend
             .capture_video(
@@ -238,9 +250,9 @@ mod tests {
                 &clip_path,
             )
             .unwrap();
-        assert_eq!(clip.duration_ms, Some(3000));
+        assert_eq!(clip.duration_ms, Some(FAKE_CLIP_DURATION_MS));
         assert!(clip.bytes.is_empty());
-        assert!(clip_path.exists());
+        assert_eq!(std::fs::read(&clip_path).unwrap(), FAKE_MP4);
         backend.set_torch(true).unwrap();
         assert!(running.pack.state().torch);
     }
