@@ -777,7 +777,7 @@ export class Mirror2 {
       if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
       stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.loadedCount = -1; stream.inputAt = 0;
       stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
-      stream.scrollEpoch = 0; stream.nearStamp = null;
+      stream.scrollEpoch = 0; stream.nearStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
     }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
@@ -804,7 +804,7 @@ export class Mirror2 {
         // before touching the observer, including resyncs found during drain.
         // If cancelled, resetAt > issued forces the next credit to rebuild.
         stream.resetAt = stream.issued + 1;
-        stream.ownScrolls.clear(); stream.reconciledScrolls?.clear(); stream.frames.clear(); stream.frameSlots.clear(); stream.frameSlot = 0;
+        stream.ownScrolls.clear(); stream.reconciledScrolls?.clear(); stream.frames.clear(); stream.frameSlots.clear(); stream.frameSlot = 0; stream.pageScroll = undefined;
         for (const [key, entry] of stream.resources) if (entry.slot) stream.resources.delete(key); else if (!entry.sent || entry.sentAt > (stream.acked ?? 0)) { entry.sent = false; entry.offset = 0; }
         if (world.snapshotPending?.policy !== policy) await this.protectTargets(world, tab, maskPolicy(stream, policy), '', patience);
         // Row 342 F3: the document's loaded stylesheets start reading now, alongside the snapshot that names them.
@@ -855,13 +855,15 @@ export class Mirror2 {
       const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
       const scrollKey = JSON.stringify(delta.scroll);
       if (scrollKey !== stream.pageScroll) {
-        // The first position after a snapshot is not a scroll: it must not leave below-the-fold tiles pending.
-        const scrolled = stream.pageScroll !== undefined;
+        // The first position after a snapshot is not a scroll: it must not leave below-the-fold tiles pending
+        // or tear down active direct region leases when the scroll position matches the snapshot.
+        const previous = stream.pageScroll ?? (stream.sentScroll ? JSON.stringify(stream.sentScroll) : undefined);
+        const scrolled = previous !== undefined && scrollKey !== previous;
         stream.pageScroll = scrollKey;
         const reconciledAt = stream.reconciledScrolls?.get(scrollKey);
-        if (!(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
+        if (scrolled && !(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
           stream.movedAt = Date.now();
-          if (stream.hasOpaque && scrolled) stream.scrollTilesPending = true;
+          if (stream.hasOpaque) stream.scrollTilesPending = true;
           this.regions?.endDirectLeases?.(stream);
         }
       }
@@ -1052,6 +1054,7 @@ export class Mirror2 {
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
     if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); stream.clickSequence?.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
+    if (reset) stream.pageScroll = JSON.stringify(header.scroll);
     // A position the viewer did not set has reached it: echoes count again.
     if (sent.scroll !== stream.ownScrolls.get(null)) stream.ownScrolls.delete(null);
     for (const op of packet.ops ?? []) if (op.op === 'scroll') stream.ownScrolls.delete(op.id);

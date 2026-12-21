@@ -4359,3 +4359,75 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: first non-scroll delta after snapshot and navigation keeps direct region leases alive while real scrolls end them', () => mirrored(
+  `<style>body{margin:0;height:2000px}</style>
+   <div id="hud">0:00</div>
+   <canvas id="c" width="120" height="80" style="display:block;width:120px;height:80px"></canvas>
+   <script>const g=document.getElementById('c').getContext('2d');g.fillStyle='#0a8';g.fillRect(0,0,120,80);</script>`,
+  async ({ host, subscription_id, generation, next, evaluate }) => {
+    const openCanvas = async (seq, subId) => {
+      const stream = host.mirror.streams.get(subscription_id);
+      const cid = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.idOfNode.call(document.getElementById('c'))`);
+      assert.ok(cid, 'canvas mirror id must exist');
+      const lease = await host.mirror.v2.regions.resolve({
+        mirror_subscription_id: subscription_id, generation, document_id: stream.document_id, sequence: seq, region_id: cid,
+      }, stream.scope);
+      let ended = 0;
+      const disp = { subscription_id: subId, observed_by: stream.scope, tab_id: stream.tab_id, endLease: () => { ended++; }, close() {} };
+      host.displays.set(subId, disp);
+      lease.attachDisplay(disp);
+      return { lease, disp, ended: () => ended };
+    };
+
+    // 1. Fresh snapshot at [0,0]: first non-scroll HUD delta must NOT tear down the direct lease.
+    const snap1 = await next();
+    const r1 = await openCanvas(snap1.sequence, 'disp-p1');
+    let r2 = null;
+    try {
+      await evaluate(`document.getElementById('hud').textContent = '0:01'; true`);
+      await next(1000);
+      assert.equal(r1.ended(), 0, 'first non-scroll delta after snapshot must not end direct region lease');
+      assert.equal(r1.lease.isSteady(), true, 'first non-scroll delta after snapshot must keep lease steady');
+
+      // 2. Real page scroll to [0, 120] MUST end direct region lease.
+      await evaluate(`window.scrollTo(0, 120); true`);
+      await next(1000);
+      assert.ok(r1.ended() >= 1, 'real page scroll must end direct region lease');
+      await r1.lease.close();
+      host.displays.delete(r1.disp.subscription_id);
+
+      // 3. Navigate to /page2 (reset at [0,0]): stale page1 pageScroll [0,120] must NOT leak and kill page2 lease on first HUD delta.
+      await evaluate(`location.href = '/page2'; true`).catch(() => {});
+      for (let i = 0; i < 400 && await evaluate(`location.pathname === '/page2' && document.readyState === 'complete'`).catch(() => false) !== true; i++) await settle(25);
+      await host.request({ op: 'state' });
+      let snap2 = await next(4000);
+      for (let i = 0; i < 8 && !(snap2.reset && !snap2.fallback); i++) snap2 = await next(4000);
+      assert.equal(snap2.reset, true, 'navigation must emit reset snapshot');
+      assert.ok(!snap2.fallback, 'page2 snapshot must not be fallback');
+      r2 = await openCanvas(snap2.sequence, 'disp-p2');
+
+      await evaluate(`document.getElementById('hud').textContent = 'ready'; true`);
+      await next(1000);
+      assert.equal(r2.ended(), 0, 'first non-scroll delta after navigation must not inherit prior page scroll and end direct lease');
+      assert.equal(r2.lease.isSteady(), true, 'first non-scroll delta after navigation must keep lease steady');
+
+      // 4. Scrolling page2 to the exact prior page1 scroll offset [0, 120] MUST still be detected and end the lease.
+      await evaluate(`window.scrollTo(0, 120); true`);
+      await next(1000);
+      assert.ok(r2.ended() >= 1, 'real scroll on page2 to prior page1 scroll offset must end direct lease');
+    } finally {
+      for (const item of [r1, r2]) {
+        if (!item) continue;
+        await item.lease.close().catch(() => {});
+        host.displays.delete(item.disp.subscription_id);
+      }
+    }
+  },
+  {
+    '/page2': {
+      type: 'text/html',
+      body: `<!doctype html><style>body{margin:0;height:2000px}</style><div id="hud">p2</div><canvas id="c" width="120" height="80" style="display:block;width:120px;height:80px"></canvas><script>const g=document.getElementById('c').getContext('2d');g.fillStyle='#c40';g.fillRect(0,0,120,80);</script>`,
+    },
+  },
+));
