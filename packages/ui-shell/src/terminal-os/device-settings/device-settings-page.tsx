@@ -85,7 +85,7 @@ export const DeviceSettingsPage = memo(function DeviceSettingsPage({
   const root = useRef<HTMLDivElement>(null)
   const compact = useCompact()
   const selected = host.selected
-  useFastTouchTap(root, compact && Boolean(selected), 'button:not(:disabled), [role="switch"]:not(:disabled)', ".settings-view, .settings-window")
+  useFastTouchTap(root, compact && Boolean(selected), 'button:not(:disabled), [role="switch"]:not(:disabled), .device-switch-row > label', ".settings-view, .settings-window")
   if (!selected) return null
 
   const hardwareArea = sectionHardwareArea[section]

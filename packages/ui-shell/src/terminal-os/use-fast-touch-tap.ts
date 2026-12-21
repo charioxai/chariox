@@ -82,9 +82,17 @@ export function useFastTouchTap(
       if (event.touches.length !== 1) return cancel()
       const touch = event.touches[0]
       const raw = event.target as Element | null
-      if (!touch || !raw || raw.closest("input,textarea,select,[contenteditable=true]")) return cancel()
+      if (!touch || !raw || raw.closest('input:not([type="checkbox"][role="switch"]),textarea,select,[contenteditable=true]')) return cancel()
       const target = raw.closest<HTMLElement>(targetSelector)
-      if (!target || !container.contains(target) || target.hasAttribute("disabled") || target.getAttribute("aria-disabled") === "true") return cancel()
+      const labelControl = target?.tagName === "LABEL" ? (target as HTMLLabelElement).control as HTMLElement | null : null
+      if (
+        !target
+        || !container.contains(target)
+        || target.hasAttribute("disabled")
+        || target.getAttribute("aria-disabled") === "true"
+        || labelControl?.hasAttribute("disabled")
+        || labelControl?.getAttribute("aria-disabled") === "true"
+      ) return cancel()
       clearPrewarm(active)
       // Read scroll positions before pre-warm mutates hidden window visibility so touchstart never forces synchronous layout (Row 1394).
       const scrollers: { readonly el: Element; readonly top: number; readonly left: number }[] = []
