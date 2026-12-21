@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { connectivityLabel, kernelConnectivity, type KernelConnectivity, type KernelsState, type OutlineKernel } from "@chariox/terminal-domain"
+import { useContext } from "react"
+import { LocalDeviceKernelContext } from "./use-dictation.js"
 
 /** Plain-words phone connectivity status for transient reconnect and persistent offline states. */
 export interface PhoneConnectivityDisplay {
@@ -9,38 +11,55 @@ export interface PhoneConnectivityDisplay {
   readonly hint: string
 }
 
-export function phoneConnectivityState(connectivity: KernelConnectivity | null | undefined): PhoneConnectivityDisplay | null {
+export function phoneConnectivityState(connectivity: KernelConnectivity | null | undefined, thisPhone = false, networkOffline = !deviceOnline()): PhoneConnectivityDisplay | null {
   if (!connectivity) return null
-  if (connectivity.state === "reconnecting") return { kind: "reconnecting", label: "Reconnecting…", hint: "Reconnecting…" }
-  if (connectivity.state === "offline" || connectivity.state === "unreachable") return { kind: "offline", label: "Offline", hint: "Offline. Check connection." }
+  // Row 1478: losing this phone's own kernel (it restarted, or its page holds a stale local link) is not a network
+  // problem; only a device that reports no network is told to check its connection.
+  const ownKernel = thisPhone && !networkOffline
+  if (connectivity.state === "reconnecting") return { kind: "reconnecting", label: "Reconnecting…", hint: ownKernel ? reconnectingThisPhone : "Reconnecting…" }
+  if (connectivity.state === "offline" || connectivity.state === "unreachable") {
+    return ownKernel ? { kind: "reconnecting", label: "Reconnecting…", hint: reconnectingThisPhone } : { kind: "offline", label: "Offline", hint: "Offline. Check connection." }
+  }
   return null
 }
 
+const reconnectingThisPhone = "Reconnecting to this phone…"
+
+/** This device's own network state: the signal the kernel link reports as `networkOffline`. */
+function deviceOnline(): boolean {
+  return globalThis.navigator?.onLine !== false
+}
+
 /** Resolves the selected machine's phone connectivity label (reconnecting or persistent offline) for the compact machine chip. */
-export function machineChipPhoneStatus(kernels: KernelsState, id: string): PhoneConnectivityDisplay | null {
+export function machineChipPhoneStatus(kernels: KernelsState, id: string, thisPhone: string | null = null): PhoneConnectivityDisplay | null {
   const item = kernels.byId[id]
-  return phoneConnectivityState(item ? kernelConnectivity(item) : null)
+  const networkOffline = (item?.link?.state === "reconnecting" && item.link.networkOffline === true) || !deviceOnline()
+  return phoneConnectivityState(item ? kernelConnectivity(item) : null, thisPhone === id, networkOffline)
 }
 
 /**
  * Minimal phone status pill: surfaces "Offline · Check connection" once reconnect settles persistently offline,
- * or "Reconnecting…" if the machine chip itself is hidden/absent.
+ * "Reconnecting to this phone…" while this phone's own kernel is away, or "Reconnecting…" if the machine chip is hidden/absent.
  */
 export function PhoneConnectivityPill({ selected, outline, chipVisible = true }: {
   readonly selected: OutlineKernel | null
   readonly outline?: readonly OutlineKernel[]
   readonly chipVisible?: boolean
 }) {
-  const status = phoneConnectivityState(selected?.connectivity)
+  const thisPhone = useContext(LocalDeviceKernelContext)
+  const lost = (kernel: OutlineKernel) => kernel.connectivity.state === "offline" || kernel.connectivity.state === "unreachable"
+  const status = phoneConnectivityState(selected?.connectivity, !!selected && selected.id === thisPhone)
   const pill = status?.kind === "offline"
     ? { kind: "offline" as const, text: "Offline · Check connection" }
-    : status?.kind === "reconnecting" && !chipVisible
-      ? { kind: "reconnecting" as const, text: "Reconnecting…" }
+    : status?.kind === "reconnecting" && (!chipVisible || (selected !== null && lost(selected)))
+      ? { kind: "reconnecting" as const, text: status.hint }
       : !selected && outline?.some(kernel => kernel.connectivity.state === "reconnecting")
         ? { kind: "reconnecting" as const, text: "Reconnecting…" }
-        : !selected && outline?.some(kernel => kernel.connectivity.state === "offline" || kernel.connectivity.state === "unreachable")
-          ? { kind: "offline" as const, text: "Offline · Check connection" }
-          : null
+        : !selected && outline?.some(kernel => lost(kernel) && kernel.id === thisPhone) && deviceOnline()
+          ? { kind: "reconnecting" as const, text: reconnectingThisPhone }
+          : !selected && outline?.some(lost)
+            ? { kind: "offline" as const, text: "Offline · Check connection" }
+            : null
   if (!pill) return null
   return <div className="phone-connectivity-notice"><span className="phone-connectivity-pill" role="status" aria-live="polite" data-phone-connectivity={pill.kind}>{pill.text}</span></div>
 }
