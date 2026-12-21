@@ -43,3 +43,26 @@ test("command tree projection finds deepest scopes and flattens nodes", () => {
   assert.equal(mapNodeToItem(tree[0]!).kind, "group")
   assert.equal(mapNodeToItem(tree[0]!.children![0]!.children![0]!).kind, "command")
 })
+
+test("command tree projection enforces scope word boundaries and deduplicates search aliases", () => {
+  const tightTree: CommandNode[] = [{
+    id: "agent",
+    label: "/agent",
+    description: "Agent commands",
+    value: "/agent",
+    searchAliases: ["agents", "spawn"],
+    children: [{
+      id: "spawn",
+      label: "spawn",
+      description: "Spawn agent",
+      value: "/agent spawn",
+      searchAliases: ["spawn"],
+    }],
+  }]
+
+  assert.equal(findDeepestScope("/agents", tightTree), null)
+  assert.equal(findDeepestScope("/agent spawn", tightTree)?.node.id, "agent")
+  const item = mapRootGroup(tightTree[0]!)
+  assert.equal(item.searchAliases?.filter((alias) => alias === "agents").length, 1)
+  assert.equal(item.searchAliases?.filter((alias) => alias === "spawn").length, 1)
+})
