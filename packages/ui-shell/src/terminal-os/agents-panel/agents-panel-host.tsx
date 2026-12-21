@@ -2,7 +2,7 @@
 // The agents panel's content as the shell's slot mounts it: the person's agents, the search, the remembered filters and grouping,
 // and what opening an agent or changing a Room does. Where the panel sits (open, pinned, width) is the slot's. The panel itself is its
 // own chunk: a cold page draws its first paint from the remembered agents at once and loads the panel beside it.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   agentsPanelChoicesOf, agentsPanelCollapsedStatusesOf, noAgentsPanelFilters, personAgentKey,
   type AccountUsageSummary, type AgentsPanelChoices, type AgentsPanelProjectRef, type AgentsPanelRoomRef, type KernelId, type Navigator, type PersonAgentRow, type PersonAgentStatus, type PersonAssistantRow, type RoomChange,
@@ -33,7 +33,7 @@ function useChoices({ device, section, change }: PersonLayout) {
   return [choices, setChoices] as const
 }
 
-export function AgentsPanelHost({ place, navigator, layout, openRoom, assistants = [], assistantMachines = [], selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, startButton, favoriteRooms, toggleFavorite, openProject, pinnedProjects, toggleProjectPin, choice, choiceApplied, usageSummaries, onUsageVisible }: {
+export const AgentsPanelHost = memo(function AgentsPanelHost({ place, navigator, layout, openRoom, assistants = [], assistantMachines = [], selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, startButton, favoriteRooms, toggleFavorite, openProject, pinnedProjects, toggleProjectPin, choice, choiceApplied, usageSummaries, onUsageVisible }: {
   readonly place: AgentsPanelPlace
   /** New filters, grouping or search an agent chose (`panel.filter`, `panel.search`); applied once each, like the person's own choice. */
   readonly choice?: PanelChoice | null
@@ -141,4 +141,4 @@ export function AgentsPanelHost({ place, navigator, layout, openRoom, assistants
   return <panel.AgentsPanel navigator={navigator} agents={agents} assistants={assistants} assistantMachines={assistantMachines} selectedAssistant={selectedAssistant} onOpenAssistant={openAssistantRow} onCreateAssistant={createAssistant} onNewRoom={startNewRoom} place={place} choices={choices} change={setChoices} collapsedStatuses={collapsedStatuses} onToggleStatus={toggleStatusGroup} search={search} onSearch={setSearch}
     selected={selected} takeFocus={takeFocus} startButton={startButton} onOpen={onOpen} changeRoom={changeRoom} favoriteRooms={favoriteRooms} toggleFavorite={toggleFavorite}
     openRoom={openRoomHeader} openProject={openProjectHeader} pinnedProjects={pinnedProjects} toggleProjectPin={toggleProjectPin} usageSummaries={usageSummaries} onUsageVisible={onUsageVisible} onBack={onBack} />
-}
+})

@@ -2,13 +2,14 @@
 // Where the agents panel sits: below the top bar, against the dock (or the screen edge while the dock is hidden). A pinned
 // panel moves the Desktop over by the compact width; expanded, it lies over the content and the Desktop stays put. An
 // unpinned panel closes on Esc and on a click outside it. Start opens and closes it. The panel's content is the agents panel's own.
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 
 import { agentsPanelOf, type AgentsPanelPreferences, type AgentsPanelWidth } from "@chariox/terminal-os-model"
 
 import type { PhoneStartState } from "./agents-panel/phone-start-state.js"
 import type { PersonLayout } from "./person-layout.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
 /** What the panel's content can do to its place. */
 export type AgentsPanelControls = {
@@ -63,7 +64,7 @@ export function useAgentsPanel({ device, section, change }: PersonLayout, compac
   return { open: compact ? phoneOpen : open, preferences, beside: canPin && open && preferences.pinned, toggle, setOpen: setVisible, controls }
 }
 
-export function AgentsPanelSlot({ panel, start, compact, children }: {
+export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, compact, children }: {
   readonly compact?: boolean
   readonly panel: AgentsPanelState
   /** Start toggles the panel itself, so a click on it is not a click outside. */
@@ -72,6 +73,7 @@ export function AgentsPanelSlot({ panel, start, compact, children }: {
 }) {
   const slot = useRef<HTMLElement>(null)
   const { open, controls } = panel
+  useFastTouchTap(slot, Boolean(compact && open), "[data-start-back], .agents-row, .agents-section-toggle, .agents-new-room", ".agents-list")
   useEffect(() => {
     const element = slot.current, doc = element?.ownerDocument
     if (!open || controls.pinned || !element || !doc) return
@@ -98,7 +100,7 @@ export function AgentsPanelSlot({ panel, start, compact, children }: {
       ) : null}
     </div>
   )
-}
+})
 
 function PhoneAgentsBack({ onBack }: { readonly onBack: () => void }) {
   usePhoneScreenBack(onBack)

@@ -3339,3 +3339,89 @@ test("1394 Wave 48: PhoneBar fast-taps window Start, More, and Machine triggers 
   assert.equal(morePrev, true, "desk More button suppresses delayed compatibility click")
   assert.equal(moreBtn.getAttribute("aria-expanded"), "true", "desk More menu opens synchronously on touchend")
 })
+
+test("1394 Wave 49: phone AgentsPanelSlot fast-taps Back, rows, section toggles, and New Room while preserving list scroll and memoizing host + slot", async t => {
+  const { AgentsPanelSlot } = await import("./agents-panel-slot.js")
+  const { AgentsPanelHost } = await import("./agents-panel/agents-panel-host.js")
+  assert.equal((AgentsPanelSlot as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.equal((AgentsPanelHost as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.match(phoneShellStyles, /\.agents-panel\[data-phone-start-panel\]\s+\[data-start-back\]\s*\{\s*touch-action:\s*none;\s*\}/)
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  let backClicks = 0
+  let rowClicks = 0
+  let toggleClicks = 0
+  let newRoomClicks = 0
+  const panel = {
+    open: true,
+    preferences: { width: "compact" as const, pinned: false },
+    beside: false,
+    toggle() {},
+    setOpen() {},
+    controls: { phone: {}, width: "compact" as const, pinned: false, setWidth() {}, setPinned() {}, close() {} },
+  }
+  await act(async () => root.render(
+    <AgentsPanelSlot compact panel={panel} start={() => null}>
+      {() => (
+        <div className="agents-panel-body">
+          <button type="button" data-start-back onClick={() => { backClicks += 1 }}>Back</button>
+          <button type="button" className="agents-new-room" onClick={() => { newRoomClicks += 1 }}>New Room</button>
+          <div className="agents-list">
+            <button type="button" className="agents-section-toggle" onClick={() => { toggleClicks += 1 }}>Working</button>
+            <button type="button" className="agents-row" onClick={() => { rowClicks += 1 }}>Agent 1</button>
+          </div>
+        </div>
+      )}
+    </AgentsPanelSlot>,
+  ))
+
+  const list = host.querySelector<HTMLElement>(".agents-list")!
+  const backBtn = host.querySelector<HTMLButtonElement>("[data-start-back]")!
+  const newRoomBtn = host.querySelector<HTMLButtonElement>(".agents-new-room")!
+  const toggleBtn = host.querySelector<HTMLButtonElement>(".agents-section-toggle")!
+  const rowBtn = host.querySelector<HTMLButtonElement>(".agents-row")!
+
+  const fireTouch = (target: HTMLElement, type: string, x: number, y: number, idNum: number) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const listTouches = [{ clientX: x, clientY: y, identifier: idNum }]
+    Object.assign(ev, { touches: type === "touchend" ? [] : listTouches, changedTouches: listTouches })
+    target.dispatchEvent(ev)
+    return ev.defaultPrevented
+  }
+
+  // Scrolling .agents-list cancels fast touch tap on an agent row.
+  let listScrollTop = 0
+  Object.defineProperty(list, "scrollTop", { configurable: true, get: () => listScrollTop, set: v => { listScrollTop = v } })
+  await act(async () => {
+    fireTouch(rowBtn, "touchstart", 120, 300, 41)
+    listScrollTop = 32
+    fireTouch(rowBtn, "touchend", 120, 300, 41)
+  })
+  assert.equal(rowClicks, 0, "scrolling .agents-list must cancel fast touch tap on agent row")
+
+  // Clean taps on Back, New Room, section toggle, and agent row fire synchronously on touchend.
+  for (const [btn, idNum, label] of [
+    [backBtn, 42, "Back"],
+    [newRoomBtn, 43, "New Room"],
+    [toggleBtn, 44, "section toggle"],
+    [rowBtn, 45, "agent row"],
+  ] as const) {
+    let prevented = false
+    await act(async () => {
+      fireTouch(btn, "touchstart", 120, 200, idNum)
+      prevented = fireTouch(btn, "touchend", 121, 201, idNum)
+    })
+    assert.equal(prevented, true, `${label} must suppress delayed compatibility click on clean touchend`)
+  }
+  assert.equal(backClicks, 1)
+  assert.equal(newRoomClicks, 1)
+  assert.equal(toggleClicks, 1)
+  assert.equal(rowClicks, 1)
+})
