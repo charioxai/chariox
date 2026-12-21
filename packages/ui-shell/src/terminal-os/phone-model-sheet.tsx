@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createPortal } from "react-dom"
 import {
   accessModeChoices,
@@ -31,7 +31,7 @@ import {
 import { accessModeIcon, hasNamedProvider, type AgentSettings } from "./agent-settings.js"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
-import { KernelStatusOf } from "./kernel-status.js"
+import { LiveKernelStatus } from "./kernel-status.js"
 import { pickNewRoomOption } from "./new-room-selection.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
 import { ProviderIcon } from "./provider-icon.js"
@@ -342,7 +342,6 @@ function SheetBody({
   readonly onChooseModel: (choice: { readonly provider: BackendProviderId; readonly model: string; readonly catalogId: string }) => void
   readonly onClose: () => void
 }) {
-  const kernels = useStore(navigator.kernels)
   const providerRegistry = useProviderRegistry()
   const [subKey, setSubKey] = useState<PhoneSheetSettingRow["key"] | null>(null)
   const scrimRef = useRef<HTMLDivElement>(null)
@@ -581,7 +580,7 @@ function SheetBody({
                         >
                           <span className="phone-model-sheet-row-copy">
                             <span className="phone-model-sheet-model-name">
-                              {option.kernelId ? <KernelStatusOf kernels={kernels} id={option.kernelId} /> : null}
+                              {option.kernelId ? <LiveKernelStatus kernelsStore={navigator.kernels} id={option.kernelId} /> : null}
                               {option.icon ? <Icon name={option.icon} /> : null}
                               <strong>{option.label}</strong>
                             </span>
@@ -819,9 +818,15 @@ function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" 
 
 function NewRoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "newRoom" }>) {
   const { navigator, kernel, selection, change, picked, openNewRoom, host, onClose } = props
-  const kernels = useStore(navigator.kernels), launches = useStore(navigator.launch), providerRegistry = useProviderRegistry()
-  const present = kernel ? kernels.byId[kernel] : undefined
-  const launch = launchOf(launches, (kernel ?? "") as KernelId)
+  const present = useSyncExternalStore(
+    navigator.kernels.subscribe,
+    () => (kernel ? navigator.kernels.get().byId[kernel] : undefined),
+  )
+  const launch = useSyncExternalStore(
+    navigator.launch.subscribe,
+    () => launchOf(navigator.launch.get(), (kernel ?? "") as KernelId),
+  )
+  const providerRegistry = useProviderRegistry()
   const form = useMemo(() => resolveNewRoom({ kernelId: (kernel ?? "") as KernelId, kernelName: present?.name ?? "", launch, alias: "", picks: selection.picks, now: Date.now() }), [kernel, present?.name, present?.machineName, launch, selection.picks, providerRegistry])
   const provider = form.rows.find(row => row.key === "provider")?.value ?? ""
   const account = form.rows.find(row => row.key === "account")?.value ?? ""

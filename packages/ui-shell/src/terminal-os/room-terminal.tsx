@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { PhoneTerminalKeys } from "./phone-terminal-keys.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneTerminalStyles } from "./phone-terminal-styles.js"
@@ -11,7 +11,6 @@ import { useServiceHistory } from "./programs/use-service-history.js"
 import { claimFocus } from "./claim-focus.js"
 import { kernelTerminalsResource, listedKernels, type KernelId, type KernelLinkStatus, type Navigator, type OutlineKernel, type RoomAgent } from "@chariox/terminal-domain"
 import { terminalLinkLine } from "./room-terminal-link-line.js"
-import { useStore } from "./use-store.js"
 import type { RoomTerminalSummary } from "@chariox/kernel-client/room-terminal-types"
 import type { RoomTerminalTarget } from "@chariox/kernel-client/room-terminal"
 import { TabText } from "../kernel-browser/tab-text.js"
@@ -314,8 +313,7 @@ const needsTerminalUpdate = (link: KernelLinkStatus | null | undefined) => link?
  * The Terminal program: the terminals of the selected machine. The terminals of every other machine stay
  * listed in the background, so choosing that machine in the top bar shows them at once; they keep running on their machines either way.
  */
-export function MachineTerminal({ navigator, host, selected, kernels: inventory, visible = true }: { readonly navigator: Navigator; readonly host: RoomBrowserHost; readonly selected: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly visible?: boolean }) {
-  const kernelState = useStore(navigator.kernels)
+export const MachineTerminal = memo(function MachineTerminal({ navigator, host, selected, kernels: inventory, visible = true }: { readonly navigator: Navigator; readonly host: RoomBrowserHost; readonly selected: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly visible?: boolean }) {
   // Only the machines a person can choose hold terminals: an offline, stopped or stale kernel is not asked, defaulted to or counted.
   const kernels = useMemo(() => listedKernels(inventory).filter(kernel => kernel.availability.listed), [inventory])
   const pools = useRef(new Map<KernelId, KernelTerminalPool>())
@@ -340,9 +338,16 @@ export function MachineTerminal({ navigator, host, selected, kernels: inventory,
   }
 
   const kernelIds = kernels.map(k => k.id).join("\n")
-  const outdatedKey = inventory.map(k => `${k.id}:${needsTerminalUpdate(kernelState.byId[k.id]?.link) ? 1 : 0}`).join("\n")
+  const outdatedKey = useSyncExternalStore(
+    navigator.kernels.subscribe,
+    () => {
+      const byId = navigator.kernels.get().byId
+      return inventory.map(k => `${k.id}:${needsTerminalUpdate(byId[k.id]?.link) ? 1 : 0}`).join("\n")
+    },
+  )
   useEffect(() => {
-    const usable = (kernel: OutlineKernel) => !needsTerminalUpdate(kernelState.byId[kernel.id]?.link)
+    const byId = navigator.kernels.get().byId
+    const usable = (kernel: OutlineKernel) => !needsTerminalUpdate(byId[kernel.id]?.link)
     // A machine whose terminals the window holds keeps them while it cannot be chosen (asleep, unreachable): its tabs, screens and
     // footer stay with what they last showed (UI rule 6). They go only when it leaves the person's machines or needs an update.
     // A machine dropped before it showed any terminal has nothing to keep: it goes like one never reached.
@@ -393,7 +398,10 @@ export function MachineTerminal({ navigator, host, selected, kernels: inventory,
   useEffect(() => { if (chosen === null && firstShown) setChosen(firstShown.key) }, [chosen, firstShown?.key])
   useEffect(() => { tabStrip.current?.querySelector(".window-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" }) }, [active?.key, entries.length])
 
-  const footerLink = selected ? kernelState.byId[selected.id]?.link : undefined
+  const footerLink = useSyncExternalStore(
+    navigator.kernels.subscribe,
+    () => (selected ? navigator.kernels.get().byId[selected.id]?.link : undefined),
+  )
   const footerOutdated = needsTerminalUpdate(footerLink)
   const offlineLine = footerOutdated ? "Update Chariox on this machine to use its terminals." : terminalLinkLine(footerLink)
 
@@ -482,4 +490,4 @@ export function MachineTerminal({ navigator, host, selected, kernels: inventory,
       <span className="work-actions"><button type="button" className="work-icon-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="top" onClick={() => openOnKernel(active.kernel.id)}><Icon name="plus" /></button></span>
     </article></section> : null}
   </section>
-}
+})

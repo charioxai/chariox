@@ -7208,3 +7208,68 @@ test("1394 Wave 77: MachineChip, StoreWindow, TerminalWindow, and useAgentSettin
   assert.equal(settingsRenders, 1, "useAgentSettings must not re-render on unrelated kernel heartbeat")
   assert.equal(terminalRenders, 1, "TerminalWindow must not re-render on unrelated kernel heartbeat")
 })
+
+test("1394 Wave 78: SettingRefusalNotice and MachineTerminal are memoized and skip unrelated kernel heartbeats", async t => {
+  const [refusalMod, roomTerminalMod] = await Promise.all([
+    import("./setting-refusal.js"),
+    import("./room-terminal.js"),
+  ])
+  const memoSym = Symbol.for("react.memo")
+  assert.equal(
+    (refusalMod.SettingRefusalNotice as unknown as { $$typeof?: symbol }).$$typeof,
+    memoSym,
+    "SettingRefusalNotice must be wrapped in React.memo",
+  )
+  assert.equal(
+    (roomTerminalMod.MachineTerminal as unknown as { $$typeof?: symbol }).$$typeof,
+    memoSym,
+    "MachineTerminal must be wrapped in React.memo",
+  )
+
+  const kernelListeners = new Set<() => void>()
+  const k1Entry = { id: "k1", name: "Phone" }
+  let kState = {
+    byId: {
+      k1: k1Entry,
+      k2: { id: "k2", name: "Cloud" },
+    } as Record<string, typeof k1Entry>,
+    order: ["k1", "k2"] as readonly string[],
+  }
+  const emptyLaunch = { byKernel: {} }
+  const fakeNav = {
+    kernels: {
+      get: () => kState,
+      subscribe: (fn: () => void) => { kernelListeners.add(fn); return () => { kernelListeners.delete(fn) } },
+    },
+    launch: { get: () => emptyLaunch, subscribe: () => () => {} },
+    prompts: { configurationSnapshot: () => null },
+  } as unknown as Parameters<typeof refusalMod.SettingRefusalNotice>[0]["navigator"]
+
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+  })
+
+  let refusalRenders = 0
+  const agentRef = { kernelId: "k1", sessionId: "r1", agentId: "a1" } as unknown as Parameters<typeof refusalMod.SettingRefusalNotice>[0]["agent"]
+  const moveRefusal = { field: "move", stays: "k1" } as unknown as Parameters<typeof refusalMod.SettingRefusalNotice>[0]["refusal"]
+  function RefusalProbe() {
+    refusalRenders += 1
+    return <refusalMod.SettingRefusalNotice navigator={fakeNav} agent={agentRef} refusal={moveRefusal} />
+  }
+  await act(async () => root.render(<RefusalProbe />))
+  assert.equal(refusalRenders, 1)
+  assert.match(mountNode.textContent ?? "", /stays on Phone/)
+
+  await act(async () => {
+    kState = {
+      byId: { k1: k1Entry, k2: { id: "k2", name: "Cloud-2" } },
+      order: ["k1", "k2"],
+    }
+    for (const fn of kernelListeners) fn()
+  })
+  assert.equal(refusalRenders, 1, "SettingRefusalNotice must not re-render on unrelated kernel heartbeat")
+})

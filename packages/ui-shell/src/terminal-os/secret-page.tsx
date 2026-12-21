@@ -4,7 +4,7 @@
 // which travels only in the end-to-end encrypted answer. Any other card is found in the Room that holds it
 // and answered there, so the owner can answer a card a sub-agent raised at any depth from its link.
 // Nothing here draws an error: a link that cannot be used, for whatever reason, is the one calm card.
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createRoot } from "react-dom/client"
 import { flushSync } from "react-dom"
 
@@ -66,8 +66,18 @@ function SecretPage({ navigator, kernelId, interactionId }: SecretPageOptions) {
   const hub = useMemo<PasskeyHub>(() => createPasskeyHub({ openLink: navigator.openViewLink }), [navigator])
   useEffect(() => hub.retain(kernelId), [hub, kernelId])
   const popups = useStore(hub.state)
-  const kernels = useStore(navigator.kernels)
   const directory = useStore(navigator.directoryPhase)
+  const kernelPresent = useSyncExternalStore(
+    navigator.kernels.subscribe,
+    () => Boolean(navigator.kernels.get().byId[kernelId]),
+  )
+  const machine = useSyncExternalStore(
+    navigator.kernels.subscribe,
+    () => {
+      const entry = navigator.kernels.get().byId[kernelId]
+      return entry?.machineName ?? entry?.name ?? "your machine"
+    },
+  )
   const live = popups.entries.find(item => item.prompt.interactionId === interactionId && item.prompt.kind === "vault_secret" && item.origin === kernelId)
   // The form stays through a connection that is recovering, so the value being typed is not lost; Send waits for the prompt to be listed again.
   const held = useRef<{ entry: PasskeyPopupEntry; remainingMs: number | null } | null>(null)
@@ -87,7 +97,6 @@ function SecretPage({ navigator, kernelId, interactionId }: SecretPageOptions) {
   const input = useRef<HTMLInputElement>(null)
   const roomCard = useLinkedRoomCard(navigator, kernelId, interactionId)
   const [answeredHere, setAnsweredHere] = useState(false)
-  const machine = kernels.byId[kernelId]?.machineName ?? kernels.byId[kernelId]?.name ?? "your machine"
   // Every state is a card of the same dialog; the page is blank only while the kernel is still listing.
   if (sending === "done") {
     return <Card label="Secret received" quiet><p className="interaction-message">Received by {machine}. You can close this page.</p></Card>
@@ -100,7 +109,7 @@ function SecretPage({ navigator, kernelId, interactionId }: SecretPageOptions) {
   if (!entry && answeredHere && roomCard === "absent") {
     return <Card label="Answered" quiet><p className="interaction-message">Your answer reached {machine}. You can close this page.</p></Card>
   }
-  const unreachable = directory.state === "ready" && !kernels.byId[kernelId]
+  const unreachable = directory.state === "ready" && !kernelPresent
   if (sending === "failed" || (!live && sending === "idle" && (unreachable || (listed && roomCard === "absent") || (listingOver && !entry)))) {
     return <Card label="Link expired" quiet><p className="interaction-message">This link is no longer active. Ask the agent for a new one.</p></Card>
   }
