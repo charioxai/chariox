@@ -2150,7 +2150,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const elementPixels = async (id, scale, budget) => {
       const node = nodes.get(id);
       if (!node?.isConnected || kindOf.get(id) !== 'tile' || node.namespaceURI !== HTML || !['canvas', 'video'].includes(node.localName) || node.localName === 'video' && node.readyState < 2) return null;
-      const style = getComputedStyle(node), px = name => parseFloat(style[name]) || 0, video = node.localName === 'video';
+      const style = (node.ownerDocument?.defaultView ?? window).getComputedStyle(node), px = name => parseFloat(style[name]) || 0, video = node.localName === 'video';
       const x = node.clientLeft + px('paddingLeft'), y = node.clientTop + px('paddingTop'), width = node.clientWidth - px('paddingLeft') - px('paddingRight'), height = node.clientHeight - px('paddingTop') - px('paddingBottom');
       const sw = video ? node.videoWidth : node.width, sh = video ? node.videoHeight : node.height;
       if (!(width > 0 && height > 0 && sw > 0 && sh > 0)) return null;
@@ -2167,8 +2167,22 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         return new OffscreenCanvas(cw, ch);
       };
       const canvas = makeStill(W, H), g = canvas.getContext('2d');
-      const fit = style.objectFit, k = fit === 'fill' ? null : fit === 'cover' ? Math.max(W / sw, H / sh) : Math.min(W / sw, H / sh);
-      const [dw, dh] = k ? [sw * k, sh * k] : [W, H];
+      const fit = style.objectFit, sx = W / width, sy = H / height;
+      const [dw, dh] = fit === 'fill' ? [W, H]
+        : fit === 'cover' ? (k => [sw * k, sh * k])(Math.max(W / sw, H / sh))
+        : fit === 'none' || (fit === 'scale-down' && sw <= width && sh <= height) ? [sw * sx, sh * sy]
+        : (k => [sw * k, sh * k])(Math.min(W / sw, H / sh));
+      const parsePosAxis = (token, free, axisScale) => {
+        if (!token) return free / 2;
+        if (/^-?[\d.]+%$/.test(token)) return free * (parseFloat(token) / 100);
+        if (/^-?[\d.]+px$/.test(token)) return parseFloat(token) * axisScale;
+        const calc = /^calc\(\s*(-?[\d.]+)%\s*([+-])\s*(-?[\d.]+)px\s*\)$/.exec(token);
+        if (calc) return free * (parseFloat(calc[1]) / 100) + (calc[2] === '-' ? -1 : 1) * parseFloat(calc[3]) * axisScale;
+        return free / 2;
+      };
+      const posTokens = (style.objectPosition || '50% 50%').match(/calc\([^)]*\)|\S+/g) ?? [];
+      const dx = parsePosAxis(posTokens[0], W - dw, sx), dy = parsePosAxis(posTokens[1] ?? posTokens[0], H - dh, sy);
+      const covers = dx <= 0.5 && dy <= 0.5 && dx + dw >= W - 0.5 && dy + dh >= H - 0.5;
       try {
         // T3: the frame is read once, at its source size when that is within COVER_PROBE_PIXELS, and the still is drawn from that
         // copy: `opaque` (every source pixel's alpha, as coveredBy proves it) is then the opacity of exactly the frame that goes
@@ -2178,9 +2192,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           const copy = new OffscreenCanvas(sw, sh), c = copy.getContext('2d'); c.drawImage(node, 0, 0);
           const data = c.getImageData(0, 0, sw, sh).data; let all = true;
           for (let i = 3; i < data.length && all; i += 4) all = data[i] === 255;
-          source = copy; opaque = all;
+          source = copy; opaque = all && covers;
         }
-        g.drawImage(source, (W - dw) / 2, (H - dh) / 2, dw, dh);
+        g.drawImage(source, dx, dy, dw, dh);
         // WebGL's cleared buffer reads as all transparent, or all opaque black with alpha:false (three.js's default).
         // All black is the page's own pixels only on a 2D canvas (getContext('2d') returns its context, null for WebGL;
         // a canvas without a context read transparent above, so this creates none).

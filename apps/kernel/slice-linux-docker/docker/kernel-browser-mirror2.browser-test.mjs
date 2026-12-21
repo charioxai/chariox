@@ -4359,3 +4359,62 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: elementPixels respects object-fit none/scale-down, object-position, and letterbox opacity', () => mirrored(
+  `<style>*{margin:0;box-sizing:border-box}
+    canvas{display:block;width:120px;height:60px}
+    #cPos{object-fit:cover;object-position:0% 0%}
+    #cScaleDown{object-fit:scale-down;object-position:0% 0%}
+    #cNone{object-fit:none;object-position:10px 5px}
+  </style>
+  <canvas id="cPos" width="120" height="120"></canvas>
+  <canvas id="cScaleDown" width="20" height="20"></canvas>
+  <canvas id="cNone" width="20" height="20"></canvas>
+  <script>
+    // #cPos (120x120 in 120x60 cover): top half red (#ff0000), bottom half blue (#0000ff).
+    // With object-position: 0% 0%, the 120x60 still must be ALL RED (centered would mix red+blue!).
+    const p = document.getElementById('cPos').getContext('2d');
+    p.fillStyle = '#ff0000'; p.fillRect(0, 0, 120, 60);
+    p.fillStyle = '#0000ff'; p.fillRect(0, 60, 120, 60);
+    for (const id of ['cScaleDown', 'cNone']) {
+      const ctx = document.getElementById(id).getContext('2d');
+      ctx.fillStyle = '#00ff00'; ctx.fillRect(0, 0, 20, 20);
+    }
+  </script>`,
+  async ({ next, host, subscription_id }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const out = await host.mirror.v2.evaluate(stream.world, `(async () => {
+      const obs = ${stream.world.ref};
+      const sample = async (id, sx, sy) => {
+        const still = await obs.elementPixels(obs.idOfNode.call(document.getElementById(id)), 1, 200000);
+        const img = new Image();
+        await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = 'data:image/png;base64,' + still.data_base64; });
+        const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+        const g = c.getContext('2d'); g.drawImage(img, 0, 0);
+        return { opaque: still.opaque, px: [...g.getImageData(sx, sy, 1, 1).data] };
+      };
+      return {
+        // Bottom row of #cPos (y=55): red [255,0,0,255] if object-position:0% 0%, blue [0,0,255,255] if centered!
+        posBottom: await sample('cPos', 60, 55),
+        // #cScaleDown (20x20 intrinsic in 120x60 at 0% 0%): (10,10) green, (30,30) transparent (scale-down must NOT upscale to 60x60!).
+        sdInside: await sample('cScaleDown', 10, 10),
+        sdOutside: await sample('cScaleDown', 30, 30),
+        // #cNone (20x20 intrinsic at 10px 5px): (5,5) transparent, (15,15) green, (35,15) transparent.
+        noneLeft: await sample('cNone', 5, 5),
+        noneInside: await sample('cNone', 15, 15),
+        noneRight: await sample('cNone', 35, 15),
+      };
+    })()`, true);
+    assert.deepEqual(out.posBottom.px, [255, 0, 0, 255], 'object-position: 0% 0% must show top red half');
+    assert.equal(out.posBottom.opaque, true, 'covering opaque source must stay opaque=true');
+    assert.deepEqual(out.sdInside.px, [0, 255, 0, 255], 'object-fit: scale-down must draw 20x20 at (0,0)');
+    assert.equal(out.sdOutside.px[3], 0, 'object-fit: scale-down must NOT upscale 20x20 source past intrinsic size');
+    assert.equal(out.sdInside.opaque, false, 'letterboxed scale-down still must report opaque=false');
+    assert.equal(out.noneLeft.px[3], 0, 'object-fit: none at 10px 5px must stay transparent left of 10px');
+    assert.deepEqual(out.noneInside.px, [0, 255, 0, 255], 'object-fit: none at 10px 5px must draw green inside [10..30, 5..25]');
+    assert.equal(out.noneRight.px[3], 0, 'object-fit: none must stay transparent right of 30px');
+    assert.equal(out.noneInside.opaque, false, 'non-covering object-fit: none still must report opaque=false');
+  },
+  {},
+));
