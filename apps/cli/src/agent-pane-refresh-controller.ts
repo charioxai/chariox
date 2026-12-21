@@ -48,6 +48,10 @@ type AgentPaneRefreshControllerDeps = {
 export function createAgentPaneRefreshController(
   deps: AgentPaneRefreshControllerDeps,
 ) {
+  let refreshAllGeneration = 0
+  let nextTargetedGeneration = 0
+  const agentGeneration = new Map<string, number>()
+
   const visibleAgentIdForSession = (session: RuntimeSession) =>
     selectResponsePaneAgents(
       session.agents,
@@ -101,14 +105,18 @@ export function createAgentPaneRefreshController(
       return [agentId, retainKernelProjectionNotices(next, current, session.id)]
     }))
     return { ...nextPaneState, paneEntries,
-      visibleEntries: nextPaneState.visibleAgentId ? paneEntries[nextPaneState.visibleAgentId] ?? [] : [],
+      visibleEntries: nextPaneState.visibleAgentId && Object.prototype.hasOwnProperty.call(paneEntries, nextPaneState.visibleAgentId)
+        ? paneEntries[nextPaneState.visibleAgentId] ?? []
+        : [],
       previews: Object.fromEntries(Object.entries(paneEntries).map(([id, entries]) => [id, formatTranscriptPreview(entries)])),
     }
   }
 
   const refresh = async (session: RuntimeSession) => {
+    const generation = ++refreshAllGeneration
+    agentGeneration.clear()
     const nextPaneState = await loadPaneState(session, session.agents)
-    if (!deps.isCurrentSession(session.id)) return
+    if (!deps.isCurrentSession(session.id) || generation !== refreshAllGeneration) return
 
     deps.pruneAuxiliaryAgentPanes(session)
     deps.setCollapsedTurnIdsByAgent(nextPaneState.collapsedTurnIdsByAgent)
@@ -120,6 +128,7 @@ export function createAgentPaneRefreshController(
         : null,
     )
     const visibleEntries = nextPaneState.visibleAgentId
+      && Object.prototype.hasOwnProperty.call(nextPaneState.paneEntries, nextPaneState.visibleAgentId)
       ? nextPaneState.paneEntries[nextPaneState.visibleAgentId]
       : nextPaneState.visibleEntries
     deps.replaceTranscriptEntries(
@@ -150,8 +159,22 @@ export function createAgentPaneRefreshController(
       return
     }
 
+    const baseAllGeneration = refreshAllGeneration
+    const targetedGeneration = ++nextTargetedGeneration
+    for (const agent of requestedAgents) {
+      agentGeneration.set(agent.id, targetedGeneration)
+    }
+
     const nextPaneState = await loadPaneState(session, requestedAgents)
-    if (!deps.isCurrentSession(session.id)) {
+    if (!deps.isCurrentSession(session.id) || refreshAllGeneration !== baseAllGeneration) {
+      return
+    }
+    const activeRequestedIds = new Set(
+      requestedAgents
+        .filter((agent) => agentGeneration.get(agent.id) === targetedGeneration)
+        .map((agent) => agent.id),
+    )
+    if (activeRequestedIds.size === 0) {
       return
     }
 
@@ -161,21 +184,37 @@ export function createAgentPaneRefreshController(
     const currentCollapsedTurnIds = deps.getCollapsedTurnIdsByAgent()
     const mergedCollapsedTurnIds = Object.fromEntries(
       session.agents.flatMap((agent) => {
-        const turnIds = requestedAgentIds.has(agent.id)
-          ? nextPaneState.collapsedTurnIdsByAgent[agent.id]
-          : currentCollapsedTurnIds[agent.id]
+        const turnIds = activeRequestedIds.has(agent.id)
+          ? (Object.prototype.hasOwnProperty.call(nextPaneState.collapsedTurnIdsByAgent, agent.id)
+            ? nextPaneState.collapsedTurnIdsByAgent[agent.id]
+            : undefined)
+          : (Object.prototype.hasOwnProperty.call(currentCollapsedTurnIds, agent.id)
+            ? currentCollapsedTurnIds[agent.id]
+            : undefined)
         return turnIds && turnIds.length > 0 ? [[agent.id, [...turnIds]]] : []
       }),
     )
     const mergedPaneEntries = {
       ...currentPaneEntries,
-      ...Object.fromEntries(Object.entries(nextPaneState.paneEntries).map(([agentId, entries]) => [
-        agentId,
-        adoptLoadedLiveToolRows(entries ?? [], currentPaneEntries[agentId] ?? []),
-      ])),
+      ...Object.fromEntries(
+        Object.entries(nextPaneState.paneEntries)
+          .filter(([agentId]) => activeRequestedIds.has(agentId))
+          .map(([agentId, entries]) => [
+            agentId,
+            adoptLoadedLiveToolRows(
+              entries ?? [],
+              Object.prototype.hasOwnProperty.call(currentPaneEntries, agentId) ? currentPaneEntries[agentId] ?? [] : [],
+            ),
+          ]),
+      ),
     }
     const mergedPreviews = Object.fromEntries(
-      session.agents.map((agent) => [agent.id, formatTranscriptPreview(mergedPaneEntries[agent.id] ?? [])]),
+      session.agents.map((agent) => [
+        agent.id,
+        formatTranscriptPreview(
+          Object.prototype.hasOwnProperty.call(mergedPaneEntries, agent.id) ? mergedPaneEntries[agent.id] ?? [] : [],
+        ),
+      ]),
     )
 
     deps.pruneAuxiliaryAgentPanes(session)
@@ -184,14 +223,17 @@ export function createAgentPaneRefreshController(
     deps.setAgentPaneEntries(mergedPaneEntries)
 
     const visibleAgentId = visibleAgentIdForSession(session)
-    if (visibleAgentId && requestedAgentIds.has(visibleAgentId)) {
+    if (visibleAgentId && activeRequestedIds.has(visibleAgentId)) {
       deps.setNextHistoryCursor(
         nextPaneState.visibleCursor
           ? { agentId: visibleAgentId, cursor: nextPaneState.visibleCursor }
           : null,
       )
+      const nextVisible = Object.prototype.hasOwnProperty.call(mergedPaneEntries, visibleAgentId)
+        ? mergedPaneEntries[visibleAgentId]
+        : undefined
       deps.replaceTranscriptEntries(
-        mergedPaneEntries[visibleAgentId]?.map((entry) => ({ ...entry })) ?? [],
+        nextVisible?.map((entry) => ({ ...entry })) ?? [],
         visibleAgentId,
       )
     }
@@ -207,7 +249,7 @@ export function createAgentPaneRefreshController(
       deps.maxAgentsPerScreen(),
     ))
     for (const agent of requestedAgents) {
-      if (auxiliaryAgentIds.has(agent.id)) {
+      if (activeRequestedIds.has(agent.id) && auxiliaryAgentIds.has(agent.id)) {
         deps.rebuildAuxiliaryAgentPane(agent.id)
       }
     }

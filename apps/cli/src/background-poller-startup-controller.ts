@@ -58,7 +58,8 @@ export function createBackgroundPollerStartupController(
       } else {
         deps.blurPrompt()
       }
-      deps.setLastTranscriptScrollTop(deps.transcriptScrollTop())
+      const scrollTop = deps.transcriptScrollTop()
+      deps.setLastTranscriptScrollTop(Number.isFinite(scrollTop) && scrollTop >= 0 ? scrollTop : 0)
       deps.addResizeListener()
       void deps.pollRoomEnvironmentActivity()
       if (deps.supportsKernelEventStream()) {
@@ -76,6 +77,7 @@ export function createBackgroundPollerStartupController(
     stop() {
       deps.stopConnectionWatchdog()
       if (pollersStarted) {
+        pollersStarted = false
         deps.removeResizeListener()
       }
     },

@@ -52,14 +52,16 @@ export function createAttachedSessionPrimeController(
       session.agents.map((agent) => agent.id),
     )
     if (!owned()) return
-    const entriesByAgent = new Map(outline.agents.map((agent) => {
+    const outlineAgents = Array.isArray(outline?.agents) ? outline.agents : []
+    const outlineNotices = Array.isArray(outline?.notices) ? outline.notices : []
+    const entriesByAgent = new Map(outlineAgents.map((agent) => {
       return [
         agent.agent_id,
         reindexTranscriptEntries(
           hydrateSessionHistoryOutlineAgentEntries(
             agent,
-            agent.agent_id === visibleAgentId && outline.notices?.length
-              ? { roomNotices: outline.notices }
+            agent.agent_id === visibleAgentId && outlineNotices.length
+              ? { roomNotices: outlineNotices }
               : undefined,
           ),
           0,
@@ -71,17 +73,21 @@ export function createAttachedSessionPrimeController(
       deps.setAgentPanePreview(agentId, formatTranscriptPreview(entries))
     }
     const preparedEntries = entriesByAgent.get(visibleAgentId) ?? []
-    const visibleOutlineAgent = outline.agents.find((agent) => agent.agent_id === visibleAgentId)
+    const visibleOutlineAgent = outlineAgents.find((agent) => agent.agent_id === visibleAgentId)
     deps.setDeferredRoomNotices?.(
       session.id,
       visibleAgentId,
       visibleOutlineAgent
-        ? deferredSessionHistoryRoomNotices(visibleOutlineAgent, outline.notices)
+        ? deferredSessionHistoryRoomNotices(visibleOutlineAgent, outlineNotices)
         : [],
     )
 
     deps.replaceTranscriptEntries(cloneTranscriptEntries(preparedEntries), visibleAgentId)
-    deps.setNextHistoryCursor(sessionHistoryCursorForVisibleAgent(outline, visibleAgentId))
+    deps.setNextHistoryCursor(
+      outlineAgents.length > 0
+        ? sessionHistoryCursorForVisibleAgent({ ...outline, agents: outlineAgents, notices: outlineNotices }, visibleAgentId)
+        : null,
+    )
   }
 
   return {
