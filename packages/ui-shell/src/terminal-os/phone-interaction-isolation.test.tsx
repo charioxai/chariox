@@ -10543,3 +10543,31 @@ test("1394 Wave 103: sameOutlineKernelChoices ignores Room/Agent/heartbeat churn
   assert.match(indexSource, /outline=\{kernelChoicesOutline\} roomsStore=\{navigator\.rooms\}/)
   assert.match(indexSource, /assistantMachines\.find\(kernel => kernel\.id === id\)\?\.name/)
 })
+
+test("1394 Wave 104: sameOutlineKernelChoices tracks shared/stale and root kernel hooks consume kernelChoicesOutline to skip Room/Agent churn", async () => {
+  const { sameOutlineKernelChoices } = await import("./kernel-status.js")
+  const { readFileSync } = await import("node:fs")
+  const baseKernel = {
+    id: "k1",
+    name: "Phone",
+    machineName: "oneplus6",
+    lastSeenAt: 1000,
+    heartbeatAt: 1000,
+    connectivity: { state: "connected", protocol: 1041 },
+    connectivityLabel: "Connected",
+    machinePresence: "online",
+    availability: { machineUp: true, shown: true, listed: true },
+    roomList: { state: "ready" },
+    unreadAgentCount: 0,
+    projects: [],
+  } as unknown as Parameters<typeof sameOutlineKernelChoices>[0][number]
+
+  assert.equal(sameOutlineKernelChoices([baseKernel], [{ ...baseKernel, shared: true }]), false)
+  assert.equal(sameOutlineKernelChoices([baseKernel], [{ ...baseKernel, stale: true }]), false)
+
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /useActiveAgentCalls\(navigator, kernelChoicesOutline, cards, announce\)/)
+  assert.match(indexSource, /useMessagesUnread\(navigator, kernelChoicesOutline\)/)
+  assert.match(indexSource, /useReachableStores\(navigator, kernelChoicesOutline\)/)
+  assert.match(indexSource, /useComponentUpdates\(navigator, kernelChoicesOutline, storage\)/)
+})

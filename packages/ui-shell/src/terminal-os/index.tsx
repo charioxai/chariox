@@ -242,6 +242,11 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const agents = useStore(navigator.agents)
   const directory = useStore(navigator.directoryPhase)
   const outline = useMemo(() => navigatorOutline(kernels, rooms, agents), [kernels, rooms, agents])
+  const kernelChoicesOutlineRef = useRef<readonly OutlineKernel[]>([])
+  if (!sameOutlineKernelChoices(kernelChoicesOutlineRef.current, outline)) {
+    kernelChoicesOutlineRef.current = outline
+  }
+  const kernelChoicesOutline = kernelChoicesOutlineRef.current
   const ownedAssistantsController = useMemo(
     () => (providedAssistants ? null : createKernelAssistantsController(navigator)),
     [providedAssistants, navigator],
@@ -262,7 +267,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     recordAnnouncement(current => current === announcement ? null : current)
   }), [announcement])
   const { entries: cards, loadedKernels: inboxLoadedKernels } = usePersonInboxWithLoaded(navigator, outline)
-  const activeAgentCalls = useActiveAgentCalls(navigator, outline, cards, announce)
+  const activeAgentCalls = useActiveAgentCalls(navigator, kernelChoicesOutline, cards, announce)
   // One array per Inbox change: the banner keeps each change until its chunk is in.
   const inbox = useMemo(() => cards.filter(entry => entry.card.kind !== "needs_you" ||
     (entry.card.interaction.cardType !== "incoming_call" && !activeAgentCalls.entries.some(call => call.handover === entry))), [cards, activeAgentCalls.entries])
@@ -274,10 +279,10 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     () => cards.filter(entry => !entry.reconnecting && entry.card.kind === "needs_you" && entry.card.interaction.cardType === "incoming_call"),
     [cards],
   )
-  const { capable, nonSms, total: messagesUnread } = useMessagesUnread(navigator, outline)
-  const stores = useReachableStores(navigator, outline)
-  const smsKernels = useMemo(() => capable.size === 0 ? [] : outline.filter(k => capable.has(k.id)), [outline, capable])
-  const componentUpdates = useComponentUpdates(navigator, outline, storage)
+  const { capable, nonSms, total: messagesUnread } = useMessagesUnread(navigator, kernelChoicesOutline)
+  const stores = useReachableStores(navigator, kernelChoicesOutline)
+  const smsKernels = useMemo(() => capable.size === 0 ? [] : kernelChoicesOutline.filter(k => capable.has(k.id)), [kernelChoicesOutline, capable])
+  const componentUpdates = useComponentUpdates(navigator, kernelChoicesOutline, storage)
   // The Notification center tile counts what waits for the person, as its Inbox tab does; Settings counts the updates waiting on the selected machine.
   const noticePrincipal = session.status === "ready" ? session.principal : null
   const shellPrincipal = session.status === "ready" ? session.principal : session.status === "loading" ? identity.lastPrincipal() : null
@@ -973,11 +978,6 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     phoneFocusedRoomRef.current = nextPhoneFocusedRoom
   }
   const phoneFocusedRoom = phoneFocusedRoomRef.current
-  const kernelChoicesOutlineRef = useRef<readonly OutlineKernel[]>([])
-  if (!sameOutlineKernelChoices(kernelChoicesOutlineRef.current, outline)) {
-    kernelChoicesOutlineRef.current = outline
-  }
-  const kernelChoicesOutline = kernelChoicesOutlineRef.current
   const phoneMachineChip = useMemo(() => <MachineChip compact navigator={navigator} kernels={kernelChoicesOutline} focusedRoom={phoneFocusedRoom} />, [navigator, kernelChoicesOutline, phoneFocusedRoom])
   const phoneUsagePill = useMemo(() => <ProviderUsage compact navigator={navigator} storage={storage} principal={shellPrincipal} />, [navigator, storage, shellPrincipal])
   const activeDeskIdForPhone = desk?.id

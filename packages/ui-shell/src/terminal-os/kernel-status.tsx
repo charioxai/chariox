@@ -102,6 +102,8 @@ export function sameOutlineKernelChoices(prev: readonly OutlineKernel[], next: r
       a.id !== b.id
       || a.name !== b.name
       || a.machineName !== b.machineName
+      || Boolean(a.shared) !== Boolean(b.shared)
+      || Boolean(a.stale) !== Boolean(b.stale)
       || a.lastSeenAt !== b.lastSeenAt
       || a.machinePresence !== b.machinePresence
       || a.availability.machineUp !== b.availability.machineUp
