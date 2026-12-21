@@ -305,8 +305,8 @@ export const prototypeStyles = `
 .terminal-os .prompt-composer::placeholder { color: color-mix(in srgb, var(--muted) 74%, transparent); }
 .terminal-os .send-button { display: grid; width: 32px; height: 32px; place-items: center; border: 0; border-radius: 9px; background: var(--pink); color: var(--on-accent); cursor: pointer; }
 .terminal-os .send-button:disabled { background: var(--surface-selected); color: var(--ink); opacity: .5; cursor: default; }
-.terminal-os .prompt-bar:not(:has(.prompt-settings)) .prompt-box { background: color-mix(in srgb, var(--paper) 68%, var(--panel)); box-shadow: none !important; }
-.terminal-os .prompt-bar:not(:has(.prompt-settings)) .prompt-icon-button { opacity: .55; }
+.terminal-os .prompt-bar:not([data-has-prompt-settings="true"]) .prompt-box { background: color-mix(in srgb, var(--paper) 68%, var(--panel)); box-shadow: none !important; }
+.terminal-os .prompt-bar:not([data-has-prompt-settings="true"]) .prompt-icon-button { opacity: .55; }
 .terminal-os .prompt-option-submenu { min-width: 190px; }
 .terminal-os .send-button .icon { width: 16px; }
 .terminal-os .toast { grid-area: notice; position: relative; padding: 9px 12px; border-bottom: var(--rule); background: var(--ink); color: var(--paper); }

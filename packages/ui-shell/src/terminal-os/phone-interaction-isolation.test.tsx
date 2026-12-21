@@ -34,6 +34,9 @@ import { RoomTerminalList } from "./room-terminal-list.js"
 import { phoneTypeStyles } from "./phone-type-styles.js"
 import { promptBarStyles } from "./prompt-bar-styles.js"
 import { terminalOsStyles } from "./styles.js"
+import { prototypeStyles } from "./prototype-styles.js"
+import { lockScreenStyles } from "./lock-screen-styles.js"
+import { uninstallAppConfirmStyles } from "./uninstall-app-confirm-styles.js"
 import { paneStripStyles } from "./pane-strip-styles.js"
 import { phoneMaterial } from "./phone-material.js"
 import { phoneTerminalStyles } from "./phone-terminal-styles.js"
@@ -1476,4 +1479,33 @@ test("1394 Wave 25: hidden phone feature WindowView skips redundant re-renders o
   // Revealing the window (hidden: true -> false) re-renders immediately with fresh props.
   await renderWith({ hidden: false, featureId: "notifications", revision: 4 })
   assert.equal(featureRenders, 3, "revealing hidden WindowView must re-render immediately")
+})
+
+test("1365 Wave 26: root lock-screen, prompt-bar, and shell-overlay styles replace :has() selectors with explicit host attributes", async t => {
+  assert.equal(lockScreenStyles.includes(":has("), false, "lockScreenStyles must not attach root .terminal-os:has() selectors")
+  assert.match(lockScreenStyles, /\.terminal-os\[data-lock-blanked="true"\]\s*>\s*\.phone-status-bar\b/)
+  assert.match(lockScreenStyles, /\.terminal-os\[data-lock-blanked="true"\]\s*>\s*\.phone-status-bar\s*>\s*\*/)
+  assert.match(lockScreenStyles, /\.terminal-os\[data-lock-blanked="true"\]\s*>\s*\.phone-home-edge\b/)
+
+  assert.equal(prototypeStyles.includes(".prompt-bar:not(:has("), false, "prototypeStyles must not use .prompt-bar:not(:has(.prompt-settings))")
+  assert.match(prototypeStyles, /\.terminal-os\s+\.prompt-bar:not\(\[data-has-prompt-settings="true"\]\)\s+\.prompt-box\b/)
+  assert.match(prototypeStyles, /\.terminal-os\s+\.prompt-bar:not\(\[data-has-prompt-settings="true"\]\)\s+\.prompt-icon-button\b/)
+
+  assert.equal(uninstallAppConfirmStyles.includes(":has("), false, "uninstallAppConfirmStyles must not use .shell-overlay:has()")
+  assert.match(uninstallAppConfirmStyles, /\.terminal-os\s+\.shell-overlay\.uninstall-app-popup-layer\[data-has-phone-sheet="true"\]/)
+
+  assert.equal(terminalOsStyles.includes(".shell-overlay:has("), false, "terminalOsStyles must not use .shell-overlay:has()")
+  assert.match(terminalOsStyles, /\.terminal-os\s+\.shell-overlay\.browser-region-popup-layer:not\(\[data-has-phone-sheet="true"\]\)/)
+
+  // Real shell PromptBar marks data-has-prompt-settings="true" when targeting New Room / an agent.
+  const shell = await mount(t, {
+    compact: true,
+    url: "https://app.test/terminal?kiosk=1&top_inset=32&machine=k1",
+    entries: [{ kernelId: id("k1"), machineId: "machine-1", displayName: "Phone", issuer: "cloud", presence: "online" } as const],
+    beforeStart: codexConfigured,
+  })
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1041 }))
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")
+  assert.ok(bar, "mounted shell should render PromptBar")
+  assert.equal(bar.getAttribute("data-has-prompt-settings"), "true")
 })

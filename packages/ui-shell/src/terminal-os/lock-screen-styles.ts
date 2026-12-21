@@ -522,16 +522,16 @@ export const lockScreenStyles = `
   -webkit-backdrop-filter: var(--frost);
 }
 .terminal-os .phone-status-bar[data-screen-blanked="true"],
-.terminal-os:has(.device-lock-screen[data-screen-blanked="true"]) > .phone-status-bar {
+.terminal-os[data-lock-blanked="true"] > .phone-status-bar {
   background: black;
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   box-shadow: none !important;
 }
-.terminal-os:has(.device-lock-screen[data-screen-blanked="true"]) > .phone-status-bar > * {
+.terminal-os[data-lock-blanked="true"] > .phone-status-bar > * {
   visibility: hidden;
 }
-.terminal-os:has(.device-lock-screen[data-screen-blanked="true"]) > .phone-home-edge {
+.terminal-os[data-lock-blanked="true"] > .phone-home-edge {
   display: none !important;
 }
 @media ${phoneMediaQuery} {

@@ -1398,7 +1398,8 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
     }
   }, [id, current.text, revision, phone.active])
   useComposerSize(input, displayedText, current.attachments.length > 0, phone.active, expanded, skills.chips.length > 0, storageUnavailable)
-  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictation.phase !== "idle" ? "true" : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded} data-phone-typing={phone.active && phone.focused} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
+  const hasPromptSettings = target.kind === "newRoom" || Boolean(agent)
+  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictation.phase !== "idle" ? "true" : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded} data-phone-typing={phone.active && phone.focused} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
     onPointerDownCapture={event => {
       // Keep the keyboard and the tapped control in place until its click opens the picker or sends; mic taps collapse the phone keyboard.
       const targetEl = event.target as Element

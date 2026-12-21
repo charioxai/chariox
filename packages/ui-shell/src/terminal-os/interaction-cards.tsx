@@ -257,7 +257,7 @@ function InteractionDetail({ browser, interaction, asker, askedByName = null, ro
     : null
   const sudoLabels = sudo ? [room ?? sudo.room, machine].filter((value): value is string => Boolean(value)) : []
   return (
-    <Overlay label={sudo ? sudo.title : (resolved.title || kindLabel(interaction))} className={hasBrowserRegion ? "app-popup work-editor-popup browser-region-popup" : "app-popup work-editor-popup"} layer="app-popup-layer" onClose={onClose}>
+    <Overlay label={sudo ? sudo.title : (resolved.title || kindLabel(interaction))} className={hasBrowserRegion ? "app-popup work-editor-popup browser-region-popup" : "app-popup work-editor-popup"} layer={hasBrowserRegion ? "app-popup-layer browser-region-popup-layer" : "app-popup-layer"} onClose={onClose}>
       <div data-interaction-detail={interaction.id}>
         <div className="app-popup-body">
           {showAccessOrigin && machine ? <p className="passkey-popup-meta" data-interaction-target-machine><strong>{runtimeCardCopy.kernel_access_grant.target_machine_label}:</strong> {machine}</p> : null}

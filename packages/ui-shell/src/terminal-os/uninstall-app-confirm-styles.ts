@@ -13,7 +13,7 @@ export const uninstallAppConfirmStyles = `
 .terminal-os .uninstall-app-popup .uninstall-app-error { margin: 0; color: var(--danger); }
 .terminal-os .uninstall-app-popup .dialog-actions { padding-top: var(--density-pad-block); }
 @media (max-width: 700px) {
-  .terminal-os .shell-overlay:has(> .uninstall-app-popup[data-phone-sheet]) {
+  .terminal-os .shell-overlay.uninstall-app-popup-layer[data-has-phone-sheet="true"] {
     background: color-mix(in srgb, var(--ink) 24%, transparent);
   }
   .terminal-os .shell-overlay > .uninstall-app-popup[data-phone-sheet] {

@@ -445,7 +445,7 @@ html[data-route-shell="terminal"] { line-height: normal; }
 
 .terminal-os .agent-terminal > .agent-work-item { flex: none; margin: 10px 0; padding: 12px; border: var(--rule); border-radius: 8px; background: var(--panel); }
 .terminal-os .agent-terminal > .agent-work-item .work-copy, .terminal-os .agent-terminal > .agent-work-item .work-copy > span { white-space: normal; overflow: visible; text-overflow: clip; text-align: left; }
-.terminal-os .shell-overlay:has(> .browser-region-popup:not([data-phone-sheet])) { padding: var(--density-pad-inline); }
+.terminal-os .shell-overlay.browser-region-popup-layer:not([data-has-phone-sheet="true"]) { padding: var(--density-pad-inline); }
 .terminal-os .app-popup.browser-region-popup { max-width: calc(100vw - var(--density-row)); max-height: calc(100vh - var(--density-row)); }
 .terminal-os .interaction-browser-address button { cursor: pointer; }
 
