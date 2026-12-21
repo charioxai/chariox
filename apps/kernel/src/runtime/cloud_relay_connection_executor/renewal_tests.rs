@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11: issuer expiry through the real renewal entry point.
 use super::*;
 use crate::local::LocalDaemonRequest;
@@ -147,7 +148,8 @@ async fn renewal_reaches_the_projection_while_the_app_lock_is_held() {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.user_config.state.path = Some(root.path().join("state.db").display().to_string());
     let expiry = (crate::session::unix_epoch_ms() / 1_000 + 120) * 1_000;
-    let claims = serde_json::json!({"exp": expiry / 1_000,
+    let selected = "wss://owner.example.test/relay";
+    let claims = serde_json::json!({"exp": expiry / 1_000, "aud": selected, "realm_id": "realm-a",
         "public_key_thumbprint": crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key)});
     let token = format!(
         "header.{}.signature",
@@ -159,6 +161,7 @@ async fn renewal_reaches_the_projection_while_the_app_lock_is_held() {
     config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
         api_url: format!("http://{}", listener.local_addr().unwrap()),
         relay_url: "wss://relay.example.test".into(),
+        realm_id: "realm-a".into(),
         kernel_id: Some(config.daemon_id.clone()),
         kernel_credential: Some("synthetic-enrollment".into()),
         ..Default::default()
@@ -182,7 +185,10 @@ async fn renewal_reaches_the_projection_while_the_app_lock_is_held() {
         ensure_cloud_relay_connection(&router.runtime_state(), &projection),
     )
     .await;
-    let installed = projection.snapshot().relay_token;
+    let installed = projection.snapshot();
+    // An unrelated publish can still carry the previous route while the save waits.
+    projection.update(stalled_disk.config().clone());
+    let after_publish = projection.snapshot();
     drop(stalled_disk);
     // Let a late renewal settle so the server task and the app are released either way.
     let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
@@ -191,10 +197,14 @@ async fn renewal_reaches_the_projection_while_the_app_lock_is_held() {
         "renewal must not wait for the app lock behind a stalled disk write"
     );
     assert_eq!(
-        installed.as_deref(),
+        installed.relay_token.as_deref(),
         Some(token.as_str()),
         "the connector reads the projection: the renewed token must be there before the stall ends"
     );
+    for state in [installed, after_publish] {
+        assert_eq!(state.relay_url.as_deref(), Some(selected));
+        assert_eq!(state.cloud_relay.unwrap().relay_url, selected);
+    }
     // The durable write follows once the disk answers.
     let mut durable = None;
     for _ in 0..100 {
@@ -205,6 +215,12 @@ async fn renewal_reaches_the_projection_while_the_app_lock_is_held() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(durable.as_deref(), Some(token.as_str()));
+    let saved = app.lock().await;
+    assert_eq!(saved.config().relay_url.as_deref(), Some(selected));
+    assert_eq!(
+        saved.config().cloud_relay.as_ref().unwrap().relay_url,
+        selected
+    );
 }
 
 /// Row 563 review: a renewal whose own save failed leaves the projection's profile ahead of the app's.
@@ -355,7 +371,9 @@ async fn a_renewal_save_after_undo_remove_recovers_once_storage_answers() {
 /// afterwards, also when T0 carried the Undo Remove mark that T1's save cleared.
 #[tokio::test]
 async fn an_intermediate_renewal_save_keeps_the_newest_renewal_projected_and_saveable() {
-    for removal_pending in [false, true] {
+    for (removal_pending, change_route) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
         let root = crate::test_support::TestWorktree::new("relay-renew-intermediate-save");
         let mut config = crate::config::DaemonConfig::for_tests();
         config.user_config.state.path = Some(root.path().join("state.db").display().to_string());
@@ -380,7 +398,13 @@ async fn an_intermediate_renewal_save_keeps_the_newest_renewal_projected_and_sav
         let mut t1 = durable.clone();
         t1.kernel_removal_pending = false;
         t1.token_expires_at_ms = Some(9_000);
+        if change_route {
+            t1.relay_url = "wss://owner.example.test/relay".into();
+        }
         let mut t2 = t1.clone();
+        if change_route {
+            t2.relay_url = durable.relay_url.clone();
+        }
         t2.token_expires_at_ms = Some(19_000);
         // What the executor passes as `expected` for each save: the baseline at install time.
         let expected_t1 = durable.clone();
@@ -429,6 +453,7 @@ async fn an_intermediate_renewal_save_keeps_the_newest_renewal_projected_and_sav
         let saved = app.config().cloud_relay.clone().unwrap();
         assert!(!saved.kernel_removal_pending);
         assert_eq!(saved.token_expires_at_ms, Some(19_000));
+        assert_eq!(saved.relay_url, durable.relay_url);
         assert_eq!(projection.snapshot().relay_token.as_deref(), Some("t2"));
     }
 }
