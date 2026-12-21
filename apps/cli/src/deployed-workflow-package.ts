@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { readFile, readdir, stat } from "node:fs/promises"
+import { lstat, readFile, readdir } from "node:fs/promises"
 import { basename, join, relative, resolve, sep } from "node:path"
 import { gzipSync } from "node:zlib"
 
@@ -13,6 +13,7 @@ const maxArchiveBytes = 64 * 1024 * 1024
 const maxFileBytes = 64 * 1024 * 1024
 const maxFileCount = 2_048
 const maxUncompressedBytes = 128 * 1024 * 1024
+const maxDirectoryDepth = 64
 
 interface PackageFile {
   readonly path: string
@@ -75,7 +76,8 @@ export async function preparePublicationReleasePackage(
 
 async function packageFiles(root: string): Promise<PackageFile[]> {
   const files: PackageFile[] = []
-  await collectPackageFiles(resolve(root), resolve(root), files)
+  const state = { totalBytes: 0 }
+  await collectPackageFiles(resolve(root), resolve(root), files, state, 0)
   if (files.length === 0) throw new Error("publication package does not contain files")
   if (!files.some((file) => file.path === "deployment-contract.json")) {
     throw new Error("publication package is missing deployment-contract.json")
@@ -83,12 +85,21 @@ async function packageFiles(root: string): Promise<PackageFile[]> {
   return files
 }
 
-async function collectPackageFiles(root: string, directory: string, files: PackageFile[]): Promise<void> {
+async function collectPackageFiles(
+  root: string,
+  directory: string,
+  files: PackageFile[],
+  state: { totalBytes: number },
+  depth: number,
+): Promise<void> {
+  if (depth > maxDirectoryDepth) {
+    throw new Error(`publication package directory depth exceeds ${maxDirectoryDepth}`)
+  }
   const entries = await readdir(directory, { withFileTypes: true })
   for (const entry of entries) {
     const absolutePath = join(directory, entry.name)
     if (entry.isDirectory()) {
-      await collectPackageFiles(root, absolutePath, files)
+      await collectPackageFiles(root, absolutePath, files, state, depth + 1)
       continue
     }
     if (!entry.isFile()) {
@@ -97,20 +108,29 @@ async function collectPackageFiles(root: string, directory: string, files: Packa
     if (files.length >= maxFileCount) {
       throw new Error(`publication package contains more than ${maxFileCount} files`)
     }
-    const fileStat = await stat(absolutePath)
+    const fileStat = await lstat(absolutePath)
+    if (!fileStat.isFile()) {
+      throw new Error(`publication package entry ${packagePath(root, absolutePath)} must be a regular file`)
+    }
     if (fileStat.size > maxFileBytes) {
       throw new Error(`publication package file ${packagePath(root, absolutePath)} exceeds ${maxFileBytes} bytes`)
     }
+    if (state.totalBytes + fileStat.size > maxUncompressedBytes) {
+      throw new Error(`publication package exceeds ${maxUncompressedBytes} uncompressed bytes`)
+    }
     const content = await readFile(absolutePath)
+    if (content.byteLength > maxFileBytes) {
+      throw new Error(`publication package file ${packagePath(root, absolutePath)} exceeds ${maxFileBytes} bytes`)
+    }
+    state.totalBytes += content.byteLength
+    if (state.totalBytes > maxUncompressedBytes) {
+      throw new Error(`publication package exceeds ${maxUncompressedBytes} uncompressed bytes`)
+    }
     files.push({
       path: packagePath(root, absolutePath),
       content,
       executable: (fileStat.mode & 0o111) !== 0,
     })
-  }
-  const totalBytes = files.reduce((sum, file) => sum + file.content.byteLength, 0)
-  if (totalBytes > maxUncompressedBytes) {
-    throw new Error(`publication package exceeds ${maxUncompressedBytes} uncompressed bytes`)
   }
 }
 
@@ -167,18 +187,25 @@ function safeFilename(value: string): string {
   return normalized || "publication-package"
 }
 
+function ownValue(record: Record<string, unknown> | null, key: string): unknown {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined
+}
+
 function requestsPersistentPatch(value: unknown): boolean {
   const config = objectRecord(value)
   if (!config) return false
-  const persistentPatch = config.persistent_patch ?? config.persistentPatch
-  if (persistentPatch === true || objectRecord(persistentPatch)?.enabled === true) return true
-  if (!Array.isArray(config.routes)) return false
-  return config.routes.some((candidate) => {
-    const manipulation = objectRecord(objectRecord(candidate)?.manipulation)
-    return manipulation?.level === "persistent_patch"
-      || manipulation?.level === "persistentPatch"
-      || manipulation?.scope === "persistent"
-      || manipulation?.scope === "deployment"
+  const persistentPatch = ownValue(config, "persistent_patch") ?? ownValue(config, "persistentPatch")
+  if (persistentPatch === true || ownValue(objectRecord(persistentPatch), "enabled") === true) return true
+  const routes = ownValue(config, "routes")
+  if (!Array.isArray(routes)) return false
+  return routes.some((candidate) => {
+    const manipulation = objectRecord(ownValue(objectRecord(candidate), "manipulation"))
+    const level = ownValue(manipulation, "level")
+    const scope = ownValue(manipulation, "scope")
+    return level === "persistent_patch"
+      || level === "persistentPatch"
+      || scope === "persistent"
+      || scope === "deployment"
   })
 }
 

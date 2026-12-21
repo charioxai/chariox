@@ -46,6 +46,9 @@ export async function executeDeploymentSetup(
   setupId: string,
   operations: DeploymentSetupExecutorOperations,
 ): Promise<DeploymentSetupExecutionOutcome> {
+  if (!setupId.trim()) {
+    throw new Error("deployment setup ID must not be empty")
+  }
   let setup = (await getDeploymentSetup(profile, setupId)).setup
   for (let transition = 0; transition < 24; transition += 1) {
     operations.stageChanged?.(setup)
@@ -124,6 +127,9 @@ export async function executeDeploymentSetup(
         })
         break
       }
+      default: {
+        throw new Error(`deployment setup ${setup.id} has unsupported stage ${String(setup.stage)}`)
+      }
     }
   }
   throw new Error(`deployment setup ${setupId} exceeded the transition limit`)
@@ -159,7 +165,8 @@ async function checkpointOrReload(
 function isSetupConflict(error: unknown): boolean {
   if (!(error instanceof DeploymentSetupRequestError) || error.status !== 409) return false
   const body = objectRecord(error.payload)
-  return objectRecord(body?.error)?.code === "deployment_setup_conflict"
+  const err = body && Object.hasOwn(body, "error") ? objectRecord(body.error) : null
+  return Boolean(err && Object.hasOwn(err, "code") && err.code === "deployment_setup_conflict")
 }
 
 function objectRecord(value: unknown): Record<string, unknown> | null {

@@ -56,13 +56,20 @@ export type KernelInventory = {
 
 export async function getKernelInventory(client: LocalIpcClient, getMachineCapability?: () => Promise<MachineAllocationCapability | null | undefined>): Promise<KernelInventory> {
   const response = await client.send<Record<string, unknown>>(getRoomListSnapshotRequest())
-  const payload = expectVariant<{
-    snapshot: RoomListSnapshot
-  }>(response, "RoomListSnapshot").snapshot
+  const envelope = expectVariant<Record<string, unknown>>(response, "RoomListSnapshot")
+  const rawPayload = Object.hasOwn(envelope, "snapshot") ? envelope.snapshot : undefined
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+    throw new Error("The kernel returned an unexpected room list snapshot.")
+  }
+  const payload = rawPayload as RoomListSnapshot
+  const relayStatus = Object.hasOwn(payload, "relay_status") ? payload.relay_status : undefined
+  if (!relayStatus || typeof relayStatus !== "object" || Array.isArray(relayStatus)) {
+    throw new Error("The kernel room list snapshot is missing relay_status.")
+  }
   const [slices, machineAllocationCapability, accountCopy] = await Promise.all([
     listSlices(client).catch(() => []),
     getMachineCapability?.(),
-    payload.relay_status.capabilities?.includes("provider_account_copy_pull_v1")
+    Array.isArray(relayStatus.capabilities) && relayStatus.capabilities.includes("provider_account_copy_pull_v1")
       ? listProviderAccountCopyOffers(client).then(offers => ({ offers, unavailable: false }), () => ({ offers: [], unavailable: true }))
       : Promise.resolve({ offers: [], unavailable: false }),
   ])
@@ -71,14 +78,16 @@ export async function getKernelInventory(client: LocalIpcClient, getMachineCapab
     ...(payload.external_provider_sessions_has_more !== undefined ? { has_more: payload.external_provider_sessions_has_more } : {}),
     ...(payload.external_provider_sessions_next_cursor !== undefined ? { next_cursor: payload.external_provider_sessions_next_cursor } : {}),
   })
+  const sessions = Array.isArray(payload.sessions) ? payload.sessions : []
+  const finiteMs = (value: number) => (Number.isFinite(value) ? value : 0)
   return {
     schemaVersion: payload.schema_version,
     inventoryVersion: payload.inventory_version,
     structuralVersion: payload.structural_version,
     activityRevision: payload.activity_revision,
-    kernelId: payload.relay_status.daemon_id,
-    machineId: payload.relay_status.machine_id,
-    machineAlias: payload.relay_status.machine_alias ?? null,
+    kernelId: relayStatus.daemon_id,
+    machineId: relayStatus.machine_id,
+    machineAlias: relayStatus.machine_alias ?? null,
     launchTarget: payload.launch_target
       ? {
           repositoryState: payload.launch_target.repository_state ?? null,
@@ -86,17 +95,17 @@ export async function getKernelInventory(client: LocalIpcClient, getMachineCapab
           worktreeId: payload.launch_target.worktree_id,
         }
       : null,
-    sessions: (payload.sessions ?? []).map((session) => ({
+    sessions: sessions.map((session) => ({
       ...session,
-      kernel_id: payload.relay_status.daemon_id,
-      machine_id: payload.relay_status.machine_id,
-      machine_alias: payload.relay_status.machine_alias ?? null,
-    })).sort((left, right) => right.created_at_ms - left.created_at_ms),
-    recentSessionIds: (payload.sessions ?? []).map(row => row.id),
-    sessionsTotal: payload.sessions_total ?? payload.sessions?.length ?? 0,
+      kernel_id: relayStatus.daemon_id,
+      machine_id: relayStatus.machine_id,
+      machine_alias: relayStatus.machine_alias ?? null,
+    })).sort((left, right) => finiteMs(right.created_at_ms) - finiteMs(left.created_at_ms)),
+    recentSessionIds: sessions.map(row => row.id),
+    sessionsTotal: payload.sessions_total ?? sessions.length,
     sessionsNextCursor: payload.sessions_next_cursor ?? null,
     projects: payload.projects ?? [],
-    relayStatus: payload.relay_status,
+    relayStatus,
     remoteMachines: (payload.remote_machines ?? []).map(remoteMachineView),
     remoteKernels: payload.remote_kernels ?? [],
     terminals: payload.terminals ?? [],
