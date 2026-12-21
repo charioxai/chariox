@@ -41,8 +41,13 @@ export function bindPageGestures(canvas: HTMLCanvasElement, send: (input: Kernel
     if (!browserCanvasInputState(canvas).focused) canvas.focus?.({ preventScroll: true })
     send({ kind: "click", ...at })
   }
+  const releaseCapture = (pointerId: number) => {
+    if (canvas.hasPointerCapture?.(pointerId) === false) return
+    try { canvas.releasePointerCapture?.(pointerId) } catch { /* capture may already be released */ }
+  }
   const finish = (event: PointerEvent) => {
     const start = pressed, page = viewport(); pressed = null
+    if (start) releaseCapture(start.pointerId)
     if (!start || !page || Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) < 5) return
     const bounds = canvas.getBoundingClientRect()
     const geometry = roomDisplayGeometry(bounds, page, page)
@@ -75,7 +80,9 @@ export function bindPageGestures(canvas: HTMLCanvasElement, send: (input: Kernel
   }
   const cancel = (event: PointerEvent) => {
     if (!event.isTrusted || !pressed || event.pointerId !== pressed.pointerId) return
+    const id = pressed.pointerId
     pressed = null; clearDragReset(); dragged = false
+    releaseCapture(id)
   }
   const mousedown = (event: MouseEvent) => {
     if (event.isTrusted && event.button === 1) event.preventDefault()
@@ -132,6 +139,7 @@ export function bindPageGestures(canvas: HTMLCanvasElement, send: (input: Kernel
   for (const [type, listener] of passiveTouchListeners) canvas.addEventListener(type, listener as EventListener, { passive: true })
   canvas.addEventListener("touchmove", touchmove as EventListener, { passive: false })
   return () => {
+    if (pressed) { const id = pressed.pointerId; pressed = null; releaseCapture(id) }
     cancelScrollFrame()
     clearDragReset()
     for (const [type, listener] of listeners) canvas.removeEventListener(type, listener as EventListener)

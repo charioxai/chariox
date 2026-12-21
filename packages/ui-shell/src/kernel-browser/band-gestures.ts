@@ -31,8 +31,13 @@ export function bindBandGestures(canvas: HTMLCanvasElement, send: (input: Kernel
     const at = point(event)
     if (at) send({ kind: "click", ...at })
   }
+  const releaseCapture = (pointerId: number) => {
+    if (canvas.hasPointerCapture?.(pointerId) === false) return
+    try { canvas.releasePointerCapture?.(pointerId) } catch { /* capture may already be released */ }
+  }
   const finish = (event: PointerEvent) => {
     const start = pressed, page = viewport(); pressed = null
+    if (start) releaseCapture(start.pointerId)
     if (!start || !page || Math.abs(event.clientX - start.clientX) < 6) return
     const bounds = canvas.getBoundingClientRect()
     const geometry = roomDisplayGeometry(bounds, page, page)
@@ -67,7 +72,9 @@ export function bindBandGestures(canvas: HTMLCanvasElement, send: (input: Kernel
   }
   const cancel = (event: PointerEvent) => {
     if (!event.isTrusted || !pressed || event.pointerId !== pressed.pointerId) return
+    const id = pressed.pointerId
     pressed = null; clearDragReset(); dragged = false
+    releaseCapture(id)
   }
   const middle = (event: MouseEvent) => {
     if (event.button !== 1) return
@@ -82,5 +89,9 @@ export function bindBandGestures(canvas: HTMLCanvasElement, send: (input: Kernel
   }
   const listeners = [["click", click], ["pointerdown", down], ["pointermove", move], ["pointerup", up], ["pointercancel", cancel], ["auxclick", middle], ["contextmenu", menu]] as const
   for (const [type, listener] of listeners) canvas.addEventListener(type, listener as EventListener)
-  return () => { clearDragReset(); for (const [type, listener] of listeners) canvas.removeEventListener(type, listener as EventListener) }
+  return () => {
+    if (pressed) { const id = pressed.pointerId; pressed = null; releaseCapture(id) }
+    clearDragReset()
+    for (const [type, listener] of listeners) canvas.removeEventListener(type, listener as EventListener)
+  }
 }
