@@ -64,7 +64,7 @@ export function terminalRuntimeNoticeEntryKey(agentId: string, providerRunId: st
 export function terminalRuntimeNoticeMessageHash(message: string): string {
   let hash = 0
   for (const char of message) {
-    hash = (hash * 31 + char.charCodeAt(0)) >>> 0
+    hash = (hash * 31 + (char.codePointAt(0) ?? char.charCodeAt(0))) >>> 0
   }
   return hash.toString(16)
 }
@@ -80,13 +80,13 @@ function terminalRuntimeNoticeJsonError(message: string): boolean {
     return false
   }
   const record = parsed as Record<string, unknown>
-  if (record.type === "error") {
+  if (Object.hasOwn(record, "type") && record.type === "error") {
     return true
   }
-  const status = record.status
-  if (typeof status === "number" && status >= 400) {
+  const status = Object.hasOwn(record, "status") ? record.status : undefined
+  if (typeof status === "number" && Number.isFinite(status) && status >= 400 && status <= 599) {
     return true
   }
-  const error = record.error
+  const error = Object.hasOwn(record, "error") ? record.error : undefined
   return Boolean(error && typeof error === "object" && !Array.isArray(error))
 }
