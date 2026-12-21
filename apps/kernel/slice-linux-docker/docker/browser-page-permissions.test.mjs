@@ -237,3 +237,108 @@ test('row 1346: microphone and camera getUserMedia stay denied at CDP init and p
     assert.equal(bindingCalls, 0, 'blocked microphone/camera must never raise a permission dialog');
   } finally { f.permissions.clear(); }
 });
+
+test('Row 1449: dropping initiating tab/context re-homes shared permission request to surviving tab and preserves timeout', async () => {
+  const f = fixture(30000);
+  let changes = 0;
+  f.owner.onPermissionChanged = () => { changes++; };
+  f.owner.targetsBySession.set('s2', 't2');
+  f.owner.documentIdsByTarget.set('t2', 'd2');
+  try {
+    f.permissions.observe({
+      method: 'Runtime.executionContextCreated',
+      sessionId: 's2',
+      params: { context: { id: 9, origin: 'https://example.test', auxData: { isDefault: true, frameId: 'f2' } } },
+    });
+    f.request('geolocation', 'tab1-req');
+    f.permissions.observe({
+      method: 'Runtime.bindingCalled',
+      sessionId: 's2',
+      params: {
+        name: permissionBinding,
+        executionContextId: 9,
+        payload: JSON.stringify({ id: 'tab2-req', permission: 'geolocation', op: 'request' }),
+      },
+    });
+    const [initialDialog] = f.owner.dialogDefaults.pending();
+    assert.equal(initialDialog.target_id, 't');
+    assert.equal(initialDialog.document_id, 'd');
+    const changesBeforeDrop = changes;
+
+    // Closing tab 1 must keep the shared dialog alive for tab 2 and re-home target/document.
+    f.permissions.dropTarget('t');
+    await new Promise(r => setImmediate(r));
+    assert.ok(!f.calls.some(c => c.method === 'Runtime.evaluate' && c.params.expression.includes('"tab2-req","denied"')), 'surviving tab must not be denied');
+    const pendingAfterDrop = f.owner.dialogDefaults.pending();
+    assert.equal(pendingAfterDrop.length, 1);
+    const [rehomedDialog] = pendingAfterDrop;
+    assert.equal(rehomedDialog.dialog_id, initialDialog.dialog_id);
+    assert.equal(rehomedDialog.target_id, 't2');
+    assert.equal(rehomedDialog.document_id, 'd2');
+    assert.equal(f.owner.dialogDefaults.current('t2', rehomedDialog.dialog_id, 'd2'), true);
+    assert.ok(changes > changesBeforeDrop, 're-homing to another target must notify permission observers');
+
+    // Old target/document handle must be rejected; answering the re-homed dialog grants tab 2.
+    await assert.rejects(f.permissions.answer(initialDialog, true), { code: 'browser_dialog_invalid' });
+    await f.permissions.answer(rehomedDialog, true);
+    assert.deepEqual(f.owner.dialogDefaults.pending(), []);
+    assert.ok(f.calls.some(c => c.method === 'Runtime.evaluate' && c.sessionId === 's2' && c.params.contextId === 9 && c.params.expression.includes('"tab2-req","granted"')));
+  } finally {
+    f.permissions.clear();
+  }
+
+  // Timeout must still auto-deny after re-homing to another tab (not fail on stale target/document).
+  const fTimeout = fixture(25);
+  fTimeout.owner.targetsBySession.set('s2', 't2');
+  fTimeout.owner.documentIdsByTarget.set('t2', 'd2');
+  try {
+    fTimeout.permissions.observe({
+      method: 'Runtime.executionContextCreated',
+      sessionId: 's2',
+      params: { context: { id: 11, origin: 'https://example.test', auxData: { isDefault: true, frameId: 'f2' } } },
+    });
+    fTimeout.request('notifications', 'tab1-n');
+    fTimeout.permissions.observe({
+      method: 'Runtime.bindingCalled',
+      sessionId: 's2',
+      params: {
+        name: permissionBinding,
+        executionContextId: 11,
+        payload: JSON.stringify({ id: 'tab2-n', permission: 'notifications', op: 'request' }),
+      },
+    });
+    fTimeout.permissions.dropTarget('t');
+    assert.equal(fTimeout.owner.dialogDefaults.pending().length, 1);
+    await new Promise(r => setTimeout(r, 60));
+    assert.deepEqual(fTimeout.owner.dialogDefaults.pending(), []);
+    assert.ok(fTimeout.calls.some(c => c.method === 'Runtime.evaluate' && c.sessionId === 's2' && c.params.contextId === 11 && c.params.expression.includes('"tab2-n","denied"')));
+  } finally {
+    fTimeout.permissions.clear();
+  }
+});
+
+test('Row 1449: destroying initiating subframe context preserves shared permission prompt for surviving main frame', async () => {
+  const f = fixture();
+  try {
+    f.permissions.observe({
+      method: 'Runtime.executionContextCreated',
+      sessionId: 's',
+      params: { context: { id: 9, origin: 'https://example.test', auxData: { isDefault: true, frameId: 'sub' } } },
+    });
+    // Subframe initiates first, main frame joins second, then subframe is destroyed.
+    f.permissions.observe({
+      method: 'Runtime.bindingCalled',
+      sessionId: 's',
+      params: { name: permissionBinding, executionContextId: 9, payload: JSON.stringify({ id: 'sub-req', permission: 'notifications', op: 'request' }) },
+    });
+    f.request('notifications', 'main-req');
+    f.permissions.observe({ method: 'Runtime.executionContextDestroyed', sessionId: 's', params: { executionContextId: 9 } });
+    await new Promise(r => setImmediate(r));
+    assert.equal(f.owner.dialogDefaults.pending().length, 1);
+    assert.ok(!f.calls.some(c => c.method === 'Runtime.evaluate' && c.params.expression.includes('"main-req","denied"')));
+    await f.permissions.answer(f.owner.dialogDefaults.pending()[0], true);
+    assert.ok(f.calls.some(c => c.method === 'Runtime.evaluate' && c.params.contextId === 7 && c.params.expression.includes('"main-req","granted"')));
+  } finally {
+    f.permissions.clear();
+  }
+});
