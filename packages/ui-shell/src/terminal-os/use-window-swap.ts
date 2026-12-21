@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from "react"
+import { useCallback, useEffect, useRef, type PointerEvent as ReactPointerEvent } from "react"
 import { tileLeaves, type Desk } from "@chariox/terminal-os-model"
 import { trackPointerDrag } from "./tab-drag.js"
 
@@ -10,7 +10,7 @@ export function useWindowSwap(desk: Desk, actions: { readonly swapWindows: (firs
   latest.current = { desk, actions }
   useEffect(() => () => cancel.current?.(), [])
   useEffect(() => { if (!active) cancel.current?.() }, [active])
-  return (id: string, event: ReactPointerEvent<HTMLElement>) => {
+  return useCallback((id: string, event: ReactPointerEvent<HTMLElement>) => {
     if (event.button !== 0 || (event.target as Element).closest("button, input, a, .window-tab")) return
     const doc = event.currentTarget.ownerDocument, view = doc.defaultView
     const source = event.currentTarget.closest<HTMLElement>(".window-frame")
@@ -69,5 +69,5 @@ export function useWindowSwap(desk: Desk, actions: { readonly swapWindows: (firs
       latest.current.actions.swapWindows(id, targetId)
     }
     cancel.current = trackPointerDrag(event.pointerId, move, finish, view)
-  }
+  }, [])
 }

@@ -10355,3 +10355,137 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   assert.equal(controls.dataset.phoneBrowserUrl, undefined)
   assert.equal(controls.dataset.phoneBrowserEditing, undefined)
 })
+
+test("1394 Wave 101: Desktop memoizes with stable beginSwap, tabDrag, and placement references so unchanged WindowView skips re-renders", async t => {
+  const { JSDOM } = await import("jsdom")
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevNode = globalThis.Node
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window as unknown as Window & typeof globalThis
+  globalThis.document = dom.window.document
+  globalThis.Node = dom.window.Node
+  globalThis.HTMLElement = dom.window.HTMLElement
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+  const mountNode = dom.window.document.getElementById("root") as HTMLElement
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.Node = prevNode
+    globalThis.HTMLElement = prevHTMLElement
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+    dom.window.close()
+  })
+
+  const { Desktop } = await import("./desktop.js")
+  const { WindowView } = await import("./window-view.js")
+  const { useTabDrag } = await import("./use-tab-drag.js")
+  const { useWindowSwap } = await import("./use-window-swap.js")
+
+  assert.equal((Desktop as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "Desktop must be wrapped in React.memo")
+
+  const frame1 = {
+    id: "w1",
+    activeTabId: "t1",
+    minimized: false,
+    maximized: false,
+    tabs: [{ id: "t1", kind: "feature" as const, title: "Settings", kernel: "k1", feature: "settings" }],
+  }
+  const frame2 = {
+    id: "w2",
+    activeTabId: "t2",
+    minimized: false,
+    maximized: false,
+    tabs: [{ id: "t2", kind: "room" as const, title: "Room", kernel: "k1", roomId: "r1" }],
+  }
+  const deskA = {
+    id: "d1",
+    name: "Desk 1",
+    focusedWindowId: "w1",
+    tiling: { kind: "leaf" as const, id: "w1" },
+    windows: [frame1, frame2],
+  } as unknown as Parameters<typeof Desktop>[0]["desk"]
+  const deskB = { ...deskA } as typeof deskA
+  const noop = () => {}
+  const actions = {
+    popOutWindow: noop,
+    setFloatRect: noop,
+    focusWindow: noop,
+    selectTab: noop,
+    closeTab: noop,
+    closeWindow: noop,
+    maximizeWindow: noop,
+    minimizeWindow: noop,
+    arrangeTabs: noop,
+    moveTab: noop,
+    detachTab: noop,
+    swapWindows: noop,
+    resizeSplit: noop,
+  } as unknown as Parameters<typeof Desktop>[0]["actions"]
+
+  // 1) useTabDrag and useWindowSwap preserve callback and handle identities across re-renders with new desk references.
+  const seenTabDrags: unknown[] = []
+  const seenSwaps: unknown[] = []
+  function HookProbe({ desk }: { readonly desk: typeof deskA }) {
+    seenTabDrags.push(useTabDrag(desk, actions, true))
+    seenSwaps.push(useWindowSwap(desk, actions, true))
+    return null
+  }
+  await act(async () => root.render(<HookProbe desk={deskA} />))
+  await act(async () => root.render(<HookProbe desk={deskB} />))
+  assert.equal(seenTabDrags[0], seenTabDrags[1], "useTabDrag must keep stable object identity while idle")
+  assert.equal(seenSwaps[0], seenSwaps[1], "useWindowSwap must keep stable callback identity across desk renders")
+
+  // 2) WindowView skips re-renders for visible windows when all props stay referentially equal.
+  let visibleTabRenders = 0
+  const renderTab = () => { visibleTabRenders += 1; return <span>content</span> }
+  const tabLabel = () => "Settings"
+  const tabStatus = () => null
+  const placed = { id: "w1", rect: { x: 0, y: 0, w: 1, h: 1 }, z: 1 }
+  const tabDrag = { view: null, begin: noop, consumeClick: () => false }
+  const beginSwap = noop
+  const viewProps = {
+    phone: true,
+    hidden: false,
+    putAway: false,
+    activeMachineId: null,
+    frame: frame1 as never,
+    placed,
+    deskActive: true,
+    focused: true,
+    actions,
+    renderTab,
+    tabStatus,
+    tabLabel,
+    beginSwap,
+    tabDrag,
+  }
+  await act(async () => root.render(<WindowView {...viewProps} />))
+  const afterMount = visibleTabRenders
+  await act(async () => root.render(<WindowView {...viewProps} />))
+  assert.equal(visibleTabRenders, afterMount, "visible WindowView must skip re-render when props are shallow-equal")
+
+  // 3) Desktop preserves stable WindowView props across parent re-renders with a cloned desk keeping the same frame1 object.
+  let desktopRenderTabCalls = 0
+  const deskRenderTab = (tab: { readonly id: string }) => {
+    if (tab.id === "t1") desktopRenderTabCalls += 1
+    return <span>{tab.id}</span>
+  }
+  const builtins = { kept: [], badges: {}, open: noop, menu: noop, beginDrag: noop }
+  const favorites = { rooms: [], projects: [] } as unknown as Parameters<typeof Desktop>[0]["favorites"]
+  const favoriteActions = { openRoom: noop } as unknown as Parameters<typeof Desktop>[0]["favoriteActions"]
+  const apps: Parameters<typeof Desktop>[0]["apps"] = []
+  await act(async () => root.render(
+    <Desktop favorites={favorites} favoriteActions={favoriteActions} apps={apps} openApp={noop} builtins={builtins} desk={deskA} active={true} compact={true} actions={actions} renderTab={deskRenderTab as never} tabStatus={tabStatus} tabLabel={tabLabel} />,
+  ))
+  const baseDeskCalls = desktopRenderTabCalls
+  await act(async () => root.render(
+    <Desktop favorites={favorites} favoriteActions={favoriteActions} apps={apps} openApp={noop} builtins={builtins} desk={deskB} active={true} compact={true} actions={actions} renderTab={deskRenderTab as never} tabStatus={tabStatus} tabLabel={tabLabel} />,
+  ))
+  assert.equal(desktopRenderTabCalls, baseDeskCalls, "Desktop must keep stable placed/tabDrag/beginSwap so unchanged visible WindowView skips re-render")
+})

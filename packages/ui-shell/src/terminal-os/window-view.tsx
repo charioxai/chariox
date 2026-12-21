@@ -92,6 +92,25 @@ function skipHiddenPhoneWindowUpdate(prev: WindowViewProps, next: WindowViewProp
     && sameHiddenFeatureFrame(prev.frame, next.frame)
 }
 
+function sameWindowViewProps(prev: WindowViewProps, next: WindowViewProps): boolean {
+  if (skipHiddenPhoneWindowUpdate(prev, next)) return true
+  return prev.phone === next.phone
+    && prev.hidden === next.hidden
+    && prev.putAway === next.putAway
+    && prev.activeMachineId === next.activeMachineId
+    && prev.tabLabel === next.tabLabel
+    && prev.tabStatus === next.tabStatus
+    && prev.tabAudio === next.tabAudio
+    && prev.tabDrag === next.tabDrag
+    && prev.frame === next.frame
+    && prev.placed === next.placed
+    && prev.focused === next.focused
+    && prev.deskActive === next.deskActive
+    && prev.renderTab === next.renderTab
+    && prev.beginSwap === next.beginSwap
+    && prev.actions === next.actions
+}
+
 export const WindowView = memo(function WindowView({ phone, hidden, putAway = false, activeMachineId = null, beginSwap, frame, placed, deskActive, focused, actions, renderTab, tabStatus, tabAudio, tabLabel, tabDrag }: WindowViewProps) {
   const frameRef = useRef<HTMLElement | null>(null)
   const lastControl = useRef<HTMLElement | null>(null)
@@ -268,7 +287,7 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
       {frame.float && !frame.maximized && !phone && !actions.returnWindow ? ["n", "e", "s", "w", "ne", "se", "sw", "nw"].map(edge => <span key={edge} className={`window-resize-handle resize-${edge}`} data-window-resize={edge} aria-hidden="true" onPointerDown={event => beginFloat(event, edge)} />) : null}
     </section>
   )
-}, skipHiddenPhoneWindowUpdate)
+}, sameWindowViewProps)
 
 /** Most recently visited Room tabs kept mounted per window so switching Rooms stays instant while bounding memory. */
 export const retainedRoomTabsLimit = 4

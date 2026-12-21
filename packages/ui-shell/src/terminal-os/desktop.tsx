@@ -5,7 +5,7 @@ import { useAppVisibility } from "./data/use-messages-unread.js"
 import { memo, useCallback, useEffect, useMemo, useRef, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 
-import { activeTabForFrame, desktopLayout, displayedTabArrangement, frameMachineOwner, isFramePutAway, tabsForFrame, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
+import { activeTabForFrame, desktopLayout, displayedTabArrangement, frameMachineOwner, isFramePutAway, tabsForFrame, type Desk, type PlacedWindow, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 
 import type { MachineAppEntry } from "./machine-apps.js"
 import type { FavoriteEntries } from "./favorite-entries.js"
@@ -175,21 +175,42 @@ const DesktopHomeGrid = memo(function DesktopHomeGrid({ showStore, kept, badges,
   )
 })
 
-export function Desktop({ favorites, favoriteActions, apps, openApp, builtins, desk, active, compact, actions, renderTab, tabStatus, tabAudio, tabLabel }: { readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly apps: readonly MachineAppEntry[]; readonly openApp: (app: MachineAppEntry) => void; readonly builtins: DesktopBuiltins; readonly tabLabel: (tab: WindowTab) => string; readonly tabStatus: (tab: WindowTab) => "unread" | "waiting" | null; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly desk: Desk; readonly active: boolean; readonly compact: boolean; readonly actions: DesktopActions; readonly renderTab: (tab: WindowTab, windowId: string, focused: boolean, tabActive?: boolean) => ReactNode }) {
+export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps, openApp, builtins, desk, active, compact, actions, renderTab, tabStatus, tabAudio, tabLabel }: { readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly apps: readonly MachineAppEntry[]; readonly openApp: (app: MachineAppEntry) => void; readonly builtins: DesktopBuiltins; readonly tabLabel: (tab: WindowTab) => string; readonly tabStatus: (tab: WindowTab) => "unread" | "waiting" | null; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly desk: Desk; readonly active: boolean; readonly compact: boolean; readonly actions: DesktopActions; readonly renderTab: (tab: WindowTab, windowId: string, focused: boolean, tabActive?: boolean) => ReactNode }) {
   const visible = useAppVisibility()
   const storeApp = launcherApps.find(app => app.id === "store")
   const showStore = !storeApp || visible(storeApp)
   const area = useRef<HTMLElement | null>(null)
   const tabDrag = useTabDrag(desk, actions, active)
+  const tabDragHandle = useMemo(
+    () => ({ view: tabDrag.drag, begin: tabDrag.begin, consumeClick: tabDrag.consumeClick }),
+    [tabDrag.drag, tabDrag.begin, tabDrag.consumeClick],
+  )
   const beginSwap = useWindowSwap(desk, actions, active)
   const layout = desktopLayout(desk, { compact })
   const visited = useRef(new Set<string>())
+  const placementCache = useRef(new Map<string, PlacedWindow>())
   const prevMachine = useRef<string | null | undefined>(desk.activeMachineId)
   const switchPhase = useRef<"" | "a" | "b">("")
   if (active && desk.activeMachineId && prevMachine.current && prevMachine.current !== desk.activeMachineId) switchPhase.current = switchPhase.current === "a" ? "b" : "a"
   if (desk.activeMachineId !== undefined) prevMachine.current = desk.activeMachineId
   const phone = compact && !actions.returnWindow
   const placement = new Map([...layout.tiles, ...layout.floats].map(entry => [entry.id, entry]))
+  const stablePlaced = (frameId: string, entry: PlacedWindow | undefined): PlacedWindow => {
+    const prev = placementCache.current.get(frameId)
+    const x = entry?.rect.x ?? 0
+    const y = entry?.rect.y ?? 0
+    const w = entry?.rect.w ?? 1
+    const h = entry?.rect.h ?? 1
+    const z = entry?.z ?? 0
+    if (prev && prev.id === frameId && prev.z === z && prev.rect.x === x && prev.rect.y === y && prev.rect.w === w && prev.rect.h === h) return prev
+    const next: PlacedWindow = entry ?? { id: frameId, rect: { x, y, w, h }, z }
+    placementCache.current.set(frameId, next)
+    return next
+  }
+  const activeFrameIds = new Set(desk.windows.map(frame => frame.id))
+  for (const id of placementCache.current.keys()) {
+    if (!activeFrameIds.has(id)) placementCache.current.delete(id)
+  }
   const builtinsRef = useRef(builtins)
   builtinsRef.current = builtins
   const openAppRef = useRef(openApp)
@@ -229,7 +250,7 @@ export function Desktop({ favorites, favoriteActions, apps, openApp, builtins, d
           if (hidden && (!retain || !visited.current.has(frame.id) || isPoppedOutFrame(frame))) return null
           // Keep the frame at the same DOM position. Reparenting an iframe reloads even a verified App document,
           // and keeping put-away machine windows mounted preserves running terminals, browser pages, Files, and Vault.
-          return <WindowView key={frame.id} phone={phone} hidden={hidden} putAway={putAway} activeMachineId={desk.activeMachineId ?? null} frame={frame} placed={entry ?? { id: frame.id, rect: { x: 0, y: 0, w: 1, h: 1 }, z: 0 }} deskActive={active && !putAway} focused={focused && !hidden} actions={actions} renderTab={renderTab} tabStatus={tabStatus} tabAudio={tabAudio} tabLabel={tabLabel} beginSwap={beginSwap} tabDrag={{ view: tabDrag.drag, begin: tabDrag.begin, consumeClick: tabDrag.consumeClick }} />
+          return <WindowView key={frame.id} phone={phone} hidden={hidden} putAway={putAway} activeMachineId={desk.activeMachineId ?? null} frame={frame} placed={stablePlaced(frame.id, entry)} deskActive={active && !putAway} focused={focused && !hidden} actions={actions} renderTab={renderTab} tabStatus={tabStatus} tabAudio={tabAudio} tabLabel={tabLabel} beginSwap={beginSwap} tabDrag={tabDragHandle} />
         })}
         {layout.splits.map(split => <Splitter key={split.path} split={split} desktop={area} onResize={actions.resizeSplit} />)}
       </div>
@@ -241,4 +262,4 @@ export function Desktop({ favorites, favoriteActions, apps, openApp, builtins, d
       ) : null}
     </main>
   )
-}
+})
