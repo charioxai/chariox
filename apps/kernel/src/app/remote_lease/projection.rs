@@ -408,8 +408,10 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .as_ref()
             .and_then(|turn| turn.provider_termination.clone());
         let failure = completed_turn
-            .and_then(|turn| turn.outcome)
-            .filter(crate::provider::TurnOutcome::is_error);
+            .as_ref()
+            .and_then(|turn| turn.outcome.as_ref())
+            .filter(|outcome| outcome.is_error())
+            .cloned();
         let mut drained_completions = self
             .app
             .terminal
@@ -779,25 +781,44 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 }
             }
         }
+        // A worker can settle between drains after its output has already reached
+        // home. Recover the matching prompt's completion even when this drain
+        // neither settled the prompt nor received a terminal completion record.
+        let settled_home_turn = completed_turn.as_ref().filter(|_| {
+            active_home_prompt_id.is_some()
+                && !requires_explicit_completion
+                && !completion_already_projected
+        });
         if completions.is_empty()
             && !completion_waits_for_runtime_tools
             && !backing_prompt_active
             && !explicit_completion_waiting
             && !((requires_explicit_completion || provider_run_failed || provider_run_ended)
                 && completion_already_projected)
-            && (settled_quiet
+            && (settled_home_turn.is_some()
+                || settled_quiet
                 || (requires_explicit_completion && provider_run_has_projected_output)
                 || provider_run_ended
                 || provider_run_failed)
         {
-            let message_id = leased_synthetic_completion_message_id(
-                &leased_agent,
-                provider_run_id,
-                backing_active_prompt_id.as_deref(),
-                latest_home_origin_prompt_key.as_deref(),
-                latest_output_history_completion_key.as_deref(),
-                &output_chunks,
-            );
+            let (message_id, completed_at_ms) = if let Some(turn) = settled_home_turn {
+                (
+                    format!("prompt-complete:{}", turn.prompt_id),
+                    turn.completed_at_ms,
+                )
+            } else {
+                (
+                    leased_synthetic_completion_message_id(
+                        &leased_agent,
+                        provider_run_id,
+                        backing_active_prompt_id.as_deref(),
+                        latest_home_origin_prompt_key.as_deref(),
+                        latest_output_history_completion_key.as_deref(),
+                        &output_chunks,
+                    ),
+                    crate::session::unix_epoch_ms(),
+                )
+            };
             let completion_key =
                 leased_provider_run_completion_key(&leased_agent, provider_run_id, &message_id);
             if !leased_agent
@@ -810,7 +831,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     background_notifications: Vec::new(),
                     failure: failure.clone(),
                     message_id,
-                    completed_at_ms: crate::session::unix_epoch_ms(),
+                    completed_at_ms,
                     home_prompt_id: home_prompt_id.clone(),
                     provider_termination: provider_termination.clone(),
                 });
@@ -3814,13 +3835,14 @@ mod explicit_completion_tests {
             &leased.backing_agent_id,
         )
         .unwrap();
+        let settled_at = crate::session::unix_epoch_ms();
         app.completed_git_turn_snapshot_store()
             .record_prompt_settlement(
                 &leased.backing_session_id,
                 &leased.backing_agent_id,
                 &run,
                 &prompt,
-                crate::session::unix_epoch_ms(),
+                settled_at,
                 Some(prompt.created_at_ms()),
                 crate::git_observer::CompletedTurnSettlementStatus::Completed,
             );
@@ -3828,6 +3850,11 @@ mod explicit_completion_tests {
             drain(&mut app).expect("the settled worker turn must reach home");
         assert_eq!(completions.len(), 1);
         assert_eq!(completions[0].home_prompt_id.as_deref(), Some(home));
+        assert_eq!(
+            completions[0].message_id,
+            format!("prompt-complete:{}", prompt.id())
+        );
+        assert_eq!(completions[0].completed_at_ms, settled_at);
         assert!(completions[0].failure.is_none());
         if let Some((_, RelayPeerEvent::LeasedRuntimeProjection { completions, .. })) =
             drain(&mut app)
