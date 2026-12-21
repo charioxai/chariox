@@ -1719,7 +1719,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     const topBox = node => {
       let [x, y, width, height] = hostBox(node);
-      for (let view = node.ownerDocument.defaultView; view && view !== window; view = view.parent) { const owner = view.frameElement; if (!owner) break; const b = owner.getBoundingClientRect(); x += b.x + owner.clientLeft; y += b.y + owner.clientTop; }
+      for (let view = node.ownerDocument.defaultView; view && view !== window; view = view.parent) {
+        const owner = view.frameElement;
+        if (!owner) break;
+        const b = owner.getBoundingClientRect(), style = owner.ownerDocument?.defaultView?.getComputedStyle?.(owner);
+        x += b.x + owner.clientLeft + (parseFloat(style?.paddingLeft) || 0);
+        y += b.y + owner.clientTop + (parseFloat(style?.paddingTop) || 0);
+      }
       return [x, y, width, height];
     };
     // What a closed root's content paints, which can lie outside its host's own box (a 0x0 host with fixed content),
@@ -1746,7 +1752,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const inSubtree = (root, target) => {
       for (let at = target, depth = 0; at && depth < DEPTH; depth++) {
         if (at === root) return true;
-        at = at.parentElement ?? (at.parentNode instanceof ShadowRoot ? at.parentNode.host : null);
+        at = at.assignedSlot ?? at.parentElement ?? (at.parentNode?.nodeType === 11 ? at.parentNode.host : null);
       }
       return false;
     };
@@ -1845,7 +1851,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const owner=view.frameElement;if(!owner)throw new Error('mirror2 frame unavailable');
         // The owner's origin maps the child by translation only: a rotated/scaled owner (or ancestor of it) would misplace the crop.
         if(moved(owner))throw new Error('mirror2 region frame transformed');
-        const r=owner.getBoundingClientRect(),style=getComputedStyle(owner),x=r.x+owner.clientLeft+(parseFloat(style.paddingLeft)||0),y=r.y+owner.clientTop+(parseFloat(style.paddingTop)||0);
+        const r=owner.getBoundingClientRect(),style=owner.ownerDocument?.defaultView?.getComputedStyle?.(owner)??getComputedStyle(owner),x=r.x+owner.clientLeft+(parseFloat(style.paddingLeft)||0),y=r.y+owner.clientTop+(parseFloat(style.paddingTop)||0);
         bounds=[bounds[0]+x,bounds[1]+y,bounds[2],bounds[3]];clip=[clip[0]+x,clip[1]+y,clip[2],clip[3]];
         clip=clipAncestors(owner,intersect(clip,[0,0,view.parent.innerWidth,view.parent.innerHeight]));
       }

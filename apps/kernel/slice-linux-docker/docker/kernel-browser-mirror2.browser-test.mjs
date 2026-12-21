@@ -4359,3 +4359,44 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: opaqueBoxes includes iframe padding in topBox and keeps cross-realm shadow fullscreen tiles visible', () => mirrored(
+  `<style>*{margin:0;box-sizing:content-box}iframe{position:absolute;left:20px;top:30px;width:240px;height:160px;border:4px solid #333;padding:24px 0 0 32px}</style>
+   <iframe id="child" src="/child.html"></iframe>`,
+  async ({ next, host, subscription_id }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const out = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const frame = document.getElementById('child');
+      const childDoc = frame.contentDocument;
+      const hostEl = childDoc.getElementById('host');
+      const srCanvas = hostEl.shadowRoot.getElementById('cShadow');
+      const boxesBefore = obs.opaqueBoxes();
+      const shadowId = obs.idOfNode.call(srCanvas);
+      const beforeEntry = boxesBefore.find(b => b.id === shadowId);
+      // Simulate childDoc.fullscreenElement === hostEl (same-origin iframe fullscreen host whose
+      // canvas lives inside childDoc's ShadowRoot — a different realm's ShadowRoot!).
+      Object.defineProperty(childDoc, 'fullscreenElement', { configurable: true, get: () => hostEl });
+      const boxesDuringFs = obs.opaqueBoxes();
+      const keptDuringFs = boxesDuringFs.some(b => b.id === shadowId);
+      return { beforeBox: beforeEntry?.box ?? null, keptDuringFs };
+    })()`);
+    // iframe left(20) + border(4) + paddingLeft(32) + canvas left(10) = 66
+    // iframe top(30) + border(4) + paddingTop(24) + canvas top(12) = 70
+    assert.deepEqual(out.beforeBox, [66, 70, 80, 50], 'topBox must include iframe paddingLeft and paddingTop');
+    assert.equal(out.keptDuringFs, true, 'canvas inside same-origin iframe ShadowRoot must not be fullscreen-occluded when its shadow host is fullscreenElement');
+  },
+  {
+    '/child.html': {
+      type: 'text/html',
+      body: `<!doctype html><style>*{margin:0}</style><div id="host"></div><script>
+        const host = document.getElementById('host');
+        const sr = host.attachShadow({ mode: 'open' });
+        sr.innerHTML = '<canvas id="cShadow" width="80" height="50" style="position:absolute;left:10px;top:12px;width:80px;height:50px"></canvas>';
+        const c = sr.getElementById('cShadow');
+        const ctx = c.getContext('2d'); ctx.fillStyle = '#228855'; ctx.fillRect(0, 0, 80, 50);
+      </script>`,
+    },
+  },
+));
