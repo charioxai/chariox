@@ -16,7 +16,7 @@ test('MP-08/MP-10 native repairs cover only their pixels and retire on the next 
   await sink.commit({image:{n:2,close(){},clone(){return {n:2,close(){}}}},decodedAt:0,writtenAt:1},{key:false});assert.equal(canvas.style.opacity,'0');assert.equal(sink.overlayActive,false);
   sink.snapshot(canvas.getContext('2d'));assert.deepEqual(drawn,['clear','clear',2]);
   await sink.commit({image:{n:3,close(){},clone(){return {n:3,close(){}}}},decodedAt:0,writtenAt:1},{key:true});assert.equal(canvas.style.opacity,'0');assert.equal(sink.overlayActive,false);
-  sink.close({preserveFrame:true});assert.deepEqual(drawn,['clear','clear',2,'clear',3,'flattened']);assert.equal(canvas.style.opacity,'');
+  sink.close({preserveFrame:true});assert.deepEqual(drawn,['clear','clear',2,3,'flattened']);assert.equal(canvas.style.opacity,'');
  }finally{globalThis.OffscreenCanvas=prior;}
 });
 test('MP-08/MP-10 hiding between decode and rAF leaves output retirement to the presenter',async()=>{
@@ -394,4 +394,27 @@ test('sibling video sink mirrors canvas visibility, display:none, and z-index ac
    assert.equal(computedCalls,before);
   }finally{sink.close()}
  }finally{globalThis.MutationObserver=priorMutation}
+});
+test('retireOverlay clears the overlay canvas once per overlay revision instead of every video frame',async()=>{
+ let clears=0;
+ const make=()=>{let context;const node={width:8,height:8,isConnected:true,style:{},dataset:{},setAttribute(){},remove(){}};
+  node.getContext=()=>context??=({clearRect(){clears++},drawImage(){}});return node;};
+ const document={hidden:false,defaultView:{getComputedStyle:()=>({position:'relative',objectFit:'fill'})},createElement:()=>make()};
+ const canvas=make();canvas.ownerDocument=document;canvas.parentElement={style:{},insertBefore(){}};
+ const sink=new VideoSink(canvas,()=>{},{direct:true});
+ const frame=()=>({image:{close(){},clone(){return {close(){}}}},decodedAt:1});
+ try{
+  sink.setup({});
+  await sink.commit(frame(),{width:8,height:8});
+  sink.firstPresented();
+  const afterFirst=clears;
+  assert.equal(afterFirst,1);
+  await sink.commit(frame(),{width:8,height:8});
+  await sink.commit(frame(),{width:8,height:8});
+  assert.equal(clears,afterFirst,'steady video frames must not clearRect the already-retired overlay canvas');
+  sink.overlay({width:8,height:8});
+  const afterOverlay=clears;
+  await sink.commit(frame(),{width:8,height:8});
+  assert.equal(clears,afterOverlay+1,'a new overlay revision clears once on the next video frame');
+ }finally{sink.close()}
 });
