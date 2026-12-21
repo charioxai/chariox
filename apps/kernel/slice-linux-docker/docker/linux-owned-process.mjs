@@ -6,8 +6,13 @@ async function identity(pid, read = readFile) {
   if (!validOwnedPid(pid)) return null;
   try {
     const stat = await read(`/proc/${pid}/stat`, 'utf8');
-    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    return { pid, parent: Number(fields[1]), started: fields[19], state: fields[0] };
+    const close = stat.lastIndexOf(')');
+    if (close < 0) return null;
+    const fields = stat.slice(close + 2).split(' ');
+    const parent = Number(fields[1]);
+    const started = fields[19];
+    if (!Number.isSafeInteger(parent) || !started || !/^\d+$/.test(started)) return null;
+    return { pid, parent, started, state: fields[0] };
   } catch (error) { if (error.code === 'ENOENT' || error.code === 'ESRCH') return null; throw error; }
 }
 export async function processIdentity(pid, parent = process.pid) {
@@ -31,20 +36,25 @@ export async function signalOwned(item, signal) {
   return true;
 }
 export async function settleOwned(children, known = []) {
-  const roots = children.filter(item => item.identity && item.child.exitCode === null && item.child.signalCode === null).map(item => item.identity);
-  // Previously verified descendants can outlive a graceful parent exit.
-  const owned = [...new Map([...known,...await descendants(roots)].map(item=>[item.pid,item])).values()];
-  for (const item of owned) await signalOwned(item, 'SIGTERM');
-  for (let n = 0; n < 40 && children.some(({child}) => child.exitCode === null && child.signalCode === null); n++) await delay(25);
-  for (const item of owned) await signalOwned(item, 'SIGKILL');
-  await Promise.all(children.map(({child}) => child.exitCode !== null || child.signalCode !== null ? undefined : new Promise(resolve => child.once('exit', resolve))));
-  // Readiness pipes can be inherited by daemon descendants. Retire all owned
-  // parent descriptors even after exit, so no reader keeps the kernel alive.
-  for(const {child} of children)for(const stream of child.stdio??[])stream?.destroy?.();
+  const isRunning = child => Boolean(child?.pid) && child.exitCode === null && child.signalCode === null;
+  try {
+    const roots = children.filter(item => item.identity && isRunning(item.child)).map(item => item.identity);
+    // Previously verified descendants can outlive a graceful parent exit.
+    const owned = [...new Map([...known,...await descendants(roots)].map(item=>[item.pid,item])).values()];
+    for (const item of owned) await signalOwned(item, 'SIGTERM');
+    for (let n = 0; n < 40 && children.some(({child}) => isRunning(child)); n++) await delay(25);
+    for (const item of owned) await signalOwned(item, 'SIGKILL');
+    await Promise.all(children.map(({child}) => !isRunning(child) ? undefined : new Promise(resolve => child.once('exit', resolve))));
+  } finally {
+    // Readiness pipes can be inherited by daemon descendants. Retire all owned
+    // parent descriptors even after exit, so no reader keeps the kernel alive.
+    for(const {child} of children)for(const stream of child?.stdio??[])stream?.destroy?.();
+  }
 }
 
 export async function isOwnedAlive(item) {
-  const current=await identity(item?.pid);
+  if (!item || typeof item.started !== 'string' || !item.started) return false;
+  const current=await identity(item.pid);
   return Boolean(current && current.started===item.started && current.state!=='Z');
 }
 

@@ -49,3 +49,21 @@ test('MP-08/MP-10/MP-11 observation discovers a real child forked by a non-main 
  }finally{if(root)await settleOwned([{child,identity:root}],known)}
  for(const item of known)assert.equal(await isOwnedAlive(item),false);
 });
+
+test('Row 1449: settleOwned settles unspawned children without hanging and identity rejects truncated stat lines',async()=>{
+ const {EventEmitter}=await import('node:events');
+ const {settleOwned,isOwnedAlive}=await import('./linux-owned-process.mjs');
+ let destroyed=false;
+ const unspawned=Object.assign(new EventEmitter(),{pid:undefined,exitCode:null,signalCode:null,stdio:[{destroy(){destroyed=true;}}]});
+ const result=await Promise.race([
+  settleOwned([{child:unspawned,identity:null}]).then(()=>'settled'),
+  new Promise(resolve=>setTimeout(()=>resolve('hung'),250)),
+ ]);
+ assert.equal(result,'settled','settleOwned must not hang on a failed-spawn child with no pid');
+ assert.equal(destroyed,true,'settleOwned must still destroy stdio streams on unspawned children');
+
+ const f=fixture();
+ f.files.set('/proc/3100/stat','3100 truncated without close paren');
+ assert.deepEqual(await observedDescendants([{pid:3100,parent:3000,started:undefined}],f),[]);
+ assert.equal(await isOwnedAlive({pid:process.pid,started:undefined}),false);
+});
