@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 def scope(request):
-    if set(request) - {'values', 'fill'} != {'processes', 'browser_processes', 'browser_protection'}:
+    if not isinstance(request, dict) or set(request) - {'values', 'fill'} != {'processes', 'browser_processes', 'browser_protection'}:
         raise ValueError('desktop protection request')
     # Owner 2026-10-09: only live Vault-filled plain fields contribute masks.
     values = request.get('values', [])
@@ -22,7 +22,7 @@ def scope(request):
     if not isinstance(request.get('fill', False), bool):
         raise ValueError('desktop fill flag')
     for field in ('processes', 'browser_processes'):
-        if not isinstance(request[field], list) or len(request[field]) > 256:
+        if not isinstance(request[field], list) or len(request[field]) > 256 or not all(isinstance(item, dict) for item in request[field]):
             raise ValueError('desktop process scope')
     if request['browser_protection'] is not None and not isinstance(request['browser_protection'], dict):
         raise ValueError('desktop browser protection')
@@ -40,20 +40,24 @@ def answer(request, snapshot):
     except ValueError:
         # A filled window that cannot be placed yet is uncertain, not fatal: no masks, so the kernel withholds the frame and asks again.
         tree = {'available': False, 'complete': False}
+    if not isinstance(tree, dict):
+        tree = {'available': False, 'complete': False}
     # A window whose filled field cannot be placed is covered whole, after a short grace for the placement to settle.
     if tree.get('unplaced'):
-        unplaced_since = unplaced_since if unplaced_since is not None else time.monotonic()
-        if time.monotonic() - unplaced_since < UNPLACED_GRACE:
+        now = time.monotonic()
+        unplaced_since = unplaced_since if unplaced_since is not None else now
+        if now - unplaced_since < UNPLACED_GRACE:
             tree = {'available': False, 'complete': False}
     else:
         unplaced_since = None
     digest = hashlib.sha256(json.dumps(tree, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
     # Native password widgets already paint dots. Preserve the desktop and
     # apply only the filled-field rectangles supplied by the snapshot.
-    usable = tree.get('available') and tree.get('complete')
+    raw_masks = tree.get('masks', tree.get('uncovered', []))
+    usable = tree.get('available') is True and tree.get('complete') is True and isinstance(raw_masks, list)
     # Fixed-label diagnostics only: why masks are absent, never page data.
     state = [int(bool(tree.get(key))) for key in ('available', 'complete', 'protected')] + [int(tree.get('browser_withheld', 0) or 0)]
-    return {'digest': digest, 'masks': tree.get('masks', tree.get('uncovered', [])) if usable else None, 'state': state}
+    return {'digest': digest, 'masks': raw_masks if usable else None, 'state': state}
 
 
 def main():
