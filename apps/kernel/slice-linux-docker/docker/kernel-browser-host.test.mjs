@@ -3667,6 +3667,26 @@ test('browsertools: full_page falls back to JPEG for a page whose PNG is too lar
   assert.equal(sent.slice(before).filter(call => call.method === 'Page.captureScreenshot').length, 0, 'no unmasked pixels are captured');
 }));
 
+test('Row 1449: full_page refuses unknown protection flipped mid-metrics on a viewport-sized protected page and rejects non-finite content width', () => using(async ({ host, connection, sent }) => {
+  const opened = await host.request({ op: 'open', url: 'about:blank' });
+  const tab = host.tabs.get(opened.tab_id);
+  host.protection = { values: [], targets: [{ kind: 'browser', target_id: tab.target_id, document_id: tab.document_id, value_hash: 'unbound' }], unknown: false };
+  withCdp(connection, method => {
+    if (method === 'Page.getLayoutMetrics') {
+      host.protection = { ...host.protection, unknown: true };
+      return { cssContentSize: { width: 1280, height: 800 }, cssVisualViewport: { pageX: 0, pageY: 0 } };
+    }
+    return undefined;
+  });
+  const before = sent.length;
+  await assert.rejects(host.request(agentShot(opened, { full_page: true })), error => error.reason === 'full_page_protected');
+  assert.equal(sent.slice(before).filter(call => call.method === 'Page.captureScreenshot').length, 0);
+
+  host.protection = { values: [], targets: [], unknown: false };
+  withCdp(connection, method => method === 'Page.getLayoutMetrics' ? { cssContentSize: { width: Infinity, height: 800 }, cssVisualViewport: { pageX: 0, pageY: 0 } } : undefined);
+  await assert.rejects(host.request(agentShot(opened, { full_page: true })), error => error.reason === 'image_too_large');
+}));
+
 // MP-08/MP-09/MP-10/MP-11: browsertools r1 op 2 through the host: agents save, nobody else does.
 test('browsertools: save writes into the workspace for an agent and is refused for anyone else', () => using(async ({ host }, root) => {
   const opened = await host.request({ op: 'open', url: 'about:blank' });
