@@ -2465,6 +2465,7 @@ test("1394 Wave 41: phone NotificationCenterWindow trims off-screen cards when h
   window.cancelAnimationFrame = (id: number) => clearTimeout(id)
 
   const host = document.createElement("div")
+  host.className = "window-body"
   document.body.appendChild(host)
   const root = createRoot(host)
   t.after(async () => {
@@ -2557,10 +2558,21 @@ test("1394 Wave 41: phone NotificationCenterWindow trims off-screen cards when h
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
   assert.equal(host.querySelectorAll(".center-card").length, 24, "warm reveal expands back to 24 cards after settle")
 
-  // Hiding while scrolled down preserves all 24 cards so scroll offset is never disrupted.
-  const list = host.querySelector<HTMLElement>(".center-list")!
-  Object.defineProperty(list, "scrollTop", { configurable: true, value: 260 })
+  // Hiding while the real .window-body scroll container is scrolled down preserves all 24 cards,
+  // even if a hidden container reports scrollTop = 0 under content-visibility:hidden.
+  let windowBodyScroll = 260
+  Object.defineProperty(host, "scrollTop", { configurable: true, get: () => windowBodyScroll, set: v => { windowBodyScroll = v } })
+  await act(async () => { host.dispatchEvent(new window.Event("scroll")) })
+  windowBodyScroll = 0
   await act(async () => root.render(renderWindow(false)))
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
-  assert.equal(host.querySelectorAll(".center-card").length, 24, "hiding while scrolled down preserves mounted cards")
+  assert.equal(host.querySelectorAll(".center-card").length, 24, "hiding while .window-body was scrolled down preserves mounted cards")
+
+  // Returning to top of .window-body allows trimming on the next hide.
+  await act(async () => root.render(renderWindow(true)))
+  windowBodyScroll = 0
+  await act(async () => { host.dispatchEvent(new window.Event("scroll")) })
+  await act(async () => root.render(renderWindow(false)))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  assert.equal(host.querySelectorAll(".center-card").length, 6, "hiding after scrolling .window-body back to top trims back to 6 cards")
 })

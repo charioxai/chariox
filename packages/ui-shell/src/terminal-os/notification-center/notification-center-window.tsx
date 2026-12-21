@@ -102,6 +102,9 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   const phone = useCompact()
   useHeadStyle("notification-center", notificationCenterHeadStyles)
   const listRef = useRef<HTMLDivElement | null>(null)
+  const scrollTopRef = useRef(0)
+  const activeRef = useRef(active)
+  activeRef.current = active
   const [folded, setFolded] = useState<ReadonlySet<string>>(new Set())
   const [grouped, setGrouped] = useState(false)
   const [tab, setTab] = useState<"inbox" | "subscriptions" | "sources">("inbox")
@@ -240,12 +243,30 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     }
   }, [active, progressivePending, phoneRenderLimit, totalSectionCards])
 
+  const hasInboxList = tab === "inbox" && (visibleEntries.length > 0 || Boolean(extraCards) || unconfirmed.length > 0)
+  // Track the real enclosing .window-body scroll container so deep scroll positions are never trimmed
+  // while hidden (even if content-visibility:hidden reports 0) and scrolling immediately flushes cards.
+  useEffect(() => {
+    if (!phone || !hasInboxList) return
+    const scroller = listRef.current?.closest<HTMLElement>(".window-body") ?? listRef.current
+    if (!scroller) return
+    if (activeRef.current) scrollTopRef.current = scroller.scrollTop
+    const onScroll = () => {
+      if (!activeRef.current) return
+      scrollTopRef.current = scroller.scrollTop
+      setPhoneRenderLimit(current => Number.isFinite(current) ? Number.POSITIVE_INFINITY : current)
+    }
+    scroller.addEventListener("scroll", onScroll, { passive: true })
+    return () => scroller.removeEventListener("scroll", onScroll)
+  }, [phone, hasInboxList])
+
   // Trim off-screen cards after a phone window is hidden at the top of the inbox so warm reveals
   // un-hide only the first viewport instead of styling and painting 24+ cards on Frame 1 (Row 1394).
   useEffect(() => {
     if (!phone || active || phoneRenderLimit <= INITIAL_PHONE_CARDS) return
     const timer = setTimeout(() => {
-      if ((listRef.current?.scrollTop ?? 0) <= 24) {
+      const scroller = listRef.current?.closest<HTMLElement>(".window-body") ?? listRef.current
+      if (Math.max(scrollTopRef.current, scroller?.scrollTop ?? 0) <= 24) {
         setPhoneRenderLimit(INITIAL_PHONE_CARDS)
       }
     }, PHONE_HIDDEN_TRIM_DELAY_MS)
