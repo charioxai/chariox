@@ -99,6 +99,7 @@ impl KernelRuntimeState {
                         });
                     }
                 };
+                let previous_catalog = self.runtime_catalog_signature_for_agent(&agent);
                 let granted_agent = self
                     .grant_agent_app_for_tool(
                         agent.id(),
@@ -133,12 +134,18 @@ impl KernelRuntimeState {
                                 .map(|prompt| prompt.prompt().to_owned())
                         })
                         .unwrap_or_default();
+                    let added_tools =
+                        crate::runtime::state::provider_mcp_continuation_runtime::added_runtime_catalog_tools(
+                            &previous_catalog,
+                            &self.runtime_catalog_signature_for_agent(&granted_agent),
+                        );
                     // Providers cache tools. Reuse the actual shared runtime MCP's
                     // established idle reload/resume, not a per-App MCP server.
-                    self.remember_pending_runtime_tools_continuation(
+                    self.remember_pending_runtime_tools_continuation_with_tools(
                         session_id,
                         granted_agent.id(),
                         &previous,
+                        added_tools,
                     );
                     (granted_agent, "after_provider_reload", true)
                 } else {

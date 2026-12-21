@@ -598,6 +598,7 @@ impl KernelRuntimeState {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        self.clear_satisfied_runtime_catalog_continuation_for_tool(auth_token, tool_name);
         if tool_name == super::kernel_restart_tool::TOOL {
             return self.kernel_restart_tool(auth_token, arguments).await;
         }

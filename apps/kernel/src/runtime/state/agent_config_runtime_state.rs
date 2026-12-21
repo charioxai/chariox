@@ -12,13 +12,13 @@ impl KernelRuntimeState {
         caller_user_id: &str,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         self.authorize_current_forwarded_binding()?;
-        let previous_grants = self
+        let existing_agent = self
             .owned
             .agent_store
             .get_agent(agent_ref)
-            .or_else(|_| self.owned.agent_store.get_agent_by_ref(agent_ref))?
-            .extension_grants()
-            .to_vec();
+            .or_else(|_| self.owned.agent_store.get_agent_by_ref(agent_ref))?;
+        let previous_grants = existing_agent.extension_grants().to_vec();
+        let previous_catalog = self.runtime_catalog_signature_for_agent(&existing_agent);
         match grant.kind {
             crate::extension::ExtensionKind::App => {
                 self.grant_agent_app(agent_ref, grant, caller_user_id, None)
@@ -60,7 +60,16 @@ impl KernelRuntimeState {
                     agent.id(),
                 )?;
                 if previous_grants.as_slice() != agent.extension_grants() {
-                    self.remember_runtime_catalog_continuation(&agent, "runtime tool catalog");
+                    let added_tools =
+                        super::provider_mcp_continuation_runtime::added_runtime_catalog_tools(
+                            &previous_catalog,
+                            &self.runtime_catalog_signature_for_agent(&agent),
+                        );
+                    self.remember_runtime_catalog_continuation_with_tools(
+                        &agent,
+                        "runtime tool catalog",
+                        added_tools,
+                    );
                 }
                 Ok(agent)
             }
@@ -96,7 +105,16 @@ impl KernelRuntimeState {
                     agent.id(),
                 )?;
                 if previous_grants.as_slice() != agent.extension_grants() {
-                    self.remember_runtime_catalog_continuation(&agent, "runtime tool catalog");
+                    let added_tools =
+                        super::provider_mcp_continuation_runtime::added_runtime_catalog_tools(
+                            &previous_catalog,
+                            &self.runtime_catalog_signature_for_agent(&agent),
+                        );
+                    self.remember_runtime_catalog_continuation_with_tools(
+                        &agent,
+                        "runtime tool catalog",
+                        added_tools,
+                    );
                 }
                 Ok(agent)
             }
@@ -227,8 +245,10 @@ impl KernelRuntimeState {
                     agent.session_id(),
                     agent.id(),
                 )?;
-                if previous_grants.as_slice() != agent.extension_grants() {
-                    self.remember_runtime_catalog_continuation(&agent, "runtime tool catalog");
+                if previous_grants.as_slice() != agent.extension_grants()
+                    && crate::provider::provider_runtime_catalog_requires_reload(agent.provider())
+                {
+                    self.remember_pending_provider_catalog_reload(agent.session_id(), agent.id());
                 }
                 Ok(agent)
             }
@@ -262,8 +282,10 @@ impl KernelRuntimeState {
                     agent.session_id(),
                     agent.id(),
                 )?;
-                if previous_grants.as_slice() != agent.extension_grants() {
-                    self.remember_runtime_catalog_continuation(&agent, "runtime tool catalog");
+                if previous_grants.as_slice() != agent.extension_grants()
+                    && crate::provider::provider_runtime_catalog_requires_reload(agent.provider())
+                {
+                    self.remember_pending_provider_catalog_reload(agent.session_id(), agent.id());
                 }
                 Ok(agent)
             }

@@ -255,6 +255,134 @@ impl KernelRuntimeOwnedState {
             .any(|text| !text.trim().is_empty())
     }
 
+    /// True when the provider emitted a real visible answer for `prompt_id` AFTER the
+    /// catalog loader armed its continuation (`armed_provider_output_chars`), excluding
+    /// pre-loader progress text and brief "continue shortly" reload handoff phrases.
+    pub(super) fn entries_have_substantive_answer_for_prompt(
+        entries: &[crate::history::SessionHistoryEntry],
+        prompt_id: &str,
+        answer_run: Option<&str>,
+        armed_provider_output_chars: usize,
+    ) -> bool {
+        let combined =
+            super::agent_task_projection::task_public_outputs(entries, prompt_id, answer_run)
+                .concat();
+        let post_loader: String = combined.chars().skip(armed_provider_output_chars).collect();
+        let trimmed = post_loader.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        !super::provider_mcp_continuation_runtime::is_catalog_reload_handoff_placeholder(trimmed)
+    }
+
+    pub(super) fn source_prompt_has_substantive_answer(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt_id: &str,
+        answer_run: Option<&str>,
+        armed_provider_output_chars: usize,
+    ) -> bool {
+        self.operational_history_store
+            .load_session_history_entries(room, Some(agent))
+            .ok()
+            .is_some_and(|entries| {
+                Self::entries_have_substantive_answer_for_prompt(
+                    &entries,
+                    prompt_id,
+                    answer_run,
+                    armed_provider_output_chars,
+                )
+            })
+    }
+
+    /// Row 1426: true when a turn that armed a catalog continuation did NOT end as an
+    /// explicit waiting-for-reload handoff — either because it emitted a substantive
+    /// post-loader visible answer, OR because it executed any non-loader provider tool
+    /// after the loader armed (even if the turn emitted empty/no final text).
+    pub(super) fn source_prompt_completed_without_reload_handoff(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt_id: &str,
+        answer_run: Option<&str>,
+        armed_provider_tool_keys: &std::collections::BTreeSet<String>,
+        armed_provider_output_chars: usize,
+    ) -> bool {
+        if self.source_prompt_has_substantive_answer(
+            room,
+            agent,
+            prompt_id,
+            answer_run,
+            armed_provider_output_chars,
+        ) {
+            return true;
+        }
+        let Some(run_id) = answer_run else {
+            return false;
+        };
+        self.operational_history_store
+            .load_provider_tool_entries_for_prompt(room, run_id, prompt_id)
+            .ok()
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    !armed_provider_tool_keys.contains(
+                        &super::provider_mcp_continuation_runtime::provider_tool_entry_identity(
+                            entry,
+                        ),
+                    ) && !super::provider_mcp_continuation_runtime::provider_tool_entry_is_catalog_loader(entry)
+                })
+            })
+    }
+
+    /// Row 1426: when a turn that armed a catalog continuation settles cleanly (or is
+    /// cancelled), discard the prompt-replay continuation and preserve only an idle
+    /// provider reload so the refreshed catalog applies to future turns without
+    /// re-running an already-settled prompt.
+    pub(super) fn downgrade_mcp_continuation_to_idle_reload(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt_id: &str,
+    ) -> Option<ProviderReloadReason> {
+        let removed = {
+            let mut pending = self.pending_mcp_continuations.write();
+            let matches = pending.get(agent).is_some_and(|entry| {
+                entry.session_id == room && entry.source_prompt_id.as_deref() == Some(prompt_id)
+            });
+            if matches {
+                pending.remove(agent)
+            } else {
+                None
+            }
+        }?;
+        let mut reloads = self.pending_provider_reloads.write();
+        let reason = reloads.get(agent).map_or_else(
+            || removed.reload_reason.clone(),
+            |previous| removed.reload_reason.clone().merge(&previous.reason),
+        );
+        reloads.insert(
+            agent.to_string(),
+            PendingProviderReload {
+                provisional_meta_activation: false,
+                session_id: room.to_string(),
+                agent_id: agent.to_string(),
+                reason: reason.clone(),
+            },
+        );
+        drop(reloads);
+        crate::logging::info_with_fields(
+            "daemon.provider",
+            "downgraded settled turn catalog continuation to idle-only provider reload",
+            serde_json::json!({
+                "session_id": room,
+                "agent_id": agent,
+                "prompt_id": prompt_id,
+            }),
+        );
+        Some(reason)
+    }
+
     /// A Working turn whose end did not reach the ledger. A recorded
     /// successful end also commits an accepted yield when the turn has no answer.
     pub(super) fn settle_answered_unsettled_turn(
@@ -431,7 +559,7 @@ impl KernelRuntimeOwnedState {
     }
     /// The agent ended this loader turn because the kernel promised to refresh its tools and
     /// continue the request: the turn's task names that continuation from here on. `None` when
-    /// the turn was promised none.
+    /// the turn was promised none, or when the turn already produced a substantive visible answer.
     pub(super) fn bind_owed_catalog_continuation(
         &self,
         room: &str,
@@ -439,14 +567,35 @@ impl KernelRuntimeOwnedState {
         prompt: &str,
         run: &str,
     ) -> Result<Option<AgentTaskExecution>, DaemonError> {
-        let owed = self
+        let armed = self
             .pending_mcp_continuations
             .write()
             .get(agent)
-            .is_some_and(|pending| {
+            .filter(|pending| {
                 pending.session_id == room && pending.source_prompt_id.as_deref() == Some(prompt)
+            })
+            .map(|pending| {
+                (
+                    pending.armed_provider_tool_keys.clone(),
+                    pending.armed_provider_output_chars,
+                )
             });
-        if !owed {
+        let Some((armed_provider_tool_keys, armed_provider_output_chars)) = armed else {
+            return Ok(None);
+        };
+        // Row 1426: ONLY an explicit waiting-for-reload handoff may bind a replay
+        // continuation. Any turn that produced a substantive post-loader answer OR ran
+        // post-loader non-loader tools (even with empty/no final text) must settle
+        // cleanly and downgrade to an idle-only provider reload for future turns.
+        if self.source_prompt_completed_without_reload_handoff(
+            room,
+            agent,
+            prompt,
+            Some(run),
+            &armed_provider_tool_keys,
+            armed_provider_output_chars,
+        ) {
+            self.downgrade_mcp_continuation_to_idle_reload(room, agent, prompt);
             return Ok(None);
         }
         self.prepare_catalog_continuation(room, agent, prompt, run)
@@ -477,17 +626,17 @@ impl KernelRuntimeOwnedState {
                     .seal_work(room, agent, prompt.id(), answer_run);
             }
         }
-        if !cancelled {
-            if let Some(task) =
-                self.bind_owed_catalog_continuation(room, agent, prompt.id(), run)?
+        if cancelled {
+            self.downgrade_mcp_continuation_to_idle_reload(room, agent, prompt.id());
+        } else if let Some(task) =
+            self.bind_owed_catalog_continuation(room, agent, prompt.id(), run)?
+        {
+            let next_prompt = format!("task-catalog:{}", prompt.id());
+            if task.state == ExecutionState::Blocked
+                || (task.state == ExecutionState::Working
+                    && task.pending_prompt_id.as_ref() == Some(&next_prompt))
             {
-                let next_prompt = format!("task-catalog:{}", prompt.id());
-                if task.state == ExecutionState::Blocked
-                    || (task.state == ExecutionState::Working
-                        && task.pending_prompt_id.as_ref() == Some(&next_prompt))
-                {
-                    return Ok(Some((task, false)));
-                }
+                return Ok(Some((task, false)));
             }
         }
         // The provider wakes the agent when its background call ends: the task is not finished.

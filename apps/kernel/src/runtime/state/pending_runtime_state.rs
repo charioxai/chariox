@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock, W
 
 use tokio::sync::oneshot;
 mod pollers;
+pub(super) use pollers::PendingPoller;
 use pollers::PendingPollers;
 
 #[derive(Debug, Clone)]
@@ -14,6 +15,18 @@ pub(super) struct PendingMcpContinuation {
     pub(super) mcp_name: String,
     pub(super) previous_prompt: String,
     pub(super) reload_reason: super::ProviderReloadReason,
+    /// Normalized runtime tool names added when this continuation was armed.
+    /// Invoking any of them in the same turn proves the provider already
+    /// refreshed its catalog mid-turn, so replaying the prompt would duplicate work.
+    pub(super) added_runtime_tools: std::collections::BTreeSet<String>,
+    /// Terminal `ProviderTool` entry identities already recorded for `source_prompt_id`
+    /// when the loader last armed this handoff. Any non-loader `ProviderTool` recorded
+    /// afterward proves the turn kept executing work rather than stopping for a reload.
+    pub(super) armed_provider_tool_keys: std::collections::BTreeSet<String>,
+    /// Character length of `source_prompt_id`'s public `ProviderOutput` already recorded
+    /// when the loader last armed this handoff, so pre-loader progress text (e.g.
+    /// "I'll open the page.") is not mistaken for a post-loader completed answer.
+    pub(super) armed_provider_output_chars: usize,
 }
 
 #[derive(Debug, Clone, Default)]
