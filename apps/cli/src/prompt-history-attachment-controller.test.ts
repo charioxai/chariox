@@ -45,6 +45,34 @@ test("prompt history attachment sync warns only while the failed session is curr
   assert.deepEqual(stale.calls(), ["restore:session-1", "hydrate:session-1"])
 })
 
+test("prompt history attachment sync drops stale rejection after detach and re-attach to the same session", async () => {
+  let attachedSessionId: string | null = "session-1"
+  let rejectFirst!: (error: Error) => void
+  let call = 0
+  const warnings: string[] = []
+  const controller = createPromptHistoryAttachmentController({
+    getAttachedSessionId: () => attachedSessionId,
+    restorePromptHistory: () => {},
+    invalidateHydration: () => {},
+    hydratePromptHistory: async () => {
+      call += 1
+      if (call === 1) return new Promise<void>((_, reject) => { rejectFirst = reject })
+    },
+    isCurrentSession: (sessionId) => sessionId === attachedSessionId,
+    warnHydrationError: (sessionId, error) => {
+      warnings.push(`${sessionId}:${error instanceof Error ? error.message : String(error)}`)
+    },
+  })
+  const first = controller.sync()
+  attachedSessionId = null
+  controller.sync()
+  attachedSessionId = "session-1"
+  await controller.sync()
+  rejectFirst(new Error("stale failure"))
+  await first
+  assert.deepEqual(warnings, [])
+})
+
 function createHarness(options: {
   attachedSessionId: string | null
   currentSessionId?: string | null
