@@ -216,6 +216,114 @@ class VolumeKeysTest(unittest.TestCase):
         self.assertEqual(self.hw_calls[-1], ("earpiece", 80))
         self.assertEqual(ctrl.call_volumes["earpiece"], 80)
 
+    def _start_speaker_call_with_saved_levels(self, earpiece=30, speaker=80):
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"earpiece": earpiece, "speaker": speaker}, f)
+        ctrl = self.make_ctrl()
+        self.card_route = "earpiece"
+        ctrl.on_audio_mode(1)
+        self.now += 0.5
+        ctrl.maybe_run_pending_sync()
+        self.now += 20.0
+        return ctrl
+
+    def _saved_levels(self):
+        with open(self.state_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_row_1490_route_restore_after_speaker_tap_keeps_saved_speaker_level(self):
+        ctrl = self._start_speaker_call_with_saved_levels()
+
+        # Speaker tap: the card profile switches and ringd applies the saved speaker level (80%).
+        self.card_route = "speaker"
+        self.assertEqual(ctrl.on_card_profile_change(), "speaker")
+        ctrl.on_sink_created()
+        self.assertEqual(self.hw_calls[-1], ("speaker", 80))
+        self.now += 0.4
+        ctrl.maybe_run_pending_sync()
+
+        # WirePlumber then restores the shared [Out] Speaker route volume (the media level, 15%).
+        self.now += 0.3
+        self.wpctl_pct = 15
+        self.assertIsNone(ctrl.on_sink_change_event())
+        self.assertEqual(ctrl.call_volumes["speaker"], 80)
+        self.assertEqual(self.hw_calls[-1], ("speaker", 80), "ringd must re-apply its own level over the restore")
+        self.assertEqual(self.wpctl_writes[-1], (80, False))
+        self.assertEqual(self._saved_levels(), {"earpiece": 30, "speaker": 80})
+
+        # A person's Settings change after the switch has settled is still adopted.
+        self.now += 3.0
+        self.wpctl_pct = 60
+        self.assertEqual(ctrl.on_sink_change_event(), 60)
+        self.assertEqual(self.hw_calls[-1], ("speaker", 60))
+        self.assertEqual(self._saved_levels(), {"earpiece": 30, "speaker": 60})
+
+    def test_row_1490_route_switch_first_seen_by_sink_change_is_not_a_person_change(self):
+        # Live 12-21 05:04:14: the card read raced the profile switch, so the first event ringd saw on the
+        # new Voice Call speaker sink was WirePlumber's route restore (15%), and ringd saved it as speaker=15.
+        ctrl = self._start_speaker_call_with_saved_levels()
+        self.card_route = "earpiece"
+        self.assertIsNone(ctrl.on_card_profile_change())
+
+        self.card_route = "speaker"
+        self.wpctl_pct = 15
+        self.assertIsNone(ctrl.on_sink_change_event())
+        self.assertEqual(ctrl.active_route(), "speaker")
+        self.assertEqual(ctrl.call_volumes["speaker"], 80)
+        self.assertEqual(self.hw_calls[-1], ("speaker", 80))
+        self.assertEqual(self.wpctl_writes[-1], (80, False))
+        self.assertEqual(self._saved_levels(), {"earpiece": 30, "speaker": 80})
+
+        # A late second restore inside the settle window is overridden, not adopted.
+        self.now += 0.5
+        ctrl.maybe_run_pending_sync()
+        self.now += 0.5
+        self.wpctl_pct = 15
+        self.assertIsNone(ctrl.on_sink_change_event())
+        self.assertEqual(ctrl.call_volumes["speaker"], 80)
+        self.assertEqual(self.hw_calls[-1], ("speaker", 80))
+
+    def test_row_1490_new_call_sink_restore_is_not_adopted(self):
+        # A new sink alone (no route read yet) also opens the settle window.
+        ctrl = self._start_speaker_call_with_saved_levels()
+        self.card_route = None
+        ctrl.on_sink_created()
+        self.now += 0.5
+        ctrl.maybe_run_pending_sync()
+        self.now += 0.2
+        self.wpctl_pct = 15
+        self.assertIsNone(ctrl.on_sink_change_event())
+        self.assertEqual(ctrl.call_volumes["earpiece"], 30)
+        self.assertEqual(self.hw_calls[-1], ("earpiece", 30))
+        self.assertEqual(self._saved_levels(), {"earpiece": 30, "speaker": 80})
+
+    def test_row_1490_speakerphone_full_volume_reaches_media_gain(self):
+        def amp_db(v):
+            return 3.0 + 3.0 * v  # MAX98927 Speaker Volume 0..6 = +3..+21 dB
+
+        def digital_db(v):
+            return -16.0 + 0.25 * v  # MAX98927 Digital Volume 0..127 = -16..+15.75 dB
+
+        media_db = amp_db(5) + digital_db(56)  # HiFi restore / UCM DisableSequence: +16 dB
+        recorded = []
+        orig_set = ringd.set_amixer_control
+        try:
+            ringd.set_amixer_control = lambda name, val: (recorded.append((name, val)) or True)
+            for pct in (0, 10, 50, 80, 100):
+                recorded.clear()
+                self.assertTrue(ringd.apply_hardware_call_volume("speaker", pct))
+                amp = dict(recorded)["Speaker Volume"]
+                dig = dict(recorded)["Digital Volume"]
+                self.assertLessEqual(dig, 64, "no digital boost above 0 dB (avoids digital clipping)")
+                if pct == 100:
+                    self.assertGreaterEqual(amp_db(amp) + digital_db(dig), media_db)
+                    self.assertEqual(recorded, [("Speaker Volume", 5), ("Digital Volume", 64)])
+            recorded.clear()
+            self.assertTrue(ringd.apply_hardware_call_volume("earpiece", 100))
+            self.assertEqual(recorded, [("EAR PA Volume", 4), ("RX0 Digital Volume", 94)])
+        finally:
+            ringd.set_amixer_control = orig_set
+
     def test_osd_command_line_parsing(self):
         self.assertEqual(osd_mod.parse_command_line("Call volume\t60\n"), ("Call volume", 60))
         self.assertEqual(osd_mod.parse_command_line("Volume\t120"), ("Volume", 100))

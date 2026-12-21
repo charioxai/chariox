@@ -405,5 +405,47 @@ class CallAudioRecoveryTest(unittest.TestCase):
         self.assertTrue(ringd.should_check_modem_on_timeout(False, 0, sched, mm_monitor_active=False))
 
 
+    def test_row_1490_fbcli_respawn_while_ringing_logs_ringing_started_once(self):
+        logs = []
+
+        class ExitedRingProc:
+            pid = 1
+
+            def poll(self):
+                return 0
+
+        class StubWatchdog:
+            def ensure_healthy(self, reason, desired_mode=0):
+                return True
+
+        sched = ringd.CallAudioHealthScheduler(
+            watchdog=StubWatchdog(),
+            list_calls=lambda: (True, False),
+            sync_mode=lambda: None,
+            clock=lambda: 3000.0,
+            log=lambda _m: None,
+        )
+        started = []
+
+        def fake_start_ring():
+            started.append(1)
+            return ExitedRingProc()
+
+        ring_proc = None
+        for _ in range(4):
+            ring_proc = ringd.reconcile_modem_calls(
+                ring_proc=ring_proc,
+                audio_mode=0,
+                scheduler=sched,
+                list_calls=lambda: (True, False),
+                is_gnome_calls_running=lambda: False,
+                start_ring_fn=fake_start_ring,
+                stop_ring_fn=lambda p: None,
+                log=logs.append,
+            )
+        self.assertEqual(len(started), 4, "an exited fbcli is still respawned while ringing")
+        self.assertEqual(sum("ringing started" in m for m in logs), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
