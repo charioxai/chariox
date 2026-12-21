@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 
+import { resolve as resolvePath } from "node:path";
+import { fileURLToPath } from "node:url";
+
 const command = process.argv[2];
 const args = process.argv.slice(3);
 
@@ -11,14 +14,17 @@ async function readStdin() {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function getPage() {
-  const response = await fetch("http://127.0.0.1:9222/json/list");
-  const targets = await response.json();
-  const pages = targets.filter((target) => target.type === "page" && target.webSocketDebuggerUrl);
+export function selectPageTarget(targets) {
+  if (!Array.isArray(targets)) {
+    throw new Error("Invalid Chromium debugger target list");
+  }
+  const pages = targets.filter(
+    (target) => target && typeof target === "object" && target.type === "page" && typeof target.webSocketDebuggerUrl === "string" && target.webSocketDebuggerUrl.length > 0,
+  );
   const page =
-    pages.find((target) => target.url?.includes("chariox-slice-screen-test")) ??
-    pages.find((target) => target.url?.startsWith("file:///workspace/")) ??
-    pages.find((target) => target.url && target.url !== "about:blank") ??
+    pages.find((target) => typeof target.url === "string" && target.url.includes("chariox-slice-screen-test")) ??
+    pages.find((target) => typeof target.url === "string" && target.url.startsWith("file:///workspace/")) ??
+    pages.find((target) => typeof target.url === "string" && target.url && target.url !== "about:blank") ??
     pages.at(-1);
   if (!page) {
     throw new Error("No Chromium page target found");
@@ -26,50 +32,114 @@ async function getPage() {
   return page;
 }
 
-async function withSocket(callback) {
-  const page = await getPage();
-  const socket = new WebSocket(page.webSocketDebuggerUrl);
+export function validateDebuggerWebSocketUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Invalid Chromium debugger WebSocket URL");
+  }
+  if (parsed.protocol !== "ws:" || parsed.hostname !== "127.0.0.1" || parsed.port !== "9222" || parsed.username || parsed.password) {
+    throw new Error("Unexpected Chromium debugger WebSocket origin");
+  }
+  return parsed.toString();
+}
+
+export function createCdpMessenger(socket, requestTimeoutMs = 15000) {
   let nextId = 1;
+  let closed = false;
   const pending = new Map();
 
+  const failAll = (reason) => {
+    closed = true;
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
+    pending.clear();
+  };
+
+  socket.addEventListener("close", () => failAll("WebSocket closed"));
+  socket.addEventListener("error", () => failAll("WebSocket error"));
   socket.addEventListener("message", (event) => {
-    const message = JSON.parse(event.data);
-    const resolver = pending.get(message.id);
-    if (resolver) {
+    let message;
+    try {
+      message = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (!message || typeof message !== "object") return;
+    const entry = pending.get(message.id);
+    if (entry) {
       pending.delete(message.id);
-      resolver(message);
+      clearTimeout(entry.timer);
+      entry.resolve(message);
     }
   });
 
-  await new Promise((resolve, reject) => {
-    socket.addEventListener("open", resolve, { once: true });
-    socket.addEventListener("error", reject, { once: true });
-  });
-
   const send = async (method, params = {}) => {
+    if (closed) throw new Error(`${method}: WebSocket closed`);
     const id = nextId++;
-    socket.send(JSON.stringify({ id, method, params }));
-    const response = await new Promise((resolve) => pending.set(id, resolve));
+    const response = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`${method}: timed out after ${requestTimeoutMs}ms`));
+      }, requestTimeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      try {
+        socket.send(JSON.stringify({ id, method, params }));
+      } catch (error) {
+        pending.delete(id);
+        clearTimeout(timer);
+        reject(error);
+      }
+    });
     if (response.error) {
       throw new Error(`${method}: ${response.error.message}`);
     }
     return response.result;
   };
 
+  return { send, failAll };
+}
+
+async function getPage() {
+  const response = await fetch("http://127.0.0.1:9222/json/list", { signal: AbortSignal.timeout(5000) });
+  if (!response.ok) {
+    throw new Error(`Chromium debugger HTTP ${response.status}`);
+  }
+  const targets = await response.json();
+  return selectPageTarget(targets);
+}
+
+async function withSocket(callback) {
+  const page = await getPage();
+  const socket = new WebSocket(validateDebuggerWebSocketUrl(page.webSocketDebuggerUrl));
+  const { send, failAll } = createCdpMessenger(socket);
+
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("WebSocket open timed out")), 5000);
+    socket.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
+    socket.addEventListener("error", (err) => { clearTimeout(timer); reject(err); }, { once: true });
+  });
+
   try {
     const result = await callback(send);
     await new Promise((resolve) => setTimeout(resolve, 1000));
     return result;
   } finally {
+    failAll("WebSocket closed");
     socket.close();
   }
 }
 
 async function closeBrowser() {
   if (args[0] === "--owned-profile") {
+    if (typeof args[1] !== "string" || !args[1].trim() || args[1].includes("\0")) {
+      throw new Error("owned browser profile path is required");
+    }
     const { BrowserCdpClient } = await import("./browser-controller-cdp.mjs");
     const { execFile } = await import("node:child_process");
-    const { fileURLToPath } = await import("node:url");
     const client = new BrowserCdpClient({ requestTimeoutMs: 1500 });
     try {
       const connection = await client.ensureConnection();
@@ -102,6 +172,9 @@ async function closeBrowser() {
 }
 
 async function navigate(url) {
+  if (typeof url !== "string" || !url.trim()) {
+    throw new Error("navigate requires a non-empty url");
+  }
   await withSocket(async (send) => {
     await send("Page.navigate", { url });
   });
@@ -674,9 +747,13 @@ async function waitForIdle(timeoutMs) {
   `);
 }
 
+async function runCli() {
 if (command === "click") {
   const x = Number(args[0]);
   const y = Number(args[1]);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    throw new Error("click requires finite x and y coordinates");
+  }
   await withSocket(async (send) => {
     await showAgentCursor(send, x, y, true);
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
@@ -754,4 +831,9 @@ if (command === "click") {
 } else {
   console.error("Usage: browser-cdp.mjs click <x> <y> | type <text> | type-stdin | secret-paste-stdin [selector] | secret-paste-submit-stdin [selector] | key <key> | text | status | find <query> [kind] | fill <selector> <text> | fill-stdin <selector> | click-selector <selector> | cursor-status | submit [selector] | dialog <accept|dismiss> [prompt-text] | close-browser | navigate <url>");
   process.exit(2);
+}
+}
+
+if (process.argv[1] && resolvePath(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await runCli();
 }
