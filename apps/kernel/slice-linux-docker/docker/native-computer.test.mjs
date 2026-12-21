@@ -238,3 +238,80 @@ test('MP-08 / MP-11 Vault protects OCR while preserving agent-chosen clipboard t
   for(const input of [{kind:'click',x:1,y:1},{kind:'text',text:'Landsmall Tester'}])await adapter.request({op:'input',surface_id:'surface',generation:'generation',_agent_input:true,input},policy);
   assert.deepEqual(sent.map(request=>request.op),['input','input'],'agent input still reaches the native helper under a registry');
 });
+
+test('Row 1449: NativeComputer clears held key state on failed reset, settles clipboard on close error, and wakes retry delay on abort', async () => {
+  const policy = { values: [], targets: [], unknown: false };
+
+  // 1) Failed keyboard send + failed release reset must preserve original error and clear held/heldOwner.
+  {
+    const adapter = new NativeComputer({
+      placement: 'host',
+      binding: () => binding,
+      execute: async () => ({ applied: true }),
+      channel: () => ({
+        start: async () => {},
+        send: async req => {
+          if (req.op === 'release') throw new Error('release boom');
+          if (req.input?.keycode === 31) throw new Error('input boom');
+          return { applied: true };
+        },
+        close: async () => {},
+      }),
+    });
+    await adapter.request({ op: 'input', surface_id: 'surface', generation: 'generation', observed_by: 'obs-a', input: { kind: 'keycode', keycode: 30, state: 'down' } }, policy);
+    assert.equal(adapter.heldOwner, 'obs-a');
+    await assert.rejects(
+      adapter.request({ op: 'input', surface_id: 'surface', generation: 'generation', observed_by: 'obs-a', input: { kind: 'keycode', keycode: 31, state: 'down' } }, policy),
+      /input boom/,
+    );
+    assert.equal(adapter.held.size, 0, 'held keys must clear even when release throws');
+    assert.equal(adapter.heldOwner, null, 'heldOwner must clear even when release throws');
+  }
+
+  // 2) close() must still settle clipboard even if keyboard.close() throws.
+  {
+    let stdioDestroyed = 0;
+    const adapter = new NativeComputer({
+      placement: 'host',
+      binding: () => binding,
+      execute: async () => ({ applied: true }),
+      channel: null,
+    });
+    adapter.keyboard = { close: async () => { throw new Error('kbd close boom'); }, send: async () => ({}) };
+    adapter.clipboard = {
+      child: { exitCode: 0, signalCode: null, stdio: [{ destroy() { stdioDestroyed++; } }] },
+      identity: null,
+    };
+    await assert.rejects(adapter.close(), /kbd close boom/);
+    assert.equal(adapter.clipboard, null, 'clipboard handle must be cleared in finally');
+    assert.equal(stdioDestroyed, 1, 'clipboard child stdio must be settled even when keyboard.close throws');
+  }
+
+  // 3) browser_withheld 250 ms retry delay must wake immediately when AbortSignal aborts.
+  {
+    const ac = new AbortController();
+    const browserStub = {
+      protection: policy,
+      activeTab: async () => null,
+      displays: new Map(),
+      tabs: new Map(),
+    };
+    const bound = { ...binding, ownedProcesses: async () => [], browser: () => browserStub };
+    const adapter = new NativeComputer({
+      placement: 'host',
+      binding: () => bound,
+      execute: async () => {
+        setTimeout(() => ac.abort(), 15);
+        return { data_base64: '', protected: false, browser_withheld: true };
+      },
+      channel: null,
+    });
+    const t0 = performance.now();
+    await assert.rejects(
+      adapter.request({ op: 'screenshot', surface_id: 'surface', generation: 'generation' }, policy, { signal: ac.signal }),
+      /stale native observation/,
+    );
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 150, `expected abort to wake 250 ms retry delay promptly, took ${elapsed.toFixed(1)}ms`);
+  }
+});

@@ -46,9 +46,15 @@ export async function executeNative(request, environment, signal) {
   if(!child.pid) throw new Error('MP-08: native helper unavailable');
   const identity=await processIdentity(child.pid);
   if(!identity) throw new Error('MP-11: native helper ownership unavailable');
-  let output='',overflow=false,diagnostic='native_helper_failed';
+  let chunks=[],outputBytes=0,overflow=false,diagnostic='native_helper_failed';
   child.stderr.on('data',chunk=>{const match=/^MP-08: native operation ([A-Za-z_]{1,64})\s*$/.exec(String(chunk));if(match)diagnostic=match[1];});
-  child.stdout.on('data',chunk=>{output+=chunk;if(Buffer.byteLength(output)>6*1024*1024){overflow=true;void signalOwned(identity,'SIGKILL');}});
+  child.stdout.on('data',chunk=>{
+    if(overflow)return;
+    const buf=Buffer.isBuffer(chunk)?chunk:Buffer.from(String(chunk));
+    outputBytes+=buf.length;
+    if(outputBytes>6*1024*1024){overflow=true;chunks.length=0;child.stdout.destroy();void signalOwned(identity,'SIGKILL');return;}
+    chunks.push(buf);
+  });
   child.stdin.on('error',()=>{});
   const cancel=()=>{void signalOwned(identity,'SIGTERM');};
   signal?.addEventListener('abort',cancel,{once:true});
@@ -66,7 +72,7 @@ export async function executeNative(request, environment, signal) {
       const codes={NativeProtectionChanged:'NATIVE_PROTECTION_CHANGED',ValueError:'NATIVE_VALUE_ERROR',TimeoutExpired:'NATIVE_HELPER_TIMEOUT',ModuleNotFoundError:'NATIVE_DEPENDENCY_MISSING',ImportError:'NATIVE_DEPENDENCY_MISSING',FileNotFoundError:'NATIVE_FILE_MISSING',OSError:'NATIVE_OS_ERROR'};
       throw Object.assign(new Error('MP-08: native helper failed ('+diagnostic+')'),{code:overflow?'NATIVE_OUTPUT_LIMIT':codes[diagnostic]});
     }
-    return JSON.parse(output);
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } finally { clearTimeout(timer);signal?.removeEventListener('abort',cancel); }
 }
 export class NativeComputer {
@@ -87,8 +93,14 @@ export class NativeComputer {
     if(this.heldOwner===observer || this.heldOwner?.startsWith(observer+':'))await this.reset();
   }
   async close() {
-    try {await this.reset();}
-    finally {await this.keyboard?.close();this.keyboard=null;this.keyboardBinding=null;this.held.clear();this.heldOwner=null;if (this.clipboard) {await settleOwned([this.clipboard]);this.clipboard=null;}}
+    try {await this.reset().catch(()=>{});}
+    finally {
+      const keyboard=this.keyboard;this.keyboard=null;this.keyboardBinding=null;
+      this.held.clear();this.heldOwner=null;
+      const clipboard=this.clipboard;this.clipboard=null;
+      try {await keyboard?.close();}
+      finally {if (clipboard) await settleOwned([clipboard]);}
+    }
   }
   async writeClipboard(text, binding) {
     if(this.clipboard) await settleOwned([this.clipboard]);
@@ -104,11 +116,14 @@ export class NativeComputer {
   }
   async reset(signal) {
     const binding=this.binding();
-    if(binding && this.held.size) {
-      if(this.keyboard)await this.keyboard.send({op:'release',codes:[...this.held]},signal);
-      else await this.execute({op:'release',codes:[...this.held]},binding.environment,signal);
+    try {
+      if(binding && this.held.size) {
+        if(this.keyboard)await this.keyboard.send({op:'release',codes:[...this.held]},signal);
+        else await this.execute({op:'release',codes:[...this.held]},binding.environment,signal);
+      }
+    } finally {
+      this.held.clear();this.heldOwner=null;
     }
-    this.held.clear();this.heldOwner=null;
   }
   async request(command,policy,{signal}={}) {
     const binding=this.binding();
@@ -153,7 +168,7 @@ export class NativeComputer {
         // Display PR5 consumes this event to wake XDamage capture immediately.
         this.wakeCapture({surface_id:binding.surface_id,generation:binding.generation,exact:true,reason:input.kind});
         return publicResult;
-      } catch(error) {await this.reset();throw error;}
+      } catch(error) {await this.reset().catch(()=>{});throw error;}
     }
     if(!['screenshot','ocr','clipboard_read'].includes(command.op)) throw new Error('MP-08: unsupported native observation');
     // Vault (Miguel 2026-10-09): never black out the desktop. Kernel-browser
@@ -175,7 +190,7 @@ export class NativeComputer {
     for(let attempt=0;attempt<3;attempt++){
       result=browser?await fenceBrowserCapture(browser,policy,observe):await observe(null);
       if(!browser||!result.browser_withheld||signal?.aborted)break;
-      await delay(250);
+      await delay(250,undefined,{signal}).catch(()=>{});
     }
     delete result.browser_withheld;
     if(command.op==='ocr'&&typeof result.text==='string')result.text=redactObservation(result.text,values);
