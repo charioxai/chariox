@@ -24,7 +24,12 @@ def command(app):
             continue
         if word == '%i':
             icon = app.get_string('Icon')
-            if icon: argv.extend(['--icon', icon])
+            if icon:
+                if not isinstance(icon, str) or '\x00' in icon or len(icon) > 4096:
+                    raise ValueError('entry argument')
+                if len(argv) + 2 > 64:
+                    raise ValueError('entry command')
+                argv.extend(['--icon', icon])
             continue
         if word == '%c': word = app.get_name()
         elif word == '%k': word = app.get_filename()
@@ -35,8 +40,10 @@ def command(app):
             word = word.replace('%%', '%')
         if not isinstance(word, str) or '\x00' in word or len(word) > 4096:
             raise ValueError('entry argument')
+        if len(argv) >= 64:
+            raise ValueError('entry command')
         argv.append(word)
-    if not argv or '=' in argv[0] or os.path.basename(argv[0]) in (
+    if not argv or not argv[0] or '=' in argv[0] or os.path.basename(argv[0]) in (
         'env', 'sh', 'bash', 'dash', 'zsh', 'fish', 'sudo', 'pkexec'):
         raise ValueError('entry executable')
     return argv

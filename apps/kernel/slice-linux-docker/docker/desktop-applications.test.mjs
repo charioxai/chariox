@@ -35,5 +35,11 @@ test('MP-08 installed public entry resolves fixed argv and omits callerless file
   }
   await writeFile(path.join(applications,'probe.desktop'),'[Desktop Entry]\nType=Application\nName=Public editor\nExec=/usr/bin/true\nTerminal=true\n');
   assert.throws(()=>read({op:'resolve',application_id:'probe.desktop'}));
+  await writeFile(path.join(applications,'probe.desktop'),`[Desktop Entry]\nType=Application\nName=Public editor\nIcon=${'x'.repeat(4097)}\nExec=/usr/bin/true %i\nTerminal=false\n`);
+  assert.throws(()=>read({op:'resolve',application_id:'probe.desktop'}));
+  await writeFile(path.join(applications,'probe.desktop'),`[Desktop Entry]\nType=Application\nName=Public editor\nIcon=app\nExec=/usr/bin/true ${Array.from({length:62},(_,i)=>`a${i}`).join(' ')} %i\nTerminal=false\n`);
+  assert.throws(()=>read({op:'resolve',application_id:'probe.desktop'}));
+  await writeFile(path.join(applications,'probe.desktop'),'[Desktop Entry]\nType=Application\nName=Public editor\nExec="" /usr/bin/true\nTerminal=false\n');
+  assert.throws(()=>read({op:'resolve',application_id:'probe.desktop'}));
  }finally{await rm(root,{recursive:true,force:true});}
 });
