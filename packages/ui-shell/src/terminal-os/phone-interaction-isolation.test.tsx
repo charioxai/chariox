@@ -2663,7 +2663,7 @@ test("1394 Wave 43: agent-work-item replaces all :has() selectors with explicit 
   }
 })
 
-test("1394 Wave 44: windowPreview skips scrollTop reads on hidden source frames and useWindowPreviews yields one rAF between idle card clones", async t => {
+test("1394 Wave 44: windowPreview preserves remembered scroll offsets on hidden source frames without reading layout and yields one rAF between idle clones", async t => {
   const prevMatchMedia = window.matchMedia
   const prevIO = (window as { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver
   const prevRaf = window.requestAnimationFrame
@@ -2671,30 +2671,95 @@ test("1394 Wave 44: windowPreview skips scrollTop reads on hidden source frames 
   const prevRic = (window as { requestIdleCallback?: unknown }).requestIdleCallback
   const prevCic = (window as { cancelIdleCallback?: unknown }).cancelIdleCallback
 
-  // 1) Hidden source frame (content-visibility: hidden) must not read scrollTop on mount or paint.
+  // 1) Scroll a real visible WindowView (outer .window-body + nested scroller), hide it, then mount windowPreview:
+  //    must incur zero scrollTop/scrollLeft layout reads on the hidden DOM AND restore both scroll positions in the clone.
   const desktop = document.createElement("div")
   desktop.className = "desktop"
-  desktop.innerHTML = `<section data-window-id="w-hidden" hidden><div class="window-body"><div class="inner"><p>Hidden</p></div></div></section><section data-window-id="w-vis"><div class="window-body"><div class="inner"><p>Visible</p></div></div></section>`
+  const visHost = document.createElement("div")
+  desktop.appendChild(visHost)
+  const visSection = document.createElement("section")
+  visSection.setAttribute("data-window-id", "w-vis")
+  visSection.innerHTML = `<div class="window-body"><div class="inner"><p>Visible</p></div></div>`
+  desktop.appendChild(visSection)
   const surfaceHidden = document.createElement("div")
   const surfaceVis = document.createElement("div")
   document.body.append(desktop, surfaceHidden, surfaceVis)
 
-  const hiddenBody = desktop.querySelector<HTMLElement>('[data-window-id="w-hidden"] .window-body')!
-  const hiddenInner = hiddenBody.querySelector<HTMLElement>(".inner")!
-  const visBody = desktop.querySelector<HTMLElement>('[data-window-id="w-vis"] .window-body')!
-  let hiddenScrollReads = 0
-  for (const el of [hiddenBody, hiddenInner]) {
-    Object.defineProperty(el, "scrollTop", { configurable: true, get: () => { hiddenScrollReads += 1; return 0 } })
+  const winRoot = createRoot(visHost)
+  const frame = { id: "w-hidden", activeTabId: "t-1", minimized: false, tabs: [{ id: "t-1", kind: "feature", title: "Settings", feature: { id: "settings" } }] }
+  const placed = { id: "w-hidden", rect: { x: 0, y: 0, w: 1, h: 1 }, z: 1 }
+  const windowActions = {
+    popOutWindow() {},
+    setFloatRect() {},
+    focusWindow() {},
+    selectTab() {},
+    closeTab() {},
+    closeWindow() {},
+    maximizeWindow() {},
+    minimizeWindow() {},
+    arrangeTabs() {},
   }
-  Object.defineProperty(visBody, "scrollTop", { configurable: true, value: 140 })
+  const renderWindow = (hidden: boolean) => (
+    <WindowView
+      phone
+      hidden={hidden}
+      frame={frame as never}
+      placed={placed as never}
+      deskActive
+      focused={!hidden}
+      actions={windowActions}
+      renderTab={() => <div className="inner"><div className="nested-scroller"><p>Nested</p></div></div>}
+      tabStatus={() => null}
+      tabLabel={() => "Settings"}
+      beginSwap={() => {}}
+      tabDrag={{ view: null, begin() {}, consumeClick: () => false }}
+    />
+  )
+
+  await act(async () => winRoot.render(renderWindow(false)))
+  const hiddenBody = visHost.querySelector<HTMLElement>('[data-window-id="w-hidden"] .window-body')!
+  const hiddenNested = hiddenBody.querySelector<HTMLElement>(".nested-scroller")!
+  hiddenBody.scrollTop = 260
+  hiddenNested.scrollTop = 85
+  hiddenNested.scrollLeft = 40
+  hiddenBody.dispatchEvent(new window.Event("scroll"))
+  hiddenNested.dispatchEvent(new window.Event("scroll"))
+
+  // Switch away on phone: WindowView marks the frame hidden.
+  await act(async () => winRoot.render(renderWindow(true)))
+  let hiddenScrollReads = 0
+  for (const el of [hiddenBody, hiddenNested]) {
+    Object.defineProperty(el, "scrollTop", { configurable: true, get: () => { hiddenScrollReads += 1; return 0 }, set: () => {} })
+    Object.defineProperty(el, "scrollLeft", { configurable: true, get: () => { hiddenScrollReads += 1; return 0 }, set: () => {} })
+  }
+  // A synthetic scroll while hidden must not read layout or clobber remembered offsets.
+  hiddenBody.dispatchEvent(new window.Event("scroll"))
 
   const pHidden = windowPreview(hiddenBody, surfaceHidden)
   pHidden.paint()
-  assert.equal(hiddenScrollReads, 0, "hidden source subtree must incur zero scrollTop layout reads")
+  assert.equal(hiddenScrollReads, 0, "hidden source subtree must incur zero scrollTop/scrollLeft layout reads")
+  const clonedBody = surfaceHidden.firstElementChild as HTMLElement
+  const clonedNested = clonedBody.querySelector<HTMLElement>(".nested-scroller")!
+  assert.equal(clonedBody.scrollTop, 260, "hidden preview restores outer scrollTop remembered while visible")
+  assert.equal(clonedNested.scrollTop, 85, "hidden preview restores nested scrollTop remembered while visible")
+  assert.equal(clonedNested.scrollLeft, 40, "hidden preview restores nested scrollLeft remembered while visible")
+  pHidden.close()
 
+  // Returning to top while visible clears the remembered offset so subsequent hidden previews start at 0.
+  let bodyTop = 0
+  Object.defineProperty(hiddenBody, "scrollTop", { configurable: true, get: () => bodyTop, set: v => { bodyTop = v } })
+  Object.defineProperty(hiddenBody, "scrollLeft", { configurable: true, get: () => 0, set: () => {} })
+  await act(async () => winRoot.render(renderWindow(false)))
+  hiddenBody.dispatchEvent(new window.Event("scroll"))
+  await act(async () => winRoot.render(renderWindow(true)))
+  const pReset = windowPreview(hiddenBody, surfaceHidden)
+  assert.equal((surfaceHidden.firstElementChild as HTMLElement).scrollTop, 0, "returning to top while visible clears remembered scroll offset")
+  pReset.close()
+
+  const visBody = visSection.querySelector<HTMLElement>(".window-body")!
+  Object.defineProperty(visBody, "scrollTop", { configurable: true, value: 140 })
   const pVis = windowPreview(visBody, surfaceVis)
   assert.equal((surfaceVis.firstElementChild as HTMLElement).scrollTop, 140, "visible source still copies scrollTop")
-  pHidden.close()
   pVis.close()
 
   // 2) useWindowPreviews with requestIdleCallback must yield one rAF between card #1 and scheduling card #2.
@@ -2721,6 +2786,7 @@ test("1394 Wave 44: windowPreview skips scrollTop reads on hidden source frames 
   const root = createRoot(host)
   t.after(async () => {
     await act(async () => root.unmount())
+    await act(async () => winRoot.unmount())
     host.remove()
     desktop.remove()
     surfaceHidden.remove()

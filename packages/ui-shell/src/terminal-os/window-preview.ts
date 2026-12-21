@@ -7,6 +7,21 @@ const mayHaveScrollOffset = (el: Element) =>
   el.namespaceURI === "http://www.w3.org/1999/xhtml" &&
   !nonScrollableTag.test(el.localName) &&
   (el.childElementCount > 0 || el.localName === "textarea" || el.localName === "pre")
+const rememberedScrollOffsets = new WeakMap<Element, { readonly top: number; readonly left: number }>()
+
+function storeScrollOffset(element: Element, top: number, left: number): boolean {
+  if (top !== 0 || left !== 0) {
+    rememberedScrollOffsets.set(element, { top, left })
+    return true
+  }
+  rememberedScrollOffsets.delete(element)
+  return false
+}
+
+/** Record a visible element's scroll offsets so hidden window previews restore them without forcing layout. */
+export function rememberWindowScrollOffset(element: Element): void {
+  storeScrollOffset(element, element.scrollTop, element.scrollLeft)
+}
 
 /** Copy only the presented DOM and media. The kernel's admitted mirror remains the sole browser viewer. */
 export function windowPreview(source: HTMLElement, surface: HTMLElement, options?: { readonly onRefresh?: () => void }) {
@@ -33,9 +48,10 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
       if (typeof copy.scrollTo === "function") copy.scrollTo({ top, left, behavior: "instant" })
       else { copy.scrollTop = top; copy.scrollLeft = left }
     }
-    return top !== 0 || left !== 0
+    return storeScrollOffset(element, top, left)
   }
   const scroll = (event: Event) => {
+    if (source.closest("[hidden]")) return
     const original = event.target as Node
     const element = original.nodeType === 9 ? (original as Document).scrollingElement : original as Element
     const copy = element && nodes.get(element) as Element | undefined
@@ -225,14 +241,12 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
     if (syncVisibleScroll) {
       const sourceCopy = nodes.get(source) as Element | undefined
       if (sourceCopy) copyScroll(source, sourceCopy)
-    }
-    for (const root of roots) {
-      if (root.nodeType !== 9) continue
-      const scrolling = (root as Document).scrollingElement
-      const copy = scrolling && nodes.get(scrolling) as Element | undefined
-      if (scrolling && copy) copyScroll(scrolling, copy)
-    }
-    if (syncVisibleScroll) {
+      for (const root of roots) {
+        if (root.nodeType !== 9) continue
+        const scrolling = (root as Document).scrollingElement
+        const copy = scrolling && nodes.get(scrolling) as Element | undefined
+        if (scrolling && copy) copyScroll(scrolling, copy)
+      }
       for (const element of scrolledNodes) {
         const copy = nodes.get(element) as Element | undefined
         if (!copy || !copyScroll(element, copy)) scrolledNodes.delete(element)
@@ -294,32 +308,31 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
       roots.delete(root)
       sheets.delete(root)
     }
-    // Read scroll offsets from the clean source tree BEFORE attaching `body` to `surface`,
-    // skipping hidden (content-visibility: hidden) window subtrees where reading scrollTop forces layout (Row 1394).
+    // Read scroll offsets from the clean source tree BEFORE attaching `body` to `surface`.
+    // For hidden (`content-visibility: hidden`) window subtrees, restore offsets remembered while visible
+    // instead of reading `scrollTop`/`scrollLeft` from the hidden DOM (which forces synchronous layout; Row 1394).
     const sourceHidden = Boolean(source.closest("[hidden]"))
     const pendingScrolls: Array<{ readonly original: Element; readonly copy: Element; readonly top: number; readonly left: number }> = []
-    if (!sourceHidden) {
+    const collectScrolls = (skip?: ReadonlySet<Node>) => {
       for (const [original, copy] of nodes) {
-        if (original.nodeType !== 1) continue
+        if (skip?.has(original) || original.nodeType !== 1) continue
         const el = original as Element
+        if (sourceHidden) {
+          const saved = rememberedScrollOffsets.get(el)
+          if (saved) pendingScrolls.push({ original: el, copy: copy as Element, top: saved.top, left: saved.left })
+          continue
+        }
         if (!mayHaveScrollOffset(el)) continue
         const top = el.scrollTop, left = el.scrollLeft
-        if (top !== 0 || left !== 0) pendingScrolls.push({ original: el, copy: copy as Element, top, left })
+        if (storeScrollOffset(el, top, left)) pendingScrolls.push({ original: el, copy: copy as Element, top, left })
       }
     }
+    collectScrolls()
     if (needsAttach) surface.replaceChildren(body)
     if (deferredFrames?.length) {
       const beforeFrameNodes = new Set(nodes.keys())
       for (const [frame, target] of deferredFrames) syncFrame(frame, target, seen)
-      if (!sourceHidden) {
-        for (const [original, copy] of nodes) {
-          if (beforeFrameNodes.has(original) || original.nodeType !== 1) continue
-          const el = original as Element
-          if (!mayHaveScrollOffset(el)) continue
-          const top = el.scrollTop, left = el.scrollLeft
-          if (top !== 0 || left !== 0) pendingScrolls.push({ original: el, copy: copy as Element, top, left })
-        }
-      }
+      collectScrolls(beforeFrameNodes)
     }
     for (const { original, copy, top, left } of pendingScrolls) {
       if (typeof copy.scrollTo === "function") copy.scrollTo({ top, left, behavior: "instant" })

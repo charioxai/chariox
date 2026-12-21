@@ -13,6 +13,7 @@ import { TabArrangementPopover } from "./lazy-surfaces.js"
 import type { TabDragView } from "./use-tab-drag.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 import { AgentDot } from "./agent-dot.js"
+import { rememberWindowScrollOffset } from "./window-preview.js"
 
 export type WindowActions = {
   readonly popOutWindow: (windowId: string) => void
@@ -92,9 +93,21 @@ function skipHiddenPhoneWindowUpdate(prev: WindowViewProps, next: WindowViewProp
 }
 
 export const WindowView = memo(function WindowView({ phone, hidden, putAway = false, activeMachineId = null, beginSwap, frame, placed, deskActive, focused, actions, renderTab, tabStatus, tabAudio, tabLabel, tabDrag }: WindowViewProps) {
+  const frameRef = useRef<HTMLElement | null>(null)
   const lastControl = useRef<HTMLElement | null>(null)
   const visitedRoomTabs = useRef<string[]>([])
   const wasHidden = useRef(hidden)
+  useEffect(() => {
+    const el = frameRef.current
+    if (!el || hidden) return
+    const onScroll = (event: Event) => {
+      if (el.hidden) return
+      const target = event.target as Node | null
+      if (target?.nodeType === 1) rememberWindowScrollOffset(target as Element)
+    }
+    el.addEventListener("scroll", onScroll, { capture: true, passive: true })
+    return () => el.removeEventListener("scroll", onScroll, { capture: true })
+  }, [hidden])
   useEffect(() => {
     const revealed = wasHidden.current && hidden === false
     wasHidden.current = hidden
@@ -163,7 +176,7 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
     ? (active.feature as { id: string }).id
     : undefined
   return (
-    <section hidden={hidden} inert={hidden} className={`window-frame tiled-window window-${windowKind(active)}${actions.returnWindow ? " browser-popout-window" : ""}${focused ? " focused" : ""}`} data-window-id={frame.id} data-window-feature={activeFeature} data-has-app-view={preserveAppLayout ? "" : undefined} data-floating={frame.float ? true : undefined} data-put-away={putAway ? "true" : undefined} data-focused={deskActive && focused} data-desktop-drop={splitting ? "split" : undefined} data-desktop-drop-axis={splitting?.axis} tabIndex={-1} aria-label={`Window ${windowTitle(frame)}`}
+    <section ref={frameRef} hidden={hidden} inert={hidden} className={`window-frame tiled-window window-${windowKind(active)}${actions.returnWindow ? " browser-popout-window" : ""}${focused ? " focused" : ""}`} data-window-id={frame.id} data-window-feature={activeFeature} data-has-app-view={preserveAppLayout ? "" : undefined} data-floating={frame.float ? true : undefined} data-put-away={putAway ? "true" : undefined} data-focused={deskActive && focused} data-desktop-drop={splitting ? "split" : undefined} data-desktop-drop-axis={splitting?.axis} tabIndex={-1} aria-label={`Window ${windowTitle(frame)}`}
       style={{ display: hidden && !preserveAppLayout && !phone ? "none" : undefined, left: `calc(${rect.x * 100}% + var(--desktop-tile-gap, 4px))`, top: `calc(${rect.y * 100}% + var(--desktop-tile-gap, 4px))`, width: `calc(${rect.w * 100}% - var(--desktop-tile-gap, 4px) * 2)`, height: `calc(${rect.h * 100}% - var(--desktop-tile-gap, 4px) * 2)`, zIndex: hidden && (preserveAppLayout || phone) ? -1 : placed.z }}
       onPointerDown={() => { if (!focused) actions.focusWindow(frame.id) }}
       onFocus={event => { if (phone) lastControl.current = event.target; if (!focused) actions.focusWindow(frame.id) }}>
