@@ -693,8 +693,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (const source of node.parentElement?.localName === 'picture' ? node.parentElement.children : []) {
         if (source === node) break;
         const media = source.getAttribute('media'), type = source.getAttribute('type');
-        if (source.localName !== 'source' || !source.getAttribute('srcset') || media && !view.matchMedia(media).matches || type && !IMAGE_TYPES.test(type.trim())) continue;
-        set = { srcset: source.getAttribute('srcset'), sizes: source.getAttribute('sizes'), src: null }; break;
+        if (source.localName !== 'source' || !source.getAttribute('srcset') || media && !view.matchMedia(media).matches || type && !IMAGE_TYPES.test(type.split(';')[0].trim())) continue;
+        set = { srcset: source.getAttribute('srcset'), sizes: source.hasAttribute('sizes') ? source.getAttribute('sizes') : node.getAttribute('sizes'), src: null }; break;
       }
       set ??= node.getAttribute('srcset') ? { srcset: node.getAttribute('srcset'), sizes: node.getAttribute('sizes'), src: node.getAttribute('src') } : null;
       if (!set) return null;

@@ -4359,3 +4359,33 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10 Row 1449: <picture><source> without sizes inherits <img sizes> and accepts MIME type parameters at DPR 2', () => mirrored(
+  `<picture>
+     <source type="image/svg+xml; charset=utf-8" srcset="/hero-400.svg 400w, /hero-800.svg 800w">
+     <img id="hero" src="/fallback.svg" sizes="400px">
+   </picture>
+   <picture>
+     <source type="image/svg+xml" srcset="/plain-400.svg 400w, /plain-800.svg 800w">
+     <img id="plain" src="/fallback.svg" sizes="400px">
+   </picture>
+   <picture>
+     <source type="image/svg+xml" sizes="300px" srcset="/card-300.svg 300w, /card-600.svg 600w">
+     <img id="card" src="/fallback.svg" sizes="100px">
+   </picture>`,
+  async ({ next }) => {
+    const view = imageViews(await next(), ['hero', 'plain', 'card']);
+    const expected = [['hero', '800800', '2'], ['plain', '900900', '2'], ['card', '600600', '2']];
+    assert.deepEqual(await settleImages(next, view, expected), expected);
+  },
+  {
+    '/fallback.svg': SVG('111111'),
+    '/hero-400.svg': SVG('400400'),
+    '/hero-800.svg': SVG('800800'),
+    '/plain-400.svg': SVG('500500'),
+    '/plain-800.svg': SVG('900900'),
+    '/card-300.svg': SVG('300300'),
+    '/card-600.svg': SVG('600600'),
+  },
+  { device_scale_factor: 2 },
+));
