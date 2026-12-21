@@ -142,13 +142,37 @@ class EncoderTest(unittest.TestCase):
         self.assertEqual(run.returncode,0);self.assertIn('error',json.loads(run.stdout),'MP-11 padding cannot grant unmasked input')
 
     def test_unsafe_signals(self):
-        for pid in [None,0,1,-1,-2,float('nan'),2.5]:
+        for pid in [None,0,1,-1,-2,True,False,float('nan'),2.5]:
             class Child:
                 def poll(self):self.fail('must reject before signal')
                 def kill(self):raise AssertionError('unsafe signal')
             child=Child();child.pid=pid
             encoder=module.VaapiEncoder();encoder.child=child
             with self.assertRaises(ValueError):encoder.abort()
+
+    def test_malformed_requests_bool_dimensions_and_invalid_bitrate_return_error(self):
+        bad_requests=[
+            [],
+            'not-a-dict',
+            {'raw':'not-a-dict','codec':'avc1.420033','bitrate':1000000},
+            {'raw':{'width':True,'height':16,'format':'bgr0','length':64},'codec':'avc1.420033','bitrate':1000000},
+            {'raw':{'width':16,'height':16,'format':'bgr0','length':1024},'protected_regions':'bad','codec':'avc1.420033','bitrate':1000000},
+            {'png':123,'codec':'avc1.420033','bitrate':1000000},
+        ]
+        payload=b''.join(json.dumps(req).encode()+b'\n' for req in bad_requests)
+        run=subprocess.run([sys.executable,'-u',str(path)],input=payload,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
+        self.assertEqual(run.returncode,0)
+        replies=[json.loads(line) for line in run.stdout.splitlines()]
+        self.assertEqual(len(replies),len(bad_requests))
+        for reply in replies:
+            self.assertIn('error',reply)
+        # Non-finite or boolean bitrate on a valid raw frame must return an error without crashing.
+        pixels=bytes(16*16*4)
+        for bad_bitrate in [0,-1,True,None,float('nan')]:
+            req={'raw':{'width':16,'height':16,'format':'bgr0','length':len(pixels)},'codec':'avc1.420033','bitrate':bad_bitrate,'reset':True}
+            run=subprocess.run([sys.executable,'-u',str(path)],input=json.dumps(req).encode()+b'\n'+pixels,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
+            self.assertEqual(run.returncode,0)
+            self.assertIn('error',json.loads(run.stdout))
 
     def test_framed_persistent_output_decodes_without_next_input(self):
         # CPU-backed FFmpeg exercises identical owned NUT framing and timeout
