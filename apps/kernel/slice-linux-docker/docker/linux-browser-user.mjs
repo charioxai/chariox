@@ -154,7 +154,7 @@ export class LinuxBrowserUser {
     // The root kernel's inherited session, home and provider settings never
     // reach the browser. Display authority is established by the owned desktop.
     const env={};
-    for(const key of ['PATH','LANG','LC_ALL','CHARIOX_KERNEL_BROWSER_EXECUTABLE','CHARIOX_KERNEL_BROWSER_HEADLESS','CHARIOX_KERNEL_BROWSER_DISPLAY','CHARIOX_KERNEL_BROWSER_MIRROR','CHARIOX_KERNEL_BROWSER_HOME_URL','LIBVA_DRIVER_NAME'])if(source[key]!==undefined)env[key]=source[key];
+    for(const key of ['PATH','LANG','LC_ALL','CHARIOX_KERNEL_BROWSER_EXECUTABLE','CHARIOX_KERNEL_BROWSER_HEADLESS','CHARIOX_KERNEL_BROWSER_DISPLAY','CHARIOX_KERNEL_BROWSER_MIRROR','CHARIOX_KERNEL_BROWSER_HOME_URL','LIBVA_DRIVER_NAME','LIBVA_DRIVERS_PATH'])if(source[key]!==undefined)env[key]=source[key];
     return {...env,HOME:this.home,USER:browserAccount,LOGNAME:browserAccount};
   }
   command(binary,args) {
