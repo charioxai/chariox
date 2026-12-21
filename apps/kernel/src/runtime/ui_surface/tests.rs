@@ -108,7 +108,7 @@ fn the_shell_catalogue_parses_with_unique_names() {
         .iter()
         .map(|action| action.name.as_str())
         .collect();
-    assert_eq!(catalogue().len(), 21);
+    assert_eq!(catalogue().len(), 30);
     assert_eq!(
         names.len(),
         catalogue().len(),
@@ -946,4 +946,104 @@ async fn a_call_already_stopped_or_out_of_time_is_never_pushed() {
             "nothing was pushed, not even a cancel"
         );
     }
+}
+
+#[tokio::test]
+async fn row908_browser_chrome_actions_are_declared_registered_and_schema_checked() {
+    let expected = [
+        "browser.tab_open",
+        "browser.tab_show",
+        "browser.tab_focus",
+        "browser.tab_close",
+        "browser.navigate",
+        "browser.back",
+        "browser.forward",
+        "browser.reload",
+        "browser.view",
+    ];
+    for name in expected {
+        let action = declared(name);
+        assert_eq!(
+            action.effect,
+            chariox_app_package::v2::UiActionEffect::Write,
+            "{name} must be write"
+        );
+        assert_eq!(
+            action.input_schema["additionalProperties"],
+            json!(false),
+            "{name} must reject unknown properties"
+        );
+    }
+
+    // A surface registering all 9 browser chrome actions succeeds and receives validated calls.
+    let surfaces = UiSurfaces::default();
+    let mut stream = open(&surfaces, "sub-browser", "client-a");
+    let mut req = registration("sub-browser", "Desktop · Chrome", UiSurfaceKind::Desktop, 1);
+    req.registrations = expected.into_iter().map(declared).collect();
+    let surface_id = surfaces.register(&ui_client("client-a"), req).unwrap();
+
+    // Missing required `url` on browser.navigate, invalid `mode` on browser.view, and unknown properties are refused by schema validation.
+    let missing_url =
+        chariox_app_package::v2::check_input(&declared("browser.navigate"), &json!({}))
+            .unwrap_err();
+    assert_eq!(missing_url.code, "invalid_input");
+
+    let bad_view = chariox_app_package::v2::check_input(
+        &declared("browser.view"),
+        &json!({"mode": "invalid"}),
+    )
+    .unwrap_err();
+    assert_eq!(bad_view.code, "invalid_input");
+
+    let unknown_prop = chariox_app_package::v2::check_input(
+        &declared("browser.tab_open"),
+        &json!({"unknown_key": true}),
+    )
+    .unwrap_err();
+    assert_eq!(unknown_prop.code, "invalid_input");
+
+    chariox_app_package::v2::check_input(
+        &declared("browser.tab_open"),
+        &json!({"url": "https://example.com"}),
+    )
+    .unwrap();
+    assert!(stream.events.try_recv().is_err());
+
+    // Valid browser.tab_open call reaches the surface and returns its answer.
+    let surfaces_bg = surfaces.clone();
+    let surface_bg = surface_id.clone();
+    let caller = tokio::spawn(async move {
+        surfaces_bg
+            .call(
+                &surface_bg,
+                agent(),
+                "browser.tab_open",
+                json!({"url": "https://example.com"}),
+                CALL_DEADLINE,
+                never(),
+            )
+            .await
+    });
+    let event = stream.events.recv().await.expect("pushed browser.tab_open");
+    let call_id = match event {
+        KernelEvent::UiActionRequested {
+            call_id,
+            action,
+            input,
+            ..
+        } => {
+            assert_eq!(action, "browser.tab_open");
+            assert_eq!(input, json!({"url": "https://example.com"}));
+            call_id
+        }
+        other => panic!("unexpected event: {other:?}"),
+    };
+    surfaces
+        .answer(
+            &ui_client("client-a"),
+            answer_ok(&call_id, json!({"tab_id": "tab-1"})),
+        )
+        .unwrap();
+    let outcome = caller.await.unwrap().unwrap();
+    assert_eq!(outcome, json!({"tab_id": "tab-1"}));
 }
