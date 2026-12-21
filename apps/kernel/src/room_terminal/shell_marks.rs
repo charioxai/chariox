@@ -120,6 +120,10 @@ __chariox_preexec() { print -rn -- $'\e]133;C\a'; }
 __chariox_install() {
   # `$jobstates` comes from this module; not every build loads it on use.
   zmodload zsh/parameter 2>/dev/null
+  if [[ -n "${CHARIOX_MACOS_CLIPBOARD_NOTICE-}" ]]; then
+    print -r -- "$CHARIOX_MACOS_CLIPBOARD_NOTICE"
+    unset CHARIOX_MACOS_CLIPBOARD_NOTICE
+  fi
   precmd_functions=(${precmd_functions:#__chariox_install})
   precmd_functions=(__chariox_precmd $precmd_functions)
   preexec_functions=(__chariox_preexec $preexec_functions)
@@ -387,6 +391,54 @@ mod tests {
             .contains_key("ZDOTDIR"));
         assert!(integration.environment("/bin/sh").is_empty());
         assert!(root.join("zsh/.zshenv").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn row959_bash_and_zsh_startup_print_macos_clipboard_notice_once_and_unset_it() {
+        let root = std::env::temp_dir().join(format!(
+            "chariox-r959-notice-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let integration = ShellIntegration::install(&root);
+        let zshenv = std::fs::read_to_string(root.join("zsh/.zshenv")).unwrap();
+        assert!(zshenv.contains("CHARIOX_MACOS_CLIPBOARD_NOTICE"));
+        assert!(zshenv.contains("unset CHARIOX_MACOS_CLIPBOARD_NOTICE"));
+
+        let notice = "chariox: macOS clipboard (pbpaste/pbcopy) is unavailable";
+        let startup = root.join("bash-startup.sh");
+        let output = std::process::Command::new("bash")
+            .args([
+                "-c",
+                r#"source "$1"; printf 'AFTER=[%s]\n' "${CHARIOX_MACOS_CLIPBOARD_NOTICE-}""#,
+                "bash",
+                startup.to_str().unwrap(),
+            ])
+            .env("HOME", &root)
+            .env("CHARIOX_MACOS_CLIPBOARD_NOTICE", notice)
+            .output()
+            .expect("run bash startup script");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(notice), "missing notice in: {stdout}");
+        assert!(
+            stdout.contains("AFTER=[]"),
+            "notice env var must be unset after printing once: {stdout}"
+        );
+
+        let quiet = std::process::Command::new("bash")
+            .args(["-c", r#"source "$1""#, "bash", startup.to_str().unwrap()])
+            .env("HOME", &root)
+            .env_remove("CHARIOX_MACOS_CLIPBOARD_NOTICE")
+            .output()
+            .expect("run bash startup script without notice");
+        assert!(quiet.status.success(), "{quiet:?}");
+        assert!(
+            !String::from_utf8_lossy(&quiet.stdout).contains("macOS clipboard"),
+            "must stay silent when notice env var is unset"
+        );
+        let _ = integration;
         let _ = std::fs::remove_dir_all(root);
     }
 }

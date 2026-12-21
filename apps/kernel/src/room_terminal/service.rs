@@ -307,6 +307,11 @@ impl RoomTerminalService {
             let marks = self.inner.shell_integration.environment(&program);
             reports_first_prompt = !marks.is_empty();
             env.extend(marks);
+            if spec.opened_by == TerminalActor::User {
+                if let Some(notice) = super::shell::macos_clipboard_notice() {
+                    env.insert(super::shell::MACOS_CLIPBOARD_NOTICE_ENV.to_string(), notice);
+                }
+            }
         }
         let input = match (&spec.stdin, &spec.command) {
             (Some(input), Some(_)) => Some(super::program_input::prepare(
