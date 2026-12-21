@@ -26,11 +26,17 @@ const validMasks = (masks, width, height) => Array.isArray(masks) && masks.lengt
   rect[0] >= 0 && rect[1] >= 0 && rect[2] >= 1 && rect[3] >= 1 && rect[0] + rect[2] <= width && rect[1] + rect[3] <= height);
 async function settle(child) {
   if (!child) return;
-  safeChildPid(child); child.stdin.end();
+  safeChildPid(child);
+  try { child.stdin?.end?.(); } catch { /* stdin may already be closed */ }
+  const safeKill = signal => { try { child.kill(signal); } catch (error) { if (error?.code !== 'ESRCH') throw error; } };
   for (let n = 0; n < 50 && child.exitCode === null && child.signalCode === null; n++) await delay(20);
-  if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+  if (child.exitCode === null && child.signalCode === null) safeKill('SIGTERM');
   for (let n = 0; n < 50 && child.exitCode === null && child.signalCode === null; n++) await delay(20);
-  if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await new Promise(resolve => child.once('exit', resolve)); }
+  if (child.exitCode === null && child.signalCode === null) {
+    const exited = new Promise(resolve => child.once('exit', resolve));
+    safeKill('SIGKILL');
+    if (child.exitCode === null && child.signalCode === null) await exited;
+  }
 }
 // MP-08/MP-11: the session owner's own view reads the desktop as it is (they may reveal a password to themselves).
 // The model never subscribes to a stream: its captures are Computer screenshots, masked kernel-side. Other viewers stay on the masked source.
@@ -38,18 +44,18 @@ class OwnerFeed {
   constructor(source) { this.source=source;this.listeners=new Set();this.latest=null;this.changedAt=0; }
   get closed() { return this.source.closed; }
   valid() { return this.source.valid(); }
-  subscribe(fn) { this.listeners.add(fn);return()=>this.listeners.delete(fn); }
+  subscribe(fn) { if(this.source.closed)return()=>{};this.listeners.add(fn);return()=>this.listeners.delete(fn); }
   sample() { return this.source.closed?null:this.latest; }
   publish(sample) {
     this.latest?.raw.release?.();sample.raw.retain?.();sample.published_ms=Date.now();
     this.latest=sample;this.changedAt=performance.now();
-    for(const listener of this.listeners)listener(sample);
+    for(const listener of [...this.listeners])listener(sample);
   }
   close() { this.latest?.raw.release?.();this.latest=null;this.listeners.clear(); }
 }
 export class DesktopSource {
   constructor(binding, policy, { native = nativeDesktopWorker(), timing = () => {} } = {}) {
-    this.binding=binding;this.policy=policy;this.native=native;this.timing=timing;this.listeners=new Set();this.closed=false;this.latest=null;this.pending=[];this.stepStarted=null;this.verifiedStep=null;this.owner=new OwnerFeed(this);
+    this.binding=binding;this.policy=policy;this.native=native;this.timing=timing;this.listeners=new Set();this.closed=false;this.closing=null;this.latest=null;this.pending=[];this.stepStarted=null;this.verifiedStep=null;this.owner=new OwnerFeed(this);
     // MP-08/MP-11: kernel-browser windows are revealed only under a stable,
     // presented CDP measurement that is re-verified after each frame's capture.
     this.gate=new ProtectionGate(async()=>{
@@ -63,7 +69,7 @@ export class DesktopSource {
   }
   valid() { return !this.closed && this.binding.isCurrent?.() !== false; }
   fillTracked() { const browser=this.binding.browser?.();return Boolean(browser&&hasBrowserFill(browser,this.policy)); }
-  subscribe(fn) { this.listeners.add(fn);return()=>this.listeners.delete(fn); }
+  subscribe(fn) { if(this.closed)return()=>{};this.listeners.add(fn);return()=>this.listeners.delete(fn); }
   sample() { return this.closed?null:this.latest; }
   ownerFeed() { return this.worker?this.owner:this; }
   async scope() {
@@ -257,7 +263,7 @@ export class DesktopSource {
     this.latest?.raw.release?.();
     sample.published_ms=Date.now();
     this.latest=sample;this.changedAt=performance.now();
-    for(const listener of this.listeners)listener(sample);
+    for(const listener of [...this.listeners])listener(sample);
   }
   async verify() {
     while(!this.closed) {
@@ -304,13 +310,18 @@ export class DesktopSource {
     return this.waking;
   }
   async close() {
-    if(this.closed&&!this.child&&!this.oracle)return;
+    if(this.closing)return this.closing;
+    if(this.closed&&!this.child&&!this.oracle&&!this.poolRoot)return;
     this.closed=true;this.presentationResume?.();this.presentationResume=null;
     for(const raw of [this.latest?.raw,...this.pending.map(item=>item.sample.raw),this.next])raw?.release?.();
     this.latest=null;this.pending=[];this.next=null;this.listeners.clear();this.owner.close();
     const child=this.child,oracle=this.oracle,poolRoot=this.poolRoot;this.child=null;this.oracle=null;this.poolRoot=null;
     this.worker?.close();
-    await Promise.all([settle(child),settle(oracle)]);
-    if(poolRoot)await rm(poolRoot,{recursive:true,force:true});
+    const closing=(async()=>{
+      await Promise.all([settle(child),settle(oracle)]);
+      if(poolRoot)await rm(poolRoot,{recursive:true,force:true});
+    })();
+    this.closing=closing;
+    try{await closing;}finally{if(this.closing===closing)this.closing=null;}
   }
 }
