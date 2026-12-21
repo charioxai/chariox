@@ -122,7 +122,7 @@ for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-wor
          lib/chariox/display-codecs/libavcodec.so.61 local-linux/install-user.sh local-linux/start-kernel.sh \
          local-linux/chariox-kernel.service lockdown.sh lockdown/chariox-kiosk.service lockdown/kiosk-session lockdown/kiosk-start lockdown/kiosk-osk-gate lockdown/kiosk_wifi.py lockdown/cx-monogram.png autologin.sh \
          app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules devices/oneplus6.json \
-         ucm2/OnePlus/enchilada/VoiceCall.conf audio/chariox-ringd audio/chariox-volume-osd audio/chariox-ringd.service \
+         ucm2/OnePlus/enchilada/VoiceCall.conf audio/51-oneplus6-mic-quantum.conf audio/chariox-ringd audio/chariox-volume-osd audio/chariox-ringd.service \
          lockdown/kiosk_proximity.py lockdown/kiosk_screen.py lockdown/kiosk_toplevel.py lockdown/squeekboard/us.yaml lockdown/squeekboard/email/us.yaml udev/70-chariox-volume-keys.rules \
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS \
          network/install-timezone.sh network/chariox-timezone network/chariox-timezone.service \
@@ -309,6 +309,22 @@ if [[ $model == "OnePlus 6" ]]; then
   fi
 fi
 
+# OnePlus 6 (snd_soc_sdm845): keep HiFi__Mic1__source at 2048-frame quantum so browser WebRTC
+# capture cannot pull the mic down to 256 frames below the DSP wakeup interval (~61-65 ms),
+# without changing the global PipeWire quantum for idle audio or VoiceCall streams (row 1430).
+audio_restarted=0
+wp_mic_dst=/etc/wireplumber/wireplumber.conf.d/51-oneplus6-mic-quantum.conf
+if [[ -f $wp_mic_dst ]] && cmp -s "$here/audio/51-oneplus6-mic-quantum.conf" "$wp_mic_dst"; then
+  ok "OnePlus 6 WirePlumber mic quantum rule up to date"
+else
+  act "install $wp_mic_dst" install -D -m 0644 "$here/audio/51-oneplus6-mic-quantum.conf" "$wp_mic_dst"
+  if (( ! DRY )) && as_user systemctl --user is-active --quiet pipewire.service; then
+    act "restart $U's PipeWire + WirePlumber stack" \
+      as_user systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
+    audio_restarted=1
+  fi
+fi
+
 # Incoming-call ringtone: ensure feedbackd is not left on 'silent' by default, and run chariox-ringd so
 # locked-down / phosh-less phones still trigger feedbackd phone-incoming-call and pre-warm callaudiod.
 if as_user gsettings list-keys org.sigxcpu.feedbackd >/dev/null 2>&1; then
@@ -339,6 +355,7 @@ if [[ -x $osd_bin ]] && cmp -s "$here/audio/chariox-volume-osd" "$osd_bin"; then
 else act "install $osd_bin" install -D -m 0755 "$here/audio/chariox-volume-osd" "$osd_bin"; ringd_changed=1; fi
 if [[ -f $ringd_unit ]] && cmp -s "$here/audio/chariox-ringd.service" "$ringd_unit"; then ok "chariox-ringd.service installed"
 else act "install $ringd_unit" install -D -m 0644 "$here/audio/chariox-ringd.service" "$ringd_unit"; ringd_changed=1; fi
+(( audio_restarted )) && ringd_changed=1
 if (( DRY )); then
   say "would: enable and start $U's chariox-ringd.service"
 else
@@ -612,7 +629,7 @@ if [[ -z $LOCKDOWN ]]; then
       }
       if pgrep -u "$U" -f -- "$profile" >/dev/null; then act "close the Chariox app window started outside chariox-app.service" close_stray_app; fi
       act "start chariox-app.service" as_user systemctl --user start chariox-app.service; app_started=1
-    elif (( app_changed )); then act "restart chariox-app.service" as_user systemctl --user restart chariox-app.service; app_started=1
+    elif (( app_changed || audio_restarted )); then act "restart chariox-app.service" as_user systemctl --user restart chariox-app.service; app_started=1
     else ok "chariox-app.service running"; fi
   else say "chariox-app.service starts with $U's next graphical session"; fi
   if [[ -n $AUTOLOGIN ]]; then
@@ -625,6 +642,9 @@ else
   (( HEADLESS )) && lockdown+=(--headless)
   (( DRY )) && lockdown+=(--dry-run)
   "${lockdown[@]}"
+  if (( audio_restarted && ! DRY )) && systemctl is-active --quiet chariox-kiosk.service; then
+    act "restart chariox-kiosk.service (reconnect audio)" systemctl restart chariox-kiosk.service
+  fi
 fi
 
 # --- 7. Checks ------------------------------------------------------------------------------

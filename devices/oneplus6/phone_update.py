@@ -132,6 +132,9 @@ def release_files(user, home, root, *, kiosk, bundle):
     for name in ("chariox-ringd", "chariox-volume-osd"):
         files.append(File("audio/" + name, lib / name, "chariox-ringd", 0o755))
     files.append(File("audio/chariox-ringd.service", root / "etc/systemd/user/chariox-ringd.service", "chariox-ringd"))
+    wp_mic = "audio/51-oneplus6-mic-quantum.conf"
+    if (bundle / wp_mic).is_file():
+        files.append(File(wp_mic, root / "etc/wireplumber/wireplumber.conf.d/51-oneplus6-mic-quantum.conf", "chariox-ringd"))
     files.append(File("udev/70-chariox-volume-keys.rules", root / "etc/udev/rules.d/70-chariox-volume-keys.rules", "chariox-ringd"))
     if kiosk:
         for name in ("chariox-kiosk", "chariox-vt-guard"):
@@ -320,6 +323,8 @@ def apply(bundle, items, service, *, owner):
     units = list(dict.fromkeys(item.service for item in items if item.service))
     initial = {u: (service(u, "is-enabled"), service(u, "is-active")) for u in units}
     staged, expected, installed, touched = {}, {}, [], []
+    audio_consumers = []
+    pipewire_reloaded = False
     try:
         for item in items:
             if item.source == "app/chariox-app.service":
@@ -335,6 +340,15 @@ def apply(bundle, items, service, *, owner):
         if udev_changed:
             # Input udev rules grant seat uaccess to ringd (volume keys), kiosk (power/touch) and kernel (power key).
             changed.update({"chariox-ringd", "chariox-kiosk", "chariox-kernel"} & set(units))
+        wireplumber_changed = any(item.source == "audio/51-oneplus6-mic-quantum.conf" for item in staged)
+        if wireplumber_changed:
+            # Restarting pipewire/pipewire-pulse disconnects Chromium's cached PulseAudio client,
+            # so restart chariox-kiosk (or chariox-app) and chariox-ringd cleanly after pipewire-reload.
+            audio_consumers = [
+                u for u in ("chariox-ringd", "chariox-kiosk", "chariox-app")
+                if u in initial and initial[u][1]
+            ]
+            changed.update({"chariox-ringd", "chariox-kiosk", "chariox-app"} & set(units))
         for item, tmp in staged.items():
             with as_owner(owner if item.user else None):
                 try:
@@ -346,6 +360,9 @@ def apply(bundle, items, service, *, owner):
             service(None, "daemon-reload")
         if udev_changed:
             service(None, "udev-reload")
+        if wireplumber_changed:
+            pipewire_reloaded = True
+            service(None, "pipewire-reload")
         for unit in units:
             enabled, active = initial[unit]
             if enabled and active and unit not in changed:
@@ -389,14 +406,21 @@ def apply(bundle, items, service, *, owner):
             restore(service, None, "daemon-reload")
         if any(item.source.startswith("udev/") for item in installed):
             restore(service, None, "udev-reload")
-        for unit in touched:
+        if pipewire_reloaded and any(item.source == "audio/51-oneplus6-mic-quantum.conf" for item in installed):
+            restore(service, None, "pipewire-reload")
+        rollback_restarts = list(touched)
+        if pipewire_reloaded:
+            for unit in audio_consumers:
+                if unit not in rollback_restarts:
+                    rollback_restarts.append(unit)
+        for unit in rollback_restarts:
             if initial[unit][1]:
                 restore(service, unit, "restart")
         def check_restored(unit):
             if (service(unit, "is-enabled"), service(unit, "is-active")) != initial[unit]:
                 raise RuntimeError(f"Could not restore service state for {unit}")
 
-        for unit in touched:
+        for unit in rollback_restarts:
             restore(check_restored, unit)
         if failures:
             raise RuntimeError(f"Rollback incomplete: {failures}. Retained {list(staged.values())}") from error
@@ -425,6 +449,13 @@ def service_manager(owner):
                 ["udevadm", "settle", "--timeout=10"],
             ):
                 subprocess.run(cmd, check=True, timeout=30)
+            return
+        if action == "pipewire-reload":
+            subprocess.run(
+                [*user, "restart", "pipewire.service", "pipewire-pulse.service", "wireplumber.service"],
+                check=True,
+                timeout=30,
+            )
             return
         cmd = user if unit in ("chariox-ringd", "chariox-kernel", "chariox-app") else ["systemctl"]
         args = [*cmd, action, unit + ".service"]
