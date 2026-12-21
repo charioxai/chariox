@@ -64,6 +64,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   const folded = navigation.actions.length > 0
   // The machine list and the audio list open outside the menu; the menu stays while one is open, so the control that owns it stays mounted.
   useChoiceMenu(menu && !roomMenu ? trigger.current : null, panel, () => { if (!panel.current?.querySelector("[aria-haspopup][aria-expanded=true]")) setMenu(null) })
+  useFastTouchTap(panel, Boolean(menu && !roomMenu), "button.nav-row", ".phone-bar-menu")
   const toggle = (kind: NonNullable<typeof menu>, button: HTMLButtonElement) => {
     trigger.current = button
     setMenu(menu === kind ? null : kind)

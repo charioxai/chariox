@@ -5173,3 +5173,146 @@ test("1394 Wave 61: remaining shell bar chips and program windows are memoized a
   assert.equal(prevented, true, "Environment Run setup button must fast-tap on clean touchend")
   assert.deepEqual(runCalls, ["echo hi"])
 })
+
+test("1394 Wave 62: useFastTouchTap tracks all matching ancestor scrollers, PhoneRoomMenu is memoized with fast-tap, and PhoneBar menu fast-taps rows", async t => {
+  const { PhoneRoomMenu } = await import("./phone-room-menu.js")
+  const { default: PhoneBar } = await import("./phone-bar.js")
+  const { SelectedMachineContext } = await import("./selected-machine.js")
+  assert.equal((PhoneRoomMenu as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PhoneRoomMenu must be memoized")
+
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const rafs: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const shellHost = document.createElement("div")
+  shellHost.className = "terminal-os"
+  shellHost.innerHTML = `<div class="shell" data-phone-window="true"></div>`
+  document.body.appendChild(shellHost)
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+    shellHost.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  // 1) PhoneRoomMenu: scrolling EITHER the inner .phone-room-menu-list OR outer .phone-room-menu sheet cancels fast tap; clean tap fires immediately.
+  const opened: string[] = []
+  let closed = 0
+  const visit = { agents: false, rootTop: 0, top: 0, row: null as string | null, opened: false }
+  const choices = [
+    { id: "c1", label: "Files", attribute: "data-room-panel", value: "files", selected: false, open: () => opened.push("files") },
+    { id: "c2", label: "Terminal", attribute: "data-room-panel", value: "terminal", selected: false, open: () => opened.push("terminal") },
+  ]
+  await act(async () => root.render(
+    <PhoneRoomMenu choices={choices} close={() => { closed += 1 }} closeTab={() => {}} visit={visit} />,
+  ))
+  const menuSheet = shellHost.querySelector<HTMLElement>(".phone-room-menu")!
+  const menuList = shellHost.querySelector<HTMLElement>(".phone-room-menu-list")!
+  const filesRow = shellHost.querySelector<HTMLButtonElement>('[data-room-menu-row="c1"]')!
+  assert.ok(menuSheet && menuList && filesRow)
+  assert.equal(menuSheet.contains(document.activeElement), false, "fresh PhoneRoomMenu defers focus off Frame 1")
+
+  let outerTop = 0
+  let innerTop = 0
+  Object.defineProperty(menuSheet, "scrollTop", { configurable: true, get: () => outerTop, set: v => { outerTop = v } })
+  Object.defineProperty(menuList, "scrollTop", { configurable: true, get: () => innerTop, set: v => { innerTop = v } })
+
+  let prevented = false
+  await act(async () => {
+    fireTouch(filesRow, "touchstart", 120, 220, 161)
+    outerTop = 26
+    prevented = fireTouch(filesRow, "touchend", 120, 220, 161)
+  })
+  assert.equal(prevented, false, "scrolling outer .phone-room-menu sheet must cancel fast tap even when inner list scrollTop is 0")
+  assert.deepEqual(opened, [])
+
+  await act(async () => {
+    fireTouch(filesRow, "touchstart", 120, 220, 162)
+    innerTop = 24
+    prevented = fireTouch(filesRow, "touchend", 120, 220, 162)
+  })
+  assert.equal(prevented, false, "scrolling inner .phone-room-menu-list must cancel fast tap")
+  assert.deepEqual(opened, [])
+
+  await act(async () => {
+    fireTouch(filesRow, "touchstart", 120, 220, 163)
+    prevented = fireTouch(filesRow, "touchend", 121, 221, 163)
+  })
+  assert.equal(prevented, true, "PhoneRoomMenu row must fast-tap on clean touchend")
+  assert.deepEqual(opened, ["files"])
+  assert.equal(closed, 1)
+
+  // 2) PhoneBar .phone-bar-menu: scrolling cancels fast-tap; clean tap fires Shortcuts synchronously.
+  let shortcutsCount = 0
+  const desk = { id: "d1", name: "Desk 1", focusedWindowId: null, windows: [] } as unknown as Parameters<typeof PhoneBar>[0]["desk"]
+  await act(async () => root.render(
+    <SelectedMachineContext.Provider value={{ kernel: null, select: () => {} }}>
+      <PhoneBar
+        desk={desk}
+        name="Desk 1"
+        usage={null}
+        machine={null}
+        totals={{ working: 0, waiting: 0, blocked: 0, done: 0, idle: 0 }}
+        onDesk={() => {}}
+        onDesks={() => {}}
+        onChoose={() => {}}
+        onStart={() => {}}
+        onClose={() => {}}
+        onCloseTab={() => {}}
+        shortcuts={() => { shortcutsCount += 1 }}
+        fullscreen={false}
+        toggleFullscreen={() => {}}
+        rooms={{}}
+      />
+    </SelectedMachineContext.Provider>,
+  ))
+  const moreBtn = mountNode.querySelector<HTMLButtonElement>('.bar-button[aria-label="More"]')!
+  assert.ok(moreBtn)
+  await act(async () => { moreBtn.click() })
+  const barMenu = mountNode.querySelector<HTMLElement>(".phone-bar-menu")!
+  const shortcutsBtn = [...barMenu.querySelectorAll<HTMLButtonElement>("button.nav-row")].find(btn => btn.textContent === "Shortcuts")!
+  assert.ok(barMenu && shortcutsBtn)
+
+  let menuTop = 0
+  Object.defineProperty(barMenu, "scrollTop", { configurable: true, get: () => menuTop, set: v => { menuTop = v } })
+  await act(async () => {
+    fireTouch(shortcutsBtn, "touchstart", 200, 120, 164)
+    menuTop = 20
+    prevented = fireTouch(shortcutsBtn, "touchend", 200, 120, 164)
+  })
+  assert.equal(prevented, false, "scrolling .phone-bar-menu must cancel fast tap")
+  assert.equal(shortcutsCount, 0)
+
+  await act(async () => {
+    fireTouch(shortcutsBtn, "touchstart", 200, 120, 165)
+    prevented = fireTouch(shortcutsBtn, "touchend", 200, 120, 165)
+  })
+  assert.equal(prevented, true, "PhoneBar menu row must fast-tap on clean touchend")
+  assert.equal(shortcutsCount, 1)
+})

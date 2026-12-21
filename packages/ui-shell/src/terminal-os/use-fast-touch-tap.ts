@@ -54,9 +54,7 @@ export function useFastTouchTap(
       readonly y: number
       readonly startedAt: number
       readonly target: HTMLElement
-      readonly scroller: Element | null
-      readonly scrollTop: number
-      readonly scrollLeft: number
+      readonly scrollers: readonly { readonly el: Element; readonly top: number; readonly left: number }[]
       moved: boolean
       cleanup: (() => void) | null
       cleanupTimer: ReturnType<typeof setTimeout> | null
@@ -88,10 +86,13 @@ export function useFastTouchTap(
       const target = raw.closest<HTMLElement>(targetSelector)
       if (!target || !container.contains(target) || target.hasAttribute("disabled") || target.getAttribute("aria-disabled") === "true") return cancel()
       clearPrewarm(active)
-      const scroller = scrollContainerSelector ? target.closest(scrollContainerSelector) : null
-      // Read scroll position before pre-warm mutates hidden window visibility so touchstart never forces synchronous layout (Row 1394).
-      const scrollTop = scroller?.scrollTop ?? 0
-      const scrollLeft = scroller?.scrollLeft ?? 0
+      // Read scroll positions before pre-warm mutates hidden window visibility so touchstart never forces synchronous layout (Row 1394).
+      const scrollers: { readonly el: Element; readonly top: number; readonly left: number }[] = []
+      if (scrollContainerSelector) {
+        for (let cur = target.closest(scrollContainerSelector); cur; cur = cur.parentElement?.closest(scrollContainerSelector) ?? null) {
+          scrollers.push({ el: cur, top: cur.scrollTop, left: cur.scrollLeft })
+        }
+      }
       const cleanup = prewarmRef.current?.(target) ?? null
       const next: NonNullable<typeof active> = {
         id: touch.identifier,
@@ -99,9 +100,7 @@ export function useFastTouchTap(
         y: touch.clientY,
         startedAt: Date.now(),
         target,
-        scroller,
-        scrollTop,
-        scrollLeft,
+        scrollers,
         moved: false,
         cleanup,
         cleanupTimer: null,
@@ -137,10 +136,7 @@ export function useFastTouchTap(
         && event.cancelable
         && Date.now() - origin.startedAt < LONG_PRESS_GUARD_MS
         && Math.hypot(touch.clientX - origin.x, touch.clientY - origin.y) < TAP_SLOP_PX
-        && (!origin.scroller || (
-          Math.abs(origin.scroller.scrollTop - origin.scrollTop) <= SCROLL_SLOP_PX
-          && Math.abs(origin.scroller.scrollLeft - origin.scrollLeft) <= SCROLL_SLOP_PX
-        ))
+        && origin.scrollers.every(s => Math.abs(s.el.scrollTop - s.top) <= SCROLL_SLOP_PX && Math.abs(s.el.scrollLeft - s.left) <= SCROLL_SLOP_PX)
         && origin.target.isConnected
         && origin.target.contains(event.target as Node)
       if (!valid) {
