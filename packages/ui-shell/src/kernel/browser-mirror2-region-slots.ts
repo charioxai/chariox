@@ -2,7 +2,7 @@
 import { openMirror2RegionSurface, releasePatch } from './browser-mirror2-region-surface.js'
 import { compositedSize } from './browser-mirror2-region-composite.js'
 import type { Mirror2RegionSlot } from './browser-mirror2-regions.js'
-import type { Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
+import type { Mirror2Op, Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
 
 type LayoutSlot = Mirror2RegionSlot & { readonly layout: readonly [number, number]; readonly composited: readonly [number, number] | null }
 
@@ -145,6 +145,32 @@ export class Mirror2RegionSlots {
     else element.style.removeProperty('display')
     this.canvasLayouts.delete(element)
   }
+  private isComposedAncestor(ancestor: Element, element: Element): boolean {
+    for (let at: Element | null = element, depth = 0; at && depth < DEPTH; depth++) {
+      if (at === ancestor) return true
+      const root = at.getRootNode?.() as (Node & { host?: Element }) | undefined
+      const nextInDoc: Element | null = (at as Element & { assignedSlot?: Element | null }).assignedSlot ?? at.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null)
+      if (nextInDoc) { at = nextInDoc; continue }
+      const frame: Element | null = at.ownerDocument?.defaultView?.frameElement ?? null
+      if (!frame || frame.ownerDocument === this.context.owner) break
+      at = frame
+    }
+    return false
+  }
+  private opAffectsStyle(op: Mirror2Op): boolean {
+    if (op.op === 'css' || op.op === 'adopted' || op.op === 'children' || op.op === 'size' || op.op === 'state') return true
+    if (op.op !== 'attr') return false
+    if (op.name === 'style' || op.name === 'class' || this.ids.has(op.id)) return true
+    const target = this.context.node(op.id)
+    if (!target || target.nodeType !== 1) return false
+    const doc = target.ownerDocument
+    if (doc && (target === doc.documentElement || target === doc.body)) return true
+    for (const id of this.ids) {
+      const node = this.context.node(id)
+      if (node && node.nodeType === 1 && this.isComposedAncestor(target as Element, node as Element)) return true
+    }
+    return false
+  }
   // Restore before author deltas, then normalize after them. Explicit block,
   // hidden and changing author display rules keep their ordinary semantics.
   // Skip tearing down and re-measuring unchanged canvases on unrelated DOM deltas (e.g. text/HUD ticks).
@@ -154,11 +180,7 @@ export class Mirror2RegionSlots {
       const ops = packet.ops
       if (ops) {
         for (let i = 0; i < ops.length; i += 1) {
-          const op = ops[i]!
-          if (
-            op.op === 'css' || op.op === 'adopted' || op.op === 'children'
-            || (op.op === 'attr' && (op.name === 'style' || op.name === 'class' || this.ids.has(op.id)))
-          ) {
+          if (this.opAffectsStyle(ops[i]!)) {
             mayAffectCanvas = true
             break
           }
@@ -176,9 +198,7 @@ export class Mirror2RegionSlots {
     let mayAffectStyle = packet.reset === true
     const ops = packet.ops ?? []
     for (let i = 0; !mayAffectStyle && i < ops.length; i++) {
-      const op = ops[i]!
-      mayAffectStyle = op.op === 'css' || op.op === 'adopted' || op.op === 'children'
-        || (op.op === 'attr' && (op.name === 'style' || op.name === 'class' || this.ids.has(op.id)))
+      mayAffectStyle = this.opAffectsStyle(ops[i]!)
     }
     // Track only opaque records, never scan a large mirrored document on each
     // heartbeat/key echo. IntersectionObserver avoids synchronous layout reads.
@@ -191,7 +211,8 @@ export class Mirror2RegionSlots {
       }
       const old = this.slots.get(id)
       const layout = [...record.size] as [number, number]
-      const composited: [number, number] | null = old && !mayAffectStyle
+      const layoutChanged = !old || old.layout[0] !== layout[0] || old.layout[1] !== layout[1]
+      const composited: [number, number] | null = old && !mayAffectStyle && !layoutChanged
         ? (old.composited ? [...old.composited] as [number, number] : null)
         : (typeof element.getBoundingClientRect === 'function' && element.ownerDocument?.defaultView
           ? (compositedSize(element, layout, this.context.owner) ?? null)
