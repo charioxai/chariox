@@ -1798,3 +1798,24 @@ function hasVariant(request: unknown, variant: string): boolean {
     && typeof request === "object"
     && Object.prototype.hasOwnProperty.call(request, variant)
 }
+
+test("/room actions and /room start reject hex/exponential integers and malformed state envelopes", async () => {
+  const flashes: string[] = []
+  const deps = {
+    isAttached: () => true,
+    sessionId: () => "session-1",
+    send: async () => ({ RoomEnvironmentState: null } as never),
+    appendNotice: () => {},
+    flashFooter: (message: string) => flashes.push(message),
+  }
+
+  await handleRoomSlashCommand(deps, parseSlashCommand("/room actions 0x10") as never)
+  await handleRoomSlashCommand(deps, parseSlashCommand("/room actions 10 1e2") as never)
+  await handleRoomSlashCommand(deps, parseSlashCommand("/room start 1280x800 0x2") as never)
+  assert.equal(flashes.length, 3)
+
+  await assert.rejects(
+    () => handleRoomSlashCommand(deps, parseSlashCommand("/room status") as never),
+    /Room Environment state response is malformed/,
+  )
+})
