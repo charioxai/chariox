@@ -4359,3 +4359,45 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: coveredBy rejects rotated, ancestor-rotated, and offset object-position covers', () => mirrored(
+  `<style>*{margin:0;box-sizing:border-box}
+    canvas{position:absolute;width:120px;height:120px}
+    #b1,#c1{left:20px;top:20px}
+    #c1{object-fit:cover;object-position:40px 0px}
+    #b2,#c2{left:180px;top:20px}
+    #c2{width:180px;height:180px;left:150px;top:-10px;rotate:45deg}
+    #b3{left:360px;top:20px}
+    #rotWrap{position:absolute;left:330px;top:-10px;width:180px;height:180px;rotate:45deg}
+    #c3{position:static;display:block;width:180px;height:180px}
+    #b4,#c4{left:540px;top:20px}
+    #c4{object-fit:cover;object-position:0% 0%}
+  </style>
+  <canvas id="b1" width="120" height="120"></canvas><canvas id="c1" width="120" height="120"></canvas>
+  <canvas id="b2" width="120" height="120"></canvas><canvas id="c2" width="180" height="180"></canvas>
+  <canvas id="b3" width="120" height="120"></canvas><div id="rotWrap"><canvas id="c3" width="180" height="180"></canvas></div>
+  <canvas id="b4" width="120" height="120"></canvas><canvas id="c4" width="120" height="120"></canvas>
+  <script>for (const c of document.querySelectorAll('canvas')) { const x = c.getContext('2d'); x.fillStyle = '#336699'; x.fillRect(0, 0, c.width, c.height); }</script>`,
+  async ({ next, host, subscription_id }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const out = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const ids = Object.fromEntries(['b1','c1','b2','c2','b3','c3','b4','c4'].map(k => [k, obs.idOfNode.call(document.getElementById(k))]));
+      const covers = obs.coveredBy(Object.values(ids));
+      return {
+        offsetCovered: Boolean(covers[ids.b1]),
+        rotateCovered: Boolean(covers[ids.b2]),
+        ancestorRotateCovered: Boolean(covers[ids.b3]),
+        solidCovered: covers[ids.b4] === ids.c4,
+      };
+    })()`);
+    assert.deepEqual(out, {
+      offsetCovered: false,
+      rotateCovered: false,
+      ancestorRotateCovered: false,
+      solidCovered: true,
+    });
+  },
+  {},
+));

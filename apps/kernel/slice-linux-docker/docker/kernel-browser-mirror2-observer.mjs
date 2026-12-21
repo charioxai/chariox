@@ -2229,31 +2229,45 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const coveredBy = list => {
       const out = {};
       // Compositing that keeps every pixel's alpha: colour-only filter functions, no clip or mask, full opacity, normal blending.
-      const alphaKept = style => style.opacity === '1' && style.mixBlendMode === 'normal' && style.clipPath === 'none' && (style.maskImage ?? style.webkitMaskImage ?? 'none') === 'none'
+      const hasMask = v => Boolean(v && !/^(?:none(?:\s*,\s*none)*)$/i.test(v.trim()));
+      const alphaKept = style => style.opacity === '1' && style.mixBlendMode === 'normal' && style.clipPath === 'none' && !hasMask(style.maskImage) && !hasMask(style.webkitMaskImage)
         && (style.filter === 'none' || /^(?:\s*(?:brightness|contrast|grayscale|hue-rotate|invert|saturate|sepia)\([^)]*\))+\s*$/.test(style.filter));
-      // The cover's pixels fill its whole box: no padding or border around them, and a bitmap that object-fit stretches or
-      // crops over the box (contain only when the bitmap has the box's own aspect ratio).
+      const alignedStyle = style => {
+        if (style.rotate && style.rotate !== 'none') return false;
+        if (style.transform === 'none') return true;
+        const m = /^matrix\(([^)]*)\)$/.exec(style.transform)?.[1].split(',').map(Number);
+        return Boolean(m?.length === 6 && m[1] === 0 && m[2] === 0);
+      };
+      const inBoxPosition = raw => {
+        const parts = (raw || '50% 50%').trim().split(/\s+/);
+        return parts.length >= 1 && parts.length <= 2 && parts.every(p => /^-?[\d.]+%$/.test(p) && parseFloat(p) >= 0 && parseFloat(p) <= 100);
+      };
+      // The cover's pixels fill its whole box: no padding or border around them, no shifting object-position,
+      // and a bitmap that object-fit stretches or crops over the box (contain only when aspect ratios match).
       const fillsBox = (node, style, w, h) => {
         if (['paddingLeft', 'paddingRight', 'paddingTop', 'paddingBottom', 'borderLeftWidth', 'borderRightWidth', 'borderTopWidth', 'borderBottomWidth'].some(name => parseFloat(style[name]) > 0)) return false;
+        if (!inBoxPosition(style.objectPosition)) return false;
         if (['fill', 'cover'].includes(style.objectFit)) return true;
         return style.objectFit === 'contain' && w > 0 && h > 0 && node.clientWidth > 0 && node.clientHeight > 0 && Math.abs(w / h - node.clientWidth / node.clientHeight) < 0.005 * (w / h);
       };
-      // Every ancestor of the cover below the one it shares with the covered region composites it the same way: a half-transparent
-      // or filtered wrapper of the cover alone lets the covered region show through.
+      // Every ancestor of the cover below the one it shares with the covered region composites it the same way: a half-transparent,
+      // rotated or filtered wrapper of the cover alone lets the covered region show through.
       const composedOpaque = (cover, below) => {
         const shared = new Set();
         for (let at = below, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at)) shared.add(at);
-        for (let at = flatAncestor(cover), depth = 0; at && depth < DEPTH && !shared.has(at); depth++, at = flatAncestor(at)) if (!alphaKept(getComputedStyle(at))) return false;
+        for (let at = flatAncestor(cover), depth = 0; at && depth < DEPTH && !shared.has(at); depth++, at = flatAncestor(at)) {
+          const st = (at.ownerDocument?.defaultView ?? window).getComputedStyle(at);
+          if (!alphaKept(st) || !alignedStyle(st)) return false;
+        }
         return true;
       };
       const opaque = new Map(), isOpaque = (id, node) => {
         if (opaque.has(id)) return opaque.get(id);
         let yes = false;
         try {
-          const style = getComputedStyle(node);
+          const style = (node.ownerDocument?.defaultView ?? window).getComputedStyle(node);
           // An axis-aligned transform (subvysion's canvas has matrix(1, 0, 0, 1, 0, 0)) paints exactly its bounding box.
-          const m = /^matrix\(([^)]*)\)$/.exec(style.transform)?.[1].split(',').map(Number), aligned = style.transform === 'none' || m?.length === 6 && m[1] === 0 && m[2] === 0;
-          if (alphaKept(style) && aligned && style.visibility === 'visible') {
+          if (alphaKept(style) && alignedStyle(style) && style.visibility === 'visible') {
             // A video can carry transparency (VP9 with alpha): its current frame's alpha is proven like a canvas bitmap's.
             if (node.localName === 'video') {
               if (node.readyState >= 2 && ['fill', 'cover', 'contain'].includes(style.objectFit) && fillsBox(node, style, node.videoWidth, node.videoHeight)) {
