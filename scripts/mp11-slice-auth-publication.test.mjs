@@ -36,3 +36,12 @@ test('MP-11 F18 unowned or replaced backup is preserved and reported',()=>{
   }finally{fs.rmSync(root,{recursive:true,force:true})}
  }
 })
+
+test('Row 1468 ensure_auth_target_container refuses an unstarted slice with an actionable start-slice error',()=>{
+ const source=fs.readFileSync(path.join(repo,'apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh'),'utf8')
+ const guard=source.slice(source.indexOf('ensure_auth_target_container() {'),source.indexOf('exec_slice_with_timeout() {'))
+ const run=spawnSync('bash',['-euc',`fail(){ printf 'error: %s\\n' "$*" >&2; exit 1; }; require_docker(){ :; }; container_exists(){ return 1; };\n${guard}\nensure_auth_target_container`],{timeout:3000,encoding:'utf8',env:{PATH:process.env.PATH,SLICE_NAME:'chariox-slice-unstarted'}})
+ assert.notEqual(run.status,0)
+ assert.match(run.stderr,/chariox-slice-unstarted/)
+ assert.match(run.stderr,/start the slice before importing or removing provider auth/)
+})
