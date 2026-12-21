@@ -149,8 +149,13 @@ fn apply_session_update(
                         }
                     }
                     if !text.trim().is_empty() {
+                        let first_output = !state.turn_emitted_assistant_output;
                         state.turn_emitted_assistant_output = true;
-                        state.turn_error_banner = agy_error_banner(&text);
+                        state.turn_error_banner = agy_error_banner(&text).or_else(|| {
+                            first_output
+                                .then(|| agy_standalone_error_banner(&text))
+                                .flatten()
+                        });
                     }
                     batch.chunks.push(ProviderPromptChunk {
                         kind: TerminalOutputKind::ProviderOutput,
@@ -364,6 +369,7 @@ fn apply_prompt_response(
             batch.terminal_failure = Some(formatted);
         }
     } else if let Some(banner) = error_banner {
+        batch.explicit_provider_error = true;
         batch.terminal_failure = Some(match batch.terminal_failure.take() {
             Some(existing) => format!("{banner}; {existing}"),
             None => banner,
@@ -400,10 +406,9 @@ fn apply_prompt_response(
 /// (e.g. `\n⚠ NOT_FOUND (code 404): Requested entity was not found`) before normal
 /// assistant text so they are classified by `TurnOutcome` instead of shown raw.
 fn extract_antigravity_warning_error(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    let rest = trimmed.strip_prefix('⚠')?.trim_start();
-    if is_antigravity_api_status_error(rest) {
-        Some(rest.to_string())
+    let rest = strip_warning_banner_prefix(text.trim())?;
+    if is_antigravity_api_status_error(&rest) {
+        Some(rest)
     } else {
         None
     }
@@ -1243,17 +1248,34 @@ fn output_indicates_background(output: &Value) -> bool {
         || text.contains("background task with task id")
 }
 
-/// The message of `agy acp`'s error banner, which it writes as one `"\n⚠ {message}\n"` chunk.
-/// Only a whole chunk of that shape counts, and only while it is the turn's last output, so
-/// prose that quotes a banner still completes its turn.
+/// The message of `agy acp`'s error banner, which it writes as one `"\n⚠ {message}\n"` chunk
+/// (allowing `\r\n` and optional emoji variation selector `⚠️`). Only a whole chunk of that shape
+/// counts after prior output, so prose that quotes a banner still completes its turn.
 fn agy_error_banner(text: &str) -> Option<String> {
-    let message = text
-        .strip_prefix('\n')?
-        .strip_suffix('\n')?
-        .strip_prefix("⚠ ")?
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let normalized = text.replace("\r\n", "\n");
+    let body = normalized.strip_prefix('\n')?.strip_suffix('\n')?;
+    strip_warning_banner_prefix(body)
+}
+
+/// When the very first non-empty chunk of a turn is a standalone `⚠ <message>` quota/capacity or
+/// verification banner without surrounding newlines, treat it as an error banner unless normal
+/// assistant prose follows later in the same turn.
+fn agy_standalone_error_banner(text: &str) -> Option<String> {
+    let message = strip_warning_banner_prefix(text.trim())?;
+    let lowered = message.to_ascii_lowercase();
+    let is_quota_or_verify = crate::provider::prompt_signals::text_reports_resource_limit(&message)
+        || lowered.contains("verification required")
+        || lowered.contains("verify your account");
+    is_quota_or_verify.then_some(message)
+}
+
+fn strip_warning_banner_prefix(text: &str) -> Option<String> {
+    let after_symbol = text.strip_prefix('⚠')?;
+    let after_variation = after_symbol
+        .strip_prefix('\u{fe0f}')
+        .unwrap_or(after_symbol);
+    let after_space = after_variation.strip_prefix(' ')?;
+    let message = after_space.split_whitespace().collect::<Vec<_>>().join(" ");
     (!message.is_empty()).then_some(message)
 }
 
@@ -1865,6 +1887,29 @@ mod tests {
             extract_antigravity_warning_error("⚠ Remember to run tests before pushing"),
             None,
             "plain assistant warnings must stay normal assistant output"
+        );
+        assert_eq!(
+            agy_standalone_error_banner("⚠ Remember to run tests before pushing"),
+            None,
+            "plain assistant warnings without quota or verification wording stay normal output"
+        );
+        assert_eq!(
+            agy_standalone_error_banner(
+                "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 99h48m43s."
+            )
+            .as_deref(),
+            Some("Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 99h48m43s.")
+        );
+        assert_eq!(
+            agy_standalone_error_banner(
+                "⚠️ You have exhausted your capacity on this model. Your quota will reset after 4h32m."
+            )
+            .as_deref(),
+            Some("You have exhausted your capacity on this model. Your quota will reset after 4h32m.")
+        );
+        assert_eq!(
+            agy_error_banner("\r\n⚠️ Individual quota reached. Resets in 2h 15m.\r\n").as_deref(),
+            Some("Individual quota reached. Resets in 2h 15m.")
         );
     }
 }

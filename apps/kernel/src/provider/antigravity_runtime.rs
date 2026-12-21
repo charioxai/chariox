@@ -170,10 +170,23 @@ for line in sys.stdin:
         elif "eu-west-1" in text:
             open(sys.argv[0] + ".trace", "a").write(json.dumps({"continuation": text}) + "\n")
         banner = None
+        bare_banner = None
         if "VERIFY_BANNER" in text:
             banner = "Verification Required\nPlease verify your account in your browser to continue: https://accounts.example.test/verify"
+        elif "BARE_QUOTA_BANNER" in text:
+            bare_banner = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 99h48m43s."
+        elif "CAPACITY_BANNER" in text:
+            bare_banner = "\n⚠️ You have exhausted your capacity on this model. Your quota will reset after 4h32m.\n"
         elif "QUOTA_BANNER" in text:
             banner = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 102h46m8s."
+        if bare_banner is not None:
+            chunks = [bare_banner]
+            if "QUOTED" in text:
+                chunks.append("That line was only quoted.")
+            for chunk in chunks:
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            continue
         if banner is not None:
             # agy acp 1.5.x: a backend error becomes one "\n⚠ %s\n" text chunk and a plain end_turn.
             chunks = ["Working on it.", "\n⚠ " + banner + "\n"]
@@ -410,6 +423,237 @@ for line in sys.stdin:
         );
         assert_eq!(quoted, None, "a banner followed by more output is prose");
         assert_eq!(next, None, "the next turn on the same session completes");
+    }
+
+    #[test]
+    fn row1222_antigravity_quota_banners_fail_with_explicit_error_and_reset_time() {
+        use crate::provider::{usage_limit_reset_at_ms, TurnOutcome, TurnOutcomeKind};
+        let script = write_mock_acp_script("row1222-quota-banners");
+        let run = mock_run(&script, "gemini-4-neon", Some("high"));
+        let mut binding =
+            initialize_antigravity_runtime(&run).expect("mock antigravity runtime should init");
+
+        let run_with_explicit = |run: &RuntimeProviderRun,
+                                 state: &mut super::AntigravityRuntimeState,
+                                 prompt: &str|
+         -> (Option<String>, bool) {
+            let envelope = PromptEnvelope::new(prompt, "", Vec::new(), Default::default());
+            submit_antigravity_prompt(run, state, &envelope).expect("prompt submit should succeed");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let batch = drain_antigravity_events(run, state, None).expect("drain");
+                if batch.prompt_completed {
+                    return (batch.terminal_failure, batch.explicit_provider_error);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("turn for {prompt:?} did not end");
+        };
+
+        let (bare, bare_explicit) =
+            run_with_explicit(&run, &mut binding.state, "BARE_QUOTA_BANNER");
+        let (capacity, capacity_explicit) =
+            run_with_explicit(&run, &mut binding.state, "CAPACITY_BANNER");
+        let (quoted, quoted_explicit) =
+            run_with_explicit(&run, &mut binding.state, "BARE_QUOTA_BANNER QUOTED");
+        drop(binding);
+        let _ = fs::remove_file(&script);
+
+        let now = 1_797_642_000_000u64;
+        let bare = bare.expect("bare quota banner must fail the turn");
+        assert!(
+            bare_explicit,
+            "quota banner must set explicit_provider_error"
+        );
+        assert_eq!(
+            TurnOutcome::classify("antigravity", &bare).kind,
+            TurnOutcomeKind::UsageLimit
+        );
+        assert_eq!(
+            usage_limit_reset_at_ms(&bare, now),
+            Some(now + ((99 * 60 + 48) * 60 + 43) * 1_000)
+        );
+
+        let capacity = capacity.expect("capacity banner must fail the turn");
+        assert!(
+            capacity_explicit,
+            "capacity banner must set explicit_provider_error"
+        );
+        assert_eq!(
+            TurnOutcome::classify("antigravity", &capacity).kind,
+            TurnOutcomeKind::UsageLimit
+        );
+        assert_eq!(
+            usage_limit_reset_at_ms(&capacity, now),
+            Some(now + (4 * 60 + 32) * 60_000)
+        );
+
+        assert_eq!(
+            quoted, None,
+            "a bare banner followed by prose must complete"
+        );
+        assert!(!quoted_explicit);
+    }
+
+    #[test]
+    fn row1222_quota_banner_followed_by_idle_stop_hook_fails_as_usage_limit_not_success() {
+        use crate::provider::{usage_limit_reset_at_ms, TurnOutcome, TurnOutcomeKind};
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let temp_dir = crate::test_support::TestTempDir::new("row1222-idle-stop");
+        let script = temp_dir.path().join("mock-antigravity-r1222-idle.py");
+        let body = r#"#!/usr/bin/env python3
+import json, sys, time
+
+session_id = "ag-r1222-idle-sess-1"
+current_model = "gemini-4-neon"
+current_mode = "default"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "model", "currentValue": current_model}, {"id": "mode", "currentValue": current_mode}]}})
+    elif method == "session/set_config_option":
+        if params.get("configId") == "model" and params.get("value"):
+            current_model = params["value"]
+        elif params.get("configId") == "mode" and params.get("value"):
+            current_mode = params["value"]
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": "model", "currentValue": current_model}, {"id": "mode", "currentValue": current_mode}]}})
+    elif method == "session/prompt":
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 99h48m43s.\n",
+                    },
+                },
+            },
+        })
+        time.sleep(30)
+"#;
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let request = LaunchProviderRequest::new(
+            "session-r1222-idle",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-4-neon",
+        )
+        .with_working_directory(std::env::temp_dir())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:test-r1222-idle".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(std::env::temp_dir()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+
+        let run = RuntimeProviderRun::new("run-r1222-idle", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+
+        let prompt = PromptEnvelope::new("QUOTA_IDLE_STOP", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &prompt).expect("submit");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_banner = false;
+        while Instant::now() < deadline && !saw_banner {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if batch
+                .chunks
+                .iter()
+                .any(|c| String::from_utf8_lossy(&c.bytes).contains("Individual quota reached"))
+            {
+                saw_banner = true;
+            }
+            assert!(!batch.prompt_completed);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_banner, "must observe quota banner before final Stop");
+
+        let mut child = Command::new("node")
+            .arg("./chariox-steer-hook.mjs")
+            .current_dir(hook_root.join(".agents"))
+            .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn steer hook");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(
+                br#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":false}"#,
+            )
+            .unwrap();
+        let out = child.wait_with_output().expect("hook output");
+        assert!(out.status.success(), "hook failed: {:?}", out.stderr);
+
+        let fence = hook_root.join("stop-allowed");
+        let status = Command::new("python3")
+            .arg("-c")
+            .arg("import os, sys, time; p=sys.argv[1]; t=time.time()-6.0; os.utime(p, (t, t))")
+            .arg(&fence)
+            .status()
+            .expect("backdate fence mtime");
+        assert!(status.success());
+
+        let settled = drain_antigravity_events(&run, &mut binding.state, None).expect("settle");
+        drop(binding);
+        let _ = fs::remove_file(&script);
+        let _ = fs::remove_dir_all(&hook_root);
+
+        assert!(
+            settled.prompt_completed,
+            "idle stopped quota turn must settle"
+        );
+        assert!(
+            settled.explicit_provider_error,
+            "idle stopped quota turn must mark explicit_provider_error"
+        );
+        let failure = settled
+            .terminal_failure
+            .expect("idle stopped quota banner must fail instead of settling as success");
+        assert_eq!(
+            TurnOutcome::classify("antigravity", &failure).kind,
+            TurnOutcomeKind::UsageLimit
+        );
+        let now = 1_797_642_000_000u64;
+        assert_eq!(
+            usage_limit_reset_at_ms(&failure, now),
+            Some(now + ((99 * 60 + 48) * 60 + 43) * 1_000)
+        );
     }
 
     #[test]

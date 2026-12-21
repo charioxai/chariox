@@ -1,6 +1,6 @@
 //! When the provider says a usage limit lifts: the time in its own words, such as
 //! `resets 4pm (UTC)`, `resets Oct 28, 9pm (UTC)` or `resets 3:50am (Europe/Madrid)`, or how long
-//! until then, such as Antigravity's `Resets in 99h48m43s.`
+//! until then, such as Antigravity's `Resets in 99h48m43s.` or `Your quota will reset after 4h32m.`
 
 use chrono::{Datelike, TimeZone};
 
@@ -9,11 +9,11 @@ use chrono::{Datelike, TimeZone};
 /// zone is ambiguous: callers use the account meter's absolute reset time instead.
 pub(crate) fn usage_limit_reset_at_ms(text: &str, now_ms: u64) -> Option<u64> {
     let lowered = text.to_ascii_lowercase();
+    if let Some(duration) = relative_reset_duration_ms(&lowered) {
+        return now_ms.checked_add(duration);
+    }
     let start = lowered.find("resets ")? + "resets ".len();
     let words = text[start..].split_whitespace().collect::<Vec<_>>();
-    if let ["in", duration, ..] = words.as_slice() {
-        return now_ms.checked_add(duration_ms(duration)?);
-    }
     let (date, rest) = match words.as_slice() {
         [month, day, rest @ ..] if month_number(month).is_some() => {
             let day = day.trim_end_matches(',').parse::<u32>().ok()?;
@@ -32,6 +32,54 @@ pub(crate) fn usage_limit_reset_at_ms(text: &str, now_ms: u64) -> Option<u64> {
         }
         _ => None,
     }
+}
+
+/// Reads `resets in <duration>`, `reset in <duration>`, `resets after <duration>`, or
+/// `reset after <duration>`, allowing compact (`99h48m43s`) or space-separated (`2h 15m 30s`) units.
+fn relative_reset_duration_ms(lowered: &str) -> Option<u64> {
+    const PREFIXES: [&str; 4] = ["resets in ", "reset in ", "resets after ", "reset after "];
+    let mut matches = Vec::new();
+    for prefix in PREFIXES {
+        let mut search_from = 0;
+        while let Some(offset) = lowered[search_from..].find(prefix) {
+            let tail_start = search_from + offset + prefix.len();
+            matches.push((search_from + offset, &lowered[tail_start..]));
+            search_from = tail_start;
+        }
+    }
+    matches.sort_by_key(|(at, _)| *at);
+    for (_, rest) in matches {
+        let mut words = rest.split_whitespace();
+        let Some(first) = words.next() else {
+            continue;
+        };
+        let mut candidate = first.trim_end_matches(['.', ',', ';']).to_owned();
+        if !first.ends_with(['.', ',', ';']) {
+            for word in words {
+                let trimmed = word.trim_end_matches(['.', ',', ';']);
+                if !is_duration_token(trimmed) {
+                    break;
+                }
+                candidate.push_str(trimmed);
+                if word.ends_with(['.', ',', ';']) {
+                    break;
+                }
+            }
+        }
+        if let Some(ms) = duration_ms(&candidate) {
+            return Some(ms);
+        }
+    }
+    None
+}
+
+fn is_duration_token(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'd' | b'h' | b'm' | b's'))
+        && word.bytes().any(|b| b.is_ascii_digit())
+        && word.bytes().any(|b| matches!(b, b'd' | b'h' | b'm' | b's'))
 }
 
 fn month_number(word: &str) -> Option<u32> {
@@ -169,12 +217,30 @@ mod tests {
             Some(NOW + 51 * 3_600_000)
         );
         assert_eq!(utc("resets in 45m"), Some(NOW + 45 * 60_000));
+        assert_eq!(
+            utc("You have exhausted your capacity on this model. Your quota will reset after 4h32m."),
+            Some(NOW + (4 * 60 + 32) * 60_000)
+        );
+        assert_eq!(
+            utc("Individual quota reached. Resets in 2h 15m 30s. Try another account."),
+            Some(NOW + ((2 * 60 + 15) * 60 + 30) * 1_000)
+        );
+        assert_eq!(
+            utc("Quota limit hit; reset in 1d 2h."),
+            Some(NOW + 26 * 3_600_000)
+        );
+        assert_eq!(
+            utc("Click reset in settings or wait. Resets in 4h32m."),
+            Some(NOW + (4 * 60 + 32) * 60_000)
+        );
         for unreadable in [
             "resets in soon",
             "resets in 3x",
             "resets in h",
             "resets in 0s",
             "resets in 3m2h",
+            "reset after 3m 2h",
+            "reset after 0s",
         ] {
             assert_eq!(utc(unreadable), None, "{unreadable}");
         }
