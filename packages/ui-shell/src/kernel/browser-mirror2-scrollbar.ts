@@ -85,6 +85,7 @@ type SheetScan = {
   bgSelectors: string[]
   bgVarSelectors: string[]
   varSelectors: string[]
+  mediaQueries: string[]
   hasUnparseable: boolean
   lastKey?: string | null
   lastRoot?: Element | null
@@ -109,18 +110,21 @@ function scanGutterSheets(doc: Document, ownSheet: CSSStyleSheet): SheetScan {
   const bgSelectors: string[] = []
   const bgVarSelectors: string[] = []
   const varSelectors: string[] = []
-  const state: CollectState = { hasStableRule: false, hasHideRule: false, hasSkinRule: false, hasUnparseable: false, gutterSelectors, gutterVarSelectors, displaySelectors, displayVarSelectors, bgSelectors, bgVarSelectors, varSelectors }
+  const mediaQueries = new Set<string>()
+  const state: CollectState = { hasStableRule: false, hasHideRule: false, hasSkinRule: false, hasUnparseable: false, gutterSelectors, gutterVarSelectors, displaySelectors, displayVarSelectors, bgSelectors, bgVarSelectors, varSelectors, mediaQueries }
   const styleSheets = doc.styleSheets
   for (let i = 0; i < styleSheets.length; i += 1) {
     const sheet = styleSheets[i]!
     if (sheet === ownSheet) continue
-    collect(sheet, selectors, null, state)
+    const media = sheet.media?.mediaText?.trim() ?? ''
+    collect(sheet, selectors, null, state, media && media.toLowerCase() !== 'all' ? [media] : [])
   }
   const adopted = doc.adoptedStyleSheets
   for (let i = 0; i < adopted.length; i += 1) {
     const sheet = adopted[i]!
     if (sheet === ownSheet) continue
-    collect(sheet, selectors, null, state)
+    const media = sheet.media?.mediaText?.trim() ?? ''
+    collect(sheet, selectors, null, state, media && media.toLowerCase() !== 'all' ? [media] : [])
   }
   const result: SheetScan = {
     hasStableRule: state.hasStableRule,
@@ -134,6 +138,7 @@ function scanGutterSheets(doc: Document, ownSheet: CSSStyleSheet): SheetScan {
     bgSelectors,
     bgVarSelectors,
     varSelectors,
+    mediaQueries: [...mediaQueries],
     hasUnparseable: state.hasUnparseable,
   }
   sheetCache.set(doc, result)
@@ -256,7 +261,15 @@ function computeGutterKey(doc: Document, cached: SheetScan, includeBg: boolean):
   const mBg = includeBg ? matches(doc, cached.bgSelectors, false) : ''
   const m2 = (needVars || inline.hasVar) ? matches(doc, cached.varSelectors, false) : ''
   const rootDir = includeBg ? (doc.documentElement?.getAttribute?.('dir') ?? '') : ''
-  return `${m1}#${mDisp}#${mBg}#${m2}#${inline.key}#${rootDir}`
+  let mMedia = ''
+  if (cached.mediaQueries.length) {
+    const view = doc.defaultView
+    if (!view || typeof view.matchMedia !== 'function') return null
+    for (let i = 0; i < cached.mediaQueries.length; i += 1) {
+      try { mMedia += view.matchMedia(cached.mediaQueries[i]!).matches ? '1' : '0' } catch { mMedia += '0' }
+    }
+  }
+  return `${m1}#${mDisp}#${mBg}#${m2}#${inline.key}#${rootDir}#${mMedia}`
 }
 
 const transparentBg = (bg: string | undefined): boolean =>
@@ -414,8 +427,8 @@ function matches(doc: Document, selectors: string[], failOnSyntax = true): strin
   }
   return out
 }
-type CollectState = { hasStableRule: boolean; hasHideRule: boolean; hasSkinRule: boolean; hasUnparseable: boolean; gutterSelectors: string[]; gutterVarSelectors: string[]; displaySelectors: string[]; displayVarSelectors: string[]; bgSelectors: string[]; bgVarSelectors: string[]; varSelectors: string[] }
-function collect(sheet: CSSStyleSheet | CSSRule, into: string[], parent: string | null = null, state?: CollectState): void {
+type CollectState = { hasStableRule: boolean; hasHideRule: boolean; hasSkinRule: boolean; hasUnparseable: boolean; gutterSelectors: string[]; gutterVarSelectors: string[]; displaySelectors: string[]; displayVarSelectors: string[]; bgSelectors: string[]; bgVarSelectors: string[]; varSelectors: string[]; mediaQueries: Set<string> }
+function collect(sheet: CSSStyleSheet | CSSRule, into: string[], parent: string | null = null, state?: CollectState, activeMedia: readonly string[] = []): void {
   let rules: CSSRuleList | undefined
   try { rules = 'cssRules' in sheet ? sheet.cssRules : undefined } catch { if (state) { state.hasStableRule = true; state.hasHideRule = true; state.hasSkinRule = true; state.hasUnparseable = true } return }
   if (!rules) return
@@ -475,11 +488,16 @@ function collect(sheet: CSSStyleSheet | CSSRule, into: string[], parent: string 
         if (bgUsesVar) state.bgVarSelectors.push(sub)
       }
       if (setsVar && selector) state.varSelectors.push(subject(selector))
+      if (activeMedia.length && (directGutter || setsDisplay || setsBg || setsVar)) {
+        for (let m = 0; m < activeMedia.length; m += 1) state.mediaQueries.add(activeMedia[m]!)
+      }
     }
     // Rules that depend on state no element op carries: a descendant (:has()) or focus (:focus, :focus-within, :focus-visible).
     if ('style' in rule && rule.style && typeof (rule as CSSStyleRule).style.getPropertyValue === 'function' && selector && (selector.includes(':has(') || /:focus(?:-within|-visible)?(?![\w-])/.test(selector)) && gutterRule(selector, (rule as CSSStyleRule).style)) into.push(subject(selector))
+    const ruleMedia = 'media' in rule ? ((rule as CSSMediaRule | CSSImportRule).media?.mediaText?.trim() ?? '') : ''
+    const nextMedia = ruleMedia && ruleMedia.toLowerCase() !== 'all' ? [...activeMedia, ruleMedia] : activeMedia
     const imported = 'styleSheet' in rule ? (rule as CSSImportRule).styleSheet : null
-    if (imported) collect(imported, into, null, state); else collect(rule, into, selector, state)
+    if (imported) collect(imported, into, null, state, nextMedia); else collect(rule, into, selector, state, nextMedia)
   }
 }
 // Chrome writes a nested selector with its `&` (`.x` inside `html` reads `& .x`); one without it is a descendant of its parent.
