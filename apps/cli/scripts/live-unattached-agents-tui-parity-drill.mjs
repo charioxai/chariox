@@ -286,7 +286,7 @@ async function main() {
     await prepareDrillArtifacts(artifactRoot)
     await mkdir(runtimeRoot, { recursive: true })
     const { kernelBinary, cliDist } = await ensureBuilt()
-    const waitingFile = await seedOpenCodeSession(opencodeHome, waitingProviderSessionId, "OpenCode waiting-room external", marker, workspace)
+    const waitingFile = await seedOpenCodeSession(opencodeHome, waitingProviderSessionId, "OpenCode room-list external", marker, workspace)
     const attachFile = await seedOpenCodeSession(opencodeHome, attachProviderSessionId, "OpenCode attach external", marker, workspace)
     const codexFile = await seedCodexSession(codexHome, codexProviderSessionId, "Codex attach external", marker, workspace)
     const claudeFile = await seedClaudeSession(claudeHome, claudeProviderSessionId, "Claude attach external", marker, workspace)
@@ -338,7 +338,7 @@ async function main() {
         && publicIds.includes(attachExternalSessionId)
         && publicIds.includes(codexExternalSessionId)
         && publicIds.includes(claudeExternalSessionId),
-      `kernel waiting-room public snapshot did not include refreshed unattached agents: ${publicIds.join(", ")}`,
+      `kernel room-list public snapshot did not include refreshed unattached agents: ${publicIds.join(", ")}`,
     )
 
     const cliArgs = [
@@ -372,7 +372,7 @@ async function main() {
     await automation.send("ping")
     await automation.send("connect_detached_kernel")
 
-    const waitingRoomSnapshot = await waitForSnapshot(
+    const roomListSnapshot = await waitForSnapshot(
       automation,
       (snapshot) => {
         const rows = snapshot?.waitingRoom?.rows ?? []
@@ -381,15 +381,15 @@ async function main() {
           && rows.some((row) => row.externalSessionId === codexExternalSessionId)
           && rows.some((row) => row.externalSessionId === claudeExternalSessionId)
       },
-      "detached TUI waiting room external rows",
+      "detached TUI room list external rows",
       60_000,
     )
-    evidence.push(path.relative(repoRoot, await renderTerminalScreenshot(artifactRoot, "01-tui-waiting-room-external-agents.png", "TUI Waiting Room External Agents", [
-      `PASS waiting-room row visible: ${waitingExternalSessionId}`,
+    evidence.push(path.relative(repoRoot, await renderTerminalScreenshot(artifactRoot, "01-tui-room-list-external-agents.png", "TUI Room List External Agents", [
+      `PASS room-list row visible: ${waitingExternalSessionId}`,
       `PASS attach row visible: ${attachExternalSessionId}`,
       `PASS codex row visible: ${codexExternalSessionId}`,
       `PASS claude row visible: ${claudeExternalSessionId}`,
-      `rows=${(waitingRoomSnapshot.waitingRoom?.rows ?? []).filter((row) => row.externalSessionId).map((row) => row.externalSessionId).join(", ")}`,
+      `rows=${(roomListSnapshot.waitingRoom?.rows ?? []).filter((row) => row.externalSessionId).map((row) => row.externalSessionId).join(", ")}`,
     ])))
 
     const importedSnapshot = await automation.send("activate_unattached_agent", { externalSessionId: waitingExternalSessionId })
@@ -397,14 +397,14 @@ async function main() {
     assert.ok(waitingSessionId, "TUI should attach to a new session after activating an unattached agent")
     await waitForSnapshot(
       automation,
-      (snapshot) => entriesForText(snapshot, `OpenCode waiting-room external observed reply ${marker}.`).length > 0,
-      "waiting-room imported external history",
+      (snapshot) => entriesForText(snapshot, `OpenCode room-list external observed reply ${marker}.`).length > 0,
+      "room-list imported external history",
       60_000,
     )
     let waitingSession = unwrap(await client.send(requests.resolveSessionRequest(waitingSessionId, workspace)), "SessionResolved").session
     const waitingAgent = agentForExternal(waitingSession, waitingExternalSessionId)
-    assert.ok(waitingAgent, "waiting-room imported session should include external-provider import metadata")
-    evidence.push(path.relative(repoRoot, await renderTerminalScreenshot(artifactRoot, "02-tui-waiting-room-external-imported.png", "TUI External Imported As Session", [
+    assert.ok(waitingAgent, "room-list imported session should include external-provider import metadata")
+    evidence.push(path.relative(repoRoot, await renderTerminalScreenshot(artifactRoot, "02-tui-room-list-external-imported.png", "TUI External Imported As Session", [
       `PASS session=${waitingSessionId}`,
       `PASS imported agent=${waitingAgent.id}`,
       `PASS external import=${waitingExternalSessionId}`,

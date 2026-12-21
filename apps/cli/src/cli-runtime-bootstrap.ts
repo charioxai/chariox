@@ -277,7 +277,7 @@ export async function bootstrapCliRuntime(
     && deps.isNoArgDefaultKernelLaunch(options.argv)
     && !(await deps.isKernelEndpointReachable(kernelEndpoint))
   ) {
-    options.logger?.warn("default local kernel unavailable; launching detached waiting room", {
+    options.logger?.warn("default local kernel unavailable; launching detached room list", {
       kernel_endpoint: kernelEndpoint,
     })
     cliOptions.detached = true
@@ -303,7 +303,7 @@ export async function bootstrapCliRuntime(
       ) {
         throw error
       }
-      options.logger?.warn("default local kernel unavailable; launching detached waiting room", {
+      options.logger?.warn("default local kernel unavailable; launching detached room list", {
         kernel_endpoint: kernelEndpoint,
         error: describeCliError(error),
       })

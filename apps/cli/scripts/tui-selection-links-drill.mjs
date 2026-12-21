@@ -30,7 +30,7 @@ const hashFile = async filename => {
 const options = Object.fromEntries(process.argv.slice(2).reduce((pairs, item, i, args) => i % 2 ? pairs : [...pairs, [item.replace(/^--/, ''), args[i + 1]]], []))
 const cli = path.resolve(options.cli ?? 'apps/cli/dist/index.js')
 const clientDir = path.resolve(options['client-dir'] ?? path.dirname(cli))
-const nativeSelection = options['native-selection'] || (!options.attached && !options['waiting-room-paste'])
+const nativeSelection = options['native-selection'] || (!options.attached && !options['room-list-paste'])
 const evidence = path.resolve(options.output)
 const tools = options.tools ? path.resolve(options.tools) : null
 assert.ok(!evidence.startsWith(`${process.cwd()}/`), 'evidence must be outside the repository')
@@ -46,7 +46,7 @@ Object.assign(runtimeEnv, {
   OPENCODE_CONFIG_DIR: path.join(scratch,'opencode'),
   // Separate client discovery state prevents bypassing the fixture proxy.
   CHARIOX_HOME: path.join(scratch,'client-state'), CHARIOX_LOG_DIR: path.join(scratch,'client-logs'),
-  ...(options.attached || options['waiting-room-paste'] ? { CHARIOX_TUI_MOUSE: 'on' } : {}),
+  ...(options.attached || options['room-list-paste'] ? { CHARIOX_TUI_MOUSE: 'on' } : {}),
 })
 await mkdir(runtimeEnv.HOME, { recursive: true })
 await mkdir(evidence, { recursive: true })
@@ -189,7 +189,7 @@ try {
   })
   const tuiArgs = options['native-session']
     ? ['--kernel-url', kernelUrl, '--create-session', '--alias', sessionAlias, '--workspace', process.cwd(), '--worktree', process.cwd(), '--provider', 'codex', '--account-profile', options['account-profile'], '--model', 'codex/gpt-6.1-sol']
-    : options['waiting-room-paste']
+    : options['room-list-paste']
     ? ['--kernel-url', kernelUrl]
     : options.attached
     ? ['--kernel-url', options['fleet-kernel-url'], '--create-session', '--alias', sessionAlias, '--workspace', process.cwd(), '--worktree', process.cwd(),
@@ -198,7 +198,7 @@ try {
   tui = Bun.spawn([...(cli.endsWith('.js') ? ['bun', cli] : [cli]), ...tuiArgs], {
     cwd: process.cwd(), env: { ...runtimeEnv, TERM: options.term ?? 'xterm-256color', SSH_CONNECTION: 'fixture 1 fixture 2',
       ...(options['no-mouse'] ? { CHARIOX_TUI_MOUSE: 'off' } : {}),
-      ...(options.attached || options['waiting-room-paste'] || options['native-session'] ? { CHARIOX_HOME: process.env.CHARIOX_HOME } : {}) },
+      ...(options.attached || options['room-list-paste'] || options['native-session'] ? { CHARIOX_HOME: process.env.CHARIOX_HOME } : {}) },
     terminal: { cols: 100, rows: 35, data(_terminal, chunk) { const data = new TextDecoder().decode(chunk); output += data; for (const c of clients) c.send(data) } },
   })
   browser = await chromium.launch({ headless: true, args: ['--no-sandbox'], executablePath: options.chromium })
@@ -389,7 +389,7 @@ try {
     console.log(JSON.stringify(result))
     await writeFile(path.join(evidence,'result.json'),JSON.stringify(result,null,2))
     assert.ok(!mouseEnabled && selected === selectionText && clipboard === selected && result.osc8 && activated && browserUrl?.startsWith(url) && !result.leftScreen,'native selection/copy/link must stay in TUI')
-  } else if (options['waiting-room-paste']) {
+  } else if (options['room-list-paste']) {
     // Real owned kernel inventory changes while the user retains a selection.
     // Empty profiles need no login/credential and vanish with the owned home.
     await waitFor(async () => (await rowOf('Provider Accounts')) !== null, 60_000)
@@ -412,13 +412,13 @@ try {
         return inventoryVisible
       })
     } finally { await client.close() }
-    result = {items: ['MP-08','MP-10'], mode: 'waiting-room-paste', source: options.source,
+    result = {items: ['MP-08','MP-10'], mode: 'room-list-paste', source: options.source,
       cli, cliSha256: await (cli.endsWith('.js') ? hashClient(path.dirname(cli)) : hashFile(cli)), kernelSha256: await hashFile(options['kernel-binary']),
       dpr: Number(options.dpr ?? 1), fragmentMouse: Boolean(options['fragment-mouse']), cells}
     const green = cells.every(cell => cell.cleared && cell.rebuilt)
     console.log(JSON.stringify(result))
     if (options['expect-red']) assert.ok(!green, 'base must fail paste selection/refresh')
-    else assert.ok(green, 'paste clears selection and flushes real waiting-room inventory')
+    else assert.ok(green, 'paste clears selection and flushes real room-list inventory')
   } else if (options.attached) {
     // MP-08/MP-11 attached transcript: real provider turns, then the user's
     // select/click-then-type, Meta+C with a queued prompt, and deletion elsewhere.
@@ -477,7 +477,7 @@ try {
       && (await copiedTexts()).slice(copyCount).some(selected)
     await capture('a03-selected')
     // An idle attached session must keep the selection across the ~10s
-    // waiting-room inventory refresh, and the copy key must still copy it.
+    // room-list inventory refresh, and the copy key must still copy it.
     await sleep(12_000)
     copyCount = (await copiedTexts()).length
     await press(copySequence)
@@ -500,7 +500,7 @@ try {
     const promptRow = await rowOf('Write your next prompt here')
     if (promptRow) { await mouse(`\x1b[<0;${promptRow.x+3};${promptRow.y+1}M`); await mouse(`\x1b[<0;${promptRow.x+3};${promptRow.y+1}m`); await sleep(300) }
     let selectedWithQueue = false, queuedAtMeta = false, metaCopies = [], metaCopy = false, queueStripAfterMeta = false
-    let kernelQueuedAfterMeta = 'not-reached', queuedSurvived = false, waitingRoomAfterDelete = false, flowError = null
+    let kernelQueuedAfterMeta = 'not-reached', queuedSurvived = false, roomListAfterDelete = false, flowError = null
     try {
     // A running tool turn plus a queued prompt; Meta+C on a selection must
     // copy, not cancel. The selection is made while the transcript is quiet.
@@ -537,19 +537,19 @@ try {
     await dragSelect(at, 14)
     await capture('a09-selected-before-delete')
     await deleteSession()
-    waitingRoomAfterDelete = true
-    // The waiting-room menu itself (transcript content), not just the footer chrome.
-    try { await waitFor(() => page.evaluate(() => /┃\s+(Join Existing Session|Projects|Provider Accounts|Machines|Theme)\b/.test(terminalScreen())), 20_000) } catch { waitingRoomAfterDelete = false }
+    roomListAfterDelete = true
+    // The room-list menu itself (transcript content), not just the footer chrome.
+    try { await waitFor(() => page.evaluate(() => /┃\s+(Join Existing Session|Projects|Provider Accounts|Machines|Theme)\b/.test(terminalScreen())), 20_000) } catch { roomListAfterDelete = false }
     await capture('a10-after-delete')
     } catch (error) { flowError = error?.message ?? String(error) }
     result = { items: ['MP-08','MP-11'], mode: 'attached', cli, cliSha256: await (cli.endsWith('.js') ? hashClient(path.dirname(cli)) : hashFile(cli)), source: options.source, dpr: Number(options.dpr ?? 1),
       kernelUrl: options['fleet-kernel-url'], provider: options.provider ?? 'codex', accountProfile: options['account-profile'], model: options.model,
-      highlighted, heldAfterRefresh, typedAfterDrag, clearedByTyping, typedAfterClick, selectedWithQueue, queuedAtMeta, metaCopy, metaCopies, queueStripAfterMeta, kernelQueuedAfterMeta, queuedSurvived, waitingRoomAfterDelete, flowError,
+      highlighted, heldAfterRefresh, typedAfterDrag, clearedByTyping, typedAfterClick, selectedWithQueue, queuedAtMeta, metaCopy, metaCopies, queueStripAfterMeta, kernelQueuedAfterMeta, queuedSurvived, roomListAfterDelete, flowError,
       acceptance: 'real provider turns on the shared fleet kernel; macOS Terminal.app behavior requires the coordinator desktop check' }
     await writeFile(path.join(evidence, 'terminal.pty'), output)
     console.log(JSON.stringify(result))
     if (!options['expect-red']) assert.ok(selectedWithQueue && queuedAtMeta, 'Meta+C precondition: a selection while a prompt is queued')
-    const green = !flowError && highlighted && heldAfterRefresh && typedAfterDrag && clearedByTyping && typedAfterClick && metaCopy && queueStripAfterMeta && kernelQueuedAfterMeta === 'Queued' && waitingRoomAfterDelete
+    const green = !flowError && highlighted && heldAfterRefresh && typedAfterDrag && clearedByTyping && typedAfterClick && metaCopy && queueStripAfterMeta && kernelQueuedAfterMeta === 'Queued' && roomListAfterDelete
     if (options['expect-red']) assert.ok(!green, 'baseline must fail')
     else assert.ok(green, 'attached selection/focus regression')
     }

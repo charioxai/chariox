@@ -18,7 +18,7 @@ import {
   type CliRuntimeBootstrapDeps,
 } from "./cli-runtime-bootstrap.js"
 
-test("bootstrapCliRuntime falls back to detached waiting room when the default kernel is unreachable", async () => {
+test("bootstrapCliRuntime falls back to detached room list when the default kernel is unreachable", async () => {
   const calls: string[] = []
   const options = cliOptions()
   const deps = createDeps({
@@ -422,7 +422,7 @@ test("MP-08 a relay-addressed kernel elsewhere keeps the relay client", async ()
   assert.equal(result.kernelEndpoint, "wss://relay.example")
 })
 
-test("buildDetachedBootstrap creates a waiting-room bootstrap shell", () => {
+test("buildDetachedBootstrap creates a room-list bootstrap shell", () => {
   const client = fakeClient()
   const options = cliOptions({ detached: true })
   const preferences: CharioxPreferences = {}

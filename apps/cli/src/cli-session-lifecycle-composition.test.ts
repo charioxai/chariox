@@ -41,8 +41,8 @@ test("detached event subscription waits for kernel selection then follows the re
   assert.equal(composition.kernelEventSubscriptionController.state().scope, "waiting-room")
 })
 
-// MP-08 / MP-11: a failed inventory binding must not replace the waiting room.
-test("waiting-room subscription failure retains rows and marks them reconnecting", async () => {
+// MP-08 / MP-11: a failed inventory binding must not replace the room list.
+test("room-list subscription failure retains rows and marks them reconnecting", async () => {
   const calls: string[] = []
   const values = {
     client: { subscribeToRoomList: async () => { throw new Error("unable to authenticate data") } },
@@ -186,7 +186,7 @@ test("a stale attachment subscription failure runs session-unavailable recovery"
 // re-attaches the same Room (driven by onKernelTransportClosed ->
 // recoverAttachedSessionAfterKernelRestart) instead of tearing it down to the waiting
 // room. A swept attachment is NOT session-unavailable.
-test("a swept-attachment subscription failure re-attaches the Room instead of returning to the waiting room", async () => {
+test("a swept-attachment subscription failure re-attaches the Room instead of returning to the room list", async () => {
   const transportClosed: string[] = []
   const recoveries: string[] = []
   const deps = {
