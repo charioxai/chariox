@@ -314,3 +314,40 @@ test('o#2089 P1: moveCrop retires frames again after async crop RPC before swapp
   assert.ok(postCropRetireIdx>cropIdx,`expected a second retireFrames() after crop RPC, got ${order.join(',')}`);
  }finally{NativeRegionProtection.prototype.measure=measure;}
 });
+
+test('Row 1449: overlapping moveCrop calls ignore stale out-of-order completions and retire prior region protection',async()=>{
+ const {NativeRegionProtection}=await import('./kernel-browser-region-protection.mjs');
+ const measure=NativeRegionProtection.prototype.measure;
+ NativeRegionProtection.prototype.measure=async()=>[[200,180,80,30]];
+ try{
+  const source=new NativeWindowRegionCapture({surface:'page',window:{id:42,width:1280,height:888},rect:{left:20,top:108,width:320,height:180},contentHeight:800,contentRect:{left:0,top:88,width:1280,height:800},scale:1,
+   isCurrent:()=>true,allowed:()=>true,connection:{},tab:{tab_id:'t',document_id:'d'},policy:{targets:[],values:[]},browser:{},timing:()=>{}});
+  source.valid=()=>true;source.attested=true;
+  let retiredCount=0;
+  source.regions={...source.protection(),retire(){retiredCount++;}};
+  source.wake=()=>{};
+  let releaseFirst;
+  const firstGate=new Promise(resolve=>{releaseFirst=resolve;});
+  let cropCalls=0;
+  source.nativeWorker={
+   retireState(){},
+   request:async(_op,params)=>{
+    cropCalls++;
+    if(cropCalls===1)await firstGate;
+    return {ok:true,params};
+   },
+  };
+  // Crop 1 starts (left:100, top:188) and stalls in worker RPC; Crop 2 starts (left:220, top:288) and finishes first.
+  const first=source.moveCrop({left:100,top:188});
+  const second=source.moveCrop({left:220,top:288});
+  assert.equal(await second,true,'newer crop succeeds');
+  assert.equal(source.region.pageLeft,220);
+  assert.equal(source.region.pageTop,200);
+  assert.ok(retiredCount>=1,'previous region protection was retired on swap');
+  // Now stale Crop 1 resolves: it must return false and NEVER overwrite region/masks back to (100, 100).
+  releaseFirst();
+  assert.equal(await first,false,'superseded crop returns false');
+  assert.equal(source.region.pageLeft,220,'stale crop must not regress pageLeft');
+  assert.equal(source.region.pageTop,200,'stale crop must not regress pageTop');
+ }finally{NativeRegionProtection.prototype.measure=measure;}
+});

@@ -176,17 +176,20 @@ export class NativeWindowRegionCapture extends LinuxCapture {
    next=windowRegionGeometry(this.surface,{...(wr.id===undefined?{}:{id:wr.id}),width:wr.width,height:wr.height},
     {left,top,width:this.region.width,height:this.region.height},this.region.contentHeight,this.scale,this.region.contentRect);
   }catch{return false;}
+  const epoch=(this.cropEpoch??0)+1;
+  this.cropEpoch=epoch;
   this.retireFrames();
   const reply=await this.nativeWorker.request('crop',{left,top});
-  if(reply?.ok!==true||this.closed||!this.valid())return false;
+  if(reply?.ok!==true||epoch!==this.cropEpoch||this.closed||!this.valid())return false;
   // Review P1: advance regionRevision again right before swapping `this.regions` (matching
   // `attestOverlay`) so any in-flight `publish()` started during the async `crop` RPC drops its
   // frame instead of masking the post-crop frame at the old crop offset.
   this.retireFrames();
   this.region=next;
-  this.regions=regionProtection(this,next.pageLeft,next.pageTop);
-  await this.regions.refresh();
-  if(this.closed||!this.valid())return false;
+  const regions=regionProtection(this,next.pageLeft,next.pageTop);
+  this.regions=regions;
+  await regions.refresh();
+  if(epoch!==this.cropEpoch||this.regions!==regions||this.closed||!this.valid())return false;
   this.wake(true);
   return true;
  }
