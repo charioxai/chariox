@@ -39,20 +39,48 @@ pub(super) struct VaultPayment {
     claim: Option<crate::local::VaultPaymentClaim>,
 }
 
-/// One approved card payment, for the task that asked.
+/// One approved card payment, for the task that asked (or the single wake turn that delivers
+/// the owner's approval when the asking task already ended while the card waited, Row 1216).
 pub(super) struct VaultPaymentGrant {
     approval_id: String,
     payment: VaultPayment,
     task_id: String,
+    awaiting_wake_delivery: bool,
     pub(super) expires_at: std::time::Instant,
+}
+
+/// RAII rollback guard for binding an outlived payment approval to a wake delivery attempt.
+/// Calling `commit()` keeps the binding once the turn is admitted; dropping without committing
+/// restores the grant so a retry of the same inbox event can bind cleanly.
+pub(super) struct VaultPaymentDeliveryBinding {
+    owned: KernelRuntimeOwnedState,
+    actor: String,
+    attempted_task_id: String,
+    bound: Vec<(String, String)>,
+}
+
+impl VaultPaymentDeliveryBinding {
+    pub(super) fn commit(mut self) {
+        self.bound.clear();
+    }
+}
+
+impl Drop for VaultPaymentDeliveryBinding {
+    fn drop(&mut self) {
+        self.owned.restore_vault_payment_grants_for_delivery(
+            &self.actor,
+            &self.bound,
+            &self.attempted_task_id,
+        );
+    }
 }
 
 /// What the agent learns when its fill waits on the owner: nothing was filled, and where the answer comes.
 fn vault_payment_asked(id: &str, registration: &str) -> DaemonError {
     error(format!(
         "nothing was filled: the owner is asked to approve this payment (interaction {id}, \
-         registration {registration}). Keep working; when the approval arrives in your inbox, \
-         fill the card again for the same payment"
+         registration {registration}). Keep working or yield on {registration}; when the approval \
+         arrives in your inbox, fill the card again for the same payment"
     ))
 }
 
@@ -657,7 +685,9 @@ impl KernelRuntimeOwnedState {
     }
 
     /// The owner's answer to a card decision: Allow (with the passkey) approves that one payment
-    /// for the task that asked; any other end approves nothing.
+    /// for the task that asked; any other end approves nothing. When the asking task already ended
+    /// while the card stayed open (Row 1216), the approval awaits one wake delivery (or inbox read)
+    /// so the turn receiving the owner's Allow can fill the card without re-asking.
     pub(super) fn settle_vault_payment(
         &self,
         interaction: &crate::session::RuntimeInteraction,
@@ -670,12 +700,145 @@ impl KernelRuntimeOwnedState {
             return;
         };
         if resolution.status == "answered" && resolution.choice_id.as_deref() == Some("allow") {
+            let session_id = interaction.payment().and_then(|p| p.session_id.as_deref());
+            let agent_id = interaction.agent_id();
+            let mut bound_task_id = task_id.to_owned();
+            let mut awaiting_wake_delivery = self
+                .durable_state_store
+                .agent_tasks(session_id, agent_id)
+                .ok()
+                .and_then(|tasks| tasks.into_iter().find(|task| task.task_id == task_id))
+                .is_some_and(|task| {
+                    matches!(
+                        task.state,
+                        crate::durable_state::agent_lifecycle::ExecutionState::Done
+                            | crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+                    )
+                });
+            // If a concurrent sweep already admitted the `after_turn` inbox row between
+            // `WakeOccurred` and `settle_vault_payment`, bind directly to the task that
+            // actually runs that admitted delivery (including a waiting task resumed by batch).
+            if awaiting_wake_delivery {
+                if let (Some(room), Some(agent)) = (session_id, agent_id) {
+                    let admitted = self
+                        .durable_state_store
+                        .agent_wake(interaction.id())
+                        .ok()
+                        .flatten()
+                        .and_then(|wake| wake.last_sequence)
+                        .and_then(|seq| {
+                            self.durable_state_store
+                                .agent_work_inbox_event(room, agent, seq, None)
+                                .ok()
+                                .flatten()
+                        })
+                        .filter(|row| {
+                            row.source_id == interaction.id()
+                                && row.payload["after_turn"] == true
+                                && matches!(
+                                    row.state.as_str(),
+                                    "submitting" | "accepted" | "uncertain"
+                                )
+                        });
+                    if let Some(admitted) = admitted {
+                        if let Some(admitted_prompt) = admitted.prompt_id.as_deref() {
+                            if let Ok(Some(resolved_task)) = self.resolved_delivery_task_id(
+                                room,
+                                agent,
+                                admitted.target_prompt_id.as_deref(),
+                                admitted_prompt,
+                            ) {
+                                bound_task_id = resolved_task;
+                                awaiting_wake_delivery = false;
+                            }
+                        }
+                    }
+                }
+            }
             self.vault_payment_grants().push(VaultPaymentGrant {
                 approval_id: interaction.id().to_owned(),
                 payment,
-                task_id: task_id.to_owned(),
+                task_id: bound_task_id,
+                awaiting_wake_delivery,
                 expires_at: std::time::Instant::now() + VAULT_PAYMENT_APPROVAL_WINDOW,
             });
+        }
+    }
+
+    /// Resolves the task id that runs an admitted inbox delivery:
+    /// - for a steer (`target_prompt`), the steered turn's task;
+    /// - for an idle delivery (`prompt_id`), any waiting task resumed by the batch
+    ///   (`pending_prompt_id == prompt_id` or already running `prompt_id`), else `prompt_id`
+    ///   itself (the new task `Operation::Begin` creates).
+    pub(super) fn resolved_delivery_task_id(
+        &self,
+        room: &str,
+        agent: &str,
+        target_prompt: Option<&str>,
+        prompt_id: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        if let Some(target_prompt) = target_prompt {
+            return Ok(self
+                .durable_state_store
+                .agent_turn_task(room, agent, target_prompt)?
+                .map(|task| task.task_id));
+        }
+        let tasks = self
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))?;
+        if let Some(resumed) = tasks.iter().find(|task| {
+            task.pending_prompt_id.as_deref() == Some(prompt_id) || task.prompt_id == prompt_id
+        }) {
+            return Ok(Some(resumed.task_id.clone()));
+        }
+        Ok(Some(prompt_id.to_owned()))
+    }
+
+    /// Binds outlived payment approvals (`awaiting_wake_delivery`) once to the task delivering or
+    /// reading their `after_turn` approval event.
+    pub(super) fn bind_vault_payment_grants_for_delivery(
+        &self,
+        actor: &str,
+        approval_ids: &[String],
+        target_task_id: &str,
+    ) -> VaultPaymentDeliveryBinding {
+        let mut bound = Vec::new();
+        if !approval_ids.is_empty() {
+            for grant in self.vault_payment_grants().iter_mut() {
+                if grant.awaiting_wake_delivery
+                    && grant.payment.actor == actor
+                    && approval_ids.iter().any(|id| id == &grant.approval_id)
+                {
+                    let previous = std::mem::replace(&mut grant.task_id, target_task_id.to_owned());
+                    grant.awaiting_wake_delivery = false;
+                    bound.push((grant.approval_id.clone(), previous));
+                }
+            }
+        }
+        VaultPaymentDeliveryBinding {
+            owned: self.clone(),
+            actor: actor.to_owned(),
+            attempted_task_id: target_task_id.to_owned(),
+            bound,
+        }
+    }
+
+    fn restore_vault_payment_grants_for_delivery(
+        &self,
+        actor: &str,
+        bound: &[(String, String)],
+        attempted_task_id: &str,
+    ) {
+        if bound.is_empty() {
+            return;
+        }
+        for grant in self.vault_payment_grants().iter_mut() {
+            if grant.payment.actor == actor && grant.task_id == attempted_task_id {
+                if let Some((_, previous)) = bound.iter().find(|(id, _)| id == &grant.approval_id) {
+                    grant.task_id = previous.clone();
+                    grant.awaiting_wake_delivery = true;
+                }
+            }
         }
     }
 
