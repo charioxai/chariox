@@ -218,7 +218,10 @@
       "agent_start_usage_exhausted": "The selected account has reached its usage limit. Choose another account in Phone settings.",
       "agent_start_no_phone_controls": "The call agent couldn’t connect to Phone. Try setting it up again.",
       "agent_start_failed": "The call agent couldn’t start. Try setting it up again.",
-      "agent_start_progress": "The call agent is getting ready. Try again in a moment."
+      "agent_start_progress": "The call agent is getting ready. Try again in a moment.",
+      "decline_failed": "Could not decline the call on the network. Try declining again.",
+      "answer_failed": "Could not answer the call. Try again.",
+      "action_failed": "That call action did not go through. Try again."
     }
   },
   {

@@ -1527,12 +1527,17 @@ impl KernelRuntimeState {
     /// The ringing card: Answer or Decline, from any client of the owner. The first answer wins; the card closes
     /// on every client when the call stops ringing.
     fn ring(&self, call: &CallSnapshot) {
+        self.ring_with_message(call, None);
+    }
+
+    fn ring_with_message(&self, call: &CallSnapshot, message_override: Option<String>) {
         let Some((modem_id, modem_call_id)) = self.owned.calls.modem_identity(&call.call_id) else {
             return;
         };
         let copy = |key: &str, values: &[(&str, &str)]| card_copy(CALL_CARD_TYPE, key, values);
         let config = self.owned.config_projection.snapshot();
         let card = crate::local::CallCard::new(call, &config);
+        let message = message_override.unwrap_or_else(|| copy("message", &[]));
         let interaction = RuntimeInteraction::for_kernel_operation(
             card_id(&call.call_id),
             format!(
@@ -1540,7 +1545,7 @@ impl KernelRuntimeState {
                 config.daemon_id
             ),
             card.title(CALL_CARD_TYPE),
-            copy("message", &[]),
+            message,
             vec![
                 RuntimeInteractionChoice::new(
                     "answer",
@@ -1607,6 +1612,7 @@ impl KernelRuntimeState {
                 client: RINGING_CARD_CLIENT.into(),
             };
             let calls = &state.owned.calls;
+            let choice_name = resolution.explicit_choice().map(str::to_owned);
             let changed = match resolution.explicit_choice() {
                 Some("answer") => {
                     if calls.take_pending_remote_card(&call_id) {
@@ -1643,7 +1649,37 @@ impl KernelRuntimeState {
                     log_card_closed(&call_id, reason);
                     state.publish_calls(vec![call]).await;
                 }
-                Err(_) => log_card_closed(&call_id, "action_failed"),
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "calls.card",
+                        "incoming_call action failed",
+                        serde_json::json!({
+                            "call_id": call_id,
+                            "card_id": card_id(&call_id),
+                            "choice": choice_name,
+                            "error": error.to_string(),
+                        }),
+                    );
+                    log_card_closed(&call_id, "action_failed");
+                    if matches!(
+                        &error,
+                        DaemonError::RelayTransport { code, .. } if code == "call_not_found"
+                    ) {
+                        state.reconcile_calls(ModemSignal::Calls).await;
+                    }
+                    if let Some(still_ringing) = state.owned.calls.open_call(&call_id) {
+                        if still_ringing.state == CallState::RingingIn {
+                            let guidance_key = match choice_name.as_deref() {
+                                Some("decline") => "decline_failed",
+                                Some("answer") => "answer_failed",
+                                _ => "action_failed",
+                            };
+                            let guidance = card_copy(CALL_CARD_TYPE, guidance_key, &[]);
+                            state.ring_with_message(&still_ringing, Some(guidance));
+                            state.owned.calls.changes().record_change();
+                        }
+                    }
+                }
             }
         });
     }
@@ -2131,6 +2167,9 @@ mod card_copy_tests {
             "agent_answers",
             "instruction_label",
             "instruction_placeholder",
+            "decline_failed",
+            "answer_failed",
+            "action_failed",
         ]
         .into_iter()
         .chain(AGENT_CHIPS.iter().map(|(chip, ..)| *chip))

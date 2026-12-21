@@ -19,6 +19,7 @@ pub mod modem;
 pub mod piper_worker;
 pub mod playback_pacer;
 pub mod policy;
+pub mod qmi_voice;
 pub mod remote_audio;
 pub mod resampler;
 pub mod speaker_profile;
@@ -38,6 +39,8 @@ mod book_tests;
 mod dsp_bridge_tests;
 #[cfg(test)]
 mod live_voice_tests;
+#[cfg(test)]
+mod qmi_voice_tests;
 #[cfg(test)]
 mod remote_audio_tests;
 #[cfg(test)]
@@ -224,6 +227,10 @@ pub struct CallService {
     pending_remote_card: Mutex<BTreeMap<String, bool>>,
     /// Whose signals the kernel follows for calls (none for simulated modems).
     telephony: CallTelephony,
+    /// Backoff delays between per-call decline termination checks/retries on the modem.
+    decline_retry_delays: &'static [std::time::Duration],
+    /// Overall wall-clock budget for a Decline operation (including all modem subprocess/QMI awaits).
+    decline_timeout: std::time::Duration,
     /// One reconcile at a time: two could both take the same new call for theirs.
     reconciling: tokio::sync::Mutex<()>,
     /// One call audio start or stop at a time: a stop that comes while a start runs waits for it, so a call that
@@ -335,6 +342,14 @@ impl MachineCallParts {
     }
 }
 
+const DEFAULT_DECLINE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1800);
+const MMCLI_DECLINE_RETRY_DELAYS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(150),
+    std::time::Duration::from_millis(300),
+];
+const TEST_DECLINE_RETRY_DELAYS: &[std::time::Duration] =
+    &[std::time::Duration::ZERO, std::time::Duration::ZERO];
+
 impl CallService {
     /// The calls of this machine: its modem and call audio come from its device packs ([`MachineCallParts`]).
     pub fn for_machine(
@@ -355,6 +370,9 @@ impl CallService {
             parts.bridge,
         ));
         service.live_voice.vault = Some(vault);
+        if matches!(parts.telephony, CallTelephony::ModemManager { .. }) {
+            service.decline_retry_delays = MMCLI_DECLINE_RETRY_DELAYS;
+        }
         service.telephony = parts.telephony;
         service.into_arc()
     }
@@ -445,6 +463,18 @@ impl CallService {
         Self::build(dir, backend, bridge).into_arc()
     }
 
+    #[cfg(test)]
+    pub fn with_parts_and_decline_timeout(
+        dir: PathBuf,
+        backend: Arc<dyn ModemBackend>,
+        bridge: Arc<dyn CallAudioBridge>,
+        decline_timeout: std::time::Duration,
+    ) -> Arc<Self> {
+        let mut service = Self::build(dir, backend, bridge);
+        service.decline_timeout = decline_timeout;
+        service.into_arc()
+    }
+
     fn into_arc(self) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
@@ -520,6 +550,8 @@ impl CallService {
             me: std::sync::Weak::new(),
             unpublished: Mutex::new(Vec::new()),
             telephony: CallTelephony::None,
+            decline_retry_delays: TEST_DECLINE_RETRY_DELAYS,
+            decline_timeout: DEFAULT_DECLINE_TIMEOUT,
             reconciling: tokio::sync::Mutex::new(()),
             audio_ops: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
@@ -734,7 +766,9 @@ impl CallService {
     ) -> Result<InboundDecision, DaemonError> {
         let decision = self.policy().evaluate_inbound(&call.number, minute_of_day);
         if matches!(decision, InboundDecision::Decline { .. }) {
-            self.backend.hangup_call(&call.modem_id, &call.id).await?;
+            let number = (!call.number.trim().is_empty()).then_some(call.number.as_str());
+            self.decline_on_modem(&call.modem_id, &call.id, "policy", number)
+                .await?;
             self.lock()
                 .active_calls
                 .remove(&(call.modem_id.clone(), call.id.clone()));

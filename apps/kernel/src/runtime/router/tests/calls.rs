@@ -900,6 +900,116 @@ fn phone_dtmf_request_sends_only_valid_tones_on_an_active_call() {
 }
 
 #[test]
+fn row_1289_ringing_card_decline_failure_reraises_card_with_guidance_instead_of_going_silent() {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let incoming = modem.simulate_incoming_call("0", "+491705550189").unwrap();
+    signal(&harness, ModemSignal::Calls);
+    wait_until(&harness, "initial ringing card", || {
+        !ringing_cards(&harness, "phone").is_empty()
+    });
+    let call_id = open_calls(&harness).remove(0).call_id;
+
+    // Modem accepts --hangup with Ok(()) but keeps the call ringing-in across retries.
+    modem.set_hangup_noop_count("0", &incoming.id, 10);
+    let (scope, card) = ringing_cards(&harness, "phone").remove(0);
+    harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                session_id: scope,
+                interaction_id: card.id().into(),
+                choice_id: "decline".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+            }),
+            client("phone"),
+        )
+        .unwrap();
+
+    // The card must come back with actionable guidance instead of leaving the phone silent.
+    wait_until(
+        &harness,
+        "re-raised ringing card with decline guidance",
+        || {
+            ringing_cards(&harness, "phone")
+                .iter()
+                .any(|(_, c)| c.message().contains("Could not decline"))
+        },
+    );
+    assert_eq!(open_calls(&harness).len(), 1);
+    assert_eq!(open_calls(&harness)[0].state, CallState::RingingIn);
+    assert_eq!(
+        modem.get_call("0", &incoming.id).unwrap().state,
+        crate::calls::ModemCallState::RingingIn
+    );
+
+    // Once the modem actually terminates, tapping Decline again ends the call once as Declined.
+    modem.set_hangup_noop_count("0", &incoming.id, 0);
+    let (scope2, card2) = ringing_cards(&harness, "phone").remove(0);
+    harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                session_id: scope2,
+                interaction_id: card2.id().into(),
+                choice_id: "decline".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+            }),
+            client("phone"),
+        )
+        .unwrap();
+
+    wait_until(
+        &harness,
+        "call ended, card closed, and history published",
+        || {
+            if !open_calls(&harness).is_empty() || !ringing_cards(&harness, "phone").is_empty() {
+                return false;
+            }
+            matches!(
+                call(
+                    &harness,
+                    "phone",
+                    CallCommand::History {
+                        before_ms: None,
+                        limit: 10,
+                    },
+                ),
+                CallResult::History { calls }
+                    if calls.len() == 1
+                        && calls[0].call_id == call_id
+                        && matches!(calls[0].state, CallState::Ended { .. })
+            )
+        },
+    );
+    assert_eq!(
+        modem.get_call("0", &incoming.id).unwrap().state,
+        crate::calls::ModemCallState::Terminated
+    );
+    let CallResult::History { calls } = call(
+        &harness,
+        "phone",
+        CallCommand::History {
+            before_ms: None,
+            limit: 10,
+        },
+    ) else {
+        panic!("expected history");
+    };
+    assert_eq!(calls.len(), 1, "exactly one Declined entry: {calls:?}");
+    assert_eq!(calls[0].call_id, call_id);
+    assert_eq!(
+        calls[0].state,
+        CallState::Ended {
+            reason: CallEndReason::Declined
+        }
+    );
+}
+
+#[test]
 fn unknown_call_action_returns_a_plain_refusal_over_the_relay() {
     let harness = LocalRouterTestHarness::new();
     let request = serde_json::from_value(serde_json::json!({"Call":{"command":{

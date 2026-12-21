@@ -1137,3 +1137,348 @@ async fn hangup_is_idempotent_when_modem_rejects_already_terminated_call_and_pro
     assert!(!bridge.is_bridged(&incoming.id));
     assert!(service.open_calls().is_empty());
 }
+
+
+#[tokio::test]
+async fn row_1289_decline_refuses_to_claim_ended_when_modem_keeps_ringing() {
+    let phone = Phone::new("calls-book-1289-stuck").await;
+    let (ringing, modem_call) = phone.ring("+491705550111").await;
+    phone.modem.set_hangup_noop_count("0", &modem_call, 10);
+
+    let error = phone
+        .service
+        .decline(&ringing.call_id, person("phone"))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), "call_decline_not_confirmed");
+    assert_eq!(
+        phone.modem.get_call("0", &modem_call).unwrap().state,
+        ModemCallState::RingingIn,
+        "modem call is still ringing"
+    );
+    assert_eq!(
+        phone.service.open_calls(),
+        vec![ringing.clone()],
+        "kernel keeps the real RingingIn state instead of claiming Declined"
+    );
+
+    // Once the modem accepts and terminates, a subsequent decline succeeds cleanly.
+    phone.modem.set_hangup_noop_count("0", &modem_call, 0);
+    let declined = phone
+        .service
+        .decline(&ringing.call_id, person("phone"))
+        .await
+        .unwrap();
+    assert_eq!(
+        declined.state,
+        CallState::Ended {
+            reason: CallEndReason::Declined
+        }
+    );
+    assert_eq!(
+        phone.modem.get_call("0", &modem_call).unwrap().state,
+        ModemCallState::Terminated
+    );
+    assert!(phone.service.open_calls().is_empty());
+}
+
+#[tokio::test]
+async fn row_1289_decline_retries_when_first_hangup_leaves_call_ringing_and_isolates_other_lines() {
+    let phone = Phone::new("calls-book-1289-retry").await;
+    let (active_ring, active_modem) = phone.ring("+491705550112").await;
+    phone
+        .service
+        .answer(&active_ring.call_id, person("phone"))
+        .await
+        .unwrap();
+
+    let (second_ring, second_modem) = phone.ring("+491705550113").await;
+    // First hangup returns Ok(()) without terminating; second terminates.
+    phone.modem.set_hangup_noop_count("0", &second_modem, 1);
+
+    let declined = phone
+        .service
+        .decline(&second_ring.call_id, person("phone"))
+        .await
+        .unwrap();
+    assert_eq!(
+        declined.state,
+        CallState::Ended {
+            reason: CallEndReason::Declined
+        }
+    );
+    assert_eq!(
+        phone.modem.get_call("0", &second_modem).unwrap().state,
+        ModemCallState::Terminated
+    );
+    assert_eq!(
+        phone.modem.get_call("0", &active_modem).unwrap().state,
+        ModemCallState::Active,
+        "declining the ringing line must never touch another active line"
+    );
+    let hangups = phone.modem.hangup_history();
+    assert_eq!(
+        hangups,
+        vec![
+            ("0".to_string(), second_modem.clone()),
+            ("0".to_string(), second_modem.clone()),
+        ]
+    );
+
+    // If an incoming call already ended on the network before Decline runs,
+    // Decline must not fabricate Declined; natural expiry stays Missed.
+    let (expiring, expiring_modem) = phone.ring("+491705550114").await;
+    phone.modem.remote_hangup("0", &expiring_modem).unwrap();
+    let err = phone
+        .service
+        .decline(&expiring.call_id, person("phone"))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), "call_not_found");
+    let reconciled = phone.service.reconcile(12 * 60).await.unwrap();
+    assert_eq!(reconciled.len(), 1);
+    assert_eq!(
+        reconciled[0].state,
+        CallState::Ended {
+            reason: CallEndReason::Missed
+        }
+    );
+}
+
+#[tokio::test]
+async fn row_1289_decline_keeps_ringing_state_when_modem_hangup_errors_and_retries_on_transient_error(
+) {
+    let phone = Phone::new("calls-book-1289-error").await;
+    let (ringing, modem_call) = phone.ring("+491705550115").await;
+    phone.modem.set_hangup_error_count("0", &modem_call, 10);
+
+    let err = phone
+        .service
+        .decline(&ringing.call_id, person("phone"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            code(&err),
+            "call_decline_not_confirmed" | "call_decline_failed"
+        ),
+        "unexpected error code: {err:?}"
+    );
+    assert_eq!(
+        phone.service.open_calls(),
+        vec![ringing.clone()],
+        "failed decline must not drop the call or claim Declined"
+    );
+
+    // One transient error followed by success recovers inside a single Decline request.
+    phone.modem.set_hangup_error_count("0", &modem_call, 1);
+    let declined = phone
+        .service
+        .decline(&ringing.call_id, person("phone"))
+        .await
+        .unwrap();
+    assert_eq!(
+        declined.state,
+        CallState::Ended {
+            reason: CallEndReason::Declined
+        }
+    );
+    assert_eq!(
+        phone.modem.get_call("0", &modem_call).unwrap().state,
+        ModemCallState::Terminated
+    );
+    assert!(phone.service.open_calls().is_empty());
+}
+
+#[tokio::test]
+async fn row_1289_decline_respects_overall_deadline_on_slow_modem() {
+    struct SlowModem {
+        inner: Arc<MockModemBackend>,
+    }
+    impl ModemBackend for SlowModem {
+        fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>> {
+            self.inner.list_modems()
+        }
+        fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
+            self.inner.list_calls(modem_id)
+        }
+        fn get_call_detail(
+            &self,
+            _modem_id: &str,
+            _call_id: &str,
+        ) -> ModemFuture<'_, Option<ModemCall>> {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok(None)
+            })
+        }
+        fn create_and_start_call(
+            &self,
+            modem_id: &str,
+            number: &str,
+        ) -> ModemFuture<'_, ModemCall> {
+            self.inner.create_and_start_call(modem_id, number)
+        }
+        fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+            self.inner.accept_call(modem_id, call_id)
+        }
+        fn hangup_call(&self, _modem_id: &str, _call_id: &str) -> ModemFuture<'_, ()> {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok(())
+            })
+        }
+        fn send_dtmf(&self, modem_id: &str, call_id: &str, tones: &str) -> ModemFuture<'_, ()> {
+            self.inner.send_dtmf(modem_id, call_id, tones)
+        }
+    }
+
+    let dir = TestTempDir::new("calls-book-1289-deadline");
+    let inner = Arc::new(MockModemBackend::new());
+    let backend = Arc::new(SlowModem {
+        inner: inner.clone(),
+    });
+    let service = CallService::with_parts_and_decline_timeout(
+        dir.path().to_path_buf(),
+        backend,
+        Arc::new(LoopbackCallBridge::new()),
+        std::time::Duration::from_millis(250),
+    );
+    service.watch_modem().await;
+    inner.simulate_incoming_call("0", "+491705550116").unwrap();
+    let ringing = service.reconcile(12 * 60).await.unwrap().remove(0);
+
+    let started = std::time::Instant::now();
+    let err = service
+        .decline(&ringing.call_id, person("phone"))
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_millis(900),
+        "decline must obey overall deadline instead of stacking multi-second awaits; elapsed={elapsed:?}"
+    );
+    assert!(
+        matches!(
+            code(&err),
+            "call_decline_failed" | "call_decline_not_confirmed"
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        service.open_calls(),
+        vec![ringing],
+        "slow/timed-out decline must keep RingingIn open"
+    );
+}
+
+#[tokio::test]
+async fn row_1289_generic_decline_refuses_externally_answered_call_before_and_between_attempts() {
+    // Case A: Call is answered externally on the modem (Active) BEFORE Decline runs ->
+    // precheck must return call_not_ringing with 0 hangups and leave the call Active.
+    let phone = Phone::new("calls-book-1289-ext-answer-pre").await;
+    let (ringing, modem_call) = phone.ring("+491705550117").await;
+    phone.modem.accept_call("0", &modem_call).await.unwrap();
+
+    let err = phone
+        .service
+        .decline(&ringing.call_id, person("phone"))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), "call_not_ringing");
+    assert!(
+        phone.modem.hangup_history().is_empty(),
+        "must issue 0 hangups when call was already answered externally"
+    );
+    assert_eq!(
+        phone.modem.get_call("0", &modem_call).unwrap().state,
+        ModemCallState::Active
+    );
+
+    // Case B: Attempt 0 hangup is a no-op, and BEFORE attempt 1 the call is answered externally
+    // (Active) on the modem -> retry loop must stop with call_not_ringing and NEVER send a second
+    // hangup against the Active call.
+    struct AnswerAfterFirstHangup {
+        inner: Arc<MockModemBackend>,
+        hangups: std::sync::atomic::AtomicUsize,
+    }
+    impl ModemBackend for AnswerAfterFirstHangup {
+        fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>> {
+            self.inner.list_modems()
+        }
+        fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
+            self.inner.list_calls(modem_id)
+        }
+        fn get_call_detail(
+            &self,
+            modem_id: &str,
+            call_id: &str,
+        ) -> ModemFuture<'_, Option<ModemCall>> {
+            self.inner.get_call_detail(modem_id, call_id)
+        }
+        fn create_and_start_call(
+            &self,
+            modem_id: &str,
+            number: &str,
+        ) -> ModemFuture<'_, ModemCall> {
+            self.inner.create_and_start_call(modem_id, number)
+        }
+        fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+            self.inner.accept_call(modem_id, call_id)
+        }
+        fn hangup_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+            let n = self
+                .hangups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let inner = self.inner.clone();
+            let modem_id = modem_id.to_string();
+            let call_id = call_id.to_string();
+            Box::pin(async move {
+                if n == 0 {
+                    // Simulate an external answer racing right after the ineffective first hangup.
+                    let _ = inner.accept_call(&modem_id, &call_id).await;
+                    Ok(())
+                } else {
+                    inner.hangup_call(&modem_id, &call_id).await
+                }
+            })
+        }
+        fn send_dtmf(&self, modem_id: &str, call_id: &str, tones: &str) -> ModemFuture<'_, ()> {
+            self.inner.send_dtmf(modem_id, call_id, tones)
+        }
+    }
+
+    let dir = TestTempDir::new("calls-book-1289-ext-answer-mid");
+    let inner = Arc::new(MockModemBackend::new());
+    let wrapper = Arc::new(AnswerAfterFirstHangup {
+        inner: inner.clone(),
+        hangups: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let svc = CallService::with_parts(
+        dir.path().to_path_buf(),
+        wrapper.clone(),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    svc.watch_modem().await;
+    let modem_call2 = inner
+        .simulate_incoming_call("0", "+491705550118")
+        .unwrap()
+        .id;
+    let ringing2 = svc.reconcile(12 * 60).await.unwrap().remove(0);
+
+    let err2 = svc
+        .decline(&ringing2.call_id, person("phone"))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err2), "call_not_ringing");
+    assert_eq!(
+        wrapper.hangups.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "must stop after observing Active and NEVER send a second hangup"
+    );
+    assert_eq!(
+        inner.get_call("0", &modem_call2).unwrap().state,
+        ModemCallState::Active
+    );
+}
