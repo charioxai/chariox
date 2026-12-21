@@ -107,7 +107,7 @@ export class BrowserFrameSessions {
     this.workerSessions = new Set();
     this.pending = new Set();
   }
-  clear() { this.sessions.clear(); }
+  clear() { this.sessions.clear(); this.workerSessions.clear(); }
   // MP-11: the flat session that renders an isolated frame (its target id).
   sessionFor(frameId, connection) {
     for (const [id, entry] of this.sessions) if (entry.frameId === frameId && entry.connection === connection) return id;
@@ -116,7 +116,7 @@ export class BrowserFrameSessions {
   removeTarget(targetId) {
     return this.removeWhere((entry) => entry.targetId === targetId);
   }
-  close() { return this.removeWhere(() => true); }
+  close() { this.workerSessions.clear(); return this.removeWhere(() => true); }
   async removeWhere(matches) {
     const removed = [];
     for (const [id, entry] of this.sessions) {
@@ -189,10 +189,12 @@ export class BrowserFrameSessions {
     let failed = false;
     try {
       await connection.send("Page.enable", {}, sessionId);
+      if (this.sessions.get(sessionId) !== entry) return;
       const { frameTree } = await connection.send("Page.getFrameTree", {}, sessionId);
       if (this.sessions.get(sessionId) !== entry) return;
       this.registry.merge(entry.targetId, [frameTree]);
       if (this.onSessionInit) await this.onSessionInit(connection, sessionId);
+      if (this.sessions.get(sessionId) !== entry) return;
       await this.start(connection, sessionId);
     } catch {
       failed = true;
