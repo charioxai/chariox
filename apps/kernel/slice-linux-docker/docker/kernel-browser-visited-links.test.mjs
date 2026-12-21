@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { VisitedLinks } from "./kernel-browser-visited-links.mjs";
 
-const requested = (url, disposition = "currentTab") => ({ method: "Page.frameRequestedNavigation", params: { frameId: "T", url, disposition } });
-const committed = (url, urlFragment) => ({ method: "Page.frameNavigated", params: { frame: { id: "T", url, ...(urlFragment ? { urlFragment } : {}) } } });
+const requested = (url, disposition = "currentTab", frameId = "T") => ({ method: "Page.frameRequestedNavigation", params: { frameId, url, disposition } });
+const committed = (url, urlFragment, frameId = "T") => ({ method: "Page.frameNavigated", params: { frame: { id: frameId, url, ...(urlFragment ? { urlFragment } : {}) } } });
 
 test("MP-08/MP-10 protocol 629: a visit counts on the origin that followed the link, a typed URL on its own", () => {
   const visited = new VisitedLinks(), seen = [];
@@ -50,9 +50,11 @@ test("MP-08/MP-10 Row 1449: cancelled/204 navigation, within-document nav, and t
   assert.deepEqual(visited.from("https://c.test"), ["https://c.test/"]);
 
   // 3. Target detach clears requested entry cleanly.
-  visited.observe("T2", requested("https://c.test/pending"), "https://c.test/");
+  visited.observe("T2", requested("https://c.test/pending", "currentTab", "T2"), "https://c.test/");
+  assert.equal(visited.requested.has("T2"), true, "pending request must be recorded for T2 before detach");
   visited.dropTarget("T2");
-  visited.observe("T2", committed("https://d.test/"), "https://c.test/");
+  assert.equal(visited.requested.has("T2"), false, "dropTarget must clear pending request for T2");
+  visited.observe("T2", committed("https://d.test/", undefined, "T2"), "https://c.test/");
   assert.deepEqual(visited.from("https://c.test"), ["https://c.test/"]);
   assert.deepEqual(visited.from("https://d.test"), ["https://d.test/"]);
 });
