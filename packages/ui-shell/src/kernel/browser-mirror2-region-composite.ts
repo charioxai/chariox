@@ -49,6 +49,10 @@ export interface RegionClipBounds {
 const OVERFLOW_CLIPS = (value: string | undefined): boolean =>
   value === 'hidden' || value === 'clip' || value === 'scroll' || value === 'auto'
 
+const topLayer = (el: Element): boolean => {
+  try { return el.matches(':modal, :popover-open') } catch { return false }
+}
+
 const createsFixedContainingBlock = (style: CSSStyleDeclaration): boolean =>
   (style.transform !== undefined && style.transform !== 'none')
   || (style.filter !== undefined && style.filter !== 'none')
@@ -112,13 +116,18 @@ export function ancestorClipRect(element: Element, owner: Document): RegionClipB
   const startStyle = element.ownerDocument?.defaultView?.getComputedStyle?.(element)
   let pos = startStyle?.position ?? 'static'
   let at: Element | null = element
+  let escapeDoc = topLayer(element)
   for (let depth = 0; at && depth < DEPTH; depth++) {
     const nodeDoc: Document | null = at.ownerDocument
     const root = at.getRootNode?.() as (Node & { host?: Element }) | undefined
     const frame: Element | null | undefined = nodeDoc?.defaultView?.frameElement
-    const next: Element | null = at.assignedSlot ?? at.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null) ?? (frame && frame.ownerDocument !== owner ? frame : null)
+    const enclosingFrame: Element | null = frame && frame.ownerDocument !== owner ? frame : null
+    const next: Element | null = escapeDoc
+      ? enclosingFrame
+      : at.assignedSlot ?? at.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null) ?? enclosingFrame
+    escapeDoc = false
     if (!next) break
-    const crossedFrame = next === frame
+    const crossedFrame = next === enclosingFrame
     at = next
     const aDoc: Document | null = at.ownerDocument
     const aView = aDoc?.defaultView
@@ -126,18 +135,27 @@ export function ancestorClipRect(element: Element, owner: Document): RegionClipB
     const aStyle = aView.getComputedStyle(at)
     if (crossedFrame) {
       pos = aStyle.position || 'static'
+      escapeDoc = topLayer(at)
       continue
     }
     if (at === aDoc?.documentElement) {
       if (!aView.frameElement || aView.frameElement.ownerDocument === owner) break
       continue
     }
+    if (aStyle.display === 'contents') continue
+    const isTopLayer = topLayer(at)
     const isFixedCB = createsFixedContainingBlock(aStyle)
     if (pos === 'fixed') {
-      if (!isFixedCB) continue
+      if (!isFixedCB) {
+        if (isTopLayer) escapeDoc = true
+        continue
+      }
       pos = aStyle.position || 'static'
     } else if (pos === 'absolute') {
-      if ((aStyle.position || 'static') === 'static' && !isFixedCB) continue
+      if ((aStyle.position || 'static') === 'static' && !isFixedCB) {
+        if (isTopLayer) escapeDoc = true
+        continue
+      }
       pos = aStyle.position || 'static'
     } else {
       pos = aStyle.position || 'static'
@@ -145,18 +163,20 @@ export function ancestorClipRect(element: Element, owner: Document): RegionClipB
     const oxVal = aStyle.overflowX || aStyle.overflow
     const oyVal = aStyle.overflowY || aStyle.overflow
     const clipX = OVERFLOW_CLIPS(oxVal), clipY = OVERFLOW_CLIPS(oyVal)
-    if (!clipX && !clipY) continue
-    const aOrigin = origins.get(aDoc!) ?? { x: 0, y: 0 }
-    const r = at.getBoundingClientRect()
-    const aEl = at as HTMLElement
-    const sx = aEl.offsetWidth > 0 ? r.width / aEl.offsetWidth : 1
-    const sy = aEl.offsetHeight > 0 ? r.height / aEl.offsetHeight : 1
-    const cLeft = aOrigin.x + r.x + (aEl.clientLeft || 0) * sx
-    const cTop = aOrigin.y + r.y + (aEl.clientTop || 0) * sy
-    const cRight = aEl.clientWidth > 0 ? cLeft + aEl.clientWidth * sx : aOrigin.x + r.x + r.width
-    const cBottom = aEl.clientHeight > 0 ? cTop + aEl.clientHeight * sy : aOrigin.y + r.y + r.height
-    if (clipX) { left = Math.max(left, cLeft); right = Math.min(right, cRight); hasClip = true }
-    if (clipY) { top = Math.max(top, cTop); bottom = Math.min(bottom, cBottom); hasClip = true }
+    if (clipX || clipY) {
+      const aOrigin = origins.get(aDoc!) ?? { x: 0, y: 0 }
+      const r = at.getBoundingClientRect()
+      const aEl = at as HTMLElement
+      const sx = aEl.offsetWidth > 0 ? r.width / aEl.offsetWidth : 1
+      const sy = aEl.offsetHeight > 0 ? r.height / aEl.offsetHeight : 1
+      const cLeft = aOrigin.x + r.x + (aEl.clientLeft || 0) * sx
+      const cTop = aOrigin.y + r.y + (aEl.clientTop || 0) * sy
+      const cRight = aEl.clientWidth > 0 ? cLeft + aEl.clientWidth * sx : aOrigin.x + r.x + r.width
+      const cBottom = aEl.clientHeight > 0 ? cTop + aEl.clientHeight * sy : aOrigin.y + r.y + r.height
+      if (clipX) { left = Math.max(left, cLeft); right = Math.min(right, cRight); hasClip = true }
+      if (clipY) { top = Math.max(top, cTop); bottom = Math.min(bottom, cBottom); hasClip = true }
+    }
+    if (isTopLayer) escapeDoc = true
   }
   return hasClip ? { left, top, right, bottom } : undefined
 }
