@@ -1704,3 +1704,66 @@ test("1394 Wave 29: Switcher skips hidden .dock on open phone windows, marks .do
   assert.ok(navRef.current.pageBack)
   assert.match(phoneShellStyles, /:is\(\.phone-controls,\s*\.phone-bar\)\s+\[data-action="window-switcher"\]/)
 })
+
+test("1394 Wave 30: ScrollableMessage avoids synchronous mount layout and skips zero-box off-screen cards, and promptStateSignature stays invariant across Desk <-> program windows", async t => {
+  const { ScrollableMessage } = await import("./notification-center/scrollable-message.js")
+  const { promptStateSignature } = await import("./prompt-bar.js")
+
+  const observed: Element[] = []
+  let roCallback: ResizeObserverCallback | null = null
+  const prevRO = globalThis.ResizeObserver
+  class FakeResizeObserver {
+    constructor(cb: ResizeObserverCallback) { roCallback = cb }
+    observe(target: Element) { observed.push(target) }
+    unobserve() {}
+    disconnect() {}
+  }
+  globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    globalThis.ResizeObserver = prevRO
+  })
+
+  await act(async () => root.render(
+    <>
+      <ScrollableMessage contentKey={null}>{null}</ScrollableMessage>
+      <ScrollableMessage contentKey="body-1"><span>Notification text</span></ScrollableMessage>
+    </>,
+  ))
+  assert.equal(observed.length, 1, "empty ScrollableMessage must not attach a ResizeObserver")
+  const msgEl = observed[0] as HTMLElement
+  let scrollHeightReads = 0
+  Object.defineProperty(msgEl, "scrollHeight", { configurable: true, get() { scrollHeightReads += 1; return 240 } })
+  Object.defineProperty(msgEl, "clientHeight", { configurable: true, get() { return 100 } })
+  Object.defineProperty(msgEl, "scrollTop", { configurable: true, get() { return 0 } })
+
+  // Off-screen content-visibility:auto card delivers a 0x0 box: must not read scrollHeight.
+  roCallback!([{ contentRect: { width: 0, height: 0 } } as ResizeObserverEntry], {} as ResizeObserver)
+  assert.equal(scrollHeightReads, 0, "0x0 ResizeObserver box must not force layout via scrollHeight")
+  assert.equal(msgEl.dataset.overflowBottom, undefined)
+
+  // Visible card delivers a non-zero box: sets data-overflow-bottom directly on DOM.
+  roCallback!([{ contentRect: { width: 360, height: 100 } } as ResizeObserverEntry], {} as ResizeObserver)
+  assert.equal(scrollHeightReads, 1)
+  assert.equal(msgEl.dataset.overflowBottom, "true")
+
+  // promptStateSignature matches Desk and non-Browser feature windows, and distinguishes Browser and Room.
+  const deskState = (focusedWindowId: string | null, win?: unknown) => ({
+    activeDeskId: "d1",
+    desks: [{ id: "d1", name: "Desk 1", focusedWindowId, windows: win ? [win] : [], splits: [] }],
+  }) as never
+  const sigDesk = promptStateSignature(deskState(null))
+  const sigSettings = promptStateSignature(deskState("w1", { id: "w1", title: "Settings", kind: "feature", feature: { id: "settings" } }))
+  const sigNotif = promptStateSignature(deskState("w2", { id: "w2", title: "Notifications", kind: "feature", feature: { id: "notifications" } }))
+  const sigBrowser = promptStateSignature(deskState("w3", { id: "w3", title: "Browser", kind: "feature", feature: { id: "browser" } }))
+  const sigRoom = promptStateSignature(deskState("w4", { id: "w4", title: "Room", kind: "room", kernel: "k1", roomId: "r1" }))
+  assert.equal(sigDesk, sigSettings)
+  assert.equal(sigDesk, sigNotif)
+  assert.notEqual(sigDesk, sigBrowser)
+  assert.notEqual(sigDesk, sigRoom)
+})

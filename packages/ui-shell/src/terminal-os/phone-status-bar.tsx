@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { IconMoon, IconPlane } from "@tabler/icons-react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import type { SimState } from "@chariox/kernel-client/device"
@@ -47,7 +47,7 @@ function Wifi({ strength }: { strength: number }) {
   </svg>
 }
 
-export default function PhoneStatusBar({ navigator, kernel, height, locked = false, onDesk, onSettings, onSimNotice, cards, calendar, openApp }: {
+export default memo(function PhoneStatusBar({ navigator, kernel, height, locked = false, onDesk, onSettings, onSimNotice, cards, calendar, openApp }: {
   calendar?: MachineAppEntry; openApp: (app: MachineAppEntry) => void
   navigator: Navigator; kernel: KernelId | null; height: number; locked?: boolean
   onDesk: () => void; onSettings: (section: QuickSettingsSection, kernel: KernelId) => void
@@ -361,4 +361,4 @@ export default function PhoneStatusBar({ navigator, kernel, height, locked = fal
         )} />
     ) : null}
   </>
-}
+})

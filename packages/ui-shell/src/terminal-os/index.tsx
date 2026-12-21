@@ -921,6 +921,39 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const onDockOpenInstalled = useCallback((app: MachineAppEntry) => dockHandlersRef.current.openInstalledApp(app), [])
   const onDockOpenSettings = useCallback(() => dockHandlersRef.current.openSettings(), [])
   const onDockToggleAgentsPanel = useCallback(() => dockHandlersRef.current.toggleAgentsPanel(), [])
+  const phoneCalendar = useMemo(() => machineApps.find(app => app.kernelId === phoneKernel && app.appId === "com.chariox.calendar" && app.channel === "release"), [machineApps, phoneKernel])
+  const shellChromeHandlersRef = useRef({
+    onDesk: returnToDesk,
+    onSettingsSection: openSettingsSection,
+    openAccounts,
+    openDictationSettings,
+    openRoom,
+    onAssistantPromptSubmitted: floating
+      ? (row: PersonAssistantRow) => setPhoneAssistant(current => ({ key: assistantKey(row), sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
+      : openAssistant,
+  })
+  shellChromeHandlersRef.current = {
+    onDesk: returnToDesk,
+    onSettingsSection: openSettingsSection,
+    openAccounts,
+    openDictationSettings,
+    openRoom,
+    onAssistantPromptSubmitted: floating
+      ? row => setPhoneAssistant(current => ({ key: assistantKey(row), sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
+      : openAssistant,
+  }
+  const onPhoneStatusDesk = useCallback(() => shellChromeHandlersRef.current.onDesk(), [])
+  const onPhoneStatusSettings = useCallback((section: SettingsRequest["section"], kernelId: KernelId | null) => shellChromeHandlersRef.current.onSettingsSection(section, kernelId), [])
+  const onPromptOpenAccounts = useCallback((kernelId: KernelId) => shellChromeHandlersRef.current.openAccounts(kernelId), [])
+  const onPromptOpenDictationSettings = useCallback((kernelId: KernelId | null) => shellChromeHandlersRef.current.openDictationSettings(kernelId), [])
+  const onPromptOpenRoom = useCallback((room: RoomLaunch) => shellChromeHandlersRef.current.openRoom(room), [])
+  const onPromptAssistantSubmitted = useCallback((row: PersonAssistantRow) => shellChromeHandlersRef.current.onAssistantPromptSubmitted(row), [])
+  const promptCreation = useMemo(() => ({
+    begin: (kernelId: KernelId, creating: import("@chariox/terminal-os-model").CreatingRoom, title: string) => popouts.changeWindows({ kind: "room", tab: { id: "", title, kind: "room", kernel: kernelId, roomId: `creating:${creating.id}`, creating } }),
+    update: (creatingId: string, progress: { readonly progress?: string | null; readonly failure?: string; readonly machine?: import("@chariox/terminal-os-model").CreatingRoom["machine"] }) => popouts.changeWindows({ kind: "update", creatingId, progress }),
+    resolve: (creatingId: string, agent: import("@chariox/terminal-domain").AgentRef & { readonly title: string }) => popouts.changeWindows({ kind: "resolve", creatingId, room: { kernelId: agent.kernelId, roomId: agent.sessionId, agentId: agent.agentId, title: agent.title } }),
+    drop: (creatingId: string) => popouts.changeWindows({ kind: "drop", creatingId }),
+  }), [popouts.changeWindows])
   useLayoutEffect(() => {
     if (!hasPhoneWindow) return
     host.dataset.phoneWindow = "true"
@@ -954,8 +987,8 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     <DownloadAnnouncementContext.Provider value={downloadAnnouncements}>
     <CarryProvider key={session.status === "ready" ? session.principal : identity.lastPrincipal() ?? "loading"} state={session.status === "ready" ? session.state : null} change={change ?? undefined} navigator={navigator}>
     {compact && topInset && !popouts.child ? <Suspense fallback={null}><PhoneStatusBar navigator={navigator} kernel={phoneKernel}
-      calendar={calendarFor(phoneKernel)}
-      openApp={app => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode)} height={topInset} locked={Boolean(enforcedLock)} onDesk={returnToDesk} onSettings={openSettingsSection} onSimNotice={announce} cards={cards} /></Suspense> : null}
+      calendar={phoneCalendar}
+      openApp={onDockOpenInstalled} height={topInset} locked={Boolean(enforcedLock)} onDesk={onPhoneStatusDesk} onSettings={onPhoneStatusSettings} onSimNotice={announce} cards={cards} /></Suspense> : null}
     <div onPointerDownCapture={event => {
       personActed(event)
       if (!phoneAssistant) return
@@ -1011,15 +1044,8 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         onEnsureDefaultAssistant={ensureDefaultAssistant}
         // The Prompt bar calls it only while that assistant is still the composer's recipient (a dismissed float is not).
         // Leave an already-open or edge-parked floating window where the person put it (Row 1366).
-        onAssistantPromptSubmitted={floating ? row => {
-          setPhoneAssistant(current => ({ key: assistantKey(row), sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
-        } : openAssistant} registerCancelMachine={registerCancelMachine} openAccounts={openAccounts} openDictationSettings={openDictationSettings} dictationRecorder={dictation} voicePlayer={voicePlayer} capture={promptCapture} notes={promptNotes} request={promptRequest} notify={announce} key={session.principal} navigator={navigator} state={shown ?? session.state} storage={storage} principal={session.principal}
-        creation={{
-          begin: (kernelId, creating, title) => popouts.changeWindows({ kind: "room", tab: { id: "", title, kind: "room", kernel: kernelId, roomId: `creating:${creating.id}`, creating } }),
-          update: (creatingId, progress) => popouts.changeWindows({ kind: "update", creatingId, progress }),
-          resolve: (creatingId, agent) => popouts.changeWindows({ kind: "resolve", creatingId, room: { kernelId: agent.kernelId, roomId: agent.sessionId, agentId: agent.agentId, title: agent.title } }),
-          drop: creatingId => popouts.changeWindows({ kind: "drop", creatingId }),
-        }} openRoom={openRoom} /> : null}
+        onAssistantPromptSubmitted={onPromptAssistantSubmitted} registerCancelMachine={registerCancelMachine} openAccounts={onPromptOpenAccounts} openDictationSettings={onPromptOpenDictationSettings} dictationRecorder={dictation} voicePlayer={voicePlayer} capture={promptCapture} notes={promptNotes} request={promptRequest} notify={announce} key={session.principal} navigator={navigator} state={shown ?? session.state} storage={storage} principal={session.principal}
+        creation={promptCreation} openRoom={onPromptOpenRoom} /> : null}
       {session.status === "ready" && !popouts.child && !screenLocked ? <ShellKeys onCloseWindow={windowClose.requestClose} closingWindow={windowClose.confirmation !== null || uninstallTarget !== null} session={session} storage={storage} overlay={overlay} setOverlay={setOverlay} requestPrompt={requestPrompt} focusPrompt={focusPrompt} toggleDock={dock.toggleHidden} toggleTopBar={toggleTopBar} toggleHeaders={toggleHeaders} toggleFullscreen={fullscreen.toggle} audioSources={audibleSources} onMuteDesk={muteDeskAudio} /> : null}
       {session.status === "ready" && overlay === "workflows" ? <WorkflowWindows state={session.state} navigator={navigator} close={() => setOverlay(null)} newWorkflow={newWorkflowWindow} choose={chooseOverviewWindow} /> : null}
       {session.status === "ready" && overlay === "apps" ? <AppsLauncher kernel={selectedMachine.kernel} kept={dock.preferences.kept} badges={badges} open={openDock} openApp={app => actions.openApp(app.id)} keep={dock.keep} remove={dock.remove}

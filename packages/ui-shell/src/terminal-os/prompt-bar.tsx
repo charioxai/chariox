@@ -148,7 +148,109 @@ export interface EnsureDefaultAssistantInput {
   readonly effort?: string | null
 }
 
-export function PromptBar({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, openDictationSettings, openAccounts }: { readonly machineContributions?: MachineContributions | undefined; readonly assistants?: readonly PersonAssistantRow[] | undefined; readonly assistantFocus?: { readonly key: string; readonly row: PersonAssistantRow | null } | null | undefined; readonly shellPerson: { readonly current: { readonly acting: boolean; readonly picks: number } }; readonly canEnsureDefaultAssistant?: boolean | undefined; readonly onEnsureDefaultAssistant?: ((draft: EnsureDefaultAssistantInput) => Promise<PersonAssistantRow | null>) | undefined; readonly onAssistantPromptSubmitted?: ((assistant: PersonAssistantRow) => void) | undefined; readonly selectedMachine?: KernelId | null | undefined; readonly onSelectMachine?: ((kernel: KernelId) => void) | undefined; readonly registerCancelMachine?: (cancel: ((creatingId: string) => Promise<boolean>) | null) => void; readonly openAccounts: (kernelId: KernelId) => void; readonly openDictationSettings: (kernelId: KernelId | null) => void; readonly creation: CreatingRooms; readonly dictationRecorder: DictationRecorder | undefined; readonly voicePlayer?: VoicePlayer | undefined; readonly capture: PromptCaptureHost | undefined; readonly notes: PromptNotesHost | undefined; readonly request: { readonly kind: "newRoom"; readonly sequence: number } | null; readonly navigator: Navigator; readonly state: ShellState; readonly storage: ClientStorage; readonly principal: string; readonly openRoom: (agent: AgentRef & { readonly title: string }) => Promise<void>; readonly notify: (message: string) => void }) {
+const SENTINEL_REMEMBERED: AgentRef = { kernelId: "" as KernelId, sessionId: "", agentId: "" }
+
+export function promptStateSignature(state: ShellState): string {
+  const ctx = shellPromptContext(state, SENTINEL_REMEMBERED)
+  if (ctx.remembered === SENTINEL_REMEMBERED) return "browser"
+  const win = ctx.window
+  if (!win || win.kind === "program") return "desk"
+  if (win.kind === "workflow") return `workflow:${win.room.kernelId}:${win.room.sessionId}:${win.workflowId ?? ""}:${win.selectedNodeId ?? ""}`
+  return `room:${win.room.kernelId}:${win.room.sessionId}:${win.activeAgentId ?? ""}`
+}
+
+function creatingRoomSignature(pending: CreatingRoom | null): string {
+  if (!pending) return ""
+  return `${pending.id}\0${pending.progress ?? ""}\0${pending.failure ?? ""}\0${pending.machine ? JSON.stringify(pending.machine) : ""}`
+}
+
+type PromptBarProps = {
+  readonly machineContributions?: MachineContributions | undefined
+  readonly assistants?: readonly PersonAssistantRow[] | undefined
+  readonly assistantFocus?: { readonly key: string; readonly row: PersonAssistantRow | null } | null | undefined
+  readonly shellPerson: { readonly current: { readonly acting: boolean; readonly picks: number } }
+  readonly canEnsureDefaultAssistant?: boolean | undefined
+  readonly onEnsureDefaultAssistant?: ((draft: EnsureDefaultAssistantInput) => Promise<PersonAssistantRow | null>) | undefined
+  readonly onAssistantPromptSubmitted?: ((assistant: PersonAssistantRow) => void) | undefined
+  readonly selectedMachine?: KernelId | null | undefined
+  readonly onSelectMachine?: ((kernel: KernelId) => void) | undefined
+  readonly registerCancelMachine?: (cancel: ((creatingId: string) => Promise<boolean>) | null) => void
+  readonly openAccounts: (kernelId: KernelId) => void
+  readonly openDictationSettings: (kernelId: KernelId | null) => void
+  readonly creation: CreatingRooms
+  readonly dictationRecorder: DictationRecorder | undefined
+  readonly voicePlayer?: VoicePlayer | undefined
+  readonly capture: PromptCaptureHost | undefined
+  readonly notes: PromptNotesHost | undefined
+  readonly request: { readonly kind: "newRoom"; readonly sequence: number } | null
+  readonly navigator: Navigator
+  readonly state: ShellState
+  readonly storage: ClientStorage
+  readonly principal: string
+  readonly openRoom: (agent: AgentRef & { readonly title: string }) => Promise<void>
+  readonly notify: (message: string) => void
+}
+
+type PromptBarInnerProps = PromptBarProps & {
+  readonly contextKey: string
+  readonly creatingKey: string
+  readonly carriedKey: string
+  readonly shellPersonPicks: number
+}
+
+function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInnerProps): boolean {
+  // Skip re-rendering the full composer when only ShellState changed between Desk and non-Room/non-Browser
+  // program windows (e.g. Settings or Notifications), where resolved prompt target and carried state are unchanged.
+  return prev.contextKey === next.contextKey
+    && prev.creatingKey === next.creatingKey
+    && prev.carriedKey === next.carriedKey
+    && prev.shellPersonPicks === next.shellPersonPicks
+    && prev.machineContributions === next.machineContributions
+    && prev.assistants === next.assistants
+    && prev.assistantFocus === next.assistantFocus
+    && prev.shellPerson === next.shellPerson
+    && prev.canEnsureDefaultAssistant === next.canEnsureDefaultAssistant
+    && prev.onEnsureDefaultAssistant === next.onEnsureDefaultAssistant
+    && prev.onAssistantPromptSubmitted === next.onAssistantPromptSubmitted
+    && prev.selectedMachine === next.selectedMachine
+    && prev.onSelectMachine === next.onSelectMachine
+    && prev.registerCancelMachine === next.registerCancelMachine
+    && prev.openAccounts === next.openAccounts
+    && prev.openDictationSettings === next.openDictationSettings
+    && prev.creation === next.creation
+    && prev.dictationRecorder === next.dictationRecorder
+    && prev.voicePlayer === next.voicePlayer
+    && prev.capture === next.capture
+    && prev.notes === next.notes
+    && prev.request === next.request
+    && prev.navigator === next.navigator
+    && prev.storage === next.storage
+    && prev.principal === next.principal
+    && prev.openRoom === next.openRoom
+    && prev.notify === next.notify
+}
+
+export function PromptBar(props: PromptBarProps) {
+  const carry = useCarryAgent()
+  const compact = useCompact()
+  const desk = activeDesk(props.state)
+  const phoneHome = compact && !desk.windows.some(frame => frame.id === desk.focusedWindowId && !frame.minimized)
+  const carried = !phoneHome && carry?.carried?.focused ? carry.carried.target : null
+  const carriedKey = carried ? `${carried.kernelId}\0${carried.sessionId}\0${carried.agentId}` : ""
+  const contextKey = promptStateSignature(props.state)
+  const creatingKey = creatingRoomSignature(shellCreatingRoom(props.state))
+  return (
+    <PromptBarInner
+      {...props}
+      contextKey={contextKey}
+      creatingKey={creatingKey}
+      carriedKey={carriedKey}
+      shellPersonPicks={props.shellPerson.current.picks}
+    />
+  )
+}
+
+const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, openDictationSettings, openAccounts }: PromptBarInnerProps) {
   const configurationChange = useStore(navigator.prompts.configurationChanges)
   const agents = useStore(navigator.agents), rooms = useStore(navigator.rooms), kernels = useStore(navigator.kernels), launches = useStore(navigator.launch), directory = useStore(navigator.directoryPhase)
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
@@ -1555,4 +1657,4 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
       wanted={offerWanted} active={panel === "newRoom" || noMachines} refresh={offerRefresh}
       onOffer={setOffer} onChange={setLiveMachineRoom} sheet={sheet} close={() => setSheet(null)} /></Suspense> : null}
   </div>
-}
+}, samePromptBarInnerProps)
