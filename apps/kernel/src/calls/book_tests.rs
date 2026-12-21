@@ -1302,6 +1302,15 @@ async fn row_1289_decline_respects_overall_deadline_on_slow_modem() {
         fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
             self.inner.list_calls(modem_id)
         }
+        fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>> {
+            self.inner.list_call_ids(modem_id)
+        }
+        fn read_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+            self.inner.read_call(modem_id, call_id)
+        }
+        fn delete_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+            self.inner.delete_call(modem_id, call_id)
+        }
         fn get_call_detail(
             &self,
             _modem_id: &str,
@@ -1409,6 +1418,15 @@ async fn row_1289_generic_decline_refuses_externally_answered_call_before_and_be
         }
         fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
             self.inner.list_calls(modem_id)
+        }
+        fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>> {
+            self.inner.list_call_ids(modem_id)
+        }
+        fn read_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+            self.inner.read_call(modem_id, call_id)
+        }
+        fn delete_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+            self.inner.delete_call(modem_id, call_id)
         }
         fn get_call_detail(
             &self,
