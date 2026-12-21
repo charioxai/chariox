@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-11: shared room admission and the subtree control policy.
 use crate::{agent::AgentInstance, error::DaemonError};
 

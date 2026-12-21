@@ -27,8 +27,8 @@ import {
 import { openBrowserKernelLink } from "./browser-kernel-link.js"
 import type { LinkCarriers } from "./link-carriers.js"
 
-const LOCAL_UI_SESSION_PATH = "/local-ui/v1/session"
-const LOCAL_UI_WS_NONCE_PATH = "/local-ui/v1/ws-nonce"
+const LOCAL_UI_SESSION_PATH = "/v1/local-ui/session"
+const LOCAL_UI_WS_NONCE_PATH = "/v1/local-ui/ws-nonce"
 const HANDSHAKE_TIMEOUT_MS = 5_000
 
 export interface LocalUiBootstrap {
@@ -144,9 +144,9 @@ function parseLocalUiBootstrap(raw: unknown): LocalUiBootstrap {
 }
 
 /**
- * Redeems a single-use launch ticket (`POST /local-ui/v1/session`) to establish the
+ * Redeems a single-use launch ticket (`POST /v1/local-ui/session`) to establish the
  * `HttpOnly; SameSite=Strict` cookie, or restores an existing cookie session on reload
- * (`GET /local-ui/v1/session`).
+ * (`GET /v1/local-ui/session`).
  */
 export async function bootstrapLocalUiSession(
   location: LocalUiLocationLike,

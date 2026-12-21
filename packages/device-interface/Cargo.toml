@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "chariox-device-interface"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Device service v1: the wire types a device pack program uses to serve a Chariox kernel over a Unix socket"
+
+[dependencies]
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+base64 = "0.22.1"
+
+[[bin]]
+name = "chariox-fake-device-pack"
+path = "src/bin/chariox-fake-device-pack.rs"

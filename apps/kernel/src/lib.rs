@@ -1,4 +1,6 @@
 #![recursion_limit = "256"]
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod account_profile;
 pub mod agent;
@@ -26,6 +28,9 @@ pub mod device;
 #[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
 #[path = "device/unsupported.rs"]
 pub mod device;
+// Device service v1: the device packs a machine declares and the socket clients that reach them.
+#[path = "device/interface/mod.rs"]
+pub mod device_interface;
 pub mod dictation;
 pub(crate) mod disk_scan;
 pub(crate) mod durable_prompt_state;

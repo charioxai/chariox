@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The `voice` (Row 1142) and `slices` (Row 1143) room commands, run by the service command
 //! executor. Each executes the same `LocalDaemonRequest` the person's UI uses, on this kernel or
 //! another kernel of the owner (`dispatch_owner_parity_request`).

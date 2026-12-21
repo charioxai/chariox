@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://chariox.dev/schema/device-service-v1/message.json",
+  "$comment": "SPDX-FileCopyrightText: Chariox contributors\nSPDX-License-Identifier: MIT OR Apache-2.0",
+  "title": "Chariox device service v1 message (one JSON object per line)",
+  "oneOf": [
+    {
+      "title": "Request",
+      "type": "object",
+      "required": ["v", "id", "service", "method"],
+      "properties": {
+        "v": { "const": 1 },
+        "id": { "type": "integer", "minimum": 0 },
+        "service": { "type": "string" },
+        "method": { "type": "string" },
+        "params": {}
+      }
+    },
+    {
+      "title": "Response",
+      "type": "object",
+      "required": ["v", "id"],
+      "properties": {
+        "v": { "const": 1 },
+        "id": { "type": "integer", "minimum": 0 },
+        "result": {},
+        "error": {
+          "type": "object",
+          "required": ["code", "message"],
+          "properties": {
+            "code": { "enum": ["unsupported", "invalid_request", "version_mismatch", "busy", "failed"] },
+            "message": { "type": "string" },
+            "retryable": { "type": "boolean" }
+          }
+        }
+      },
+      "oneOf": [{ "required": ["result"] }, { "required": ["error"] }]
+    },
+    {
+      "title": "Event",
+      "type": "object",
+      "required": ["v", "service", "event"],
+      "properties": {
+        "v": { "const": 1 },
+        "service": { "type": "string" },
+        "event": { "type": "string" },
+        "data": {}
+      }
+    }
+  ]
+}

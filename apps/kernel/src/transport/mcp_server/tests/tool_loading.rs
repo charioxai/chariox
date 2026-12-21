@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::permission_prompt::{insert_run_for_request, rpc};
 use super::*;
 

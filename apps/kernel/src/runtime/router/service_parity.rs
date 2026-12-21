@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! CommandRouter dispatch for the service parity room commands (Rows 1139–1141).
 //! Each command executes the same `LocalDaemonRequest` the person's UI button uses, locally or on
 //! another kernel of the owner via `kernel_gateway::forward_audited`.

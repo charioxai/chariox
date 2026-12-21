@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A private D-Bus for device tests: the real daemon, a socket in the test's own directory.
 use std::os::fd::AsRawFd;
 use std::process::{Child, Command, Stdio};
@@ -77,6 +79,7 @@ impl PrivateBus {
             rfkill: dir.join("no-rfkill"),
             rfkill_dir: dir.join("no-rfkill-state"),
             lock_state_path: dir.join("device-lock.json"),
+            devices: Default::default(),
             waits: super::DeviceWaits {
                 call: wait,
                 wifi_join: wait,

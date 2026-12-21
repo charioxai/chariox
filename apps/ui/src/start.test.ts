@@ -46,7 +46,7 @@ test("startTerminalOs catches rejected local-UI POST and GET bootstrap and rende
         await new Promise(resolve => setTimeout(resolve, 25))
       }
       assert.equal(calls.length, 1, scenario.name)
-      assert.ok(calls[0]!.startsWith(`${scenario.expectedMethod} http://127.0.0.1:44123/local-ui/v1/session`), `${scenario.name}: ${calls[0]}`)
+      assert.ok(calls[0]!.startsWith(`${scenario.expectedMethod} http://127.0.0.1:44123/v1/local-ui/session`), `${scenario.name}: ${calls[0]}`)
       assert.equal(dom.window.document.documentElement.dataset.terminalBoot, "error", scenario.name)
       assert.ok(!dom.window.document.querySelector("[data-terminal-boot-placeholder]"), scenario.name)
       const alert = dom.window.document.querySelector('[role="alert"]')

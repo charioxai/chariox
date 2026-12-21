@@ -1,0 +1,51 @@
+{
+  "pack": "oneplus6",
+  "version": "0.1.0",
+  "protocol": 1,
+  "services": {
+    "telephony": "builtin:modemmanager",
+    "audio": "builtin:qcom-q6-dsp",
+    "lock": "builtin:kiosk-screen"
+  },
+  "data": {
+    "audio": {
+      "q6_dsp": {
+        "card": "0",
+        "capture_pcm": "hw:0,5",
+        "playback_pcm": "hw:0,3",
+        "in_call_switches": [
+          "VoiceMMode1 Incall Record Downlink Switch",
+          "VoiceMMode1 Incall Record Uplink Switch",
+          "VoiceMMode1 Incall Playback Switch"
+        ],
+        "routes": [
+          { "control": "MultiMedia6 Mixer VOICE_RECORD_RX", "front_end": 6 },
+          { "control": "MultiMedia5 Mixer VOICE_RECORD_TX", "front_end": 5 },
+          { "control": "VOICE_PLAYBACK_TX Audio Mixer MultiMedia4", "front_end": 4 }
+        ],
+        "mic_mux": "CDC_IF TX7 MUX",
+        "mic_cut": "ZERO",
+        "voice_stream_socket": "/run/chariox-voice-stream/reopen"
+      },
+      "voice_call_profiles": {
+        "earpiece": "Voice Call (Earpiece, Mic)",
+        "speaker": "Voice Call (Mic, Speaker)"
+      }
+    },
+    "camera": {
+      "stall_prone_sensors": [["imx519", "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a"]],
+      "flash_leds": ["white:flash", "yellow:flash"],
+      "colour": {
+        "path_prefix": "/base/soc@0/cci@ac4a000/",
+        "ipa_config_dir": "/usr/share/chariox/libcamera/ipa"
+      }
+    },
+    "display": {
+      "panel": {
+        "width_px": 1080,
+        "height_px": 2280,
+        "cutouts": [{ "left_px": 357, "right_px": 723, "top_px": 0 }]
+      }
+    }
+  }
+}

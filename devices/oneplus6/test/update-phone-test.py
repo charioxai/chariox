@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Exercise the release transaction with real files and an isolated service manager."""
 import hashlib
 import io
@@ -597,6 +599,21 @@ class PhoneUpdate(unittest.TestCase):
             update.main()
         mock_warn.assert_called_once_with()
         mock_apply.assert_called_once()
+
+
+class DevicePackManifest(unittest.TestCase):
+    def test_the_update_installs_the_device_pack_manifest_the_kernel_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bundle = root / "image"
+            (bundle / "devices").mkdir(parents=True)
+            (bundle / "devices/oneplus6.json").write_bytes((PHONE / "bundle/devices/oneplus6.json").read_bytes())
+            items = update.release_files("mobian", root / "phone/owner", root / "phone", kiosk=True, bundle=bundle)
+            manifest = [item for item in items if item.source == "devices/oneplus6.json"]
+            self.assertEqual(len(manifest), 1)
+            self.assertEqual(manifest[0].path, root / "phone/usr/lib/chariox/devices/oneplus6.json")
+            self.assertEqual(manifest[0].service, "chariox-kernel")
+            self.assertFalse(manifest[0].user)
 
 
 if __name__ == "__main__":
