@@ -24,7 +24,7 @@ export async function performBrowserAction({
   timeoutMs,
   signal,
   now = Date.now,
-  sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+  sleep = sleepAbortable,
   assertContext = async () => {},
   withInput = operation => operation(),
   inputTimestamp,
@@ -93,8 +93,21 @@ export async function performBrowserAction({
         await releaseObject(connection, sessionId, objectId);
       }
     }
-    await sleep(ACTION_POLL_INTERVAL_MS);
+    await sleep(ACTION_POLL_INTERVAL_MS, signal);
   }
+}
+
+function sleepAbortable(milliseconds, signal) {
+  if (signal?.aborted || milliseconds <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, milliseconds);
+    signal?.addEventListener("abort", done, { once: true });
+  });
 }
 
 export function assertNotCancelled(signal) {
@@ -722,19 +735,24 @@ async function dispatchMouseEvent(connection, sessionId, params) {
   const dialogWaiter = typeof connection.waitForEvent === "function"
     ? connection.waitForEvent("Page.javascriptDialogOpening", DIALOG_OPEN_WAIT_MS, sessionId)
     : null;
-  const command = connection.send("Input.dispatchMouseEvent", params, sessionId);
   if (!dialogWaiter) {
-    await command;
+    await connection.send("Input.dispatchMouseEvent", params, sessionId);
     return false;
   }
-  const outcome = await Promise.race([
-    command.then(() => ({ kind: "completed" })),
-    dialogWaiter.promise.then((event) => ({
-      kind: event ? "dialog" : "event_timeout",
-    })),
-  ]);
+  let command;
+  let outcome;
+  try {
+    command = connection.send("Input.dispatchMouseEvent", params, sessionId);
+    outcome = await Promise.race([
+      command.then(() => ({ kind: "completed" })),
+      dialogWaiter.promise.then((event) => ({
+        kind: event ? "dialog" : "event_timeout",
+      })),
+    ]);
+  } finally {
+    if (outcome?.kind !== "dialog") dialogWaiter.cancel();
+  }
   if (outcome.kind === "completed") {
-    dialogWaiter.cancel();
     return false;
   }
   if (outcome.kind === "dialog") {
