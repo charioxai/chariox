@@ -2150,3 +2150,90 @@ test("1394 Wave 35: PhoneWindowSwitcher prewarm mounts inert GPU-ready layer wit
   assert.equal(promptBar.inert, true)
   assert.match(phoneShellStyles, /\.phone-switcher-layer\[data-phone-prewarm="true"\]\s*\{\s*z-index:\s*-1;\s*opacity:\s*0\.001;/)
 })
+
+test("1394 Wave 36: useEdgeSwipe measures frame height before mutating data-home-dragging and Switcher Desk/Start buttons fire on clean touchend", async t => {
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><div class="desktop"><div class="desktop-home" inert></div><div class="window-layer"><section class="window-frame" data-window-id="w36"></section></div></div><div class="phone-home-edge"></div></div>`
+  document.body.appendChild(host)
+  const mountNode = document.createElement("div")
+  host.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("prefers-reduced-motion: no-preference"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  window.requestAnimationFrame = () => 1
+  window.cancelAnimationFrame = () => {}
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  })
+
+  // 1) useEdgeSwipe must read frame.offsetHeight strictly before toggling data-home-dragging on home/frame.
+  const edge = host.querySelector<HTMLElement>(".phone-home-edge")!
+  const home = host.querySelector<HTMLElement>(".desktop-home")!
+  const frame = host.querySelector<HTMLElement>(".window-frame")!
+  edge.getBoundingClientRect = () => ({ top: 896, bottom: 912, left: 0, right: 432, width: 432, height: 16, x: 0, y: 896, toJSON() {} }) as DOMRect
+  let heightReads = 0
+  let homeDraggingAtRead: string | undefined
+  let frameDraggingAtRead: string | undefined
+  Object.defineProperty(frame, "offsetHeight", {
+    configurable: true,
+    get() {
+      heightReads += 1
+      homeDraggingAtRead = home.dataset.homeDragging
+      frameDraggingAtRead = frame.dataset.homeDragging
+      return 860
+    },
+  })
+  function EdgeHarness() {
+    const ref = useRef<HTMLElement | null>(edge)
+    useEdgeSwipe(ref, "bottom", () => {}, () => ({ home, frame }))
+    return null
+  }
+  await act(async () => root.render(<EdgeHarness />))
+  const startEv = new window.Event("touchstart", { bubbles: true, cancelable: true })
+  Object.assign(startEv, { touches: [{ identifier: 1, clientX: 200, clientY: 904 }] })
+  edge.dispatchEvent(startEv)
+  assert.equal(heightReads, 1, "offsetHeight must be read once on touchstart (no post-write forced layout)")
+  assert.equal(homeDraggingAtRead, undefined, "offsetHeight must be read before home.dataset.homeDragging is written")
+  assert.equal(frameDraggingAtRead, undefined, "offsetHeight must be read before frame.dataset.homeDragging is written")
+  assert.equal(home.dataset.homeDragging, "true")
+  assert.equal(frame.dataset.homeDragging, "true")
+
+  // 2) Switcher Desk and Start buttons fire synchronously on clean touchend via useFastTouchTap.
+  let deskClicks = 0
+  let startClicks = 0
+  const win = { id: "w36", title: "Settings", kind: "feature" as const, feature: { id: "settings" }, tabs: [], activeTabId: "t1" }
+  const desk = { id: "d1", name: "Desk 1", focusedWindowId: "w36", windows: [win], splits: [] } as unknown as Parameters<typeof PhoneWindowSwitcher>[0]["desk"]
+  await act(async () => root.render(
+    <PhoneWindowSwitcher desk={desk} name="Desk 1" onDesk={() => { deskClicks += 1 }} onChoose={() => {}} closeWindow={() => {}} dismiss={() => {}} start={() => { startClicks += 1 }} totals={{ working: 0, waiting: 0, idle: 0, unread: 0 } as never} status={() => undefined} />,
+  ))
+  const tapButton = (selector: string, id: number) => {
+    const btn = host.querySelector<HTMLElement>(selector)!
+    assert.ok(btn, `expected ${selector}`)
+    const ts = new window.Event("touchstart", { bubbles: true, cancelable: true })
+    Object.assign(ts, { touches: [{ identifier: id, clientX: 40, clientY: 40 }], changedTouches: [{ identifier: id, clientX: 40, clientY: 40 }] })
+    btn.dispatchEvent(ts)
+    const te = new window.Event("touchend", { bubbles: true, cancelable: true })
+    Object.assign(te, { touches: [], changedTouches: [{ identifier: id, clientX: 40, clientY: 40 }] })
+    btn.dispatchEvent(te)
+  }
+  await act(async () => tapButton(".phone-switch-desk", 2))
+  assert.equal(deskClicks, 1, "Switcher Desk button must fire synchronously on clean touchend")
+  await act(async () => tapButton(".phone-switcher-start", 3))
+  assert.equal(startClicks, 1, "Switcher Start button must fire synchronously on clean touchend")
+})

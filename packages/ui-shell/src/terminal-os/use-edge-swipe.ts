@@ -14,9 +14,9 @@ const EXIT_MS = 110
 const SPRING_MS = 140
 const EASE_OUT = "cubic-bezier(0.22, 1, 0.36, 1)"
 
-function allowsMotion(frame: HTMLElement): boolean {
+function allowsMotion(frame: HTMLElement, height: number): boolean {
   const view = frame.ownerDocument.defaultView
-  return Boolean(view?.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches && frame.offsetHeight > 0)
+  return Boolean(view?.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches && height > 0)
 }
 
 // Reserve the two noninteractive edge strips for a single finger. The sheet
@@ -92,7 +92,9 @@ export function useEdgeSwipe(
       start = { id: touch.identifier, x: touch.clientX, y: touch.clientY }
       if (zone === "bottom") {
         const targets = resolveDrag()
-        if (targets?.frame && allowsMotion(targets.frame)) {
+        // Measure frame height before toggling data-home-dragging so touchstart never triggers read-after-write layout (Row 1394).
+        const frameHeight = targets?.frame ? targets.frame.offsetHeight : 0
+        if (targets?.frame && allowsMotion(targets.frame, frameHeight)) {
           // Pre-warm Desk and promote the active window on touchstart so the first upward touchmove paints immediately (Row 1394).
           if (targets.home) targets.home.dataset.homeDragging = "true"
           targets.frame.dataset.homeDragging = "true"
@@ -100,7 +102,7 @@ export function useEdgeSwipe(
             home: targets.home,
             frame: targets.frame,
             controls: targets.controls ?? null,
-            height: Math.max(320, targets.frame.offsetHeight),
+            height: Math.max(320, frameHeight),
             lastY: touch.clientY,
             lastT: event.timeStamp,
             vy: 0,

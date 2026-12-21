@@ -7,6 +7,7 @@ import { Overlay } from "./overlay.js"
 import { StartButton } from "./start-button.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 import { isDeliberateSwipeUp, isUpwardSwipeLock, SWIPE_CANCEL_X_PX, useOverviewSwipeClose } from "./use-overview-swipe-close.js"
 
@@ -49,6 +50,7 @@ function PhoneWindowSwitcherActiveEffects({ surface, track, desk, hasOpenPhoneWi
     }
   }, [surface, hasOpenPhoneWindow])
   useOverviewSwipeClose(surface, track, closeWindow, () => onDeskRef.current(), swallowed)
+  useFastTouchTap(surface, true, ".phone-switch-desk, .phone-switcher-start")
   return null
 }
 
