@@ -176,7 +176,7 @@ fn without_a_pack_the_call_audio_is_generic_and_gives_the_kernel_no_streams() {
 #[test]
 fn the_reference_phone_manifest_carries_the_values_the_kernel_had_built_in() {
     let manifest = Manifest::parse(include_bytes!(
-        "../../../../../devices/oneplus6/bundle/devices/oneplus6.json"
+        "../../../../../packages/device-interface/fixtures/reference-phone.json"
     ))
     .expect("the OnePlus 6 manifest parses");
     let registry = DeviceRegistry::empty().with_manifest(manifest);
