@@ -6832,3 +6832,162 @@ test("1394 Wave 74: remaining lazy head stylesheets prewarm at module load and F
     )
   }
 })
+
+test("1394 Wave 75: PhoneDialpad/PhoneInCall fast-tap without double-firing PhoneKeypad, Settings subpages memoized, and accounts styles prewarmed", async t => {
+  const memoSym = Symbol.for("react.memo")
+  const [
+    keypadMod,
+    dialpadMod,
+    inCallMod,
+    bannerMod,
+    pagesMod,
+    accountsMod,
+    appsMod,
+    accessMod,
+    inventoryMod,
+    appearanceMod,
+  ] = await Promise.all([
+    import("./programs/phone/phone-keypad.js"),
+    import("./programs/phone/phone-dialpad.js"),
+    import("./programs/phone/phone-in-call.js"),
+    import("./programs/phone/person-call-banner.js"),
+    import("./settings-pages.js"),
+    import(new URL("./settings-accounts.js?wave75", import.meta.url).href),
+    import("./settings-apps.js"),
+    import("./settings-agent-access.js"),
+    import("./settings-kernel-inventory.js"),
+    import("./appearance/appearance-page.js"),
+  ])
+
+  assert.ok(
+    document.getElementById("chariox-settings-accounts-styles"),
+    "settings-accounts must prewarm chariox-settings-accounts-styles on module load",
+  )
+
+  for (const [label, component] of [
+    ["PhoneKeypad", keypadMod.PhoneKeypad],
+    ["PhoneDialpad", dialpadMod.PhoneDialpad],
+    ["PhoneInCall", inCallMod.PhoneInCall],
+    ["CompactPersonCallBanner", bannerMod.CompactPersonCallBanner],
+    ["SettingsSectionPage", pagesMod.default],
+    ["Accounts", accountsMod.Accounts],
+    ["AppsSettings", appsMod.AppsSettings],
+    ["SettingsAgentAccess", accessMod.SettingsAgentAccess],
+    ["SettingsKernelInventory", inventoryMod.SettingsKernelInventory],
+    ["AppearancePage", appearanceMod.AppearancePage],
+  ] as const) {
+    assert.equal(
+      (component as unknown as { $$typeof?: symbol }).$$typeof,
+      memoSym,
+      `${label} must be wrapped in React.memo`,
+    )
+  }
+
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  // PhoneDialpad: Backspace and Call fast-tap synchronously, and keypad digit fires exactly once (not double-fired).
+  const changes: string[] = []
+  const calls: string[] = []
+  const { PhoneDialpad } = dialpadMod
+  await act(async () => root.render(
+    <PhoneDialpad value="123" contacts={[]} busy={false} onChange={next => changes.push(next)} onCall={num => calls.push(num)} />,
+  ))
+  const digit5 = mountNode.querySelector<HTMLButtonElement>('[data-dial-key="5"]')!
+  const backspaceBtn = mountNode.querySelector<HTMLButtonElement>('[data-action="phone-backspace"]')!
+  const callBtn = mountNode.querySelector<HTMLButtonElement>('[data-action="phone-place-call"]')!
+  assert.ok(digit5 && backspaceBtn && callBtn)
+
+  let prevented = false
+  await act(async () => {
+    fireTouch(digit5, "touchstart", 120, 200, 251)
+    prevented = fireTouch(digit5, "touchend", 120, 200, 251)
+  })
+  assert.equal(prevented, true, "PhoneKeypad key must fast-tap on touchend")
+  assert.deepEqual(changes, ["1235"], "PhoneKeypad key must fire exactly once (never double-fired by PhoneDialpad)")
+
+  await act(async () => {
+    fireTouch(backspaceBtn, "touchstart", 120, 200, 252)
+    prevented = fireTouch(backspaceBtn, "touchend", 120, 200, 252)
+  })
+  assert.equal(prevented, true, "PhoneDialpad backspace must fast-tap on touchend")
+  assert.deepEqual(changes, ["1235", "12"])
+
+  await act(async () => {
+    fireTouch(callBtn, "touchstart", 120, 200, 253)
+    prevented = fireTouch(callBtn, "touchend", 120, 200, 253)
+  })
+  assert.equal(prevented, true, "PhoneDialpad call button must fast-tap on touchend")
+  assert.deepEqual(calls, ["123"])
+
+  // PhoneInCall: Mute, Keypad toggle, and Hang up fast-tap synchronously, and DTMF keypad fires exactly once.
+  let mutes = 0
+  let hangups = 0
+  const dtmf: string[] = []
+  const { PhoneInCall } = inCallMod
+  const activeCall = {
+    call_id: "call-1",
+    number: "+15550100",
+    state: "active",
+    direction: "inbound",
+    started_at_ms: 1000,
+    answered_at_ms: 1000,
+    muted: false,
+    speaker: false,
+    handler: { kind: "person" },
+  } as unknown as Parameters<typeof PhoneInCall>[0]["call"]
+  await act(async () => root.render(
+    <PhoneInCall
+      call={activeCall}
+      contactName="Ana"
+      photo={null}
+      lines={[]}
+      nowMs={5000}
+      busy={false}
+      onToggleMute={() => { mutes += 1 }}
+      onToggleSpeaker={() => {}}
+      onSendDtmf={tone => dtmf.push(tone)}
+      onAnswer={() => {}}
+      onDecline={() => {}}
+      onHangup={() => { hangups += 1 }}
+      onTakeOver={() => {}}
+    />,
+  ))
+  const muteBtn = mountNode.querySelector<HTMLButtonElement>('[data-action="phone-mute"]')!
+  const keypadBtn = mountNode.querySelector<HTMLButtonElement>('[data-action="phone-keypad"]')!
+  assert.ok(muteBtn && keypadBtn)
+  await act(async () => {
+    fireTouch(muteBtn, "touchstart", 120, 200, 254)
+    prevented = fireTouch(muteBtn, "touchend", 120, 200, 254)
+  })
+  assert.equal(prevented, true, "PhoneInCall Mute button must fast-tap on touchend")
+  assert.equal(mutes, 1)
+
+  await act(async () => {
+    fireTouch(keypadBtn, "touchstart", 120, 200, 255)
+    prevented = fireTouch(keypadBtn, "touchend", 120, 200, 255)
+  })
+  assert.equal(prevented, true, "PhoneInCall Keypad button must fast-tap on touchend")
+  const dtmf9 = mountNode.querySelector<HTMLButtonElement>('[data-dtmf-key="9"]')!
+  assert.ok(dtmf9, "DTMF keypad must open immediately on Keypad fast-tap")
+  await act(async () => {
+    fireTouch(dtmf9, "touchstart", 120, 200, 256)
+    prevented = fireTouch(dtmf9, "touchend", 120, 200, 256)
+  })
+  assert.equal(prevented, true, "PhoneInCall DTMF key must fast-tap on touchend")
+  assert.deepEqual(dtmf, ["9"], "PhoneInCall DTMF key must fire exactly once (never double-fired)")
+  assert.equal(hangups, 0)
+})

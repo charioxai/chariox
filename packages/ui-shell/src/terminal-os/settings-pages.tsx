@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { Fragment, lazy, Suspense, useEffect, useState, type ComponentType, type FormEvent } from "react"
+import { Fragment, lazy, memo, Suspense, useEffect, useState, type ComponentType, type FormEvent } from "react"
 import { clientTokenPlaceholder, parseTerminalPairingLink } from "@chariox/control-plane-none"
 import { listedKernels, type KernelId, type OutlineKernel } from "@chariox/terminal-domain"
 import type { KernelVoice } from "@chariox/terminal-domain/voice"
@@ -30,7 +30,7 @@ const LazyCallAgentSettings = lazy(() =>
   import("./programs/phone/call-agent-settings.js").then(module => ({ default: module.CallAgentSettings })),
 )
 
-export default function SettingsSectionPage({
+const SettingsSectionPage = memo(function SettingsSectionPage({
   section,
   services,
   programs,
@@ -86,7 +86,9 @@ export default function SettingsSectionPage({
     <DictationSettings key={dictationRequest?.sequence ?? "dictation"} dictation={services.dictation} voice={voice} voiceNavigator={services.voiceNavigator} storage={services.storage} principal={services.principal} vaults={services.accounts.registry} kernels={services.kernels} focus={dictationRequest !== null} />
     {services.callNavigator ? <Suspense fallback={null}><LazyCallAgentSettings navigator={services.callNavigator} kernelId={callKernelId} machineName={callKernel?.name ?? null} openVault={callKernel ? () => services.accounts.openVault(callKernel) : undefined} agents={callAgents} /></Suspense> : null}
   </>
-}
+})
+
+export default SettingsSectionPage
 
 const unpaired = (setup: SetupKernel | undefined) => setup !== undefined && setup.status.state !== "paired"
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Apps: installed Chariox Apps (including background/headless Apps with their state and Uninstall)
 // and the selected machine's browser restart & signed-in sites controls in one uniform row layout.
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { appDisplayName, isSystemAppId, kernelSupportsBrowserRestart, kernelSupportsBrowserSignedInSites, type AppInstallationRecord, type KernelId, type Navigator, type OutlineKernel, type RoomApp } from "@chariox/terminal-domain"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
@@ -107,7 +107,7 @@ function KernelInstalledApps({ kernel, navigator, openApp, onUninstallApp }: {
   )
 }
 
-export function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp }: {
+export const AppsSettings = memo(function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp }: {
   readonly kernels: readonly OutlineKernel[]
   readonly host: RoomBrowserHost | undefined
   readonly navigator?: Navigator
@@ -171,4 +171,4 @@ export function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp
       </div>
     </div>
   )
-}
+})

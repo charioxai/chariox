@@ -2,7 +2,7 @@
 // Row 1268: compact desktop/non-phone banner for an active person call on another machine (phone).
 // Shows caller, live timer, origin phone name, and direct Mute / Speaker / Hang up controls without covering the workspace;
 // expands in place on click to reuse the full PhoneWindow / PhoneInCall view (glass c#1557).
-import { useEffect, useState } from "react"
+import { memo, useEffect, useState } from "react"
 import {
   type CallSnapshot,
   type KernelsState,
@@ -64,7 +64,7 @@ export const personCallBannerStyles = `
 .terminal-os .person-call-banner-collapse { display: inline-flex; align-items: center; gap: calc(var(--px) * 4); height: calc(var(--px) * 26); padding: 0 calc(var(--px) * 10); border: var(--rule); border-radius: calc(var(--density-radius) * 0.75); background: var(--paper); color: var(--ink); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); }
 `
 
-export function CompactPersonCallBanner({
+export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
   navigator,
   requestKernel,
   kernelsStore,
@@ -256,4 +256,4 @@ export function CompactPersonCallBanner({
       {actionError ? <small className="person-call-banner-error" role="alert">{actionError}</small> : null}
     </div>
   )
-}
+})

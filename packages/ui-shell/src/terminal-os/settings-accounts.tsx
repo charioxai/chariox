@@ -4,7 +4,7 @@ import { useCompact } from "./use-compact.js"
 // Settings → Accounts: a kernel's provider accounts grouped by provider, with each one's sign-in state and Default.
 // The kernel owns the accounts; the domain's account model keeps one list per kernel, so the last list shows at once
 // when the section reopens or the kernel changes and the kernel's answer replaces it in place.
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { reportBackgroundReadError, reportUiError } from "./ui-error.js"
 
 import {
@@ -80,7 +80,9 @@ const kernelProtocol = (kernel: OutlineKernel) => kernel.connectivity.state === 
 const methodFor = (kernel: OutlineKernel, method: string | null) => kernelSupportsProviderLoginMethod(kernelProtocol(kernel)) ? method : null
 const providersFor = (_kernel: OutlineKernel) => providerAccountProviders()
 
-export function Accounts({ services, kernels, kernel }: { readonly services: AccountsServices; readonly kernels: readonly OutlineKernel[]; /** The selected machine (top-bar chip); null while there is none. */ readonly kernel: OutlineKernel | null }) {
+ensureSettingsAccountsStyles()
+
+export const Accounts = memo(function Accounts({ services, kernels, kernel }: { readonly services: AccountsServices; readonly kernels: readonly OutlineKernel[]; /** The selected machine (top-bar chip); null while there is none. */ readonly kernel: OutlineKernel | null }) {
   ensureSettingsAccountsStyles()
   const now = useHalfMinuteNow(Boolean(kernel))
   useEffect(() => {
@@ -93,7 +95,7 @@ export function Accounts({ services, kernels, kernel }: { readonly services: Acc
       {kernel ? <KernelAccounts key={kernel.id} services={services} kernel={kernel} kernels={kernels} now={now} /> : <p className="settings-accounts-note">Add a machine in Settings &gt; Machines to manage its accounts.</p>}
     </div>
   )
-}
+})
 
 function KernelAccounts({ services, kernel, kernels, now }: { readonly services: AccountsServices; readonly kernel: OutlineKernel; readonly kernels: readonly OutlineKernel[]; readonly now: number }) {
   useProviderRegistry()

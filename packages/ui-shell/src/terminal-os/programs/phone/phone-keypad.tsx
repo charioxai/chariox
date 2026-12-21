@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useRef, type ReactNode } from "react"
+import { memo, useRef, type ReactNode } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 
@@ -40,7 +40,7 @@ type KeypadMode = { readonly mode: "dial" | "dtmf" } | {
 }
 
 // SIM entry only emits digits and leaves the input in the sheet's control.
-export function PhoneKeypad(props: KeypadMode & { readonly press: (digit: string) => void }) {
+export const PhoneKeypad = memo(function PhoneKeypad(props: KeypadMode & { readonly press: (digit: string) => void }) {
   useHeadStyle("phone-keypad", keypadStyles)
   const padRef = useRef<HTMLDivElement>(null)
   useFastTouchTap(padRef, true, "button.phone-key:not(:disabled)")
@@ -63,4 +63,4 @@ export function PhoneKeypad(props: KeypadMode & { readonly press: (digit: string
       </button>
     })}
   </div>
-}
+})

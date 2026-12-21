@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useState } from "react"
+import { memo, useEffect, useState } from "react"
 import { kernelManagementGroups, kernelManagementStatus, kernelRemovalActivity, needsUpdate, pendingKernelRemovalsResource, updateThenRestartHint, type KernelId, type OutlineKernel, type PendingKernelRemoval } from "@chariox/terminal-domain"
 import { kernelLastSeenText, kernelRemovalIdentityText, kernelRemovalWarning, kernelUndoUntilText } from "../ui/kernel-removal-copy.js"
 import { useKeyedAction } from "./data/use-action.js"
@@ -15,7 +15,7 @@ export function SettingsKernelLastSeen({ kernel, now }: { readonly kernel: Outli
   return <small title={moment}>{label} · {kernelLastSeenText(heartbeat, now)}</small>
 }
 
-export function SettingsKernelInventory({ kernels, remove, watchRemovals, undo, restart }: {
+export const SettingsKernelInventory = memo(function SettingsKernelInventory({ kernels, remove, watchRemovals, undo, restart }: {
   readonly kernels: readonly OutlineKernel[]
   readonly remove: ((id: KernelId) => Promise<void>) | undefined
   readonly watchRemovals?: (() => () => void) | undefined
@@ -98,4 +98,4 @@ export function SettingsKernelInventory({ kernels, remove, watchRemovals, undo, 
     {failure ? <p role="status">{failure.text} <button type="button" className="button-secondary" data-action="retry-kernel-action"
       onClick={() => { if (failure.again.kind === "remove") void removal.run(failure.again.kernel); else void undoRemoval.run(failure.again.entry) }}>Try again</button></p> : null}
   </div>
-}
+})

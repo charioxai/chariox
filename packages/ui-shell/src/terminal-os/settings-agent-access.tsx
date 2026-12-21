@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo } from "react"
 import {
   providerFamilyName,
   type KernelAccessGrantsService,
@@ -29,7 +30,7 @@ function grantEnds(grant: DisplayedAgentAccessGrant): string {
   return "active"
 }
 
-export function SettingsAgentAccess({ kernels, access, pollMs }: {
+export const SettingsAgentAccess = memo(function SettingsAgentAccess({ kernels, access, pollMs }: {
   readonly kernels: readonly OutlineKernel[]
   readonly access: KernelAccessGrantsService
   readonly pollMs?: number
@@ -108,4 +109,4 @@ export function SettingsAgentAccess({ kernels, access, pollMs }: {
       {revokeFailure ? <p role="status">{revokeFailure}</p> : null}
     </section>
   )
-}
+})

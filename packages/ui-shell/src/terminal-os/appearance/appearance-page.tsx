@@ -2,7 +2,7 @@
 // Settings > Appearance: the theme cards; the one last-change row; Customize (with the number of
 // changes), Export (one click, its status in the row), Import, Reset look and Keyboard shortcuts; then the layout of this device kind, each
 // field with its "this device only" toggle. Customize, Export and Import load their code on their first click.
-import { useLayoutEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent } from "react"
+import { memo, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent } from "react"
 import { personDocResource, type PersonDocRecord, type PersonDocDevice } from "@chariox/terminal-domain"
 import { agentsPanelOf, defaultThemeId, formatShortcut, lookKit, themeColour, themes, type ThemeDocument } from "@chariox/terminal-os-model"
 import { tokenValueFits } from "@chariox/terminal-os-model/dist/tokens/token-value.js"
@@ -56,7 +56,7 @@ function ownThemes(entries: PersonDocRecord["themes"] | undefined): readonly The
   })
 }
 
-export function AppearancePage({ services, onCustomize, phone = false, PhoneBack }: { readonly services: AppearanceServices; readonly onCustomize: () => void; readonly phone?: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined }) {
+export const AppearancePage = memo(function AppearancePage({ services, onCustomize, phone = false, PhoneBack }: { readonly services: AppearanceServices; readonly onCustomize: () => void; readonly phone?: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined }) {
   const { look, device } = services
   const platform = useKeyPlatform()
   const view = useResource(personDocResource, null, undefined)
@@ -207,7 +207,7 @@ export function AppearancePage({ services, onCustomize, phone = false, PhoneBack
       <LayoutRows record={record} device={device} look={look} />
     </div>
   )
-}
+})
 
 /** Inline card editor for creating a new own theme or renaming an existing one (UI rule 5: Enter saves, Esc cancels only the field). */
 function InlineThemeCard({

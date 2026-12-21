@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { CallTranscript } from "./call-transcript.js"
-import { useState } from "react"
+import { memo, useRef, useState } from "react"
 import { type CallSnapshot, type CallTranscriptLine } from "@chariox/terminal-domain"
 import { formatCallDuration } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { CallerAvatar, CallerHeading, HangUpButton, displayParty } from "./caller-heading.js"
 import { PhoneKeypad } from "./phone-keypad.js"
 
@@ -18,7 +19,7 @@ function stateLine(call: CallSnapshot, nowMs: number): string {
   return elapsed
 }
 
-export function PhoneInCall({
+export const PhoneInCall = memo(function PhoneInCall({
   call,
   contactName,
   photo,
@@ -51,6 +52,8 @@ export function PhoneInCall({
   readonly canHandToAgent?: boolean | undefined
   readonly onHandToAgent?: (() => void) | undefined
 }) {
+  const containerRef = useRef<HTMLDivElement>(null)
+  useFastTouchTap(containerRef, true, "button:not(:disabled):not(.phone-key)")
   const [keypadOpen, setKeypadOpen] = useState(false)
   const [sentTones, setSentTones] = useState("")
   const name = call.contact_name?.trim() || contactName
@@ -59,7 +62,7 @@ export function PhoneInCall({
   const isAgentHandled = call.handler.kind === "agent" || call.handler.kind === "message_taker"
 
   return (
-    <div className="phone-incall" data-phone-incall={call.call_id} data-call-state={call.state} data-has-keypad={keypadOpen && !isRingingIn ? "true" : undefined}>
+    <div ref={containerRef} className="phone-incall" data-phone-incall={call.call_id} data-call-state={call.state} data-has-keypad={keypadOpen && !isRingingIn ? "true" : undefined}>
       <CallerAvatar name={name} photo={photo} />
       <div className="phone-incall-head">
         <CallerHeading name={displayName} number={call.number} />
@@ -169,4 +172,4 @@ export function PhoneInCall({
       </div>
     </div>
   )
-}
+})
