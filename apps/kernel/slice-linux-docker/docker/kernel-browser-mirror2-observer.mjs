@@ -135,7 +135,40 @@ export function sanitizeMirrorCss(text, base, resource) {
   // Custom properties and var()-bearing declarations keep their source tokens,
   // so every url() spelling occurs; image-set() strings are URLs too.
   if (/image-set\(/i.test(out)) out = out.replace(/((?:-webkit-)?image-set\()([^()]*(?:\([^()]*\)[^()]*)*)\)/gi, (_, open, body) => `${open}${imageSetUrls(body)})`);
-  const urls = /url\(/i.test(out), fontFaces = !urls ? [] : [...out.matchAll(/@font-face\s*\{[^}]*\}/g)].map(match => [match.index, match.index + match[0].length]);
+  const fontFaceRanges = text => {
+    const ranges = [];
+    let quote = '';
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (c === '\\') { i++; continue; }
+      if (quote) { if (c === quote || c === '\n') quote = ''; continue; }
+      if (c === '"' || c === "'") { quote = c; continue; }
+      if (c === '/' && text[i + 1] === '*') { const end = text.indexOf('*/', i + 2); i = end < 0 ? text.length : end + 1; continue; }
+      if (c === '@' && /^@font-face(?![\w-])/i.test(text.slice(i, i + 11))) {
+        let j = i + 10;
+        while (j < text.length) {
+          if (/\s/.test(text[j])) { j++; continue; }
+          if (text[j] === '/' && text[j + 1] === '*') { const end = text.indexOf('*/', j + 2); j = end < 0 ? text.length : end + 2; continue; }
+          break;
+        }
+        if (text[j] !== '{') { i = j - 1; continue; }
+        const start = j;
+        let depth = 1, q = '';
+        for (j++; j < text.length && depth > 0; j++) {
+          const ch = text[j];
+          if (ch === '\\') { j++; continue; }
+          if (q) { if (ch === q || ch === '\n') q = ''; continue; }
+          if (ch === '"' || ch === "'") { q = ch; continue; }
+          if (ch === '/' && text[j + 1] === '*') { const end = text.indexOf('*/', j + 2); j = end < 0 ? text.length : end + 1; continue; }
+          if (ch === '{') depth++; else if (ch === '}') depth--;
+        }
+        ranges.push([start, j]);
+        i = j - 1;
+      }
+    }
+    return ranges;
+  };
+  const urls = /url\(/i.test(out), fontFaces = urls && /@font-face/i.test(out) ? fontFaceRanges(out) : [];
   const unescape = value => value.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|([\s\S]))/g, (_, hex, char) => hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff) || 0xfffd) : char);
   if (urls) out = out.replace(/url\(\s*(?:"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|((?:[^)\s"'\\]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n])*))\s*\)/gi, (_, double, single, bare, at) => {
     const value = unescape(double ?? single ?? bare ?? '');

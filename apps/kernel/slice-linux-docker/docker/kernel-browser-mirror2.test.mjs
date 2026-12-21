@@ -5075,3 +5075,26 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('Row 1449: sanitizeMirrorCss classifies @font-face URLs as font across case, comments, and quoted/commented braces without leaking into images', () => {
+  const seen = [];
+  const resource = (value, _base, kind) => { seen.push([value, kind]); return `r${seen.length}`; };
+  const css = [
+    '@FONT-FACE { font-family: Upper; src: url(/upper.woff2); }',
+    '@font-face /* latin */ { font-family: Commented; src: url(/commented.woff2); }',
+    '@font-face { font-family: "Brace}Name"; /* } */ src: url(/braced.woff2); }',
+    '/* @font-face { */ .bg1 { background-image: url(/bg1.png); }',
+    '.c::after { content: "@font-face {"; background-image: url(/bg2.png); }',
+    '@font-face { src: url(/plain.woff2); } .bg3 { background-image: url(/bg3.png); }',
+  ].join('\n');
+  sanitizeMirrorCss(css, 'https://site.example/', resource);
+  assert.deepEqual(seen, [
+    ['/upper.woff2', 'font'],
+    ['/commented.woff2', 'font'],
+    ['/braced.woff2', 'font'],
+    ['/bg1.png', 'image'],
+    ['/bg2.png', 'image'],
+    ['/plain.woff2', 'font'],
+    ['/bg3.png', 'image'],
+  ]);
+});
