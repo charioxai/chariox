@@ -29,13 +29,17 @@ export function formatSessionRuntimeStatus(
   session: RuntimeSession,
   options: SessionRuntimeStatusFormatOptions = {},
 ): string {
-  session = { ...session, agents: session.agents.filter(agent => !agent.archived) }
+  const safeAgents = Array.isArray(session.agents) ? session.agents : []
+  session = { ...session, agents: safeAgents.filter(agent => !agent.archived) }
   const focusedAgent = session.agents.find((agent) => agent.id === session.focused_agent_id) ?? null
   const promptSummary = formatPromptSummary(session)
   const agentSummary = formatAgentSummary(session)
   const remoteSummary = formatRemoteSummary(session, options)
   const extensionSummary = formatRemoteExtensionSummary(session)
   const nextActions = formatSessionNextActions(session, options)
+  const attachments = Number.isFinite(session.connected_cli_count)
+    ? Math.max(0, Math.trunc(session.connected_cli_count))
+    : 0
   const lines = [
     "session runtime",
     `session: ${session.alias ? `${session.alias} (${session.id})` : session.id}`,
@@ -45,7 +49,7 @@ export function formatSessionRuntimeStatus(
     "authority: home owns sessions, prompts, and grants; workers execute leases and projected tools",
     `workspace: ${session.workspace_id}`,
     `worktree: ${session.worktree_id}`,
-    `attachments: ${session.connected_cli_count}`,
+    `attachments: ${attachments}`,
     `focused agent: ${focusedAgent ? formatAgentLabel(focusedAgent) : "-"}`,
     `prompts: ${promptSummary}`,
     `agents: ${agentSummary}`,
