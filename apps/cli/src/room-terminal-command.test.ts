@@ -106,3 +106,21 @@ test("549 terminal with no terminal listed opens no shell by itself while a mach
   assert.match(text, /could not be listed.*`terminal new`/s)
   assert.ok(!requests.some(request => request.operation === "open"), "no shell is opened on a guess")
 })
+
+test("parseRoomTerminalCommand and runRoomTerminalCommand reject blank selectors and normalize invalid terminal sizes", async () => {
+  assert.match(String(parseRoomTerminalCommand(["close", "   "])), /usage: terminal/)
+  assert.match(String(parseRoomTerminalCommand(["   "])), /usage: terminal/)
+  const kernel = new FakeTerminalKernel()
+  const io = new FakeTerminalIo()
+  io.columns = Number.NaN
+  io.rows = -5
+  await assert.rejects(
+    runRoomTerminalCommand({ send: kernel.send, target: { sessionId: "room" }, input: io, output: io }, { kind: "close", selector: "   " }),
+    /No terminal "   "/,
+  )
+  const done = runRoomTerminalCommand({ send: kernel.send, target: { sessionId: "room" }, input: io, output: io }, { kind: "attach" })
+  await until(() => io.text.includes("PROMPT$ "), "redrawn screen with fallback size")
+  assert.deepEqual(kernel.size, { cols: 80, rows: 24 })
+  io.type(Buffer.from([TERMINAL_DETACH_BYTE]))
+  await done
+})

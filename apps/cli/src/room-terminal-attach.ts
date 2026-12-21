@@ -104,16 +104,22 @@ export async function attachRoomTerminal(options: {
     : target
   const hosted = new HostedScreenFilter()
   let redrawNeeded = false
-  const size = () => ({ cols: output.columns || 80, rows: output.rows || 24 })
+  const positiveInt = (value: number | undefined, fallback: number): number => (
+    typeof value === "number" && Number.isFinite(value) && value >= 1
+      ? Math.floor(value)
+      : fallback
+  )
+  const size = () => ({ cols: positiveInt(output.columns, 80), rows: positiveInt(output.rows, 24) })
   const state: { end: TerminalAttachEnd | null } = { end: null }
   let resolveEnd: () => void = () => {}
   const ended = new Promise<void>(resolve => { resolveEnd = resolve })
   let ready = false
-  let wake: () => void = () => {}
+  const wakes = new Set<() => void>()
   const finish = (result: TerminalAttachEnd) => {
     state.end ??= result
     resolveEnd()
-    wake()
+    for (const wake of [...wakes]) wake()
+    wakes.clear()
   }
   const draw = (bytes: Uint8Array) => {
     const { out, left } = hosted.push(bytes)
@@ -150,8 +156,17 @@ export async function attachRoomTerminal(options: {
         }
         title("chariox terminal — reconnecting…")
         await new Promise<void>(resolve => {
-          wake = resolve
-          setTimeout(resolve, RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)])
+          let timer: ReturnType<typeof setTimeout> | null = null
+          const wakeup = () => {
+            if (timer !== null) {
+              clearTimeout(timer)
+              timer = null
+            }
+            wakes.delete(wakeup)
+            resolve()
+          }
+          wakes.add(wakeup)
+          timer = setTimeout(wakeup, RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)])
         })
       }
     }
@@ -178,7 +193,11 @@ export async function attachRoomTerminal(options: {
   const onData = (chunk: Buffer) => {
     if (state.end) return
     const text = chunk.toString("latin1")
-    const detachAt = Math.max(chunk.indexOf(TERMINAL_DETACH_BYTE), text.indexOf(TERMINAL_DETACH_KITTY))
+    const rawDetach = chunk.indexOf(TERMINAL_DETACH_BYTE)
+    const kittyDetach = text.indexOf(TERMINAL_DETACH_KITTY)
+    const detachAt = rawDetach >= 0 && kittyDetach >= 0
+      ? Math.min(rawDetach, kittyDetach)
+      : Math.max(rawDetach, kittyDetach)
     if (detachAt < 0) { if (ready) sendKeys(chunk); return }
     if (detachAt > 0 && ready) sendKeys(chunk.subarray(0, detachAt))
     finish({ reason: "detached" })
@@ -195,7 +214,10 @@ export async function attachRoomTerminal(options: {
     input.resume()
     options.signal?.addEventListener("abort", onAbort)
     output.write("\x1b[?1049h")
-    if (options.signal?.aborted) return { reason: "detached" }
+    if (options.signal?.aborted) {
+      finish({ reason: "detached" })
+      return { reason: "detached" }
+    }
     await untilDelivered(() => send(resizeRoomTerminalRequest(hostedTarget, terminalId, size())))
     let offset = await untilDelivered(resync)
     if (offset === undefined) return state.end ?? { reason: "detached" }
