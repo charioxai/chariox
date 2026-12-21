@@ -66,6 +66,23 @@ const MAX_BUILDKIT_MEMORY_WITH_SWAP_BYTES = 32 * 1024 ** 3
 const MIN_BUILDKIT_MEMORY_BYTES = 4 * 1024 ** 3
 const BUILD_CANCELLATION_GRACE_MS = 15_000
 const BUILD_HISTORY_READ_TIMEOUT_MS = 15_000
+// The Linux build records `chariox-kernel --source-commit` beside the kernel; the caller
+// (possibly macOS or ARM) compares that record and never executes the Linux binary.
+const KERNEL_SOURCE_COMMIT_RECORD = "chariox-kernel.source-commit"
+const EXPORTED_FILES = [...ARTIFACTS, KERNEL_SOURCE_COMMIT_RECORD].sort()
+
+async function verifyExportedKernelSourceCommit(recordPath, expectedCommit) {
+  const metadata = await lstat(recordPath)
+  if (metadata.isSymbolicLink() || !metadata.isFile() || metadata.size > 64) {
+    throw new Error(`build did not export a regular ${KERNEL_SOURCE_COMMIT_RECORD}`)
+  }
+  const recordedCommit = (await readFile(recordPath, "utf8")).trim()
+  if (recordedCommit !== expectedCommit) {
+    throw new Error(
+      `exported chariox-kernel --source-commit (${recordedCommit || "empty"}) does not match expected source commit (${expectedCommit})`,
+    )
+  }
+}
 
 function usage() {
   return "usage: build-managed-kernel-release --source-repository <git-worktree> --source-commit <40-hex-commit> --builder-signing-key <ed25519-key> --builtin-apps-dir <directory> --builder <name> --output <new-directory> [--preflight-timeout-seconds <1-60>] [--build-timeout-seconds <1-14400>] [--cargo-jobs <1|2>]"
@@ -810,6 +827,7 @@ export async function runManagedKernelReleaseBuild(options, {
         "--metadata-file", metadataPath,
         "--build-context", `cli-source=${source}`,
         "--build-arg", `CHARIOX_CARGO_BUILD_JOBS=${cargoJobs}`,
+        "--build-arg", `CHARIOX_SOURCE_COMMIT=${commit}`,
         "--file", join(source, BUILDER_DOCKERFILE),
         "--output", `type=local,dest=${exported}`,
         source,
@@ -870,9 +888,10 @@ export async function runManagedKernelReleaseBuild(options, {
       throw new Error("managed release artifact export is not a directory")
     }
     const exportedNames = (await readdir(exported)).sort()
-    if (exportedNames.length !== ARTIFACTS.length || exportedNames.some((name, index) => name !== ARTIFACTS[index])) {
+    if (exportedNames.length !== EXPORTED_FILES.length || exportedNames.some((name, index) => name !== EXPORTED_FILES[index])) {
       throw new Error("managed release artifact export contains an unexpected file set")
     }
+    await verifyExportedKernelSourceCommit(join(exported, KERNEL_SOURCE_COMMIT_RECORD), commit)
     for (const name of ARTIFACTS) {
       const exportedBinary = join(exported, name)
       const metadata = await lstat(exportedBinary)
