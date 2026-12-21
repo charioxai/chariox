@@ -69,3 +69,30 @@ test('MIRROR-P2-FONTS-SUBSET: the observer reports the characters a document can
     assert.equal(has('\u2603'), false, 'a script is not text');
   } finally { await browser.close(); }
 });
+
+test('row 1449: textCodePoints includes Shadow DOM and same-origin iframe pseudo-elements/text and omits password values', async () => {
+  const browser = await launch();
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<!doctype html><html><body>
+      <div id="host"></div>
+      <iframe id="child" srcdoc="<!doctype html><style>i::after{content:'\\e902'}</style><p>&#x03a9;</p><i></i><input value='&#x03b2;'>"></iframe>
+      <input type="password" value="\u2605" placeholder="\u2606">
+      <script>
+        const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+        sr.innerHTML = '<style>span::before{content:"\\\\e901"}</style><span>\u0394</span>';
+      </script>
+    </body></html>`);
+    await page.waitForFunction(() => Boolean(document.getElementById('child')?.contentDocument?.querySelector('i')));
+    await page.evaluate(mirror2ObserverExpression());
+    const codes = await page.evaluate(() => globalThis.__charioxMirror2.get('font-subset-test').textCodePoints());
+    const has = char => codes.includes(char.codePointAt(0));
+    assert.equal(has('\u0394'), true, 'Shadow DOM text must be included');
+    assert.equal(has('\ue901'), true, 'Shadow DOM ::before icon glyph must be included');
+    assert.equal(has('\u03a9'), true, 'same-origin iframe text must be included');
+    assert.equal(has('\ue902'), true, 'same-origin iframe ::after icon glyph must be included');
+    assert.equal(has('\u03b2'), true, 'same-origin iframe input value must be included');
+    assert.equal(has('\u2606'), true, 'password placeholder must still be included');
+    assert.equal(has('\u2605'), false, 'password input value must NOT leak into textCodePoints');
+  } finally { await browser.close(); }
+});
