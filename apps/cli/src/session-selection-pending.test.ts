@@ -5,7 +5,7 @@ import { createCommandActionHandlers } from "./command-actions.js"
 import { makeCommandDeps, makeSession } from "./command-actions-test-support.js"
 import { createSessionLifecycleController } from "./session-lifecycle.js"
 import { createBaseDeps } from "./session-lifecycle.test-support.js"
-import { createWaitingRoomPromptBootstrapController } from "./waiting-room-prompt-bootstrap-controller.js"
+import { createRoomListPromptBootstrapController } from "./room-list-prompt-bootstrap-controller.js"
 
 type Attachment = { id: string; session_id: string }
 
@@ -34,10 +34,10 @@ function selectionHarness(overrides: Record<string, unknown> = {}, handlerOverri
     resolveSession: async () => sessionB,
     ...handlerOverrides,
   }))
-  const bootstrap = createWaitingRoomPromptBootstrapController({
+  const bootstrap = createRoomListPromptBootstrapController({
     isAttached: () => attachment !== null,
     isSessionSelecting: lifecycle.isSessionSelecting,
-    startSessionFromWaitingRoomDefaults: async () => { starts.push("created") },
+    startSessionFromRoomListDefaults: async () => { starts.push("created") },
     flashFooter: message => { flashes.push(message) },
   })
   const attach = (ref: string) =>

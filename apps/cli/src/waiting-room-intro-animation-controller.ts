@@ -1,4 +1,4 @@
-import { nextWaitingRoomIntroStep } from "./background-effects.js"
+import { nextRoomListIntroStep } from "./background-effects.js"
 import type { WaitingRoomState } from "./waiting-room-types.js"
 
 export type WaitingRoomIntroAnimationControllerDeps<TimerHandle> = {
@@ -24,7 +24,7 @@ export function createWaitingRoomIntroAnimationController<TimerHandle>(
 
   const tick = () => {
     const state = deps.getWaitingRoomState()
-    const nextIntroStep = nextWaitingRoomIntroStep(deps.isAttached(), state.introStep)
+    const nextIntroStep = nextRoomListIntroStep(deps.isAttached(), state.introStep)
     if (nextIntroStep === null) {
       return
     }

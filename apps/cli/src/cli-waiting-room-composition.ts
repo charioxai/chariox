@@ -1,8 +1,8 @@
 import { acquireMachineAllocation, getMachineAllocation, machineAllocationCapability, type MachineAllocationCapability } from "./machine-allocation-api.js"
-import { WaitingRoomMachineAllocationController } from "./waiting-room-machine-allocation-controller.js"
+import { RoomListMachineAllocationController } from "./room-list-machine-allocation-controller.js"
 import { waitingRoomAllocationRemoteState } from "./waiting-room-machine-allocation.js"
 import type { LocalIpcClient } from "./ipc.js"
-import { normalizeProviderAccountProfileId } from "./waiting-room-provider-accounts.js"
+import { normalizeProviderAccountProfileId } from "./room-list-provider-accounts.js"
 import type { WaitingRoomState } from "./waiting-room-types.js"
 import { createWaitingRoomWorkspaceController, createWaitingRoomWorkspacePlacementController, waitingRoomWorkspaceSelection } from "./waiting-room-workspace-controller.js"
 import type { CloudClient } from "./cloud-client.js"
@@ -21,7 +21,7 @@ import {
 } from "./preferences.js"
 import { listRoomListSessionsPage } from "./room-list-sessions-page.js"
 import { loadLocalKernelPresences } from "./local-kernel-presence.js"
-import { createWaitingRoomKernelConnectionController } from "./waiting-room-kernel-client.js"
+import { createRoomListKernelConnectionController } from "./room-list-kernel-client.js"
 import {
   getProviderAuthStatus,
   getProviderCatalog,
@@ -53,9 +53,9 @@ import { getKernelInventory } from "./kernel-inventory-api.js"
 import type { KernelInventory } from "./kernel-inventory-api.js"
 import { createWaitingRoomInventoryRefreshController } from "./waiting-room-inventory-refresh-controller.js"
 import {
-  createWaitingRoomInventoryCache,
-  waitingRoomInventoryCacheScopeKey,
-} from "./waiting-room-inventory-cache.js"
+  createRoomListInventoryCache,
+  roomListInventoryCacheScopeKey,
+} from "./room-list-inventory-cache.js"
 import { createWaitingRoomLifecycleActionController } from "./waiting-room-lifecycle-action-controller.js"
 import { createWaitingRoomLifecycleConfirmationController } from "./waiting-room-lifecycle-confirmation-controller.js"
 import { createWaitingRoomReconcileController } from "./waiting-room-reconcile-controller.js"
@@ -68,7 +68,7 @@ import {
 import {
   clearStagedWaitingRoomWorktreeSelection,
 } from "./waiting-room-worktrees.js"
-import { existingProjectSelectionId } from "./waiting-room-projects.js"
+import { existingProjectSelectionId } from "./room-list-projects.js"
 import {
   type MutableLocalIpcClientPivot,
 } from "./mutable-local-ipc-client.js"
@@ -158,9 +158,9 @@ export type CliWaitingRoomCompositionDeps = {
 
 export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionDeps) {
   const waitingRoomInventoryCacheScope = () => (
-    waitingRoomInventoryCacheScopeKey(relayCloudProfile(deps.preferencesState()))
+    roomListInventoryCacheScopeKey(relayCloudProfile(deps.preferencesState()))
   )
-  const waitingRoomInventoryCache = createWaitingRoomInventoryCache(
+  const waitingRoomInventoryCache = createRoomListInventoryCache(
     undefined,
     undefined,
     undefined,
@@ -180,7 +180,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     ...waitingRoomAllocationRemoteState(allocationCapability),
   })
   let workspacePlacementController: ReturnType<typeof createWaitingRoomWorkspacePlacementController> | undefined
-  const kernelConnectionController = createWaitingRoomKernelConnectionController({
+  const kernelConnectionController = createRoomListKernelConnectionController({
     cloudClient: deps.cloudClient, kernelConnected: deps.kernelConnected,
     getInventory: client => getInventoryForClient(client),
     client: deps.client,
@@ -462,7 +462,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     failure: (error) => deps.flashFooter(deps.formatError(error), "error"),
   })
 
-  const allocationController = new WaitingRoomMachineAllocationController({
+  const allocationController = new RoomListMachineAllocationController({
     acquire: (revision, requestId) => acquireMachineAllocation(deps.client, revision, requestId),
     get: allocationRef => getMachineAllocation(deps.client, allocationRef),
     requestId: randomUUID, now: Date.now, delay: ms => new Promise(resolve => setTimeout(resolve, ms)),
@@ -624,7 +624,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     formatError: deps.formatError,
   })
   const activateWaitingRoom = waitingRoomActivationController.activate
-  const startSessionFromWaitingRoomDefaults = waitingRoomActivationController.startSessionFromWaitingRoomDefaults
+  const startSessionFromRoomListDefaults = waitingRoomActivationController.startSessionFromRoomListDefaults
   const waitingRoomLifecycleConfirmationController = createWaitingRoomLifecycleConfirmationController()
   const waitingRoomLifecycleActionController = createWaitingRoomLifecycleActionController({
     isKernelConnected: deps.kernelConnected,
@@ -787,7 +787,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
       await waitingRoomWorkspaceController.editWorkspace(path)
       reconcileProjection(deps.startState())
     },
-    startSessionFromWaitingRoomDefaults,
+    startSessionFromRoomListDefaults,
     waitingRoomTargets,
   }
 }

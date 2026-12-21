@@ -1,6 +1,6 @@
 // MP-08/MP-10/MP-11: absence from the home picker is not account unavailability.
 import type { ProviderAccountProfile } from "./cli-types.js"
-import { providerAccountDisplayLabel, providerAccountFamily, selectedProviderAccount } from "./waiting-room-provider-accounts.js"
+import { providerAccountDisplayLabel, providerAccountFamily, selectedProviderAccount } from "./room-list-provider-accounts.js"
 
 export function createProviderAccountLabelController(deps: {
   profiles(): readonly ProviderAccountProfile[] | undefined

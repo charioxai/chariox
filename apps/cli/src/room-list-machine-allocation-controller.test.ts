@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { MachineAllocation, MachineAllocationCapability } from "./machine-allocation-api.js"
-import { WaitingRoomMachineAllocationController } from "./waiting-room-machine-allocation-controller.js"
+import { RoomListMachineAllocationController } from "./room-list-machine-allocation-controller.js"
 
 const capability: MachineAllocationCapability = {
   revision: "offer-7", actions: ["acquire"], job_offers: [], job_default_class_id: null, offer: {
@@ -15,7 +15,7 @@ const attempt = { assertActive() {}, allocated(_machine: MachineAllocation) {}, 
 
 test("machine acquisition sends only the offered revision and request identity, then waits for admitted access", async () => {
   const acquisitions: unknown[] = [], gets: string[] = []
-  const controller = new WaitingRoomMachineAllocationController({
+  const controller = new RoomListMachineAllocationController({
     acquire: async (...input) => { acquisitions.push(input); return preparing },
     get: async ref => { gets.push(ref); return ready }, requestId: () => "request-1", now: () => 0, delay: async () => {},
   })
@@ -27,7 +27,7 @@ test("machine acquisition sends only the offered revision and request identity, 
 test("a lost acquire response retries the same revision and request identity", async () => {
   const requests: unknown[] = []
   let first = true
-  const controller = new WaitingRoomMachineAllocationController({
+  const controller = new RoomListMachineAllocationController({
     acquire: async (...input) => { requests.push(input); if (first) { first = false; throw new Error("connection lost") } return ready },
     get: async () => ready, requestId: () => "request-1", now: () => 0, delay: async () => {},
   })
@@ -38,7 +38,7 @@ test("a lost acquire response retries the same revision and request identity", a
 
 test("cancelling after acquisition preserves that allocation for the retry", async () => {
   let acquisitions = 0
-  const controller = new WaitingRoomMachineAllocationController({
+  const controller = new RoomListMachineAllocationController({
     acquire: async () => { acquisitions++; return preparing }, get: async () => ready,
     requestId: () => "request-1", now: () => 0, delay: async () => {},
   })
@@ -50,7 +50,7 @@ test("cancelling after acquisition preserves that allocation for the retry", asy
 
 test("a ready allocation remains owned until the connection is committed", async () => {
   let acquisitions = 0, reads = 0
-  const controller = new WaitingRoomMachineAllocationController({
+  const controller = new RoomListMachineAllocationController({
     acquire: async () => { acquisitions++; return ready }, get: async () => { reads++; return ready },
     requestId: () => `request-${acquisitions + 1}`, now: () => 0, delay: async () => {},
   })

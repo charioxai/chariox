@@ -5,7 +5,7 @@ import { onMount } from "solid-js"
 import { createAttachedSessionPrimeController } from "./attached-session-prime-controller.js"
 import { createDeferredBootstrapController } from "./deferred-bootstrap-controller.js"
 import { clampScrollTop } from "./history-viewport.js"
-import { followWaitingRoomFocus } from "./waiting-room-scroll.js"
+import { followRoomListFocus } from "./room-list-scroll.js"
 import { createPrimaryTranscriptEntryController } from "./primary-transcript-entry-controller.js"
 import { createPrimaryTranscriptRenderController } from "./primary-transcript-render-controller.js"
 import { getSessionHistoryOutline } from "./session-history-api.js"
@@ -137,7 +137,7 @@ export type CliPrimaryTranscriptCompositionDeps = {
 export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscriptCompositionDeps) {
   // Every rebuild of the waiting room keeps its highlighted row on screen once the new layout is drawn.
   const followedWaitingRoom = <TView>(view: TView): TView => {
-    followWaitingRoomFocus(deps.renderer, deps.transcriptScrollboxRefController.current)
+    followRoomListFocus(deps.renderer, deps.transcriptScrollboxRefController.current)
     return view
   }
   const waitingRoomRemoteTargets = () => {

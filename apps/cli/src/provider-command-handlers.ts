@@ -13,7 +13,7 @@ import {
   providerAccountDisplayLabel,
   resolveProviderAccountSelection,
   selectedProviderAccount,
-} from "./waiting-room-provider-accounts.js"
+} from "./room-list-provider-accounts.js"
 
 type FooterTone = "info" | "error"
 

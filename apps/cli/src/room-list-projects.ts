@@ -4,8 +4,7 @@ import type {
   RoomListProjectSummary,
 } from "@chariox/kernel-client"
 
-export type WaitingRoomProjectSummary = RoomListProjectSummary
-export type { SessionProjectSelection }
+export type { RoomListProjectSummary, SessionProjectSelection }
 
 export const DEFAULT_PROJECT_SELECTION_ID = "default"
 export const NEW_PROJECT_SELECTION_ID = "new"
@@ -28,10 +27,10 @@ export function projectSelectionFromId(selectionId: string, name?: string): Sess
   return { kind: "default" }
 }
 
-export function waitingRoomProjectOptions(
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
+export function roomListProjectOptions(
+  projects: readonly RoomListProjectSummary[] | undefined,
   workspaceId?: string | null,
-): Array<{ id: string; label: string; project?: WaitingRoomProjectSummary }> {
+): Array<{ id: string; label: string; project?: RoomListProjectSummary }> {
   const existing = (projects ?? [])
     .filter((project) => project.status === "active")
     .sort(compareActiveProjects)
@@ -46,34 +45,34 @@ export function waitingRoomProjectOptions(
   ]
 }
 
-export function normalizeWaitingRoomProjectSelectionId(
+export function normalizeRoomListProjectSelectionId(
   selectionId: string | null | undefined,
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
+  projects: readonly RoomListProjectSummary[] | undefined,
   workspaceId?: string | null,
 ): string {
-  const options = waitingRoomProjectOptions(projects, workspaceId)
+  const options = roomListProjectOptions(projects, workspaceId)
   return options.some((option) => option.id === selectionId)
     ? selectionId!
     : DEFAULT_PROJECT_SELECTION_ID
 }
 
-export function cycleWaitingRoomProjectSelectionId(
+export function cycleRoomListProjectSelectionId(
   selectionId: string,
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
+  projects: readonly RoomListProjectSummary[] | undefined,
   delta: number,
   workspaceId?: string | null,
 ): string {
-  const options = waitingRoomProjectOptions(projects, workspaceId)
+  const options = roomListProjectOptions(projects, workspaceId)
   const index = Math.max(0, options.findIndex((option) => option.id === selectionId))
   return options[modulo(index + delta, options.length)]?.id ?? DEFAULT_PROJECT_SELECTION_ID
 }
 
-export function describeWaitingRoomProjectSelection(
+export function describeRoomListProjectSelection(
   selectionId: string,
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
+  projects: readonly RoomListProjectSummary[] | undefined,
   workspaceId?: string | null,
 ): string {
-  return waitingRoomProjectOptions(projects, workspaceId)
+  return roomListProjectOptions(projects, workspaceId)
     .find((option) => option.id === selectionId)?.label ?? "Auto"
 }
 
@@ -84,17 +83,17 @@ export function sessionsForProject(
   return sessions.filter((session) => session.project_id === projectId)
 }
 
-export function activeWaitingRoomProjects(
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
-): WaitingRoomProjectSummary[] {
+export function activeRoomListProjects(
+  projects: readonly RoomListProjectSummary[] | undefined,
+): RoomListProjectSummary[] {
   return (projects ?? [])
     .filter((project) => project.status === "active")
     .sort(compareActiveProjects)
 }
 
-export function archivedWaitingRoomProjects(
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
-): WaitingRoomProjectSummary[] {
+export function archivedRoomListProjects(
+  projects: readonly RoomListProjectSummary[] | undefined,
+): RoomListProjectSummary[] {
   return (projects ?? [])
     .filter((project) => project.status === "archived")
     .sort((left, right) => (right.archived_at_ms ?? right.updated_at_ms) - (left.archived_at_ms ?? left.updated_at_ms))
@@ -105,7 +104,7 @@ function modulo(value: number, size: number): number {
   return ((value % size) + size) % size
 }
 
-function compareActiveProjects(left: WaitingRoomProjectSummary, right: WaitingRoomProjectSummary): number {
+function compareActiveProjects(left: RoomListProjectSummary, right: RoomListProjectSummary): number {
   return Number(right.pinned === true) - Number(left.pinned === true)
     || (left.pinned && right.pinned
       ? (left.pinned_at_ms ?? Number.MAX_SAFE_INTEGER) - (right.pinned_at_ms ?? Number.MAX_SAFE_INTEGER)

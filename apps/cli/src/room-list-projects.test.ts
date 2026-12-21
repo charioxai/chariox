@@ -2,13 +2,13 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import {
-  cycleWaitingRoomProjectSelectionId,
-  describeWaitingRoomProjectSelection,
+  cycleRoomListProjectSelectionId,
+  describeRoomListProjectSelection,
   existingProjectSelectionId,
   projectSelectionFromId,
-  waitingRoomProjectOptions,
-  type WaitingRoomProjectSummary,
-} from "./waiting-room-projects.js"
+  roomListProjectOptions,
+  type RoomListProjectSummary,
+} from "./room-list-projects.js"
 
 test("MP-08 OWNER-19 selector offers Auto, all kernel projects, then New", () => {
   const projects = [
@@ -20,7 +20,7 @@ test("MP-08 OWNER-19 selector offers Auto, all kernel projects, then New", () =>
   ]
 
   assert.deepEqual(
-    waitingRoomProjectOptions(projects, "/repo").map(({ id, label }) => ({ id, label })),
+    roomListProjectOptions(projects, "/repo").map(({ id, label }) => ({ id, label })),
     [
       { id: "default", label: "Auto (chariox)" },
       { id: "existing:other", label: "Other" },
@@ -39,7 +39,7 @@ test("project selector offers a named Project from a supporting Workspace", () =
   }
 
   assert.deepEqual(
-    waitingRoomProjectOptions([multiRepo], "/chariox-cloud").map(({ id, label }) => ({ id, label })),
+    roomListProjectOptions([multiRepo], "/chariox-cloud").map(({ id, label }) => ({ id, label })),
     [
       { id: "default", label: "Auto (new project)" },
       { id: "existing:multi", label: "Chariox" },
@@ -52,10 +52,10 @@ test("project selector cycles and serializes all launch policies", () => {
   const projects = [project("named", "Frontend", "named", "/repo", 100)]
   const existing = existingProjectSelectionId("named")
 
-  assert.equal(cycleWaitingRoomProjectSelectionId("default", projects, 1, "/repo"), existing)
-  assert.equal(cycleWaitingRoomProjectSelectionId(existing, projects, 1, "/repo"), "new")
-  assert.equal(cycleWaitingRoomProjectSelectionId("new", projects, 1, "/repo"), "default")
-  assert.equal(describeWaitingRoomProjectSelection(existing, projects, "/repo"), "Frontend")
+  assert.equal(cycleRoomListProjectSelectionId("default", projects, 1, "/repo"), existing)
+  assert.equal(cycleRoomListProjectSelectionId(existing, projects, 1, "/repo"), "new")
+  assert.equal(cycleRoomListProjectSelectionId("new", projects, 1, "/repo"), "default")
+  assert.equal(describeRoomListProjectSelection(existing, projects, "/repo"), "Frontend")
   assert.deepEqual(projectSelectionFromId("default"), { kind: "default" })
   assert.deepEqual(projectSelectionFromId(existing), { kind: "existing", project_id: "named" })
   assert.deepEqual(projectSelectionFromId("new"), { kind: "new" })
@@ -68,7 +68,7 @@ function project(
   kind: "default" | "named",
   workspaceId: string,
   activityAt: number,
-): WaitingRoomProjectSummary {
+): RoomListProjectSummary {
   return {
     id,
     owner_user_id: "owner",

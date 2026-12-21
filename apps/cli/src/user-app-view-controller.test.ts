@@ -28,7 +28,7 @@ function harness() {
 }
 function key(name:string, sequence?:string, extra:any={}) { return {name,sequence,...extra,preventDefault(){},stopPropagation(){}} }
 
-test("waiting-room App opens client-native view without session and closes on dispose", async () => {
+test("room-list App opens client-native view without session and closes on dispose", async () => {
   const h = harness()
   try { assert.equal(await h.controller.handle(["open","fixture"]),true)
     assert.deepEqual(h.requests[0],{OpenUserAppView:{installation_id:"fixture"}})

@@ -25,7 +25,7 @@ import {
 } from "./prompt-attachment-transfer.js"
 import { submitPromptWithRecovery } from "./prompt-runtime-api.js"
 import type { WaitingRoomState } from "./waiting-room-types.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 import { waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
 
 export type CliAutomationActionDeps = {
@@ -65,7 +65,7 @@ export type CliAutomationActionDeps = {
   startState: () => WaitingRoomState
   setWaitingRoomState: (state: WaitingRoomState) => void
   externalProviderSessionsState: () => ExternalProviderSessionRecord[]
-  waitingRoomProjects?: () => WaitingRoomProjectSummary[]
+  waitingRoomProjects?: () => RoomListProjectSummary[]
   applyWaitingRoomSessionLifecycleAction?: (action: "archive" | "delete", state?: WaitingRoomState) => Promise<void>
   restoreWaitingRoomProject?: (projectId: string) => Promise<void>
   renameWaitingRoomProject?: (projectId: string, name: string) => Promise<void>

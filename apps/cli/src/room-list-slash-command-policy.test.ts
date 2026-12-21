@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { handleWaitingRoomSlashCommand } from "./waiting-room-slash-command-policy.js"
+import { handleRoomListSlashCommand } from "./room-list-slash-command-policy.js"
 
-test("waiting-room slash policy blocks session-scoped commands without bootstrapping", async () => {
+test("room-list slash policy blocks session-scoped commands without bootstrapping", async () => {
   const harness = createHarness()
 
   assert.equal(await harness.handle("/agent focus 1"), true)
@@ -13,7 +13,7 @@ test("waiting-room slash policy blocks session-scoped commands without bootstrap
   assert.equal(harness.clearedCommandCenters, 1)
 })
 
-test("waiting-room slash policy lets detached-safe commands use normal slash handlers", async () => {
+test("room-list slash policy lets detached-safe commands use normal slash handlers", async () => {
   const harness = createHarness()
 
   assert.equal(await harness.handle("/provider codex"), false)
@@ -28,14 +28,14 @@ test("waiting-room slash policy lets detached-safe commands use normal slash han
   assert.equal(harness.clearedPrompts, 0)
 })
 
-test("waiting-room slash policy handles waiting room and unknown commands", async () => {
+test("room-list slash policy handles room list and unknown commands", async () => {
   const harness = createHarness()
 
   assert.equal(await harness.handle("/waiting"), true)
   assert.equal(await harness.handle("/not-real"), true)
 
   assert.deepEqual(harness.flashes, [
-    { message: "already in waiting room", tone: "info" },
+    { message: "already in room list", tone: "info" },
     { message: "/not-real is not wired in the TUI yet", tone: "error" },
   ])
   assert.equal(harness.clearedPrompts, 1)
@@ -54,7 +54,7 @@ function createHarness() {
       return clearedCommandCenters
     },
     handle(rawPrompt: string) {
-      return handleWaitingRoomSlashCommand(rawPrompt, {
+      return handleRoomListSlashCommand(rawPrompt, {
         clearCommandCenter: () => {
           clearedCommandCenters += 1
         },

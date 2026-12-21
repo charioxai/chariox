@@ -49,7 +49,7 @@ import type {
 } from "./cli-types.js"
 import { normalizeRuntimeSessionWithAgentActivity } from "./cli-types.js"
 import { createWaitingRoomIntroAnimationController } from "./waiting-room-intro-animation-controller.js"
-import { createWaitingRoomRefreshIntervalController } from "./waiting-room-refresh-interval-controller.js"
+import { createRoomListRefreshIntervalController } from "./room-list-refresh-interval-controller.js"
 import { createWorkingAnimationController } from "./working-animation-controller.js"
 import { workflowsWithDesignOp } from "./workflow-design-op-state.js"
 import {
@@ -793,11 +793,11 @@ export function createCliBackgroundRuntimeComposition(deps: CliBackgroundRuntime
     waitingRoomIntroAnimationController.stop()
   })
 
-  const waitingRoomRefreshIntervalController = createWaitingRoomRefreshIntervalController({
+  const waitingRoomRefreshIntervalController = createRoomListRefreshIntervalController({
     intervalMs: 2_500,
     scheduleInterval: deps.scheduleInterval,
     clearInterval: deps.clearInterval,
-    refreshWaitingRoomData: deps.handleWaitingRoomRefresh,
+    refreshRoomListData: deps.handleWaitingRoomRefresh,
   })
   waitingRoomRefreshIntervalController.start()
 

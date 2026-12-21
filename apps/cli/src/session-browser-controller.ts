@@ -1,6 +1,6 @@
 import type { BackendProviderId, ProviderCatalog } from "./provider-catalog.js"
 import type { SessionListEntry } from "./sessions.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 import {
   clampSessionBrowserIndex,
   nextSessionBrowserIndex,
@@ -21,7 +21,7 @@ export type SessionBrowserControllerDeps = {
   isOpen: () => boolean
   visibleSessions: () => SessionListEntry[]
   availableSessions: () => SessionListEntry[]
-  selectedProject?: () => WaitingRoomProjectSummary | null
+  selectedProject?: () => RoomListProjectSummary | null
   normalizeSelectedIndex: () => number
   setSelectedIndex: (updater: (index: number) => number) => void
   startState: () => WaitingRoomState

@@ -1,4 +1,4 @@
-import { waitingRoomFocusedRowId, waitingRoomRowKeys } from "./waiting-room-scroll.js"
+import { roomListFocusedRowId, roomListRowKeys } from "./room-list-scroll.js"
 import {
   BoxRenderable,
   TextareaRenderable,
@@ -290,13 +290,13 @@ export function buildNoSessionRenderable(
   })
   for (const entry of renderedRows) {
     const line = new TextRenderable(renderer, {
-      ...(entry.row.focused ? { id: waitingRoomFocusedRowId } : {}),
+      ...(entry.row.focused ? { id: roomListFocusedRowId } : {}),
       content: entry.content,
       fg: entry.row.focused ? theme.primary : entry.row.selectable ? theme.text : theme.textMuted,
       attributes: entry.row.focused ? TextAttributes.BOLD : TextAttributes.NONE,
       wrapMode: "none",
     })
-    if (entry.row.focused) waitingRoomRowKeys.set(line, entry.row.id)
+    if (entry.row.focused) roomListRowKeys.set(line, entry.row.id)
     menu.add(line)
   }
   content.add(menu)

@@ -28,10 +28,10 @@ import {
   stageWaitingRoomWorktreeSelection,
   waitingRoomWorktreeDisabledHint,
 } from "./waiting-room-worktrees.js"
-import type { SessionProjectSelection, WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { SessionProjectSelection, RoomListProjectSummary } from "./room-list-projects.js"
 import { waitingRoomConfiguresNewManagedMachine } from "./waiting-room-machine-allocation.js"
 import { waitingRoomProjectDevelopmentSetup } from "./waiting-room-context-selection.js"
-import { providerAccountSignInCommand, selectedProviderAccount, selectedProviderAccountStartBlockReason } from "./waiting-room-provider-accounts.js"
+import { providerAccountSignInCommand, selectedProviderAccount, selectedProviderAccountStartBlockReason } from "./room-list-provider-accounts.js"
 
 export type WaitingRoomLaunchConfig = {
   provider: BackendProviderId
@@ -103,7 +103,7 @@ export type WaitingRoomKeyNavigationDecision =
 export type WaitingRoomSessionLifecycleDecision =
   | { action: WaitingRoomSessionLifecycleAction; session: SessionListEntry }
   | { action: "archive-all"; sessions: SessionListEntry[] }
-  | { action: "archive-project"; project: WaitingRoomProjectSummary }
+  | { action: "archive-project"; project: RoomListProjectSummary }
   | { action: "error"; message: string }
 
 export type WaitingRoomDeleteDecision =
@@ -112,7 +112,7 @@ export type WaitingRoomDeleteDecision =
   | { action: "delete-machine"; machineId: string; label: string }
   | { action: "delete-kernel"; kernelId: string; label: string }
   | { action: "delete-slice"; sliceId: string; label: string }
-  | { action: "delete-project"; project: WaitingRoomProjectSummary }
+  | { action: "delete-project"; project: RoomListProjectSummary }
   | { action: "error"; message: string }
 
 export type WaitingRoomModelSelectionDecision =

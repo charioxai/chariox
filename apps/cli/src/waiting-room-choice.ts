@@ -24,9 +24,9 @@ import {
 } from "./waiting-room-slices.js"
 import { waitingRoomTerminals } from "./waiting-room-terminal-rows.js"
 import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
-import { normalizeWaitingRoomProjectSelectionId, projectSelectionFromId } from "./waiting-room-projects.js"
+import { normalizeRoomListProjectSelectionId, projectSelectionFromId } from "./room-list-projects.js"
 import { waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
-import { selectedProviderAccount } from "./waiting-room-provider-accounts.js"
+import { selectedProviderAccount } from "./room-list-provider-accounts.js"
 
 export function waitingRoomModel(state: WaitingRoomState, catalog: ProviderCatalog) {
   return catalogModelOptions(catalog, state.providerId).find((option) => option.id === state.modelId) ?? null
@@ -86,7 +86,7 @@ export function waitingRoomChoice(
     ),
     model,
     effort: state.effort,
-    projectSelection: projectSelectionFromId(normalizeWaitingRoomProjectSelectionId(
+    projectSelection: projectSelectionFromId(normalizeRoomListProjectSelectionId(
       state.projectSelectionId,
       remote.projects,
       remote.workspaceId,

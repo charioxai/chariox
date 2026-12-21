@@ -1,6 +1,6 @@
 import type { ContextDevelopmentSetup } from "@chariox/kernel-client/context-transfer-types"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
-import { projectSelectionFromId } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
+import { projectSelectionFromId } from "./room-list-projects.js"
 import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
 
 export function normalizeWaitingRoomManagedDraft(state: WaitingRoomState, remote: WaitingRoomRemoteState): WaitingRoomState {
@@ -98,7 +98,7 @@ export function waitingRoomProjectRepositoryOptions(
 function selectedManagedProject(
   state: Pick<WaitingRoomState, "projectSelectionId">,
   remote: WaitingRoomRemoteState,
-): WaitingRoomProjectSummary | null {
+): RoomListProjectSummary | null {
   const selection = projectSelectionFromId(state.projectSelectionId ?? "default")
   if (selection.kind === "existing") {
     return remote.projects?.find((project) => project.id === selection.project_id) ?? null

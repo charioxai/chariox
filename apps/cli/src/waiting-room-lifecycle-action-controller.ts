@@ -12,7 +12,7 @@ import {
   deriveWaitingRoomSessionLifecycleDecision,
   type WaitingRoomSessionLifecycleAction,
 } from "./waiting-room-controller.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 
 type SessionLifecycleResult = {
   id: string
@@ -32,7 +32,7 @@ export type WaitingRoomLifecycleActionControllerDeps = {
   getAvailableSessions: () => SessionListEntry[]
   setAvailableSessions: (sessions: SessionListEntry[]) => void
   getProviderCatalog: () => ProviderCatalog
-  getProjects?: () => WaitingRoomProjectSummary[]
+  getProjects?: () => RoomListProjectSummary[]
   archiveProject?: (projectId: string) => Promise<ProjectLifecycleResult>
   deleteProject?: (projectId: string) => Promise<ProjectLifecycleResult>
   restoreProject?: (projectId: string) => Promise<{ id: string; name: string }>

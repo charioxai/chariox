@@ -1,9 +1,9 @@
-export type WaitingRoomHiddenKernelControllerOptions = {
+export type RoomListHiddenKernelControllerOptions = {
   initialHiddenKernelIds: readonly string[]
   persistHiddenKernelIds: (kernelIds: string[]) => void
 }
 
-export function createWaitingRoomHiddenKernelController(options: WaitingRoomHiddenKernelControllerOptions) {
+export function createRoomListHiddenKernelController(options: RoomListHiddenKernelControllerOptions) {
   const hiddenKernelIds = new Set(options.initialHiddenKernelIds)
 
   const sortedHiddenKernelIds = () => [...hiddenKernelIds].sort()

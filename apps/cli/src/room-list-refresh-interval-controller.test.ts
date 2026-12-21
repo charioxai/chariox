@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { createWaitingRoomRefreshIntervalController } from "./waiting-room-refresh-interval-controller.js"
+import { createRoomListRefreshIntervalController } from "./room-list-refresh-interval-controller.js"
 
-test("waiting room refresh interval starts and stops one interval", () => {
+test("room list refresh interval starts and stops one interval", () => {
   const harness = createHarness()
 
   harness.controller.start()
@@ -16,7 +16,7 @@ test("waiting room refresh interval starts and stops one interval", () => {
 
 function createHarness() {
   const calls: string[] = []
-  const controller = createWaitingRoomRefreshIntervalController<string>({
+  const controller = createRoomListRefreshIntervalController<string>({
     intervalMs: 2_500,
     scheduleInterval: (_callback, intervalMs) => {
       calls.push(`interval:${intervalMs}`)
@@ -25,7 +25,7 @@ function createHarness() {
     clearInterval: (handle) => {
       calls.push(`clear:${handle}`)
     },
-    refreshWaitingRoomData: () => {
+    refreshRoomListData: () => {
       calls.push("refresh")
     },
   })

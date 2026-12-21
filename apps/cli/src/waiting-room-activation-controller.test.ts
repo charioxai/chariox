@@ -478,7 +478,7 @@ test("waiting room prompt bootstrap creates from launch defaults without using f
     createSessionDecision: { action: "create", launch },
   })
 
-  const session = await harness.controller.startSessionFromWaitingRoomDefaults()
+  const session = await harness.controller.startSessionFromRoomListDefaults()
 
   assert.ok(session)
   assert.equal(session.id, "created-session")
@@ -902,7 +902,7 @@ test("machine acquisition activates the service offer without creating or attach
   const acquired: unknown[] = []
   const harness = createHarness({ controlDecision: { action: "none" }, activationDecision: { action: "acquire-machine", capability }, createSessionDecision: { action: "acquire-machine", capability }, acquireMachine: async offer => { acquired.push(offer) } })
   await harness.controller.activate()
-  await harness.controller.startSessionFromWaitingRoomDefaults()
+  await harness.controller.startSessionFromRoomListDefaults()
   assert.deepEqual(acquired, [capability, capability])
   assert.deepEqual(harness.createdLaunches, [])
   assert.deepEqual(harness.attachedSessions, [])

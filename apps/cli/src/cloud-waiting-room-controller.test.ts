@@ -61,7 +61,7 @@ test("delayed automatic kernel A cannot replace a later fast user pivot B", asyn
   const root = await mkdtemp(join(tmpdir(), "waiting-room-connection-")), previous = process.env.CHARIOX_HOME
   process.env.CHARIOX_HOME = root
   try {
-    const { createWaitingRoomKernelConnectionController } = await import("./waiting-room-kernel-client.js")
+    const { createRoomListKernelConnectionController } = await import("./room-list-kernel-client.js")
     const { createMutableLocalIpcClient } = await import("./mutable-local-ipc-client.js")
     let release!: () => void
     const delayed = new Promise<void>(resolve => { release = resolve })
@@ -70,7 +70,7 @@ test("delayed automatic kernel A cannot replace a later fast user pivot B", asyn
     const original = makeClient("original"), a = makeClient("a"), b = makeClient("b")
     const client = createMutableLocalIpcClient(original)
     let connected = false, inventoryStarted = false
-    const connection = createWaitingRoomKernelConnectionController({ client, clientId: "test",
+    const connection = createRoomListKernelConnectionController({ client, clientId: "test",
       cloudClient: { profile: async () => ({}), connect: async (id: string) => id === "auto-a" ? a : b } as unknown as CloudClient,
       kernelConnected: () => connected, homeKernelId: () => null, homeMachineId: () => null, currentKernelId: () => null,
       getInventory: async target => {

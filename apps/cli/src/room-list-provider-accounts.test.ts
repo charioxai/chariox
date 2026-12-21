@@ -15,7 +15,7 @@ import {
   providerAccountsForProvider,
   resolveProviderAccountSelection,
   selectedProviderAccount,
-} from "./waiting-room-provider-accounts.js"
+} from "./room-list-provider-accounts.js"
 
 const profiles: ProviderAccountProfile[] = [
   account("claude", "claude-primary", true),

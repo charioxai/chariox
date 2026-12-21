@@ -20,36 +20,36 @@ const cacheRetentionMs = 30 * 24 * 60 * 60 * 1_000
 const maximumCachedKernels = 64
 const activityPersistDebounceMs = 5_000
 
-type CachedWaitingRoomInventory = {
+type CachedRoomListInventory = {
   readonly cacheSchemaVersion: number
   readonly scopeFingerprint: string
   readonly savedAtMs: number
   readonly inventory: KernelInventory
 }
 
-export type WaitingRoomInventoryCloudScope = {
+export type RoomListInventoryCloudScope = {
   readonly apiUrl: string
   readonly accountId: string
   readonly userId: string
   readonly realmId: string
 }
 
-export type WaitingRoomInventoryCache = {
+export type RoomListInventoryCache = {
   load(): KernelInventory[]
   persist(inventory: KernelInventory): void
 }
 
-type WaitingRoomInventoryCacheTimers = {
+type RoomListInventoryCacheTimers = {
   readonly setTimeout?: typeof setTimeout
   readonly clearTimeout?: typeof clearTimeout
 }
 
-export function createWaitingRoomInventoryCache(
-  directory = defaultWaitingRoomInventoryCacheDir(),
+export function createRoomListInventoryCache(
+  directory = defaultRoomListInventoryCacheDir(),
   nowMs: () => number = Date.now,
-  timers: WaitingRoomInventoryCacheTimers = {},
-  scopeKey: string | (() => string) = waitingRoomInventoryCacheScopeKey(null),
-): WaitingRoomInventoryCache {
+  timers: RoomListInventoryCacheTimers = {},
+  scopeKey: string | (() => string) = roomListInventoryCacheScopeKey(null),
+): RoomListInventoryCache {
   const scheduleTimeout = timers.setTimeout ?? setTimeout
   const cancelTimeout = timers.clearTimeout ?? clearTimeout
   const versions = new Map<string, string>()
@@ -91,7 +91,7 @@ export function createWaitingRoomInventoryCache(
     }
     const inventories = files.slice(0, maximumCachedKernels).reverse().flatMap(({ path }) => {
       try {
-        const cached = JSON.parse(readFileSync(path, "utf8")) as CachedWaitingRoomInventory
+        const cached = JSON.parse(readFileSync(path, "utf8")) as CachedRoomListInventory
         if (
           cached.cacheSchemaVersion !== cacheSchemaVersion
           || now - cached.savedAtMs > cacheRetentionMs
@@ -161,7 +161,7 @@ export function createWaitingRoomInventoryCache(
         scopeFingerprint: currentScopeFingerprint,
         savedAtMs: nowMs(),
         inventory,
-      } satisfies CachedWaitingRoomInventory), { mode: 0o600 })
+      } satisfies CachedRoomListInventory), { mode: 0o600 })
       chmodSync(temporaryPath, 0o600)
       renameSync(temporaryPath, path)
       const cacheKey = scopedKernelKey(currentScopeFingerprint, inventory.kernelId)
@@ -177,8 +177,8 @@ export function createWaitingRoomInventoryCache(
   return { load, persist }
 }
 
-export function waitingRoomInventoryCacheScopeKey(
-  cloud: WaitingRoomInventoryCloudScope | null | undefined,
+export function roomListInventoryCacheScopeKey(
+  cloud: RoomListInventoryCloudScope | null | undefined,
 ): string {
   if (!cloud) {
     return JSON.stringify(["local"])
@@ -258,13 +258,13 @@ function cacheFileRecords(directory: string): Array<{ path: string; modifiedAtMs
     .sort((left, right) => right.modifiedAtMs - left.modifiedAtMs)
 }
 
-function defaultWaitingRoomInventoryCacheDir(): string {
-  const explicit = process.env.CHARIOX_WAITING_ROOM_INVENTORY_CACHE_DIR?.trim()
+function defaultRoomListInventoryCacheDir(): string {
+  const explicit = process.env.CHARIOX_ROOM_LIST_INVENTORY_CACHE_DIR?.trim()
   if (explicit) {
     return explicit
   }
   const charioxHome = process.env.CHARIOX_HOME?.trim()
   const stateDir = charioxHome ? join(charioxHome, "state")
     : join(process.env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state"), "chariox")
-  return join(stateDir, "waiting-room", "kernels")
+  return join(stateDir, "room-list", "kernels")
 }

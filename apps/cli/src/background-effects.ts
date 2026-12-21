@@ -84,7 +84,7 @@ export function computeTranscriptRebuildScrollTop(
   return Math.max(0, Math.min(options.previousScrollTop, nextMaxScrollTop))
 }
 
-export function nextWaitingRoomIntroStep(
+export function nextRoomListIntroStep(
   attached: boolean,
   introStep: number,
   maxIntroStep = 12,

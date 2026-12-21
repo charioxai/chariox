@@ -7,7 +7,7 @@ import type { SliceRecord } from "./cli-types.js"
 import type { SessionListEntry } from "./sessions.js"
 import type { WaitingRoomState } from "./waiting-room-types.js"
 import type { WaitingRoomLifecycleConfirmationController } from "./waiting-room-lifecycle-confirmation-controller.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 import {
   createWaitingRoomLifecycleActionController,
   type WaitingRoomLifecycleActionControllerDeps,
@@ -192,7 +192,7 @@ function createHarness(options: {
   slices?: SliceRecord[]
   confirmationController?: WaitingRoomLifecycleConfirmationController
   sessionBrowserOpen?: boolean
-  projects?: WaitingRoomProjectSummary[]
+  projects?: RoomListProjectSummary[]
   projectArchiveError?: string
   projectDeleteError?: string
 } = {}) {
@@ -328,7 +328,7 @@ function createHarness(options: {
   }
 }
 
-function projectSummary(): WaitingRoomProjectSummary {
+function projectSummary(): RoomListProjectSummary {
   return {
     id: "project-1",
     owner_user_id: "owner",

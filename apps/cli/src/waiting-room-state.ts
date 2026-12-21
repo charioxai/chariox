@@ -37,12 +37,12 @@ import { waitingRoomTerminals } from "./waiting-room-terminal-rows.js"
 import { normalizeWaitingRoomWorktreeSelectionId } from "./waiting-room-worktrees.js"
 import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
 import {
-  normalizeWaitingRoomProjectSelectionId,
-} from "./waiting-room-projects.js"
+  normalizeRoomListProjectSelectionId,
+} from "./room-list-projects.js"
 import { waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
 import { waitingRoomConfiguresNewManagedMachine } from "./waiting-room-machine-allocation.js"
 import { normalizeWaitingRoomManagedDraft, waitingRoomProjectRepositoryOptions } from "./waiting-room-context-selection.js"
-import { normalizeProviderAccountProfileId } from "./waiting-room-provider-accounts.js"
+import { normalizeProviderAccountProfileId } from "./room-list-provider-accounts.js"
 
 export function createWaitingRoomState(
   sessions: SessionListEntry[],
@@ -190,7 +190,7 @@ export function normalizeWaitingRoomState(
     selectedKernelRef: placement.selectedKernelRef,
     ...((state.projectSelectionId !== undefined || remote.projects !== undefined)
       ? {
-          projectSelectionId: normalizeWaitingRoomProjectSelectionId(
+          projectSelectionId: normalizeRoomListProjectSelectionId(
             state.projectSelectionId,
             remote.projects,
             remote.workspaceId,

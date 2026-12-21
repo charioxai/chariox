@@ -22,9 +22,9 @@ import {
 import { normalizeWaitingRoomState } from "./waiting-room-state.js"
 import { cycleWaitingRoomWorktreeSelectionId } from "./waiting-room-worktrees.js"
 import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
-import { cycleWaitingRoomProjectSelectionId } from "./waiting-room-projects.js"
+import { cycleRoomListProjectSelectionId } from "./room-list-projects.js"
 import { cycleManagedDevelopment, toggleManagedRepositorySelection } from "./waiting-room-context-selection.js"
-import { providerAccountsForProvider } from "./waiting-room-provider-accounts.js"
+import { providerAccountsForProvider } from "./room-list-provider-accounts.js"
 
 export function cycleWaitingRoomValue(
   state: WaitingRoomState,
@@ -125,7 +125,7 @@ export function cycleWaitingRoomFocusedValue(
   if (state.focus === "project") {
     return {
       ...state,
-      projectSelectionId: cycleWaitingRoomProjectSelectionId(
+      projectSelectionId: cycleRoomListProjectSelectionId(
         state.projectSelectionId ?? "default",
         remote.projects,
         delta,

@@ -15,7 +15,7 @@ import type { ProviderCatalog } from "./provider-catalog.js"
 import type { RelayStatusView } from "./relay-api.js"
 import { remoteMachineView } from "./remote-machine-api.js"
 import type { RemoteMachineView } from "./kernel-inventory-api.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 
 type AssistantMessageCompletedEvent = Extract<KernelEvent, { event: "assistant_message_completed" }>
 type KernelEventAgentActivityChanged = Extract<KernelEvent, { event: "agent_activity_changed" }>
@@ -79,7 +79,7 @@ type KernelEventDispatchControllerDeps = {
     removedSessionIds: string[]
     sessionsTotal?: number
     sessionsNextCursor?: string | null
-    projects: WaitingRoomProjectSummary[]
+    projects: RoomListProjectSummary[]
     removedProjectIds: string[]
   }) => Promise<unknown> | unknown
   applyRelayStatusChanged: (status: RelayStatusView) => Promise<unknown> | unknown
@@ -445,7 +445,7 @@ export function createKernelEventDispatchController(
       activityRevision: event.activity_revision,
       sessions: event.sessions as unknown as RoomListSessionSummary[],
       removedSessionIds: event.removed_session_ids,
-      projects: event.projects as unknown as WaitingRoomProjectSummary[],
+      projects: event.projects as unknown as RoomListProjectSummary[],
       removedProjectIds: event.removed_project_ids,
     })
   }

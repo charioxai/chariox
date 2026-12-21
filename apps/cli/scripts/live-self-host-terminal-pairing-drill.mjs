@@ -69,7 +69,7 @@ try {
   await assert.rejects(joinKernelTerminalPairingLink(wrong,link.pairing_link,link.terminal_id,wrongIdentity.publicKeyThumbprint))
   let events=0;terminal.onKernelEvent(()=>events++)
   await terminal.subscribeToRoomList()
-  await until(()=>events>0,"encrypted waiting-room events")
+  await until(()=>events>0,"encrypted room-list events")
   async function grantFiles(directory) {
     const entries=await readdir(directory,{withFileTypes:true}), paths=[]
     for(const entry of entries) {

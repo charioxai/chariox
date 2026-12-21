@@ -1,4 +1,4 @@
-import { shouldHandleWaitingRoomKeyEvent } from "./hotkeys.js"
+import { shouldHandleRoomListKeyEvent } from "./hotkeys.js"
 import type { ProviderCatalog } from "./provider-catalog.js"
 import type { SessionListEntry } from "./sessions.js"
 import type { ThemeRegistry } from "./theme-registry.js"
@@ -62,7 +62,7 @@ export function createWaitingRoomKeyController(
         || event.ctrl || event.meta || event.alt || event.super) {
         return false
       }
-      if (!shouldHandleWaitingRoomKeyEvent(event, {
+      if (!shouldHandleRoomListKeyEvent(event, {
         attached: deps.isAttached(),
         hotkeysOpen: deps.hotkeysOpen(),
         promptFocused: false,
@@ -77,7 +77,7 @@ export function createWaitingRoomKeyController(
 
     handleKey(event) {
       const promptFocused = deps.promptFocused()
-      if (!shouldHandleWaitingRoomKeyEvent(event, {
+      if (!shouldHandleRoomListKeyEvent(event, {
         attached: deps.isAttached(),
         hotkeysOpen: deps.hotkeysOpen(),
         promptFocused,

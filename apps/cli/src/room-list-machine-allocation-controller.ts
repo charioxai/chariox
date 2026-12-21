@@ -13,7 +13,7 @@ export type MachineAllocationControllerDeps = {
   delay(ms: number): Promise<void>
 }
 
-export class WaitingRoomMachineAllocationController {
+export class RoomListMachineAllocationController {
   private pending: { capabilityRevision: string; requestId: string; allocationRef?: string } | undefined
 
   constructor(private readonly deps: MachineAllocationControllerDeps) {}

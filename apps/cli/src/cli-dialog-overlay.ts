@@ -18,7 +18,7 @@ import {
 import type { SessionListEntry } from "./sessions.js"
 import { sessionBrowserCardLines } from "./session-browser-card.js"
 import { theme } from "./theme.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 import type { WaitingRoomRow } from "./waiting-room-types.js"
 import { formatWaitingRoomMenuRow } from "./waiting-room-menu-row.js"
 
@@ -34,7 +34,7 @@ type CliDialogOverlayOptions = {
   onDismiss: () => void
   sessions: SessionListEntry[]
   normalizeSessionBrowserIndex: () => number
-  sessionBrowserProject?: WaitingRoomProjectSummary | null
+  sessionBrowserProject?: RoomListProjectSummary | null
   terminalPairing: TerminalPairingLinkView | null
   terminalPairingQrLines: string[]
   hotkeySections: HotkeySection[]

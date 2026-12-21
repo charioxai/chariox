@@ -3,7 +3,7 @@ import test from "node:test"
 
 import { waitingRoomProjectRows } from "./waiting-room-project-rows.js"
 import type { SessionListEntry } from "./sessions.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 
 test("project rows expose nonzero runtime badges and separate collaboration counts", () => {
   const project = projectSummary()
@@ -69,7 +69,7 @@ test("project rows hide archived projects until the archive filter is enabled", 
   assert.match(visibleRows.find((row) => row.id === "project-entry:project-archived")?.value ?? "", /ARCHIVED/)
 })
 
-function projectSummary(): WaitingRoomProjectSummary {
+function projectSummary(): RoomListProjectSummary {
   return {
     id: "project-1",
     owner_user_id: "owner",

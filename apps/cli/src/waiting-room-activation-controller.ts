@@ -27,7 +27,7 @@ import {
   waitingRoomExecutionMode,
   waitingRoomPermissionLevel,
 } from "./waiting-room-state.js"
-import { selectedProviderAccountStartBlockReason } from "./waiting-room-provider-accounts.js"
+import { selectedProviderAccountStartBlockReason } from "./room-list-provider-accounts.js"
 
 export type WaitingRoomCreateSessionLaunch = WaitingRoomLaunchConfig & {
   account_profile: string | null
@@ -141,7 +141,7 @@ export function createWaitingRoomActivationController(
     }
   }
 
-  const startSessionFromWaitingRoomDefaults = async () => {
+  const startSessionFromRoomListDefaults = async () => {
     try {
       if (!deps.isKernelConnected()) {
         await deps.connectKernel()
@@ -352,7 +352,7 @@ export function createWaitingRoomActivationController(
       if (!session && error instanceof LocalIpcError && error.code === "local_transport_error"
         && cleanupErrors.length === 0) {
         deps.onLaunchRefused?.(deps.formatError(error), () => {
-          void startSessionFromWaitingRoomDefaults().catch(() => {})
+          void startSessionFromRoomListDefaults().catch(() => {})
         })
       }
       if (cleanupErrors.length > 0) {
@@ -411,7 +411,7 @@ export function createWaitingRoomActivationController(
 
   return {
     activate,
-    startSessionFromWaitingRoomDefaults,
+    startSessionFromRoomListDefaults,
   }
 }
 

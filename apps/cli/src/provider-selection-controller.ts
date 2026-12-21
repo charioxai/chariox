@@ -26,7 +26,7 @@ import {
 import {
   defaultProviderAccountProfileId,
   resolveProviderAccountSelection,
-} from "./waiting-room-provider-accounts.js"
+} from "./room-list-provider-accounts.js"
 import type { SessionListEntry } from "./sessions.js"
 
 type FooterTone = "info" | "error"

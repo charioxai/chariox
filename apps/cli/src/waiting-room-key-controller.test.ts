@@ -5,7 +5,7 @@ import test from "node:test"
 
 import type { SessionListEntry } from "./sessions.js"
 import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 import { NEW_MACHINE_ALLOCATION_REF } from "./waiting-room-machine-allocation.js"
 import {
   createWaitingRoomKeyController,
@@ -137,7 +137,7 @@ function createHarness(options: {
   commandCenterQuery?: string
   state?: WaitingRoomState
   sessions?: SessionListEntry[]
-  projects?: WaitingRoomProjectSummary[]
+  projects?: RoomListProjectSummary[]
   remote?: WaitingRoomRemoteState
 } = {}) {
   let state = options.state ?? startState()
@@ -237,7 +237,7 @@ test("MP-08 OWNER-19 Enter on New asks for its name", () => {
   assert.ok(h.calls().includes("new-project-name"))
 })
 
-function projectSummary(overrides: Partial<WaitingRoomProjectSummary> = {}): WaitingRoomProjectSummary {
+function projectSummary(overrides: Partial<RoomListProjectSummary> = {}): RoomListProjectSummary {
   return {
     id: "project-1",
     owner_user_id: "owner",

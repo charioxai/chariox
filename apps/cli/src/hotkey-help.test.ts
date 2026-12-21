@@ -4,9 +4,9 @@ import assert from "node:assert/strict"
 import { buildHotkeySections } from "./hotkey-help.js"
 import { HOTKEY_TOGGLE_LABEL } from "./hotkeys.js"
 
-test("buildHotkeySections switches attached and waiting-room help", () => {
+test("buildHotkeySections switches attached and room-list help", () => {
   assert.deepEqual(buildHotkeySections(true).map((section) => section.title), ["Global", "Session"])
-  assert.deepEqual(buildHotkeySections(false).map((section) => section.title), ["Global", "Waiting room"])
+  assert.deepEqual(buildHotkeySections(false).map((section) => section.title), ["Global", "Room list"])
 })
 
 test("buildHotkeySections keeps the global toggle label from hotkey matching", () => {
@@ -18,7 +18,7 @@ test("session help lists approval opening keys and slash command", () => {
   assert.ok(items.some(item => item.keys.includes("Ctrl+G") && item.keys.includes("F8") && item.keys.includes("/approvals")))
 })
 
-test("waiting-room help lists the slash command shortcut", () => {
+test("room-list help lists the slash command shortcut", () => {
   assert.ok(buildHotkeySections(false).flatMap(s=>s.items).some(i=>i.keys==="/"))
   assert.ok(!buildHotkeySections(true).flatMap(s=>s.items).some(i=>i.keys==="/"))
 })

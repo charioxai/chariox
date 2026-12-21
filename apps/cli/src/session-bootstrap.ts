@@ -30,7 +30,7 @@ import type {
 } from "./cli-types.js"
 import type { LocalIpcClient } from "./ipc.js"
 import type { ProviderAccountProfile } from "@chariox/kernel-client"
-import { selectedProviderAccountStartBlockReason } from "./waiting-room-provider-accounts.js"
+import { selectedProviderAccountStartBlockReason } from "./room-list-provider-accounts.js"
 
 export type BootstrapDeps = {
   getClientCatalogRevisions?: typeof import("./client-catalog-api.js").getClientCatalogRevisions

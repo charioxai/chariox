@@ -6,7 +6,7 @@ import {
 } from "./provider-catalog.js"
 import type { SliceRecord } from "./cli-types.js"
 import { type ProviderAccountProfile } from "@chariox/kernel-client"
-import { providerAccountAdmissionBlocked, providerAccountDisplayLabel } from "./waiting-room-provider-accounts.js"
+import { providerAccountAdmissionBlocked, providerAccountDisplayLabel } from "./room-list-provider-accounts.js"
 import { formatWaitingRoomSliceSelection, waitingRoomSlices } from "./waiting-room-slices.js"
 import {
   formatRoomListLaunchKernelValue,
@@ -18,7 +18,7 @@ import {
 } from "@chariox/kernel-client/room-list-runtime-placement"
 import { describeWaitingRoomWorktreeSelection, waitingRoomWorktreeDisabledHint } from "./waiting-room-worktrees.js"
 import type { WaitingRoomRemoteState, WaitingRoomRow, WaitingRoomState, WaitingRoomTargetState } from "./waiting-room-types.js"
-import { describeWaitingRoomProjectSelection } from "./waiting-room-projects.js"
+import { describeRoomListProjectSelection } from "./room-list-projects.js"
 import { waitingRoomConfiguresNewManagedMachine } from "./waiting-room-machine-allocation.js"
 import { waitingRoomProjectRepositoryOptions } from "./waiting-room-context-selection.js"
 
@@ -130,7 +130,7 @@ export function waitingRoomStartRows(
       ? [{
           id: "project",
           title: "Project",
-          value: state.projectSelectionId === "new" && state.projectNameDraft?.trim() ? `New (${state.projectNameDraft.trim()})` : describeWaitingRoomProjectSelection(
+          value: state.projectSelectionId === "new" && state.projectNameDraft?.trim() ? `New (${state.projectNameDraft.trim()})` : describeRoomListProjectSelection(
             state.projectSelectionId ?? "default",
             remote.projects,
             options.targets?.workspacePath,

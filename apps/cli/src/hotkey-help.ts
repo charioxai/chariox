@@ -33,7 +33,7 @@ const SESSION_HOTKEYS: HotkeyItem[] = [
   { keys: "Backspace / Delete", description: "Remove pending attachment tokens from the prompt." },
 ]
 
-const WAITING_ROOM_HOTKEYS: HotkeyItem[] = [
+const ROOM_LIST_HOTKEYS: HotkeyItem[] = [
   { keys: "Arrow keys", description: "Move through options, projects, sessions, and remote inventory." },
   { keys: "Enter", description: "Create, attach, or open the selected project's sessions." },
   { keys: "E", description: "Rename the selected project." },
@@ -48,6 +48,6 @@ export function buildHotkeySections(attached: boolean): HotkeySection[] {
     { title: "Global", items: GLOBAL_HOTKEYS },
     attached
       ? { title: "Session", items: SESSION_HOTKEYS }
-      : { title: "Waiting room", items: WAITING_ROOM_HOTKEYS },
+      : { title: "Room list", items: ROOM_LIST_HOTKEYS },
   ]
 }

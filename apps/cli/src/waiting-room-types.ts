@@ -3,7 +3,7 @@ import type { ExternalProviderSessionRecord, SliceRecord } from "./cli-types.js"
 import type { BackendProviderId } from "./provider-catalog.js"
 import type { ProviderAccountProfile, ProviderAccountSummary } from "@chariox/kernel-client"
 import type { ThemeName } from "./theme-registry.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 
 export type WaitingRoomFocus =
   | "new"
@@ -133,7 +133,7 @@ export type WaitingRoomRemoteState = {
   externalProviderSessions?: ExternalProviderSessionRecord[]
   externalProviderSessionsHasMore?: boolean
   externalProviderSessionsNextCursor?: string | null
-  projects?: WaitingRoomProjectSummary[]
+  projects?: RoomListProjectSummary[]
   providerAccounts?: ProviderAccountProfile[]
   gitCredentials?: import("@chariox/kernel-client").RoomListGitCredentialSummary[]
 }

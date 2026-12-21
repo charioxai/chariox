@@ -1,21 +1,21 @@
 import { roomListTimestampLabel } from "@chariox/kernel-client/room-list-activity"
 import type { SessionListEntry } from "./sessions.js"
 import {
-  activeWaitingRoomProjects,
-  archivedWaitingRoomProjects,
+  activeRoomListProjects,
+  archivedRoomListProjects,
   sessionsForProject,
-  type WaitingRoomProjectSummary,
-} from "./waiting-room-projects.js"
+  type RoomListProjectSummary,
+} from "./room-list-projects.js"
 import type { WaitingRoomRow, WaitingRoomState } from "./waiting-room-types.js"
 
 export function waitingRoomProjectRows(
   state: Pick<WaitingRoomState, "focus" | "projectIndex" | "showArchivedProjects">,
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
+  projects: readonly RoomListProjectSummary[] | undefined,
   sessions: readonly SessionListEntry[],
   options: { inventoryLoading: boolean; loadingText: string; titleWidth: number; kernelLabel?: string },
 ): WaitingRoomRow[] {
-  const active = activeWaitingRoomProjects(projects)
-  const archived = archivedWaitingRoomProjects(projects)
+  const active = activeRoomListProjects(projects)
+  const archived = archivedRoomListProjects(projects)
   if (active.length === 0 && archived.length === 0) {
     return [{
       id: options.inventoryLoading ? "projects-loading" : "no-projects",
@@ -82,17 +82,17 @@ export function waitingRoomProjectRows(
 }
 
 export function waitingRoomProjectsForNavigation(
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
+  projects: readonly RoomListProjectSummary[] | undefined,
   includeArchived = true,
-): WaitingRoomProjectSummary[] {
+): RoomListProjectSummary[] {
   return [
-    ...activeWaitingRoomProjects(projects),
-    ...(includeArchived ? archivedWaitingRoomProjects(projects) : []),
+    ...activeRoomListProjects(projects),
+    ...(includeArchived ? archivedRoomListProjects(projects) : []),
   ]
 }
 
 export function formatWaitingRoomProjectSummary(
-  project: WaitingRoomProjectSummary,
+  project: RoomListProjectSummary,
   sessions: readonly SessionListEntry[],
 ): string {
   const activity = aggregateProjectSessionActivity(sessions)

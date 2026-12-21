@@ -32,7 +32,7 @@ import {
   type WorkspaceShellEntry,
 } from "./workspace-shell.js"
 import type { WorkspaceScreenMode } from "./workspace-screen.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 import { waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
 import { waitingRoomAllocationRemoteState } from "./waiting-room-machine-allocation.js"
 
@@ -50,7 +50,7 @@ export type CliAutomationSnapshotDeps = {
   isAttached: () => boolean
   startState: () => WaitingRoomState
   availableSessions: () => SessionListEntry[]
-  waitingRoomProjects?: () => WaitingRoomProjectSummary[]
+  waitingRoomProjects?: () => RoomListProjectSummary[]
   providerCatalogState: () => ProviderCatalog
   waitingRoomCloudNotice: () => string | null
   waitingRoomInventoryStatus: () => "loading" | "ready" | "error"

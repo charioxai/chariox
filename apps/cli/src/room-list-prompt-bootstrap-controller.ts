@@ -1,30 +1,30 @@
-export type WaitingRoomPromptBootstrapResult = "bootstrapped" | "handled" | "unhandled"
+export type RoomListPromptBootstrapResult = "bootstrapped" | "handled" | "unhandled"
 
-export type WaitingRoomPromptBootstrapControllerDeps = {
+export type RoomListPromptBootstrapControllerDeps = {
   isAttached: () => boolean
   isSessionSelecting?: () => boolean
-  startSessionFromWaitingRoomDefaults?: () => Promise<unknown>
+  startSessionFromRoomListDefaults?: () => Promise<unknown>
   flashFooter: (message: string, tone: "info" | "error") => void
   formatError?: (error: unknown) => string
   warn?: (message: string, fields: Record<string, unknown>) => void
 }
 
-export type WaitingRoomPromptBootstrapController = {
-  bootstrap(): Promise<WaitingRoomPromptBootstrapResult>
+export type RoomListPromptBootstrapController = {
+  bootstrap(): Promise<RoomListPromptBootstrapResult>
 }
 
-export function createWaitingRoomPromptBootstrapController(
-  deps: WaitingRoomPromptBootstrapControllerDeps,
-): WaitingRoomPromptBootstrapController {
+export function createRoomListPromptBootstrapController(
+  deps: RoomListPromptBootstrapControllerDeps,
+): RoomListPromptBootstrapController {
   const formatError = deps.formatError ?? ((error: unknown) => error instanceof Error ? error.message : String(error))
-  let inFlight: Promise<WaitingRoomPromptBootstrapResult> | null = null
+  let inFlight: Promise<RoomListPromptBootstrapResult> | null = null
 
   return {
     async bootstrap() {
       if (deps.isAttached()) {
         return "unhandled"
       }
-      if (!deps.startSessionFromWaitingRoomDefaults) {
+      if (!deps.startSessionFromRoomListDefaults) {
         return "unhandled"
       }
       if (deps.isSessionSelecting?.()) {
@@ -36,10 +36,10 @@ export function createWaitingRoomPromptBootstrapController(
         return "handled"
       }
 
-      inFlight = deps.startSessionFromWaitingRoomDefaults()
+      inFlight = deps.startSessionFromRoomListDefaults()
         .then(result => result === false ? "handled" as const : "bootstrapped" as const)
         .catch((error) => {
-          deps.warn?.("waiting-room prompt bootstrap failed", { error: formatError(error) })
+          deps.warn?.("room-list prompt bootstrap failed", { error: formatError(error) })
           deps.flashFooter(formatError(error), "error")
           return "handled" as const
         })

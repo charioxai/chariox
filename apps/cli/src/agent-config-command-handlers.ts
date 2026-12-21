@@ -14,7 +14,7 @@ import {
   providerAccountDisplayLabel,
   providerAccountsForProvider,
   selectedProviderAccount,
-} from "./waiting-room-provider-accounts.js"
+} from "./room-list-provider-accounts.js"
 
 const SESSION_AGENT_MODE_CONFIG_KEY = "agents.mode"
 const SESSION_AGENT_PERMISSION_CONFIG_KEY = "agents.permissions"

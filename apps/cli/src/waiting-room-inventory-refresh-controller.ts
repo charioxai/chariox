@@ -1,6 +1,6 @@
 import type { MachineAllocationCapability } from "./machine-allocation-api.js"
 import { roomListSessionRecencyMs } from "@chariox/kernel-client/room-list-activity"
-import { createWaitingRoomRetainedRows } from "./waiting-room-retained-rows.js"
+import { createRoomListRetainedRows } from "./room-list-retained-rows.js"
 import {
   externalProviderSessionPageSessions,
   externalProviderSessionPageState,
@@ -16,7 +16,7 @@ import type {
   RemoteMachineView,
   KernelInventory,
 } from "./kernel-inventory-api.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 import { waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
 import { LocalIpcError, type LocalIpcClient } from "./ipc.js"
 
@@ -31,7 +31,7 @@ type WaitingRoomRowsChangedPatch = {
   removedSessionIds: string[]
   sessionsTotal?: number
   sessionsNextCursor?: string | null
-  projects?: WaitingRoomProjectSummary[]
+  projects?: RoomListProjectSummary[]
   removedProjectIds?: string[]
 }
 
@@ -46,8 +46,8 @@ type WaitingRoomInventoryRefreshControllerOptions = {
   isKernelHidden: (kernelId: string) => boolean
   getAvailableSessions: () => SessionListEntry[]
   setAvailableSessions: (sessions: SessionListEntry[]) => void
-  getProjects?: () => WaitingRoomProjectSummary[]
-  setProjects?: (projects: WaitingRoomProjectSummary[]) => void
+  getProjects?: () => RoomListProjectSummary[]
+  setProjects?: (projects: RoomListProjectSummary[]) => void
   setRelayStatus: (status: RelayStatusView) => void
   setRemoteMachines: (machines: RemoteMachineView[]) => void
   setRemoteKernels: (kernels: RemoteKernelView[]) => void
@@ -105,9 +105,9 @@ export function createWaitingRoomInventoryRefreshController(
   const nowMs = options.nowMs ?? Date.now
   const lastPresenceByKernel = new Map([...inventoriesByKernel.keys()].map(id => [id, nowMs()]))
 
-  const retainedMachines = createWaitingRoomRetainedRows<RemoteMachineView>(row => row.machine_id, options.nowMs ?? Date.now)
-  const retainedKernels = createWaitingRoomRetainedRows<RemoteKernelView>(row => row.kernel_id, options.nowMs ?? Date.now)
-  const setProjects = (projects: WaitingRoomProjectSummary[]) => {
+  const retainedMachines = createRoomListRetainedRows<RemoteMachineView>(row => row.machine_id, options.nowMs ?? Date.now)
+  const retainedKernels = createRoomListRetainedRows<RemoteKernelView>(row => row.kernel_id, options.nowMs ?? Date.now)
+  const setProjects = (projects: RoomListProjectSummary[]) => {
     const state = options.getWaitingRoomState()
     const focused = state.focus === "project-entry"
       ? waitingRoomProjectsForNavigation(options.getProjects?.(), Boolean(state.showArchivedProjects))[state.projectIndex ?? 0]?.id
@@ -482,10 +482,10 @@ export function createWaitingRoomInventoryRefreshController(
 }
 
 function mergeWaitingRoomProjectRows(
-  current: readonly WaitingRoomProjectSummary[],
-  changed: readonly WaitingRoomProjectSummary[],
+  current: readonly RoomListProjectSummary[],
+  changed: readonly RoomListProjectSummary[],
   removedIds: readonly string[],
-): WaitingRoomProjectSummary[] {
+): RoomListProjectSummary[] {
   const removed = new Set(removedIds)
   const byId = new Map(current.filter((project) => !removed.has(project.id)).map((project) => [project.id, project]))
   for (const project of changed) {

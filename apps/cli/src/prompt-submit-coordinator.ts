@@ -2,7 +2,7 @@ import { parseSlashCommand } from "./commands.js"
 import { parseProviderNamespaceCommand } from "@chariox/kernel-client/provider-namespace-command"
 import { SESSION_NEW_ERROR_HINT } from "./sessions.js"
 import { isWorkspaceShellCommand } from "./workspace-shell.js"
-import type { WaitingRoomPromptBootstrapResult } from "./waiting-room-prompt-bootstrap-controller.js"
+import type { RoomListPromptBootstrapResult } from "./room-list-prompt-bootstrap-controller.js"
 import { isWorkflowCommandInput } from "@chariox/kernel-client/workflow-prompt-state"
 import {
   detachedPromptSubmitDecision,
@@ -27,7 +27,7 @@ export type PromptSubmitCoordinatorDeps = {
   ) => Promise<boolean>
   submitDetachedSlashCommand?: (rawPrompt: string) => Promise<boolean>
   submitProviderNamespacePrompt: (rawPrompt: string) => Promise<boolean>
-  bootstrapDetachedPrompt?: (rawPrompt: string) => Promise<WaitingRoomPromptBootstrapResult>
+  bootstrapDetachedPrompt?: (rawPrompt: string) => Promise<RoomListPromptBootstrapResult>
   isAttached: () => boolean
   submitWorkflowPrompt: (rawPrompt: string) => Promise<void>
   submitNormalPrompt: (rawPrompt: string) => Promise<void>

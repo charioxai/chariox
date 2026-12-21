@@ -10,7 +10,7 @@ export type TabFocusCycleContext = {
   commandCenterQuery: string
 }
 
-export type WaitingRoomKeyContext = TabFocusCycleContext
+export type RoomListKeyContext = TabFocusCycleContext
 
 export type HotkeysToggleMatch = {
   matched: boolean
@@ -73,9 +73,9 @@ export function shouldCycleFocusOnTabEvent(
   return true
 }
 
-export function shouldHandleWaitingRoomKeyEvent(
+export function shouldHandleRoomListKeyEvent(
   event: ShortcutEvent,
-  context: WaitingRoomKeyContext,
+  context: RoomListKeyContext,
 ) {
   if (context.attached || context.hotkeysOpen) {
     return false
