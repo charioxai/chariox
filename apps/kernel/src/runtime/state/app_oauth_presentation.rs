@@ -415,6 +415,27 @@ impl KernelRuntimeState {
         wait_for_oauth_flow_end(flow_rx).await
     }
 
+    /// Row 1379: one look at the sign-in tab, read from the person's Browser without starting it.
+    /// A Browser the person stopped closed the page too; one that cannot be read otherwise (lost and
+    /// coming back, busy) is no answer yet.
+    async fn look_at_oauth_tab(&self, user: &str, tab_id: &str) -> OAuthTabLook {
+        match self
+            .kernel_browser_operation(
+                user,
+                None,
+                "host.browser",
+                serde_json::json!({"op": "state", "state_wait": true}),
+            )
+            .await
+        {
+            Ok(state) => look_for_oauth_tab(&state, tab_id),
+            Err(_) if self.owned.kernel_browser_host.stopped_on_request(user) => {
+                OAuthTabLook::Closed
+            }
+            Err(_) => OAuthTabLook::Unknown,
+        }
+    }
+
     /// Row 1379: the sign-in page's tab, read from the Browser without starting it, parked on
     /// the Browser's change signal between looks. `None` once the tab is gone.
     async fn wait_while_oauth_tab_open(
@@ -425,20 +446,7 @@ impl KernelRuntimeState {
     ) -> Option<OAuthFlowSnapshot> {
         let user = self.provider_account_authority_owner_user_id(&spec.owner);
         let host = self.owned.kernel_browser_host.clone();
-        let look = || async {
-            match self
-                .kernel_browser_operation(
-                    &user,
-                    None,
-                    "host.browser",
-                    serde_json::json!({"op": "state", "state_wait": true}),
-                )
-                .await
-            {
-                Ok(state) => look_for_oauth_tab(&state, tab_id),
-                Err(_) => OAuthTabLook::Unknown,
-            }
-        };
+        let look = || self.look_at_oauth_tab(&user, tab_id);
         let park = |after: Option<u64>| {
             let (host, user) = (host.clone(), user.clone());
             async move {
@@ -1324,6 +1332,65 @@ mod tests {
         assert_eq!(
             ended.map(|snap| snap.state),
             Some(OAuthFlowState::Completed)
+        );
+    }
+
+    /// Row 1379: the watch reads the sign-in tab from the person's Browser; a Browser the person
+    /// stopped closed the page, one that cannot be read for another reason is no answer.
+    #[tokio::test]
+    async fn the_sign_in_tab_look_reads_the_browser_and_a_stopped_browser_closes_it() {
+        let worktree = crate::test_support::TestWorktree::new("oauth-r1379-look");
+        let config = crate::config::DaemonConfig::for_tests()
+            .with_session_history_root(worktree.path().join("history"));
+        let app = crate::DaemonApp::bootstrap(config).unwrap();
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            2,
+        );
+        let state = router.runtime_state().clone();
+        let user =
+            state.provider_account_authority_owner_user_id(crate::session::DEFAULT_LOCAL_USER_ID);
+        let root = worktree.path().join("browser");
+        std::fs::create_dir_all(&root).unwrap();
+
+        state.install_unstarted_kernel_browser_fixture(&user, &root);
+        assert_eq!(
+            state.look_at_oauth_tab(&user, "host-tab-fixture").await,
+            OAuthTabLook::Unknown,
+            "a Browser that is not running and was not stopped is no answer"
+        );
+
+        state
+            .kernel_browser_operation(
+                &user,
+                None,
+                "host.browser",
+                serde_json::json!({"op": "start"}),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            state.look_at_oauth_tab(&user, "host-tab-fixture").await,
+            OAuthTabLook::Open { .. }
+        ));
+        assert_eq!(
+            state.look_at_oauth_tab(&user, "host-tab-signin").await,
+            OAuthTabLook::Closed
+        );
+
+        state
+            .kernel_browser_operation(
+                &user,
+                None,
+                "host.browser",
+                serde_json::json!({"op": "stop"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            state.look_at_oauth_tab(&user, "host-tab-fixture").await,
+            OAuthTabLook::Closed,
+            "a Browser the person stopped closed the sign-in page"
         );
     }
 
