@@ -596,6 +596,7 @@ async fn row_1141_machines_processes_context_copy_and_forget_undo() {
         .person_request(LocalDaemonRequest::ApproveRemoteMachine(
             crate::local::ApproveRemoteMachineRequest {
                 machine_ref: "offline-laptop-1".into(),
+                forgotten_only: false,
             },
         ))
         .await
@@ -1131,4 +1132,407 @@ async fn row_1172_files_sync_on_demand_command_and_zero_budget_impact() {
             "{action} must match person LocalDaemonRequest error"
         );
     }
+}
+
+/// Row 1141 (o#2282 review P2): `machines forget` and `machines undo_forget` act on the same
+/// target kernel. Forgetting an offline machine on a second kernel (`machine: "kernel-b"`) and
+/// undoing it there restores the forgotten registration via `ApproveRemoteMachine { forgotten_only: true }`,
+/// while refusing never-forgotten pending machines and ambiguous names on that target kernel.
+#[tokio::test]
+async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_refuses_unforgotten()
+{
+    use crate::transport::relay_crypto;
+    use chariox_relay::protocol::{RelayEnvelope, RelayError, RelayKernelPresence};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let f = fixture("remote-undo-forget");
+    // Target kernel B has its own KernelRuntimeState (so its own forgotten_remote_machines map),
+    // completely separate from caller kernel A's forgotten_remote_machines.
+    let target_app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let target_router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(target_app)),
+        4,
+    ));
+
+    // Register one approved offline machine and one pending (never forgotten) machine.
+    DaemonConfig::update_machine_registry(|machines| {
+        machines.push(PersistedMachineRegistration {
+            machine_id: "offline-laptop-b".into(),
+            display_name: Some("Remote Laptop".into()),
+            approved: true,
+            last_seen_ms: 1_700_000_000_000,
+            directory: Some("cloud:realm-b".into()),
+            public_key_thumbprint: Some("thumb-remote-b".into()),
+            paired_at_ms: Some(1_699_500_000_000),
+        });
+        machines.push(PersistedMachineRegistration {
+            machine_id: "pending-b".into(),
+            display_name: Some("Pending Remote".into()),
+            approved: false,
+            last_seen_ms: 1_700_000_000_000,
+            directory: Some("cloud:realm-b".into()),
+            public_key_thumbprint: None,
+            paired_at_ms: None,
+        });
+    })
+    .unwrap();
+    // Seed two ambiguous forgotten entries ONLY on target kernel B.
+    for id in ["twin-b1", "twin-b2"] {
+        target_router
+            .runtime_state()
+            .remember_forgotten_remote_machine(PersistedMachineRegistration {
+                machine_id: id.into(),
+                display_name: Some("Twin Remote".into()),
+                approved: true,
+                last_seen_ms: 1_700_000_000_000,
+                directory: Some("cloud:realm-b".into()),
+                public_key_thumbprint: None,
+                paired_at_ms: None,
+            });
+    }
+
+    // Minimal loopback Cloud API (/kernels/gateway-client + /relay/token) for kernel A's gateway.
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", api_listener.local_addr().unwrap());
+    let api_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = api_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                let header_end = loop {
+                    let mut chunk = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = bytes.windows(4).position(|p| p == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&bytes[..header_end]);
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_owned();
+                while bytes.len() < header_end + length {
+                    let mut chunk = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                }
+                let body: serde_json::Value =
+                    serde_json::from_slice(&bytes[header_end..header_end + length])
+                        .unwrap_or_default();
+                let reply = if path == "/relay/token" {
+                    let claims = serde_json::json!({
+                        "public_key_thumbprint": body["publicKeyThumbprint"],
+                        "exp": 4_102_444_800_u64,
+                    });
+                    let encoded = base64::Engine::encode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        claims.to_string(),
+                    );
+                    serde_json::json!({
+                        "token": format!("header.{encoded}.signature"),
+                        "expiresAt": "2100-01-01T00:00:00Z",
+                    })
+                } else {
+                    serde_json::json!({})
+                };
+                let json = reply.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                let _ = socket.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    // Loopback encrypted relay that forwards ClientRequest directly to target kernel B's CommandRouter.
+    let target_private_key = relay_crypto::generate_private_key_base64();
+    let target_public_key =
+        relay_crypto::public_key_from_private_key_base64(&target_private_key).unwrap();
+    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("ws://{}", relay_listener.local_addr().unwrap());
+    let relay_target = Arc::clone(&target_router);
+    let relay_priv = target_private_key.clone();
+    let relay_pub = target_public_key.clone();
+    let relay_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = relay_listener.accept().await else {
+                break;
+            };
+            let target_router = Arc::clone(&relay_target);
+            let priv_key = relay_priv.clone();
+            let pub_key = relay_pub.clone();
+            tokio::spawn(async move {
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let Some(Ok(Message::Text(connect))) = socket.next().await else {
+                    return;
+                };
+                let Ok(RelayEnvelope::ClientConnect { target, .. }) =
+                    serde_json::from_str(&connect)
+                else {
+                    return;
+                };
+                let connected = RelayEnvelope::ClientConnected {
+                    target,
+                    daemon_public_key: pub_key,
+                    ice_servers: Vec::new(),
+                };
+                socket
+                    .send(Message::Text(
+                        serde_json::to_string(&connected).unwrap().into(),
+                    ))
+                    .await
+                    .unwrap();
+                while let Some(Ok(Message::Text(frame))) = socket.next().await {
+                    let Ok(RelayEnvelope::ClientRequest {
+                        request_id,
+                        encrypted_request,
+                        ..
+                    }) = serde_json::from_str(&frame)
+                    else {
+                        continue;
+                    };
+                    let decrypted = relay_crypto::decrypt_payload_for_private_key(
+                        &priv_key,
+                        &encrypted_request,
+                    )
+                    .unwrap();
+                    let client_pub = decrypted.sender_public_key;
+                    let envelope: serde_json::Value =
+                        serde_json::from_slice(&decrypted.plaintext).unwrap();
+                    let req: LocalDaemonRequest =
+                        serde_json::from_value(envelope["request"].clone()).unwrap();
+                    let caller = target_router
+                        .local_command_caller(
+                            KernelCommandSource::LocalCli,
+                            KernelConnectionClass::Terminal,
+                        )
+                        .await;
+                    let command = KernelCommand::from_local_request_with_caller(
+                        format!("gw-{request_id}"),
+                        KernelCommandSource::LocalCli,
+                        caller,
+                        None,
+                        None,
+                        &req,
+                    );
+                    let response = match target_router.dispatch(command, req).await {
+                        Ok(resp) => {
+                            let payload = serde_json::to_string(&resp).unwrap();
+                            RelayEnvelope::ClientResponse {
+                                request_id,
+                                encrypted_response: Some(
+                                    relay_crypto::encrypt_payload_for_peer(
+                                        &priv_key,
+                                        &client_pub,
+                                        payload.as_bytes(),
+                                    )
+                                    .unwrap(),
+                                ),
+                                error: None,
+                            }
+                        }
+                        Err(err) => RelayEnvelope::ClientResponse {
+                            request_id,
+                            encrypted_response: None,
+                            error: Some(RelayError {
+                                code: "machines".into(),
+                                message: err.to_string(),
+                                retryable: false,
+                            }),
+                        },
+                    };
+                    if socket
+                        .send(Message::Text(
+                            serde_json::to_string(&response).unwrap().into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    // Configure caller kernel A with the loopback Cloud API, relay, and kernel-b presence.
+    let state_a = f.router.runtime_state();
+    let owner_id = f
+        .router
+        .app
+        .lock()
+        .await
+        .sessions()
+        .get_session(&f.session_id)
+        .unwrap()
+        .owner_user_id()
+        .to_owned();
+    let mut cfg = f.router.config_projection.snapshot();
+    cfg.relay_url = Some(relay_url.clone());
+    cfg.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        kernel_id: Some(cfg.daemon_id.clone()),
+        kernel_credential: Some("synthetic-test-credential".into()),
+        kernel_public_key_thumbprint: None,
+        api_url,
+        email: "user@example.test".into(),
+        account_id: "account".into(),
+        user_id: owner_id,
+        account_slug: "account".into(),
+        realm_id: "realm".into(),
+        relay_url,
+        issuer_id: "issuer".into(),
+        client_id: None,
+        client_alias: None,
+        machine_id: None,
+        machine_credential: None,
+        cloud_session_token: None,
+        cloud_session_expires_at_ms: None,
+        kernel_unlinked: false,
+        kernel_removal_pending: false,
+        token_expires_at_ms: None,
+    });
+    f.router.config_projection.update(cfg);
+    f.router.remote_relay_inventory_projection.update(
+        Default::default(),
+        vec![RelayKernelPresence {
+            kernel_id: "kernel-b".into(),
+            machine_id: "machine-b".into(),
+            public_key: target_public_key,
+            machine_alias: Some("kernel-b".into()),
+            relay_alias: None,
+            kernel_alias: None,
+            capabilities: vec!["kernel_gateway_v1".into()],
+            available_providers: vec![],
+            provider_accounts: vec![],
+            accepting_remote_leases: false,
+            leased_agent_count: 0,
+            local_session_count: 0,
+            local_protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
+            kernel_started_at_ms: None,
+        }],
+    );
+
+    // 1) Forget `offline-laptop-b` on kernel-b through the agent room command.
+    let forgot = f
+        .run(
+            "machines",
+            serde_json::json!({
+                "action": "forget",
+                "machine_ref": "offline-laptop-b",
+                "machine": "kernel-b",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(forgot.ok, "{:?}", forgot.payload);
+    assert!(
+        state_a
+            .forgotten_remote_machine_id("offline-laptop-b")
+            .is_err(),
+        "forget on kernel-b must not populate kernel-a's forgotten map"
+    );
+    assert_eq!(
+        target_router
+            .runtime_state()
+            .forgotten_remote_machine_id("offline-laptop-b")
+            .as_deref(),
+        Ok("offline-laptop-b"),
+        "kernel-b holds the forgotten registration"
+    );
+
+    // 2) `undo_forget` on kernel-b refuses a never-forgotten pending machine and leaves it unapproved.
+    let never_forgotten = f
+        .run(
+            "machines",
+            serde_json::json!({
+                "action": "undo_forget",
+                "machine_ref": "pending-b",
+                "machine": "kernel-b",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        never_forgotten.contains("forgotten"),
+        "expected forgotten-only refusal on kernel-b, got: {never_forgotten}"
+    );
+    assert!(DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .any(|m| m.machine_id == "pending-b" && !m.approved));
+
+    // 3) `undo_forget` on kernel-b refuses an ambiguous forgotten name and leaves both forgotten.
+    let ambiguous = f
+        .run(
+            "machines",
+            serde_json::json!({
+                "action": "undo_forget",
+                "machine_ref": "Twin Remote",
+                "machine": "kernel-b",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        ambiguous.contains("twin-b1") && ambiguous.contains("twin-b2"),
+        "{ambiguous}"
+    );
+
+    // 4) `undo_forget` on kernel-b restores `offline-laptop-b` by its unique display name and keeps
+    //    its pairing metadata intact.
+    let undone = f
+        .run(
+            "machines",
+            serde_json::json!({
+                "action": "undo_forget",
+                "machine_ref": "Remote Laptop",
+                "machine": "kernel-b",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(undone.ok, "{:?}", undone.payload);
+    assert_eq!(
+        undone.payload["RemoteMachineApproved"]["machine"]["machine_id"],
+        "offline-laptop-b"
+    );
+    let restored = DaemonConfig::machine_registry_entries()
+        .into_iter()
+        .find(|m| m.machine_id == "offline-laptop-b")
+        .expect("restored registration persisted");
+    assert_eq!(
+        restored.public_key_thumbprint.as_deref(),
+        Some("thumb-remote-b")
+    );
+    assert_eq!(restored.paired_at_ms, Some(1_699_500_000_000));
+    assert_eq!(restored.directory.as_deref(), Some("cloud:realm-b"));
+
+    relay_task.abort();
+    api_task.abort();
 }

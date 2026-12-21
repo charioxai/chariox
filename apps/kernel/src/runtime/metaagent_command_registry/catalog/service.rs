@@ -32,7 +32,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         examples: &["machines list_processes", r#"machines forget '{"machine_ref":"old-laptop"}'"#],
         tags: &["machines", "processes", "context", "forget"], intents: &["list or stop machine processes", "copy context to a machine", "forget an offline machine"],
         scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
-        description: "list_processes {session_id?, provider?}; stop_processes {session_id, process_id or agent_id}; start_process_now {session_id, process_id}; run_process_remotely {session_id, process_id, destination_machine?}; teardown_providers {provider?, force?} (every provider process, or one provider's); copy_context {ticket or owner_managed, launch_id?}; copy_context_status {context_id}; copy_context_target {context_id, plan_digest}; list_remote; forget {machine_ref}; undo_forget {machine_ref} (forgotten here, by id or a unique name); forget_gateway {name}. All but undo_forget take machine?.",
+        description: "list_processes {session_id?, provider?}; stop_processes {session_id, process_id or agent_id}; start_process_now {session_id, process_id}; run_process_remotely {session_id, process_id, destination_machine?}; teardown_providers {provider?, force?} (every provider process, or one provider's); copy_context {ticket or owner_managed, launch_id?}; copy_context_status {context_id}; copy_context_target {context_id, plan_digest}; list_remote; forget {machine_ref}; undo_forget {machine_ref} (forgotten on that kernel, by id or a unique name); forget_gateway {name}. Each takes machine?.",
     },
     // Rows 1142–1143: the person's Voice/Dictation settings and Slices page.
     MetaCommandDoc {

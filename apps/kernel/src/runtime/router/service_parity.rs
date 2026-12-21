@@ -645,20 +645,19 @@ impl CommandRouter {
                     machine_ref: non_empty(MACHINES, "machine_ref", machine_ref)?,
                 }),
             ),
-            // Undo restores only a machine forgotten here, named without ambiguity; approving a
-            // machine that was never forgotten stays the person's own Approve (row 1141 review, P2).
-            MachinesCommand::UndoForget { machine_ref } => {
-                let machine_id = self
-                    .runtime_state
-                    .forgotten_remote_machine_id(&non_empty(MACHINES, "machine_ref", machine_ref)?)
-                    .map_err(|message| bad_args(MACHINES, message))?;
-                (
-                    None,
-                    LocalDaemonRequest::ApproveRemoteMachine(ApproveRemoteMachineRequest {
-                        machine_ref: machine_id,
-                    }),
-                )
-            }
+            // Undo restores only a machine forgotten on the target kernel, named without
+            // ambiguity; approving a machine that was never forgotten stays the person's own
+            // Approve (row 1141 review, P2).
+            MachinesCommand::UndoForget {
+                machine_ref,
+                machine,
+            } => (
+                machine,
+                LocalDaemonRequest::ApproveRemoteMachine(ApproveRemoteMachineRequest {
+                    machine_ref: non_empty(MACHINES, "machine_ref", machine_ref)?,
+                    forgotten_only: true,
+                }),
+            ),
             MachinesCommand::ForgetGateway { name, machine } => (
                 machine,
                 LocalDaemonRequest::ForgetGatewayKernel(ForgetGatewayKernelRequest {

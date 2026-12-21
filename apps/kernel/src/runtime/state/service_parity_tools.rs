@@ -324,9 +324,11 @@ pub(crate) enum MachinesCommand {
         #[serde(default)]
         machine: Option<String>,
     },
-    /// A machine forgotten on this kernel, named by its id or a name no other forgotten machine has.
+    /// A machine forgotten on this kernel (or `machine`), named by its id or a unique name.
     UndoForget {
         machine_ref: String,
+        #[serde(default)]
+        machine: Option<String>,
     },
     ForgetGateway {
         name: String,
@@ -360,13 +362,27 @@ impl KernelRuntimeState {
         &self,
         machine_ref: &str,
     ) -> Option<crate::config::PersistedMachineRegistration> {
+        self.take_forgotten_remote_machine_strict(machine_ref).ok()
+    }
+
+    /// Atomically resolves and removes a forgotten remote machine by id or unambiguous display
+    /// name; refuses unknown or ambiguous names without disturbing any entry.
+    pub(crate) fn take_forgotten_remote_machine_strict(
+        &self,
+        machine_ref: &str,
+    ) -> Result<crate::config::PersistedMachineRegistration, String> {
         let mut map = self
             .owned
             .forgotten_remote_machines
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = forgotten_key(&map, machine_ref).ok()?;
-        map.remove(&key)
+        let key = forgotten_key(&map, machine_ref)?;
+        map.remove(&key).ok_or_else(|| {
+            format!(
+                "no machine named `{}` was forgotten on this kernel",
+                machine_ref.trim()
+            )
+        })
     }
 
     /// The id of the machine `machine_ref` names among those forgotten on this kernel: its id, or
