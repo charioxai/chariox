@@ -489,32 +489,35 @@ function nested(selector: string, parent: string): string {
   let out = ''
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i]!
-    const part = item.includes('&') ? replaceAmpersand(item, is) : `${is} ${item}`
+    const { out: substituted, replaced } = item.includes('&') ? replaceAmpersand(item, is) : { out: item, replaced: false }
+    const part = replaced ? substituted : `${is} ${item}`
     out = i === 0 ? part : `${out}, ${part}`
   }
   return out
 }
-// A selector list's items: its commas outside strings, brackets and parentheses.
+// A selector list's items: its commas outside strings, escapes, brackets and parentheses.
 function splitList(selector: string): string[] {
   const out: string[] = []; let depth = 0, quote = '', start = 0
   for (let i = 0; i < selector.length; i++) {
     const c = selector[i]!
     if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue }
-    if (c === '"' || c === "'") quote = c; else if (c === '(' || c === '[') depth++; else if (c === ')' || c === ']') depth--
+    if (c === '\\') { i++; continue }
+    if (c === '"' || c === "'") quote = c; else if (c === '(' || c === '[') depth++; else if (c === ')' || c === ']') depth = Math.max(0, depth - 1)
     else if (c === ',' && depth === 0) { out.push(selector.slice(start, i).trim()); start = i + 1 }
   }
   out.push(selector.slice(start).trim())
   return out
 }
-function replaceAmpersand(selector: string, replacement: string): string {
-  let out = '', quote = '', bracket = 0
+function replaceAmpersand(selector: string, replacement: string): { out: string; replaced: boolean } {
+  let out = '', quote = '', bracket = 0, replaced = false
   for (let i = 0; i < selector.length; i++) {
     const c = selector[i]!
     if (quote) { out += c; if (c === '\\') out += selector[++i] ?? ''; else if (c === quote) quote = ''; continue }
-    if (c === '"' || c === "'") quote = c; else if (c === '[') bracket++; else if (c === ']') bracket--
-    out += c === '&' && bracket === 0 ? replacement : c
+    if (c === '\\') { out += c + (selector[++i] ?? ''); continue }
+    if (c === '"' || c === "'") quote = c; else if (c === '[') bracket++; else if (c === ']') bracket = Math.max(0, bracket - 1)
+    if (c === '&' && bracket === 0) { out += replacement; replaced = true } else out += c
   }
-  return out
+  return { out, replaced }
 }
 // A skin rule's element is what matches() can answer: `body:has(.x)::-webkit-scrollbar` -> `body:has(.x)`.
 const subject = (selector: string) => selector.replace(/::-webkit-scrollbar[\w-]*(?=\s*(,|$))/g, '')
