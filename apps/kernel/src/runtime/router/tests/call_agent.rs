@@ -3796,65 +3796,6 @@ fn call_agent_transient_failure_retries_turn_with_call_context_before_handing_ov
     let state = rig.harness.runtime_state();
     let ringing = rig.ring("+12025550192");
     rig.call(CallCommand::Answer {
-
-fn row_1281_call_status_exposes_default_prompt_and_active_call_composes_additions_with_audit_version(
-) {
-    crate::test_support::isolated_env_test!();
-    let rig = Rig::new("row-1281-call-agent-prompt");
-
-    // 1. Status exposes the read-only versioned Chariox default call-agent prompt.
-    let status_json = serde_json::to_value(rig.status()).unwrap();
-    let default_prompt = &status_json["default_system_prompt"];
-    assert_eq!(
-        default_prompt["version"],
-        serde_json::json!("call-agent-default-v1"),
-        "status must expose versioned read-only Chariox default prompt: {status_json}"
-    );
-    let default_text = default_prompt["prompt"]
-        .as_str()
-        .expect("default prompt text");
-    assert!(
-        default_text.contains("assistant") && default_text.contains("likely scam"),
-        "default prompt must carry Chariox call safety rules: {default_text}"
-    );
-
-    // 2. Person saves editable additions via SetPolicy (per-agent on CallAgentChoice).
-    let set_policy_req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
-        "Call": {
-            "command": {
-                "op": "set_policy",
-                "policy": {
-                    "inbound_mode": "ask_owner",
-                    "allowed_numbers": [],
-                    "blocked_numbers": [],
-                    "outbound_requires_confirmation": true,
-                    "outbound_allowed_numbers": [],
-                    "max_call_duration_secs": 600,
-                    "call_agent": {
-                        "provider": "dev-stub",
-                        "model": "workflow-test-idle",
-                        "account_id": null,
-                        "system_prompt_additions": "Always offer a callback after 14:00 Helsinki time."
-                    }
-                }
-            }
-        }
-    }))
-    .expect("set_policy accepts call_agent.system_prompt_additions");
-    let resp = rig
-        .harness
-        .dispatch(set_policy_req)
-        .expect("set_policy saves");
-    let resp_json = serde_json::to_value(&resp).unwrap();
-    assert_eq!(
-        resp_json["Call"]["result"]["status"]["policy"]["call_agent"]["system_prompt_additions"],
-        serde_json::json!("Always offer a callback after 14:00 Helsinki time.")
-    );
-
-    // 3. Answering an incoming call composes read-only Chariox defaults BEFORE person additions
-    //    and records the prompt version in call.audit.
-    let ringing = rig.ring("+358405551281");
-    let CallResult::Call { call: answered, .. } = rig.call(CallCommand::Answer {
         call_id: ringing.call_id.clone(),
         handler: CallHandlerChoice::Agent {
             instruction: "Take a message.".into(),
@@ -3968,6 +3909,69 @@ fn row_1281_call_status_exposes_default_prompt_and_active_call_composes_addition
     assert_plain(card.message());
 }
 
+#[test]
+fn row_1281_call_status_exposes_default_prompt_and_active_call_composes_additions_with_audit_version(
+) {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1281-call-agent-prompt");
+
+    // 1. Status exposes the read-only versioned Chariox default call-agent prompt.
+    let status_json = serde_json::to_value(rig.status()).unwrap();
+    let default_prompt = &status_json["default_system_prompt"];
+    assert_eq!(
+        default_prompt["version"],
+        serde_json::json!("call-agent-default-v1"),
+        "status must expose versioned read-only Chariox default prompt: {status_json}"
+    );
+    let default_text = default_prompt["prompt"]
+        .as_str()
+        .expect("default prompt text");
+    assert!(
+        default_text.contains("assistant") && default_text.contains("likely scam"),
+        "default prompt must carry Chariox call safety rules: {default_text}"
+    );
+
+    // 2. Person saves editable additions via SetPolicy (per-agent on CallAgentChoice).
+    let set_policy_req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+        "Call": {
+            "command": {
+                "op": "set_policy",
+                "policy": {
+                    "inbound_mode": "ask_owner",
+                    "allowed_numbers": [],
+                    "blocked_numbers": [],
+                    "outbound_requires_confirmation": true,
+                    "outbound_allowed_numbers": [],
+                    "max_call_duration_secs": 600,
+                    "call_agent": {
+                        "provider": "dev-stub",
+                        "model": "workflow-test-idle",
+                        "account_id": null,
+                        "system_prompt_additions": "Always offer a callback after 14:00 Helsinki time."
+                    }
+                }
+            }
+        }
+    }))
+    .expect("set_policy accepts call_agent.system_prompt_additions");
+    let resp = rig
+        .harness
+        .dispatch(set_policy_req)
+        .expect("set_policy saves");
+    let resp_json = serde_json::to_value(&resp).unwrap();
+    assert_eq!(
+        resp_json["Call"]["result"]["status"]["policy"]["call_agent"]["system_prompt_additions"],
+        serde_json::json!("Always offer a callback after 14:00 Helsinki time.")
+    );
+
+    // 3. Answering an incoming call composes read-only Chariox defaults BEFORE person additions
+    //    and records the prompt version in call.audit.
+    let ringing = rig.ring("+358405551281");
+    let CallResult::Call { call: answered, .. } = rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
     }) else {
         panic!("expected answered call");
     };
@@ -4093,7 +4097,6 @@ fn row_1281_per_agent_additions_override_default_choice_and_person_call_omits_pr
     assert_eq!(person_answered.audit.system_prompt_version, None);
 }
 
-#[test]
 fn row_1425_hand_to_agent_transitions_person_call_to_call_agent_and_take_over_returns_it() {
     crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-1425-hand-to-agent");

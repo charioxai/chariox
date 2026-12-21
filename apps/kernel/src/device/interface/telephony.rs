@@ -121,6 +121,43 @@ impl ModemBackend for SocketModemBackend {
         })
     }
 
+    fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>> {
+        let modem_id = modem_id.to_string();
+        Box::pin(async move {
+            let calls = self.list_calls(&modem_id).await?;
+            Ok(calls.into_iter().map(|call| call.id).collect())
+        })
+    }
+
+    fn read_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+        let modem_id = modem_id.to_string();
+        let call_id = call_id.to_string();
+        Box::pin(async move {
+            crate::calls::validate_call_id(&call_id)?;
+            let calls = self.list_calls(&modem_id).await?;
+            calls
+                .into_iter()
+                .find(|call| call.id == call_id)
+                .ok_or_else(|| {
+                    crate::calls::refuse(
+                        "calls_not_found",
+                        format!("No call `{call_id}` on modem `{modem_id}`."),
+                        false,
+                    )
+                })
+        })
+    }
+
+    fn delete_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+        let checked = crate::calls::validate_modem_id(modem_id)
+            .and_then(|_| crate::calls::validate_call_id(call_id))
+            .map(|_| ());
+        Box::pin(async move {
+            checked?;
+            Ok(())
+        })
+    }
+
     fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall> {
         let params = json!(telephony::DialParams {
             modem_id: modem_id.into(),

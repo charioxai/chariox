@@ -613,22 +613,10 @@ impl<'a> ProviderProcessTracker<'a> {
     }
 
     fn reap_idle_assistant_external_runs(
-    /// Parks idle structured provider CLI runs (e.g. resident `claude` processes)
-    /// once they exceed `idle_ttl_ms` without active prompts or workflows, using
-    /// `ProviderRunService::park_run_provider_only` so the next prompt resumes
-    /// seamlessly with `--resume` and zero lost conversation state.
-    fn park_idle_provider_runs(
         &mut self,
         now_ms: u64,
         idle_ttl_ms: u64,
     ) -> Result<usize, DaemonError> {
-        let busy_runs: BTreeSet<String> = self
-            .app
-            .providers
-            .run_actor_mailbox()
-            .busy_runs()
-            .into_iter()
-            .collect();
         let candidates = self
             .app
             .providers
@@ -639,23 +627,6 @@ impl<'a> ProviderProcessTracker<'a> {
             .filter(|run| Self::idle_assistant_run_reapable(self.app, run))
             .collect::<Vec<_>>();
         let mut reaped = 0usize;
-            .filter(|run| {
-                run.adapter_key() == "claude"
-                    && run.client_interface().is_chariox()
-                    && matches!(
-                        run.state(),
-                        ProviderRunState::Running | ProviderRunState::Parked
-                    )
-                    && !busy_runs.contains(run.id())
-                    && now_ms.saturating_sub(run.last_activity_at_ms()) >= idle_ttl_ms
-                    && self
-                        .app
-                        .providers
-                        .claude_run_has_live_unparked_process(run.id())
-            })
-            .collect::<Vec<_>>();
-
-        let mut parked_count = 0usize;
         for run in candidates {
             let Ok(session) = self.app.sessions.get_session(run.session_id()) else {
                 continue;
@@ -684,6 +655,50 @@ impl<'a> ProviderProcessTracker<'a> {
             reaped += 1;
         }
         Ok(reaped)
+    }
+
+    /// Parks idle structured provider CLI runs (e.g. resident `claude` processes)
+    /// once they exceed `idle_ttl_ms` without active prompts or workflows, using
+    /// `ProviderRunService::park_run_provider_only` so the next prompt resumes
+    /// seamlessly with `--resume` and zero lost conversation state.
+    fn park_idle_provider_runs(
+        &mut self,
+        now_ms: u64,
+        idle_ttl_ms: u64,
+    ) -> Result<usize, DaemonError> {
+        let busy_runs: BTreeSet<String> = self
+            .app
+            .providers
+            .run_actor_mailbox()
+            .busy_runs()
+            .into_iter()
+            .collect();
+        let candidates = self
+            .app
+            .providers
+            .list_runs()
+            .into_iter()
+            .filter(|run| {
+                run.adapter_key() == "claude"
+                    && run.client_interface().is_chariox()
+                    && matches!(
+                        run.state(),
+                        ProviderRunState::Running | ProviderRunState::Parked
+                    )
+                    && !busy_runs.contains(run.id())
+                    && now_ms.saturating_sub(run.last_activity_at_ms()) >= idle_ttl_ms
+                    && self
+                        .app
+                        .providers
+                        .claude_run_has_live_unparked_process(run.id())
+            })
+            .collect::<Vec<_>>();
+
+        let mut parked_count = 0usize;
+        for run in candidates {
+            let Ok(session) = self.app.sessions.get_session(run.session_id()) else {
+                continue;
+            };
             let has_active_workflow = session.workflow_runs().iter().any(|wf| {
                 !matches!(
                     wf.status(),

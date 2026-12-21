@@ -1113,7 +1113,7 @@ impl crate::runtime::app_oauth::OAuthVaultFlowStore for KernelVaultOAuthFlowStor
         else {
             return Ok(None);
         };
-        let lookup = |key: &str| -> Result<Option<String>, crate::runtime::app_oauth::OAuthError> {
+        let lookup = |key: &str| -> Result<Option<zeroize::Zeroizing<String>>, crate::runtime::app_oauth::OAuthError> {
             match service.vault_secret_for_oauth_client(key) {
                 Ok(val) => Ok(val),
                 // Several entries match: tell the owner which key to clean up instead of asking them

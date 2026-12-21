@@ -855,6 +855,46 @@ async fn direct_signal_request_survives_absent_and_disconnecting_relay() {
         .peer_direct
         .test_install_link("worker", &worker.relay_public_key, sender);
     let waiter = enqueue_peer_request_to_known_kernel_via_relay_with_timeout(
+        &home,
+        &state,
+        ClientTarget {
+            daemon_id: Some("worker".into()),
+            daemon_alias: None,
+        },
+        &worker.relay_public_key,
+        RelayPeerRequest::Ping {
+            value: "direct".into(),
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("an authenticated direct link needs no relay sender");
+    let rtc_dial::DialCommand::Send(frame) = rx.try_recv().unwrap() else {
+        panic!("expected direct request");
+    };
+    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+    connection_state::set_disconnected(&state).await;
+    let response = RelayPeerResponse::Pong {
+        value: "direct".into(),
+        daemon_id: "worker".into(),
+        relay_peer_protocol_version: None,
+    };
+    let encrypted = relay_crypto::encrypt_payload_for_peer(
+        &worker.relay_private_key,
+        &home.relay_public_key,
+        &serde_json::to_vec(&response).unwrap(),
+    )
+    .unwrap();
+    resolve_pending_peer_response_for_test(
+        &state,
+        frame["request_id"].as_str().unwrap().into(),
+        "worker".into(),
+        encrypted,
+    )
+    .await;
+    assert_eq!(waiter.wait().await.unwrap(), response);
+    assert!(state.read().await.pending_peer_requests.is_empty());
+}
 
 // Row 979: when a Cloud-enrolled kernel's relay peer request (e.g. account/Environment copy to a
 // newly rented machine) is rejected over the relay with "relay machine identity has expired", it
@@ -1061,22 +1101,6 @@ async fn row979_relay_peer_request_refreshes_cloud_identity_and_replays_once_on_
         },
         &worker.relay_public_key,
         RelayPeerRequest::Ping {
-            value: "direct".into(),
-        },
-        Duration::from_secs(3),
-    )
-    .await
-    .expect("an authenticated direct link needs no relay sender");
-    let rtc_dial::DialCommand::Send(frame) = rx.try_recv().unwrap() else {
-        panic!("expected direct request");
-    };
-    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
-    connection_state::set_disconnected(&state).await;
-    let response = RelayPeerResponse::Pong {
-        value: "direct".into(),
-        daemon_id: "worker".into(),
-        relay_peer_protocol_version: None,
-
             value: "row979-copy".into(),
         },
         Duration::from_secs(5),
@@ -1118,17 +1142,6 @@ async fn row979_relay_peer_request_refreshes_cloud_identity_and_replays_once_on_
         &serde_json::to_vec(&response).unwrap(),
     )
     .unwrap();
-    resolve_pending_peer_response_for_test(
-        &state,
-        frame["request_id"].as_str().unwrap().into(),
-        "worker".into(),
-        encrypted,
-    )
-    .await;
-    assert_eq!(waiter.wait().await.unwrap(), response);
-    assert!(state.read().await.pending_peer_requests.is_empty());
-}
-
     resolve_pending_peer_response_for_test(&state, first_id, "worker".into(), encrypted).await;
     assert!(matches!(
         waiter_task.await.unwrap().unwrap(),

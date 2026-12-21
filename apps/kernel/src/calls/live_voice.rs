@@ -959,6 +959,37 @@ fn ensure_sentence_punct(text: &str) -> String {
     }
 }
 
+fn is_actionable_account_reason(reason: &str) -> bool {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for forbidden in [
+        "kernel",
+        "duplex speech",
+        "voice_duplex",
+        "runtime events",
+        "bounded recovery",
+        "ws://",
+        "wss://",
+    ] {
+        if lower.contains(forbidden) {
+            return false;
+        }
+    }
+    trimmed.starts_with("Your OpenAI account has no API credit.")
+        || trimmed.starts_with("OpenAI refused the saved API key.")
+        || trimmed.starts_with("OpenAI is limiting requests from this account.")
+        || trimmed.starts_with("This OpenAI account cannot use the live voice model.")
+        || trimmed.starts_with("The speech service rejected the API key.")
+        || trimmed.starts_with("The speech service refused the call:")
+        || trimmed.starts_with("The speech service API key")
+        || trimmed.starts_with("Could not read the voice service API key from the Vault.")
+        || trimmed.contains("Settings → Voice")
+        || trimmed.contains("Settings -> Voice")
+}
+
 /// True when a live-voice start error looks transient (network/connect/TLS/WS/opening timeout)
 /// and is worth a short bounded retry before falling back to the phone's local voice.
 /// Account, credit, key, vault, and model-configuration refusals never retry.

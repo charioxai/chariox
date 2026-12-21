@@ -936,6 +936,7 @@ async fn row1430_explicit_remote_falls_back_to_ready_local_on_network_failure_an
     let spec2 = spec_for("unused".into(), MODEL_BYTES);
     let eng2 = Arc::new(ScriptedEngine {
         heard: Mutex::default(),
+        choices: Mutex::default(),
         text: "blackhole recovered locally".into(),
         fail: false,
         released: AtomicUsize::new(0),

@@ -595,7 +595,7 @@ impl KernelRuntimeState {
                 let (call, _) = calls
                     .hand_to_agent(&call_id, binding.clone(), actor)
                     .await?;
-                self.submit_call_prompt(&binding, &call).await?;
+                self.submit_call_prompt(&binding, &call, None).await?;
                 call
             }
             CallCommand::AttachAudio { call_id } => {

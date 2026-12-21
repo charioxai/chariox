@@ -1053,6 +1053,15 @@ async fn hangup_is_idempotent_when_modem_rejects_already_terminated_call_and_pro
         fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
             self.inner.list_calls(modem_id)
         }
+        fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>> {
+            self.inner.list_call_ids(modem_id)
+        }
+        fn read_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+            self.inner.read_call(modem_id, call_id)
+        }
+        fn delete_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+            self.inner.delete_call(modem_id, call_id)
+        }
         fn create_and_start_call(
             &self,
             modem_id: &str,

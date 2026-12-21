@@ -2716,9 +2716,12 @@ mod tests {
     async fn oauth_client_plain_captured_secret_without_client_id_explains_env_and_companion_id() {
         struct PlainSecretOnlyStore;
         impl OAuthVaultFlowStore for PlainSecretOnlyStore {
-            fn load_client_config(&self, vault_key: &str) -> Option<OAuthClientVaultConfig> {
-                (vault_key == "oauth-client-google")
-                    .then(|| OAuthClientVaultConfig::parse("GOCSPX-top-secret-row1324").unwrap())
+            fn load_client_config(
+                &self,
+                vault_key: &str,
+            ) -> Result<Option<OAuthClientVaultConfig>, OAuthError> {
+                Ok((vault_key == "oauth-client-google")
+                    .then(|| OAuthClientVaultConfig::parse("GOCSPX-top-secret-row1324").unwrap()))
             }
 
             fn store_oauth_credential(

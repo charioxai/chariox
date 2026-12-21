@@ -159,9 +159,13 @@ async fn refresh_cloud_relay_identity_and_replay(
         let mut guard = state.write().await;
         let tx = guard.outgoing_tx.clone()?;
         let (new_tx, new_rx) = oneshot::channel();
-        guard
-            .pending_peer_requests
-            .insert(request_id.to_string(), new_tx);
+        guard.pending_peer_requests.insert(
+            request_id.to_string(),
+            PeerReply {
+                direct: false,
+                sender: new_tx,
+            },
+        );
         (tx, new_rx)
     };
     let reauth = RelayEnvelope::DaemonHeartbeat {

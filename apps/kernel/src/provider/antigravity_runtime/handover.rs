@@ -104,6 +104,7 @@ impl AntigravityHandover {
                 active_prompt_request_id: Some(1),
                 active_tool_ids: BTreeSet::new(),
                 tool_calls: BTreeMap::new(),
+                turn_segments: Default::default(),
                 turn_emitted_assistant_output: false,
                 last_context_window: None,
                 active_prompt_accounting: None,

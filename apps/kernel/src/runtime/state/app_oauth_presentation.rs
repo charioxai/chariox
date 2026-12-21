@@ -1475,11 +1475,11 @@ mod tests {
         fn load_client_config(
             &self,
             _vault_key: &str,
-        ) -> Option<crate::runtime::app_oauth::OAuthClientVaultConfig> {
-            Some(crate::runtime::app_oauth::OAuthClientVaultConfig {
+        ) -> Result<Option<crate::runtime::app_oauth::OAuthClientVaultConfig>, OAuthError> {
+            Ok(Some(crate::runtime::app_oauth::OAuthClientVaultConfig {
                 client_id: "row1379-test-client".into(),
                 client_secret: None,
-            })
+            }))
         }
         fn store_oauth_credential(
             &self,

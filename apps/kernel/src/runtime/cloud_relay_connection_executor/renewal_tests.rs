@@ -752,6 +752,7 @@ fn account_grants_require_the_enrolled_realm_and_exact_secure_audience() {
         crate::runtime::cloud_api_client::CloudRuntimeTokenResponse {
             token: format!("header.{payload}.signature"),
             expires_at: String::new(),
+            store_url: None,
         }
     };
     let valid = "wss://selected.example.test/path";

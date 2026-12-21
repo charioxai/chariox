@@ -96,6 +96,7 @@ async fn dispatch_local_terminal_request(
         watch_task: None,
         resource_watch: None,
         outside_wait_requests: Default::default(),
+        local_owner_cloud_bootstrap_requests: Default::default(),
     }));
     let payload = serde_json::to_vec(&KernelIncomingFrame::Request {
         request_id: request_id.to_string(),
