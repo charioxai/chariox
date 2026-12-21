@@ -103,7 +103,7 @@ export function NotesOverlay({ controller, surface, attach, report }: { controll
     fromSelection.current = request
     noteComposer.open(request)
   }
-  const target = surface(), request = noteComposer.current
+  const target = controller.selection && !controller.composing ? surface() : null, request = noteComposer.current
   return <>
     <NoteBubble controller={controller} surface={target} onOpen={anchor => void open(anchor)} />
     {request ? <NoteComposer key={request.quote + request.anchor.x + request.anchor.y + request.comment} request={request} /> : null}
@@ -127,7 +127,7 @@ export function mountNotesOverlay(deps: {
   const selectionLayer = new NoteSelectionLayer({ ...deps, changed: invalidate => { if (!active) return; if (invalidate) controller.cancel(); else void controller.refresh() } })
   const surface = () => selectionLayer.surface()
   const controller = new NotesController({ ...deps, surface }), root = createRoot(element)
-  const stopSelectionUpdates = subscribeNoteSelection(() => flushSync(() => controller.syncSelection()))
+  const stopSelectionUpdates = subscribeNoteSelection(() => { if (controller.hasLiveState()) flushSync(() => controller.syncSelection()) })
   root.render(<NotesOverlay controller={controller} surface={surface} attach={deps.attach} report={deps.report} />)
   const place = () => {
     const parent = overlayParent(document, deps.container?.() ?? null)
@@ -138,9 +138,24 @@ export function mountNotesOverlay(deps: {
     if (element.parentElement !== parent) parent.append(element)
     if (!element.matches(":popover-open")) element.showPopover()
   }
-  // viewer idle: per-frame tracking runs only while the page moves
-  // (input, resize, DOM changes, and 1 s after); an idle page draws no frames.
-  let frame = 0, until = 0
+  // viewer idle: per-frame tracking runs only while a note bubble, composer, or live selection
+  // state is active (input, resize, DOM changes, and 1 s after); idle scrolling draws no frames
+  // and runs no elementFromPoint() hit-tests.
+  let frame = 0, until = 0, framesDirty = true, placeDirty = false
+  const hasOverlayWork = () => controller.hasLiveState() || noteComposer.current !== null
+  const scheduleWatch = () => { if (active && !frame) frame = requestAnimationFrame(watch) }
+  const wake = () => { if (!hasOverlayWork()) return; until = performance.now() + 1000; scheduleWatch() }
+  const wakeFrames = () => { framesDirty = true; scheduleWatch() }
+  const onFrameLoad = (event: Event) => { if ((event.target as Element | null)?.localName === "iframe") wakeFrames() }
+  const hasMatchingElement = (nodes: NodeList, tag: string): boolean => {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i]!
+      if (node.nodeType === 1 && ((node as Element).localName === tag || (node as Element).getElementsByTagName(tag).length > 0)) return true
+    }
+    return false
+  }
+  const stopControllerWatch = controller.subscribe(() => { if (controller.hasLiveState()) wake() })
+  const stopComposerWatch = noteComposer.subscribe(() => { if (noteComposer.current) wake() })
   // A new press (also inside the mirrored page) ends a cancelled selection's dismissal: selecting the same text again shows the bubble again.
   const frames = new Map<Document, MutationObserver>(), pressed = (event: Event) => { if (event.isTrusted) controller.forgetDismissal() }
   const selectionCleared = (event: Event) => {
@@ -156,7 +171,7 @@ export function mountNotesOverlay(deps: {
     doc.removeEventListener("pointerdown", pressStart, true)
     doc.removeEventListener("keydown", selectionKeyDown, true)
     for (const type of ["pointerup", "pointercancel", "keyup"]) doc.removeEventListener(type, settled, true)
-    doc.removeEventListener("load", wake, true)
+    doc.removeEventListener("load", onFrameLoad, true)
     frames.get(doc)?.disconnect()
     frames.delete(doc)
   }
@@ -171,8 +186,11 @@ export function mountNotesOverlay(deps: {
       if (!frames.has(doc)) {
         doc.addEventListener("selectionchange", selectionCleared, true)
         doc.addEventListener("pointerdown", pressed, true)
-        doc.addEventListener("load", wake, true)
-        const watcher = new MutationObserver(wake)
+        doc.addEventListener("load", onFrameLoad, true)
+        const watcher = new MutationObserver(records => {
+          if (records.some(record => hasMatchingElement(record.addedNodes, "iframe") || (frames.size > 1 && hasMatchingElement(record.removedNodes, "iframe")))) wakeFrames()
+          else if (hasOverlayWork()) wake()
+        })
         watcher.observe(doc, { childList: true, subtree: true })
         frames.set(doc, watcher)
         // Selection gestures inside the mirrored page end in that document, not in this one.
@@ -184,15 +202,23 @@ export function mountNotesOverlay(deps: {
     }
   }
   window.addEventListener("pointerdown", pressed, true)
-  const watch = () => { frame = 0; place()
-    // Mirror navigation and tab closure retire entire document subtrees.
-    if (frames.size > 0 || document.getElementsByTagName("iframe").length > 0) {
-      const reachable = new Set<Document>()
-      hookFrames(document, reachable)
-      for (const doc of frames.keys()) if (!reachable.has(doc)) unhookFrame(doc)
+  const watch = () => {
+    frame = 0
+    const live = hasOverlayWork()
+    if (placeDirty || live) { placeDirty = false; place() }
+    if (framesDirty) {
+      framesDirty = false
+      if (frames.size > 0 || document.getElementsByTagName("iframe").length > 0) {
+        const reachable = new Set<Document>()
+        hookFrames(document, reachable)
+        for (const doc of frames.keys()) if (!reachable.has(doc)) unhookFrame(doc)
+      }
     }
-    controller.syncTarget(); if (active && performance.now() < until) frame = requestAnimationFrame(watch) }
-  const wake = () => { until = performance.now() + 1000; if (active && !frame) frame = requestAnimationFrame(watch) }
+    if (live) {
+      controller.syncTarget()
+      if (active && performance.now() < until) frame = requestAnimationFrame(watch)
+    }
+  }
   const moves = ["resize", "pointermove", "pointerdown", "wheel", "keydown", "scroll"]
   for (const type of moves) window.addEventListener(type, wake, { capture: true, passive: true })
   // A finished drag or shift-arrow selection shows the bubble without waiting for the 1 s poll.
@@ -233,17 +259,32 @@ export function mountNotesOverlay(deps: {
   window.addEventListener("keydown", selectionKeyDown, { capture: true, passive: true })
   window.addEventListener("keyup", settled, { capture: true, passive: true })
   place()
-  document.addEventListener("load", wake, true)
-  const observer = new MutationObserver(wake); observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] })
+  document.addEventListener("load", onFrameLoad, true)
+  const observer = new MutationObserver(records => {
+    const parent = element.parentElement
+    let needsFrames = false
+    let needsPlace = !parent || !parent.isConnected || (parent.localName !== "dialog" && parent !== (deps.container?.() ?? document.body))
+    for (const record of records) {
+      if (record.type === "attributes") { needsPlace = true; continue }
+      if (hasMatchingElement(record.addedNodes, "iframe") || hasMatchingElement(record.removedNodes, "iframe")) needsFrames = true
+      if (hasMatchingElement(record.addedNodes, "dialog") || hasMatchingElement(record.removedNodes, "dialog")) needsPlace = true
+    }
+    if (needsFrames) framesDirty = true
+    if (needsPlace) placeDirty = true
+    if (hasOverlayWork()) wake()
+    else if (needsFrames || needsPlace) scheduleWatch()
+  })
+  observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] })
   const disposeSelection = selectionLayer.mount(() => controller.composing)
   const poll = async () => { await controller.refresh(); if (active) timer = setTimeout(() => void poll(), 1000) }
-  wake()
+  wakeFrames()
+  if (hasOverlayWork()) wake()
   void poll()
   return () => {
-    active = false; cancelAnimationFrame(frame); if (timer) clearTimeout(timer); noteComposer.close(); controller.dispose(); observer.disconnect(); document.removeEventListener("load", wake, true)
+    active = false; cancelAnimationFrame(frame); if (timer) clearTimeout(timer); noteComposer.close(); controller.dispose(); observer.disconnect(); document.removeEventListener("load", onFrameLoad, true)
     for (const type of moves) window.removeEventListener(type, wake, { capture: true })
     window.removeEventListener("pointerdown", pressStart, { capture: true }); window.removeEventListener("pointerup", settled, { capture: true }); window.removeEventListener("pointercancel", settled, { capture: true }); window.removeEventListener("keyup", settled, { capture: true }); window.removeEventListener("keydown", selectionKeyDown, { capture: true })
     window.removeEventListener("pointerdown", pressed, true); for (const doc of frames.keys()) unhookFrame(doc)
-    stopSelectionUpdates(); disposeSelection(); root.unmount(); element.remove()
+    stopControllerWatch(); stopComposerWatch(); stopSelectionUpdates(); disposeSelection(); root.unmount(); element.remove()
   }
 }
