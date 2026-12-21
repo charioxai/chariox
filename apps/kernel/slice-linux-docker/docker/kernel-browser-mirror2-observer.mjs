@@ -2281,9 +2281,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // A region hit testing cannot see (pointer-events: none) is ordered by CSS painting order in one provable case: it paints at a
       // negative z-index directly in the root stacking context (no ancestor makes one), so anything whose root-level painter is
       // in flow or at z-index >= 0 paints above it (subvysion's fixed z-index -1 video under its z-index 4 canvas).
-      const rootPainter = e => { let out = e; for (let at = e.parentElement; at && at !== e.ownerDocument.documentElement; at = at.parentElement) if (makesContext(at)) out = at; return out; };
-      const belowAll = node => { const st = getComputedStyle(node); return st.position !== 'static' && parseInt(st.zIndex, 10) < 0 && rootPainter(node) === node; };
-      const notBelow = e => { const p = rootPainter(e), st = getComputedStyle(p); return st.position === 'static' && !makesContext(p) || st.zIndex === 'auto' || parseInt(st.zIndex, 10) >= 0; };
+      const viewStyle = el => (el.ownerDocument?.defaultView ?? window).getComputedStyle(el);
+      const rootPainter = e => { let out = e; for (let at = flatAncestor(e), d = 0; at && d < DEPTH && at !== e.ownerDocument.documentElement; d++, at = flatAncestor(at)) if (makesContext(at)) out = at; return out; };
+      const belowAll = node => { const st = viewStyle(node); return st.position !== 'static' && parseInt(st.zIndex, 10) < 0 && rootPainter(node) === node; };
+      const notBelow = e => { const p = rootPainter(e), st = viewStyle(p); return st.position === 'static' && !makesContext(p) || st.zIndex === 'auto' || parseInt(st.zIndex, 10) >= 0; };
       for (const id of list) {
         const node = nodes.get(id);
         if (!node?.isConnected || kindOf.get(id) !== 'tile' || node.namespaceURI !== HTML) continue;

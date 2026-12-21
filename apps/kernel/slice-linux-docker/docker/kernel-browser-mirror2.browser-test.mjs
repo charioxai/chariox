@@ -4359,3 +4359,47 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('row 1449: coveredBy rootPainter walks Shadow DOM slots and hosts for negative z-index tiles', () => mirrored(
+  `<html><body style="margin:0;background:#fff">
+    <!-- 1) z-index:-1 canvas slotted into z-index:10 shadow wrapper paints IN FRONT of z-index:1 opaque canvas -->
+    <canvas id="bgCover" width="120" height="80" style="position:fixed;left:10px;top:10px;width:120px;height:80px;z-index:1;display:block"></canvas>
+    <div id="fgHost"><canvas id="fgTile" slot="fg" width="120" height="80" style="position:fixed;left:10px;top:10px;width:120px;height:80px;z-index:-1;pointer-events:none;display:block"></canvas></div>
+
+    <!-- 2) opaque canvas slotted into z-index:-2 shadow wrapper paints BEHIND root z-index:-1 canvas -->
+    <canvas id="midTile" width="120" height="80" style="position:fixed;left:150px;top:10px;width:120px;height:80px;z-index:-1;pointer-events:none;display:block"></canvas>
+    <div id="deepHost"><canvas id="deepCover" slot="deep" width="120" height="80" style="position:fixed;left:150px;top:10px;width:120px;height:80px;display:block"></canvas></div>
+
+    <!-- 3) Control: root z-index:-1 canvas genuinely covered by z-index:4 opaque canvas -->
+    <canvas id="realBg" width="120" height="80" style="position:fixed;left:290px;top:10px;width:120px;height:80px;z-index:-1;pointer-events:none;display:block"></canvas>
+    <canvas id="realCover" width="120" height="80" style="position:fixed;left:290px;top:10px;width:120px;height:80px;z-index:4;display:block"></canvas>
+
+    <script>
+      const s1 = document.getElementById('fgHost').attachShadow({ mode: 'open' });
+      s1.innerHTML = '<div style="position:relative;z-index:10"><slot name="fg"></slot></div>';
+      const s2 = document.getElementById('deepHost').attachShadow({ mode: 'open' });
+      s2.innerHTML = '<div style="position:relative;z-index:-2"><slot name="deep"></slot></div>';
+      for (const [id, color] of [['bgCover', '#224466'], ['fgTile', '#00cc66'], ['midTile', '#cc6600'], ['deepCover', '#333399'], ['realBg', '#993333'], ['realCover', '#226622']]) {
+        const ctx = document.getElementById(id).getContext('2d');
+        ctx.fillStyle = color; ctx.fillRect(0, 0, 120, 80);
+      }
+    </script>
+  </body></html>`,
+  async ({ host, next, subscription_id }) => {
+    await settle(250);
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const get = id => obs.idOfNode.call(document.getElementById(id));
+      return { bgCover: get('bgCover'), fgTile: get('fgTile'), midTile: get('midTile'), deepCover: get('deepCover'), realBg: get('realBg'), realCover: get('realCover') };
+    })()`);
+    for (const [k, v] of Object.entries(ids)) assert.ok(v, `missing mirrored id for ${k}`);
+
+    const covers = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.coveredBy(${JSON.stringify(Object.values(ids))})`);
+    assert.equal(covers[ids.fgTile], undefined, `fgTile in z-index:10 shadow wrapper must NOT be covered by z-index:1 bgCover, got ${JSON.stringify(covers)}`);
+    assert.equal(covers[ids.midTile], undefined, `midTile (z-index:-1) must NOT be covered by deepCover inside z-index:-2 shadow wrapper, got ${JSON.stringify(covers)}`);
+    assert.equal(covers[ids.realBg], ids.realCover, `control: root z-index:-1 realBg must still be covered by z-index:4 realCover, got ${JSON.stringify(covers)}`);
+  },
+  {},
+));
