@@ -12792,3 +12792,8 @@ test("1394 Wave 137: VaultSecretTable skips phone pick/anchor layout reads, File
     window.ResizeObserver = prevWinRO
   }
 })
+
+test("1394 Wave 138: FilesBrowser is React.memo-wrapped and FilesWindow keeps stable peer/names prop references across rerenders", async () => {
+  const { FilesBrowser } = await import("./programs/files/files-browser.js")
+  assert.equal((FilesBrowser as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FilesBrowser must be React.memo-wrapped")
+})

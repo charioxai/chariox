@@ -5,7 +5,7 @@ import { PhoneFiles } from "./phone-files.js"
 // One machine's files, as the Files window and a Room's Files view show them: a navigator and the viewer, in the Finder's
 // layouts or the editor's tree and tabs. What is shown comes from the machine's model; what the person has open lives in
 // `state`, which belongs to the window, so switching view or machine does not lose it.
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type KeyboardEvent, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type KeyboardEvent, type ReactNode } from "react"
 import type { KernelId, Store } from "@chariox/terminal-domain"
 import { detectFormat, FileMissing, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, type FileEntry, type FilesRegistryApi, type FolderSync } from "@chariox/terminal-domain/files"
 
@@ -77,7 +77,7 @@ function selectedInViewer(viewer: Element): string {
 
 const emptyFolderSyncs: readonly FolderSync[] = []
 
-export function FilesBrowser({ registry, kernel, picker, names, peerMachines = [], resolvePeer, state, dispatch, device, start, request, detect = detectFormat, split, ownWindow = false }: FilesBrowserProps) {
+export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picker, names, peerMachines = [], resolvePeer, state, dispatch, device, start, request, detect = detectFormat, split, ownWindow = false }: FilesBrowserProps) {
   useHeadStyle("files-browser", filesHeadStyles)
   const phone = useCompact()
   const [locations, setLocations] = useState(false)
@@ -386,4 +386,4 @@ export function FilesBrowser({ registry, kernel, picker, names, peerMachines = [
     </FilesPanel> : null}
     {transfersAnchor && rows.length > 0 ? <FilesPanel anchor={transfersAnchor} revision={rows.length} close={() => setTransfersAnchor(null)} data-files-transfers-panel=""><FilesTransferList rows={rows} cancel={row => { if (row.kernelId) void registry.forKernel(row.kernelId).cancelTransfer(row.id).catch(error => reportUiError("files.cancel", error)); else abortDeviceTransfer(row.id) }} /></FilesPanel> : null}
   </div>
-}
+})
