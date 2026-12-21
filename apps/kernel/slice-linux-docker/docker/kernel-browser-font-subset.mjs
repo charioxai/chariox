@@ -26,32 +26,104 @@ export function subsetCodePoints(pageCodePoints) {
 }
 
 class Subsetter {
-  #worker = null; #ready = null; #idle = null; #next = 1; #pending = new Map();
-  #start() {
-    this.#worker = new Worker(new URL('./kernel-browser-font-subset-worker.mjs', import.meta.url));
-    this.#ready = new Promise((resolve, reject) => { this.#worker.once('message', resolve); this.#worker.once('error', reject); });
-    const failed = error => { for (const { reject } of this.#pending.values()) reject(error); this.#pending.clear(); this.#stop(); };
-    this.#worker.on('error', failed);
-    this.#worker.on('exit', code => failed(new Error(`font subsetter worker exited with ${code}`)));
-    this.#worker.on('message', ({ id, bytes }) => { const call = this.#pending.get(id); if (!call) return; this.#pending.delete(id); call.resolve(bytes ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length) : null); this.#rest(); });
+  #worker = null; #ready = null; #rejectReady = null; #idle = null; #next = 1; #pending = new Map(); #starting = 0;
+  constructor({ createWorker = () => new Worker(new URL('./kernel-browser-font-subset-worker.mjs', import.meta.url)), idleMs = IDLE_MS } = {}) {
+    this.createWorker = createWorker;
+    this.idleMs = idleMs;
   }
-  #stop() { clearTimeout(this.#idle); this.#idle = null; const worker = this.#worker; this.#worker = this.#ready = null; worker?.terminate(); }
+  #start() {
+    const worker = this.createWorker();
+    this.#worker = worker;
+    this.#ready = new Promise((resolve, reject) => {
+      const cleanup = () => {
+        if (this.#rejectReady === abort) this.#rejectReady = null;
+        worker.off('message', onReady);
+        worker.off('error', onError);
+        worker.off('exit', onExit);
+      };
+      const onReady = () => { cleanup(); resolve(); };
+      const onError = error => { cleanup(); reject(error); };
+      const onExit = code => { cleanup(); reject(new Error(`font subsetter worker exited with ${code}`)); };
+      const abort = error => { cleanup(); reject(error); };
+      this.#rejectReady = abort;
+      worker.once('message', onReady);
+      worker.once('error', onError);
+      worker.once('exit', onExit);
+    });
+    const failed = error => {
+      if (this.#worker !== worker) return;
+      for (const { reject } of this.#pending.values()) reject(error);
+      this.#pending.clear();
+      this.#stop();
+    };
+    worker.on('error', failed);
+    worker.on('exit', code => failed(new Error(`font subsetter worker exited with ${code}`)));
+    worker.on('message', ({ id, bytes }) => {
+      if (this.#worker !== worker) return;
+      const call = this.#pending.get(id);
+      if (!call) return;
+      this.#pending.delete(id);
+      call.resolve(bytes ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length) : null);
+      this.#rest();
+    });
+  }
+  #stop() {
+    clearTimeout(this.#idle); this.#idle = null;
+    const worker = this.#worker;
+    this.#worker = this.#ready = this.#rejectReady = null;
+    worker?.terminate();
+  }
   // The wasm's memory only grows: an idle worker is dropped, and until then it does not keep the process alive.
-  #rest() { clearTimeout(this.#idle); if (!this.#pending.size) { this.#worker?.unref(); this.#idle = setTimeout(() => this.#stop(), IDLE_MS); this.#idle.unref(); } }
-  async run(bytes, codePoints) {
-    if (!this.#worker) this.#start();
+  #rest() {
     clearTimeout(this.#idle);
-    this.#worker.ref();
-    await this.#ready;
+    if (!this.#pending.size && !this.#starting && this.#worker) {
+      this.#worker.unref?.();
+      this.#idle = setTimeout(() => this.#stop(), this.idleMs);
+      this.#idle.unref?.();
+    }
+  }
+  close() {
+    const error = new Error('font subsetter closed');
+    this.#rejectReady?.(error);
+    for (const { reject } of this.#pending.values()) reject(error);
+    this.#pending.clear();
+    this.#stop();
+  }
+  async run(bytes, codePoints) {
+    this.#starting++;
+    let worker, dispatch = false;
+    try {
+      if (!this.#worker) this.#start();
+      worker = this.#worker;
+      const ready = this.#ready;
+      clearTimeout(this.#idle);
+      worker.ref?.();
+      await ready;
+      if (this.#worker !== worker) throw new Error('font subsetter worker retired before dispatch');
+      dispatch = true;
+    } finally {
+      this.#starting--;
+      if (!dispatch) this.#rest();
+    }
     const id = this.#next++, copy = new Uint8Array(bytes);
-    return new Promise((resolve, reject) => { this.#pending.set(id, { resolve, reject }); this.#worker.postMessage({ id, bytes: copy, codePoints, quality: BROTLI_QUALITY }, [copy.buffer]); });
+    return new Promise((resolve, reject) => {
+      this.#pending.set(id, { resolve, reject });
+      try {
+        worker.postMessage({ id, bytes: copy, codePoints, quality: BROTLI_QUALITY }, [copy.buffer]);
+      } catch (error) {
+        this.#pending.delete(id);
+        this.#rest();
+        reject(error);
+      }
+    });
   }
 }
 
 // The subsets this process made, by the digest of the face they came from: a later page of the site shows the same
 // bytes, so the viewer's retained copy still names them. A page that needs a letter the subset lacks gets a new one.
 export class FontSubsets {
-  constructor() { this.subsetter = new Subsetter(); this.faces = new Map(); }
+  constructor(options) { this.subsetter = new Subsetter(options); this.faces = new Map(); }
+  close() { this.subsetter.close(); }
   // The face as it should travel, or null when it stays whole.
   // `pageCodePoints` reads the page's characters, asked only for a face large enough to subset.
   async subset(bytes, pageCodePoints) {
