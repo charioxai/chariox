@@ -2399,31 +2399,54 @@ impl KernelRuntimeOwnedState {
             "update queued prompt",
             "updated",
         )?;
-        // Row 1465: editing a queued `/goal` edits its goal: plain text is the new objective,
-        // and a new `/goal [--interval N] <objective>` is parsed and validated as at admission.
+        // Row 1465: editing a queued `/goal` edits its pending goal; editing a plain queued prompt
+        // into `/goal [--interval N] <objective>` validates and admits the goal on that queued task.
         let (_, queued) = self.prompt_state_owner.state_parts(&session, agent_id);
-        let (prompt_text, pending_goal) = match queued
+        let existing_pending_goal = queued
             .iter()
             .find(|queued| queued.id() == prompt_id)
-            .and_then(|queued| queued.pending_goal())
-        {
+            .and_then(|queued| queued.pending_goal().cloned());
+        let (updated_text, pending_goal, newly_admitted_goal) = match existing_pending_goal {
             Some(current) => {
                 let (text, goal) =
-                    super::agent_goal_runtime::edited_queued_goal(prompt_text, current)?;
-                (text, Some(goal))
+                    super::agent_goal_runtime::edited_queued_goal(prompt_text, &current)?;
+                (text, Some(goal), None)
             }
-            None => (prompt_text.to_string(), None),
+            None => {
+                let goal = super::agent_goal_runtime::parse_goal_prompt(prompt_text)?;
+                if goal.is_some() {
+                    self.validate_goal_request(session_id, agent_id, attachment_id, prompt_id)?;
+                }
+                let text = goal
+                    .as_ref()
+                    .map(|goal| goal.objective.clone())
+                    .unwrap_or_else(|| prompt_text.to_string());
+                (text, None, goal)
+            }
         };
+        let owner_user_id = session.owner_user_id().to_string();
         let prompt = self
             .prompt_state_owner
-            .update_queued_prompt(
+            .update_queued_prompt_with(
                 &session,
                 agent_id,
                 prompt_id,
-                prompt_text,
+                updated_text,
                 pending_goal,
                 &attachment,
-            )
+                || {
+                    if let Some(goal) = newly_admitted_goal.as_ref() {
+                        self.start_edited_queued_goal(
+                            session_id,
+                            agent_id,
+                            &owner_user_id,
+                            prompt_id,
+                            goal,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?
             .ok_or_else(|| DaemonError::LocalTransport {
                 operation: "update queued prompt",
                 message: format!(

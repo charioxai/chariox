@@ -384,27 +384,34 @@ struct QueuedPromptRouterFixture {
 }
 
 fn queued_prompt_router_fixture(label: &str) -> QueuedPromptRouterFixture {
-    queued_prompt_router_fixture_with_options(label, PromptOrigin::Chariox, false)
+    queued_prompt_router_fixture_with_options(label, PromptOrigin::Chariox, false, false)
+}
+
+fn queued_prompt_router_fixture_with_room_agent_tools(label: &str) -> QueuedPromptRouterFixture {
+    queued_prompt_router_fixture_with_options(label, PromptOrigin::Chariox, false, true)
 }
 
 fn queued_workflow_prompt_router_fixture(label: &str) -> QueuedPromptRouterFixture {
-    queued_prompt_router_fixture_with_options(label, PromptOrigin::Chariox, true)
+    queued_prompt_router_fixture_with_options(label, PromptOrigin::Chariox, true, false)
 }
 
 fn queued_prompt_router_fixture_with_origin(
     label: &str,
     active_prompt_origin: PromptOrigin,
 ) -> QueuedPromptRouterFixture {
-    queued_prompt_router_fixture_with_options(label, active_prompt_origin, false)
+    queued_prompt_router_fixture_with_options(label, active_prompt_origin, false, false)
 }
 
 fn queued_prompt_router_fixture_with_options(
     label: &str,
     active_prompt_origin: PromptOrigin,
     workflow_owned_queued_prompt: bool,
+    room_agent_tools: bool,
 ) -> QueuedPromptRouterFixture {
     let worktree = crate::test_support::TestWorktree::new(&format!("queued-{label}"));
-    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = room_agent_tools;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(CreateSessionRequest::new(
             format!("workspace-queued-{label}"),
@@ -418,14 +425,30 @@ fn queued_prompt_router_fixture_with_options(
             ClientCapabilityLevel::FullTerminal,
         ))
         .expect("attachment should attach");
-    let _provider_run = launch_test_provider(
-        &mut app,
-        session.id(),
-        agent.id(),
-        "dev-stub",
-        "claude-code",
-        "sonnet",
-    );
+    if room_agent_tools {
+        let provider_run = app
+            .launch_provider(
+                LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "claude-code",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(agent.id()),
+            )
+            .expect("provider run should launch");
+        app.update_provider_run_projection(provider_run);
+    } else {
+        let _provider_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            agent.id(),
+            "dev-stub",
+            "claude-code",
+            "sonnet",
+        );
+    }
     let active_prompt = PromptQueueItem::new(
         app.sessions_mut().reserve_prompt_id(),
         attachment.id(),
@@ -732,4 +755,140 @@ async fn focus_resize_and_cancel_do_not_wait_behind_slow_provider_catalog_inner(
     );
 
     let _ = catalog_task.await.expect("catalog task should join");
+}
+
+#[tokio::test]
+async fn queued_prompt_edited_into_goal_turns_it_into_a_goal_and_validates_like_admission() {
+    let fixture = queued_prompt_router_fixture_with_room_agent_tools("edit-into-goal");
+    // Queue a second ordinary prompt through the real SubmitPrompt entry point so it has
+    // an admitted task in the durable ledger (matching live queued prompt submission).
+    let submit_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        session_id: fixture.session_id.clone(),
+        attachment_id: fixture.attachment_id.clone(),
+        target_agent_id: Some(fixture.agent_id.clone()),
+        prompt: "plain queued prompt".to_string(),
+        attachments: Vec::new(),
+    });
+    let submit_cmd =
+        KernelCommand::from_local_request("cmd-submit-plain-queued", None, None, &submit_req);
+    let submit_resp = fixture
+        .router
+        .dispatch(submit_cmd, submit_req)
+        .await
+        .expect("submitting plain queued prompt should succeed");
+    let LocalDaemonResponse::PromptSubmitted { outcome, .. } = submit_resp else {
+        panic!("unexpected submit response: {submit_resp:?}");
+    };
+    let PromptSubmissionOutcome::Queued { prompt: queued } = outcome else {
+        panic!("expected queued prompt outcome, got: {outcome:?}");
+    };
+    let queued_id = queued.id().to_string();
+
+    // Malformed /goal edits are rejected and leave the queued prompt text untouched.
+    for bad in [
+        "/goal",
+        "/goal --interval 0 ship",
+        "/goal --interval 61 ship",
+    ] {
+        let req = LocalDaemonRequest::UpdateQueuedPrompt(UpdateQueuedPromptRequest {
+            session_id: fixture.session_id.clone(),
+            attachment_id: fixture.attachment_id.clone(),
+            target_agent_id: fixture.agent_id.clone(),
+            prompt_id: queued_id.clone(),
+            prompt: bad.to_string(),
+        });
+        let cmd = KernelCommand::from_local_request("cmd-bad-goal-edit", None, None, &req);
+        assert!(
+            fixture.router.dispatch(cmd, req).await.is_err(),
+            "malformed goal edit `{bad}` must be rejected"
+        );
+    }
+    let untouched = fixture
+        .router
+        .runtime_state()
+        .session_snapshot(&fixture.session_id)
+        .await
+        .expect("session snapshot after malformed edit");
+    assert_eq!(
+        untouched
+            .queued_prompts_for_agent(&fixture.agent_id)
+            .and_then(|queued| queued.iter().find(|p| p.id() == queued_id))
+            .map(|p| p.prompt()),
+        Some("plain queued prompt"),
+        "rejected malformed /goal edit must leave queued text untouched"
+    );
+
+    // Editing the queued prompt into `/goal --interval 7 ship the release` strips `/goal`
+    // from the queued prompt text and starts a goal on that queued task.
+    let edit_req = LocalDaemonRequest::UpdateQueuedPrompt(UpdateQueuedPromptRequest {
+        session_id: fixture.session_id.clone(),
+        attachment_id: fixture.attachment_id.clone(),
+        target_agent_id: fixture.agent_id.clone(),
+        prompt_id: queued_id.clone(),
+        prompt: "/goal --interval 7 ship the release".to_string(),
+    });
+    let edit_cmd = KernelCommand::from_local_request("cmd-edit-into-goal", None, None, &edit_req);
+    let edit_resp = fixture
+        .router
+        .dispatch(edit_cmd, edit_req)
+        .await
+        .expect("editing queued prompt into /goal should succeed");
+    let LocalDaemonResponse::QueuedPromptUpdated { prompt, session_id } = edit_resp else {
+        panic!("unexpected update response: {edit_resp:?}");
+    };
+    assert_eq!(session_id, fixture.session_id);
+    assert_eq!(prompt.id(), queued_id);
+    let session = fixture
+        .router
+        .runtime_state()
+        .session_snapshot(&session_id)
+        .await
+        .expect("session snapshot should load");
+    let updated_text = session
+        .queued_prompts_for_agent(&fixture.agent_id)
+        .and_then(|queued| queued.iter().find(|p| p.id() == queued_id))
+        .map(|p| p.prompt());
+    assert_eq!(
+        updated_text,
+        Some("ship the release"),
+        "queued prompt text must have /goal prefix stripped"
+    );
+
+    let tasks = fixture
+        .router
+        .runtime_state()
+        .durable_state_store()
+        .agent_tasks(Some(&fixture.session_id), Some(&fixture.agent_id))
+        .expect("agent tasks should load");
+    let goal_task = tasks
+        .iter()
+        .find(|t| t.task_id == queued_id)
+        .expect("queued prompt task should exist");
+    let goal = goal_task
+        .goal
+        .as_ref()
+        .expect("editing a queued prompt into /goal must turn it into a goal");
+    assert_eq!(goal.objective, "ship the release");
+    assert_eq!(goal.check_in_minutes, 7);
+
+    // Editing another queued prompt into a second `/goal` while this goal is unfinished must fail.
+    let dup_req = LocalDaemonRequest::UpdateQueuedPrompt(UpdateQueuedPromptRequest {
+        session_id: fixture.session_id.clone(),
+        attachment_id: fixture.attachment_id.clone(),
+        target_agent_id: fixture.agent_id.clone(),
+        prompt_id: fixture.queued_prompt_id.clone(),
+        prompt: "/goal second conflicting goal".to_string(),
+    });
+    let dup_cmd = KernelCommand::from_local_request("cmd-dup-goal-edit", None, None, &dup_req);
+    let dup_err = fixture
+        .router
+        .dispatch(dup_cmd, dup_req)
+        .await
+        .expect_err("second unfinished goal on same agent must be rejected");
+    assert!(
+        dup_err
+            .to_string()
+            .contains("already has an unfinished goal"),
+        "unexpected duplicate goal error: {dup_err}"
+    );
 }

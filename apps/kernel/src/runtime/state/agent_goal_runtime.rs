@@ -111,26 +111,47 @@ pub(super) enum CheckExpiry {
 }
 
 impl KernelRuntimeOwnedState {
-    pub(super) fn validate_goal_prompt(
+    fn ensure_no_other_unfinished_goal(
         &self,
-        prepared: &crate::app::KernelPreparedPromptSubmission,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
     ) -> Result<(), DaemonError> {
-        if parse_goal_prompt(prepared.prompt.prompt())?.is_none() {
-            return Ok(());
+        if self
+            .durable_state_store
+            .agent_tasks(Some(session_id), Some(agent_id))?
+            .iter()
+            .any(|t| {
+                t.goal.is_some()
+                    && t.task_id != prompt_id
+                    && !matches!(
+                        t.state,
+                        ledger::ExecutionState::Done | ledger::ExecutionState::Cancelled
+                    )
+            })
+        {
+            return Err(ledger::error(
+                "this agent already has an unfinished goal; resume, edit or cancel it",
+            ));
         }
+        Ok(())
+    }
+
+    pub(super) fn validate_goal_request(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        attachment_id: &str,
+        prompt_id: &str,
+    ) -> Result<(), DaemonError> {
         if !self.config_projection.snapshot().room_agent_tools {
             return Err(ledger::error(
                 "hybrid goals require room agent tools; update the kernel configuration",
             ));
         }
-        let attachment = self.ensure_attachment_in_session(
-            &prepared.session_id,
-            prepared.prompt.source_attachment_id(),
-        )?;
-        let session = self.session_store.get_session(&prepared.session_id)?;
-        let agent = self
-            .agent_store
-            .get_agent(prepared.prompt.target_agent_id())?;
+        let attachment = self.ensure_attachment_in_session(session_id, attachment_id)?;
+        let session = self.session_store.get_session(session_id)?;
+        let agent = self.agent_store.get_agent(agent_id)?;
         if attachment.owner_user_id() != session.owner_user_id()
             || !matches!(
                 attachment.capability_level(),
@@ -144,28 +165,17 @@ impl KernelRuntimeOwnedState {
                 "only the room owner can start a goal on an ordinary room agent",
             ));
         }
+        self.ensure_no_other_unfinished_goal(session.id(), agent.id(), prompt_id)?;
         let tasks = self
             .durable_state_store
             .agent_tasks(Some(session.id()), Some(agent.id()))?;
-        if tasks.iter().any(|t| {
-            t.goal.is_some()
-                && t.task_id != prepared.prompt.id()
-                && !matches!(
-                    t.state,
-                    ledger::ExecutionState::Done | ledger::ExecutionState::Cancelled
-                )
-        }) {
-            return Err(ledger::error(
-                "this agent already has an unfinished goal; resume, edit or cancel it",
-            ));
-        }
         let (active, queued) = self.prompt_state_owner.state_parts(&session, agent.id());
         let queued_goal = active
             .into_iter()
             .chain(queued)
             // A turn whose goal already started keeps the field; only a goal still waiting counts.
             .any(|p| {
-                p.id() != prepared.prompt.id()
+                p.id() != prompt_id
                     && p.pending_goal().is_some()
                     && !tasks
                         .iter()
@@ -177,6 +187,21 @@ impl KernelRuntimeOwnedState {
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn validate_goal_prompt(
+        &self,
+        prepared: &crate::app::KernelPreparedPromptSubmission,
+    ) -> Result<(), DaemonError> {
+        if parse_goal_prompt(prepared.prompt.prompt())?.is_none() {
+            return Ok(());
+        }
+        self.validate_goal_request(
+            &prepared.session_id,
+            prepared.prompt.target_agent_id(),
+            prepared.prompt.source_attachment_id(),
+            prepared.prompt.id(),
+        )
     }
 
     /// Admits the goal a `/goal` prompt names. A prompt that will wait in its agent's queue keeps
@@ -381,6 +406,55 @@ impl KernelRuntimeOwnedState {
             return Ok(None);
         };
         Ok(Some((next, delay_ms)))
+    }
+
+    /// Admit a `/goal` edited onto an already-queued prompt. Callers must run
+    /// `validate_goal_request` before taking the `prompt_state_owner` lock; this method
+    /// re-checks the unfinished-goal invariant and touches only `durable_state_store`.
+    pub(super) fn start_edited_queued_goal(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        owner_user_id: &str,
+        prompt_id: &str,
+        goal: &GoalPrompt,
+    ) -> Result<(), DaemonError> {
+        self.ensure_no_other_unfinished_goal(session_id, agent_id, prompt_id)?;
+        let owner = owner_user_id.to_string();
+        let now = crate::session::unix_epoch_ms();
+        let created_task = if self
+            .durable_state_store
+            .agent_turn_or_continuation_task(session_id, agent_id, prompt_id)?
+            .is_none()
+        {
+            self.durable_state_store.agent_lifecycle(Operation::Begin {
+                owner: owner.clone(),
+                room: session_id.into(),
+                agent: agent_id.into(),
+                prompt: prompt_id.into(),
+                run: None,
+                now,
+            })?;
+            true
+        } else {
+            false
+        };
+        if let Err(err) = self
+            .durable_state_store
+            .agent_lifecycle(Operation::StartGoal {
+                task: prompt_id.into(),
+                owner,
+                objective: goal.objective.clone(),
+                minutes: goal.minutes,
+                now,
+            })
+        {
+            if created_task {
+                let _ = self.withdraw_agent_task(prompt_id);
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
