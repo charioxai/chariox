@@ -23,10 +23,10 @@ import { useStore } from "./use-store.js"
  */
 export function openedSurface<M extends object, P extends object>(scope: string, importChunk: () => Promise<M>, draw: (module: M, props: P) => ReactNode, failed: (props: P) => ReactNode, pending: (props: P) => ReactNode = () => null) {
   const chunk = deferredChunk(scope, importChunk)
-  function Surface(props: P) {
+  const Surface = memo(function Surface(props: P) {
     const state = useDeferredChunk(chunk)
     return state === "loading" ? pending(props) : state === "failed" ? failed(props) : draw(state, props)
-  }
+  })
   return { Surface, load: chunk.load }
 }
 
@@ -49,7 +49,7 @@ const failedOverlay = (label: string, close: () => void) =>
 type NewRoomSettingsProps = ComponentProps<typeof import("./new-room-prompt-settings.js")["NewRoomPromptSettings"]>
 // While its code loads, the line holds its own row (same class, so the phone hides it too): the Prompt box above it does not move when it arrives.
 const newRoomSettings = openedSurface("new-room-settings.load", () => import("./new-room-prompt-settings.js"), (module, props: NewRoomSettingsProps) => <module.NewRoomPromptSettings {...props} />, () => <ChunkLoadFailed message="Room settings did not load." />, () => <span className="prompt-settings prompt-settings-new-room" aria-hidden="true" />)
-export const NewRoomPromptSettings = memo(newRoomSettings.Surface)
+export const NewRoomPromptSettings = newRoomSettings.Surface
 
 type DictationMenuProps = ComponentProps<typeof import("./dictation-model-menu.js")["DictationModelMenu"]>
 type DictationBannerProps = ComponentProps<typeof import("./dictation-model-menu.js")["DictationBanner"]>

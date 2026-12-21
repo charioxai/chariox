@@ -511,7 +511,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const [pendingApp, setPendingApp] = useState<DockAppId | null>(null)
   // In the focused Room, the workflow is created at once; with no Room in focus, its window opens on an empty canvas where the
   // person picks the Room.
-  const newWorkflowWindow = () => {
+  const newWorkflowWindow = useCallback(() => {
     if (!change || creatingWorkflow || session.status !== "ready") return
     setOverlay(null)
     const focused = selectedWorkflowRoom(session.state)
@@ -519,7 +519,13 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     if (!room || !workflowRoomReady(navigator, room)) { change(current => openWindow(current, { id: "", kind: "workflow", title: "New workflow" })); return }
     setCreatingWorkflow(true)
     void createWorkflowIn(navigator, roomViews, room, tab => change(current => openWindow(current, tab))).catch(error => announce(failureText(error))).finally(() => setCreatingWorkflow(false))
-  }
+  }, [change, creatingWorkflow, session, navigator, roomViews, announce])
+  const closeOverlay = useCallback(() => setOverlay(null), [])
+  const openNewRoomFromOverlay = useCallback(() => { setOverlay(null); requestPrompt("newRoom") }, [requestPrompt])
+  const openRoomFromOverlay = useCallback((room: RoomLaunch) => {
+    setOverlay(null)
+    void openRoom(room).catch(error => reportUiError("room.open", error))
+  }, [openRoom])
   // A click during cold discovery belongs to the person until the directory answers.
   // Its empty initial list is not evidence that they have no machine.
   useEffect(() => {
@@ -1136,11 +1142,11 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         onAssistantPromptSubmitted={onPromptAssistantSubmitted} registerCancelMachine={registerCancelMachine} openAccounts={onPromptOpenAccounts} openDictationSettings={onPromptOpenDictationSettings} dictationRecorder={dictation} voicePlayer={voicePlayer} capture={promptCapture} notes={promptNotes} request={promptRequest} notify={announce} key={session.principal} navigator={navigator} state={shown ?? session.state} storage={storage} principal={session.principal}
         creation={promptCreation} openRoom={onPromptOpenRoom} /> : null}
       {session.status === "ready" && !popouts.child && !screenLocked ? <ShellKeys onCloseWindow={windowClose.requestClose} closingWindow={windowClose.confirmation !== null || uninstallTarget !== null} session={session} storage={storage} overlay={overlay} setOverlay={setOverlay} requestPrompt={requestPrompt} focusPrompt={focusPrompt} toggleDock={dock.toggleHidden} toggleTopBar={toggleTopBar} toggleHeaders={toggleHeaders} toggleFullscreen={fullscreen.toggle} audioSources={audibleSources} onMuteDesk={muteDeskAudio} /> : null}
-      {session.status === "ready" && overlay === "workflows" ? <WorkflowWindows state={session.state} navigator={navigator} close={() => setOverlay(null)} newWorkflow={newWorkflowWindow} choose={chooseOverviewWindow} /> : null}
+      {session.status === "ready" && overlay === "workflows" ? <WorkflowWindows state={session.state} navigator={navigator} close={closeOverlay} newWorkflow={newWorkflowWindow} choose={chooseOverviewWindow} /> : null}
       {session.status === "ready" && overlay === "apps" ? <AppsLauncher kernel={selectedMachine.kernel} kept={dock.preferences.kept} badges={badges} open={openDock} openApp={app => actions.openApp(app.id)} keep={dock.keep} remove={dock.remove}
         onDeleteApp={requestAppUninstall} modalOpen={uninstallTarget !== null}
         onClose={opened => { setOverlay(null); if (opened) openShellAppView(opened.kernelId, opened.installationId, opened.name) }} /> : null}
-      {session.status === "ready" && overlay === "rooms" ? <RoomWindows state={session.state} navigator={navigator} outline={outline} close={() => setOverlay(null)} newRoom={() => { setOverlay(null); requestPrompt("newRoom") }} choose={chooseOverviewWindow} openRoom={room => { setOverlay(null); void openRoom(room).catch(error => reportUiError("room.open", error)) }} /> : null}
+      {session.status === "ready" && overlay === "rooms" ? <RoomWindows state={session.state} navigator={navigator} outline={outline} close={closeOverlay} newRoom={openNewRoomFromOverlay} choose={chooseOverviewWindow} openRoom={openRoomFromOverlay} /> : null}
       {uninstallTarget ? <Suspense fallback={null}><UninstallAppConfirm navigator={navigator} target={uninstallTarget} host={host} onClose={() => setUninstallTarget(null)} onUninstalled={(target, watchReinstall) => {
         setUninstallTarget(null)
         const dockId = installedAppDockId(target.kernelId, target.installationId)
@@ -1325,11 +1331,14 @@ function ShellKeys({ onCloseWindow, closingWindow, session, storage, overlay, se
       focusPrompt,
     },
   })
-  const close = () => { setCapturing(false); setOverlay(null) }
+  const close = useCallback(() => { setCapturing(false); setOverlay(null) }, [setOverlay])
+  const addDeskFromOverview = useCallback(() => { change(addDesk); close() }, [change, close])
+  const removeDeskFromOverview = useCallback((deskId: string) => change(current => removeDesk(current, deskId)), [change])
+  const switchDeskFromOverview = useCallback((deskId: string) => { change(current => switchDesk(current, deskId)); close() }, [change, close])
   let content: React.ReactNode = null
   if (overlay === "desks") {
-    content = <DeskOverview state={state} audioSources={audioSources} onMuteDesk={onMuteDesk} onClose={close} onAdd={() => { change(addDesk); close() }} onRemove={deskId => change(current => removeDesk(current, deskId))}
-      onSwitch={deskId => { change(current => switchDesk(current, deskId)); close() }} />
+    content = <DeskOverview state={state} audioSources={audioSources} onMuteDesk={onMuteDesk} onClose={close} onAdd={addDeskFromOverview} onRemove={removeDeskFromOverview}
+      onSwitch={switchDeskFromOverview} />
   }
   if (overlay === "shortcuts") content = <ShortcutHelp shortcuts={shortcuts} onCapture={setCapturing} onClose={close} />
   return <><Tooltip bindings={shortcuts.bindings} platform={platform} />{carry?.carried ? <CarryLayer shortcut={shortcuts.bindings.carryAgent} /> : null}{content}</>

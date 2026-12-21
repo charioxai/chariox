@@ -6318,3 +6318,121 @@ test("1394 Wave 68: DictationMenu skips desktop layout/observers/sync-focus on p
   assert.equal(prevented, true, "AgentUsageMenu Clear button must fast-tap on clean touchend")
   assert.deepEqual(alertClears, [null])
 })
+
+test("1394 Wave 69: phone overview sheet cards use content-visibility:auto without shadows, openedSurface wraps lazy surfaces in React.memo, and RoomWindows skips unrelated kernel heartbeats", async t => {
+  const { phoneWorkSheetStyles } = await import("./phone-work-sheet-styles.js")
+  const lazySurfaces = await import("./lazy-surfaces.js")
+  const { RoomWindows } = await import("./room-windows.js")
+  const { Profiler } = await import("react")
+
+  // 1) CSS virtualization and shadow removal on phone overview cards (Rooms/Workflows/Desks).
+  assert.match(
+    phoneWorkSheetStyles,
+    /\.overview-sheet\[data-phone-sheet\]\s+\.overview-grid\s*>\s*\.window-card\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-size:[^;]+;[^}]*box-shadow:\s*none\s*!important;/,
+    "phone overview sheet cards must set content-visibility:auto, contain-intrinsic-size, and box-shadow:none !important",
+  )
+
+  // 2) openedSurface wraps every lazy surface wrapper in React.memo.
+  for (const [label, comp] of [
+    ["RoomWindows", lazySurfaces.RoomWindows],
+    ["WorkflowWindows", lazySurfaces.WorkflowWindows],
+    ["DeskOverview", lazySurfaces.DeskOverview],
+    ["AppsLauncher", lazySurfaces.AppsLauncher],
+    ["RoomWindow", lazySurfaces.RoomWindow],
+    ["KernelChooser", lazySurfaces.KernelChooser],
+    ["ModelChooser", lazySurfaces.ModelChooser],
+    ["PromptOptionsMenu", lazySurfaces.PromptOptionsMenu],
+    ["DictationModelMenu", lazySurfaces.DictationModelMenu],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `lazy ${label} must be memoized`)
+  }
+
+  // 3) RoomWindows ignores unrelated navigator.kernels updates (e.g. heartbeats/other kernels) while updating when an open room's kernel name changes.
+  let kernelsSnapshot = {
+    byId: {
+      k1: { id: "k1", name: "Phone Alpha", status: "connected" },
+      k2: { id: "k2", name: "Build Box", status: "connected" },
+    },
+  }
+  const listeners = new Set<() => void>()
+  const emitKernels = (next: typeof kernelsSnapshot) => {
+    kernelsSnapshot = next
+    for (const listener of listeners) listener()
+  }
+  const nav = {
+    kernels: {
+      get: () => kernelsSnapshot,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    },
+  } as unknown as Parameters<typeof RoomWindows>[0]["navigator"]
+  const shellState = {
+    activeDeskId: "desk-1",
+    desks: [{
+      id: "desk-1",
+      name: "Desk 1",
+      focusedWindowId: "w1",
+      windows: [{
+        id: "w1",
+        minimized: true,
+        activeTabId: "t1",
+        tabs: [{ id: "t1", kind: "room", title: "Room A", kernel: "k1", roomId: "r1" }],
+      }],
+    }],
+  } as unknown as Parameters<typeof RoomWindows>[0]["state"]
+  const outline = [{
+    id: "k1",
+    name: "Phone Alpha",
+    projects: [{ id: "p1", name: "mobian", rooms: [{ room: { id: "r2", title: "Closed Room" } }] }],
+  }] as unknown as Parameters<typeof RoomWindows>[0]["outline"]
+
+  const shellHost = document.createElement("div")
+  shellHost.className = "terminal-os"
+  shellHost.innerHTML = `<div class="shell"></div>`
+  document.body.appendChild(shellHost)
+  const mountNode = document.createElement("div")
+  shellHost.querySelector(".shell")!.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    shellHost.remove()
+  })
+
+  let renders = 0
+  const choose = () => {}
+  const openRoom = () => {}
+  const newRoom = () => {}
+  const close = () => {}
+  await act(async () => root.render(
+    <Profiler id="room-windows" onRender={() => { renders += 1 }}>
+      <RoomWindows state={shellState} navigator={nav} outline={outline} choose={choose} openRoom={openRoom} newRoom={newRoom} close={close} />
+    </Profiler>,
+  ))
+  const afterMount = renders
+  assert.match(shellHost.textContent ?? "", /Phone Alpha/)
+
+  // Heartbeat/status change on k1 and name change on unrelated k2 must NOT re-render RoomWindows.
+  await act(async () => {
+    emitKernels({
+      byId: {
+        k1: { id: "k1", name: "Phone Alpha", status: "syncing" },
+        k2: { id: "k2", name: "Build Box Renamed", status: "connected" },
+      },
+    })
+  })
+  assert.equal(renders, afterMount, "RoomWindows must not re-render on unrelated kernel updates")
+
+  // Renaming the open room's kernel k1 MUST re-render and update the label.
+  await act(async () => {
+    emitKernels({
+      byId: {
+        k1: { id: "k1", name: "Phone Beta", status: "connected" },
+        k2: { id: "k2", name: "Build Box Renamed", status: "connected" },
+      },
+    })
+  })
+  assert.equal(renders, afterMount + 1, "RoomWindows must re-render when an open room's kernel name changes")
+  assert.match(shellHost.textContent ?? "", /Phone Beta/)
+})
