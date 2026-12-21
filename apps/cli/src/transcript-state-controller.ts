@@ -29,6 +29,8 @@ export type TranscriptStateControllerDeps = {
   collapsedTurnIdsForAgent: (agentId: string | null | undefined) => readonly number[]
   setExpandedTurnState: (agentId: string | null | undefined, turnId: number, expanded: boolean) => void
   persistVisibleTranscriptEntries: (entries: TranscriptEntry[]) => void
+  currentAgentPaneEntries?: (agentId: string) => TranscriptEntry[]
+  setAgentTranscriptEntries?: (agentId: string, entries: TranscriptEntry[]) => void
   reconcileMountedTranscript: (currentEntries: TranscriptEntry[], nextEntries: TranscriptEntry[]) => void
   retainPromptFocus: () => void
   enforceTranscriptRetention: () => void
@@ -84,6 +86,16 @@ export function createTranscriptStateController(deps: TranscriptStateControllerD
       deps.reconcileMountedTranscript(currentEntries, loadingEntries)
       deps.retainPromptFocus()
       const startedAgentId = agentId
+      const settleBackgroundBlob = (transform: (backgroundEntries: TranscriptEntry[]) => TranscriptEntry[]) => {
+        if (!startedAgentId || !deps.currentAgentPaneEntries || !deps.setAgentTranscriptEntries) {
+          return
+        }
+        const backgroundEntries = cloneCompactTranscriptDisplayEntries(deps.currentAgentPaneEntries(startedAgentId))
+        if (!backgroundEntries.some((entry) => entry.historyBlobId === loadTarget.blobId)) {
+          return
+        }
+        deps.setAgentTranscriptEntries(startedAgentId, transform(backgroundEntries))
+      }
       let pendingLoad: Promise<SessionHistoryBlobContent>
       try {
         pendingLoad = Promise.resolve(deps.loadHistoryBlobContent(loadTarget.agentId, loadTarget.blobId))
@@ -93,6 +105,12 @@ export function createTranscriptStateController(deps: TranscriptStateControllerD
       void pendingLoad
         .then((content) => {
           if (deps.visibleTranscriptAgentId() !== startedAgentId) {
+            settleBackgroundBlob((backgroundEntries) => replaceSessionHistoryBlobPlaceholder(
+              backgroundEntries,
+              loadTarget.blobId,
+              content,
+              deps.collapsedTurnIdsForAgent(startedAgentId),
+            ) as TranscriptEntry[])
             return
           }
           const latestEntries = cloneCompactTranscriptDisplayEntries(deps.entries())
@@ -109,7 +127,14 @@ export function createTranscriptStateController(deps: TranscriptStateControllerD
           deps.retainPromptFocus()
         })
         .catch((error) => {
+          const errorMessage = deps.formatError?.(error) ?? String(error)
           if (deps.visibleTranscriptAgentId() !== startedAgentId) {
+            settleBackgroundBlob((backgroundEntries) => markSessionHistoryBlobLoading(
+              backgroundEntries,
+              loadTarget.blobId,
+              false,
+              errorMessage,
+            ) as TranscriptEntry[])
             return
           }
           const latestEntries = cloneCompactTranscriptDisplayEntries(deps.entries())
@@ -117,7 +142,7 @@ export function createTranscriptStateController(deps: TranscriptStateControllerD
             latestEntries,
             loadTarget.blobId,
             false,
-            deps.formatError?.(error) ?? String(error),
+            errorMessage,
           ) as TranscriptEntry[]
           deps.setEntries(nextEntries)
           deps.persistVisibleTranscriptEntries(nextEntries)

@@ -202,6 +202,8 @@ export function createCliTranscriptRuntimeComposition(deps: CliTranscriptRuntime
       setExpandedTurnState(agentId, turnId, expanded)
     },
     persistVisibleTranscriptEntries: deps.persistVisibleTranscriptEntries,
+    currentAgentPaneEntries: deps.currentAgentPaneEntries,
+    setAgentTranscriptEntries: deps.setAgentTranscriptEntries,
     reconcileMountedTranscript: deps.reconcileMountedTranscript,
     retainPromptFocus: deps.retainPromptFocus,
     enforceTranscriptRetention,
