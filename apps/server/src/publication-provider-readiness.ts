@@ -225,10 +225,12 @@ function normalizedAccountProfile(accountProfile: unknown): string {
     : "default"
 }
 
-function providerCommand(provider: string): string {
-  if (provider === "codex") return process.env.CHARIOX_CODEX_BIN || "codex"
-  if (provider === "claude") return process.env.CHARIOX_CLAUDE_BIN || "claude"
-  if (provider === "opencode") return process.env.CHARIOX_OPENCODE_BIN || "opencode"
+export function providerCommand(provider: string): string {
+  const normalized = provider.trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "")
+  if (normalized) {
+    const override = process.env[`CHARIOX_${normalized}_BIN`]
+    if (override) return override
+  }
   return provider
 }
 
