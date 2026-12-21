@@ -63,3 +63,27 @@ test('MP-11 Room slice binding forwards CHARIOX_BROWSER_DISPLAY_CODEC_DIR',()=>{
   if(prevCodecDir===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_CODEC_DIR;else process.env.CHARIOX_BROWSER_DISPLAY_CODEC_DIR=prevCodecDir;
  }
 });
+test('Row 912: Room slice binding forwards LIBVA_DRIVERS_PATH alongside LIBVA_DRIVER_NAME',()=>{
+ const prevUid=process.getuid;
+ const prevSliceId=process.env.CHARIOX_SLICE_ID;
+ const prevDriver=process.env.LIBVA_DRIVER_NAME;
+ const prevDriversPath=process.env.LIBVA_DRIVERS_PATH;
+ const prevSecret=process.env.CHARIOX_TEST_CONTROL_SECRET;
+ try {
+  process.getuid=()=>1001;
+  process.env.CHARIOX_SLICE_ID='slice-vaapi-env-test';
+  process.env.LIBVA_DRIVER_NAME='iHD';
+  process.env.LIBVA_DRIVERS_PATH='/custom/dri:/usr/lib/x86_64-linux-gnu/dri';
+  process.env.CHARIOX_TEST_CONTROL_SECRET='synthetic';
+  const native=new RoomNativeAccessibility();
+  assert.equal(native.surface.environment.LIBVA_DRIVER_NAME,'iHD');
+  assert.equal(native.surface.environment.LIBVA_DRIVERS_PATH,'/custom/dri:/usr/lib/x86_64-linux-gnu/dri');
+  assert.equal(native.surface.environment.CHARIOX_TEST_CONTROL_SECRET,undefined);
+ } finally {
+  process.getuid=prevUid;
+  if(prevSliceId===undefined)delete process.env.CHARIOX_SLICE_ID;else process.env.CHARIOX_SLICE_ID=prevSliceId;
+  if(prevDriver===undefined)delete process.env.LIBVA_DRIVER_NAME;else process.env.LIBVA_DRIVER_NAME=prevDriver;
+  if(prevDriversPath===undefined)delete process.env.LIBVA_DRIVERS_PATH;else process.env.LIBVA_DRIVERS_PATH=prevDriversPath;
+  if(prevSecret===undefined)delete process.env.CHARIOX_TEST_CONTROL_SECRET;else process.env.CHARIOX_TEST_CONTROL_SECRET=prevSecret;
+ }
+});

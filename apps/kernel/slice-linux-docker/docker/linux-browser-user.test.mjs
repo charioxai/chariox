@@ -29,6 +29,13 @@ test('MP-11 root browser environment has its own home and no inherited secrets o
  assert.equal(command.binary,'/usr/bin/setpriv');assert(command.args.includes('--clear-groups'));
  assert(command.args.includes('--reuid=991'));
 });
+test('Row 912: root browser environment forwards LIBVA_DRIVERS_PATH alongside LIBVA_DRIVER_NAME while stripping secrets',()=>{
+ const user=new LinuxBrowserUser('/private/kernel',{uid:991,gid:990});user.home='/browser/home';
+ const env=user.environment({PATH:'/bin:/usr/bin',LIBVA_DRIVER_NAME:'iHD',LIBVA_DRIVERS_PATH:'/custom/dri:/usr/lib/x86_64-linux-gnu/dri',CLAUDE_CODE_OAUTH_TOKEN:'synthetic'});
+ assert.equal(env.LIBVA_DRIVER_NAME,'iHD');
+ assert.equal(env.LIBVA_DRIVERS_PATH,'/custom/dri:/usr/lib/x86_64-linux-gnu/dri');
+ assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN,undefined);
+});
 test('MP-08 root owns policy mounts and drops uid before sandboxed Chrome inherits CDP pipes',()=>{
  const launch=rootPolicyLaunch('/private/policy','/browser/runtime','/usr/bin/chrome',['--remote-debugging-pipe'],{uid:991,gid:990},'/kernel/private-namespace',undefined,'/fixture/app-wasm-state-test');
  assert.match(launch.command,/unshare$/);
