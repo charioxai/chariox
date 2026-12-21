@@ -793,6 +793,7 @@ pub(super) mod linux {
     }
 
     /// The kiosk session's screen state file (the generic [`crate::device_interface::Lock`] implementation).
+    #[cfg(test)]
     pub(crate) fn read_kiosk_screen_blanked(runtime_dir: Option<&Path>) -> bool {
         crate::device_interface::KioskScreenFile::read_blanked(runtime_dir)
     }
