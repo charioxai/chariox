@@ -1,3 +1,5 @@
+import { providerSupportsNamespaceCommands } from "./provider-namespace-command.js"
+
 export type ShellCommandKind = "shared" | "shell-local" | "tui-only" | "empty" | "invalid"
 
 export type ShellContext = {
@@ -37,11 +39,6 @@ const TUI_ONLY_COMMANDS = new Set([
   "waiting",
   "view",
   "attachment",
-])
-
-const TUI_ONLY_PROVIDER_NAMESPACES = new Set([
-  "opencode",
-  "codex",
 ])
 
 const SHELL_LOCAL_COMMANDS = new Set([
@@ -111,7 +108,7 @@ export function parseShellCommand(input: string, context: Pick<ShellContext, "va
   const args = tokens.slice(1)
   const normalized = [command, ...args].join(" ")
 
-  if (TUI_ONLY_COMMANDS.has(command) || TUI_ONLY_PROVIDER_NAMESPACES.has(command)) {
+  if (TUI_ONLY_COMMANDS.has(command) || providerSupportsNamespaceCommands(command)) {
     return {
       kind: "tui-only",
       raw: input,
