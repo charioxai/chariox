@@ -1,6 +1,13 @@
 export function terminalToolCallKeyPart(text: string): string | null {
   const id = terminalToolCallId(text)
-  return id ? encodeURIComponent(id) : null
+  if (!id) {
+    return null
+  }
+  try {
+    return encodeURIComponent(id)
+  } catch {
+    return encodeURIComponent(id.replace(/[\uD800-\uDFFF]/g, "\uFFFD"))
+  }
 }
 
 export function terminalToolSnapshotIdentity(text: string): string | null {
@@ -109,12 +116,12 @@ function parseToolSnapshot(text: string): {
     return null
   }
   return {
-    id: readNonEmptyString(parsed.id),
-    callId: readNonEmptyString(parsed.call_id),
-    tool: readNonEmptyString(parsed.tool),
-    status: readNonEmptyString(parsed.status),
-    input: parsed.input,
-    raw: readNonEmptyString(parsed.raw),
+    id: readNonEmptyString(ownValue(parsed, "id")),
+    callId: readNonEmptyString(ownValue(parsed, "call_id")),
+    tool: readNonEmptyString(ownValue(parsed, "tool")),
+    status: readNonEmptyString(ownValue(parsed, "status")),
+    input: ownValue(parsed, "input"),
+    raw: readNonEmptyString(ownValue(parsed, "raw")),
   }
 }
 
@@ -152,14 +159,18 @@ function readToolProcessId(raw: string | null): string | null {
 }
 
 function readToolInputString(input: unknown, field: string): string | null {
-  if (!input || typeof input !== "object") {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
     return null
   }
-  return readNonEmptyString((input as Record<string, unknown>)[field])
+  return readNonEmptyString(ownValue(input as Record<string, unknown>, field))
 }
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null
+}
+
+function ownValue(record: Record<string, unknown>, field: string): unknown {
+  return hasOwn(record, field) ? record[field] : undefined
 }
 
 function hasOwn(record: Record<string, unknown>, field: string): boolean {
