@@ -1066,3 +1066,49 @@ export function describeAccountError(errorCode) {
       return errorCode ? 'Connection or sync issue detected. Try syncing again or check Account Settings.' : '';
   }
 }
+
+const INTERNAL_IMAP_KEYWORDS_UI = new Set([
+  'seen',
+  'answered',
+  'flagged',
+  'deleted',
+  'recent',
+  'junk',
+  'notjunk',
+  'nonjunk',
+  'junkrecorded',
+  'forwarded',
+  'mdnsent',
+  'hasattachment',
+  'hasnoattachment',
+  'loadremoteimages',
+]);
+
+const INTERNAL_IMAP_PREFIXES_UI = [
+  'oib-seen-',
+  'x-gm-',
+  'mailflagbit',
+  'apple-mail-',
+];
+
+/**
+ * Filters raw internal/non-user IMAP keywords (e.g. `$msa$delivery`, `$Forwarded`,
+ * `NonJunk`, `\Seen`) so message list chips only render user-facing labels.
+ */
+export function filterVisibleMessageLabels(labels) {
+  if (!Array.isArray(labels) || labels.length === 0) return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of labels) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('\\') || trimmed.startsWith('$')) continue;
+    const lower = trimmed.toLowerCase();
+    if (INTERNAL_IMAP_KEYWORDS_UI.has(lower)) continue;
+    if (INTERNAL_IMAP_PREFIXES_UI.some((prefix) => lower.startsWith(prefix))) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}

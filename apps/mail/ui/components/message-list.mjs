@@ -7,6 +7,7 @@
 import { createCharioxMenu } from './menu.mjs';
 import {
   colorForString,
+  filterVisibleMessageLabels,
   formatCount,
   formatFolderDisplayName,
   formatTimestamp,
@@ -514,10 +515,11 @@ export function createMessageListView({
 
       main.append(top, subjLine, snippet);
 
-      if (Array.isArray(m.labels) && m.labels.length > 0) {
+      const visibleLabels = filterVisibleMessageLabels(m.labels);
+      if (visibleLabels.length > 0) {
         const labelsRow = document.createElement('div');
         labelsRow.className = 'msg-labels';
-        for (const lbl of m.labels.slice(0, 4)) {
+        for (const lbl of visibleLabels.slice(0, 4)) {
           const tag = document.createElement('span');
           tag.className = 'label-tag';
           tag.textContent = lbl;

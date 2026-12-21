@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import { filterUserLabels } from './imap-keywords.mjs';
 import { sanitizeSenderDisplayName } from './sender-name.mjs';
 
 const SCHEMA_VERSION = 1;
@@ -227,6 +228,33 @@ export class MailDatabase {
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     }
     this.#sanitizeLegacySenderNames();
+    this.#sanitizeLegacyInternalLabels();
+  }
+
+  /**
+   * Idempotent startup cleanup (Row 1458): strips raw internal/non-user IMAP
+   * keywords (such as "$msa$delivery") from previously synced messages so
+   * upgraded devices never render them as label chips.
+   */
+  #sanitizeLegacyInternalLabels() {
+    const rows = this.db
+      .prepare("SELECT id, labels_json FROM messages WHERE labels_json != '[]'")
+      .all();
+    if (rows.length === 0) return;
+    const upd = this.db.prepare('UPDATE messages SET labels_json = ? WHERE id = ?');
+    for (const row of rows) {
+      let parsed;
+      try {
+        parsed = JSON.parse(row.labels_json || '[]');
+      } catch {
+        parsed = [];
+      }
+      const clean = filterUserLabels(Array.isArray(parsed) ? parsed : []);
+      const nextJson = JSON.stringify(clean);
+      if (nextJson !== row.labels_json) {
+        upd.run(nextJson, row.id);
+      }
+    }
   }
 
   /**
@@ -750,7 +778,7 @@ export class MailDatabase {
           msg.arrivalMs ?? Date.now(),
           msg.snippet ?? '',
           JSON.stringify(msg.flags ?? []),
-          JSON.stringify(msg.labels ?? []),
+          JSON.stringify(filterUserLabels(msg.labels ?? [])),
           msg.hasAttachments ? 1 : 0,
           msg.sizeBytes ?? 0,
           body ? 1 : 0,
@@ -827,7 +855,7 @@ export class MailDatabase {
   }
 
   updateMessageLabels(messageId, labels) {
-    this.db.prepare('UPDATE messages SET labels_json = ? WHERE id = ?').run(JSON.stringify(labels), messageId);
+    this.db.prepare('UPDATE messages SET labels_json = ? WHERE id = ?').run(JSON.stringify(filterUserLabels(labels)), messageId);
   }
 
   getMessageById(id) {
@@ -1014,7 +1042,7 @@ export class MailDatabase {
       flags,
       unread: !flags.includes('\\Seen'),
       starred: flags.includes('\\Flagged'),
-      labels: JSON.parse(r.labels_json || '[]'),
+      labels: filterUserLabels(JSON.parse(r.labels_json || '[]')),
       hasAttachments: Boolean(r.has_attachments),
       sizeBytes: Number(r.size_bytes),
       bodyFetched: Boolean(r.body_fetched),
