@@ -151,6 +151,8 @@ const incomingCallStyles = `
 .terminal-os .center-view.incoming-call-banners .call-banner-primary { display: block; color: var(--ink); font-weight: 700; overflow-wrap: anywhere; line-height: 1.3; }
 .terminal-os .center-view.incoming-call-banners .call-banner-status { display: block; color: var(--muted); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; line-height: 1.3; }
 .terminal-os .center-view.incoming-call-banners .call-banner-note { display: block; color: var(--muted); line-height: 1.35; }
+.terminal-os .call-banner-reconnecting { display: inline-flex; align-items: center; justify-self: start; padding: calc(var(--density-pad-block) / 2) var(--density-pad-inline); border: var(--rule); border-radius: calc(var(--px) * 999); background: var(--paper); color: var(--muted); font-weight: 600; line-height: 1.2; }
+.terminal-os .incoming-call-screen-head .call-banner-reconnecting { justify-self: center; }
 .terminal-os .center-view.incoming-call-banners [data-call-actions] { display: flex; align-items: center; gap: var(--density-gap); flex-wrap: wrap; }
 .terminal-os .center-view.incoming-call-banners :is(.center-card-actions, [data-call-actions]) > :is(.button-inverted, .button-danger, .button-success) { height: var(--density-row-compact); min-height: var(--density-row-compact); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block) / 4); border-radius: calc(var(--density-radius) * 0.75); }
 .terminal-os .center-view.incoming-call-banners .call-banner-guidance-wrap { display: grid; gap: var(--density-pad-block); }
@@ -736,11 +738,13 @@ export function IncomingCallSurface({
 
       {activeFullAgent ? (() => {
         const copy = agentCallHeading(activeFullAgent, currentMs)
+        const reconnecting = activeFullAgent.reconnecting === true
         const pending = pendingAgentCallKeys.has(activeFullAgent.key)
+        const controlsDisabled = pending || reconnecting
         const audioSupported = activeFullAgent.call.state === "dialing"
           || activeFullAgent.call.state === "ringing_out"
           || activeFullAgent.call.state === "active"
-        const audioDisabled = pending || pendingAgentCallKeys.has(agentCallAudioPendingKey(activeFullAgent.key)) || !audioSupported
+        const audioDisabled = controlsDisabled || pendingAgentCallKeys.has(agentCallAudioPendingKey(activeFullAgent.key)) || !audioSupported
         return (
           <CallScreen
             className="incoming-call-screen"
@@ -748,12 +752,14 @@ export function IncomingCallSurface({
             aria-modal="true"
             aria-label={copy.primary}
             data-agent-call-fullscreen={activeFullAgent.call.call_id}
+            data-reconnecting={reconnecting ? "true" : undefined}
           >
             <div className="incoming-call-screen-top" data-incoming-call-caller>
               <CallerAvatar name={activeFullAgent.call.contact_name} />
               <div className="incoming-call-screen-head">
                 <CallerHeading name={copy.primary} number={activeFullAgent.call.number} />
                 <small className="incoming-call-screen-kicker" data-call-status-line>{copy.status}</small>
+                {reconnecting ? <small className="call-banner-reconnecting" data-call-reconnecting>Reconnecting</small> : null}
               </div>
             </div>
             <AgentTranscript key={activeFullAgent.key} entry={activeFullAgent} openViewLink={navigator?.openViewLink} />
@@ -794,12 +800,12 @@ export function IncomingCallSurface({
                 </p>
               ) : null}
               <div className="incoming-call-screen-actions phone-conversation-actions" data-incoming-call-actions>
-                <HangUpButton busy={pending} onHangup={() => onAgentCallAction?.(activeFullAgent, "hangup", true)} />
+                <HangUpButton busy={controlsDisabled} onHangup={() => onAgentCallAction?.(activeFullAgent, "hangup", true)} />
                 {!activeFullAgent.handover ? <button
                   type="button"
                   className="button-inverted"
                   data-choice-id="take_over"
-                  disabled={pending}
+                  disabled={controlsDisabled}
                   onClick={() => onAgentCallAction?.(activeFullAgent, "take_over", true)}
                 >
                   Take over
@@ -809,7 +815,7 @@ export function IncomingCallSurface({
                 variant="phone"
                 targetKey={`agent-phone:${activeFullAgent.key}`}
                 placeholder="Guide the call agent…"
-                disabled={pending}
+                disabled={controlsDisabled}
                 kernelId={activeFullAgent.kernel.id}
                 navigator={dictationNavigator}
                 dictationRecorder={dictationRecorder}
@@ -823,7 +829,7 @@ export function IncomingCallSurface({
 
       {dictationNavigator && dockedPersonCalls.length > 0 ? (
         <CallDock>
-          {dockedPersonCalls.map(({ kernel, callId, call }) => (
+          {dockedPersonCalls.map(({ kernel, callId, call, reconnecting }) => (
             <CompactPersonCallBanner
               key={`${kernel.id}:${callId}`}
               navigator={dictationNavigator}
@@ -832,6 +838,7 @@ export function IncomingCallSurface({
               kernel={kernel}
               callId={callId}
               initialCall={call}
+              reconnecting={reconnecting}
               nowMs={currentMs}
               now={now}
               expanded={false}
@@ -897,22 +904,33 @@ export function IncomingCallSurface({
           })}
           {bannerAgentCalls.map(entry => {
             const copy = agentCallHeading(entry, currentMs)
+            const reconnecting = entry.reconnecting === true
             const canTakeOver = kernelSupportsRemoteCallAudio(entry.kernel)
             const takeOverHint = `Take over on ${entry.kernel.name}`
             const pending = pendingAgentCallKeys.has(entry.key)
+            const controlsDisabled = pending || reconnecting
             return (
-              <div key={entry.key} className="live-call-panel" role="region" aria-label={copy.primary} aria-busy={pending} data-agent-call-banner={entry.call.call_id}>
+              <div
+                key={entry.key}
+                className="live-call-panel"
+                role="region"
+                aria-label={copy.primary}
+                aria-busy={pending}
+                data-agent-call-banner={entry.call.call_id}
+                data-reconnecting={reconnecting ? "true" : undefined}
+              >
                 <span className="call-banner-caller">
                   <strong className="call-banner-primary">{copy.primary}</strong>
                   <small className="call-banner-status" data-call-status-line>{copy.status}</small>
-                  {!canTakeOver && <small className="call-banner-note" data-agent-call-takeover-hint>{takeOverHint}</small>}
+                  {reconnecting ? <small className="call-banner-reconnecting" data-call-reconnecting>Reconnecting</small> : null}
+                  {!reconnecting && !canTakeOver && <small className="call-banner-note" data-agent-call-takeover-hint>{takeOverHint}</small>}
                 </span>
                 {handoverCard(entry, false)}
                 <div data-call-actions>
                   {canTakeOver && <button type="button" className="button-inverted" data-choice-id="take_over"
-                    disabled={pending} onClick={() => onAgentCallAction?.(entry, "take_over", false)}>Take over</button>}
+                    disabled={controlsDisabled} onClick={() => onAgentCallAction?.(entry, "take_over", false)}>Take over</button>}
                   <button type="button" className="button-danger" data-solid="true" data-choice-id="hangup"
-                    disabled={pending} onClick={() => onAgentCallAction?.(entry, "hangup", false)}>Hang up</button>
+                    disabled={controlsDisabled} onClick={() => onAgentCallAction?.(entry, "hangup", false)}>Hang up</button>
                 </div>
                 {entry.actionError ? (
                   <p className="call-guidance-note" role="alert" data-call-action-error>
@@ -924,7 +942,7 @@ export function IncomingCallSurface({
                   variant="banner"
                   targetKey={`agent-banner:${entry.key}`}
                   placeholder="Guide the call agent…"
-                  disabled={pending}
+                  disabled={controlsDisabled}
                   kernelId={entry.kernel.id}
                   navigator={dictationNavigator}
                   dictationRecorder={dictationRecorder}
@@ -936,6 +954,7 @@ export function IncomingCallSurface({
           })}
           {bannerRemoteCalls.map(entry => {
             const copy = formatRemoteCallCopy(entry.call)
+            const reconnecting = entry.reconnecting === true
             const elapsed = formatCallDuration(entry.call.answered_at_ms ?? entry.call.started_at_ms, currentMs)
             const muted = effectiveRemoteAudio?.muted ?? entry.call.muted
             const audioNote = effectiveRemoteAudio?.micError
@@ -959,12 +978,17 @@ export function IncomingCallSurface({
               }
             }
             const actions: CenterCallBannerAction[] = [
-              { id: muted ? "unmute" : "mute", label: muted ? "Unmute" : "Mute", tone: "secondary", onClick: () => handleAction(muted ? "unmute" : "mute") },
-              { id: "switch_to_phone", label: "Switch to phone", tone: "secondary", onClick: () => handleAction("switch_to_phone") },
-              { id: "hangup", label: "Hang up", tone: "danger", onClick: () => handleAction("hangup") },
+              { id: muted ? "unmute" : "mute", label: muted ? "Unmute" : "Mute", tone: "secondary", disabled: reconnecting, onClick: () => handleAction(muted ? "unmute" : "mute") },
+              { id: "switch_to_phone", label: "Switch to phone", tone: "secondary", disabled: reconnecting, onClick: () => handleAction("switch_to_phone") },
+              { id: "hangup", label: "Hang up", tone: "danger", disabled: reconnecting, onClick: () => handleAction("hangup") },
             ]
             return (
-              <div key={entry.key} className="incoming-call-banner-wrap" data-remote-call-banner={entry.call.call_id}>
+              <div
+                key={entry.key}
+                className="incoming-call-banner-wrap"
+                data-remote-call-banner={entry.call.call_id}
+                data-reconnecting={reconnecting ? "true" : undefined}
+              >
                 <CenterCallBanner
                   kind="On call"
                   origin={entry.kernel.name}
@@ -977,6 +1001,7 @@ export function IncomingCallSurface({
                       <strong className="call-banner-primary">{copy.primary}</strong>
                       {copy.subtitle ? <span className="call-banner-sub">{copy.subtitle}</span> : null}
                       <span className="call-banner-status" data-remote-call-timer>{elapsed}</span>
+                      {reconnecting ? <small className="call-banner-reconnecting" data-call-reconnecting>Reconnecting</small> : null}
                       <span className="call-banner-note" data-remote-call-audio-note>{audioNote}</span>
                     </span>
                   }
@@ -984,7 +1009,7 @@ export function IncomingCallSurface({
               </div>
             )
           })}
-          {dictationNavigator && overlayPersonCalls.map(({ kernel, callId, call }) => (
+          {dictationNavigator && overlayPersonCalls.map(({ kernel, callId, call, reconnecting }) => (
             <CompactPersonCallBanner
               key={`${kernel.id}:${callId}`}
               navigator={dictationNavigator}
@@ -993,6 +1018,7 @@ export function IncomingCallSurface({
               kernel={kernel}
               callId={callId}
               initialCall={call}
+              reconnecting={reconnecting}
               nowMs={currentMs}
               now={now}
               expanded={true}

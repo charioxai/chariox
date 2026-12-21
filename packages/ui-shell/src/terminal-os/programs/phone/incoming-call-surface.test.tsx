@@ -2435,3 +2435,121 @@ test("active Agent Call row-2 Take over and Hang up buttons lock to identical 68
     "Hang up sets matching 68px height + min-height at container-scoped specificity",
   )
 })
+
+test("reconnecting call banners render a quiet Reconnecting badge and disable call actions across full-screen, desktop agent, remote audio, and person call banners", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(() => {
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  const phoneId = id("phone-reconnecting-ui")
+  const laptopId = id("laptop-reconnecting-ui")
+  const phoneKernel = {
+    id: phoneId,
+    name: "OnePlus 6",
+    shared: false,
+    connectivity: { state: "reconnecting", reason: "lost", since: 1_700_000_000_000 },
+    availability: { machineUp: true, shown: true, listed: true },
+  } as unknown as OutlineKernel
+
+  const agentCall: CallSnapshot = {
+    call_id: "call-reconnecting-agent",
+    direction: "outbound",
+    number: "+491705550101",
+    contact_name: "Anna",
+    state: "active",
+    handler: { kind: "agent", instruction: "" },
+    voice_mode: "duplex",
+    started_at_ms: 1_700_000_000_000,
+    answered_at_ms: 1_700_000_005_000,
+    muted: false,
+    speaker: false,
+    missed: false,
+  }
+  const remoteCall: CallSnapshot = {
+    ...agentCall,
+    call_id: "call-reconnecting-remote",
+    handler: { kind: "person" },
+    audio_owner: { kind: "remote", stream_id: "stream-rc-1" },
+  }
+  const personCall: CallSnapshot = {
+    ...agentCall,
+    call_id: "call-reconnecting-person",
+    handler: { kind: "person" },
+  }
+
+  // 1. Desktop floating banners (agent call + remote call + docked person call).
+  await act(async () => {
+    root.render(
+      <IncomingCallSurface
+        entries={[]}
+        agentCalls={[{ key: `${phoneId}:agent`, kernel: phoneKernel, call: agentCall, agentName: "Assistant", reconnecting: true }]}
+        remoteCalls={[{ key: `${phoneId}:remote`, kernel: phoneKernel, call: remoteCall, streamId: "stream-rc-1", reconnecting: true }]}
+        remoteAudioOverride={{ kernelId: phoneId, callId: remoteCall.call_id, streamId: "stream-rc-1", state: "live", muted: false, micError: null, error: null }}
+        answered={[{ kernel: phoneKernel, callId: personCall.call_id, call: personCall, reconnecting: true }]}
+        navigator={{
+          dictation: {} as Navigator["dictation"],
+          openViewLink: (() => ({ status: () => ({ state: "reconnecting" as const }), send: async () => ({}), async close() {} })) as unknown as Navigator["openViewLink"],
+        }}
+        device="desktop"
+        compact={false}
+        localKernelId={laptopId}
+        pendingKeys={new Set()}
+        onAnswer={() => {}}
+        now={() => 1_700_000_030_000}
+      />,
+    )
+  })
+
+  const desktopAgentBanner = host.querySelector<HTMLElement>("[data-agent-call-banner='call-reconnecting-agent']")
+  assert.ok(desktopAgentBanner !== null, "desktop agent call banner stays visible while reconnecting")
+  assert.equal(desktopAgentBanner.getAttribute("data-reconnecting"), "true")
+  assert.equal(desktopAgentBanner.querySelector("[data-call-reconnecting]")?.textContent, "Reconnecting")
+  assert.equal(desktopAgentBanner.querySelector<HTMLButtonElement>("[data-choice-id='hangup']")?.disabled, true)
+  assert.equal(desktopAgentBanner.querySelector<HTMLInputElement>("[data-call-banner-guidance] input")?.disabled, true)
+
+  const remoteBanner = host.querySelector<HTMLElement>("[data-remote-call-banner='call-reconnecting-remote']")
+  assert.ok(remoteBanner !== null, "desktop remote call banner stays visible while reconnecting")
+  assert.equal(remoteBanner.getAttribute("data-reconnecting"), "true")
+  assert.equal(remoteBanner.querySelector("[data-call-reconnecting]")?.textContent, "Reconnecting")
+  assert.equal(remoteBanner.querySelector<HTMLButtonElement>("[data-choice-id='hangup']")?.disabled, true)
+  assert.equal(remoteBanner.querySelector<HTMLButtonElement>("[data-choice-id='mute']")?.disabled, true)
+
+  const personBanner = host.querySelector<HTMLElement>("[data-person-call-banner='call-reconnecting-person']")
+  assert.ok(personBanner !== null, "docked person call banner stays visible while reconnecting")
+  assert.equal(personBanner.getAttribute("data-reconnecting"), "true")
+  assert.equal(personBanner.querySelector("[data-call-reconnecting]")?.textContent, "Reconnecting")
+  // Row 1268: docked person call banner queues Mute/Speaker/Hang up via useCallBannerActions while reconnecting.
+  assert.equal(personBanner.querySelector<HTMLButtonElement>("[data-action='phone-hangup']")?.disabled, false)
+  assert.equal(personBanner.querySelector<HTMLButtonElement>("[data-action='phone-mute']")?.disabled, false)
+  assert.equal(personBanner.querySelector<HTMLButtonElement>("[data-action='phone-speaker']")?.disabled, false)
+
+  // 2. Full-screen phone agent call while reconnecting.
+  await act(async () => {
+    root.render(
+      <IncomingCallSurface
+        entries={[]}
+        agentCalls={[{ key: `${phoneId}:agent`, kernel: phoneKernel, call: agentCall, agentName: "Assistant", reconnecting: true }]}
+        device="phone"
+        compact
+        localKernelId={phoneId}
+        pendingKeys={new Set()}
+        onAnswer={() => {}}
+        now={() => 1_700_000_030_000}
+      />,
+    )
+  })
+
+  const fullScreen = host.querySelector<HTMLElement>("[data-agent-call-fullscreen='call-reconnecting-agent']")
+  assert.ok(fullScreen !== null, "full-screen agent call stays visible while reconnecting")
+  assert.equal(fullScreen.getAttribute("data-reconnecting"), "true")
+  assert.equal(fullScreen.querySelector("[data-call-reconnecting]")?.textContent, "Reconnecting")
+  assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-action='phone-mute']")?.disabled, true)
+  assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-action='phone-speaker']")?.disabled, true)
+  assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-choice-id='hangup']")?.disabled, true)
+  assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-choice-id='take_over']")?.disabled, true)
+  assert.equal(fullScreen.querySelector<HTMLInputElement>("[data-phone-call-prompt] input")?.disabled, true)
+})

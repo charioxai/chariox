@@ -72,6 +72,7 @@ export function CompactPersonCallBanner({
   kernel,
   callId,
   initialCall,
+  reconnecting = false,
   nowMs,
   now = Date.now,
   expanded: controlledExpanded,
@@ -83,6 +84,7 @@ export function CompactPersonCallBanner({
   readonly kernel: OutlineKernel
   readonly callId: string
   readonly initialCall?: CallSnapshot | undefined
+  readonly reconnecting?: boolean | undefined
   readonly nowMs: number
   readonly now?: (() => number) | undefined
   readonly expanded?: boolean | undefined
@@ -140,6 +142,7 @@ export function CompactPersonCallBanner({
     : activeCall.state === "ringing_out"
       ? "Ringing…"
       : formatCallDuration(activeCall.answered_at_ms ?? activeCall.started_at_ms, nowMs)
+  // Row 1268: compact banner controls stay enabled while reconnecting so useCallBannerActions queues them until the link recovers.
   const controlsDisabled = callAction.busy
 
   if (expanded) {
@@ -150,12 +153,14 @@ export function CompactPersonCallBanner({
         aria-label={`Call with ${caller} on ${kernel.name}`}
         data-person-call-banner={callId}
         data-call-banner-mode="expanded"
+        data-reconnecting={reconnecting ? "true" : undefined}
       >
         <div className="person-call-banner-expanded-bar">
           <small className="person-call-banner-expanded-origin" data-call-origin={kernel.name}>
             <Icon name="phone" />
             <span>On {kernel.name}</span>
           </small>
+          {reconnecting ? <small className="call-banner-reconnecting" data-call-reconnecting>Reconnecting</small> : null}
           <button
             type="button"
             className="person-call-banner-collapse"
@@ -179,6 +184,7 @@ export function CompactPersonCallBanner({
       aria-label={`Call with ${caller} on ${kernel.name}`}
       data-person-call-banner={callId}
       data-call-banner-mode="compact"
+      data-reconnecting={reconnecting ? "true" : undefined}
     >
       <div className="person-call-banner-row">
         <button
@@ -199,6 +205,12 @@ export function CompactPersonCallBanner({
               <span className="person-call-banner-timer" data-call-status-line>{statusLine}</span>
               <span aria-hidden="true">·</span>
               <span className="person-call-banner-origin" data-call-origin={kernel.name}>On {kernel.name}</span>
+              {reconnecting ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span data-call-reconnecting>Reconnecting</span>
+                </>
+              ) : null}
             </small>
           </span>
           <span className="person-call-banner-chevron" aria-hidden="true">

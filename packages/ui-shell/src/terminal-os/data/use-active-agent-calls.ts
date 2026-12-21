@@ -18,8 +18,10 @@ import {
   type PhoneStatus,
 } from "@chariox/terminal-domain"
 import { useOptionalDataStore, type ActionFailureNotifier } from "./data-context.js"
-import type { InboxEntry } from "./use-person-inbox.js"
+import { reconnectingKeepMs, type InboxEntry } from "./use-person-inbox.js"
 import { formatRollbackReason, useKeyedAction } from "./use-action.js"
+
+export { reconnectingKeepMs } from "./use-person-inbox.js"
 
 export interface ActiveAgentCallEntry {
   readonly key: string
@@ -27,6 +29,8 @@ export interface ActiveAgentCallEntry {
   readonly call: CallSnapshot
   /** Display name of the agent placing/handling the call. */
   readonly agentName: string
+  /** The machine's connection dropped: the call stays visible briefly, with actions disabled until it reconnects. */
+  readonly reconnecting?: boolean
   readonly handover?: InboxEntry
   readonly actionError?: string
   readonly audioError?: string
@@ -65,6 +69,7 @@ export interface ActiveRemoteCallEntry {
   readonly kernel: OutlineKernel
   readonly call: CallSnapshot
   readonly streamId: string
+  readonly reconnecting?: boolean
 }
 
 /** An active phone call handled by the person on one of their phones (Row 1268). */
@@ -72,12 +77,42 @@ export interface ActivePersonCallEntry {
   readonly kernel: OutlineKernel
   readonly callId: string
   readonly call?: CallSnapshot
+  readonly reconnecting?: boolean
+}
+
+const hasRememberedCall = (status: PhoneStatus | undefined): boolean =>
+  Boolean(status?.open_calls.some(call =>
+    (call.state !== "ended" && call.state !== "ringing_in" && (call.handler.kind === "agent" || call.handler.kind === "message_taker"))
+    || (call.state === "active" && (call.handler.kind === "person" || call.audio_owner?.kind === "remote")),
+  ))
+
+function kernelCallSince(
+  kernel: OutlineKernel,
+  fallbackSince?: ReadonlyMap<KernelId, number>,
+): number | undefined {
+  if (kernel.connectivity.state === "reconnecting" && kernel.connectivity.since !== undefined) {
+    return kernel.connectivity.since
+  }
+  return fallbackSince?.get(kernel.id)
+}
+
+function kernelCallConnectivity(
+  kernel: OutlineKernel,
+  now: number,
+  fallbackSince?: ReadonlyMap<KernelId, number>,
+): { readonly expired: boolean; readonly reconnecting: boolean } {
+  if (kernel.connectivity.state === "connected") return { expired: false, reconnecting: false }
+  const since = kernelCallSince(kernel, fallbackSince)
+  const expired = since !== undefined && now - since > reconnectingKeepMs
+  return { expired, reconnecting: !expired }
 }
 
 export function activeAgentCallEntries(
   kernels: readonly OutlineKernel[],
   statusByKernel: ReadonlyMap<KernelId, PhoneStatus>,
   cards: readonly InboxEntry[],
+  now = Date.now(),
+  fallbackSince?: ReadonlyMap<KernelId, number>,
 ): readonly ActiveAgentCallEntry[] {
   const entries: ActiveAgentCallEntry[] = []
   const seenKernels = new Set<KernelId>()
@@ -85,6 +120,8 @@ export function activeAgentCallEntries(
   for (const kernel of kernels) {
     if (kernel.shared || !kernel.availability.listed || seenKernels.has(kernel.id)) continue
     seenKernels.add(kernel.id)
+    const { expired, reconnecting } = kernelCallConnectivity(kernel, now, fallbackSince)
+    if (expired) continue
     const status = statusByKernel.get(kernel.id)
     if (!status) continue
     for (const call of status.open_calls) {
@@ -92,12 +129,13 @@ export function activeAgentCallEntries(
       if (call.handler.kind !== "agent" && call.handler.kind !== "message_taker") continue
       if (seenCallIds.has(call.call_id)) continue
       seenCallIds.add(call.call_id)
-      const handover = cards.find(entry =>
+      const handover = reconnecting ? undefined : cards.find(entry =>
         entry.kernel.id === kernel.id && !entry.reconnecting && entry.card.kind === "needs_you" &&
         entry.card.interaction.cardType === "call_hand_over" && entry.card.interaction.id === `call-hand-over-${call.call_id}`,
       )
       entries.push({
         ...(handover ? { handover } : {}),
+        ...(reconnecting ? { reconnecting: true } : {}),
         key: `${kernel.id}\u0000call\u0000${call.call_id}`,
         kernel,
         call,
@@ -111,6 +149,8 @@ export function activeAgentCallEntries(
 export function activeRemoteCallEntries(
   kernels: readonly OutlineKernel[],
   statusByKernel: ReadonlyMap<KernelId, PhoneStatus>,
+  now = Date.now(),
+  fallbackSince?: ReadonlyMap<KernelId, number>,
 ): readonly ActiveRemoteCallEntry[] {
   const entries: ActiveRemoteCallEntry[] = []
   const seenKernels = new Set<KernelId>()
@@ -118,6 +158,8 @@ export function activeRemoteCallEntries(
   for (const kernel of kernels) {
     if (kernel.shared || !kernel.availability.listed || seenKernels.has(kernel.id)) continue
     seenKernels.add(kernel.id)
+    const { expired, reconnecting } = kernelCallConnectivity(kernel, now, fallbackSince)
+    if (expired) continue
     const status = statusByKernel.get(kernel.id)
     if (!status) continue
     for (const call of status.open_calls) {
@@ -125,6 +167,7 @@ export function activeRemoteCallEntries(
       if (seenCallIds.has(call.call_id)) continue
       seenCallIds.add(call.call_id)
       entries.push({
+        ...(reconnecting ? { reconnecting: true } : {}),
         key: `${kernel.id}\u0000remote\u0000${call.call_id}`,
         kernel,
         call,
@@ -138,6 +181,8 @@ export function activeRemoteCallEntries(
 export function activePersonCallEntries(
   kernels: readonly OutlineKernel[],
   statusByKernel: ReadonlyMap<KernelId, PhoneStatus>,
+  now = Date.now(),
+  fallbackSince?: ReadonlyMap<KernelId, number>,
 ): readonly ActivePersonCallEntry[] {
   const entries: ActivePersonCallEntry[] = []
   const seenKernels = new Set<KernelId>()
@@ -145,6 +190,8 @@ export function activePersonCallEntries(
   for (const kernel of kernels) {
     if (kernel.shared || !kernel.availability.listed || seenKernels.has(kernel.id)) continue
     seenKernels.add(kernel.id)
+    const { expired, reconnecting } = kernelCallConnectivity(kernel, now, fallbackSince)
+    if (expired) continue
     const calls = statusByKernel.get(kernel.id)?.open_calls ?? []
     for (const call of calls) {
       if (
@@ -153,7 +200,12 @@ export function activePersonCallEntries(
       ) continue
       if (seenCallIds.has(call.call_id)) continue
       seenCallIds.add(call.call_id)
-      entries.push({ kernel, callId: call.call_id, call })
+      entries.push({
+        ...(reconnecting ? { reconnecting: true } : {}),
+        kernel,
+        callId: call.call_id,
+        call,
+      })
     }
   }
   return entries
@@ -169,6 +221,8 @@ export function useActiveAgentCalls(
   const [byKernel, setByKernel] = useState<ReadonlyMap<KernelId, PhoneStatus>>(new Map())
   const byKernelRef = useRef(byKernel)
   byKernelRef.current = byKernel
+  const [disconnectedSince, setDisconnectedSince] = useState<ReadonlyMap<KernelId, number>>(new Map())
+  const [now, setNow] = useState(() => Date.now())
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set())
   const [actionErrors, setActionErrors] = useState<ReadonlyMap<string, string>>(() => new Map())
   const [audioErrors, setAudioErrors] = useState<ReadonlyMap<string, string>>(() => new Map())
@@ -181,20 +235,81 @@ export function useActiveAgentCalls(
       .map(kernel => kernel.id),
   )].join("\n")
 
-  // Prune only genuinely removed/unlisted kernels; retain remembered PhoneStatus across transient reconnects.
+  // Track disconnect start for listed kernels with remembered calls so permanently unreachable phones expire after reconnectingKeepMs.
   useEffect(() => {
-    const listedSet = new Set<KernelId>(ownListedIds.split("\n").filter(Boolean) as KernelId[])
-    setByKernel(previous => {
-      let changed = false
-      for (const existing of previous.keys()) {
-        if (!listedSet.has(existing)) { changed = true; break }
+    const listedById = new Map<KernelId, OutlineKernel>()
+    for (const kernel of kernels) {
+      if (!kernel.shared && kernel.availability.listed && !listedById.has(kernel.id)) {
+        listedById.set(kernel.id, kernel)
       }
-      if (!changed) return previous
-      const next = new Map<KernelId, PhoneStatus>()
-      for (const [k, v] of previous) if (listedSet.has(k)) next.set(k, v)
+    }
+    const currentNow = Date.now()
+    const expiredIds = new Set<KernelId>()
+    for (const [kernelId, status] of byKernel) {
+      const kernel = listedById.get(kernelId)
+      if (!kernel) {
+        expiredIds.add(kernelId)
+        continue
+      }
+      if (kernel.connectivity.state === "connected") continue
+      if (!hasRememberedCall(status)) continue
+      const since = kernelCallSince(kernel, disconnectedSince)
+      if (since !== undefined && currentNow - since > reconnectingKeepMs) {
+        expiredIds.add(kernelId)
+      }
+    }
+
+    setDisconnectedSince(previous => {
+      let changed = false
+      const next = new Map<KernelId, number>()
+      for (const [kernelId, kernel] of listedById) {
+        if (expiredIds.has(kernelId) || kernel.connectivity.state === "connected") continue
+        if (!hasRememberedCall(byKernel.get(kernelId))) continue
+        const recorded = kernel.connectivity.state === "reconnecting" && kernel.connectivity.since !== undefined
+          ? kernel.connectivity.since
+          : previous.get(kernelId) ?? currentNow
+        next.set(kernelId, recorded)
+        if (previous.get(kernelId) !== recorded) changed = true
+      }
+      if (!changed && next.size === previous.size) return previous
       return next
     })
-  }, [ownListedIds])
+
+    if (expiredIds.size > 0) {
+      setByKernel(previous => {
+        let changed = false
+        for (const kernelId of expiredIds) {
+          if (previous.has(kernelId)) { changed = true; break }
+        }
+        if (!changed) return previous
+        const next = new Map<KernelId, PhoneStatus>()
+        for (const [k, v] of previous) if (!expiredIds.has(k)) next.set(k, v)
+        return next
+      })
+    }
+  }, [kernels, ownListedIds, byKernel, disconnectedSince, now])
+
+  // Arm one timer for the earliest upcoming unreachable-call expiry; no periodic polling when idle or connected.
+  let nextExpiry = Number.POSITIVE_INFINITY
+  for (const kernel of kernels) {
+    if (kernel.shared || !kernel.availability.listed || kernel.connectivity.state === "connected") continue
+    if (!hasRememberedCall(byKernel.get(kernel.id))) continue
+    const since = kernelCallSince(kernel, disconnectedSince)
+    if (since === undefined) continue
+    const deadline = since + reconnectingKeepMs + 1
+    if (deadline < nextExpiry) nextExpiry = deadline
+  }
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return
+    const currentNow = Date.now()
+    const remaining = nextExpiry - currentNow
+    if (remaining <= 0) {
+      if (now < nextExpiry) setNow(currentNow)
+      return
+    }
+    const timer = setTimeout(() => setNow(Date.now()), remaining + 10)
+    return () => clearTimeout(timer)
+  }, [nextExpiry, now])
 
   useEffect(() => {
     const ids = connectedOwnIds.split("\n").filter(Boolean) as KernelId[]
@@ -212,7 +327,10 @@ export function useActiveAgentCalls(
     }
   }, [navigator, connectedOwnIds])
 
-  const baseEntries = useMemo(() => activeAgentCallEntries(kernels, byKernel, cards), [kernels, byKernel, cards])
+  const baseEntries = useMemo(
+    () => activeAgentCallEntries(kernels, byKernel, cards, now, disconnectedSince),
+    [kernels, byKernel, cards, now, disconnectedSince],
+  )
   const activeEntryKeys = baseEntries.map(entry => entry.key).join("\n")
   useEffect(() => {
     const liveKeys = new Set(activeEntryKeys.split("\n").filter(Boolean))
@@ -228,8 +346,14 @@ export function useActiveAgentCalls(
       return { ...entry, ...(actionError ? { actionError } : {}), ...(audioError ? { audioError } : {}) }
     })
   }, [baseEntries, actionErrors, audioErrors])
-  const remoteCalls = useMemo(() => activeRemoteCallEntries(kernels, byKernel), [kernels, byKernel])
-  const answered = useMemo(() => activePersonCallEntries(kernels, byKernel), [kernels, byKernel])
+  const remoteCalls = useMemo(
+    () => activeRemoteCallEntries(kernels, byKernel, now, disconnectedSince),
+    [kernels, byKernel, now, disconnectedSince],
+  )
+  const answered = useMemo(
+    () => activePersonCallEntries(kernels, byKernel, now, disconnectedSince),
+    [kernels, byKernel, now, disconnectedSince],
+  )
 
   const applyCallSnapshot = useCallback((kernelId: KernelId, updated: CallSnapshot) => {
     const current = byKernelRef.current.get(kernelId)

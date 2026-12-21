@@ -205,6 +205,7 @@ export interface CenterCallBannerAction {
   readonly id: string
   readonly label: string
   readonly tone: "primary" | "secondary" | "danger"
+  readonly disabled?: boolean
   readonly onClick: () => void
 }
 
@@ -260,7 +261,7 @@ export function CenterCallBanner({
                 className={isDanger ? "button-danger" : `work-icon-action work-choice${isPrimary ? " primary" : ""}`}
                 data-solid={isDanger ? "true" : undefined}
                 data-choice-id={action.id}
-                disabled={pending}
+                disabled={pending || action.disabled}
                 onClick={action.onClick}
               >
                 {action.label}
