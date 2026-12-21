@@ -49,24 +49,72 @@ export class Mirror2FontStyle {
   remove(): void { this.sheet = null }
 }
 
+function pseudoContentText(content: string): string {
+  const trimmed = content.trim()
+  if (!trimmed || trimmed === 'none' || trimmed === 'normal') return ''
+  // CSS Content Level 3: drop non-visual alternative text after a top-level '/'.
+  let value = '', i = 0, sawString = false, sawOther = false
+  while (i < trimmed.length) {
+    while (i < trimmed.length && /\s/.test(trimmed[i]!)) i++
+    if (i >= trimmed.length || trimmed[i] === '/') break
+    const ch = trimmed[i]!
+    if (ch === '"' || ch === "'") {
+      sawString = true; i++
+      while (i < trimmed.length && trimmed[i] !== ch) {
+        if (trimmed[i] === '\\' && i + 1 < trimmed.length) {
+          i++
+          if (/[0-9a-fA-F]/.test(trimmed[i]!)) {
+            let hex = ''
+            while (i < trimmed.length && hex.length < 6 && /[0-9a-fA-F]/.test(trimmed[i]!)) hex += trimmed[i++]!
+            if (i < trimmed.length && /\s/.test(trimmed[i]!)) i++
+            const cp = parseInt(hex, 16)
+            if (cp > 0 && cp <= 0x10ffff) value += cp >= 0xd800 && cp <= 0xdfff ? '\ufffd' : String.fromCodePoint(cp)
+          } else value += trimmed[i++]!
+        } else value += trimmed[i++]!
+      }
+      if (i < trimmed.length && trimmed[i] === ch) i++
+      continue
+    }
+    if (trimmed.slice(i).toLowerCase().startsWith('url(')) {
+      let depth = 0, quote = ''
+      while (i < trimmed.length) {
+        const c = trimmed[i++]!
+        if (quote) { if (c === '\\') { if (i < trimmed.length) i++ } else if (c === quote) quote = '' }
+        else if (c === '"' || c === "'") quote = c
+        else if (c === '(') depth++
+        else if (c === ')') { if (--depth <= 0) break }
+      }
+      continue
+    }
+    sawOther = true
+    const start = i
+    while (i < trimmed.length && !/\s/.test(trimmed[i]!) && trimmed[i] !== '/') i++
+    value += trimmed.slice(start, i)
+  }
+  return sawString || sawOther ? value : ''
+}
+
 // MP-08/MP-10/MP-11: failed/unused font declarations do not describe the
 // fonts used by visible text, controls or generated content. Let Chromium
 // resolve the actual family, weight and unicode range for that rendered text.
 export function mirror2RenderedFontReady(element: Element, style: CSSStyleDeclaration): boolean {
   const doc = element.ownerDocument
   const ready = (font: CSSStyleDeclaration, text: string): boolean => {
-    if (!text.trim() || font.visibility !== 'visible' || Number(font.opacity) === 0) return true
+    if (!text.trim() || font.display === 'none' || font.visibility !== 'visible' || Number(font.opacity) === 0) return true
     try { return !!font.font && doc.fonts.check(font.font, text) } catch { return false }
   }
   let text = [...element.childNodes].filter(node => node.nodeType === 3).map(node => node.textContent ?? '').join('')
   if (['input', 'textarea'].includes(element.localName)) {
     const control = element as HTMLInputElement | HTMLTextAreaElement
-    text += control.value || control.placeholder
+    text += control.value || control.placeholder || ''
   }
   if (!ready(style, text)) return false
   for (const pseudo of ['::before', '::after']) {
     const generated = doc.defaultView?.getComputedStyle(element, pseudo), content = generated?.content
-    if (generated && content && !['none', 'normal', '""', "''"].includes(content) && !content.startsWith('url(') && !ready(generated, content)) return false
+    if (generated && content) {
+      const rendered = pseudoContentText(content)
+      if (rendered && !ready(generated, rendered)) return false
+    }
   }
   return true
 }
