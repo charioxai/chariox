@@ -173,7 +173,8 @@ button.ap-wait-what:hover { color: var(--ink); }
 .ap-md h6 { font-size: .8em; }
 .ap-md > :is(h1, h2, h3, h4, h5, h6):first-child { margin-top: 2px; }
 .ap-md strong { font-weight: 600; }
-.ap-md :is(ul, ol) { padding-left: 1.5em; }
+.ap-md ul { padding-left: 1.5em; }
+.ap-md ol { padding-left: 2.75em; }
 .ap-md li { margin: var(--ap-gap-small) 0; }
 .ap-md li > :is(ul, ol) { margin: var(--ap-gap-small) 0 0; }
 .ap-md li > p { margin: 0 0 var(--ap-gap-small); }
