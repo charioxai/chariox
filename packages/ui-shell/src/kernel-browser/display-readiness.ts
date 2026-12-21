@@ -81,6 +81,7 @@ export async function waitUntilDisplayReady(options: {
     const offReady = options.ready?.subscribe(value => { if (!value) sleepAbort?.abort() })
     const onSignal = () => sleepAbort?.abort()
     options.signal?.addEventListener("abort", onSignal, { once: true })
+    if (options.signal?.aborted || (options.ready && !options.ready.value)) sleepAbort?.abort()
     try {
       await wait(delay, sleepAbort ? sleepAbort.signal : options.signal)
     } finally {
@@ -93,11 +94,33 @@ export async function waitUntilDisplayReady(options: {
       return
     }
     if (!options.client) return
+    const interrupted = Symbol("interrupted")
+    let offProbeReady: (() => void) | undefined
+    let onProbeAbort: (() => void) | undefined
     try {
-      const reply = await options.client.send<{ KernelBrowser?: { result?: { state?: string; tabs?: unknown[]; chrome_window?: unknown } }; Error?: unknown }>(
+      const sendPromise = options.client.send<{ KernelBrowser?: { result?: { state?: string; tabs?: unknown[]; chrome_window?: unknown } }; Error?: unknown }>(
         { KernelBrowser: { command: { op: "state" } } },
         { timeoutMs: 2500, retryOnTimeout: false },
       )
+      sendPromise.then(undefined, () => undefined)
+      const interruptPromise = (options.signal || options.ready)
+        ? new Promise<typeof interrupted>(resolve => {
+          const trigger = () => resolve(interrupted)
+          onProbeAbort = trigger
+          options.signal?.addEventListener("abort", trigger, { once: true })
+          offProbeReady = options.ready?.subscribe(value => { if (!value) trigger() })
+          if (options.signal?.aborted || (options.ready && !options.ready.value)) trigger()
+        })
+        : null
+      const reply = interruptPromise ? await Promise.race([sendPromise, interruptPromise]) : await sendPromise
+      if (!isActive()) return
+      if (reply === interrupted || (options.ready && !options.ready.value)) {
+        if (options.ready && !options.ready.value) {
+          await waitForReadiness(options.ready, options.signal)
+          return
+        }
+        continue
+      }
       if (reply?.Error) {
         delay = Math.min(maxDelay, delay * 2)
         continue
@@ -110,6 +133,9 @@ export async function waitUntilDisplayReady(options: {
       }
     } catch {
       // Display still unavailable; keep backing off without issuing display_subscribe / mirror_subscribe.
+    } finally {
+      offProbeReady?.()
+      if (onProbeAbort) options.signal?.removeEventListener("abort", onProbeAbort)
     }
     delay = Math.min(maxDelay, delay * 2)
   }
