@@ -1394,3 +1394,86 @@ test("1394 Wave 24: PhoneWindowSwitcher isolates .desktop, animates zoom on card
   assert.equal(prevented, true, "clean tap suppresses trailing compatibility click")
   assert.equal(fastClicks, 1, "clean tap dispatches click synchronously on touchend")
 })
+
+test("1394 Wave 25: hidden phone feature WindowView skips redundant re-renders on Desk transitions and re-renders on reveal or tab change", async t => {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  const noopActions = {
+    popOutWindow() {},
+    setFloatRect() {},
+    focusWindow() {},
+    selectTab() {},
+    closeTab() {},
+    closeWindow() {},
+    maximizeWindow() {},
+    minimizeWindow() {},
+    arrangeTabs() {},
+  }
+  const noopDrag = { view: null, begin() {}, consumeClick: () => false }
+  const placed = { id: "w-settings", rect: { x: 0, y: 0, w: 1, h: 1 }, z: 1 }
+
+  let featureRenders = 0
+  let roomRenders = 0
+
+  const renderWith = async (opts: { hidden: boolean; featureId?: string; revision: number }) => {
+    const featureFrame = { id: "w-settings", title: "Settings", kind: "feature" as const, feature: { id: opts.featureId ?? "settings" } }
+    const roomFrame = { id: "w-room", title: "Room", kind: "room" as const, kernel: "k1", roomId: "r1" }
+    await act(async () => {
+      root.render(
+        <>
+          <WindowView
+            phone
+            hidden={opts.hidden}
+            frame={featureFrame as never}
+            placed={placed}
+            deskActive
+            focused={!opts.hidden}
+            actions={noopActions}
+            tabLabel={() => "Settings"}
+            tabStatus={() => null}
+            beginSwap={() => {}}
+            tabDrag={noopDrag}
+            renderTab={() => { featureRenders += 1; return <span>rev-{opts.revision}</span> }}
+          />
+          <WindowView
+            phone
+            hidden
+            frame={roomFrame as never}
+            placed={{ ...placed, id: "w-room" }}
+            deskActive
+            focused={false}
+            actions={noopActions}
+            tabLabel={() => "Room"}
+            tabStatus={() => null}
+            beginSwap={() => {}}
+            tabDrag={noopDrag}
+            renderTab={() => { roomRenders += 1; return <span>room-{opts.revision}</span> }}
+          />
+        </>,
+      )
+    })
+  }
+
+  await renderWith({ hidden: true, revision: 1 })
+  assert.equal(featureRenders, 1)
+  assert.equal(roomRenders, 1)
+
+  // Unrelated Desk re-render with a cloned identical feature frame skips hidden feature WindowView, while Rooms keep updating.
+  await renderWith({ hidden: true, revision: 2 })
+  assert.equal(featureRenders, 1, "hidden phone feature WindowView must skip redundant re-renders")
+  assert.equal(roomRenders, 2, "hidden Room WindowView keeps normal updates")
+
+  // Changing a tab's feature payload while hidden re-renders immediately.
+  await renderWith({ hidden: true, featureId: "notifications", revision: 3 })
+  assert.equal(featureRenders, 2, "changed feature payload must re-render")
+
+  // Revealing the window (hidden: true -> false) re-renders immediately with fresh props.
+  await renderWith({ hidden: false, featureId: "notifications", revision: 4 })
+  assert.equal(featureRenders, 3, "revealing hidden WindowView must re-render immediately")
+})

@@ -3,7 +3,7 @@
 // in the Desktop. Tabs are window tabs, a client concept; they may belong to
 // any kernel and move between windows with the keyboard shortcuts or by dragging.
 import { createPortal } from "react-dom"
-import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react"
+import { memo, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react"
 
 import { minimumFloatSize, activeTabForFrame, arrangementColumn, displayedTabArrangement, isTabPutAway, tabArrangementOf, tabsForFrame, visibleTabsForFrame, type Arrangement, type PlacedWindow, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 
@@ -34,7 +34,7 @@ export type TabDragHandle = {
   readonly consumeClick: (tabId: string) => boolean
 }
 
-export function WindowView({ phone, hidden, putAway = false, activeMachineId = null, beginSwap, frame, placed, deskActive, focused, actions, renderTab, tabStatus, tabAudio, tabLabel, tabDrag }: {
+type WindowViewProps = {
   readonly phone: boolean
   readonly hidden: boolean
   readonly putAway?: boolean
@@ -52,7 +52,46 @@ export function WindowView({ phone, hidden, putAway = false, activeMachineId = n
   readonly renderTab: (tab: WindowTab, windowId: string, focused: boolean, tabActive?: boolean) => ReactNode
   readonly beginSwap: (id: string, event: ReactPointerEvent<HTMLElement>) => void
   readonly actions: WindowActions
-}) {
+}
+
+function sameHiddenFeatureFrame(prev: WindowFrame, next: WindowFrame): boolean {
+  if (
+    prev.id !== next.id
+    || prev.activeTabId !== next.activeTabId
+    || Boolean(prev.minimized) !== Boolean(next.minimized)
+    || Boolean(prev.maximized) !== Boolean(next.maximized)
+    || Boolean(prev.float) !== Boolean(next.float)
+  ) return false
+  const prevTabs = tabsForFrame(prev)
+  const nextTabs = tabsForFrame(next)
+  if (prevTabs.length !== nextTabs.length) return false
+  for (let i = 0; i < prevTabs.length; i++) {
+    const a = prevTabs[i]!
+    const b = nextTabs[i]!
+    if (a.kind !== "feature" || b.kind !== "feature") return false
+    if (a.id !== b.id || a.title !== b.title || a.kernel !== b.kernel) return false
+    if (a.feature !== b.feature && JSON.stringify(a.feature ?? null) !== JSON.stringify(b.feature ?? null)) return false
+  }
+  return true
+}
+
+function skipHiddenPhoneWindowUpdate(prev: WindowViewProps, next: WindowViewProps): boolean {
+  // On phone, a retained feature window that stays hidden across a Desk/window transition is visually inert
+  // (`visibility: hidden; content-visibility: hidden`), so skipping its re-render avoids burning tap-frame JS
+  // on every previously visited window (Row 1394). Rooms and App views keep normal rendering for live hosts.
+  return prev.phone
+    && next.phone
+    && prev.hidden
+    && next.hidden
+    && prev.focused === next.focused
+    && Boolean(prev.putAway) === Boolean(next.putAway)
+    && prev.deskActive === next.deskActive
+    && (prev.activeMachineId ?? null) === (next.activeMachineId ?? null)
+    && prev.placed.z === next.placed.z
+    && sameHiddenFeatureFrame(prev.frame, next.frame)
+}
+
+export const WindowView = memo(function WindowView({ phone, hidden, putAway = false, activeMachineId = null, beginSwap, frame, placed, deskActive, focused, actions, renderTab, tabStatus, tabAudio, tabLabel, tabDrag }: WindowViewProps) {
   const lastControl = useRef<HTMLElement | null>(null)
   const visitedRoomTabs = useRef<string[]>([])
   const wasHidden = useRef(hidden)
@@ -203,7 +242,7 @@ export function WindowView({ phone, hidden, putAway = false, activeMachineId = n
       {frame.float && !frame.maximized && !phone && !actions.returnWindow ? ["n", "e", "s", "w", "ne", "se", "sw", "nw"].map(edge => <span key={edge} className={`window-resize-handle resize-${edge}`} data-window-resize={edge} aria-hidden="true" onPointerDown={event => beginFloat(event, edge)} />) : null}
     </section>
   )
-}
+}, skipHiddenPhoneWindowUpdate)
 
 /** Most recently visited Room tabs kept mounted per window so switching Rooms stays instant while bounding memory. */
 export const retainedRoomTabsLimit = 4
