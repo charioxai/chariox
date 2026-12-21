@@ -42,6 +42,10 @@ export type AgentPaneRefreshResult<TEntry, TCursor> = {
   readonly visibleCursor: TCursor | null
 }
 
+function ownProp<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined
+}
+
 export function selectCurrentAgentPaneEntries<TEntry extends object>(options: {
   readonly agentId: string
   readonly visibleAgentId: string | null
@@ -51,7 +55,7 @@ export function selectCurrentAgentPaneEntries<TEntry extends object>(options: {
   if (options.agentId === options.visibleAgentId) {
     return options.visibleEntries.map((entry) => ({ ...entry }))
   }
-  return (options.paneEntriesByAgent[options.agentId] ?? []).map((entry) => ({ ...entry }))
+  return (ownProp(options.paneEntriesByAgent, options.agentId) ?? []).map((entry) => ({ ...entry }))
 }
 
 export function shouldRefreshAgentPanesForSessionChange<TAgent extends { id: string }>(options: {
@@ -61,9 +65,10 @@ export function shouldRefreshAgentPanesForSessionChange<TAgent extends { id: str
   readonly currentFocusedAgentId: string | null
   readonly nextFocusedAgentId: string | null
 }): boolean {
-  const previousAgentSignature = options.previousAgents.map((agent) => agent.id).join(",")
-  const nextAgentSignature = options.nextAgents.map((agent) => agent.id).join(",")
-  if (nextAgentSignature !== previousAgentSignature) {
+  if (
+    options.previousAgents.length !== options.nextAgents.length
+    || options.previousAgents.some((agent, index) => agent.id !== options.nextAgents[index]?.id)
+  ) {
     return true
   }
   if (options.splitAgentResponseMode) {
@@ -242,7 +247,11 @@ export function focusedAgentIdForAgentPaneSession<TAgent extends { id: string }>
 }
 
 function historyCursorKey(cursor: unknown): string {
-  return JSON.stringify(cursor)
+  try {
+    return JSON.stringify(cursor) ?? String(cursor)
+  } catch {
+    return String(cursor)
+  }
 }
 
 export async function refreshAgentPaneState<
@@ -279,7 +288,7 @@ export async function refreshAgentPaneState<
 
   for (const agent of options.session.agents) {
     const agentHasTurnWork = options.hasTurnWorkForAgent(agent)
-    const currentPaneEntries = options.currentPaneEntriesByAgent?.[agent.id] ?? []
+    const currentPaneEntries = ownProp(options.currentPaneEntriesByAgent, agent.id) ?? []
     let historyPage = await options.loadHistoryPage(agent.id, null)
     let resolvedHistoryEntries = options.hydrateEntries(historyPage.entries)
     const currentRenderableCount = countRenderablePaneEntries(currentPaneEntries)
@@ -296,6 +305,10 @@ export async function refreshAgentPaneState<
       }
       requestedHistoryCursorKeys.add(cursorKey)
       historyPage = await options.loadHistoryPage(agent.id, historyPage.nextCursor)
+      if (historyPage.entries.length === 0) {
+        historyPage = { ...historyPage, nextCursor: null }
+        break
+      }
       resolvedHistoryEntries = prependHistoryEntriesWithoutDuplicates(
         options.hydrateEntries(historyPage.entries),
         resolvedHistoryEntries,
@@ -307,9 +320,10 @@ export async function refreshAgentPaneState<
         .map((entry) => entry.turnId)
         .filter((turnId): turnId is number => typeof turnId === "number"),
     )
+    const existingCollapsedTurnIds = ownProp(options.collapsedTurnIdsByAgent, agent.id) ?? []
     const collapsedTurnIds = options.preserveCollapsedTurnIds
-      ? [...new Set(options.collapsedTurnIdsByAgent[agent.id] ?? [])]
-      : (options.collapsedTurnIdsByAgent[agent.id] ?? []).filter((turnId) => availableTurnIds.has(turnId))
+      ? [...new Set(existingCollapsedTurnIds)]
+      : existingCollapsedTurnIds.filter((turnId) => availableTurnIds.has(turnId))
     if (collapsedTurnIds.length > 0) {
       collapsedTurnIdsByAgent[agent.id] = collapsedTurnIds
     }

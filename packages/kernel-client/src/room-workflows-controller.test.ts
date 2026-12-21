@@ -67,3 +67,13 @@ test("stale eligibility is refreshed without adding newly admitted run IDs", asy
  assert.deepEqual(h.requests[1], { ControlRoomWorkflowRuns: { session_id: "room", workflow_id: "flow", action: "pause", run_ids: ["one", "two"] } })
  h.respond({ RoomWorkflowRunsControlled: { inventory: fresh, results: [{ run_id: "one", outcome: "applied" }] } }); await pending
 })
+
+test("cycle wraps large negative deltas safely, ignores non-finite deltas, and start handles malformed responses", async () => {
+ const h = harness(); h.pane.apply(inventory(1, ["a", "b"]))
+ h.pane.select(0); h.pane.cycle(-3); assert.equal(h.pane.selected?.endpoint.endpoint_id, "b")
+ h.pane.cycle(Number.NaN); assert.equal(h.pane.selected?.endpoint.endpoint_id, "b")
+ h.pane.select(Number.NaN); assert.equal(h.pane.selected?.endpoint.endpoint_id, "b")
+ h.pane.draft("go"); const pending = h.pane.start()
+ h.respond({ WorkflowRunInvoked: {} }); await pending
+ assert.match(h.pane.record!.message, /did not confirm/)
+})
