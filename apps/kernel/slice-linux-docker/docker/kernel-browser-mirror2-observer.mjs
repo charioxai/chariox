@@ -674,8 +674,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!known.has(key)) known.set(key, Math.fround((threshold(view, 'min-width', text) + threshold(view, 'max-width', text)) / 2));
       return known.get(key);
     };
+    const matchesMedia = (media, density, doc) => density === (doc.defaultView?.devicePixelRatio || 1) ? Boolean(doc.defaultView?.matchMedia(media).matches) : mediaMatchesAt(media, density, doc);
     // The source size: the first sizes entry whose media matches and whose length parses; else 100vw (all in the image's document).
-    const sourceSize = (sizes, node) => {
+    const sourceSize = (sizes, node, density) => {
       const view = node.ownerDocument.defaultView;
       for (const entry of topLevel(sizes ?? '')) {
         const text = entry.trim(); if (!text) continue;
@@ -683,22 +684,22 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (text.endsWith(')')) { let depth = 0; do { at--; if (text[at] === ')') depth++; else if (text[at] === '(') depth--; } while (at > 0 && depth); while (at > 0 && /[\w-]/.test(text[at - 1])) at--; }
         else at = text.search(/\S+$/);
         const media = text.slice(0, at).trim(), size = lengthPx(text.slice(at), node);
-        if (size !== null && (!media || view.matchMedia(media).matches)) return size;
+        if (size !== null && (!media || matchesMedia(media, density, node.ownerDocument))) return size;
       }
       return view.innerWidth;
     };
     // An image's candidates with their densities: its picture's first matching source, else its own srcset (with src as 1x).
-    const imageCandidates = node => {
-      let set = null; const view = node.ownerDocument.defaultView;
+    const imageCandidates = (node, density) => {
+      let set = null;
       for (const source of node.parentElement?.localName === 'picture' ? node.parentElement.children : []) {
         if (source === node) break;
-        const media = source.getAttribute('media'), type = source.getAttribute('type');
-        if (source.localName !== 'source' || !source.getAttribute('srcset') || media && !view.matchMedia(media).matches || type && !IMAGE_TYPES.test(type.trim())) continue;
+        const media = source.getAttribute('media'), type = source.getAttribute('type'), mime = type?.split(';')[0].trim();
+        if (source.localName !== 'source' || !source.getAttribute('srcset') || media && !matchesMedia(media, density, node.ownerDocument) || mime && !IMAGE_TYPES.test(mime)) continue;
         set = { srcset: source.getAttribute('srcset'), sizes: source.getAttribute('sizes'), src: null }; break;
       }
       set ??= node.getAttribute('srcset') ? { srcset: node.getAttribute('srcset'), sizes: node.getAttribute('sizes'), src: node.getAttribute('src') } : null;
       if (!set) return null;
-      const entries = srcsetEntries(set.srcset), widths = entries.some(entry => entry.unit === 'w'), size = widths ? sourceSize(set.sizes, node) : 1;
+      const entries = srcsetEntries(set.srcset), widths = entries.some(entry => entry.unit === 'w'), size = widths ? sourceSize(set.sizes, node, density) : 1;
       const out = entries.map(entry => ({ url: entry.url, density: entry.unit === 'x' ? entry.value : entry.value / size })).filter(entry => entry.density > 0 && Number.isFinite(entry.density));
       if (set.src && !widths && !out.some(entry => entry.density === 1)) out.push({ url: set.src, density: 1 });
       return out.length ? out : null;
@@ -822,26 +823,30 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Blink's pick, as for image-set(): the lowest density at or above the screen's, else the highest.
     // The page's own candidate (and its density) travels until the viewer's has loaded.
     const imageChoice = node => {
-      const candidates = imageCandidates(node), rawOwn = node.currentSrc || node.src;
-      if (!candidates) {
+      const hostDpr = node.ownerDocument.defaultView?.devicePixelRatio || 1;
+      const target = viewerDensity || hostDpr;
+      const hostCandidates = imageCandidates(node, hostDpr);
+      const targetCandidates = target === hostDpr ? hostCandidates : imageCandidates(node, target);
+      const rawOwn = node.currentSrc || node.src;
+      if (!hostCandidates && !targetCandidates) {
         const url = node.currentSrc && node.src && stripFragment(node.currentSrc) === stripFragment(node.src) ? node.src : rawOwn;
         return { url, density: 1 };
       }
       const resolve = entry => { try { return new URL(entry.url, node.baseURI).href; } catch { return null; } };
-      let own = rawOwn, used = own && candidates.find(entry => resolve(entry) === own);
-      if (!used && own) {
-        const baseOwn = stripFragment(own), sameFile = candidates.filter(entry => { const r = resolve(entry); return r && stripFragment(r) === baseOwn; });
+      let own = rawOwn, used = own && hostCandidates?.find(entry => resolve(entry) === own);
+      if (!used && own && hostCandidates) {
+        const baseOwn = stripFragment(own), sameFile = hostCandidates.filter(entry => { const r = resolve(entry); return r && stripFragment(r) === baseOwn; });
         if (sameFile.length) {
-          const dpr = node.ownerDocument.defaultView.devicePixelRatio || 1;
           const sortedSame = [...sameFile].sort((a, b) => a.density - b.density);
-          used = sortedSame.find(entry => entry.density >= dpr) ?? sortedSame.at(-1);
+          used = sortedSame.find(entry => entry.density >= hostDpr) ?? sortedSame.at(-1);
           own = resolve(used) ?? own;
         }
       }
       const current = { url: own, density: used?.density ?? 1 };
-      const target = viewerDensity || node.ownerDocument.defaultView.devicePixelRatio;
-      if (target === node.ownerDocument.defaultView.devicePixelRatio) return current;
-      const sorted = candidates.sort((a, b) => a.density - b.density);
+      if (target === hostDpr) return current;
+      const effectiveTarget = targetCandidates ?? (hostCandidates && node.getAttribute('src') ? [{ url: node.getAttribute('src'), density: 1 }] : null);
+      if (!effectiveTarget) return current;
+      const sorted = effectiveTarget.sort((a, b) => a.density - b.density);
       const pick = sorted.find(entry => entry.density >= target) ?? sorted.at(-1), url = resolve(pick);
       if (!url || url === own) return url ? { url: own, density: pick.density } : current;
       return node.complete && node.naturalWidth > 0 && viewerLoaded(node, url) ? pick : current;

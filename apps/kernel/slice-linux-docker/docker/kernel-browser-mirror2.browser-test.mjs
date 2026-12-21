@@ -4359,3 +4359,16 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('row 1449: density-2 viewer evaluates <picture> source media, MIME parameters, and sizes media queries at viewer density', () => mirrored(
+  `<picture><source media="(min-resolution: 2dppx)" srcset="/two.svg"><img id="pm" src="/one.svg" width="30" height="40"></picture>` +
+  `<picture><source media="(max-resolution: 1dppx)" srcset="/one.svg"><img id="pmf" src="/two.svg" width="30" height="40"></picture>` +
+  `<picture><source type="image/svg+xml; charset=utf-8" srcset="/one.svg 1x, /two.svg 2x"><img id="pt" src="/fallback.svg" width="30" height="40"></picture>` +
+  `<img id="sz" srcset="/one.svg 30w, /two.svg 60w" sizes="(min-resolution: 2dppx) 30px, 15px" width="30" height="40">`,
+  async ({ next }) => {
+    const expected = [['pm', '0000ff', null], ['pmf', '0000ff', null], ['pt', '0000ff', '2'], ['sz', '0000ff', '2']];
+    assert.deepEqual(await settleImages(next, imageViews(await next(), ['pm', 'pmf', 'pt', 'sz']), expected), expected);
+  },
+  DENSITY_ROUTES,
+  { device_scale_factor: 2 },
+));
