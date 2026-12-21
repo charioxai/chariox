@@ -31,7 +31,7 @@ export function createPollerDegradationController(
     },
 
     markRecovered(operation, failureCount) {
-      if (failureCount === 0) {
+      if (typeof failureCount !== "number" || !Number.isFinite(failureCount) || failureCount <= 0) {
         return
       }
       const wasDegraded = degradedPollers.delete(operation)

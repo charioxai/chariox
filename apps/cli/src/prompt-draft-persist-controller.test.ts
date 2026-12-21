@@ -72,3 +72,40 @@ test("prompt draft persist controller can clear pending draft state", async () =
   assert.equal(timers[0]?.cleared, true)
   assert.deepEqual(persisted, [])
 })
+
+test("prompt draft persist controller ignores stale timers, normalizes NaN delay, and awaits in-flight persist on flush", async () => {
+  const timers: FakeTimer[] = []
+  let resolvePersist!: () => void
+  let persistedCount = 0
+  let flushResolved = false
+
+  const controller = createPromptDraftPersistController<FakeTimer>({
+    delayMs: Number.NaN,
+    scheduleTimer(callback, delayMs) {
+      const timer = { callback, delayMs, cleared: false }
+      timers.push(timer)
+      return timer
+    },
+    clearTimer(timer) { timer.cleared = true },
+    persistPromptDraft: async () => {
+      persistedCount += 1
+      await new Promise<void>((resolve) => { resolvePersist = resolve })
+    },
+  })
+
+  controller.schedule("s1", "first")
+  assert.equal(timers[0]?.delayMs, 0)
+  controller.schedule("s1", "second")
+  // Firing stale first timer must not consume the second draft
+  timers[0]?.callback()
+  assert.equal(persistedCount, 0)
+
+  timers[1]?.callback()
+  assert.equal(persistedCount, 1)
+  const flushing = controller.flush().then(() => { flushResolved = true })
+  await Promise.resolve()
+  assert.equal(flushResolved, false)
+  resolvePersist()
+  await flushing
+  assert.equal(flushResolved, true)
+})
