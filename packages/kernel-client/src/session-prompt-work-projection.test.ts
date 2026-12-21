@@ -400,29 +400,21 @@ test("sessionProjectedStreamingAgentId ignores legacy active prompt without proj
   })), null)
 })
 
-test("resolveSessionStreamingAgentId prefers processing, active prompt, then previous streaming agent", () => {
+test("resolveSessionStreamingAgentId prefers active prompt then previous streaming agent while ignoring stale legacy processing", () => {
   const agents = [
     makeAgent({ id: "agent-a", is_processing: false, state: "Idle" }),
     makeAgent({ id: "agent-b", is_processing: true, state: "Working" }),
   ]
 
-  assert.equal(resolveSessionStreamingAgentId(agents, "agent-a", true, true, "agent-a"), "agent-b")
+  assert.equal(resolveSessionStreamingAgentId(agents, "agent-a", true, true, "agent-a"), "agent-a")
   assert.equal(resolveSessionStreamingAgentId([makeAgent({ id: "agent-a" })], "agent-a", true, false, null), "agent-a")
   assert.equal(resolveSessionStreamingAgentId([makeAgent({ id: "agent-a" })], null, true, false, "agent-a"), "agent-a")
-  assert.equal(resolveSessionStreamingAgentId([makeAgent({ id: "agent-a" })], null, false, true, "agent-a"), "agent-a")
+  assert.equal(resolveSessionStreamingAgentId([makeAgent({ id: "agent-a" })], null, false, true, "agent-a"), null)
   assert.equal(resolveSessionStreamingAgentId([makeAgent({ id: "agent-a" })], null, false, false, "agent-a"), null)
-})
-
-test("resolveSessionStreamingAgentId can ignore legacy processing for projected sessions", () => {
-  const agents = [
-    makeAgent({ id: "agent-a", is_processing: true, state: "Working" }),
-    makeAgent({ id: "agent-b", is_processing: false, state: "Idle" }),
-  ]
-
-  assert.equal(resolveSessionStreamingAgentId(agents, "agent-b", true, false, null, false), "agent-b")
-  assert.equal(resolveSessionStreamingAgentId(agents, null, true, false, "agent-b", false), "agent-b")
-  assert.equal(resolveSessionStreamingAgentId(agents, null, false, true, "agent-b", false), null)
-  assert.equal(resolveSessionStreamingAgentId(agents, null, false, false, null, false), null)
+  assert.equal(resolveSessionStreamingAgentId(agents, "agent-a", true, false, null), "agent-a")
+  assert.equal(resolveSessionStreamingAgentId(agents, null, true, false, "agent-b"), "agent-b")
+  assert.equal(resolveSessionStreamingAgentId(agents, null, false, true, "agent-b"), null)
+  assert.equal(resolveSessionStreamingAgentId(agents, null, false, false, null), null)
 })
 
 test("sessionRuntimeTransitionState preserves active labels and clears idle labels", () => {

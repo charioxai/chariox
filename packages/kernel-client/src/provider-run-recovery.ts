@@ -1,6 +1,3 @@
-import {
-  agentLegacyProcessingStateIsBusy,
-} from "./agent-activity.js"
 import type { RuntimeSession } from "./kernel-types.js"
 import { sessionHasTurnWork } from "./session-prompt-work.js"
 
@@ -45,7 +42,7 @@ export function providerRunRecoveryActions(context: ProviderRunRecoveryContext):
 export function remoteWorkerProviderRunIsMissing(context: Pick<ProviderRunRecoveryContext, "agent" | "agentBusy">): boolean {
   const agent = context.agent
   const workerRunId = agent.remote_execution?.active_worker_provider_run_id?.trim()
-  const busy = context.agentBusy ?? agentLegacyProcessingStateIsBusy(agent)
+  const busy = context.agentBusy === true
   return Boolean(agent.remote_execution && busy && !workerRunId)
 }
 

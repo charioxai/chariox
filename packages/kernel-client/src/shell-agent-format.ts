@@ -5,7 +5,6 @@ import {
   type AgentRuntimeState,
   sessionAgentRuntimeState,
 } from "./session-runtime-status.js"
-import { agentLegacyProcessingStateIsBusy } from "./agent-activity.js"
 import { formatRemoteExtensionSyncStatusLine, remoteExtensionSyncNextAction } from "./shell-capability-format.js"
 import {
   formatExtensionAuthorityBoundaryDetail,
@@ -356,7 +355,7 @@ function formatAgentProviderRunNextAction(
 function agentBusyForSessionContext(
   agent: AgentInstance,
   sessionContext: ShellAgentSessionContext,
-): boolean | null {
+): boolean {
   if (sessionContext.session) {
     return sessionAgentBusyForProviderRunRecovery(sessionContext.session, agent.id)
   }
@@ -368,7 +367,6 @@ function agentIsBusyForSessionContext(
   sessionContext: ShellAgentSessionContext,
 ): boolean {
   return agentBusyForSessionContext(agent, sessionContext)
-    ?? (agentRuntimeStateForSessionContext(agent, sessionContext) === "Working")
 }
 
 // Current activity takes precedence over a retained wait or block.
@@ -388,7 +386,7 @@ function agentRuntimeStateForSessionContext(
   if (sessionContext.session) {
     return sessionAgentRuntimeState(sessionContext.session, agent)
   }
-  return agentLegacyProcessingStateIsBusy(agent) ? "Working" : agent.state
+  return agent.state
 }
 
 function agentProviderRunId(

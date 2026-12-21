@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import * as agentActivityModule from "./agent-activity.js"
 import {
-  agentLegacyProcessingStateIsBusy,
   agentRuntimeActiveTurnIsBusy,
   agentRuntimeActivityHasTurnWork,
   agentRuntimeActivityIsBusy,
@@ -33,13 +33,8 @@ test("a stopped deadline overrides the previous error for agent activity", () =>
   assert.equal(activity.busy, false)
 })
 
-test("legacy processing helper preserves old agent busy fallback semantics", () => {
-  assert.equal(agentLegacyProcessingStateIsBusy(null), false)
-  assert.equal(agentLegacyProcessingStateIsBusy(undefined), false)
-  assert.equal(agentLegacyProcessingStateIsBusy({ is_processing: false, state: "Idle" }), false)
-  assert.equal(agentLegacyProcessingStateIsBusy({ is_processing: true, state: "Idle" }), true)
-  assert.equal(agentLegacyProcessingStateIsBusy({ is_processing: false, state: "Working" }), true)
-  assert.equal(agentLegacyProcessingStateIsBusy({ is_processing: false, state: "Error" }), false)
+test("legacy processing helper is removed from agent-activity exports", () => {
+  assert.equal("agentLegacyProcessingStateIsBusy" in agentActivityModule, false)
 })
 
 test("agent activity busy helper follows kernel projected activity semantics", () => {

@@ -3,10 +3,6 @@ import type {
   RuntimeSession,
 } from "./kernel-types.js"
 import {
-  agentLegacyProcessingStateIsBusy,
-} from "./agent-activity.js"
-import {
-  sessionAllowsLegacyAgentProcessingState,
   sessionAgentHasTurnWork,
   sessionAgentIsBusy,
   sessionHasPromptWork,
@@ -16,7 +12,6 @@ import {
 } from "./session-prompt-work.js"
 import {
   sessionHasAgentActivityProjection,
-  sessionHasPromptStateProjection,
 } from "./session-agent-prompt-state.js"
 import {
   sessionPromptLifecycleTransition,
@@ -151,21 +146,14 @@ export function resolveSessionStreamingAgentId(
   agents: ReadonlyArray<SessionStreamingAgent>,
   activePromptTargetAgentId: string | null,
   sessionHasPromptWork: boolean,
-  currentWorking: boolean,
+  _currentWorking: boolean,
   previousStreamingAgentId: string | null,
-  useLegacyProcessingState = true,
 ): string | null {
-  const processingAgentId = useLegacyProcessingState
-    ? agents.find(agentLegacyProcessingStateIsBusy)?.id ?? null
-    : null
-  if (processingAgentId) {
-    return processingAgentId
-  }
   if (activePromptTargetAgentId && agents.some((agent) => agent.id === activePromptTargetAgentId)) {
     return activePromptTargetAgentId
   }
   if (
-    (sessionHasPromptWork || (currentWorking && useLegacyProcessingState))
+    sessionHasPromptWork
     && previousStreamingAgentId
     && agents.some((agent) => agent.id === previousStreamingAgentId)
   ) {
@@ -204,8 +192,6 @@ export function sessionRuntimeTransitionState(
   const promptLifecycle = sessionPromptLifecycleTransition(options.currentSession, options.nextSession)
   const projectedStreamingAgentId = sessionProjectedStreamingAgentId(options.nextSession)
   const nextHasAgentActivityProjection = sessionHasAgentActivityProjection(options.nextSession)
-  const nextHasPromptStateProjection = sessionHasPromptStateProjection(options.nextSession)
-  const nextAllowsLegacyAgentProcessingState = sessionAllowsLegacyAgentProcessingState(options.nextSession)
   const nextStreamingAgentId = nextHasAgentActivityProjection
     ? projectedStreamingAgentId
     : resolveSessionStreamingAgentId(
@@ -214,15 +200,11 @@ export function sessionRuntimeTransitionState(
       nextHasPromptWork,
       options.currentWorking,
       options.currentStreamingAgentId,
-      !nextHasPromptStateProjection,
     )
   const nextAgentActivityLabels: Record<string, string | null> = {}
   for (const agent of options.nextSession.agents) {
-    const legacyAgentBusy = nextAllowsLegacyAgentProcessingState
-      && agentLegacyProcessingStateIsBusy(agent)
     nextAgentActivityLabels[agent.id] =
-      legacyAgentBusy
-        || agent.id === nextStreamingAgentId
+      agent.id === nextStreamingAgentId
         || sessionAgentHasTurnWork(options.nextSession, agent.id)
         ? (options.currentAgentActivityLabels[agent.id] ?? null)
         : null
@@ -301,8 +283,6 @@ export function shouldPreserveAgentActivityLabel(options: {
   }
   return options.streamingAgentId === agentId
     || sessionAgentHasTurnWork(options.session, agentId)
-    || (sessionAllowsLegacyAgentProcessingState(options.session)
-      && options.session.agents.some((agent) => agent.id === agentId && agentLegacyProcessingStateIsBusy(agent)))
 }
 
 export function nextAgentActivityLabels(
@@ -363,14 +343,11 @@ export function deriveFocusedAgentBusy(options: {
   if (!agentId) {
     return false
   }
-  const focused = options.session.agents.find((agent) => agent.id === agentId) ?? null
-  const allowLegacyProcessing = sessionAllowsLegacyAgentProcessingState(options.session)
   return (options.submitting && options.submittingAgentId === agentId)
     || sessionAgentHasTurnWork(options.session, agentId)
     || options.streamingAgentId === agentId
     || Boolean(options.focusedActivityLabel)
     || readAgentBusyLatch(options.agentBusyLatches, agentId)
-    || Boolean(allowLegacyProcessing && agentLegacyProcessingStateIsBusy(focused))
 }
 
 export function deriveAllAgentsBusyState(options: {
@@ -383,13 +360,11 @@ export function deriveAllAgentsBusyState(options: {
 }): AgentBusyState[] {
   return options.session.agents.map((agent) => {
     const agentId = agent.id
-    const allowLegacyProcessing = sessionAllowsLegacyAgentProcessingState(options.session)
     const isBusy = (options.submitting && options.submittingAgentId === agentId)
       || sessionAgentHasTurnWork(options.session, agentId)
       || options.streamingAgentId === agentId
       || Boolean(options.agentActivityLabels[agentId])
       || readAgentBusyLatch(options.agentBusyLatches, agentId)
-      || (allowLegacyProcessing && agentLegacyProcessingStateIsBusy(agent))
     return { id: agentId, busy: isBusy }
   })
 }
