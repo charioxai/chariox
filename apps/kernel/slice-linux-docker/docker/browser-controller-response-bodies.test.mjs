@@ -94,3 +94,52 @@ test('MP-10/MP-11 Row 1449: same-origin child and srcdoc iframe responses read c
  c.drop('S');
  assert.equal(c.frames.size,0);
 });
+
+test('MP-10/MP-11 Row 1449: seedFrameTree seeds an already-loaded document without overwriting live navigations',async()=>{
+ const c=new BrowserResponseBodies(),bodies=new Map([
+  ['rInit',{body:'.init{color:green}',base64Encoded:false}],
+  ['rLate',{body:'.late{color:navy}',base64Encoded:false}],
+  ['rLive',{body:'.live{color:purple}',base64Encoded:false}],
+ ]);
+ const connection={async send(_m,{requestId}){return bodies.get(requestId);}};
+ const obs=(method,params,sessionId='S')=>c.observe({method,sessionId,params});
+ const finish=(requestId,frameId,loaderId,url,type='Stylesheet')=>{
+  obs('Network.requestWillBeSent',{requestId,frameId,loaderId,type,request:{url}});
+  obs('Network.responseReceived',{requestId,frameId,loaderId,type,response:{url}});
+  obs('Network.loadingFinished',{requestId});
+ };
+ // Attach to an already-loaded tab (no Page.frameNavigated for top F/D1): seed from Page.getFrameTree.
+ c.seedFrameTree('S',{
+  frame:{id:'F',loaderId:'D1',url:'https://site.example/',securityOrigin:'https://site.example'},
+  childFrames:[{frame:{id:'C0',parentId:'F',loaderId:'LC0',url:'https://site.example/c0.html',securityOrigin:'https://site.example'},childFrames:[]}],
+ });
+ finish('rInit','C0','LC0','https://site.example/init.css');
+ // A new same-origin iframe attached and navigated after attachment must be readable without top navigating.
+ obs('Page.frameAttached',{frameId:'C1',parentFrameId:'F'});
+ obs('Page.frameNavigated',{frame:{id:'C1',parentId:'F',loaderId:'LC1',url:'https://site.example/c1.html',securityOrigin:'https://site.example'}});
+ finish('rLate','C1','LC1','https://site.example/late.css');
+ const w1=world(connection,'S','F','D1');
+ assert.deepEqual(c.stylesheets(w1),['https://site.example/init.css','https://site.example/late.css']);
+ assert.equal((await c.read(w1,'https://site.example/init.css'))?.toString('utf8'),'.init{color:green}');
+ assert.equal((await c.read(w1,'https://site.example/late.css'))?.toString('utf8'),'.late{color:navy}');
+
+ // Live child navigation must not be overwritten by a late seedFrameTree for the same top loader.
+ obs('Page.frameNavigated',{frame:{id:'C0',parentId:'F',loaderId:'LC0_NEW',url:'https://site.example/c0-new.html',securityOrigin:'https://site.example'}});
+ finish('rLive','C0','LC0_NEW','https://site.example/live.css');
+ c.seedFrameTree('S',{
+  frame:{id:'F',loaderId:'D1',url:'https://site.example/',securityOrigin:'https://site.example'},
+  childFrames:[{frame:{id:'C0',parentId:'F',loaderId:'LC0',url:'https://site.example/c0.html',securityOrigin:'https://site.example'},childFrames:[]}],
+ });
+ assert.equal(await c.read(w1,'https://site.example/init.css'),null,'stale child seed must not revive old child loader');
+ assert.equal((await c.read(w1,'https://site.example/live.css'))?.toString('utf8'),'.live{color:purple}');
+
+ // Late seedFrameTree for old top document D1 arriving after live navigation to D2 must be ignored.
+ obs('Page.frameNavigated',{frame:{id:'F',loaderId:'D2',url:'https://site.example/next',securityOrigin:'https://site.example'}});
+ c.seedFrameTree('S',{
+  frame:{id:'F',loaderId:'D1',url:'https://site.example/',securityOrigin:'https://site.example'},
+  childFrames:[{frame:{id:'C0',parentId:'F',loaderId:'LC0',url:'https://site.example/c0.html',securityOrigin:'https://site.example'},childFrames:[]}],
+ });
+ const w2=world(connection,'S','F','D2');
+ assert.equal(await c.read(w1,'https://site.example/late.css'),null,'stale top seed must not restore D1');
+ assert.equal(await c.read(w2,'https://site.example/late.css'),null,'D2 must remain isolated from D1 child frames');
+});

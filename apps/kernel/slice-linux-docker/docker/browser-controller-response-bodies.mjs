@@ -58,6 +58,31 @@ export class BrowserResponseBodies {
       this.frames.delete(victim ?? this.frames.keys().next().value);
     }
   }
+  seedFrameTree(sessionId, frameTree) {
+    const top = frameTree?.frame;
+    if (typeof sessionId !== 'string' || typeof top?.id !== 'string' || typeof top?.loaderId !== 'string') return;
+    const existingTop = this.frames.get(key(sessionId, top.id));
+    if (existingTop?.loaderId && existingTop.loaderId !== top.loaderId) return;
+    const walk = (node, parentId, depth) => {
+      const f = node?.frame;
+      if (!f || typeof f.id !== 'string' || depth >= 64) return;
+      const fk = key(sessionId, f.id), prev = this.frames.get(fk);
+      if (!prev?.loaderId) {
+        this.frames.delete(fk);
+        this.frames.set(fk, {
+          sessionId,
+          frameId: f.id,
+          parentId: typeof f.parentId === 'string' ? f.parentId : (prev?.parentId ?? parentId ?? null),
+          loaderId: typeof f.loaderId === 'string' ? f.loaderId : null,
+          securityOrigin: typeof f.securityOrigin === 'string' ? f.securityOrigin : null,
+          url: typeof f.url === 'string' ? f.url : null,
+        });
+        this.trimFrames();
+      }
+      for (const child of node.childFrames ?? []) walk(child, f.id, depth + 1);
+    };
+    walk(frameTree, null, 0);
+  }
   observe(message) {
     const { sessionId, method, params: p } = message ?? {};
     if (typeof sessionId !== 'string') return;

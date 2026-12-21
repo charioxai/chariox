@@ -4391,6 +4391,28 @@ test('MP-08/MP-10 Row 1449: BrowserResponseBodies reads same-origin iframe and s
     const allCss = JSON.stringify([...(packet.nodes ?? []), ...(packet.ops ?? [])]);
     assert.ok(allCss.includes('→'), `mirrored iframe CSS must preserve UTF-8 arrow`);
     assert.ok(allCss.includes('★'), `mirrored srcdoc CSS must preserve UTF-8 star`);
+
+    // Simulate attaching to an already-loaded tab (no Page.frameNavigated replay for top):
+    // clear tracked frames, re-run real configurePageTargetSession(..., seedFrame=true),
+    // then dynamically append a new same-origin iframe loading a no-store stylesheet.
+    const tabId = host.tabs.keys().next().value;
+    const targetId = host.tabs.get(tabId).target_id;
+    host.browser.responseBodies.drop(stream.world.sessionId);
+    host.browser.pageFramesByTarget.delete(targetId);
+    host.browser.documentIdsByTarget.delete(targetId);
+    await host.browser.configurePageTargetSession(stream.world.connection, stream.world.sessionId, targetId, true);
+    await evaluate(`new Promise((resolve, reject) => {
+      const f = document.createElement('iframe');
+      f.onload = () => resolve(true);
+      f.onerror = () => reject(new Error('late iframe load failed'));
+      f.src = '/late.html';
+      document.body.appendChild(f);
+    })`);
+    const lateCssUrl = `http://localhost:${port}/late.css`;
+    const lateSheets = host.browser.responseBodies.stylesheets(stream.world);
+    assert.ok(lateSheets.includes(lateCssUrl), `after cold attach seeding, stylesheets(world) must include dynamically appended iframe stylesheet; got ${JSON.stringify(lateSheets)}`);
+    const lateCss = (await host.browser.responseBodies.read(stream.world, lateCssUrl))?.toString('utf8');
+    assert.ok(lateCss?.includes('✓'), `after cold attach seeding, read(world, late.css) must return UTF-8 body; got ${JSON.stringify(lateCss)}`);
   },
   {
     '/child.html': {
@@ -4407,6 +4429,16 @@ test('MP-08/MP-10 Row 1449: BrowserResponseBodies reads same-origin iframe and s
       type: 'text/css; charset=utf-8',
       headers: { 'Cache-Control': 'no-store' },
       body: `#sd::after{content:"★"}`,
+    },
+    '/late.html': {
+      type: 'text/html',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `<!doctype html><link rel="stylesheet" href="http://localhost:PORT/late.css"><p class="l">Late</p>`,
+    },
+    '/late.css': {
+      type: 'text/css; charset=utf-8',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `.l::after{content:"✓"}`,
     },
     '/child.png': {
       type: 'image/png',

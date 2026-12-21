@@ -382,6 +382,7 @@ export class Mirror2 {
     const { connection, sessionId } = cached ?? await this.host.browser.resolvePageTarget(tab.target_id);
     const frameTree = cached ? { frame: cached.frame } : (await connection.send('Page.getFrameTree', {}, sessionId, { timeoutMs: patience?.() })).frameTree;
     if (frameTree?.frame?.loaderId !== tab.document_id) throw new Error('MP-11: stale mirror document');
+    if (!cached) this.host.browser?.responseBodies?.seedFrameTree?.(sessionId, frameTree);
     this.host.timing?.('mirror2_world_target', targetAt);
     const installAt = timestamp();
     const world = await this.host.browser.ensureFocusWorld(connection, sessionId, tab.target_id, frameTree.frame, { timeoutMs: patience?.() });

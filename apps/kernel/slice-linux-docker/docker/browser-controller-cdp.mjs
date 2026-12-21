@@ -581,7 +581,7 @@ export class BrowserCdpClient {
       connection.send("Inspector.enable", {}, sessionId),
       ...(layoutOp ? [layoutOp] : []),
       ...(seedFrame && targetId && !this.currentPageFrame?.(targetId) && this.seedPageFrame
-        ? [connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) this.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame); }, () => {})]
+        ? [connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) this.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame, tree.frameTree); }, () => {})]
         : []),
       // A page takes no room for scrollbars, in headless and headed Chrome and whatever scrollbar style it asks for: the
       // viewer's mirror lays the page out without a gutter (browser-mirror2-scrollbar.ts in the web app), and a page sized
@@ -1606,10 +1606,15 @@ export class BrowserCdpClient {
       && entry.sessionId === this.sessionsByTarget.get(targetId)
       && entry.frame.loaderId === this.documentIdsByTarget.get(targetId) ? entry : null;
   }
-  seedPageFrame(targetId, connection, sessionId, frame) {
-    if (this.connection !== connection || this.sessionsByTarget.get(targetId) !== sessionId || this.pageFramesByTarget.has(targetId) || !frame?.loaderId) return;
-    this.documentIdsByTarget.set(targetId, frame.loaderId);
-    this.pageFramesByTarget.set(targetId, { connection, sessionId, frame });
+  seedPageFrame(targetId, connection, sessionId, frame, frameTree = null) {
+    if (this.connection !== connection || this.sessionsByTarget.get(targetId) !== sessionId || !frame?.loaderId) return;
+    const liveDoc = this.documentIdsByTarget.get(targetId);
+    if (liveDoc && liveDoc !== frame.loaderId) return;
+    if (!this.pageFramesByTarget.has(targetId)) {
+      this.documentIdsByTarget.set(targetId, frame.loaderId);
+      this.pageFramesByTarget.set(targetId, { connection, sessionId, frame });
+    }
+    this.responseBodies.seedFrameTree(sessionId, frameTree ?? { frame, childFrames: [] });
   }
   // MP-08/MP-10/MP-11 (P1): the committed document of this target on the live connection/session. Unlike
   // currentPageFrame it stays while a navigation is under way: the page shows that document until the next commit.
