@@ -1239,6 +1239,40 @@ impl PromptStateOwner {
         operation().map(Some)
     }
 
+    /// Run `before_update` and update the queued prompt text under one `prompt_state_owner` lock,
+    /// so the prompt cannot start between durable admission (e.g. `/goal`) and stripping the text.
+    pub(crate) fn update_queued_prompt_with(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompt_id: &str,
+        prompt: impl Into<String>,
+        editor: &crate::attachment::RuntimeAttachment,
+        before_update: impl FnOnce() -> Result<(), DaemonError>,
+    ) -> Result<Option<PromptQueueItem>, DaemonError> {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .expect("prompt state owner lock should not be poisoned");
+        let state = owner.ensure_agent_state(session, agent_id);
+        let Some(queued) = state
+            .queued_prompts
+            .iter_mut()
+            .find(|queued| queued.id() == prompt_id)
+        else {
+            return Ok(None);
+        };
+        before_update()?;
+        queued.set_prompt(crate::prompt_notes::with_note_request(
+            prompt.into(),
+            queued.attachments(),
+        ));
+        queued.mark_queued_text_edited();
+        // MP-08/MP-11 R1: text and acquisition provenance change under one
+        // queue lock. An automated edit cannot keep a human owner's request.
+        *queued = queued.clone().with_source_attachment(editor);
+        Ok(Some(queued.clone()))
+    }
+
     pub(crate) fn complete_active_prompt_if_matches(
         &self,
         session: &RuntimeSession,
@@ -2533,33 +2567,6 @@ impl PromptStateOwner {
         let text = render(&notifications);
         queued.join_queued_notification(notification, deadline_ms, text);
         Some((queued.clone(), true))
-    }
-
-    pub(crate) fn update_queued_prompt(
-        &self,
-        session: &RuntimeSession,
-        agent_id: &str,
-        prompt_id: &str,
-        prompt: impl Into<String>,
-        editor: &crate::attachment::RuntimeAttachment,
-    ) -> Option<PromptQueueItem> {
-        let mut owner =
-            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
-                .expect("prompt state owner lock should not be poisoned");
-        let state = owner.ensure_agent_state(session, agent_id);
-        let queued = state
-            .queued_prompts
-            .iter_mut()
-            .find(|queued| queued.id() == prompt_id)?;
-        queued.set_prompt(crate::prompt_notes::with_note_request(
-            prompt.into(),
-            queued.attachments(),
-        ));
-        queued.mark_queued_text_edited();
-        // MP-08/MP-11 R1: text and acquisition provenance change under one
-        // queue lock. An automated edit cannot keep a human owner's request.
-        *queued = queued.clone().with_source_attachment(editor);
-        Some(queued.clone())
     }
 
     pub(crate) fn state_parts(

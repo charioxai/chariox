@@ -2390,9 +2390,36 @@ impl KernelRuntimeOwnedState {
             "update queued prompt",
             "updated",
         )?;
+        let goal = super::agent_goal_runtime::parse_goal_prompt(prompt_text)?;
+        if goal.is_some() {
+            self.validate_goal_request(session_id, agent_id, attachment_id, prompt_id)?;
+        }
+        let updated_text = goal
+            .as_ref()
+            .map(|goal| goal.objective.as_str())
+            .unwrap_or(prompt_text);
+        let owner_user_id = session.owner_user_id().to_string();
         let prompt = self
             .prompt_state_owner
-            .update_queued_prompt(&session, agent_id, prompt_id, prompt_text, &attachment)
+            .update_queued_prompt_with(
+                &session,
+                agent_id,
+                prompt_id,
+                updated_text,
+                &attachment,
+                || {
+                    if let Some(goal) = goal.as_ref() {
+                        self.start_edited_queued_goal(
+                            session_id,
+                            agent_id,
+                            &owner_user_id,
+                            prompt_id,
+                            goal,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?
             .ok_or_else(|| DaemonError::LocalTransport {
                 operation: "update queued prompt",
                 message: format!(
