@@ -689,9 +689,6 @@ fn io_error(operation: &'static str) -> impl Fn(std::io::Error) -> DaemonError {
     }
 }
 
-#[allow(dead_code)]
-fn _assert_credential_use_connector_exists(_: UserCredentialUse) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

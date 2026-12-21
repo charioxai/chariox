@@ -2,27 +2,20 @@ use serde::{Deserialize, Serialize};
 
 use super::RuntimeToolSpec;
 
-#[allow(dead_code)]
 pub const READ_ARTIFACT_TOOL: &str = "chariox.read_artifact";
 pub const READ_ARTIFACT_TOOL_ALIAS: &str = "read_artifact";
-#[allow(dead_code)]
 pub const EDIT_ARTIFACT_TOOL: &str = "chariox.edit_artifact";
 pub const EDIT_ARTIFACT_TOOL_ALIAS: &str = "edit_artifact";
-#[allow(dead_code)]
 pub const APPLY_PATCH_TOOL: &str = "chariox.apply_patch";
 pub const APPLY_PATCH_TOOL_ALIAS: &str = "apply_patch";
 pub const PATCH_ARTIFACT_TOOL_ALIAS: &str = "patch_artifact";
-#[allow(dead_code)]
 pub const WRITE_ARTIFACT_TOOL: &str = "chariox.write_artifact";
 pub const WRITE_ARTIFACT_TOOL_ALIAS: &str = "write_artifact";
-#[allow(dead_code)]
 pub const DELETE_ARTIFACT_TOOL: &str = "chariox.delete_artifact";
 pub const DELETE_ARTIFACT_TOOL_ALIAS: &str = "delete_artifact";
-#[allow(dead_code)]
 pub const MOVE_ARTIFACT_TOOL: &str = "chariox.move_artifact";
 pub const MOVE_ARTIFACT_TOOL_ALIAS: &str = "move_artifact";
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceLiveSyncReadArtifactArgs {
     pub path: String,
@@ -34,14 +27,12 @@ pub struct WorkspaceLiveSyncReadArtifactArgs {
     pub max_bytes: Option<usize>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedTextRangeArgs {
     pub start: usize,
     pub end: usize,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceLiveSyncEditArtifactArgs {
     pub path: String,
@@ -56,7 +47,6 @@ pub struct WorkspaceLiveSyncEditArtifactArgs {
     pub domain: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceLiveSyncWriteArtifactArgs {
     pub path: String,
@@ -70,7 +60,6 @@ pub struct WorkspaceLiveSyncWriteArtifactArgs {
     pub domain: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceLiveSyncApplyPatchArgs {
     pub patch_text: String,
@@ -78,7 +67,6 @@ pub struct WorkspaceLiveSyncApplyPatchArgs {
     pub domain: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceLiveSyncDeleteArtifactArgs {
     pub path: String,
@@ -86,7 +74,6 @@ pub struct WorkspaceLiveSyncDeleteArtifactArgs {
     pub domain: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceLiveSyncMoveArtifactArgs {
     pub from_path: String,
@@ -118,7 +105,6 @@ impl WorkspaceLiveSyncMoveArtifactArgs {
     }
 }
 
-#[allow(dead_code)]
 pub fn workspace_live_sync_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
     let canonical = vec![
         RuntimeToolSpec {

@@ -201,7 +201,6 @@ impl KernelRuntimeOwnedState {
         Ok(session)
     }
 
-    #[allow(dead_code)]
     pub(super) fn workflow_complete_prompt(
         &self,
         session_id: &str,
