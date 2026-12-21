@@ -11259,3 +11259,30 @@ test("1394 Wave 112: useMachineApps memoizes output and deduplicates root watche
     host.remove()
   }
 })
+
+test("1394 Wave 113: singletonKernelChoice stabilizes TerminalWindow kernels and SystemBar plus 6 program windows consume kernelChoicesOutline", async () => {
+  const { singletonKernelChoice } = await import("./index.js")
+  const { readFileSync } = await import("node:fs")
+
+  const k1 = { id: "k1", name: "Phone" } as unknown as Parameters<typeof singletonKernelChoice>[0]
+  const k2 = { id: "k2", name: "Laptop" } as unknown as Parameters<typeof singletonKernelChoice>[0]
+  assert.strictEqual(singletonKernelChoice(null), singletonKernelChoice(null))
+  assert.deepEqual(singletonKernelChoice(null), [])
+  assert.strictEqual(singletonKernelChoice(k1), singletonKernelChoice(k1))
+  assert.deepEqual(singletonKernelChoice(k1), [k1])
+  assert.notStrictEqual(singletonKernelChoice(k1), singletonKernelChoice(k2))
+
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /<SystemBar[\s\S]*kernels=\{kernelChoicesOutline\}/)
+  assert.match(indexSource, /<ReadyDesktop[\s\S]*kernelChoices=\{kernelChoicesOutline\}/)
+  assert.match(indexSource, /<windows\.FilesWindow[^>]*kernel=\{tabKernelChoice\}[^>]*kernels=\{kernelChoices\}/)
+  assert.match(indexSource, /<windows\.TerminalWindow[^>]*kernel=\{tabKernelChoice\} kernels=\{singletonKernelChoice\(tabKernelChoice\)\}/)
+  assert.match(indexSource, /<windows\.PhoneWindow[^>]*kernels=\{kernelChoices\}/)
+  assert.match(indexSource, /<windows\.AssistantsWindow[^>]*kernels=\{kernelChoices\}/)
+  assert.match(indexSource, /<windows\.ContactsWindow[^>]*kernels=\{kernelChoices\}/)
+  assert.match(indexSource, /<windows\.StoreWindow[^>]*kernels=\{kernelChoices\}/)
+  // .projects-reading windows must still receive full outline.
+  assert.match(indexSource, /<windows\.VaultWindow[^>]*kernels=\{outline\}/)
+  assert.match(indexSource, /<windows\.MessagesWindow[^>]*kernels=\{outline\}/)
+  assert.match(indexSource, /<windows\.NotificationCenterView[^>]*kernels=\{outline\}/)
+})
