@@ -60,6 +60,14 @@ impl KernelRuntimeState {
     }
 
     pub(crate) async fn pump_transport_runtime(&self) {
+        crate::runtime::cpu_attribution::instrument_future(
+            crate::runtime::cpu_attribution::CpuSubsystem::Pollers,
+            self.pump_transport_runtime_inner(),
+        )
+        .await;
+    }
+
+    async fn pump_transport_runtime_inner(&self) {
         let progress = crate::runtime::stall_watchdog::progress_watch(
             "kernel.runtime",
             "transport_maintenance",

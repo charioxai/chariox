@@ -1958,6 +1958,9 @@ fn run_durable_writer_with(
         if health.fatal.load(Ordering::Acquire) {
             break;
         }
+        let _cpu = crate::runtime::cpu_attribution::CpuScope::enter(
+            crate::runtime::cpu_attribution::CpuSubsystem::Durable,
+        );
         let (first, _timing) = match first {
             DurableWriterRequest::Observed {
                 request,

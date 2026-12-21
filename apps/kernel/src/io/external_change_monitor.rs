@@ -190,6 +190,9 @@ impl ArtifactExternalChangeMonitor {
     }
 
     pub(crate) fn scan_tracked_artifacts_once(&self) {
+        let _cpu = crate::runtime::cpu_attribution::CpuScope::enter(
+            crate::runtime::cpu_attribution::CpuSubsystem::Pollers,
+        );
         let tracked = {
             let state = self
                 .state

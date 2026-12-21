@@ -58,6 +58,14 @@ impl KernelRuntimeState {
     }
 
     pub(super) async fn pump_ready_provider_output_run(&self, run_id: &str) {
+        crate::runtime::cpu_attribution::instrument_future(
+            crate::runtime::cpu_attribution::CpuSubsystem::ProviderRuns,
+            self.pump_ready_provider_output_run_inner(run_id),
+        )
+        .await;
+    }
+
+    async fn pump_ready_provider_output_run_inner(&self, run_id: &str) {
         let Ok(run) = self.owned.provider_store.get_run(run_id) else {
             self.owned.structured_output_records.clear(run_id);
             return;

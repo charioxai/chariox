@@ -1,5 +1,6 @@
 //! Hold accepted turns in their normal durable prompt queues while memory is short.
 use super::*;
+use crate::runtime::cpu_attribution::{CpuScope, CpuSubsystem};
 use crate::runtime::process_resources::LaunchAdmission;
 use crate::session::{PromptQueueItem, RuntimeSession};
 
@@ -48,6 +49,7 @@ impl KernelRuntimeOwnedState {
 
 impl KernelRuntimeState {
     pub(crate) fn sample_provider_turn_pressure(&self, admission: &LaunchAdmission) -> bool {
+        let _cpu = CpuScope::enter(CpuSubsystem::Pollers);
         let short = admission.provider_memory_is_short();
         let owner = &self.owned.prompt_state_owner;
         match (short, owner.provider_launch_wait().is_some()) {
