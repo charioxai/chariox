@@ -812,7 +812,13 @@ fn is_person_facing_reason(reason: &str) -> bool {
         || trimmed.starts_with("Could not interrupt live voice.")
         || trimmed.starts_with("The live voice address is invalid.")
         || trimmed.starts_with("The live voice ")
+        || trimmed.starts_with("Live voice closed during setup.")
+        || trimmed.starts_with("Live voice connection was interrupted.")
+        || trimmed.starts_with("The Gemini Live session closed during setup.")
+        || trimmed.starts_with("The Gemini Live speech connection was interrupted.")
+        || trimmed.starts_with("Could not read the voice service API key from the Vault.")
         || trimmed.contains("Settings → Voice")
+        || trimmed.contains("Settings -> Voice")
 }
 
 fn ensure_sentence_punct(text: &str) -> String {
