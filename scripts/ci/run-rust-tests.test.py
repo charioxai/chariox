@@ -108,9 +108,9 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             }),
             json.dumps({
                 "reason": "compiler-artifact",
-                "target": {"name": "chariox-kernel", "kind": ["lib"]},
+                "target": {"name": "chariox_kernel", "kind": ["lib"]},
                 "profile": {"test": True},
-                "executable": "/tmp/target/debug/deps/chariox-kernel-lib-1234",
+                "executable": "/tmp/target/debug/deps/chariox_kernel-1234",
             }),
             json.dumps({
                 "reason": "compiler-artifact",
@@ -120,9 +120,11 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             }),
         ])
         self.assertEqual(
-            MODULE.parse_artifact_executable(cargo_json, "chariox-kernel", require_lib_test=True),
-            Path("/tmp/target/debug/deps/chariox-kernel-lib-1234"),
+            MODULE.parse_artifact_executable(cargo_json, "chariox_kernel", require_lib_test=True),
+            Path("/tmp/target/debug/deps/chariox_kernel-1234"),
         )
+        with self.assertRaises(ValueError):
+            MODULE.parse_artifact_executable(cargo_json, "chariox-kernel", require_lib_test=True)
         self.assertEqual(
             MODULE.parse_artifact_executable(cargo_json, "chariox-app-node-worker", require_lib_test=False),
             Path("/tmp/target/debug/chariox-app-node-worker"),
@@ -147,7 +149,7 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             }) + "\n"
             kernel_json = json.dumps({
                 "reason": "compiler-artifact",
-                "target": {"name": "chariox-kernel", "kind": ["lib"]},
+                "target": {"name": "chariox_kernel", "kind": ["lib"]},
                 "profile": {"test": True},
                 "executable": str(src_kernel),
             }) + "\n"

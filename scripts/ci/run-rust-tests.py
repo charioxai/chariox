@@ -157,7 +157,7 @@ def build_kernel_lib_artifacts(out_dir):
         [*KERNEL, "--lib", "--no-run", "--message-format=json-render-diagnostics"],
         text=True,
     )
-    kernel_src = parse_artifact_executable(kernel_out, "chariox-kernel", require_lib_test=True)
+    kernel_src = parse_artifact_executable(kernel_out, "chariox_kernel", require_lib_test=True)
 
     elapsed_s = round(time.monotonic() - started, 2)
     peak_rss_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
