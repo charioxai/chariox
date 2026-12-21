@@ -12893,3 +12893,73 @@ test("1394 Wave 140: RoomBoundBrowser defers mount sizing to ResizeObserver and 
     window.ResizeObserver = prevWinRO
   }
 })
+
+test("1394 Wave 140b: TextPane defers hidden-window page height reads and resumes pending Go-to-end scroll on reveal with unchanged pages", async () => {
+  const { TextPane } = await import("./programs/files/file-viewer-text.js")
+  const frame = document.createElement("div")
+  frame.className = "window-frame"
+  document.body.appendChild(frame)
+  const root = createRoot(frame)
+
+  let lastRequested = 0
+  let offsetHeightReads = 0
+  const origOffsetHeight = Object.getOwnPropertyDescriptor(window.HTMLElement.prototype, "offsetHeight")
+  Object.defineProperty(window.HTMLElement.prototype, "offsetHeight", {
+    configurable: true,
+    get() {
+      if ((this as HTMLElement).hasAttribute?.("data-files-text-page")) offsetHeightReads += 1
+      return 400
+    },
+  })
+
+  const info = { path: "/big.log", size: 90_000, mtimeMs: 0, kind: "file" as const } as unknown as Parameters<typeof TextPane>[0]["info"]
+  const page0 = { index: 0, pages: 3, startOffset: 0, text: "line 1\nline 2\n" } as unknown as Parameters<typeof TextPane>[0]["paged"]["pages"][number]
+  const page2 = { index: 2, pages: 3, startOffset: 60_000, text: "line 999\nline 1000\n" } as unknown as Parameters<typeof TextPane>[0]["paged"]["pages"][number]
+  const makePaged = (pages: readonly typeof page0[]) => ({
+    pages,
+    total: 3,
+    error: null,
+    state: "ready" as const,
+    startOf: () => undefined,
+    previous: () => false,
+    next: () => false,
+    first: () => {},
+    last: () => { lastRequested += 1 },
+    clearError: () => {},
+  }) as unknown as Parameters<typeof TextPane>[0]["paged"]
+
+  try {
+    await act(async () => { root.render(<TextPane paged={makePaged([page0])} info={info} name="big.log" language={null} />) })
+    const scroller = frame.querySelector<HTMLElement>("[data-files-text]")!
+    let scrollTopValue = 0
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => 1200 })
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 400 })
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (value: number) => { scrollTopValue = value },
+    })
+    const gotoEnd = frame.querySelector<HTMLButtonElement>("[data-files-goto-end]")!
+    await act(async () => { gotoEnd.click() })
+    assert.equal(lastRequested, 1, "clicking Go to end requests last page")
+
+    // Hide the retained phone window before the last page arrives.
+    frame.hidden = true
+    offsetHeightReads = 0
+    const finalPaged = makePaged([page2])
+    await act(async () => { root.render(<TextPane paged={finalPaged} info={info} name="big.log" language={null} />) })
+    assert.equal(offsetHeightReads, 0, "hidden TextPane must not read page offsetHeight while hidden")
+    assert.equal(scrollTopValue, 0, "hidden TextPane must defer Go-to-end scroll while hidden")
+
+    // Reveal the window with unchanged pages; pending Go-to-end scroll must resume immediately.
+    await act(async () => {
+      frame.hidden = false
+      await Promise.resolve()
+    })
+    assert.equal(scrollTopValue, 1200, "revealing TextPane with unchanged pages must resume deferred Go-to-end scroll")
+  } finally {
+    if (origOffsetHeight) Object.defineProperty(window.HTMLElement.prototype, "offsetHeight", origOffsetHeight)
+    await act(async () => { root.unmount() })
+    frame.remove()
+  }
+})
