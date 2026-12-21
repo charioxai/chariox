@@ -76,6 +76,15 @@ pub(crate) async fn user_config_mutation_effects(
         }]);
     }
 
+    if path == "agents.offload_default_policy" {
+        return Ok(vec![UserConfigMutationEffect {
+            kind: "runtime_config".to_string(),
+            path: path.to_string(),
+            message: "default remote job policy updated for this running kernel".to_string(),
+            provider_reload: None,
+        }]);
+    }
+
     if path.starts_with("agents.offload_") {
         return Ok(vec![UserConfigMutationEffect {
             kind: "runtime_config".to_string(),
