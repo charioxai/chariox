@@ -137,6 +137,25 @@ class VolumeKeysTest(unittest.TestCase):
             before = self.speaker_db(3, round(pct / 100 * 64)) if pct > 0 else self.speaker_db(3, 0)
             self.assertLessEqual(self.speaker_db(amp, digital), before + 0.25, f"{pct}% is louder than before")
 
+    def test_row_1491_zero_percent_mutes_the_call_on_speaker_and_earpiece(self):
+        recorded = []
+        orig_set = ringd.set_amixer_control
+        try:
+            ringd.set_amixer_control = lambda name, val: (recorded.append((name, val)) or True)
+            self.assertTrue(ringd.apply_hardware_call_volume("speaker", 0))
+            speaker_muted = dict(recorded)
+            recorded.clear()
+            self.assertTrue(ringd.apply_hardware_call_volume("speaker", 10))
+            speaker_back = dict(recorded)
+            recorded.clear()
+            self.assertTrue(ringd.apply_hardware_call_volume("earpiece", 0))
+            earpiece_muted = dict(recorded)
+        finally:
+            ringd.set_amixer_control = orig_set
+        self.assertEqual(speaker_muted.get(ringd.SPEAKER_CALL_PATH), 0, "0% disconnects the call from the speaker")
+        self.assertEqual(speaker_back.get(ringd.SPEAKER_CALL_PATH), 1, "any level above 0% connects it again")
+        self.assertEqual(earpiece_muted.get("RX0 Digital Volume"), 0, "0% mutes the earpiece")
+
     def test_row_1491_speaker_route_opens_at_the_quietest_level(self):
         with open(VOICECALL_UCM_PATH, "r", encoding="utf-8") as f:
             ucm = f.read()
