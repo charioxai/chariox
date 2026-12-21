@@ -51,11 +51,21 @@ test("createKernelSessionSubscriptionStart drops non-finite heartbeats and negat
   assert.equal("heartbeatIntervalMs" in started.subscription, false)
 })
 
-test("localKernelAuthTokenPath rejects port 0 and ignores whitespace-only CHARIOX_HOME", () => {
+test("localKernelAuthTokenPath rejects port 0 and preserves literal kernel state directories", () => {
   assert.equal(localKernelAuthTokenPath("ws://127.0.0.1:0", { CHARIOX_HOME: "/tmp/c" }), null)
-  const path = localKernelAuthTokenPath("ws://127.0.0.1:43118", {
-    CHARIOX_HOME: "   ",
-    XDG_STATE_HOME: "/tmp/xdg",
-  })
-  assert.equal(path, "/tmp/xdg/chariox/kernel-local-auth/43118.token")
+  // Match Rust config/paths.rs::default_state_dir: nonempty env paths (including trailing spaces) are verbatim.
+  assert.equal(
+    localKernelAuthTokenPath("ws://127.0.0.1:43118", {
+      CHARIOX_HOME: "/tmp/kernel ",
+      XDG_STATE_HOME: "/tmp/xdg",
+    }),
+    "/tmp/kernel /state/kernel-local-auth/43118.token",
+  )
+  assert.equal(
+    localKernelAuthTokenPath("ws://127.0.0.1:43118", {
+      CHARIOX_HOME: "",
+      XDG_STATE_HOME: "/tmp/xdg ",
+    }),
+    "/tmp/xdg /chariox/kernel-local-auth/43118.token",
+  )
 })

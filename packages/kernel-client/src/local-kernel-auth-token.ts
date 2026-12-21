@@ -70,11 +70,8 @@ function loopbackKernelPort(endpoint: string): number | null {
 }
 
 function kernelStateDirectory(environment: NodeJS.ProcessEnv): string {
-  const charioxHome = environment.CHARIOX_HOME?.trim()
-  if (charioxHome) return join(charioxHome, "state")
-  const xdgStateHome = environment.XDG_STATE_HOME?.trim()
-  if (xdgStateHome) return join(xdgStateHome, "chariox")
-  const home = environment.HOME?.trim()
-  if (home) return join(home, ".local", "state", "chariox")
+  if (environment.CHARIOX_HOME) return join(environment.CHARIOX_HOME, "state")
+  if (environment.XDG_STATE_HOME) return join(environment.XDG_STATE_HOME, "chariox")
+  if (environment.HOME) return join(environment.HOME, ".local", "state", "chariox")
   return join(tmpdir(), "chariox")
 }
