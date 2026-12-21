@@ -2,7 +2,7 @@
 // The stripes at the bottom of an agent pane: its queued prompts, goal, /waits
 // and the other work the kernel holds for it. A queued prompt can be edited or
 // cancelled; the kernel owns the rest, so those stripes only show it.
-import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { reportUiError } from "./ui-error.js"
 import { MachineContributionsContext } from "./machine-contributions.js"
 import { formatSentAt, type AgentRef, type Navigator, type RoomBanner, type RoomSession, type RoomSudoWindow, type RoomWaitEvent } from "@chariox/terminal-domain"
@@ -22,7 +22,7 @@ import { Overlay } from "./overlay.js"
 import { CancelAllConfirmation, SubAgentsStripe } from "./sub-agents-stripe.js"
 import type { AgentTree } from "./sub-agent-tree.js"
 import { useWorkRowMotion } from "./use-work-row-motion.js"
-import { useStore } from "./use-store.js"
+import { useFilteredStore, useStore } from "./use-store.js"
 import { OpenMachinesRowContext } from "./pane-turn-info.js"
 import { usePaneNow } from "./pane-tick.js"
 import { useKernelUnreachable } from "./kernel-unreachable.js"
@@ -38,7 +38,7 @@ function kindAndDetail(label: string): { readonly kind: string; readonly detail:
   return { kind: first, detail: more.join(" ") }
 }
 
-export function RoomWork({ deskActive = true, navigator, agent, name, banners, requests = null, usageLimit = null, sudoWindows = [], passkeys = [], interactionActions, subAgents, waits, revokeSudo, readOnly = false }: { /** What the agent's waiting work yields on, as the machine lists it (its waiting events), and the Room that ends a wait. */ readonly waits?: { readonly events: readonly RoomWaitEvent[]; readonly session: RoomSession }; /** A pane the person only reads: its rows show, and none of them can be edited, sent, stopped or revoked. */ readonly readOnly?: boolean; /** The request stripes of this agent: every question or permission the pane waits on. */ readonly requests?: ReactNode; /** The stripe of a usage limit that stopped the agent. */ readonly usageLimit?: ReactNode; readonly deskActive?: boolean; readonly revokeSudo?: (id: string) => Promise<void>; readonly navigator: Navigator; readonly agent: AgentRef; readonly name: string; readonly banners: readonly RoomBanner[]; readonly sudoWindows?: readonly RoomSudoWindow[]; readonly passkeys?: readonly PasskeyPopupEntry[]; readonly interactionActions?: InteractionActions; /** The room agent's sub-agents and what a click on one does; the stripe shows only in the panel of the tree's root agent. */ readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void } }) {
+export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, agent, name, banners, requests = null, usageLimit = null, sudoWindows = [], passkeys = [], interactionActions, subAgents, waits, revokeSudo, readOnly = false }: { /** What the agent's waiting work yields on, as the machine lists it (its waiting events), and the Room that ends a wait. */ readonly waits?: { readonly events: readonly RoomWaitEvent[]; readonly session: RoomSession }; /** A pane the person only reads: its rows show, and none of them can be edited, sent, stopped or revoked. */ readonly readOnly?: boolean; /** The request stripes of this agent: every question or permission the pane waits on. */ readonly requests?: ReactNode; /** The stripe of a usage limit that stopped the agent. */ readonly usageLimit?: ReactNode; readonly deskActive?: boolean; readonly revokeSudo?: (id: string) => Promise<void>; readonly navigator: Navigator; readonly agent: AgentRef; readonly name: string; readonly banners: readonly RoomBanner[]; readonly sudoWindows?: readonly RoomSudoWindow[]; readonly passkeys?: readonly PasskeyPopupEntry[]; readonly interactionActions?: InteractionActions; /** The room agent's sub-agents and what a click on one does; the stripe shows only in the panel of the tree's root agent. */ readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void } }) {
   const phone = useCompact()
   const [inspecting, inspect] = useState<string | null>(null)
   const notices = useAgentNotices(agent.kernelId, agent.sessionId, agent.agentId)
@@ -52,7 +52,11 @@ export function RoomWork({ deskActive = true, navigator, agent, name, banners, r
   // A prompt still on its way to the kernel's queue is a queue row already (`queue:` id): the same element, without the controls the kernel's id gives it.
   const inQueue = (banner: RoomBanner) => banner.queuedPromptId !== undefined || banner.id.startsWith("queue:")
   // Queue changes show at once (UI-OPTIMISTIC-01): a removed or steered prompt leaves its row, an edited one shows its new text.
-  const queueChanges = useStore(navigator.prompts.queueChanges)
+  const queueChanges = useFilteredStore(
+    navigator.prompts.queueChanges,
+    `${agent.kernelId}\0${agent.sessionId}\0${agent.agentId}`,
+    row => row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId,
+  )
   const shown = useMemo(() => triggers.banners.flatMap(banner => {
     const change = banner.queuedPromptId ? queueChanges.find(row => row.promptId === banner.queuedPromptId && row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId) : undefined
     return !change ? [banner] : change.kind === "edit" ? [{ ...banner, text: change.prompt ?? banner.text }] : []
@@ -146,7 +150,7 @@ export function RoomWork({ deskActive = true, navigator, agent, name, banners, r
       {deskActive && editing?.queuedPromptId && (!phone || selected?.id === editing.id) ? <QueuedPromptEditor banner={editing} queuedId={editing.queuedPromptId} onSave={prompt => run(() => navigator.prompts.updateQueued(agent, editing.queuedPromptId!, prompt))} onDelete={() => run(() => navigator.prompts.cancelQueued(agent, editing.queuedPromptId!))} onClose={() => setEditing(null)} /> : null}
     </>
   )
-}
+})
 
 /** How long a prompt that joins the queue waits before its row shows. */
 const QUEUE_HOLD_MS = 250

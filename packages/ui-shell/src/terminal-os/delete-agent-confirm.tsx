@@ -26,7 +26,7 @@ import { Overlay } from "./overlay.js"
 import { subAgentRows, type SubAgentRow } from "./sub-agent-list.js"
 import type { AgentTree } from "./sub-agent-tree.js"
 import { useOpenRoomSnapshot } from "./open-room-snapshot.js"
-import { useStore } from "./use-store.js"
+import { useFilteredStore } from "./use-store.js"
 
 export interface RunningAgentEntry {
   readonly id: string
@@ -150,7 +150,11 @@ export function useRunningAgentsForDelete(
     navigator.agents.subscribe,
     () => agentsOfRoom(navigator.agents.get(), target.kernelId, target.sessionId),
   )
-  const pendingPrompts = useStore(navigator.prompts.pending)
+  const pendingPrompts = useFilteredStore(
+    navigator.prompts.pending,
+    `${target.kernelId}\0${target.sessionId}`,
+    row => row.agent.kernelId === target.kernelId && row.agent.sessionId === target.sessionId,
+  )
   const openRoom = useOpenRoomSnapshot(target.kernelId, target.sessionId)
   const resolvedAgent = useMemo<DeleteAgentTargetInfo>(() => {
     const roomAgent = openRoom?.agents.find(candidate => candidate.id === target.agentId)

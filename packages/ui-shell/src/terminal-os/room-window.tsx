@@ -48,7 +48,7 @@ import { subAgentPath } from "./sub-agent-path.js"
 import { useSubAgentTrees, useSubAgentTreesRead } from "./sub-agent-trees.js"
 import { useRoomAudit } from "./use-room-audit.js"
 import { useSubAgentFeed } from "./use-sub-agent-feed.js"
-import { useStore } from "./use-store.js"
+import { useFilteredStore, useStore } from "./use-store.js"
 import { shownOnKernel, unreachableNotice, useKernelUnreachable } from "./kernel-unreachable.js"
 import { terminalLinkLine } from "./room-terminal-link-line.js"
 import { workflowViewports } from "./workflows/workflow-viewports.js"
@@ -269,7 +269,11 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
   const shownAgents = roomAgents.filter(agent => !isHidden(agent))
   const hiddenNow = new Set(roomAgents.filter(isHidden).map(agent => agent.id))
   // An agent being added shows at once as both a pending row and a pending pane (UI-OPTIMISTIC-01); a refusal rolls both back with a plain alert.
-  const spawns = useStore(navigator.prompts.pendingSpawns).filter(row => row.room.kernelId === kernelId && row.room.sessionId === roomId)
+  const spawns = useFilteredStore(
+    navigator.prompts.pendingSpawns,
+    `${kernelId}\0${roomId}`,
+    row => row.room.kernelId === kernelId && row.room.sessionId === roomId,
+  )
   const failedSpawn = spawns.find(row => row.failed)
   const templateAgent = shownAgents[0] ?? roomAgents[0]
   const pendingAgents: readonly RoomAgent[] = spawns

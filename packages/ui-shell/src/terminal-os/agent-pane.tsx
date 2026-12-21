@@ -28,7 +28,7 @@ import { usePaneScroll } from "./use-pane-scroll.js"
 import { RoomSetupRows } from "./room-setup.js"
 import { usePanePlace } from "./use-pane-place.js"
 import { useOutputPresentation } from "./use-output-presentation.js"
-import { useStore } from "./use-store.js"
+import { useFilteredStore, useStore } from "./use-store.js"
 import { createStore } from "@chariox/terminal-domain"
 import { usePasskeyHub } from "./passkey-context.js"
 import { useCancelCreatingMachine } from "./creating-machine-context.js"
@@ -43,7 +43,6 @@ import { unreachableNotice } from "./kernel-unreachable.js"
 const idlePasskeys = createStore<PasskeyPopupState>({ entries: [], focus: null })
 const EMPTY_PASSKEYS: readonly PasskeyPopupState["entries"][number][] = []
 const EMPTY_OPERATIONS: readonly RoomInteraction[] = []
-const EMPTY_PENDING: readonly PendingUserPrompt[] = []
 const EMPTY_QUEUED_BANNERS: readonly { readonly id: string; readonly text: string }[] = []
 
 /** Structural JSON equality, scanning arrays from the tail so streamed turn appends short-circuit in O(1) without stringifying the turn. */
@@ -235,12 +234,11 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
     () => navigator.prompts.creationIssues.get()[creationIssueKey],
   )
   useEffect(() => { if (creationIssue) reportUiError("room.creation", creationIssue) }, [creationIssue])
-  const pending = useStore(navigator.prompts.pending)
-  const agentPending = useMemo(() => {
-    if (pending.length === 0) return EMPTY_PENDING
-    const filtered = pending.filter(row => row.agent.kernelId === kernelId && row.agent.sessionId === roomId && row.agent.agentId === agent.id)
-    return filtered.length > 0 ? filtered : EMPTY_PENDING
-  }, [pending, kernelId, roomId, agent.id])
+  const agentPending = useFilteredStore(
+    navigator.prompts.pending,
+    `${kernelId}\0${roomId}\0${agent.id}`,
+    row => row.agent.kernelId === kernelId && row.agent.sessionId === roomId && row.agent.agentId === agent.id,
+  )
   // A request the kernel did not take (send, stop, settings) is only logged; the pane's own dot turns to its error state for as long as the failure holds.
   const requestFailed = useSyncExternalStore(
     navigator.prompts.failures.subscribe,

@@ -7982,3 +7982,151 @@ test("1394 Wave 82: PromptFailures, SettingRefusal, ProjectWindow, ResponsibleSe
   })
   assert.ok(nodeSettingsCommits > baseNodeSettings, "NodeSettings must commit when target agent stop failure arrives")
 })
+
+test("1394 Wave 83: useFilteredStore, RoomWork, DeleteAgentConfirm, and PasskeyPopup isolate unrelated array churn and idle resource subscriptions", async t => {
+  const { Profiler } = await import("react")
+  const { useFilteredStore } = await import("./use-store.js")
+  const roomWorkMod = await import("./room-work.js")
+  const deleteMod = await import("./delete-agent-confirm.js")
+  const passkeyMod = await import("./passkey-popup.js")
+  const { DataProvider } = await import("./data/data-context.js")
+
+  assert.equal((roomWorkMod.RoomWork as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "RoomWork must be memoized")
+  assert.equal((passkeyMod.PasskeyPopup as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PasskeyPopup must be memoized")
+
+  // 1) useFilteredStore: zero commits on unrelated array updates + immediate re-evaluation on scopeKey change even when store reference is unchanged.
+  type Item = { readonly scope: string; readonly text: string }
+  let items: readonly Item[] = [{ scope: "a", text: "alpha" }, { scope: "b", text: "beta" }]
+  const itemListeners = new Set<() => void>()
+  const itemStore = {
+    get: () => items,
+    subscribe: (fn: () => void) => { itemListeners.add(fn); return () => { itemListeners.delete(fn) } },
+  }
+  let filteredCommits = 0
+  let lastFiltered: readonly Item[] = []
+  function FilteredHarness({ scope }: { readonly scope: string }) {
+    const mine = useFilteredStore(itemStore, scope, item => item.scope === scope)
+    lastFiltered = mine
+    return <span data-filtered>{mine.map(item => item.text).join(",")}</span>
+  }
+
+  // 2) RoomWork + DeleteAgentConfirm + PasskeyPopup stores.
+  const queueListeners = new Set<() => void>()
+  let queueChanges: readonly { readonly promptId: string; readonly kind: "edit" | "cancel"; readonly prompt?: string; readonly agent: { readonly kernelId: string; readonly sessionId: string; readonly agentId: string } }[] = []
+  const pendingListeners = new Set<() => void>()
+  let pendingPrompts: readonly { readonly id: string; readonly agent: { readonly kernelId: string; readonly sessionId: string; readonly agentId: string }; readonly state: "sending" | "accepted"; readonly prompt: string }[] = []
+  const kState = { byId: { k1: { id: "k1", name: "Phone", link: { state: "ready", protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" } } }, order: ["k1"] }
+  const agentsState = { k1: { r1: [] as readonly unknown[] } }
+  const fakeNav = {
+    kernels: { get: () => kState, subscribe: () => () => {} },
+    agents: { get: () => agentsState, subscribe: () => () => {} },
+    prompts: {
+      queueChanges: {
+        get: () => queueChanges,
+        subscribe: (fn: () => void) => { queueListeners.add(fn); return () => { queueListeners.delete(fn) } },
+      },
+      pending: {
+        get: () => pendingPrompts,
+        subscribe: (fn: () => void) => { pendingListeners.add(fn); return () => { pendingListeners.delete(fn) } },
+      },
+    },
+  } as unknown as Parameters<typeof roomWorkMod.RoomWork>[0]["navigator"]
+
+  let dataSubscribes = 0
+  let dataViews = 0
+  const spyData = {
+    subscribe: () => { dataSubscribes += 1; return () => {} },
+    view: () => { dataViews += 1; return { state: "loading" as const } },
+    invalidate: () => {},
+  } as unknown as Parameters<typeof DataProvider>[0]["store"]
+
+  const targetAgent = { kernelId: "k1" as never, sessionId: "r1", agentId: "a1" }
+  const banners = [{ id: "q1", label: "Queued", text: "Original queued prompt", queuedPromptId: "qp-1", canSteer: false, canCancel: true }] as unknown as Parameters<typeof roomWorkMod.RoomWork>[0]["banners"]
+  const emptyPasskeyState = { entries: [], focus: null } as unknown as Parameters<typeof passkeyMod.PasskeyPopup>[0]["state"]
+
+  let roomWorkCommits = 0
+  let deleteConfirmCommits = 0
+  const deleteTargetInfo = { id: "a1", name: "Agent 1", status: "idle" as const }
+  const noop = () => {}
+
+  function DeleteHookHarness() {
+    const running = deleteMod.useRunningAgentsForDelete(fakeNav, targetAgent, deleteTargetInfo)
+    return <span data-running-count={running.length} />
+  }
+
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+  })
+
+  const renderTree = (scope: string) => (
+    <DataProvider store={spyData}>
+      <Profiler id="filtered" onRender={() => { filteredCommits += 1 }}>
+        <FilteredHarness scope={scope} />
+      </Profiler>
+      <Profiler id="room-work" onRender={() => { roomWorkCommits += 1 }}>
+        <roomWorkMod.RoomWork navigator={fakeNav} agent={targetAgent} name="Agent 1" banners={banners} />
+      </Profiler>
+      <Profiler id="delete-hook" onRender={() => { deleteConfirmCommits += 1 }}>
+        <DeleteHookHarness />
+      </Profiler>
+      <passkeyMod.PasskeyPopup state={emptyPasskeyState} />
+    </DataProvider>
+  )
+
+  await act(async () => root.render(renderTree("a")))
+
+  assert.equal(mountNode.querySelector("[data-filtered]")?.textContent, "alpha")
+  const firstRef = lastFiltered
+  // PasskeyPopup with no active entry must NOT subscribe to kernelsResource/storeCatalogResource (RoomWork's useAgentNotices/processes may call view/subscribe; assert PasskeyPopup itself renders null and adds zero extra resource subscriptions).
+  const baselineDataSubscribes = dataSubscribes
+  const baselineDataViews = dataViews
+  await act(async () => root.render(renderTree("a")))
+  assert.equal(dataSubscribes, baselineDataSubscribes, "memoized PasskeyPopup and RoomWork must not re-subscribe on identical props")
+  assert.equal(dataViews, baselineDataViews, "idle PasskeyPopup must not read kernelsResource/storeCatalogResource")
+
+  const baseFiltered = filteredCommits
+  const baseRoomWork = roomWorkCommits
+  const baseDelete = deleteConfirmCommits
+
+  // Unrelated store updates must cause ZERO commits across FilteredHarness, RoomWork, and DeleteHookHarness.
+  await act(async () => {
+    items = [...items, { scope: "c", text: "gamma" }]
+    for (const fn of itemListeners) fn()
+
+    queueChanges = [{ promptId: "qp-other", kind: "edit", prompt: "Other", agent: { kernelId: "k2", sessionId: "r2", agentId: "a2" } }]
+    for (const fn of queueListeners) fn()
+
+    pendingPrompts = [{ id: "p-other", agent: { kernelId: "k2", sessionId: "r2", agentId: "a2" }, state: "sending", prompt: "Other prompt" }]
+    for (const fn of pendingListeners) fn()
+  })
+
+  assert.equal(filteredCommits, baseFiltered, "useFilteredStore must not commit when unrelated array entries change")
+  assert.equal(lastFiltered, firstRef, "useFilteredStore must preserve array reference when matching elements are unchanged")
+  assert.equal(roomWorkCommits, baseRoomWork, "RoomWork must not commit on unrelated agent queueChanges")
+  assert.equal(deleteConfirmCommits, baseDelete, "useRunningAgentsForDelete must not commit on unrelated room pending prompts")
+
+  // Changing scopeKey while store.get() reference is unchanged must immediately switch to scope "b".
+  await act(async () => root.render(renderTree("b")))
+  assert.equal(mountNode.querySelector("[data-filtered]")?.textContent, "beta", "useFilteredStore must re-evaluate immediately when scopeKey changes without store emission")
+
+  // Target queue edit commits RoomWork and updates displayed text.
+  await act(async () => {
+    queueChanges = [...queueChanges, { promptId: "qp-1", kind: "edit", prompt: "Updated queued prompt", agent: { kernelId: "k1", sessionId: "r1", agentId: "a1" } }]
+    for (const fn of queueListeners) fn()
+  })
+  assert.ok(roomWorkCommits > baseRoomWork, "RoomWork must commit on target agent queueChanges")
+  assert.match(mountNode.textContent ?? "", /Updated queued prompt/)
+
+  // Target room pending prompt commits DeleteHookHarness.
+  await act(async () => {
+    pendingPrompts = [...pendingPrompts, { id: "p-target", agent: { kernelId: "k1", sessionId: "r1", agentId: "a1" }, state: "sending", prompt: "Target prompt" }]
+    for (const fn of pendingListeners) fn()
+  })
+  assert.ok(deleteConfirmCommits > baseDelete, "useRunningAgentsForDelete must commit on target room pending prompt")
+  assert.equal(mountNode.querySelector("[data-running-count]")?.getAttribute("data-running-count"), "1")
+  void noop
+})
