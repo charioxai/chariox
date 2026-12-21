@@ -25,11 +25,77 @@ export function holdRecoveryClick(root: HTMLElement, event: MouseEvent): boolean
   return false
 }
 
+const RECOVERY_INTERACTIVE = "a,button,input,textarea,select,[role=button],[role=link],[tabindex]"
+function deepActiveElement(doc: Document | null | undefined): HTMLElement | null {
+  let active = doc?.activeElement as HTMLElement | null | undefined
+  for (let depth = 0; active && depth < 64; depth++) {
+    let nested = active.shadowRoot?.activeElement as HTMLElement | null | undefined
+    if (!nested && active.localName === "iframe") {
+      try { nested = (active as HTMLIFrameElement).contentDocument?.activeElement as HTMLElement | null | undefined } catch { nested = null }
+    }
+    if (!nested || nested === active) break
+    active = nested
+  }
+  return active ?? null
+}
+function deepHit(doc: Document, x: number, y: number): { element: Element; x: number; y: number } | null {
+  let curDoc: Document = doc
+  let curX = x, curY = y
+  let hit = curDoc.elementFromPoint(curX, curY)
+  for (let depth = 0; hit && depth < 64; depth++) {
+    const sr = hit.shadowRoot as (ShadowRoot & { elementFromPoint?: (x: number, y: number) => Element | null }) | null | undefined
+    if (sr && typeof sr.elementFromPoint === "function") {
+      const inner = sr.elementFromPoint(curX, curY)
+      if (inner && inner !== hit) { hit = inner; continue }
+    }
+    if (hit.localName === "iframe") {
+      const childFrame = hit as HTMLIFrameElement
+      let childDoc: Document | null = null
+      try { childDoc = childFrame.contentDocument } catch { childDoc = null }
+      const childWin = childDoc?.defaultView
+      if (childDoc && childWin && childWin.innerWidth > 0 && childWin.innerHeight > 0) {
+        const r = childFrame.getBoundingClientRect()
+        const cs = curDoc.defaultView?.getComputedStyle(childFrame)
+        const bl = parseFloat(cs?.borderLeftWidth ?? "") || 0
+        const bt = parseFloat(cs?.borderTopWidth ?? "") || 0
+        const br = parseFloat(cs?.borderRightWidth ?? "") || 0
+        const bb = parseFloat(cs?.borderBottomWidth ?? "") || 0
+        const pl = parseFloat(cs?.paddingLeft ?? "") || 0
+        const pt = parseFloat(cs?.paddingTop ?? "") || 0
+        const pr = parseFloat(cs?.paddingRight ?? "") || 0
+        const pb = parseFloat(cs?.paddingBottom ?? "") || 0
+        const sx = childFrame.offsetWidth > 0 ? r.width / childFrame.offsetWidth : 1
+        const sy = childFrame.offsetHeight > 0 ? r.height / childFrame.offsetHeight : 1
+        const contentW = r.width - (bl + br + pl + pr) * sx
+        const contentH = r.height - (bt + bb + pt + pb) * sy
+        if (contentW > 0 && contentH > 0) {
+          const nextX = (curX - r.left - (bl + pl) * sx) * childWin.innerWidth / contentW
+          const nextY = (curY - r.top - (bt + pt) * sy) * childWin.innerHeight / contentH
+          if (nextX >= 0 && nextY >= 0 && nextX < childWin.innerWidth && nextY < childWin.innerHeight) {
+            const inner = childDoc.elementFromPoint(nextX, nextY)
+            if (inner) { curDoc = childDoc; curX = nextX; curY = nextY; hit = inner; continue }
+          }
+        }
+      }
+    }
+    break
+  }
+  return hit ? { element: hit, x: curX, y: curY } : null
+}
+function aimedRecoveryTarget(hit: Element): Element {
+  for (let cur: Element | null = hit, depth = 0; cur && depth < 512; depth++) {
+    if (cur.matches?.(RECOVERY_INTERACTIVE)) return cur
+    const root = cur.getRootNode?.() as (Node & { host?: Element }) | undefined
+    cur = cur.assignedSlot ?? cur.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null)
+  }
+  return hit
+}
+
 export type RecoveryCapture = ((replacement?: HTMLIFrameElement) => boolean) & { refocus(): void; focus(): void }
 export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLElement, hold: (action: TypingAction | FocusAction, pin?: Pin) => void): RecoveryCapture {
   const doc = container.ownerDocument
   let ownsFocus = doc.activeElement === frame
-  const previous = frame.contentDocument?.activeElement as HTMLElement | null
+  const previous = deepActiveElement(frame.contentDocument)
   const sink = doc.createElement("textarea")
   sink.setAttribute("aria-label", "Browser recovery typing")
   sink.dataset.browserRecoveryTyping = ""
@@ -89,24 +155,25 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
         const page = replacement.contentDocument, rect = replacement.getBoundingClientRect()
         if (!page || !rect.width || !rect.height) return undefined
         const x = (point.x - rect.left) * replacement.offsetWidth / rect.width, y = (point.y - rect.top) * replacement.offsetHeight / rect.height
-        const hit = page.elementFromPoint(x, y)
+        const hit = deepHit(page, x, y)
         // An inert or not-yet-laid-out replacement has no hit test. A native point names no old node that could be gone.
         if (!hit) return undefined
-        const element = hit.closest('a,button,input,textarea,select,[role=button],[role=link],[tabindex]') ?? hit
+        const element = aimedRecoveryTarget(hit.element)
         const locator = locateElement(page, element), id = locator ? resolve(locator) : null
         const box = element.getBoundingClientRect()
-        return id ? { kind: "click", node_id: id, x: x - box.left, y: y - box.top } : undefined
+        return id ? { kind: "click", node_id: id, x: hit.x - box.left, y: hit.y - box.top } : undefined
       })
       return true
     }
     const rect = inFrame(event), page = frame.contentDocument
     if (!rect || !page) return false
     const x = (event.clientX - rect.left) * frame.offsetWidth / rect.width, y = (event.clientY - rect.top) * frame.offsetHeight / rect.height
-    const element = page.elementFromPoint(x, y)
-    if (!element) return false
+    const hit = deepHit(page, x, y)
+    if (!hit) return false
+    const element = hit.element
     clicks.add(event)
     event.preventDefault(); ownsFocus = true; sink.focus({ preventScroll: true })
-    const box = element.getBoundingClientRect(), locator = locateElement(page, element), offset = { x: x - box.left, y: y - box.top }
+    const box = element.getBoundingClientRect(), locator = locateElement(page, element), offset = { x: hit.x - box.left, y: hit.y - box.top }
     hold({ kind: "click", node_id: "", ...offset }, resolve => { const id = locator ? resolve(locator) : null; return id ? { kind: "click", node_id: id, ...offset } : null })
     return true
   }
@@ -146,7 +213,10 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
     // Never steal focus back from a person who moved to the URL bar/composer.
     if (restore && replacement) {
       replacement.contentWindow?.focus()
-      if (replacement === frame) previous?.focus?.({preventScroll:true})
+      if (replacement === frame && previous?.isConnected) {
+        previous.ownerDocument?.defaultView?.focus?.()
+        previous.focus?.({ preventScroll: true })
+      }
     }
     return restore
   }
