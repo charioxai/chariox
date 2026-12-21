@@ -160,3 +160,36 @@ test('MP-11 Notes observation rejects arbitrary exception labels and source posi
  const f=fixture({exception:{exception:{className:'private-canary',description:'private-canary'},stackTrace:{callFrames:[{functionName:'private-canary',lineNumber:41,url:'private-canary'}]}}});
  await assert.rejects(()=>observeBrowserNote(f.browser,{target_id:'t',document_id:'d'}),error=>{assert.equal(error.code,'note_observer_exception');assert.equal(error.noteObserverLine,undefined);assert(!error.message.includes('private-canary'));return true});
 });
+
+test('Row 1449: installed note observer does not trigger full-DOM getSelection/TreeWalker reflow on selectionchange or DOM mutations', async () => {
+  const vm = await import('node:vm');
+  let selectionReads = 0;
+  let treeWalks = 0;
+  let selectionListener = null;
+  let mutationCallback = null;
+  const ctx = {
+    globalThis: null,
+    document: {
+      documentElement: {},
+      body: {},
+      addEventListener(type, fn) { if (type === 'selectionchange') selectionListener = fn; },
+      getSelection() { selectionReads++; return { isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ startContainer: { getRootNode: () => ctx.document }, endContainer: { getRootNode: () => ctx.document }, startOffset: 0, endOffset: 1 }) }; },
+      createTreeWalker() { treeWalks++; return { nextNode: () => null }; },
+    },
+    NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 },
+    ShadowRoot: class {},
+    MutationObserver: class {
+      constructor(cb) { mutationCallback = cb; }
+      observe() {}
+    },
+  };
+  ctx.globalThis = ctx;
+  assert.equal(vm.runInNewContext(NOTE_OBSERVER_EXPRESSION, ctx), true);
+  assert.equal(typeof selectionListener, 'function');
+  assert.equal(typeof mutationCallback, 'function');
+  // Firing DOM mutations or selectionchange must NOT walk the DOM or call getSelection() synchronously!
+  mutationCallback([]);
+  selectionListener();
+  assert.equal(selectionReads, 0, 'background mutation/selectionchange listeners must not run discarded capture()');
+  assert.equal(treeWalks, 0, 'background mutation/selectionchange listeners must not walk the DOM');
+});
