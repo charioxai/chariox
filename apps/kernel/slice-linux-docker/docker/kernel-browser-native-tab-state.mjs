@@ -7,7 +7,7 @@ export const nativeBoundsPayload='bounds';
 const softPayloads=new Set([nativeBoundsPayload,'zoomsame']);
 export class NativeTabState {
  constructor(connection,onDetached,onChange){
-  this.connection=connection;this.onDetached=onDetached;this.onChange=onChange;this.supported=typeof connection.subscribe==='function';this.epoch=0;this.guardEpoch=0;this.session=null;this.ready=false;this.closed=false;this.active=null;this.viewport=null;
+  this.connection=connection;this.onDetached=onDetached;this.onChange=onChange;this.supported=typeof connection.subscribe==='function';this.epoch=0;this.guardEpoch=0;this.attachEpoch=0;this.session=null;this.ready=false;this.closed=false;this.active=null;this.viewport=null;
   this.off=null;
  }
  invalidate(){retireNativeStates();this.epoch++;this.guardEpoch++;this.active=null;this.viewport=null;this.onChange?.();}
@@ -16,18 +16,26 @@ export class NativeTabState {
  // A window bounds event (also the one for the resize our own native start made) drops the cached snapshot: the next
  // publication reads identity and page rect fresh and a real resize still raises Page.frameResized, which retires guards.
  invalidateBounds(){retireNativeStates();this.epoch++;this.active=null;this.viewport=null;this.onChange?.();}
- detach(){this.invalidate();this.session=null;this.ready=false;this.onDetached?.();}
+ detach(){this.attachEpoch++;this.invalidate();this.session=null;this.ready=false;this.onDetached?.();}
  async attach(session){
   if(this.closed)throw Error('MP-11: native state observer closed');
-  this.detach();this.session=session;
+  this.detach();
+  const attachEpoch=++this.attachEpoch;
+  this.session=session;
   if(!this.supported)return;
   this.off??=this.connection.subscribe(message=>this.onCdp(message));
-  await this.connection.send('Runtime.addBinding',{name:nativeWindowChangedBinding},session);
-  await this.connection.send('Runtime.enable',{},session);
-  if(this.closed||this.session!==session)throw Error('MP-11: native state observer retired');
+  try{
+   await this.connection.send('Runtime.addBinding',{name:nativeWindowChangedBinding},session);
+   await this.connection.send('Runtime.enable',{},session);
+  }catch(error){
+   if(this.attachEpoch===attachEpoch&&this.session===session)this.session=null;
+   throw error;
+  }
+  if(this.closed||this.attachEpoch!==attachEpoch||this.session!==session)throw Error('MP-11: native state observer retired');
   this.ready=true;
  }
  onCdp(message){
+  if(this.closed)return;
   // Diagnostics: the CDP method that last retired this state.
   if(message?.method==='Page.frameResized'){this.cause=message.method;this.invalidateGeometry();return;}
   if(message?.method==='Chariox.browserDisconnected'){this.cause=message.method;this.detach();return;}
@@ -56,5 +64,5 @@ export class NativeTabState {
  }
  cachedActive(){return this.usable()?this.active:null;}
  cachedViewport(){return this.usable()?this.viewport:null;}
- close(){this.closed=true;this.detach();this.off?.();this.off=null;}
+ close(){if(this.closed)return;this.closed=true;this.detach();this.off?.();this.off=null;}
 }

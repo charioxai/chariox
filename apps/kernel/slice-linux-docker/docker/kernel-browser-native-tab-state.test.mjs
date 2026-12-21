@@ -77,3 +77,65 @@ test('MP-08/MP-10 owner events, resize and detach wake the state signal',async()
  h.event({method:'Target.detachedFromTarget',params:{sessionId:'worker-session'}});assert.equal(woke.length,base+3,'extension detach');
  groups.close();h.groups.close();
 });
+
+test('Row 1449: NativeTabState guards same-session attach race, clears failed attach session, and makes close idempotent', async () => {
+  const { NativeTabState } = await import('./kernel-browser-native-tab-state.mjs');
+  let listener = null;
+  let detachedCount = 0;
+  let changeCount = 0;
+  let releaseFirstEnable;
+  let enableCalls = 0;
+  const connection = {
+    subscribe(fn) { listener = fn; return () => { listener = null; }; },
+    async send(method) {
+      if (method === 'Runtime.enable') {
+        enableCalls++;
+        if (enableCalls === 1) await new Promise(resolve => { releaseFirstEnable = resolve; });
+      }
+      return {};
+    },
+  };
+  const state = new NativeTabState(connection, () => { detachedCount++; }, () => { changeCount++; });
+
+  // Case 1: two overlapping attach() calls with the SAME session id; the older one must reject as retired
+  // and must NOT set ready=true while the newer attach() is still pending.
+  const firstAttach = state.attach('same-session');
+  await new Promise(r => setImmediate(r));
+  let releaseSecondBinding;
+  const origSend = connection.send;
+  connection.send = async (method) => {
+    if (method === 'Runtime.addBinding') {
+      await new Promise(resolve => { releaseSecondBinding = resolve; });
+      return {};
+    }
+    return origSend(method);
+  };
+  const secondAttach = state.attach('same-session');
+  await new Promise(r => setImmediate(r));
+  releaseFirstEnable();
+  await assert.rejects(firstAttach, /retired/, 'older same-session attach must reject as retired');
+  assert.equal(state.ready, false, 'stale attach must not mark newer pending attach ready');
+  releaseSecondBinding();
+  await secondAttach;
+  assert.equal(state.ready, true);
+
+  // Case 2: failed attach() clears this.session so detached events for the failed session do not fire detach().
+  connection.send = async (method) => {
+    if (method === 'Runtime.addBinding') throw new Error('boom');
+    return {};
+  };
+  await assert.rejects(state.attach('failed-session'), /boom/);
+  assert.equal(state.session, null, 'failed attach must not leave stale session bound');
+
+  // Case 3: close() is idempotent and suppresses late onCdp callbacks.
+  const prevDetach = detachedCount;
+  const prevChange = changeCount;
+  state.close();
+  assert.equal(detachedCount, prevDetach + 1);
+  assert.equal(changeCount, prevChange + 1);
+  state.close();
+  assert.equal(detachedCount, prevDetach + 1, 'second close() must not re-fire onDetached');
+  assert.equal(changeCount, prevChange + 1, 'second close() must not re-fire onChange');
+  state.onCdp({ method: 'Page.frameResized', sessionId: 'page' });
+  assert.equal(changeCount, prevChange + 1, 'post-close onCdp must not fire onChange');
+});
