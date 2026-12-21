@@ -96,6 +96,8 @@ void cx_openh264_close(void *encoder) {
 static double frame_bits(const struct Encoder *h) {return h->p.iTargetBitrate/60.;}
 #if defined(__SSE2__)
 #include <emmintrin.h>
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 /* Sum of |neighbour differences| of one 16x16 luma block: 15 horizontal and 15 vertical steps per row/column pair. */
 static int block_gradient(const uint8_t *p,int stride) {
@@ -111,6 +113,29 @@ static int block_gradient(const uint8_t *p,int stride) {
         if (r) total=_mm_add_epi64(total,_mm_sad_epu8(here,_mm_loadu_si128((const __m128i *)(row-stride))));
     }
     sum+=_mm_cvtsi128_si32(total)+_mm_cvtsi128_si32(_mm_srli_si128(total,8));
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    /* Match SSE2 PSADBW bit-for-bit: horizontal diffs over columns 0..14 (lane 15 masked out)
+     * and vertical diffs over rows 1..15 across all 16 columns. */
+    static const uint8_t hmask_bytes[16]={0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00};
+    const uint8x16_t hmask=vld1q_u8(hmask_bytes);
+    const uint8x16_t zero=vdupq_n_u8(0);
+    uint32x4_t total=vdupq_n_u32(0);
+    uint8x16_t prev=zero;
+    for (int r=0;r<16;r++) {
+        const uint8_t *row=p+(size_t)r*stride;
+        uint8x16_t here=vld1q_u8(row);
+        uint8x16_t shifted=vextq_u8(here,zero,1);
+        uint8x16_t hdiff=vandq_u8(vabdq_u8(here,shifted),hmask);
+        total=vpadalq_u16(total,vpaddlq_u8(hdiff));
+        if (r) total=vpadalq_u16(total,vpaddlq_u8(vabdq_u8(here,prev)));
+        prev=here;
+    }
+#if defined(__aarch64__)
+    sum+=(int)vaddvq_u32(total);
+#else
+    uint32x2_t pair=vadd_u32(vget_low_u32(total),vget_high_u32(total));
+    sum+=(int)(vget_lane_u32(pair,0)+vget_lane_u32(pair,1));
+#endif
 #else
     for (int r=0;r<16;r++) {
         const uint8_t *row=p+(size_t)r*stride;

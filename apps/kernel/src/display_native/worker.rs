@@ -962,7 +962,11 @@ pub(super) fn run() -> Result<(), String> {
                             slot.shift = raster::Shift::read(capture.0);
                             slot.base = admitted;
                             let shift_header = slot.shift.clone();
-                            let motion_height = unsafe { ffi::cx_capture_motion_height(capture.0) };
+                            let motion_height = if changed == 0 && refresh {
+                                h
+                            } else {
+                                unsafe { ffi::cx_capture_motion_height(capture.0) }
+                            };
                             let mut cpu = [0f64; 3];
                             unsafe {
                                 ffi::cx_capture_cpu(capture.0, cpu.as_mut_ptr());

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build pinned, LGPL-clean libavcodec/libavutil (with VAAPI h264_vaapi encoder and H.264 decoder)
-# plus pinned MIT-licensed libva, libva-drm, and libdrm for Chariox Linux releases.
+# Build pinned, LGPL-clean libavcodec/libavutil (with VAAPI h264_vaapi and V4L2 M2M h264_v4l2m2m
+# hardware encoders plus H.264 decoder) plus pinned MIT-licensed libva, libva-drm, and libdrm for
+# Chariox Linux releases.
 # Usage: build-ffmpeg.sh --output <prefix-dir> [--tarball <cached-ffmpeg.tar.xz>]
 #                        [--libva-tarball <cached-libva.tar.bz2>]
 #                        [--libdrm-tarball <cached-libdrm.tar.xz>] [--jobs <n>]
@@ -216,7 +217,8 @@ EOF
   make install
 )
 
-# 3. Build LGPL-clean minimal FFmpeg: H.264 output-guard decoder + VAAPI h264_vaapi hardware encoder.
+# 3. Build LGPL-clean minimal FFmpeg: H.264 output-guard decoder + VAAPI h264_vaapi and
+#    Linux V4L2 M2M h264_v4l2m2m (Qualcomm Venus / ARM64 SoCs) hardware encoders.
 configure_flags=(
   --disable-everything
   --disable-programs
@@ -240,7 +242,9 @@ configure_flags=(
   --enable-avcodec
   --enable-avutil
   --enable-vaapi
+  --enable-v4l2-m2m
   --enable-encoder=h264_vaapi
+  --enable-encoder=h264_v4l2m2m
   --enable-decoder=h264
 )
 if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
@@ -259,7 +263,9 @@ fi
   grep -qx '#define CONFIG_GPL 0' config.h || { echo "build-ffmpeg: CONFIG_GPL must be 0" >&2; exit 1; }
   grep -qx '#define CONFIG_NONFREE 0' config.h || { echo "build-ffmpeg: CONFIG_NONFREE must be 0" >&2; exit 1; }
   grep -qx '#define CONFIG_VAAPI 1' config.h || { echo "build-ffmpeg: CONFIG_VAAPI must be 1" >&2; exit 1; }
+  grep -qx '#define CONFIG_V4L2_M2M 1' config.h || { echo "build-ffmpeg: CONFIG_V4L2_M2M must be 1" >&2; exit 1; }
   grep -qx '#define CONFIG_H264_VAAPI_ENCODER 1' config_components.h || { echo "build-ffmpeg: CONFIG_H264_VAAPI_ENCODER must be 1" >&2; exit 1; }
+  grep -qx '#define CONFIG_H264_V4L2M2M_ENCODER 1' config_components.h || { echo "build-ffmpeg: CONFIG_H264_V4L2M2M_ENCODER must be 1" >&2; exit 1; }
   make -j"$jobs"
   make install
 )
@@ -374,6 +380,8 @@ grep -aFq 'libavcodec license: LGPL version 2.1 or later' "$output/lib/$avcodec_
   || { echo "build-ffmpeg: $avcodec_soname did not report LGPL license" >&2; exit 1; }
 grep -aFq 'h264_vaapi' "$output/lib/$avcodec_soname" \
   || { echo "build-ffmpeg: $avcodec_soname missing h264_vaapi encoder" >&2; exit 1; }
+grep -aFq 'h264_v4l2m2m' "$output/lib/$avcodec_soname" \
+  || { echo "build-ffmpeg: $avcodec_soname missing h264_v4l2m2m encoder" >&2; exit 1; }
 
 if [[ -n "${CHARIOX_GLIBC_FLOOR:-}" && -f "$glibc_checker" ]]; then
   bash "$glibc_checker" \

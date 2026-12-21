@@ -42,7 +42,7 @@ test('MP-08/MP-10/MP-11 native motion never starts Python or reads the raster in
  try{assert.deepEqual(await encoder.encodeStripes(raw,8000000,[2]),{stripes:[],native_revision:3,native_deliver:undefined});assert.equal(encoder.child,null);assert.deepEqual(called.regions,raw[displayMaskRegions]);assert.deepEqual(called.reset,[2]);assert.equal(called.encoder,encoder.nativeSession);}finally{await encoder.close()}
 });
 test('MP-08/MP-10 the native worker reports its runtime-loaded encoder (OpenH264 default, x264 optional)',async()=>{
- for(const [backend,label] of [['native-openh264','openh264'],['native-x264','x264'],['native-vaapi','vaapi']]){
+ for(const [backend,label] of [['native-openh264','openh264'],['native-x264','x264'],['native-vaapi','vaapi'],['native-v4l2m2m','v4l2m2m']]){
   const encoder=new PortableEncoder();const raw={nativeEncode:async()=>({backend,converter:'libyuv',workers:1,stripes:[],revision:1}),[displayMaskRegions]:[]};
   try{await encoder.encodeStripes(raw,8000000,[]);assert.equal(encoder.backend,label);}finally{await encoder.close()}
  }

@@ -3,6 +3,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <errno.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -14,6 +15,7 @@ static double cpu_ms(void) {struct timespec t;clock_gettime(CLOCK_THREAD_CPUTIME
 #include <x264.h>
 #include <libyuv/convert.h>
 #include <libyuv/convert_from.h>
+#include <libyuv/convert_from_argb.h>
 #include <libyuv/scale_argb.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
@@ -25,10 +27,19 @@ static double cpu_ms(void) {struct timespec t;clock_gettime(CLOCK_THREAD_CPUTIME
 #include <stdarg.h>
 #include <pthread.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <linux/videodev2.h>
 
-/* MP-08/MP-10/MP-11: Bookworm's FFmpeg 5 keeps the earlier profile name. */
+/* MP-08/MP-10/MP-11: Bookworm's FFmpeg 5 keeps the earlier profile names. */
 #ifndef AV_PROFILE_H264_CONSTRAINED_BASELINE
 #define AV_PROFILE_H264_CONSTRAINED_BASELINE FF_PROFILE_H264_CONSTRAINED_BASELINE
+#endif
+#ifndef AV_PROFILE_H264_BASELINE
+#define AV_PROFILE_H264_BASELINE FF_PROFILE_H264_BASELINE
+#endif
+#ifndef AV_PROFILE_UNKNOWN
+#define AV_PROFILE_UNKNOWN FF_PROFILE_UNKNOWN
 #endif
 
 /* MP-08/MP-10 (owner 2026-10-09, as Selkies): codec libraries are loaded at
@@ -70,7 +81,7 @@ void cx_openh264_close(void *encoder);
 #define CX_TEXT2(x) #x
 #define CX_TEXT(x) CX_TEXT2(x)
 static pthread_once_t runtime_once=PTHREAD_ONCE_INIT;
-static int runtime_x264,runtime_av,runtime_vaapi_encoder;
+static int runtime_x264,runtime_av,runtime_vaapi_encoder,runtime_v4l2m2m_encoder;
 static char loaded_avcodec[PATH_MAX+64];
 static char loaded_avutil[PATH_MAX+64];
 static char loaded_va[PATH_MAX+64];
@@ -221,6 +232,7 @@ static void runtime_load(void) {
     snprintf(loaded_va_drm,sizeof(loaded_va_drm),"%s",actual_vd);
     snprintf(loaded_drm,sizeof(loaded_drm),"%s",actual_d);
     runtime_vaapi_encoder=cx_avcodec_find_encoder_by_name("h264_vaapi")!=NULL;
+    runtime_v4l2m2m_encoder=cx_avcodec_find_encoder_by_name("h264_v4l2m2m")!=NULL;
     runtime_av=1;
 }
 static int runtime_available(void) {
@@ -269,6 +281,21 @@ static int runtime_available(void) {
 #define av_frame_get_buffer CX_CALL(av_frame_get_buffer)
 #define av_dict_free CX_CALL(av_dict_free)
 
+#define V4L2_MAX_PENDING 8
+#define V4L2_MAX_IDLE_DRAINS 12
+#define V4L2_MAX_HEADER_BYTES 65536
+struct V4l2PendingFrame {
+    int64_t pts;
+    int protected_frame;
+    int unprotected_claim;
+    struct Rect *regions;
+    size_t region_count;
+};
+struct V4l2Ops {
+    int (*send_frame)(void *ctx,const AVFrame *frame);
+    int (*receive_packet)(void *ctx,AVPacket *packet);
+    void *ctx;
+};
 struct Rect { int left,top,right,bottom; };
 struct RowResult { int row,y,height,key; uint64_t sequence,reference; const uint8_t *bytes; size_t length; };
 struct Row {
@@ -278,6 +305,14 @@ struct Row {
     x264_picture_t picture;
     int allocated,width,height,protected;
     AVCodecContext *hardware;
+    int hardware_v4l2;
+    struct V4l2Ops v4l2_ops;
+    uint8_t *v4l2_header;
+    size_t v4l2_header_len,v4l2_header_cap;
+    struct V4l2PendingFrame v4l2_pending[V4L2_MAX_PENDING];
+    size_t v4l2_pending_count;
+    uint64_t v4l2_submitted;
+    uint32_t v4l2_idle_drains;
     AVFrame *staging;
     AVCodecContext *decoder;
     AVFrame *decoded;
@@ -291,7 +326,7 @@ struct Row {
     int recon_y_stride,recon_uv_stride;
     int stale; /* MP-11: the guard decoder skipped a packet; its frame certifies nothing until the next IDR. */
 };
-struct Codec { int width,height,bitrate,row_count,reduced,key_reduced,enc_width,enc_height,openh264; struct Row rows[8]; double models[8][2]; uint8_t *masked,*full; double cpu[6]; AVBufferRef *device; int hardware_requested,fallback; int unprotected; uint64_t guard_decodes; char diagnostic[4096]; };
+struct Codec { int width,height,bitrate,row_count,reduced,key_reduced,enc_width,enc_height,openh264; struct Row rows[8]; double models[8][2]; uint8_t *masked,*full; double cpu[6]; AVBufferRef *device; int v4l2m2m_ready; int hardware_requested,fallback; int unprotected; uint64_t guard_decodes; char diagnostic[4096]; };
 /* MP-10/MP-11: bounded driver-only logs; never page content or pixels. */
 static _Thread_local struct Codec *diagnosing;
 static pthread_once_t diagnostic_once=PTHREAD_ONCE_INIT;
@@ -313,6 +348,8 @@ static void row_close(struct Row *row) {
     if (row->openh264) cx_openh264_close(row->openh264);
     if (row->allocated&&!row->planes) x264_picture_clean(&row->picture);
     free(row->planes);
+    for (size_t i=0;i<row->v4l2_pending_count;i++) free(row->v4l2_pending[i].regions);
+    free(row->v4l2_header);
     avcodec_free_context(&row->hardware);av_frame_free(&row->staging);
     avcodec_free_context(&row->decoder); av_frame_free(&row->decoded);
     free(row->previous);free(row->packet);free(row->rgb);free(row->offsets);memset(row,0,sizeof(*row));
@@ -321,6 +358,47 @@ void cx_codec_close(struct Codec *c) {
     if (!c) return;
     for (int r=0;r<8;r++) row_close(&c->rows[r]);
     av_buffer_unref(&c->device);free(c->masked);free(c->full);free(c);
+}
+static int v4l2m2m_queue_has_format(int fd,uint32_t type,uint32_t pixelformat) {
+    for(uint32_t index=0;index<64;index++){
+        struct v4l2_fmtdesc desc;memset(&desc,0,sizeof(desc));
+        desc.index=index;desc.type=type;
+        if(ioctl(fd,VIDIOC_ENUM_FMT,&desc)<0)break;
+        if(desc.pixelformat==pixelformat)return 1;
+    }
+    return 0;
+}
+/* Row 1363: probe /dev/video0..63 for a Linux V4L2 M2M hardware H.264 encoder
+ * (e.g. Qualcomm Venus on SDM845 phones). Checking both NV12 OUTPUT and H264
+ * CAPTURE rejects cameras and M2M decoders without spawning noisy FFmpeg probes. */
+static int v4l2m2m_probe_device(struct Codec *c) {
+    for(int n=0;n<64;n++){
+        char path[32];snprintf(path,sizeof(path),"/dev/video%d",n);
+        if(access(path,R_OK|W_OK)!=0)continue;
+        int fd=open(path,O_RDWR|O_NONBLOCK|O_CLOEXEC);
+        if(fd<0)continue;
+        struct v4l2_capability cap;memset(&cap,0,sizeof(cap));
+        int ok=ioctl(fd,VIDIOC_QUERYCAP,&cap)==0;
+        if(ok){
+            uint32_t caps=(cap.capabilities&V4L2_CAP_DEVICE_CAPS)?cap.device_caps:cap.capabilities;
+            int mplane=(caps&V4L2_CAP_VIDEO_M2M_MPLANE)!=0;
+            int splane=(caps&V4L2_CAP_VIDEO_M2M)!=0;
+            if(mplane||splane){
+                uint32_t out_type=mplane?V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:V4L2_BUF_TYPE_VIDEO_OUTPUT;
+                uint32_t cap_type=mplane?V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                if(v4l2m2m_queue_has_format(fd,out_type,V4L2_PIX_FMT_NV12)&&
+                   v4l2m2m_queue_has_format(fd,cap_type,V4L2_PIX_FMT_H264)){
+                    char note[192];
+                    snprintf(note,sizeof(note),"%s: V4L2 M2M H.264 encoder (%s)\n",path,(const char *)cap.driver);
+                    diagnostic_append(c,note);
+                    close(fd);
+                    return 1;
+                }
+            }
+        }
+        close(fd);
+    }
+    return 0;
 }
 struct Codec *cx_codec_open(int width,int height,int bitrate,int row_count,int reduced) {
     if ((row_count!=1&&row_count!=8)||!runtime_available())return NULL;
@@ -338,8 +416,13 @@ struct Codec *cx_codec_open(int width,int height,int bitrate,int row_count,int r
             int status=av_hwdevice_ctx_create(&c->device,AV_HWDEVICE_TYPE_VAAPI,path,NULL,0);diagnosing=NULL;
             if(status<0)diagnostic_status(c,"av_hwdevice_ctx_create",status);
         }
-        if(!c->device&&!c->diagnostic[0])diagnostic_append(c,"No accessible VAAPI render device /dev/dri/renderD128..143\n");
-        if(!c->device)c->fallback=1;
+        if(!c->device&&runtime_v4l2m2m_encoder&&v4l2m2m_probe_device(c)) {
+            c->v4l2m2m_ready=1;
+        }
+        if(!c->device&&!c->v4l2m2m_ready&&!c->diagnostic[0]) {
+            diagnostic_append(c,"No accessible VAAPI (/dev/dri/renderD128..143) or V4L2 M2M H.264 encoder (/dev/video0..63)\n");
+        }
+        if(!c->device&&!c->v4l2m2m_ready)c->fallback=1;
     }
     for (int r=0;r<8;r++) c->models[r][0]=c->models[r][1]=0.02; /* OpenH264 bits per activity at QP 45 (Wikipedia IDR) */
     c->width=c->enc_width=width;c->height=c->enc_height=height;c->bitrate=bitrate;c->row_count=row_count;c->reduced=reduced!=0;
@@ -355,10 +438,50 @@ struct Codec *cx_codec_open(int width,int height,int bitrate,int row_count,int r
 void cx_codec_unprotected(struct Codec *c,int unprotected) {c->unprotected=unprotected!=0;}
 uint64_t cx_codec_guard_decodes(struct Codec *c) {return c->guard_decodes;}
 int cx_codec_reduced(struct Codec *c) {return c->row_count==1&&c->enc_width!=c->width;}
-int cx_codec_backend(struct Codec *c) {return c->hardware_requested?(c->device&&!c->fallback?1:2):0;}
+static int codec_hardware_active(const struct Codec *c) {
+    if(!c->hardware_requested||c->fallback)return 0;
+    if(c->device)return 1;
+    if(c->v4l2m2m_ready&&c->row_count==1&&c->width>=128&&c->height>=96&&!(c->width&1)&&!(c->height&1))return 2;
+    return 0;
+}
+int cx_codec_backend(struct Codec *c) {return c->hardware_requested?(codec_hardware_active(c)?1:2):0;}
+int cx_codec_hardware_backend(struct Codec *c) {return codec_hardware_active(c);}
 int cx_codec_openh264(struct Codec *c) {return c->openh264;}
 /* MP-08/MP-10 (P2): a whole-frame OpenH264 picture above the QP floor refines on unchanged readbacks. */
 int cx_codec_refining(struct Codec *c) {return c->row_count==1&&c->rows[0].openh264&&cx_openh264_refining(c->rows[0].openh264);}
+/* Row 1363: keep scheduling bounded idle drains while V4L2 M2M still holds submitted frames. */
+int cx_codec_pending_hardware(struct Codec *c) {return c->row_count==1&&c->rows[0].hardware_v4l2&&c->rows[0].v4l2_pending_count>0;}
+static int v4l2m2m_open_profile(struct Codec *c,struct Row *row,const AVCodec *encoder,int h,int rate,int profile) {
+    row->hardware=avcodec_alloc_context3(encoder);
+    if(!row->hardware)return -1;
+    AVCodecContext *ctx=row->hardware;
+    ctx->width=c->width;ctx->height=h;ctx->pix_fmt=AV_PIX_FMT_NV12;ctx->time_base=(AVRational){1,60};ctx->framerate=(AVRational){60,1};ctx->gop_size=120;ctx->max_b_frames=0;
+    ctx->profile=profile;ctx->level=51;ctx->bit_rate=(int64_t)rate*1000;ctx->rc_max_rate=ctx->bit_rate;ctx->rc_buffer_size=rate*50;ctx->thread_count=1;ctx->color_range=AVCOL_RANGE_MPEG;ctx->color_primaries=AVCOL_PRI_BT709;ctx->color_trc=AVCOL_TRC_BT709;ctx->colorspace=AVCOL_SPC_SMPTE170M;
+    AVDictionary *options=NULL;av_dict_set(&options,"num_capture_buffers","4",0);av_dict_set(&options,"num_output_buffers","4",0);
+    int status=avcodec_open2(ctx,encoder,&options);av_dict_free(&options);
+    if(status<0)avcodec_free_context(&row->hardware);
+    return status;
+}
+static int v4l2m2m_av_send_frame(void *ctx,const AVFrame *frame){return avcodec_send_frame((AVCodecContext *)ctx,frame);}
+static int v4l2m2m_av_receive_packet(void *ctx,AVPacket *packet){return avcodec_receive_packet((AVCodecContext *)ctx,packet);}
+static int v4l2m2m_open(struct Codec *c,struct Row *row,int h,int rate) {
+    if(!c->v4l2m2m_ready||c->fallback||c->row_count!=1||c->width<128||h<96||(c->width&1)||(h&1))return -1;
+    const AVCodec *encoder=avcodec_find_encoder_by_name("h264_v4l2m2m");
+    if(!encoder)return -1;
+    int status=v4l2m2m_open_profile(c,row,encoder,h,rate,AV_PROFILE_H264_CONSTRAINED_BASELINE);
+    if(status<0)status=v4l2m2m_open_profile(c,row,encoder,h,rate,AV_PROFILE_H264_BASELINE);
+    if(status<0)status=v4l2m2m_open_profile(c,row,encoder,h,rate,AV_PROFILE_UNKNOWN);
+    if(status<0)return status;
+    row->staging=av_frame_alloc();if(!row->staging){avcodec_free_context(&row->hardware);return -1;}
+    row->staging->format=AV_PIX_FMT_NV12;row->staging->width=c->width;row->staging->height=h;
+    status=av_frame_get_buffer(row->staging,32);
+    if(status<0){av_frame_free(&row->staging);avcodec_free_context(&row->hardware);return status;}
+    row->hardware_v4l2=1;
+    row->v4l2_ops.send_frame=v4l2m2m_av_send_frame;
+    row->v4l2_ops.receive_packet=v4l2m2m_av_receive_packet;
+    row->v4l2_ops.ctx=row->hardware;
+    return 0;
+}
 static int hardware_open(struct Codec *c,struct Row *row,int h,int rate) {
     if(!c->device||c->fallback)return -1;
     const AVCodec *encoder=avcodec_find_encoder_by_name("h264_vaapi");
@@ -385,7 +508,7 @@ static int hardware_open(struct Codec *c,struct Row *row,int h,int rate) {
  * certifies no native pixels. */
 static void motion_geometry(struct Codec *c,int protected) {
     c->enc_width=c->width;c->enc_height=c->height;
-    if(c->row_count!=1||protected||(c->device&&!c->fallback)||!(c->reduced||c->key_reduced))return;
+    if(c->row_count!=1||protected||codec_hardware_active(c)||!(c->reduced||c->key_reduced))return;
     if(c->width==1920&&c->height==1080){c->enc_width=1280;c->enc_height=720;}
     else if(c->width==2560&&c->height==1600){c->enc_width=1280;c->enc_height=800;}
 }
@@ -408,17 +531,21 @@ static void row_rate_control(x264_param_t *p,int rate) {
 }
 static int row_open(struct Codec *c,struct Row *row,int h,int protected) {
     int rate=row_rate(c,h);row->protected=protected;
-    /* A failed h264_vaapi init is software from this first key onward. */
+    /* A failed hardware init (VAAPI or V4L2 M2M) is software from this first key onward. */
     if(c->device&&!c->fallback){diagnosing=c;int status=hardware_open(c,row,h,rate);diagnosing=NULL;if(status<0){diagnostic_status(c,"h264_vaapi encoder init",status);c->fallback=2;avcodec_free_context(&row->hardware);av_frame_free(&row->staging);motion_geometry(c,protected);}}
+    else if(c->v4l2m2m_ready&&!c->fallback&&c->row_count==1&&c->width>=128&&h>=96){diagnosing=c;int status=v4l2m2m_open(c,row,h,rate);diagnosing=NULL;if(status<0){diagnostic_status(c,"h264_v4l2m2m encoder init",status);c->fallback=2;row->hardware_v4l2=0;avcodec_free_context(&row->hardware);av_frame_free(&row->staging);motion_geometry(c,protected);}}
     int ew=c->row_count==1?c->enc_width:c->width,eh=c->row_count==1?c->enc_height:h;
     if(ew!=c->width&&!c->full&&!(c->full=malloc((size_t)ew*eh*4)))return -1;
-    if (c->openh264) {
+    if (row->hardware) {
+        /* Hardware paths convert ARGB directly into row->staging (NV12); no I420 picture needed. */
+        row->width=ew;row->height=eh;
+    } else if (c->openh264) {
         /* MP-11: no per-macroblock offsets here; a protected row caps its QP
          * so flat black masks stay black (output_safe decodes every packet). */
         long cores=sysconf(_SC_NPROCESSORS_ONLN);
         int threads=c->row_count==1?(int)(cores-1<1?1:cores-1>4?4:cores-1):1;
         /* x264 rates are kbit/s; OpenH264's API takes bit/s. */
-        if (!row->hardware&&!(row->openh264=cx_openh264_open(ew,eh,rate*1000,threads,protected?36:0,c->models[row-c->rows]))) return -1;
+        if (!(row->openh264=cx_openh264_open(ew,eh,rate*1000,threads,protected?36:0,c->models[row-c->rows]))) return -1;
         /* Own I420 planes, laid out as an x264 picture for the shared converters. */
         size_t luma=(size_t)ew*eh,chroma=(size_t)((ew+1)/2)*((eh+1)/2);
         if (!(row->planes=malloc(luma+2*chroma))) return -1;
@@ -445,14 +572,14 @@ static int row_open(struct Codec *c,struct Row *row,int h,int protected) {
          * x264's VBV emergency QPs (52..69) zero coefficients, so masked
          * macroblocks decode grey whatever their offset: protected rows stay
          * within QP 51 and may overshoot the VBV instead. */
-        if (protected&&!row->hardware){p.rc.i_aq_mode=X264_AQ_VARIANCE;p.rc.f_aq_strength=0.01f;p.rc.i_qp_max=51;}
+        if (protected){p.rc.i_aq_mode=X264_AQ_VARIANCE;p.rc.f_aq_strength=0.01f;p.rc.i_qp_max=51;}
         if (x264_param_apply_profile(&p,"baseline")) return -1;
-        if(!row->hardware)row->codec=x264_encoder_open(&p);
-        if ((!row->codec&&!row->hardware) || x264_picture_alloc(&row->picture,X264_CSP_I420,ew,eh)) return -1;
+        row->codec=x264_encoder_open(&p);
+        if (!row->codec || x264_picture_alloc(&row->picture,X264_CSP_I420,ew,eh)) return -1;
         row->allocated=1;row->width=ew;row->height=eh;
-        if (protected&&!row->hardware&&!(row->offsets=calloc((size_t)((ew+15)/16)*((eh+15)/16),sizeof(float))))return -1;
+        if (protected&&!(row->offsets=calloc((size_t)((ew+15)/16)*((eh+15)/16),sizeof(float))))return -1;
     }
-    if (c->row_count>1&&!(row->previous=malloc((size_t)c->width*h*4))) return -1;
+    if ((c->row_count>1||row->hardware_v4l2)&&!(row->previous=malloc((size_t)c->width*h*4))) return -1;
     /* MP-11: protected rows keep an INDEPENDENT decode of every packet; the
      * hardware and OpenH264 paths have no reconstruction. x264 rows certify
      * repairs from x264's own reconstruction instead of decoding twice. */
@@ -476,17 +603,24 @@ int cx_codec_vaapi_encoder_available(void) {
     pthread_once(&runtime_once,runtime_load);
     return runtime_av&&runtime_vaapi_encoder;
 }
+int cx_codec_v4l2m2m_encoder_available(void) {
+    pthread_once(&runtime_once,runtime_load);
+    return runtime_av&&runtime_v4l2m2m_encoder;
+}
 const char *cx_codec_probe_report(void) {
     pthread_once(&runtime_once,runtime_load);
     const char *encoder=getenv("CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER");
     const char *enc_info=(encoder&&!strcmp(encoder,"libx264"))?(loaded_x264[0]?loaded_x264:"unavailable"):cx_openh264_info();
+    const char *hw_info=runtime_vaapi_encoder&&runtime_v4l2m2m_encoder?"h264_vaapi,h264_v4l2m2m":
+        runtime_vaapi_encoder?"h264_vaapi":
+        runtime_v4l2m2m_encoder?"h264_v4l2m2m":"unavailable";
     snprintf(probe_report,sizeof(probe_report),"decoder=%s util=%s va=%s va_drm=%s drm=%s hw=%s encoder=%s",
         loaded_avcodec[0]?loaded_avcodec:"unavailable",
         loaded_avutil[0]?loaded_avutil:"unavailable",
         loaded_va[0]?loaded_va:"unavailable",
         loaded_va_drm[0]?loaded_va_drm:"unavailable",
         loaded_drm[0]?loaded_drm:"unavailable",
-        runtime_vaapi_encoder?"h264_vaapi":"unavailable",
+        hw_info,
         enc_info&&enc_info[0]?enc_info:"unavailable");
     return probe_report;
 }
@@ -510,7 +644,7 @@ int cx_codec_available(void) {
     return cx_codec_probe_status()==0;
 }
 int cx_codec_rate(struct Codec *c,int bitrate) {
-    for (int r=0;r<c->row_count;r++) if (c->rows[r].hardware) return -1;
+    for (int r=0;r<c->row_count;r++) if (c->rows[r].hardware||c->rows[r].hardware_v4l2) return -1;
     c->bitrate=bitrate;
     for (int r=0;r<c->row_count;r++) {
         struct Row *row=&c->rows[r];if(!row->codec&&!row->openh264)continue;
@@ -596,10 +730,228 @@ static int output_safe(struct Row *row,const uint8_t *packet,size_t length,int w
     }
     return 1;
 }
+/* Classify Annex B NAL units so separate SPS/PPS capture buffers from
+ * V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE are assembled with their coded picture
+ * into one complete access unit before output_safe() decodes it. */
+static void annexb_classify(const uint8_t *data,size_t len,int *has_nal,int *has_vcl,int *has_idr) {
+    *has_nal=0;*has_vcl=0;*has_idr=0;
+    size_t i=0;
+    while (i+3<len) {
+        size_t sc=0;
+        if (data[i]==0 && data[i+1]==0 && data[i+2]==1) sc=3;
+        else if (i+4<len && data[i]==0 && data[i+1]==0 && data[i+2]==0 && data[i+3]==1) sc=4;
+        if (!sc) { i++; continue; }
+        size_t pos=i+sc;
+        if (pos>=len) break;
+        uint8_t nal_type=data[pos]&0x1f;
+        *has_nal=1;
+        if (nal_type>=1 && nal_type<=5) *has_vcl=1;
+        if (nal_type==5) *has_idr=1;
+        i=pos+1;
+    }
+}
+static int v4l2_header_append(struct Row *row,const uint8_t *data,size_t len) {
+    if (len==0) return 0;
+    if (len>V4L2_MAX_HEADER_BYTES || row->v4l2_header_len>V4L2_MAX_HEADER_BYTES-len) return -1;
+    size_t needed=row->v4l2_header_len+len;
+    if (row->v4l2_header_cap<needed) {
+        uint8_t *buf=realloc(row->v4l2_header,needed);
+        if (!buf) return -1;
+        row->v4l2_header=buf;
+        row->v4l2_header_cap=needed;
+    }
+    memcpy(row->v4l2_header+row->v4l2_header_len,data,len);
+    row->v4l2_header_len=needed;
+    return 0;
+}
+static int v4l2_pending_push(struct Row *row,int64_t pts,int protected_frame,int unprotected_claim,const struct Rect *regions,size_t count) {
+    if (row->v4l2_pending_count>=V4L2_MAX_PENDING) return -1;
+    struct Rect *copy=NULL;
+    if (count>0) {
+        copy=malloc(count*sizeof(*copy));
+        if (!copy) return -1;
+        memcpy(copy,regions,count*sizeof(*copy));
+    }
+    row->v4l2_pending[row->v4l2_pending_count++]=(struct V4l2PendingFrame){
+        .pts=pts,
+        .protected_frame=protected_frame,
+        .unprotected_claim=unprotected_claim,
+        .regions=copy,
+        .region_count=count,
+    };
+    return 0;
+}
+static int v4l2_pending_pop(struct Row *row,int64_t pts,struct V4l2PendingFrame *out) {
+    if (row->v4l2_pending_count==0) return -1;
+    size_t idx=0;
+    if (pts!=AV_NOPTS_VALUE) {
+        int found=0;
+        for (size_t i=0;i<row->v4l2_pending_count;i++) {
+            if (row->v4l2_pending[i].pts==pts) { idx=i; found=1; break; }
+        }
+        if (!found) return -1;
+    }
+    for (size_t i=0;i<idx;i++) free(row->v4l2_pending[i].regions);
+    *out=row->v4l2_pending[idx];
+    size_t remain=row->v4l2_pending_count-(idx+1);
+    if (remain>0) memmove(&row->v4l2_pending[0],&row->v4l2_pending[idx+1],remain*sizeof(row->v4l2_pending[0]));
+    row->v4l2_pending_count=remain;
+    return 0;
+}
+/* Receive V4L2 capture packets, buffering non-VCL SPS/PPS headers until a VCL
+ * coded picture arrives and assembling them into row->packet.
+ * Returns 1 when a complete access unit is ready, 0 on AVERROR(EAGAIN), -1 on error. */
+static int v4l2m2m_receive_unit(struct Codec *c,struct Row *row,int *out_key,int64_t *out_pts,size_t *out_len) {
+    for (int hops=0;hops<8;hops++) {
+        AVPacket *packet=av_packet_alloc();
+        if (!packet) return -1;
+        int status=row->v4l2_ops.receive_packet(row->v4l2_ops.ctx,packet);
+        if (status==AVERROR(EAGAIN)) {
+            av_packet_free(&packet);
+            return 0;
+        }
+        if (status<0) {
+            diagnostic_status(c,"h264_v4l2m2m receive_packet",status);
+            av_packet_free(&packet);
+            return -1;
+        }
+        if (!packet->data || packet->size<=0 || packet->size>1024*1024) {
+            diagnostic_append(c,"h264_v4l2m2m returned empty or oversized packet\n");
+            av_packet_free(&packet);
+            return -1;
+        }
+        int has_nal=0,has_vcl=0,has_idr=0;
+        annexb_classify(packet->data,(size_t)packet->size,&has_nal,&has_vcl,&has_idr);
+        if (!has_nal) {
+            diagnostic_append(c,"h264_v4l2m2m returned non-Annex-B packet\n");
+            av_packet_free(&packet);
+            return -1;
+        }
+        if (!has_vcl) {
+            if (v4l2_header_append(row,packet->data,(size_t)packet->size)<0) {
+                diagnostic_append(c,"h264_v4l2m2m header buffer exceeded bound\n");
+                av_packet_free(&packet);
+                return -1;
+            }
+            av_packet_free(&packet);
+            continue;
+        }
+        size_t total_len=row->v4l2_header_len+(size_t)packet->size;
+        if (total_len==0 || total_len>1024*1024) {
+            diagnostic_append(c,"h264_v4l2m2m assembled access unit exceeded 1 MiB bound\n");
+            av_packet_free(&packet);
+            return -1;
+        }
+        if (row->packet_capacity<total_len) {
+            uint8_t *buffer=realloc(row->packet,total_len);
+            if (!buffer) { av_packet_free(&packet); return -1; }
+            row->packet=buffer;
+            row->packet_capacity=total_len;
+        }
+        if (row->v4l2_header_len>0) memcpy(row->packet,row->v4l2_header,row->v4l2_header_len);
+        memcpy(row->packet+row->v4l2_header_len,packet->data,(size_t)packet->size);
+        row->v4l2_header_len=0;
+        *out_len=total_len;
+        *out_key=((packet->flags&AV_PKT_FLAG_KEY)!=0)||has_idr;
+        *out_pts=packet->pts;
+        av_packet_free(&packet);
+        return 1;
+    }
+    diagnostic_append(c,"h264_v4l2m2m emitted excessive consecutive header packets without a picture\n");
+    return -1;
+}
+static int v4l2_regions_equal(const struct V4l2PendingFrame *frame,const struct Rect *regions,size_t count) {
+    if (frame->region_count!=count) return 0;
+    if (count==0) return 1;
+    return frame->regions && regions && memcmp(frame->regions,regions,count*sizeof(*regions))==0;
+}
+/* Drain one pending V4L2 M2M frame without submitting duplicate input when
+ * capture is idle after an EAGAIN. Returns 1 on completed unit, 0 on bounded
+ * EAGAIN wait, -1 on hardware error or bounded idle timeout. */
+static int v4l2m2m_drain_frame(struct Codec *c,struct Row *row,int *out_key,size_t *out_len,struct V4l2PendingFrame *out_meta) {
+    int64_t unit_pts=AV_NOPTS_VALUE;
+    int rx=v4l2m2m_receive_unit(c,row,out_key,&unit_pts,out_len);
+    if (rx<0) return -1;
+    if (rx==0) {
+        row->v4l2_idle_drains++;
+        if (row->v4l2_idle_drains>=V4L2_MAX_IDLE_DRAINS) {
+            diagnostic_append(c,"h264_v4l2m2m idle drain timed out with pending frame\n");
+            return -1;
+        }
+        return 0;
+    }
+    row->v4l2_idle_drains=0;
+    if (v4l2_pending_pop(row,unit_pts,out_meta)<0) {
+        diagnostic_append(c,"h264_v4l2m2m drained packet pts did not match any pending frame\n");
+        return -1;
+    }
+    if (row->sequence==0 && !*out_key) {
+        free(out_meta->regions); out_meta->regions=NULL;
+        diagnostic_append(c,"h264_v4l2m2m first output packet was not a keyframe\n");
+        return -1;
+    }
+    return 1;
+}
+/* Submit one NV12 frame to h264_v4l2m2m and collect at most one completed
+ * access unit while preserving pending frame/mask metadata across EAGAIN.
+ * Returns 1 when a unit is ready in row->packet, 0 on EAGAIN warmup, -1 on error. */
+static int v4l2m2m_encode_frame(struct Codec *c,struct Row *row,int protected_frame,int unprotected_claim,const struct Rect *regions,size_t count,int *out_key,size_t *out_len,struct V4l2PendingFrame *out_meta) {
+    int got_unit=0;
+    int64_t unit_pts=AV_NOPTS_VALUE;
+    int64_t next_pts=(int64_t)row->v4l2_submitted;
+    row->v4l2_idle_drains=0;
+    row->staging->pts=next_pts;
+    row->staging->pict_type=row->v4l2_submitted?AV_PICTURE_TYPE_NONE:AV_PICTURE_TYPE_I;
+    int status=row->v4l2_ops.send_frame(row->v4l2_ops.ctx,row->staging);
+    if (status==AVERROR(EAGAIN)) {
+        /* Input queue full until capture drains: receive one unit first, then retry send. */
+        int rx=v4l2m2m_receive_unit(c,row,out_key,&unit_pts,out_len);
+        if (rx<0) return -1;
+        if (rx==1) {
+            if (v4l2_pending_pop(row,unit_pts,out_meta)<0) {
+                diagnostic_append(c,"h264_v4l2m2m drained packet pts did not match any pending frame\n");
+                return -1;
+            }
+            got_unit=1;
+        }
+        status=row->v4l2_ops.send_frame(row->v4l2_ops.ctx,row->staging);
+    }
+    if (status<0) {
+        if (got_unit) { free(out_meta->regions); out_meta->regions=NULL; }
+        diagnostic_status(c,"h264_v4l2m2m send_frame",status);
+        return -1;
+    }
+    if (v4l2_pending_push(row,next_pts,protected_frame,unprotected_claim,regions,count)<0) {
+        if (got_unit) { free(out_meta->regions); out_meta->regions=NULL; }
+        diagnostic_append(c,"h264_v4l2m2m pipeline stalled (pending queue full)\n");
+        return -1;
+    }
+    row->v4l2_submitted++;
+    if (!got_unit) {
+        int rx=v4l2m2m_receive_unit(c,row,out_key,&unit_pts,out_len);
+        if (rx<0) return -1;
+        if (rx==0) {
+            if (row->v4l2_pending_count>=V4L2_MAX_PENDING) {
+                diagnostic_append(c,"h264_v4l2m2m pipeline stalled without output\n");
+                return -1;
+            }
+            return 0;
+        }
+        if (v4l2_pending_pop(row,unit_pts,out_meta)<0) {
+            diagnostic_append(c,"h264_v4l2m2m packet pts did not match any pending frame\n");
+            return -1;
+        }
+    }
+    if (row->sequence==0 && !*out_key) {
+        free(out_meta->regions); out_meta->regions=NULL;
+        diagnostic_append(c,"h264_v4l2m2m first output packet was not a keyframe\n");
+        return -1;
+    }
+    return 1;
+}
 /* MP-08/MP-10: visible dimensions differ from aligned VAAPI pool storage.
  * A driver/runtime failure restarts the SAME masked stream with software IDRs. */
 static AVPacket *hardware_encode(struct Codec *c,struct Row *row,int h) {
-    if(av_frame_make_writable(row->staging)<0||I420ToNV12(row->picture.img.plane[0],row->picture.img.i_stride[0],row->picture.img.plane[1],row->picture.img.i_stride[1],row->picture.img.plane[2],row->picture.img.i_stride[2],row->staging->data[0],row->staging->linesize[0],row->staging->data[1],row->staging->linesize[1],c->width,h))return NULL;
     AVFrame *frame=av_frame_alloc();if(!frame)return NULL;
     int status=av_hwframe_get_buffer(row->hardware->hw_frames_ctx,frame,0);
     if(status>=0){frame->width=c->width;frame->height=h;status=av_hwframe_transfer_data(frame,row->staging,0);}
@@ -631,7 +983,7 @@ int cx_codec_encode(struct Codec *c,const uint8_t *source,unsigned resets,const 
         /* Whole-frame motion only receives new capture serials; the unchanged
          * shortcut (and its reference copy) serves sparse stripe rows. */
         at=cpu_ms();
-        int same=c->row_count>1 && !(resets&(1u<<r)) && (row->codec||row->hardware||row->openh264) && row->sequence && !memcmp(row->previous,data,size);
+        int same=c->row_count>1 && !(resets&(1u<<r)) && (row->codec||row->hardware||row->hardware_v4l2||row->openh264) && row->sequence && !memcmp(row->previous,data,size);
         c->cpu[1]+=cpu_ms()-at;
         if (same)continue;
         int protected=0;
@@ -641,20 +993,56 @@ int cx_codec_encode(struct Codec *c,const uint8_t *source,unsigned resets,const 
          * OpenH264 encoder and its decoder cost more than the IDR itself
          * (~40 ms at Retina). Same geometry and protection restart with an IDR. */
         if ((resets&(1u<<r)) && row->openh264 && !moved && row->protected==protected) { if(cx_openh264_restart(row->openh264))return -1;row->sequence=0; }
-        else if ((resets&(1u<<r)) || (!row->codec&&!row->hardware&&!row->openh264) || moved) { row_close(row);if(row_open(c,row,h,protected))return -1; }
+        else if ((resets&(1u<<r)) || (!row->codec&&!row->hardware&&!row->hardware_v4l2&&!row->openh264) || moved || (row->hardware_v4l2 && protected && !row->rgb)) { row_close(row);if(row_open(c,row,h,protected))return -1; }
+        int v4l2_idle_drain=row->hardware_v4l2 && row->v4l2_pending_count>0 && row->previous && !memcmp(row->previous,data,size) &&
+            v4l2_regions_equal(&row->v4l2_pending[row->v4l2_pending_count-1],regions,count);
         at=cpu_ms();
-        uint8_t **plane=row->picture.img.plane;int *stride=row->picture.img.i_stride;
-        if (c->row_count==1&&c->enc_width!=c->width) {
-            if (ARGBScale(data,c->width*4,c->width,h,c->full,c->enc_width*4,c->enc_width,c->enc_height,kFilterBox)||
-                ARGBToI420(c->full,c->enc_width*4,plane[0],stride[0],plane[1],stride[1],plane[2],stride[2],c->enc_width,c->enc_height))return -1;
-        } else if (ARGBToI420(data,c->width*4,plane[0],stride[0],plane[1],stride[1],plane[2],stride[2],c->width,h))return -1;
+        if (row->hardware || row->hardware_v4l2) {
+            if (!v4l2_idle_drain && (av_frame_make_writable(row->staging)<0||
+                ARGBToNV12(data,c->width*4,row->staging->data[0],row->staging->linesize[0],row->staging->data[1],row->staging->linesize[1],c->width,h))) {
+                diagnostic_append(c,row->hardware_v4l2?"h264_v4l2m2m staging conversion failed; restarting masked software stream\n":"h264_vaapi staging conversion failed; restarting masked software stream\n");
+                for(int i=0;i<8;i++)row_close(&c->rows[i]);
+                c->fallback=3;
+                return cx_codec_encode(c,source,255,regions,count,results);
+            }
+        } else {
+            uint8_t **plane=row->picture.img.plane;int *stride=row->picture.img.i_stride;
+            if (c->row_count==1&&c->enc_width!=c->width) {
+                if (ARGBScale(data,c->width*4,c->width,h,c->full,c->enc_width*4,c->enc_width,c->enc_height,kFilterBox)||
+                    ARGBToI420(c->full,c->enc_width*4,plane[0],stride[0],plane[1],stride[1],plane[2],stride[2],c->enc_width,c->enc_height))return -1;
+            } else if (ARGBToI420(data,c->width*4,plane[0],stride[0],plane[1],stride[1],plane[2],stride[2],c->width,h))return -1;
+        }
         c->cpu[2]+=cpu_ms()-at;
         row->picture.i_pts=(int64_t)row->sequence;row->picture.i_type=row->sequence?X264_TYPE_AUTO:X264_TYPE_IDR;
         x264_nal_t *nals;int n=0,key=0; x264_picture_t out;
         at=cpu_ms();
-        AVPacket *hardware_packet=NULL;int length;
+        AVPacket *hardware_packet=NULL;int length=0;
+        int from_v4l2=0;
+        struct V4l2PendingFrame v4l2_meta={0};
         if(row->openh264) {length=cx_openh264_encode(row->openh264,row->picture.img.plane,row->picture.img.i_stride,row->width,row->height,row->sequence,&row->packet,&row->packet_capacity,&key);n=1;}
-        else if(row->hardware) {
+        else if(row->hardware_v4l2) {
+            size_t v4l2_len=0;
+            diagnosing=c;
+            int vstatus;
+            if (v4l2_idle_drain) {
+                vstatus=v4l2m2m_drain_frame(c,row,&key,&v4l2_len,&v4l2_meta);
+            } else {
+                if (row->previous) memcpy(row->previous,data,size);
+                vstatus=v4l2m2m_encode_frame(c,row,protected,c->unprotected&&!count,regions,count,&key,&v4l2_len,&v4l2_meta);
+            }
+            diagnosing=NULL;
+            c->cpu[3]+=cpu_ms()-at;
+            if(vstatus==0)continue; /* Normal V4L2 EAGAIN warmup or idle drain wait: keep hardware active. */
+            if(vstatus<0){
+                diagnostic_append(c,"h264_v4l2m2m encode failed; restarting masked software stream\n");
+                for(int i=0;i<8;i++)row_close(&c->rows[i]);
+                c->fallback=3;
+                return cx_codec_encode(c,source,255,regions,count,results);
+            }
+            from_v4l2=1;
+            length=(int)v4l2_len;
+            n=1;
+        }else if(row->hardware) {
             diagnosing=c;hardware_packet=hardware_encode(c,row,h);diagnosing=NULL;
             if(!hardware_packet)diagnostic_append(c,"h264_vaapi encode/transfer failed; restarting masked software stream\n");
             if(!hardware_packet){for(int i=0;i<8;i++)row_close(&c->rows[i]);c->fallback=3;return cx_codec_encode(c,source,255,regions,count,results);}
@@ -665,18 +1053,21 @@ int cx_codec_encode(struct Codec *c,const uint8_t *source,unsigned resets,const 
             if(length>0&&out.img.i_csp==X264_CSP_NV12&&out.img.i_plane==2){row->recon_y=out.img.plane[0];row->recon_uv=out.img.plane[1];row->recon_y_stride=out.img.i_stride[0];row->recon_uv_stride=out.img.i_stride[1];}
             else row->recon_y=row->recon_uv=NULL;
         }
-        c->cpu[3]+=cpu_ms()-at;
-        if (length<=0 || length>1024*1024 || (!hardware_packet&&n<1)){av_packet_free(&hardware_packet);return -1;}
-        if (row->packet_capacity<(size_t)length) {
+        if(!from_v4l2)c->cpu[3]+=cpu_ms()-at;
+        if (length<=0 || length>1024*1024 || (!hardware_packet&&!from_v4l2&&n<1)){free(v4l2_meta.regions);av_packet_free(&hardware_packet);return -1;}
+        if (!from_v4l2 && row->packet_capacity<(size_t)length) {
             uint8_t *buffer=realloc(row->packet,length);
             if (!buffer){av_packet_free(&hardware_packet);return -1;}
             row->packet=buffer;row->packet_capacity=length;
         }
         size_t packet_offset=0;
         if(hardware_packet){memcpy(row->packet,hardware_packet->data,length);packet_offset=length;key=(hardware_packet->flags&AV_PKT_FLAG_KEY)!=0;av_packet_free(&hardware_packet);}
-        else if(row->openh264)packet_offset=length;
+        else if(row->openh264||from_v4l2)packet_offset=(size_t)length;
         else for (int i=0;i<n;i++) { if(nals[i].i_payload<0 || packet_offset+nals[i].i_payload>(size_t)length)return -1;memcpy(row->packet+packet_offset,nals[i].p_payload,nals[i].i_payload);packet_offset+=nals[i].i_payload;if(nals[i].i_type==NAL_SLICE_IDR)key=1; }
-        if (packet_offset!=(size_t)length)return -1;
+        if (packet_offset!=(size_t)length){free(v4l2_meta.regions);return -1;}
+        const struct Rect *guard_regions=from_v4l2?v4l2_meta.regions:regions;
+        size_t guard_count=from_v4l2?v4l2_meta.region_count:count;
+        int guard_unprotected=from_v4l2?v4l2_meta.unprotected_claim:(c->unprotected&&!count);
         /* MP-08/MP-10 (owner 2026-10-09): a noise IDR can exceed the
          * 45 KB recovery contract (OpenH264: its IDR budget) even at QP 51.
          * Retry once at the presenter's existing reduced geometry, then keep that geometry
@@ -685,10 +1076,11 @@ int cx_codec_encode(struct Codec *c,const uint8_t *source,unsigned resets,const 
          * guard and aggregate budget. Unprotected keys without a bounded
          * admitted geometry take the exact fallback. */
         int key_bound=row->openh264&&cx_openh264_key_bytes(row->openh264)>45000?cx_openh264_key_bytes(row->openh264):45000;
-        if(c->row_count==1&&!count&&key&&length>key_bound) {
-            int retry=!count&&!c->key_reduced&&!(c->device&&!c->fallback)&&
+        if(c->row_count==1&&!guard_count&&key&&length>key_bound) {
+            int retry=!guard_count&&!c->key_reduced&&!codec_hardware_active(c)&&
                 c->enc_width==c->width&&
                 ((c->width==1920&&c->height==1080)||(c->width==2560&&c->height==1600));
+            free(v4l2_meta.regions);
             for(int i=0;i<8;i++)row_close(&c->rows[i]);
             if(retry){
                 double spent[6];memcpy(spent,c->cpu,sizeof(spent));c->key_reduced=1;
@@ -701,10 +1093,11 @@ int cx_codec_encode(struct Codec *c,const uint8_t *source,unsigned resets,const 
         /* MP-11: unprotected rows (no rgb) only certify exact repair, so a proven
          * unprotected capture skips the decode of delta packets and marks the
          * decoder stale; keys always decode and resynchronise it. */
-        int skip=c->unprotected&&!count&&!row->rgb&&!key&&row->decoder;
+        int skip=guard_unprotected&&!guard_count&&!row->rgb&&!key&&row->decoder;
         int safe=1;
         if(skip)row->stale=1;
-        else{safe=output_safe(row,row->packet,length,c->width,h,y,regions,count);if(row->decoder){c->guard_decodes++;row->stale=0;}}
+        else{safe=output_safe(row,row->packet,length,c->width,h,y,guard_regions,guard_count);if(row->decoder){c->guard_decodes++;row->stale=from_v4l2&&row->v4l2_pending_count>0?1:0;}}
+        free(v4l2_meta.regions);
         c->cpu[4]+=cpu_ms()-at;
         if (safe<=0) { for(int i=0;i<8;i++)row_close(&c->rows[i]);return safe==0?-2:-1; }
         uint64_t reference=row->sequence;row->sequence++;
@@ -731,7 +1124,7 @@ void cx_codec_repair_bounds(struct Codec *c,const uint8_t *source,const uint8_t 
         const struct Row *row=&c->rows[r];AVFrame *f=row->decoded;
         /* Planar decode (hardware/protected) or interleaved x264 NV12 recon. */
         const uint8_t *luma=NULL,*cb=NULL,*cr=NULL;int step=1;
-        if (!scaled&&row->recon_y&&row->recon_uv&&!row->hardware) {
+        if (!scaled&&row->recon_y&&row->recon_uv&&!row->hardware&&!row->hardware_v4l2) {
             luma=row->recon_y+(size_t)local*row->recon_y_stride;cb=row->recon_uv+(size_t)(local/2)*row->recon_uv_stride;cr=cb+1;step=2;
         } else if (!scaled&&!row->stale&&f&&f->data[0]&&f->format==AV_PIX_FMT_YUV420P&&(f->color_range==AVCOL_RANGE_MPEG||f->color_range==AVCOL_RANGE_UNSPECIFIED)) {
             luma=f->data[0]+(size_t)local*f->linesize[0];cb=f->data[1]+(size_t)(local/2)*f->linesize[1];cr=f->data[2]+(size_t)(local/2)*f->linesize[2];
@@ -747,4 +1140,56 @@ void cx_codec_repair_bounds(struct Codec *c,const uint8_t *source,const uint8_t 
         }
     }
     bounds[0]=left;bounds[1]=top;bounds[2]=right;bounds[3]=bottom;
+}
+/* Test-only hooks for deterministic multi-frame V4L2 M2M EAGAIN and separate
+ * SPS/PPS header assembly verification without requiring /dev/video* hardware. */
+int cx_codec_test_eagain_code(void) { return AVERROR(EAGAIN); }
+int cx_codec_test_eio_code(void) { return AVERROR(EIO); }
+int64_t cx_codec_test_frame_pts(const void *frame_ptr) { return ((const AVFrame *)frame_ptr)->pts; }
+int cx_codec_test_frame_is_key(const void *frame_ptr) { return ((const AVFrame *)frame_ptr)->pict_type==AV_PICTURE_TYPE_I?1:0; }
+int cx_codec_test_fill_packet(void *pkt_ptr,const uint8_t *data,size_t len,int64_t pts,int key_flag) {
+    AVPacket *pkt=(AVPacket *)pkt_ptr;
+    if (!pkt || !data || len==0 || len>1024*1024 || av_new_packet(pkt,(int)len)<0) return -1;
+    memcpy(pkt->data,data,len);
+    pkt->pts=pts;
+    pkt->dts=pts;
+    pkt->flags=key_flag?AV_PKT_FLAG_KEY:0;
+    return 0;
+}
+int cx_codec_test_attach_v4l2(
+    struct Codec *c,
+    int (*send_fn)(void *,const void *),
+    int (*recv_fn)(void *,void *),
+    void *ctx,
+    int protected_row
+) {
+    if (!c || c->row_count!=1 || !send_fn || !recv_fn) return -1;
+    for (int i=0;i<8;i++) row_close(&c->rows[i]);
+    av_buffer_unref(&c->device);
+    c->hardware_requested=1;
+    c->v4l2m2m_ready=1;
+    c->fallback=0;
+    c->diagnostic[0]='\0';
+    struct Row *row=&c->rows[0];
+    row->staging=av_frame_alloc();
+    if (!row->staging) return -1;
+    row->staging->format=AV_PIX_FMT_NV12;
+    row->staging->width=c->width;
+    row->staging->height=c->height;
+    if (av_frame_get_buffer(row->staging,32)<0) { row_close(row); return -1; }
+    row->decoder=avcodec_alloc_context3(avcodec_find_decoder(AV_CODEC_ID_H264));
+    row->decoded=av_frame_alloc();
+    row->rgb=protected_row?malloc((size_t)c->width*c->height*4):NULL;
+    row->previous=malloc((size_t)c->width*c->height*4);
+    if (!row->decoder || !row->decoded || !row->previous || (protected_row && !row->rgb)) { row_close(row); return -1; }
+    row->decoder->thread_count=1;
+    if (avcodec_open2(row->decoder,NULL,NULL)<0) { row_close(row); return -1; }
+    row->width=c->width;
+    row->height=c->height;
+    row->protected=protected_row!=0;
+    row->hardware_v4l2=1;
+    row->v4l2_ops.send_frame=(int (*)(void *,const AVFrame *))send_fn;
+    row->v4l2_ops.receive_packet=(int (*)(void *,AVPacket *))recv_fn;
+    row->v4l2_ops.ctx=ctx;
+    return 0;
 }
