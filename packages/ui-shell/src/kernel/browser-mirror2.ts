@@ -776,7 +776,7 @@ export class BrowserMirror2Renderer {
     const direct = check(el)
     if (direct) return direct
     if (!fromLabel) return null
-    for (let cur: Element | null = el, depth = 0; cur && depth < 128; cur = cur.parentElement, depth++) {
+    for (let cur: Element | null = el, depth = 0; cur && depth < 128; cur = this.composedParent(cur), depth++) {
       const tag = cur.localName
       if (tag === 'label') return check((cur as HTMLLabelElement).control)
       if ((tag === 'a' && cur.hasAttribute?.('href')) || tag === 'button' || tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'summary') return null
@@ -820,10 +820,19 @@ export class BrowserMirror2Renderer {
     } finally { this.applying = prev }
     return touched.map(item => item.id)
   }
+  private composedParent(el: Element): Element | null {
+    return el.assignedSlot ?? el.parentElement ?? ((el.getRootNode?.() as ShadowRoot | undefined)?.host ?? null)
+  }
+  private hasComposedLinkAncestor(el: Element): boolean {
+    for (let cur: Element | null = el, depth = 0; cur && depth < 128; cur = this.composedParent(cur), depth++) {
+      if (cur.localName === 'a' && cur.hasAttribute?.('href')) return true
+    }
+    return false
+  }
   private focusLabeledControl(el: Element): void {
     if (!this.acceptsInput) return
     let label: HTMLLabelElement | null = null
-    for (let cur: Element | null = el, depth = 0; cur && depth < 128; cur = cur.parentElement, depth++) {
+    for (let cur: Element | null = el, depth = 0; cur && depth < 128; cur = this.composedParent(cur), depth++) {
       const tag = cur.localName
       if (tag === 'label') { label = cur as HTMLLabelElement; break }
       if (tag === 'a' && cur.hasAttribute?.('href')) return
@@ -831,7 +840,7 @@ export class BrowserMirror2Renderer {
       const ce = cur.getAttribute?.('contenteditable')?.trim().toLowerCase()
       if ((cur as HTMLElement).isContentEditable || ce === '' || ce === 'true' || ce === 'plaintext-only') return
     }
-    if (!label || label.closest('a[href]')) return
+    if (!label || this.hasComposedLinkAncestor(label)) return
     const control = label.control as (HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement) | null | undefined
     if (!control || !control.isConnected || control.disabled) return
     const id = this.ids.get(control)
@@ -891,13 +900,23 @@ export class BrowserMirror2Renderer {
     this.queueWake?.(); void this.pump()
   }
   private editingHostOf(node: Node | null | undefined): HTMLElement | null {
-    let cur: Element | null = node?.nodeType === 1 ? node as Element : node?.parentElement ?? null
+    const editableAttr = (el: Element): boolean => {
+      const ce = el.getAttribute?.('contenteditable')
+      if (ce == null) return false
+      const v = ce.trim().toLowerCase()
+      return v === '' || v === 'true' || v === 'plaintext-only'
+    }
+    const editableSlot = (slot: HTMLSlotElement | null | undefined): Element | null =>
+      slot && ((slot as HTMLElement).isContentEditable || editableAttr(slot)) ? slot : null
+    let cur: Element | null = node?.nodeType === 1
+      ? node as Element
+      : editableSlot((node as Text | null)?.assignedSlot) ?? node?.parentElement ?? null
     let host: HTMLElement | null = null
     for (let depth = 0; cur && depth < 128; depth++) {
       const ce = cur.getAttribute?.('contenteditable')?.trim().toLowerCase()
       if ((cur as HTMLElement).isContentEditable || ce === '' || ce === 'true' || ce === 'plaintext-only') host = cur as HTMLElement
       else if (ce === 'false' || host) break
-      cur = cur.parentElement
+      cur = editableSlot(cur.assignedSlot) ?? cur.parentElement
     }
     return host
   }
