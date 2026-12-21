@@ -7,11 +7,14 @@ import { useStore } from "../use-store.js"
 import { readProcesses, supportsHealthProcesses } from "../health/process-feed.js"
 import { readDiskUsage, type RoomDiskUsage } from "./disk-usage.js"
 import { pollWhileVisible } from "../visible-poll.js"
+import { useScreenBlanked } from "../screen-lock-context.js"
 import { roomKey, type RoomSamples, type RoomExecs } from "./process-tree.js"
 
 const execListMs = 5_000
 
 export function useProcessSamples(navigator: Navigator, outline: readonly OutlineKernel[], active = true) {
+  const screenBlanked = useScreenBlanked()
+  const live = active && !screenBlanked
   const kernels = useStore(navigator.kernels)
   const [execs, setExecs] = useState<RoomExecs>({})
   const [samples, setSamples] = useState<RoomSamples>({}), [, tick] = useState(0)
@@ -50,7 +53,7 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
   }, [navigator, signature])
   const wasInactive = useRef(false)
   useEffect(() => {
-    if (!active) return
+    if (!live) return
     let closed = false
     // The kernel announces no change of its commands, so the list is read while the window and tab are shown and never while hidden.
     const refresh = async () => {
@@ -67,7 +70,7 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
     }
     const stop = pollWhileVisible(refresh, {intervalMs: execListMs})
     return () => { closed = true; stop() }
-  }, [navigator, commandSignature, active])
+  }, [navigator, commandSignature, live])
   // A terminal is named as the Terminal view names it; the kernel's list answers once per set of unnamed terminals.
   useEffect(() => {
     for (const [kernel, room] of roomIds) {
@@ -80,7 +83,7 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
     }
   }, [navigator, signature, samples, titles])
   useEffect(() => {
-    if (!active) {
+    if (!live) {
       wasInactive.current = true
       return
     }
@@ -112,7 +115,7 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
       stop()
     }
-  }, [active])
+  }, [live])
   useEffect(() => () => { for (const close of feeds.current.values()) close(); feeds.current.clear() }, [navigator])
   return { kernels, samples, disk, execs, titles, times: new Map([...clocks.current].map(([id, clock]) => [id, clock.now()])) }
 }

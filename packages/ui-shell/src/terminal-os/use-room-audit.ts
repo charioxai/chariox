@@ -10,10 +10,10 @@ import { type KernelId, type Navigator, type RoomAgent, type RoomBanner, type Ro
 import { openRoomAudit, type RoomAuditChannel } from "./room-audit-channel.js"
 import { auditBanners } from "./programs/extension-audit.js"
 import type { RoomAuditReading } from "./room-audit-reader.js"
+import { useHalfMinuteNow } from "./minute-tick.js"
 
 const withinMs = 10 * 60_000
 const shown = 5
-const agingMs = 30_000
 const emptyBanners: Readonly<Record<string, readonly RoomBanner[]>> = {}
 
 /** What in a turn can have called a tool: every blob that is not the agent's own text. */
@@ -21,7 +21,9 @@ export const toolsOf = (transcript: RoomTranscript | undefined): number => (tran
 
 export function useRoomAudit(navigator: Navigator, kernelId: KernelId, roomId: string, agents: readonly RoomAgent[], transcripts: Readonly<Record<string, RoomTranscript>>, live: boolean): { readonly banners: Readonly<Record<string, readonly RoomBanner[]>>; readonly refresh: () => void } {
   const [reading, setReading] = useState<RoomAuditReading>({ entries: {}, problems: {} })
-  const [now, setNow] = useState(() => Date.now())
+  const [readAt, setReadAt] = useState(() => Date.now())
+  const tickNow = useHalfMinuteNow(live && Object.keys(reading.entries).length > 0)
+  const now = Math.max(readAt, tickNow)
   const channel = useRef<RoomAuditChannel | null>(null)
   const watched = agents.map(agent => ({ id: agent.id, ...(agent.ref ? { ref: agent.ref } : {}), status: agent.status, tools: toolsOf(transcripts[agent.id]) }))
   const signature = watched.map(agent => `${agent.id}:${agent.ref ?? ""}:${agent.status}:${agent.tools}`).join(",")
@@ -32,7 +34,7 @@ export function useRoomAudit(navigator: Navigator, kernelId: KernelId, roomId: s
     const show = () => {
       const latest = opened.view.get()
       setReading(latest)
-      setNow(Date.now())
+      setReadAt(Date.now())
     }
     const stop = opened.view.subscribe(show)
     show()
@@ -51,11 +53,5 @@ export function useRoomAudit(navigator: Navigator, kernelId: KernelId, roomId: s
     }
     return active ? result : emptyBanners
   }, [reading, now])
-  const hasActiveAudit = banners !== emptyBanners
-  useEffect(() => {
-    if (!hasActiveAudit) return
-    const timer = setInterval(() => setNow(Date.now()), agingMs)
-    return () => clearInterval(timer)
-  }, [hasActiveAudit])
   return { banners, refresh: () => { channel.current?.refresh() } }
 }

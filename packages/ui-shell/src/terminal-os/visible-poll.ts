@@ -7,9 +7,26 @@ export interface PageVisibility {
   onChange(listener: () => void): () => void
 }
 
+let pageScreenBlanked = false
+const screenBlankListeners = new Set<() => void>()
+
+/** Record whether the kiosk display is physically blanked (`DPMS=Off`) so all `pollWhileVisible` loops pause even while `document.visibilityState` stays `"visible"`. */
+export function setPageScreenBlanked(blanked: boolean): void {
+  if (pageScreenBlanked === blanked) return
+  pageScreenBlanked = blanked
+  for (const listener of screenBlankListeners) listener()
+}
+
 export const documentVisibility = (doc: Document = document): PageVisibility => ({
-  visible: () => doc.visibilityState !== "hidden",
-  onChange: listener => { doc.addEventListener("visibilitychange", listener); return () => doc.removeEventListener("visibilitychange", listener) },
+  visible: () => doc.visibilityState !== "hidden" && !pageScreenBlanked,
+  onChange: listener => {
+    doc.addEventListener("visibilitychange", listener)
+    screenBlankListeners.add(listener)
+    return () => {
+      doc.removeEventListener("visibilitychange", listener)
+      screenBlankListeners.delete(listener)
+    }
+  },
 })
 
 export interface VisiblePollOptions {

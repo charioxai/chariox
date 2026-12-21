@@ -18,6 +18,7 @@ import { CallTranscript } from "./programs/phone/call-transcript.js"
 import { usePaneNow } from "./pane-tick.js"
 import { useMinuteNow, useHalfMinuteNow, useQuarterMinuteNow } from "./minute-tick.js"
 import { ScreenBlankedContext } from "./screen-lock-context.js"
+import { pollWhileVisible, setPageScreenBlanked } from "./visible-poll.js"
 import { freeformMarkdownStyles } from "../styles/freeform/markdown.js"
 import { freeformStylesPart002 } from "../styles/freeform/part-002.js"
 import { phonePromptStyles } from "./phone-prompt-styles.js"
@@ -1011,5 +1012,27 @@ test("1365 Wave 21 / Row 1484: usePaneNow and minute/half-minute/quarter-minute 
     host.remove()
     globalThis.setInterval = prevSetInterval
     globalThis.clearInterval = prevClearInterval
+  }
+})
+
+test("1365 Wave 22 / Row 1484: pollWhileVisible pauses while setPageScreenBlanked(true) even when document is visible, and resumes on wake", async () => {
+  let reads = 0
+  setPageScreenBlanked(false)
+  const stop = pollWhileVisible(async () => { reads += 1 }, { intervalMs: 25 })
+  try {
+    await new Promise(resolve => setTimeout(resolve, 65))
+    assert.ok(reads >= 2, `expected active pollWhileVisible to run, got ${reads} reads`)
+
+    setPageScreenBlanked(true)
+    const countAtBlank = reads
+    await new Promise(resolve => setTimeout(resolve, 90))
+    assert.equal(reads, countAtBlank, "blanked screen pauses all documentVisibility pollWhileVisible loops")
+
+    setPageScreenBlanked(false)
+    await new Promise(resolve => setTimeout(resolve, 65))
+    assert.ok(reads > countAtBlank, "waking screen resumes pollWhileVisible immediately")
+  } finally {
+    stop()
+    setPageScreenBlanked(false)
   }
 })

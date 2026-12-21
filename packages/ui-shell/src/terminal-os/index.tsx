@@ -139,6 +139,7 @@ import { useActiveAgentCalls } from "./data/use-active-agent-calls.js"
 import { useInboxAnswer } from "./data/use-inbox-answer.js"
 import { PersonNoticesContext, usePersonNotices } from "./data/person-notices.js"
 import { ScreenBlankedContext, ScreenLockedContext } from "./screen-lock-context.js"
+import { setPageScreenBlanked } from "./visible-poll.js"
 import { awaitsWorkflowRoom, openWorkflowWindow, placeNewWorkflow, selectedWorkflowRoom } from "./workflows/workflow-window-state.js"
 import { newWorkflow, workflowRoomReady, type WorkflowRoom } from "./workflows/new-workflow.js"
 import { useStartupTarget } from "./use-startup-target.js"
@@ -644,6 +645,10 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   useDeviceAutoLock(navigator, outline)
   const screenLocked = Boolean(enforcedLock && !popouts.child)
   const screenBlanked = useEnforcedScreenBlanked(outline) && !popouts.child
+  useEffect(() => {
+    setPageScreenBlanked(screenBlanked)
+    return () => setPageScreenBlanked(false)
+  }, [screenBlanked])
   const desktopCalendar = !compact && !enforcedLock && !popouts.child && session.status === "ready"
     ? calendarFor(selectedMachine.kernel?.id ?? null) : undefined
   const [lockEmergencyCall, setLockEmergencyCall] = useState<{ readonly callId: string | null; readonly placing: boolean }>({ callId: null, placing: false })
