@@ -86,8 +86,10 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   // A crop served from the last read is retired when the renderer's delayed read disagrees.
   // A renderer that is late is not a renderer that disagrees: a read that timed out keeps the crop and is read again,
   // a few times quickly and then slowly (each read makes a loading page lay out), while the display lives; any other failure retires it.
-  let differs=false,closed=false;const watched=new WeakSet(),verify=(used,fresh,retries=3)=>{if(watched.has(fresh))return used;watched.add(fresh);fresh.then(viewport=>{if(JSON.stringify(viewport)!==JSON.stringify(used))differs=true;},error=>{
-   if(differs)return;if(error?.code==='browser_cdp_timeout'){{const wait=host.layoutRetryMs??1000;setTimeout(()=>{if(!closed&&alive())verify(used,read(),retries-1)},retries>0?wait:wait*5);}}else differs=true;});return used;};
+  let differs=false,closed=false;const verifyTimers=new Set();
+  const closeVerify=()=>{closed=true;for(const t of verifyTimers)clearTimeout(t);verifyTimers.clear();};
+  const watched=new WeakSet(),verify=(used,fresh,retries=3)=>{if(watched.has(fresh))return used;watched.add(fresh);fresh.then(viewport=>{if(JSON.stringify(viewport)!==JSON.stringify(used))differs=true;},error=>{
+   if(closed||differs)return;if(error?.code==='browser_cdp_timeout'){const wait=host.layoutRetryMs??1000;const t=setTimeout(()=>{verifyTimers.delete(t);if(!closed&&alive())verify(used,read(),retries-1);},retries>0?wait:wait*5);verifyTimers.add(t);}else differs=true;});return used;};
   const read=()=>connection.send('Page.getLayoutMetrics',{},sessionId).then(m=>{const viewport={clientWidth:m.cssLayoutViewport?.clientWidth,clientHeight:m.cssLayoutViewport?.clientHeight,zoom:m.cssVisualViewport?.zoom??1,scale:m.cssVisualViewport?.scale};reads.set(tab.target_id,{key,viewport,pending:null});return viewport;});
   const measure=async()=>{
    const last=reads.get(tab.target_id),cached=last?.key===key?last:null;
@@ -108,20 +110,20 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   const alive=()=>aliveNow()||name();
   assertNotCancelled(signal);
   // Row 533: whole-page subscribe runs concurrently with resize/rebind; refuse a retired binding before geometry validation.
-  if(!alive()){closed=true;refuse();}
+  if(!alive()){closeVerify();refuse();}
   let viewport;
   try{viewport=await measure();}
-  catch(error){closed=true;if(error?.code!=='browser_action_cancelled'&&!alive())refuse();throw error;}
-  if(signal?.aborted){closed=true;assertNotCancelled(signal);}
-  if(!alive()){closed=true;refuse();}
+  catch(error){closeVerify();if(error?.code!=='browser_action_cancelled'&&!alive())refuse();throw error;}
+  if(signal?.aborted){closeVerify();assertNotCancelled(signal);}
+  if(!alive()){closeVerify();refuse();}
   let geometry;
-  try{geometry=visiblePageGeometry(window,viewport);}catch(error){closed=true;throw error;}
+  try{geometry=visiblePageGeometry(window,viewport);}catch(error){closeVerify();throw error;}
   host.timing.event?.('native_visible_page_geometry',{client_width:viewport.clientWidth,client_height:viewport.clientHeight,crop_width:geometry.width,crop_height:geometry.height,scale:window.scale});
   const current=async()=>alive()&&typeof window.isPageCurrent==='function'&&await window.isPageCurrent(tab.target_id)&&(viewportGuard?viewportGuard():JSON.stringify(await measure())===JSON.stringify(viewport))&&alive();
   let ok;
   try{ok=await current();}
-  catch(error){closed=true;if(error?.code!=='browser_action_cancelled'&&!alive())refuse();throw error;}
-  if(!ok){closed=true;refuse();}
+  catch(error){closeVerify();if(error?.code!=='browser_action_cancelled'&&!alive())refuse();throw error;}
+  if(!ok){closeVerify();refuse();}
   // Publication reuses the layout read while a page-side observer proves it current. A native-state guard already answers
   // without a read; the observer installs in the background so a busy renderer delays nothing.
   let observer=null,observerClosed=false,observerEpoch=0;
@@ -147,7 +149,7 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   const attestation={proven:()=>proofs.get(connection)?.get(tab.target_id)===proofKey,
    prove:()=>{const proven=proofs.get(connection)??new Map();proven.set(tab.target_id,proofKey);proofs.set(connection,proven);}};
   const lease={binding_id:`host-page-region-${randomUUID()}`,document_id:document,sequence:window.window_generation,
-   isAlive:alive,isCurrent:current,close:async()=>{closed=true;closeObserver();await releaseWatch();}};
+   isAlive:alive,isCurrent:current,close:async()=>{closeVerify();closeObserver();await releaseWatch();}};
   installObserver();
   const args={window,viewport,attestation,followsDocument:follows,validateCurrent:current,publishCurrent:publishable,cachedCurrent:typeof window.isPageCurrentCached==='function'?()=>alive()&&window.isPageCurrentCached(tab.target_id):undefined,occluded:async()=>{
     if(typeof host.chromeWindows.inWindowOverNow!=='function')throw Error('MP-11: visible page occlusion unavailable');
@@ -173,7 +175,7 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
    stream.regionSource.onDocument(next=>{document=next;lease.document_id=next;installObserver();stream.park(false);});
    stream.tabDisplay=true;
    return {...result,tab_display:true,...rebindable};
-  }catch(error){closed=true;closeObserver();throw error;}
+  }catch(error){closeVerify();closeObserver();throw error;}
   }catch(error){if(!leaseOwned)await releaseWatch();throw error;}
   }
 }
