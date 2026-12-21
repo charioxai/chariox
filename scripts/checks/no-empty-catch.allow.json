@@ -1,5 +1,4 @@
 [
- {"path":"apps/cli/src/client-inventory-cache.ts","count":1,"why":"swallowed an error before this check existed; handle or log it when touching the file"},
  {"path":"apps/cli/src/client-view-cache.ts","count":1,"why":"swallowed an error before this check existed; handle or log it when touching the file"},
  {"path":"apps/cli/src/deployed-workflow-credential-enrollment.ts","count":1,"why":"swallowed an error before this check existed; handle or log it when touching the file"},
  {"path":"apps/cli/src/logging.ts","count":5,"why":"swallowed an error before this check existed; handle or log it when touching the file"},

@@ -45,18 +45,24 @@ export async function runAppDeveloperCommand(
   if (Buffer.byteLength(response.stdout) > maxOutputBytes) throw new Error("App package tool exceeded its output limit")
   let value: unknown
   try { value = JSON.parse(response.stdout) } catch { throw new Error("App package tool returned an invalid response") }
-  if (!value || typeof value !== "object" || !("ok" in value) || typeof value.ok !== "boolean") {
+  if (
+    !value || typeof value !== "object" || Array.isArray(value)
+    || !Object.hasOwn(value, "ok") || typeof (value as { ok?: unknown }).ok !== "boolean"
+  ) {
     throw new Error("App package tool returned an invalid response")
   }
-  if (response.status !== 0 || !value.ok) {
-    const error = "error" in value && value.error && typeof value.error === "object" ? value.error : undefined
-    if (error && "code" in error && typeof error.code === "string" && "message" in error && typeof error.message === "string") {
+  const record = value as Record<string, unknown>
+  if (response.status !== 0 || !record.ok) {
+    const error = Object.hasOwn(record, "error") && record.error && typeof record.error === "object" && !Array.isArray(record.error)
+      ? (record.error as Record<string, unknown>)
+      : undefined
+    if (error && Object.hasOwn(error, "code") && typeof error.code === "string" && Object.hasOwn(error, "message") && typeof error.message === "string") {
       throw new Error(`${error.code}: ${error.message}`)
     }
     throw new Error("App package command failed")
   }
-  if (!("result" in value)) throw new Error("App package tool returned an invalid response")
-  deps.write(`${JSON.stringify(value.result, null, 2)}\n`)
+  if (!Object.hasOwn(record, "result")) throw new Error("App package tool returned an invalid response")
+  deps.write(`${JSON.stringify(record.result, null, 2)}\n`)
   return true
 }
 
@@ -75,12 +81,26 @@ export async function packAppPackage(
     [options.key ? "pack" : "dev-pack", "--bundle", options.bundle, "--manifest", options.manifest, ...(options.key ? ["--key", options.key] : []), "--output", options.output],
     { ...deps, write: (text) => { printed += text } },
   )
-  const result = JSON.parse(printed) as { manifest?: { appId?: unknown, version?: unknown }, packageDigest?: unknown }
-  const { appId, version } = result.manifest ?? {}
-  if (typeof appId !== "string" || typeof version !== "string" || typeof result.packageDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(result.packageDigest)) {
+  let raw: unknown
+  try { raw = JSON.parse(printed) } catch { throw new Error("App package tool returned an invalid pack result") }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("App package tool returned an invalid pack result")
   }
-  return { appId, version, packageDigest: result.packageDigest }
+  const result = raw as Record<string, unknown>
+  const manifest = Object.hasOwn(result, "manifest") && result.manifest && typeof result.manifest === "object" && !Array.isArray(result.manifest)
+    ? (result.manifest as Record<string, unknown>)
+    : undefined
+  const appId = manifest && Object.hasOwn(manifest, "appId") ? manifest.appId : undefined
+  const version = manifest && Object.hasOwn(manifest, "version") ? manifest.version : undefined
+  const packageDigest = Object.hasOwn(result, "packageDigest") ? result.packageDigest : undefined
+  if (
+    typeof appId !== "string" || !appId.trim()
+    || typeof version !== "string" || !version.trim()
+    || typeof packageDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(packageDigest)
+  ) {
+    throw new Error("App package tool returned an invalid pack result")
+  }
+  return { appId, version, packageDigest }
 }
 
 async function executable(path: string): Promise<string | undefined> {
@@ -99,7 +119,7 @@ export async function locateAppPackageBinary(
 ): Promise<string> {
   const explicit = env.CHARIOX_APP_PACKAGE_BIN?.trim()
   if (explicit) {
-    if (!isAbsolute(explicit)) throw new Error("CHARIOX_APP_PACKAGE_BIN must be an absolute executable path")
+    if (!isAbsolute(explicit) || explicit.includes("\0")) throw new Error("CHARIOX_APP_PACKAGE_BIN must be an absolute executable path")
     const selected = await executable(explicit)
     if (!selected) throw new Error("CHARIOX_APP_PACKAGE_BIN is not an executable file")
     return selected

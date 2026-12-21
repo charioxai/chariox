@@ -82,6 +82,14 @@ async function copyTextNatively(text: string) {
 
 function runClipboardCommand(command: string, args: string[], text: string) {
   return new Promise<void>((resolve, reject) => {
+    let settled = false
+    const finish = (error?: Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (error) reject(error)
+      else resolve()
+    }
     const child = spawn(command, args, {
       stdio: ["pipe", "ignore", "ignore"],
     })
@@ -89,19 +97,18 @@ function runClipboardCommand(command: string, args: string[], text: string) {
     const timer = setTimeout(() => {
       // This exact child belongs to this invocation; never signal a system PID.
       if (Number.isInteger(child.pid) && child.pid! > 1) child.kill("SIGKILL")
-      reject(new Error("clipboard helper timed out"))
+      finish(new Error("clipboard helper timed out"))
     }, 2_000)
-    child.once("error", (error) => { clearTimeout(timer); reject(error) })
+    child.once("error", (error) => finish(error))
     child.once("close", (code) => {
-      clearTimeout(timer)
       if (code === 0) {
-        resolve()
+        finish()
         return
       }
-      reject(new Error(`${command} exited with code ${code ?? "unknown"}`))
+      finish(new Error(`${command} exited with code ${code ?? "unknown"}`))
     })
 
-    child.stdin?.once("error", reject)
+    child.stdin?.once("error", (error) => finish(error))
     child.stdin?.end(text)
   })
 }

@@ -77,6 +77,8 @@ type StartCliAutomationServerOptions = {
   onListening?: (socketPath: string) => void
 }
 
+const MAX_AUTOMATION_LINE_BYTES = 4 * 1024 * 1024
+
 export function automationSnapshotMatches(
   snapshot: CliAutomationSnapshot,
   request: CliAutomationRequest,
@@ -99,8 +101,10 @@ export function automationSnapshotMatches(
   if (typeof request.workflowAlias === "string" && !(snapshot.workflows ?? []).some((workflow) => workflow.alias === request.workflowAlias)) {
     return false
   }
-  if (typeof request.shellEntryCount === "number" && (snapshot.shell?.entries?.length ?? 0) < request.shellEntryCount) {
-    return false
+  if (typeof request.shellEntryCount === "number") {
+    if (!Number.isFinite(request.shellEntryCount) || (snapshot.shell?.entries?.length ?? 0) < request.shellEntryCount) {
+      return false
+    }
   }
   return true
 }
@@ -118,9 +122,22 @@ export async function startCliAutomationServer({
   })
   const server = createServer((socket) => {
     socket.setEncoding("utf8")
+    socket.on("error", () => {
+      socket.destroy()
+    })
     let buffer = ""
     socket.on("data", (chunk) => {
       buffer += chunk
+      if (Buffer.byteLength(buffer, "utf8") > MAX_AUTOMATION_LINE_BYTES) {
+        sendAutomationResponse(socket, {
+          id: null,
+          ok: false,
+          error: "automation request exceeds size limit",
+        })
+        socket.end()
+        buffer = ""
+        return
+      }
       while (buffer.includes("\n")) {
         const newlineIndex = buffer.indexOf("\n")
         const line = buffer.slice(0, newlineIndex).trim()
@@ -154,9 +171,9 @@ function dispatchAutomationLine(
   handleRequest: (request: CliAutomationRequest) => Promise<unknown> | unknown,
   formatError: (error: unknown) => string,
 ): void {
-  let request: CliAutomationRequest
+  let parsed: unknown
   try {
-    request = JSON.parse(line) as CliAutomationRequest
+    parsed = JSON.parse(line)
   } catch (error) {
     sendAutomationResponse(socket, {
       id: null,
@@ -165,12 +182,23 @@ function dispatchAutomationLine(
     })
     return
   }
-  const id = typeof request.id === "string" || typeof request.id === "number" ? request.id : null
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    sendAutomationResponse(socket, {
+      id: null,
+      ok: false,
+      error: "invalid JSON automation request: expected a JSON object",
+    })
+    return
+  }
+  const request = parsed as CliAutomationRequest
+  const rawId = Object.hasOwn(request, "id") ? request.id : undefined
+  const id = typeof rawId === "string" || (typeof rawId === "number" && Number.isFinite(rawId)) ? rawId : null
   void Promise.resolve(handleRequest(request))
     .then((data) => sendAutomationResponse(socket, { id, ok: true, data }))
     .catch((error) => sendAutomationResponse(socket, { id, ok: false, error: formatError(error) }))
 }
 
 function sendAutomationResponse(socket: NetSocket, response: CliAutomationResponse): void {
+  if (socket.destroyed || !socket.writable) return
   socket.write(`${JSON.stringify(response)}\n`)
 }
