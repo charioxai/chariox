@@ -4359,3 +4359,35 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: SVG <image> inside <defs>/<pattern>/<symbol>/<mask> streams bytes when its <svg> is near or a 0x0 shared def bank (and defers when its <svg> is far off-screen)', () => mirrored(
+  '<svg width="0" height="0" style="position:absolute"><defs><symbol id="sharedSym" viewBox="0 0 40 40"><image id="symImg" href="/sym.svg" width="40" height="40"/></symbol></defs></svg>' +
+  '<svg id="visSvg" width="80" height="80"><defs><pattern id="pat" width="1" height="1" patternContentUnits="objectBoundingBox"><image id="patImg" href="/pat.svg" width="1" height="1"/></pattern></defs><circle cx="40" cy="40" r="35" fill="url(#pat)"/></svg>' +
+  '<svg width="40" height="40"><use href="#sharedSym" width="40" height="40"/></svg>' +
+  '<div style="height:5000px"></div>' +
+  '<img src="/sym.svg" width="40" height="40">' +
+  '<svg id="farSvg" width="80" height="80"><defs><mask id="farMask"><image id="farImg" href="/far.svg" width="80" height="80"/></mask></defs><rect width="80" height="80" fill="red" mask="url(#farMask)"/></svg>',
+  async ({ next, evaluate }) => {
+    const delivered = new Set();
+    const collect = pkt => {
+      for (const r of pkt.resources ?? []) {
+        const fill = /fill="#(\w+)"/.exec(Buffer.from(r.data_base64 ?? '', 'base64').toString())?.[1];
+        if (fill) delivered.add(fill);
+      }
+    };
+    collect(await next());
+    for (let i = 0; i < 8 && !(delivered.has('00aa00') && delivered.has('0000ff')); i++) collect(await next(300));
+    assert.ok(delivered.has('00aa00'), `visible <svg><defs><pattern><image> must stream bytes (got ${[...delivered]})`);
+    assert.ok(delivered.has('0000ff'), `0x0 shared <svg><defs><symbol><image> must stream bytes (got ${[...delivered]})`);
+    assert.ok(!delivered.has('ff0000'), `far off-screen <svg><defs><mask><image> must stay deferred before scrolling (got ${[...delivered]})`);
+
+    await evaluate('window.scrollTo(0, 5000); true');
+    for (let i = 0; i < 8 && !delivered.has('ff0000'); i++) collect(await next(300));
+    assert.ok(delivered.has('ff0000'), `scrolling to off-screen <svg><defs><mask><image> must stream its bytes (got ${[...delivered]})`);
+  },
+  {
+    '/pat.svg': SVG('00aa00'),
+    '/sym.svg': SVG('0000ff'),
+    '/far.svg': SVG('ff0000'),
+  },
+));

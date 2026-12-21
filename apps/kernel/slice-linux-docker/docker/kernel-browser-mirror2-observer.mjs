@@ -2735,15 +2735,32 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const loadedCount = () => { let complete = 0; for (const img of resourceImages()) if (img.complete) complete++; return timed.size + resourceEntries().length + complete; };
     // MP-10 wheel bytes: images (by element) near the viewport, with their CSS
     // size; element images elsewhere wait until the view comes near them.
+    // SVG <image>/<use> inside non-rendered definition containers (<defs>, <pattern>,
+    // <symbol>, <mask>, <marker>, <clipPath>) always have a 0x0 own rect; measure
+    // their enclosing <svg> instead (or allow shared 0x0 def banks to stream once loaded).
+    const SVG_DEFS = new Set(['defs', 'pattern', 'symbol', 'mask', 'marker', 'clipPath']);
+    const svgDefRect = node => {
+      if (node.namespaceURI !== SVG) return undefined;
+      let insideDef = false;
+      for (let p = node.parentElement; p && p.namespaceURI === SVG; p = p.parentElement) if (SVG_DEFS.has(p.localName)) { insideDef = true; break; }
+      if (!insideDef) return undefined;
+      for (let svg = node.ownerSVGElement; svg; svg = svg.ownerSVGElement) {
+        const sr = svg.getBoundingClientRect();
+        if (sr.width > 0 && sr.height > 0) return sr;
+      }
+      return null;
+    };
     const nearImages = margin => {
-      const near = [], all = [];
+      const near = [], all = [], sharedDefKeys = new Set();
       for (const [id, key] of resOf) {
         const node = nodes.get(id); if (!node?.isConnected) continue;
+        const defRect = svgDefRect(node);
+        if (defRect === null) { sharedDefKeys.add(key); continue; }
         if (!cssKeys.has(key)) all.push(key);
-        const r = node.getBoundingClientRect(), view = node.ownerDocument.defaultView ?? window;
+        const r = defRect ?? node.getBoundingClientRect(), view = node.ownerDocument.defaultView ?? window;
         if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin) near.push([key, Math.ceil(r.width), Math.ceil(r.height)]);
       }
-      return { near, all };
+      return { near, all: sharedDefKeys.size ? all.filter(key => !sharedDefKeys.has(key)) : all };
     };
     // Protocol 501: an external sprite file as the viewer may use it: its SVG shapes, paint servers and styles
     // rebuilt element by element (no scripts, foreign content, images, links or animation; url() only to
