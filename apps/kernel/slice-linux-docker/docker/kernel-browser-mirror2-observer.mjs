@@ -1814,20 +1814,27 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         return true;
       };
       const clipAncestors = (target, rect) => {
-        if (closedRoots.has(target)) return rect;
+        if (closedRoots.has(target) || topLayer(target)) return rect;
         const doc = target.ownerDocument, view = doc?.defaultView;
         let curPos = view?.getComputedStyle(target).position ?? 'static';
         const step = el => el.assignedSlot ?? el.parentElement ?? (el.getRootNode?.()?.nodeType === 11 ? el.getRootNode().host : null);
         for (let at = step(target), depth = 0; at && depth < DEPTH; depth++, at = step(at)) {
           if (at.nodeType !== 1 || at === doc.documentElement || at === doc.body) continue;
           const s = view?.getComputedStyle(at);
-          if (!s) continue;
+          if (!s || s.display === 'contents') continue;
+          const isTopLayer = topLayer(at);
           const fixedCb = createsContainingBlock(s);
           if (curPos === 'fixed') {
-            if (!fixedCb) continue;
+            if (!fixedCb) {
+              if (isTopLayer) break;
+              continue;
+            }
             curPos = s.position || 'static';
           } else if (curPos === 'absolute') {
-            if (s.position === 'static' && !fixedCb) continue;
+            if (s.position === 'static' && !fixedCb) {
+              if (isTopLayer) break;
+              continue;
+            }
             curPos = s.position || 'static';
           } else {
             curPos = s.position || 'static';
@@ -1848,6 +1855,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
               }
             }
           }
+          if (isTopLayer) break;
         }
         return rect;
       };
