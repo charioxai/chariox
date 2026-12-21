@@ -5075,3 +5075,68 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('Row 1449: sanitizeMirrorCss prunes redundant legacy data: font fallbacks after unconditional woff2 data: sources while preserving tech(), local(), empty, non-woff2-first, and http fallbacks', async () => {
+  const { sanitizeMirrorCss } = await import('./kernel-browser-mirror2-observer.mjs');
+  const seen = [];
+  const reg = (url, _base, kind) => { seen.push({ url, kind }); return `r${seen.length}`; };
+  const woff2 = 'data:application/font-woff2;charset=utf-8;base64,d09GMgABAAAA';
+  const woff1 = 'data:application/font-woff;charset=utf-8;base64,d09GRgABAAAA';
+  const ttf = 'data:font/ttf;base64,AAEAAAALAIAA';
+  const eot = 'data:application/vnd.ms-fontobject;base64,AAAAAQAA';
+
+  // 1. Standard woff2 + woff1 + ttf data: list (CNBC / Tinypass pattern): only woff2 is registered, local() kept, !important preserved.
+  seen.length = 0;
+  const out1 = sanitizeMirrorCss(`
+    @font-face {
+      font-family: "Proxima Nova";
+      src: local("Proxima Nova"), url("${woff2}") format("woff2"), url("${woff1}") format("woff"), url("${ttf}") format("truetype") !important;
+      font-weight: 600;
+    }
+  `, 'https://buy.tinypass.com/', reg);
+  assert.deepEqual(seen.map(s => s.url), [woff2], 'must skip legacy woff1/ttf data: fallbacks after unconditional woff2 data: source');
+  assert.match(out1, /local\("Proxima Nova"\)/);
+  assert.match(out1, /url\("mr:r1"\)\s*format\("woff2"\)\s*!important/);
+  assert.doesNotMatch(out1, /format\("woff"\)|format\("truetype"\)/);
+
+  // 2. Conditional tech(...) on woff2 MUST NOT prune later data: fallback.
+  seen.length = 0;
+  sanitizeMirrorCss(`
+    @font-face {
+      font-family: "VarFace";
+      src: url("${woff2}") format("woff2") tech(variations), url("${woff1}") format("woff");
+    }
+  `, 'https://example.test/', reg);
+  assert.deepEqual(seen.map(s => s.url), [woff2, woff1], 'tech(...) woff2 must preserve subsequent data: fallback');
+
+  // 3. Empty dummy woff2 data: payload MUST NOT prune later data: fallback.
+  seen.length = 0;
+  sanitizeMirrorCss(`
+    @font-face {
+      font-family: "EmptyFirst";
+      src: url("data:font/woff2;base64,") format("woff2"), url("${woff1}") format("woff");
+    }
+  `, 'https://example.test/', reg);
+  assert.deepEqual(seen.map(s => s.url), ['data:font/woff2;base64,', woff1], 'empty woff2 data: payload must preserve fallback');
+
+  // 4. Non-woff2-first ordering keeps earlier entry before woff2, and preserves https: fallbacks.
+  seen.length = 0;
+  sanitizeMirrorCss(`
+    @font-face {
+      font-family: "WoffFirst";
+      src: url("${woff1}") format("woff"), url("${woff2}") format("woff2"), url("https://cdn.example/f.ttf") format("truetype"), url("${ttf}") format("truetype");
+    }
+  `, 'https://example.test/', reg);
+  assert.deepEqual(seen.map(s => s.url), [woff1, woff2, 'https://cdn.example/f.ttf'], 'must preserve earlier entries and https: fallbacks while dropping later data: ttf');
+
+  // 5. Bulletproof dual-src (@font-face with legacy data: EOT src followed by woff2 data: src): drops overridden legacy data: src.
+  seen.length = 0;
+  sanitizeMirrorCss(`
+    @font-face {
+      font-family: "Bulletproof";
+      src: url("${eot}");
+      src: url("${woff2}") format("woff2"), url("${woff1}") format("woff");
+    }
+  `, 'https://example.test/', reg);
+  assert.deepEqual(seen.map(s => s.url), [woff2], 'overridden earlier data:-only src declaration must be dropped when later src has unconditional woff2 data:');
+});

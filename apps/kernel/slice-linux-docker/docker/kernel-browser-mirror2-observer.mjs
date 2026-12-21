@@ -135,6 +135,69 @@ export function sanitizeMirrorCss(text, base, resource) {
   // Custom properties and var()-bearing declarations keep their source tokens,
   // so every url() spelling occurs; image-set() strings are URLs too.
   if (/image-set\(/i.test(out)) out = out.replace(/((?:-webkit-)?image-set\()([^()]*(?:\([^()]*\)[^()]*)*)\)/gi, (_, open, body) => `${open}${imageSetUrls(body)})`);
+  // Legacy @font-face data: fallbacks (e.g. WOFF1/TTF/EOT after an unconditional WOFF2 data: source)
+  // bypass Resource Timing and waste WAN packets on bytes Chromium never decodes.
+  if (/url\(/i.test(out) && /@font-face/i.test(out) && /data:/i.test(out) && /woff2/i.test(out)) {
+    const splitTop = (text, sep) => {
+      const parts = []; let start = 0, depth = 0;
+      for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (c === '\\') { i++; continue; }
+        if (c === '"' || c === "'") { for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++; continue; }
+        if (c === '/' && text[i + 1] === '*') { const end = text.indexOf('*/', i + 2); i = end < 0 ? text.length : end + 1; continue; }
+        if (c === '(') depth++; else if (c === ')') depth = Math.max(0, depth - 1);
+        else if (c === sep && !depth) { parts.push(text.slice(start, i)); start = i + 1; }
+      }
+      parts.push(text.slice(start));
+      return parts;
+    };
+    const dataUrlItem = item => {
+      const clean = item.replace(/\/\*[\s\S]*?\*\//g, '');
+      const m = /\burl\(\s*(?:"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|((?:[^)\s"'\\]|\\[\s\S])*))\s*\)/i.exec(clean);
+      if (!m) return null;
+      const val = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+      if (!/^data:/i.test(val)) return null;
+      return { val, rest: clean.slice(m.index + m[0].length) };
+    };
+    const unconditionalWoff2 = info => {
+      if (!info) return false;
+      const comma = info.val.indexOf(',');
+      if (comma < 0 || info.val.slice(comma + 1).replace(/\s+/g, '').length < 4) return false;
+      if (/\btech\s*\(/i.test(info.rest)) return false;
+      const fmt = /\bformat\(\s*(?:"([^"]*)"|'([^']*)'|([^\s)]+))\s*\)/i.exec(info.rest);
+      if (fmt) return (fmt[1] ?? fmt[2] ?? fmt[3] ?? '').toLowerCase() === 'woff2';
+      return /^data:(?:font\/woff2|application\/(?:x-)?font-woff2)(?:[;,]|$)/i.test(info.val);
+    };
+    out = out.replace(/(@font-face\s*\{)([^}]*)(\})/gi, (_, open, body, close) => {
+      if (!/data:/i.test(body) || !/woff2/i.test(body)) return open + body + close;
+      const decls = splitTop(body, ';').map(raw => {
+        const m = /^(\s*(?:\/\*[\s\S]*?\*\/\s*)*src\s*:)([\s\S]*)$/i.exec(raw);
+        if (!m) return { raw, isSrc: false, important: false, hasWoff2: false, allData: false };
+        const prefix = m[1], valRaw = m[2];
+        const imp = /\s*!\s*important\s*$/i.exec(valRaw);
+        const core = imp ? valRaw.slice(0, imp.index) : valRaw;
+        const items = splitTop(core, ',');
+        let hasWoff2 = false, allData = items.length > 0;
+        const kept = [];
+        for (const item of items) {
+          const info = dataUrlItem(item);
+          if (!info) allData = false;
+          if (hasWoff2 && info) continue;
+          kept.push(item);
+          if (unconditionalWoff2(info)) hasWoff2 = true;
+        }
+        return { raw: `${prefix}${kept.join(',')}${imp ? imp[0] : ''}`, isSrc: true, important: Boolean(imp), hasWoff2, allData };
+      });
+      let laterWoff2 = false, laterImportant = false;
+      for (let i = decls.length - 1; i >= 0; i--) {
+        const d = decls[i];
+        if (!d.isSrc) continue;
+        if (d.allData && ((!d.important && laterWoff2) || (d.important && laterImportant))) { decls[i] = null; continue; }
+        if (d.hasWoff2) { laterWoff2 = true; if (d.important) laterImportant = true; }
+      }
+      return `${open}${decls.filter(Boolean).map(d => d.raw).join(';')}${close}`;
+    });
+  }
   const urls = /url\(/i.test(out), fontFaces = !urls ? [] : [...out.matchAll(/@font-face\s*\{[^}]*\}/g)].map(match => [match.index, match.index + match[0].length]);
   const unescape = value => value.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|([\s\S]))/g, (_, hex, char) => hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff) || 0xfffd) : char);
   if (urls) out = out.replace(/url\(\s*(?:"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|((?:[^)\s"'\\]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n])*))\s*\)/gi, (_, double, single, bare, at) => {
