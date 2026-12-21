@@ -73,17 +73,21 @@ export async function parseAndValidateRequest(
 
 export function validateInput(value: unknown, schema: InputSchema | undefined) {
   if (!schema) return
-  if (schema.type === "object" && (!value || typeof value !== "object" || Array.isArray(value))) {
+  const needsObject = schema.type === "object"
+    || (schema.required?.length ?? 0) > 0
+    || Object.keys(schema.properties ?? {}).length > 0
+  if (needsObject && (!value || typeof value !== "object" || Array.isArray(value))) {
     throw new Error("input schema expected object")
   }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return
   const object = value as Record<string, unknown>
   for (const field of schema.required ?? []) {
-    if (object[field] === undefined || object[field] === null) {
+    if (!Object.hasOwn(object, field) || object[field] === undefined || object[field] === null) {
       throw new Error(`input schema missing required field ${field}`)
     }
   }
   for (const [field, spec] of Object.entries(schema.properties ?? {})) {
-    if (object[field] === undefined || !spec.type) continue
+    if (!Object.hasOwn(object, field) || object[field] === undefined || !spec.type) continue
     if (!matchesJsonType(object[field], spec.type)) {
       throw new Error(`input schema field ${field} expected ${spec.type}`)
     }
@@ -125,15 +129,24 @@ function plainObject(value: unknown): Record<string, unknown> {
   return { ...(value as Record<string, unknown>) }
 }
 
+function decodePathSegment(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    throw new Error("request path contains invalid percent-encoding")
+  }
+}
+
 function parseRegex(source: string, config: ParserConfig, sourceKind: ParserConfig["source"]) {
   if (!config.pattern) throw new Error("regex parser requires pattern")
   const match = new RegExp(config.pattern).exec(source)
   if (!match) throw new Error("request did not match regex parser")
-  if (sourceKind !== "path") return { ...(match.groups ?? {}) }
-  return Object.fromEntries(Object.entries(match.groups ?? {}).map(([key, value]) => [
-    key,
-    decodeURIComponent(value),
-  ]))
+  const output: Record<string, string | undefined> = Object.create(null)
+  for (const [key, value] of Object.entries(match.groups ?? {})) {
+    if (value === undefined) continue
+    output[key] = sourceKind === "path" ? decodePathSegment(value) : value
+  }
+  return output
 }
 
 function parsePathTemplate(pathname: string, config: ParserConfig) {
@@ -143,10 +156,10 @@ function parsePathTemplate(pathname: string, config: ParserConfig) {
   if (templateParts.length !== pathParts.length) {
     throw new Error("request path did not match template")
   }
-  const output: Record<string, string> = {}
+  const output: Record<string, string> = Object.create(null)
   for (let index = 0; index < templateParts.length; index += 1) {
     const template = templateParts[index] ?? ""
-    const value = decodeURIComponent(pathParts[index] ?? "")
+    const value = decodePathSegment(pathParts[index] ?? "")
     if (template.startsWith(":")) output[template.slice(1)] = value
     else if (template !== value) throw new Error("request path did not match template")
   }
@@ -168,6 +181,7 @@ async function parseCustomCommand(request: GatewayRequest, config: ParserConfig)
 
 function matchesJsonType(value: unknown, type: string) {
   if (type === "integer") return typeof value === "number" && Number.isSafeInteger(value)
+  if (type === "number") return typeof value === "number" && Number.isFinite(value)
   if (type === "array") return Array.isArray(value)
   if (type === "object") return value != null && typeof value === "object" && !Array.isArray(value)
   return typeof value === type
