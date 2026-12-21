@@ -558,12 +558,13 @@ export class DisplayStream {
     this.regionSource?.park?.(this.parked);
     if (!this.parked) { for (const wake of this.unparkWaiters ?? []) wake(); this.unparkWaiters = null; }
   }
-  waitUnparked(ms) {
-    if (!this.parked) return Promise.resolve();
+  waitUnparked(ms, signal) {
+    if (!this.parked || signal?.aborted) return Promise.resolve();
     return new Promise(resolve => {
       const waiters = this.unparkWaiters ??= new Set();
-      const done = () => { clearTimeout(timer); waiters.delete(done); resolve(); };
+      const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); waiters.delete(done); resolve(); };
       const timer = setTimeout(done, ms); waiters.add(done);
+      signal?.addEventListener('abort', done, { once: true });
     });
   }
   close() {

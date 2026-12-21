@@ -267,11 +267,50 @@ async function displayCreditOnce(host, stream, command, signal) {
 }
 
 // The source's next frame, the pause or an abort, whichever comes first.
-const nextSourceFrame = (source, ms, signal) => new Promise(resolve => {
-  let off = () => {};
-  const done = () => { clearTimeout(timer); off(); signal?.removeEventListener('abort', done); resolve(); };
-  const timer = setTimeout(done, ms); off = source.subscribe(done); signal?.addEventListener('abort', done, { once: true });
-});
+const nextSourceFrame = (source, ms, signal) => {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    let settled = false;
+    let off = null;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      off?.();
+      off = null;
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+    const unsub = source.subscribe(done);
+    if (settled) unsub?.();
+    else off = unsub;
+  });
+};
+
+const sleepUntil = (ms, signal) => {
+  if (signal?.aborted || ms <= 0) return Promise.resolve();
+  return new Promise(resolve => {
+    const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+  });
+};
+
+async function waitProducerOrRefining(producer, wait, refining, signal) {
+  if (!refining) { await producer.waitReady(wait, signal); return; }
+  const race = new AbortController();
+  const stop = () => race.abort();
+  if (signal?.aborted) stop();
+  else signal?.addEventListener('abort', stop, { once: true });
+  try {
+    await Promise.race([producer.waitReady(wait, race.signal), refining.then(stop, stop)]);
+  } finally {
+    stop();
+    signal?.removeEventListener('abort', stop);
+  }
+}
 
 // MP-08/MP-10: a push credit returns a frame or, after a bounded wait on
 // encoder/refiner/source readiness, nothing. The kernel pump re-issues it.
@@ -283,7 +322,8 @@ export async function displayPushCredit(host, stream, command, signal, { budgetM
   // P1: a parked Tab display holds the pump's credit until the Tab's next commit unparks it (or the budget ends).
   // A retired binding still ends the pump at once, so the viewer learns it before its next navigation.
   if (stream.parked) {
-    await stream.waitUnparked(budgetMs);
+    await stream.waitUnparked(budgetMs, signal);
+    if (signal?.aborted) return { generation: host.generation, frame_sent: false, display_frame: null };
     const region = stream.regionLease;
     if (region && !(command.generation === host.generation && stream.regionSource.valid() && region.isAlive() && stream.regionWindow.isCurrent()))
       throw new UserDomainRefusal('stale_epoch', 'region_retired');
@@ -307,17 +347,17 @@ export async function displayPushCredit(host, stream, command, signal, { budgetM
       const pause = Math.max(0, Math.min(now() - (stream.pushedAt ?? -Infinity) < 300 ? 33 : 100, deadline - now()));
       // Row 401 F1 (webperf-r19 A1): a screencast region (re)subscribed before its source's first frame wakes on that frame; the
       // blind pause slept through it (~100 ms of the first picture after every re-subscribe). Other sources keep the idle cadence.
-      await (stream.regionScreencast ? nextSourceFrame(stream.regionSource, pause, signal) : new Promise(resolve => setTimeout(resolve, pause)));
-      if (now() >= deadline) return reply; continue;
+      await (stream.regionScreencast ? nextSourceFrame(stream.regionSource, pause, signal) : sleepUntil(pause, signal));
+      if (now() >= deadline || signal?.aborted) return reply; continue;
     }
     // Exact repair waits for the end of the quiet window, never past it.
     const quiet = stream.refiner?.quietNativeMs ?? 50;
     const changed = Math.max((stream.regionSource??host.compositors.get(stream.tab_id)?.source)?.changedAt ?? -Infinity, host.inputChangedAt.get(stream.tab_id) ?? -Infinity);
     const settle = Number.isFinite(changed) && now() - changed < quiet ? changed + quiet - now() + 1 : Infinity;
     const wait = Math.max(1, Math.min(deadline - now(), settle)), at = now();
-    await Promise.race([producer.waitReady(wait, signal), refining ?? new Promise(() => {})]);
+    await waitProducerOrRefining(producer, wait, refining, signal);
     // A ready queue that still yields no frame (region fence, patch hold)
     // must not spin the controller until the deadline.
-    if (now() - at < 1) await new Promise(resolve => setTimeout(resolve, 4));
+    if (now() - at < 1 && !signal?.aborted) await sleepUntil(4, signal);
   }
 }
