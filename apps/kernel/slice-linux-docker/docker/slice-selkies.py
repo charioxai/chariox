@@ -31,9 +31,22 @@ def state_directory():
 
 def read_state(directory):
     try:
-        return json.loads((directory / "process.json").read_text())
+        descriptor = os.open(directory / "process.json", os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+            return None
+        with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+            descriptor = -1
+            data = json.load(stream)
+        return data if isinstance(data, dict) else None
+    except json.JSONDecodeError:
+        return None
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
 
 
 def write_state(directory, record):
@@ -66,18 +79,23 @@ def process_key(record):
 
 
 def owned_process(record):
-    if record is None:
+    if not isinstance(record, dict):
+        return None
+    pid = record.get("pid")
+    if type(pid) is not int or pid <= 1:
         return None
     try:
-        process = psutil.Process(record["pid"])
+        process = psutil.Process(pid)
         if "boot_id" in record or "start_ticks" in record:
+            if type(record.get("start_ticks")) is not int:
+                return None
             identity = process_start_identity(process.pid)
             same_process = (identity["boot_id"] == record.get("boot_id")
                             and identity["start_ticks"] == record.get("start_ticks"))
         else:
             # Older records retain the strict check. Never adopt a legacy PID
             # by adding a timestamp tolerance or trusting a health response.
-            same_process = process.create_time() == record["created"]
+            same_process = process.create_time() == record.get("created")
         if (same_process
                 and process.uids().real == os.getuid()
                 and process.status() != psutil.STATUS_ZOMBIE):
@@ -88,7 +106,10 @@ def owned_process(record):
 
 
 def endpoint(record):
-    return f"http://127.0.0.1:{record['port']}"
+    port = record.get("port") if isinstance(record, dict) else None
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid display port")
+    return f"http://127.0.0.1:{port}"
 
 
 def healthy(record):
@@ -136,6 +157,8 @@ def stop(directory):
 
 
 def start(directory, *, port=None, display=None):
+    if type(port) is bool:
+        raise ValueError("invalid display port")
     port = int(port if port is not None else os.environ.get("CHARIOX_SLICE_NOVNC_PORT", "6080"))
     if not 1 <= port <= 65535:
         raise ValueError("invalid display port")
