@@ -99,6 +99,44 @@ class PolicyTests(unittest.TestCase):
             "MIT OR Apache-2.0",
         )
 
+    def test_licences_workflow_guards_all_permissive_rust_crates(self):
+        import fnmatch
+        import re
+        import tomllib
+
+        repo_root = HERE.parent.parent
+        workflow = (repo_root / ".github" / "workflows" / "licences.yml").read_text()
+        match = re.search(r"for dir in ([^;]+); do", workflow)
+        self.assertIsNotNone(match, "licences.yml missing SDK dependency graph loop")
+        checked_dirs = set()
+        for token in match.group(1).split():
+            brace = re.match(r"^(.*)\{([^}]+)\}(.*)$", token)
+            if brace:
+                prefix, body, suffix = brace.groups()
+                for item in body.split(","):
+                    checked_dirs.add(f"{prefix}{item}{suffix}")
+            else:
+                checked_dirs.add(token)
+
+        rules = tomllib.loads((repo_root / "REUSE.toml").read_text())["annotations"]
+
+        def resolve(rel_path):
+            for rule in reversed(rules):
+                paths = rule["path"]
+                if isinstance(paths, str):
+                    paths = [paths]
+                if any(fnmatch.fnmatchcase(rel_path, pat) for pat in paths):
+                    return rule["SPDX-License-Identifier"]
+            raise AssertionError(f"Unmapped path {rel_path}")
+
+        members = tomllib.loads((repo_root / "Cargo.toml").read_text())["workspace"]["members"]
+        expected = {"packages/device-interface"}
+        for member in members:
+            if resolve(f"{member}/Cargo.toml") == "MIT OR Apache-2.0":
+                expected.add(member)
+
+        self.assertEqual(expected - checked_dirs, set())
+
     def test_external_package_must_be_permissive(self):
         dep = self.root / "node_modules" / "sample"
         dep.mkdir(parents=True)
