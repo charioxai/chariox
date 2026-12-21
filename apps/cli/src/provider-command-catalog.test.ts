@@ -52,3 +52,24 @@ test("parseProviderNamespaceCommand rewrites focused provider namespaces", () =>
   assert.equal(parseProviderNamespaceCommand("/claude compact", "claude-p"), null)
   assert.equal(providerNamespace("codex"), "/codex")
 })
+
+test("registerProviderCommandCatalogs deduplicates repeated backend ids within a single catalog", () => {
+  const base = kernelProviderCommandCatalogs()
+  try {
+    registerProviderCommandCatalogs({
+      dup: {
+        ...base.codex!,
+        provider: "dup",
+        display_name: "Dup",
+        backends: [
+          { id: "dup", label: "Dup primary" },
+          { id: "dup", label: "Dup duplicate" },
+        ],
+      },
+    })
+    assert.deepEqual(backendProviderIds(), ["dup"])
+    assert.equal(backendProviderLabel("dup"), "Dup primary")
+  } finally {
+    registerKernelProviders()
+  }
+})
