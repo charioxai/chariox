@@ -1363,6 +1363,19 @@ export class BrowserMirror2Renderer {
   private rangeSyncTimer: ReturnType<typeof setTimeout> | undefined
   private rangeSyncField: HTMLInputElement | null = null
   private rangeHold: { id: string; expectedStart: number; expectedEnd: number; stale: Set<string>; until: number } | null = null
+  // Row 1331: mobile Chrome's touch-selection controller synthesizes a contextmenu event (button -1, pointerType "mouse")
+  // synchronously inside Ctrl+A / Meta+A's default action when the focused field was tapped via touch.
+  private selectAllContextMenuTimer: ReturnType<typeof setTimeout> | undefined
+  private suppressSelectAllContextMenu = false
+  private clearSelectAllContextMenuSuppression(): void {
+    this.suppressSelectAllContextMenu = false
+    if (this.selectAllContextMenuTimer !== undefined) { clearTimeout(this.selectAllContextMenuTimer); this.selectAllContextMenuTimer = undefined }
+  }
+  private markSelectAllContextMenuSuppression(): void {
+    this.suppressSelectAllContextMenu = true
+    if (this.selectAllContextMenuTimer !== undefined) clearTimeout(this.selectAllContextMenuTimer)
+    this.selectAllContextMenuTimer = setTimeout(() => { this.selectAllContextMenuTimer = undefined; this.suppressSelectAllContextMenu = false }, 0)
+  }
   private rangeOf(field: HTMLInputElement): string { return `${field.selectionStart},${field.selectionEnd},${field.selectionDirection}` }
   private clearRangeSync(): void {
     if (this.rangeSyncTimer !== undefined) { clearTimeout(this.rangeSyncTimer); this.rangeSyncTimer = undefined }
@@ -1870,6 +1883,7 @@ export class BrowserMirror2Renderer {
       setTimeout(() => { dragged = false; if (!mousePress) flushPointerFocus() }, 0)
     }
     on('pointerdown', event => {
+      this.clearSelectAllContextMenuSuppression()
       const e = event as PointerEvent, pid = e.pointerId ?? 0
       if (isPhoneKeyboardActive()) { const ed = this.editableMirrorControl(target(event)); if (ed) { this.suppressMirrorSystemKeyboard(ed); notifyBrowserKeyboardTap(this.phoneKeyboardTarget?.element === ed ? this.phoneKeyboardTarget : null) } }
       if (e.pointerType === 'touch') this.wheel.cancel()
@@ -1949,9 +1963,13 @@ export class BrowserMirror2Renderer {
     // B4 / Row 662: forward right-click to the page first; open the Room Browser context menu only if the page did not handle it.
     on('contextmenu', event => {
       event.preventDefault()
+      const mouse = event as MouseEvent
+      if (this.suppressSelectAllContextMenu && mouse.button !== 2 && (event as PointerEvent).pointerType !== 'touch') {
+        this.clearSelectAllContextMenuSuppression()
+        return
+      }
       const hit = element(event)
       if (!hit) return
-      const mouse = event as MouseEvent
       let cx = mouse.clientX, cy = mouse.clientY
       let cur: Document | null = doc
       for (let depth = 0; cur && cur !== this.doc && depth < 512; depth++) {
@@ -2073,6 +2091,7 @@ export class BrowserMirror2Renderer {
     // packet then changes nothing): the recorded gutter rules are asked again after each local focus change.
     on('focusin', () => this.focusMovedLocally()); on('focusout', () => queueMicrotask(() => this.focusMovedLocally()))
     on('mousedown', event => {
+      this.clearSelectAllContextMenuSuppression()
       const button = (event as MouseEvent).button
       if (button === 1) { event.preventDefault(); return }
       // On touch devices, synthesized mousedown -> focusin -> mouseup -> click fires after pointerup cleared `origin`;
@@ -2178,6 +2197,7 @@ export class BrowserMirror2Renderer {
       // Keys while composing belong to the viewer's IME (candidates, confirmation); its range is
       // not the kernel's either. The committed text travels on compositionend.
       if (isComposing || keyCode === 229) return
+      this.clearSelectAllContextMenuSuppression()
       if (isPaneKey(event as KeyboardEvent)) { event.preventDefault(); leavePageByPaneKey(this.frame); return }
       if (this.leavesPage(event as KeyboardEvent)) { event.preventDefault(); focusBeyond(this.frame, shiftKey); return }
       const tabShortcut = browserTabShortcut(event as KeyboardEvent)
@@ -2202,6 +2222,7 @@ export class BrowserMirror2Renderer {
           : !shiftKey && key === 'Enter' ? { kind: 'key', key: 'Enter', modifiers: 2 }
           : undefined
         if (chord) { event.preventDefault(); this.rangeHold = null; if (chord === HISTORY.historyUndo || chord === HISTORY.historyRedo) this.supersedeLocalEcho(); this.enqueue(chord); return }
+        if ((ctrlKey || metaKey) && !altKey && !shiftKey && /^a$/i.test(key)) this.markSelectAllContextMenuSuppression()
         if (isTextRangeField(active) && isInputRangeChord(event as KeyboardEvent)) this.markRangeSync(active)
         return
       }
@@ -3249,6 +3270,7 @@ export class BrowserMirror2Renderer {
     this.clearLocalEcho(false)
     this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined
     this.clearRangeSync()
+    this.clearSelectAllContextMenuSuppression()
     this.clearPickedIndexHolds()
     this.clearOptionHolds()
     this.clearAllCheckedHolds()
@@ -3462,6 +3484,7 @@ export class BrowserMirror2Renderer {
     this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined
     this.clearEditableCaret()
     this.clearRangeSync()
+    this.clearSelectAllContextMenuSuppression()
     this.clearPickedIndexHolds()
     this.clearOptionHolds()
     this.clearAllCheckedHolds()
