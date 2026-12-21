@@ -31,6 +31,7 @@ const ANTIGRAVITY_PROBE_MEMORY_TTL: Duration = Duration::from_secs(60);
 
 const ANTIGRAVITY_PROBE_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const ANTIGRAVITY_PROBE_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+const ANTIGRAVITY_PROBE_LOG_MAX_BYTES: u64 = 512 * 1024;
 const KNOWN_EFFORT_SUFFIXES: &[(&str, &str)] = &[
     ("minimal", "Minimal"),
     ("low", "Low"),
@@ -148,7 +149,7 @@ pub fn logout_antigravity(
     invalidate_antigravity_account_catalog(owner_user_id, account_profile);
 
     let (mut child, mut stdin, receiver) =
-        spawn_antigravity_probe_process(&executable, environment, "logout_antigravity")?;
+        spawn_antigravity_probe_process(&executable, environment, None, "logout_antigravity")?;
 
     let result = (|| -> Result<(), DaemonError> {
         send_acp_request(
@@ -262,8 +263,18 @@ fn probe_antigravity_acp(
     environment: &BTreeMap<String, String>,
 ) -> Result<CachedAntigravityProbe, DaemonError> {
     let executable_revision = crate::provider::provider_executable_revision(executable);
-    let (mut child, mut stdin, receiver) =
-        spawn_antigravity_probe_process(executable, environment, "probe_antigravity_acp")?;
+    let probe_log = tempfile::Builder::new()
+        .prefix("chariox-agy-probe-")
+        .suffix(".log")
+        .tempfile()
+        .ok();
+    let probe_log_path = probe_log.as_ref().map(|file| file.path().to_path_buf());
+    let (mut child, mut stdin, receiver) = spawn_antigravity_probe_process(
+        executable,
+        environment,
+        probe_log_path.as_deref(),
+        "probe_antigravity_acp",
+    )?;
 
     let outcome = (|| -> Result<CachedAntigravityProbe, DaemonError> {
         send_acp_request(
@@ -359,8 +370,9 @@ fn probe_antigravity_acp(
             provider: "antigravity".to_string(),
             account_profile: account_profile.to_string(),
             auth_state: "authenticated".to_string(),
-            // A generic phrase is not an account identity. Treating it as one
-            // would collapse distinct Antigravity profiles during duplicate checks.
+            // Filled after the probe process exits from its private `--log-file`
+            // so personal Google accounts sharing `default-cli-project` still carry
+            // a real per-account identity.
             identity_summary: None,
             plan,
             detected_version,
@@ -375,6 +387,13 @@ fn probe_antigravity_acp(
     })();
 
     stop_probe_child(&mut child);
+    let mut outcome = outcome;
+    if let (Ok(probe), Some(path)) = (&mut outcome, probe_log_path.as_deref()) {
+        if probe.auth_status.auth_state == "authenticated" {
+            probe.auth_status.identity_summary = read_antigravity_authenticated_email(path);
+        }
+    }
+    drop(probe_log);
     outcome
 }
 
@@ -632,10 +651,15 @@ fn derive_variants_for_model(
 fn spawn_antigravity_probe_process(
     executable: &std::path::Path,
     account_env: &BTreeMap<String, String>,
+    log_file: Option<&std::path::Path>,
     operation: &'static str,
 ) -> Result<(Child, ChildStdin, Receiver<Value>), DaemonError> {
     let env = antigravity_acp_profile_env(account_env);
-    let args = antigravity_acp_profile_args(account_env);
+    let mut args = antigravity_acp_profile_args(account_env);
+    if let Some(log_file) = log_file {
+        args.push("--log-file".to_string());
+        args.push(log_file.display().to_string());
+    }
     let mut command = Command::new(executable);
     command
         .args(&args)
@@ -688,6 +712,56 @@ fn spawn_antigravity_probe_process(
         }
     });
     Ok((child, stdin, receiver))
+}
+
+fn read_antigravity_authenticated_email(path: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(ANTIGRAVITY_PROBE_LOG_MAX_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    extract_antigravity_authenticated_email(&text)
+}
+
+fn extract_antigravity_authenticated_email(log_text: &str) -> Option<String> {
+    let mut found = None;
+    for line in log_text.lines() {
+        if let Some(rest) = line.split("applyAuthResult: email=").nth(1) {
+            let candidate = rest.split([',', ' ', '\t']).next().unwrap_or("");
+            if let Some(email) = validate_antigravity_email(candidate) {
+                found = Some(email);
+            }
+        } else if let Some(rest) = line.split("authenticated successfully as ").nth(1) {
+            let candidate = rest.split_whitespace().next().unwrap_or("");
+            if let Some(email) = validate_antigravity_email(candidate) {
+                found = Some(email);
+            }
+        }
+    }
+    found
+}
+
+fn validate_antigravity_email(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches([',', ';', '.']);
+    if trimmed.is_empty()
+        || trimmed.len() > 254
+        || !trimmed.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return None;
+    }
+    let (local, domain) = trimmed.split_once('@')?;
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 fn send_acp_request(
@@ -1072,6 +1146,30 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1","models":{{"
         assert_eq!(
             spawn_count, 3,
             "expected 1 initial + 1 token change + 1 invalidation"
+        );
+    }
+
+    #[test]
+    fn row1150_extract_antigravity_authenticated_email_parses_official_acp_log_lines() {
+        let log = "\
+I1221 07:10:14.887598       1 server_oauth.go:221] applyAuthResult: email=first@gmail.com, authMethod=consumer, quotaProject=\n\
+I1221 07:10:15.100000       1 server_oauth.go:221] applyAuthResult: email=alice@gmail.com, authMethod=consumer, quotaProject=\n\
+I1221 07:10:15.100004       1 server_oauth.go:226] OAuth: authenticated successfully as alice@gmail.com\n";
+        assert_eq!(
+            super::extract_antigravity_authenticated_email(log).as_deref(),
+            Some("alice@gmail.com")
+        );
+        assert_eq!(
+            super::extract_antigravity_authenticated_email(
+                "I1221 07:10:15.100000 1 server_oauth.go:221] applyAuthResult: email=, authMethod=consumer, quotaProject=\n"
+            ),
+            None
+        );
+        assert_eq!(
+            super::extract_antigravity_authenticated_email(
+                "I1221 07:10:15.100004 1 server_oauth.go:226] OAuth: authenticated successfully as not-an-email\n"
+            ),
+            None
         );
     }
 }

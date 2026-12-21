@@ -280,7 +280,7 @@ pub(super) struct ClaudeAccountMerge {
 
 pub(super) fn normalize_antigravity_account_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    // `agy` writes this shared placeholder for every account without its own Cloud project.
+    // `agy` writes this shared placeholder for every personal account without its own Cloud project.
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("default-cli-project")
         || trimmed.len() > 128
@@ -312,7 +312,7 @@ mod placeholder_account_id_tests {
     use super::normalize_antigravity_account_id;
 
     #[test]
-    fn shared_default_project_is_not_an_account_identity() {
+    fn row1150_shared_default_project_is_not_an_account_identity() {
         assert_eq!(
             normalize_antigravity_account_id("default-cli-project\n"),
             None
@@ -322,7 +322,7 @@ mod placeholder_account_id_tests {
             None
         );
         assert_eq!(
-            normalize_antigravity_account_id("my-project-123"),
+            normalize_antigravity_account_id("My-Project-123"),
             Some("my-project-123".to_owned())
         );
     }

@@ -1866,8 +1866,8 @@ impl ProviderAccountProfileRegistry {
             .map(|profile| profile.public.clone())
     }
 
-    /// Authenticated Antigravity sibling profiles that have not yet recorded their
-    /// non-secret `default_project_id.txt` account ID.
+    /// Authenticated Antigravity sibling profiles that have not yet recorded either a
+    /// non-placeholder `default_project_id.txt` account ID or a Google account email.
     pub(crate) fn antigravity_profiles_missing_account_id(
         &self,
         owner_user_id: &str,
@@ -1883,6 +1883,8 @@ impl ProviderAccountProfileRegistry {
                     && stored.public.profile_id != exclude_profile_id
                     && stored.public.auth_state == ProviderAccountAuthState::Authenticated
                     && stored.resolved_antigravity_account_id().is_none()
+                    && normalized_account_identity(stored.public.identity_summary.as_deref())
+                        .is_none()
             })
             .map(|stored| stored.public.profile_id.clone())
             .collect())
@@ -1918,27 +1920,29 @@ impl ProviderAccountProfileRegistry {
             .then(|| stored.resolved_antigravity_account_id())
             .flatten();
         if auth_state == ProviderAccountAuthState::Authenticated {
-            let duplicate_index = if let Some(ref incoming_id) = incoming_antigravity_id {
-                document
-                    .profiles
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, candidate)| {
-                        (index != profile_index
-                            && candidate.public.owner_user_id == owner_user_id
-                            && candidate.public.provider == provider
-                            && !candidate
-                                .locator
-                                .same_credential_scope(&document.profiles[profile_index].locator)
-                            && candidate.public.auth_state
-                                == ProviderAccountAuthState::Authenticated
-                            && candidate.resolved_antigravity_account_id().is_some_and(
-                                |candidate_id| candidate_id.eq_ignore_ascii_case(incoming_id),
-                            ))
-                        .then_some(index)
-                    })
-            } else if let Some(identity) = normalized_account_identity(identity_summary.as_deref())
-            {
+            let duplicate_by_antigravity_id =
+                incoming_antigravity_id.as_ref().and_then(|incoming_id| {
+                    document
+                        .profiles
+                        .iter()
+                        .enumerate()
+                        .find_map(|(index, candidate)| {
+                            (index != profile_index
+                                && candidate.public.owner_user_id == owner_user_id
+                                && candidate.public.provider == provider
+                                && !candidate.locator.same_credential_scope(
+                                    &document.profiles[profile_index].locator,
+                                )
+                                && candidate.public.auth_state
+                                    == ProviderAccountAuthState::Authenticated
+                                && candidate.resolved_antigravity_account_id().is_some_and(
+                                    |candidate_id| candidate_id.eq_ignore_ascii_case(incoming_id),
+                                ))
+                            .then_some(index)
+                        })
+                });
+            let duplicate_index = duplicate_by_antigravity_id.or_else(|| {
+                let identity = normalized_account_identity(identity_summary.as_deref())?;
                 document
                     .profiles
                     .iter()
@@ -1961,9 +1965,7 @@ impl ProviderAccountProfileRegistry {
                             }))
                         .then_some(index)
                     })
-            } else {
-                None
-            };
+            });
             if let Some(duplicate_index) = duplicate_index {
                 let incoming_wins = provider != "antigravity"
                     && document.profiles[profile_index].public.is_default
@@ -11080,6 +11082,81 @@ mod tests {
         let listed_after = registry.list("owner-a", Some("antigravity")).unwrap();
         assert!(listed_after.iter().any(|p| p.profile_id == test1.profile_id
             && p.auth_state == ProviderAccountAuthState::Authenticated));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn row1150_antigravity_personal_accounts_sharing_default_cli_project_dedupe_by_email() {
+        let (root, registry) = fixture();
+        let write_project_id = |profile_id: &str, project_id: &str| {
+            let env = registry
+                .resolve_environment("owner-a", "antigravity", profile_id)
+                .unwrap();
+            let gemini_dir = PathBuf::from(
+                env.get(crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV)
+                    .unwrap(),
+            );
+            let cache_dir = gemini_dir.join("antigravity-acp").join("cache");
+            fs::create_dir_all(&cache_dir).unwrap();
+            fs::write(cache_dir.join("default_project_id.txt"), project_id).unwrap();
+        };
+
+        let first = registry
+            .create_managed("owner-a", "antigravity", "antigravity-test1")
+            .unwrap();
+        write_project_id(&first.profile_id, "default-cli-project\n");
+        registry
+            .update_observation(
+                "owner-a",
+                "antigravity",
+                &first.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                Some("alice@gmail.com".to_string()),
+                Some("Google AI Ultra".to_string()),
+                Some("1.5.24".to_string()),
+                None,
+            )
+            .unwrap();
+
+        // Different personal Google account with the same `default-cli-project` placeholder must coexist.
+        let other = registry
+            .create_managed("owner-a", "antigravity", "antigravity-other")
+            .unwrap();
+        write_project_id(&other.profile_id, "default-cli-project\n");
+        registry
+            .update_observation(
+                "owner-a",
+                "antigravity",
+                &other.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                Some("bob@gmail.com".to_string()),
+                Some("Google AI Ultra".to_string()),
+                Some("1.5.24".to_string()),
+                None,
+            )
+            .expect("distinct personal Google account sharing default-cli-project must coexist");
+
+        // Duplicate personal Google account (case-insensitive email) must be rejected naming antigravity-test1.
+        let dup = registry
+            .create_managed("owner-a", "antigravity", "antigravity-test2")
+            .unwrap();
+        write_project_id(&dup.profile_id, "default-cli-project\n");
+        let error = registry
+            .update_observation(
+                "owner-a",
+                "antigravity",
+                &dup.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                Some("Alice@gmail.com".to_string()),
+                Some("Google AI Ultra".to_string()),
+                Some("1.5.24".to_string()),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "This Google account is already signed in as antigravity-test1. Use a different Google account."
+        );
         let _ = fs::remove_dir_all(root);
     }
 }
