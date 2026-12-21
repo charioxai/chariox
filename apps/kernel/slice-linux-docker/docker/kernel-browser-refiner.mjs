@@ -37,6 +37,7 @@ export class NativeRefiner {
      }
     }finally{raw?.release?.();}
     this.timing('exact_capture',at);at=timestamp();
+    if(this.closed||revision!==this.revision||!this.same(this.wanted,binding)||!valid())return;
     pixels??=await this.pixels.run('decode',{data:source.data_base64,scale:source.device_scale_factor??binding.scale});
     this.timing('exact_decode',at);at=timestamp();
     if(this.closed||revision!==this.revision||!this.same(this.wanted,binding)||!valid())return;
@@ -59,5 +60,5 @@ export class NativeRefiner {
   return this.same(this.wanted,binding)?this.latest:null;
  }
  invalidate(){this.revision++;this.latest=null;this.wanted=null;this.prepared=null;this.verifiedAt=-Infinity;}
- async close(){if(this.closed)return;this.closed=true;this.invalidate();await this.active;await this.pixels.close()}
+ close(){if(this.closing)return this.closing;this.closed=true;this.invalidate();return this.closing=(async()=>{await this.active;await this.pixels.close();})();}
 }
