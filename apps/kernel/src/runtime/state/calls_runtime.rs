@@ -1741,7 +1741,7 @@ impl KernelRuntimeState {
             }
             Err(error) => crate::logging::warn_with_fields(
                 "calls.watcher",
-                "ModemManager's calls could not be read",
+                "Phone calls could not be read on this machine",
                 serde_json::json!({ "error": error.to_string() }),
             ),
         }
@@ -1758,7 +1758,7 @@ impl KernelRuntimeState {
                     crate::logging::info_with_fields(
                         "calls.watcher",
                         if guess {
-                            "no ModemManager tools on this machine; it has no phone calls"
+                            "Phone calls are unavailable on this machine"
                         } else {
                             "the device pack declares telephony through ModemManager, but its tools are missing"
                         },

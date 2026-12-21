@@ -356,14 +356,14 @@ pub mod linux_dbus {
                 .map_err(|_| {
                     super::super::refuse(
                         "messages_modem_timeout",
-                        "Timed out connecting to the system D-Bus for SMS.",
+                        "Timed out connecting to phone messaging on this machine.",
                         true,
                     )
                 })?
                 .map_err(|_| {
                     super::super::refuse(
                         "messages_unavailable",
-                        "System D-Bus is unavailable on this machine.",
+                        "Phone messaging is unavailable on this machine.",
                         false,
                     )
                 })
@@ -388,7 +388,7 @@ pub mod linux_dbus {
             let proxy = ModemObjectsProxy::new(bus).await.map_err(|_| {
                 super::super::refuse(
                     "messages_unavailable",
-                    "ModemManager is unavailable on this machine.",
+                    "Phone messaging is unavailable on this machine.",
                     false,
                 )
             })?;

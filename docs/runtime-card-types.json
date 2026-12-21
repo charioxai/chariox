@@ -179,7 +179,7 @@
       "title": "External agent access",
       "durable_scope_harness": "allowing it to re-attach after restarts and reboots until revoked",
       "durable_scope_executable": "allowing this executable to re-attach after restarts and reboots until revoked",
-      "durable_body": "{who} wants durable access to this kernel and your other kernels, {scope}. Allow?",
+      "durable_body": "{who} wants durable access to this machine and your other machines, {scope}. Allow?",
       "target_machine_label": "Target machine",
       "origin_machine_label": "Origin machine",
       "details_label": "Details",
@@ -382,11 +382,11 @@
       "device_sim_pin_required_title": "The SIM card needs its PIN",
       "device_sim_pin_required_body": "Calls and mobile data stay off until it is unlocked. Enter the PIN in this machine's mobile settings.",
       "kernel_offline_title": "{name} is offline",
-      "kernel_offline_body": "{name} left the relay, so nothing can reach it. This notice goes when it is back.",
-      "kernel_relay_link_lost_title": "This kernel lost its relay link",
-      "kernel_relay_link_lost_body": "Your other kernels and devices cannot reach this kernel. This notice goes when the link is back.",
-      "kernel_degraded_title": "This kernel is degraded",
-      "kernel_degraded_body": "One operation has held it longer than its relay token lasts, and nothing would start it again. Restart it to recover."
+      "kernel_offline_body": "{name} lost its connection, so nothing can reach it. This notice goes when it is back.",
+      "kernel_relay_link_lost_title": "This machine lost its connection",
+      "kernel_relay_link_lost_body": "Your other machines and devices cannot reach this machine. This notice goes when the connection is back.",
+      "kernel_degraded_title": "This machine is degraded",
+      "kernel_degraded_body": "One operation has held it too long to keep its connection alive, and nothing would start it again. Restart it to recover."
     }
   },
   {
