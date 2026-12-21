@@ -2,9 +2,9 @@
 // Universal phone text-field dictation pill (row 1360): lazy-loaded with PhonePromptLayout so it adds
 // 0 B to the initial bundle while giving any focused text field outside the Prompt bar / Messages compose
 // a glass-consistent Dictate mic pill with Listening/Stop/Transcribing, plain errors, and no keyboard popup.
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import { useHeadStyle } from "./head-style.js"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
   insertDictatedWords,
   type DictationRecorder,
@@ -109,8 +109,9 @@ const fieldDictationStyles = `
 }
 .terminal-os .phone-field-dictation-pill .icon { width: calc(var(--px) * 18); height: calc(var(--px) * 18); }
 `
+warmHeadStyle("phone-field-dictation", fieldDictationStyles)
 
-export function PhoneFieldDictation({
+export const PhoneFieldDictation = memo(function PhoneFieldDictation({
   navigator,
   kernelId = null,
   dictationRecorder,
@@ -356,4 +357,4 @@ export function PhoneFieldDictation({
     </div>,
     shell,
   )
-}
+})

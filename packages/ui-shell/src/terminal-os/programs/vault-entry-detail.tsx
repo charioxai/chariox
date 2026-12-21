@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useContext, useEffect, useId, useRef, useState, type FormEvent } from "react"
+import { memo, useContext, useEffect, useId, useRef, useState, type FormEvent } from "react"
 import type { OutlineKernel, VaultEntriesModel, VaultEntry, VaultActivity } from "@chariox/terminal-domain"
 import { DataTable, type DataTableColumn } from "../data-table.js"
 import { DetailOpen, type VaultEntryAction } from "./vault-secret-table.js"
@@ -15,7 +15,7 @@ const activityColumns: readonly DataTableColumn<VaultActivity>[] = [
   { key: "event", label: "Event", width: "62%", sort: { value: event => event.event } },
 ]
 
-export function VaultEntryDetail({ entry, model, kernel, busy, connected, onLocked, initialAction = "details" }: { readonly onLocked: () => void; readonly entry: VaultEntry; readonly model: VaultEntriesModel; readonly kernel: OutlineKernel; readonly busy: boolean; readonly connected: boolean; readonly initialAction?: VaultEntryAction }) {
+export const VaultEntryDetail = memo(function VaultEntryDetail({ entry, model, kernel, busy, connected, onLocked, initialAction = "details" }: { readonly onLocked: () => void; readonly entry: VaultEntry; readonly model: VaultEntriesModel; readonly kernel: OutlineKernel; readonly busy: boolean; readonly connected: boolean; readonly initialAction?: VaultEntryAction }) {
   const [editing, setEditing] = useState(initialAction === "replace"), [deleting, setDeleting] = useState(initialAction === "delete")
   const [changingUse, setChangingUse] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
@@ -82,4 +82,4 @@ export function VaultEntryDetail({ entry, model, kernel, busy, connected, onLock
       <footer className="dialog-actions"><button type="button" className="button-secondary" data-autofocus autoFocus disabled={busy} onClick={() => setDeleting(false)}>Cancel</button><button type="button" className="button-danger" data-solid="true" data-vault-delete-confirm disabled={busy || !connected} onClick={() => void remove()}>{busy ? "Deleting…" : "Delete"}</button></footer>
     </div> : null}
   </div>
-}
+})

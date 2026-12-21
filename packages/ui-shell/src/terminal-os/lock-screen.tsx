@@ -2,8 +2,8 @@
 // Full-screen iOS-style Chariox lock screen (Row 1013 + Row 1156).
 // Lazy-loaded only when a connected >= 1040 kernel reports `locked && enforced_for_client`.
 // PIN digits live only in component memory while mounted and are cleared immediately on submit/unlock.
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from "react"
-import { useHeadStyle } from "./head-style.js"
+import { memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from "react"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
   IconBell,
   IconCamera,
@@ -30,6 +30,9 @@ import { useDeviceLock, useLockEmergencyCall } from "./data/use-device-lock.js"
 import { PinKeypad, pinPadStyles } from "./pin-keypad.js"
 import { lockScreenStyles } from "./lock-screen-styles.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
+
+warmHeadStyle("lock-screen", lockScreenStyles)
+warmHeadStyle("pin-keypad", pinPadStyles)
 
 const MIN_PIN_LEN = 4
 const MAX_PIN_LEN = 12
@@ -148,7 +151,7 @@ function openLockNotificationTarget(
   handlers.openNotifications()
 }
 
-export function DeviceLockScreen({
+export const DeviceLockScreen = memo(function DeviceLockScreen({
   navigator,
   kernelId,
   machineName: _machineName,
@@ -1108,6 +1111,6 @@ export function DeviceLockScreen({
       )}
     </div>
   )
-}
+})
 
 export default DeviceLockScreen

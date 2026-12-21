@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { Fragment, createContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { Fragment, createContext, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import type { OutlineKernel, VaultEntry } from "@chariox/terminal-domain"
 import { DataTable, type DataTableColumn } from "../data-table.js"
@@ -45,7 +45,7 @@ function DetailRow({ open, onGone, children }: { readonly open: boolean; readonl
   return <tr className="vault-detail-row" data-vault-detail-row data-state={open ? "open" : "closing"}><td colSpan={7}><div className={`vault-expand${grown ? " grown" : ""}`} onTransitionEnd={event => { if (event.target === event.currentTarget && !open) onGone() }}><div className="vault-expand-clip"><DetailOpen.Provider value={open}>{children}</DetailOpen.Provider></div></div></td></tr>
 }
 
-export function VaultSecretTable({ entries, kernel, expanded, choose, newRow, detail, close }: { readonly close: () => void; readonly newRow?: ReactNode; readonly entries: readonly VaultEntry[]; readonly kernel: OutlineKernel; /** The entry whose detail is open under its row; choosing it again closes it. */ readonly expanded: string | null; readonly choose: (id: string, action: VaultEntryAction) => void; readonly detail: (entry: VaultEntry) => ReactNode }) {
+export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel, expanded, choose, newRow, detail, close }: { readonly close: () => void; readonly newRow?: ReactNode; readonly entries: readonly VaultEntry[]; readonly kernel: OutlineKernel; /** The entry whose detail is open under its row; choosing it again closes it. */ readonly expanded: string | null; readonly choose: (id: string, action: VaultEntryAction) => void; readonly detail: (entry: VaultEntry) => ReactNode }) {
   const phone = useCompact()
   const selected = entries.find(entry => entry.id === expanded)
   // The entry that was open until the last click keeps its row until it has shrunk away.
@@ -114,4 +114,4 @@ export function VaultSecretTable({ entries, kernel, expanded, choose, newRow, de
       </Fragment>
     }}
   />
-}
+})

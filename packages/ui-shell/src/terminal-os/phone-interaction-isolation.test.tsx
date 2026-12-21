@@ -6772,3 +6772,63 @@ test("1394 Wave 73: ContactDetail/Editor/ImportPreview are memoized with phone f
   assert.equal(prevented, true, "ContactEditorView button must fast-tap on clean touchend")
   assert.ok(mountNode.querySelector('[data-contact-field="email-0"]'), "ContactEditorView must append email row synchronously")
 })
+
+test("1394 Wave 74: remaining lazy head stylesheets prewarm at module load and Files/Vault/overlay components are memoized", async () => {
+  const memoSym = Symbol.for("react.memo")
+
+  const [
+    lockMod,
+    uninstallMod,
+    notifSettingsMod,
+    simMod,
+    incomingMod,
+    dictationMod,
+    filesViewMod,
+    vaultTableMod,
+    vaultDetailMod,
+  ] = await Promise.all([
+    import(new URL("./lock-screen.js?wave74", import.meta.url).href),
+    import(new URL("./uninstall-app-confirm.js?wave74", import.meta.url).href),
+    import(new URL("./settings-notifications.js?wave74", import.meta.url).href),
+    import(new URL("./sim-unlock-sheet.js?wave74", import.meta.url).href),
+    import(new URL("./programs/phone/incoming-call-surface.js?wave74", import.meta.url).href),
+    import(new URL("./phone-field-dictation.js?wave74", import.meta.url).href),
+    import("./programs/files/files-browser-view.js"),
+    import("./programs/vault-secret-table.js"),
+    import("./programs/vault-entry-detail.js"),
+  ])
+
+  for (const id of [
+    "lock-screen",
+    "pin-keypad",
+    "uninstall-app-confirm",
+    "settings-notifications",
+    "sim-unlock-sheet",
+    "incoming-call-surface",
+    "phone-field-dictation",
+  ]) {
+    assert.ok(
+      document.head.querySelector(`style[data-chariox-sheet="${id}"]`),
+      `expected ${id} stylesheet prewarmed in document.head on module load`,
+    )
+  }
+
+  for (const [label, component] of [
+    ["DeviceLockScreen", lockMod.DeviceLockScreen],
+    ["UninstallAppConfirm", uninstallMod.default],
+    ["SettingsNotificationsPage", notifSettingsMod.default],
+    ["SimUnlockSheet", simMod.SimUnlockSheet],
+    ["PhoneSimUnlockPrompt", simMod.default],
+    ["IncomingCallSurface", incomingMod.IncomingCallSurface],
+    ["PhoneFieldDictation", dictationMod.PhoneFieldDictation],
+    ["FilesBrowserView", filesViewMod.FilesBrowserView],
+    ["VaultSecretTable", vaultTableMod.VaultSecretTable],
+    ["VaultEntryDetail", vaultDetailMod.VaultEntryDetail],
+  ] as const) {
+    assert.equal(
+      (component as unknown as { $$typeof?: symbol }).$$typeof,
+      memoSym,
+      `${label} must be wrapped in React.memo`,
+    )
+  }
+})

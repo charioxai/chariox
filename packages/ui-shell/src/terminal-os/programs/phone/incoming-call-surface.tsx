@@ -18,8 +18,8 @@ import { CallTranscript } from "./call-transcript.js"
 import { PhoneWindow } from "./phone-window.js"
 import { CompactPersonCallBanner, personCallBannerStyles } from "./person-call-banner.js"
 import { CallBanners, CallDock, CallScreen } from "./call-layer.js"
-import { useHeadStyle } from "../../head-style.js"
-import { useEffect, useRef, useState, type FormEvent } from "react"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
+import { memo, useEffect, useRef, useState, type FormEvent } from "react"
 import {
   insertDictatedWords,
   type CallSnapshot,
@@ -428,7 +428,10 @@ function AgentTranscript({ entry, openViewLink }: {
   return <CallTranscript lines={lines} />
 }
 
-export function IncomingCallSurface({
+const incomingCallSurfaceStyles = notificationCenterStyles + incomingCallStyles + conversationMaterial + personCallBannerStyles
+warmHeadStyle("incoming-call-surface", incomingCallSurfaceStyles)
+
+export const IncomingCallSurface = memo(function IncomingCallSurface({
   entries,
   agentCalls = [],
   answered = [],
@@ -483,7 +486,7 @@ export function IncomingCallSurface({
   readonly onRemoteAudioAction?: ((action: "mute" | "unmute" | "switch_to_phone" | "hangup") => void) | undefined
   readonly now?: (() => number) | undefined
 }) {
-  useHeadStyle("incoming-call-surface", notificationCenterStyles + incomingCallStyles + conversationMaterial + personCallBannerStyles)
+  useHeadStyle("incoming-call-surface", incomingCallSurfaceStyles)
   const audioNavigator: Pick<Navigator, "requestKernel" | "watchKernelFeed"> =
     navigator?.requestKernel && navigator?.watchKernelFeed
       ? { requestKernel: navigator.requestKernel, watchKernelFeed: navigator.watchKernelFeed }
@@ -1003,4 +1006,4 @@ export function IncomingCallSurface({
       ) : null}
     </>
   )
-}
+})

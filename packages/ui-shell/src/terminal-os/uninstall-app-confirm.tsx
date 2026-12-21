@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared confirmation dialog for uninstalling a Chariox App from Desktop, Launcher, Dock, Phone, or Settings > Apps.
 // Always calls the existing UninstallApp kernel request via terminal-domain with expected_generation and optional delete_data.
-import { useState } from "react"
+import { memo, useState } from "react"
 import { uninstallInstalledApp, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 
 import { Overlay } from "./overlay.js"
-import { useHeadStyle } from "./head-style.js"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { uninstallAppConfirmStyles } from "./uninstall-app-confirm-styles.js"
+
+warmHeadStyle("uninstall-app-confirm", uninstallAppConfirmStyles)
 
 export interface UninstallAppTarget {
   readonly kernelId: KernelId
@@ -21,7 +23,7 @@ export interface UninstallAppTarget {
 
 export type WatchReinstall = (dismiss: () => void) => () => void
 
-export default function UninstallAppConfirm({ navigator, target, host, onClose, onUninstalled }: {
+const UninstallAppConfirm = memo(function UninstallAppConfirm({ navigator, target, host, onClose, onUninstalled }: {
   readonly navigator: Navigator
   readonly target: UninstallAppTarget
   readonly host?: HTMLElement
@@ -79,4 +81,6 @@ export default function UninstallAppConfirm({ navigator, target, host, onClose, 
       </div>
     </Overlay>
   )
-}
+})
+
+export default UninstallAppConfirm
