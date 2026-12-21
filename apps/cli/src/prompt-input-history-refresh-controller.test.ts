@@ -114,10 +114,28 @@ test("prompt input history refresh controller reports scheduled refresh failures
 })
 
 test("prompt input history refresh controller clears a pending timer", () => {
-  const { controller, timers } = createHarness()
+  const { controller, refreshes, timers } = createHarness()
 
   controller.schedule("s1")
   controller.clearTimer()
 
   assert.equal(timers[0]?.cleared, true)
+  timers[0]?.callback()
+  assert.deepEqual(refreshes, [])
+})
+
+test("prompt input history refresh controller normalizes NaN delayMs to 0", () => {
+  const timers: FakeTimer[] = []
+  const controller = createPromptInputHistoryRefreshController<FakeTimer>({
+    delayMs: Number.NaN,
+    scheduleTimer(callback, delayMs) {
+      const timer = { callback, delayMs, cleared: false }
+      timers.push(timer)
+      return timer
+    },
+    clearTimer(timer) { timer.cleared = true },
+    refreshHistory: async () => {},
+  })
+  controller.schedule("s1")
+  assert.equal(timers[0]?.delayMs, 0)
 })

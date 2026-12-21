@@ -435,3 +435,11 @@ test("MP-08/MP-10/MP-11 only the latest pending model selection applies", async 
   await Promise.all([first, second])
   assert.equal(h.profileUpdates().length, 1)
 })
+
+test("provider selection ignores superseded concurrent catalog loads", async () => {
+  const h = createHarness({attached: true})
+  const first = h.controller.applyProviderSelection("opencode")
+  const second = h.controller.applyProviderSelection("opencode")
+  await Promise.all([first, second])
+  assert.equal(h.profileUpdates().length, 1)
+})
