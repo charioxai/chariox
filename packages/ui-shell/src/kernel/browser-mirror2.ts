@@ -1009,7 +1009,11 @@ export class BrowserMirror2Renderer {
         const id = this.ids.get(el)
         if (id && this.records.get(id)?.kind === 'mask') return
         if (el.localName === 'style' || el.localName === 'script') return
-        if (el.shadowRoot && this.ids.has(el.shadowRoot)) collectTexts(el.shadowRoot, out, depth + 1)
+        if (el.shadowRoot && this.ids.has(el.shadowRoot)) { collectTexts(el.shadowRoot, out, depth + 1); return }
+        if (el.localName === 'slot') {
+          const assigned = (el as HTMLSlotElement).assignedNodes?.()
+          if (assigned && assigned.length) { for (const child of assigned) collectTexts(child, out, depth + 1); return }
+        }
       } else if (root.nodeType === 3) {
         const id = this.ids.get(root)
         if (id && this.records.get(id)?.kind === 'text' && (root as Text).data.length > 0) out.push({ id, node: root as Text })
@@ -1812,10 +1816,35 @@ export class BrowserMirror2Renderer {
         frame = frame.ownerDocument.defaultView?.frameElement
       }
     }, { capture: true, passive: false })
+    const nextComposed = (cur: Element): Element | null => {
+      const slot = cur.assignedSlot
+      if (slot) return slot
+      if (cur.parentElement) return cur.parentElement
+      return (cur.getRootNode?.() as ShadowRoot | undefined)?.host ?? null
+    }
+    const composedClosest = (el: Element | null, selector: string): Element | null => {
+      for (let cur: Element | null = el, depth = 0; cur && depth < 512; cur = nextComposed(cur), depth++) {
+        if (cur.matches?.(selector)) return cur
+      }
+      return null
+    }
+    const composedContains = (ancestor: Element, desc: Element | null): boolean => {
+      for (let cur: Element | null = desc, depth = 0; cur && depth < 512; cur = nextComposed(cur), depth++) {
+        if (cur === ancestor) return true
+      }
+      return false
+    }
     const target = (event: Event): Element | null => { const node = event.composedPath()[0] as Node; return node?.nodeType === 1 ? node as Element : node?.parentElement ?? null }
     const element = (event: Event): { id: string; el: Element } | null => {
-      for (let el = target(event); el; el = el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)) { const id = this.ids.get(el); if (id && this.records.get(id)?.kind !== 'text') return this.records.get(id)?.kind === 'mask' ? null : { id, el } }
-      return null
+      let found: { id: string; el: Element } | null = null
+      for (let el = target(event), depth = 0; el && depth < 512; el = nextComposed(el), depth++) {
+        const id = this.ids.get(el)
+        if (!id) continue
+        const kind = this.records.get(id)?.kind
+        if (kind === 'mask') return null
+        if (!found && kind !== 'text') found = { id, el }
+      }
+      return found
     }
     const offset = (el: Element, event: MouseEvent, r: DOMRect = el.getBoundingClientRect()): { x: number; y: number } => ({ x: event.clientX - r.left, y: event.clientY - r.top })
     // A click that ends a text drag selects; it is not forwarded as a click.
@@ -1825,14 +1854,8 @@ export class BrowserMirror2Renderer {
     let mousePress = false, mousePressTimer: ReturnType<typeof setTimeout> | undefined
     const clearMousePress = (): void => { if (mousePressTimer !== undefined) { clearTimeout(mousePressTimer); mousePressTimer = undefined }; mousePress = false }
     const flushPointerFocus = (): void => { const id = this.pointerFocus; this.pointerFocus = null; if (id && !this.disposed) { this.focusSent = id; this.enqueue({ kind: 'focus', node_id: id }) } else if (!this.disposed) this.settleFocus() }
-    const interactiveOf = (el: Element): Element | null => el.closest?.('button,a[href],label,[role="button"],[role="link"],summary') ?? null
+    const interactiveOf = (el: Element): Element | null => composedClosest(el, 'button,a[href],label,[role="button"],[role="link"],summary')
     // Touch scrolling runs natively on the compositor unless the target or its composed ancestors disallow touch panning (canvas, draggable, or effective touch-action blocking both axes).
-    const nextComposed = (cur: Element): Element | null => {
-      const slot = cur.assignedSlot
-      if (slot) return slot
-      if (cur.parentElement) return cur.parentElement
-      return (cur.getRootNode?.() as ShadowRoot | undefined)?.host ?? null
-    }
     const touchDrags = (el: Element): boolean => {
       for (let cur: Element | null = el, depth = 0; cur && depth < 512; cur = nextComposed(cur), depth++) {
         if (['input', 'textarea', 'select'].includes(cur.localName)) return false
@@ -1993,7 +2016,13 @@ export class BrowserMirror2Renderer {
         this.onContextMenu({ clientX, clientY, ...(linkUrl ? { linkUrl } : {}), editable, selectionText, canSelectAll: true, targetNodeId: hit.id })
       })
     })
-    const selecting = (el: Element): boolean => !el.closest('input,textarea,button,select,[contenteditable]') && selectionOverlaps(doc.getSelection(), el)
+    const selecting = (el: Element): boolean => {
+      if (composedClosest(el, 'input,textarea,button,select')) return false
+      if ((el as HTMLElement).isContentEditable) return false
+      const ce = el.closest('[contenteditable]')
+      if (ce && ce.getAttribute('contenteditable')?.trim().toLowerCase() !== 'false') return false
+      return selectionOverlaps(doc.getSelection(), el)
+    }
     const multiClickEditing = (el: Element, detail: number): boolean => {
       if (detail < 2) return false
       const field = el.closest('input,textarea') as HTMLInputElement | HTMLTextAreaElement | null
@@ -2008,12 +2037,12 @@ export class BrowserMirror2Renderer {
     on('click', event => {
       const hit = element(event)
       if (pressed && !pressed.el.isConnected) {
-        const sameInteractive = Boolean(hit && pressed.interactive && pressed.interactive.isConnected && pressed.interactive.contains?.(hit.el))
+        const sameInteractive = Boolean(hit && pressed.interactive && pressed.interactive.isConnected && composedContains(pressed.interactive, hit.el))
         if (!sameInteractive) { event.preventDefault(); pressed = null; dragged = false; clearMousePress(); this.pointerFocus = null; return }
         pressed = null
       }
       if (hit && picked(hit.el)) { clearMousePress(); flushPointerFocus(); return }
-      const directToggle = Boolean(hit && !dragged && !selecting(hit.el) && this.toggleInputOf(hit.el, false) && !hit.el.closest('a[href]'))
+      const directToggle = Boolean(hit && !dragged && !selecting(hit.el) && this.toggleInputOf(hit.el, false) && !composedClosest(hit.el, 'a[href]'))
       if (!directToggle) event.preventDefault()
       const multiEdit = Boolean(hit && multiClickEditing(hit.el, (event as MouseEvent).detail))
       if (!hit || dragged || multiEdit || selecting(hit.el)) {
