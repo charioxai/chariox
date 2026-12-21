@@ -14,15 +14,19 @@ export type TranscriptHistoryDeferrableEntry = TranscriptHistoryFragmentRange & 
   historyDeferred?: boolean | undefined
 }
 
+function nonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+}
+
 export function sessionHistoryFragmentsAreAdjacent(
   older: SessionHistoryFragmentRange | null | undefined,
   newer: SessionHistoryFragmentRange | null | undefined,
 ): boolean {
-  return typeof older?.entry_index === "number"
-    && typeof newer?.entry_index === "number"
+  return nonNegativeSafeInt(older?.entry_index)
+    && nonNegativeSafeInt(newer?.entry_index)
     && older.entry_index === newer.entry_index
-    && typeof older.fragment_end === "number"
-    && typeof newer.fragment_start === "number"
+    && nonNegativeSafeInt(older.fragment_end)
+    && nonNegativeSafeInt(newer.fragment_start)
     && older.fragment_end === newer.fragment_start
 }
 
@@ -30,18 +34,18 @@ export function transcriptHistoryFragmentsAreAdjacent(
   older: TranscriptHistoryFragmentRange | null | undefined,
   newer: TranscriptHistoryFragmentRange | null | undefined,
 ): boolean {
-  return typeof older?.historyEntryIndex === "number"
-    && typeof newer?.historyEntryIndex === "number"
+  return nonNegativeSafeInt(older?.historyEntryIndex)
+    && nonNegativeSafeInt(newer?.historyEntryIndex)
     && older.historyEntryIndex === newer.historyEntryIndex
-    && typeof older.historyFragmentEnd === "number"
-    && typeof newer.historyFragmentStart === "number"
+    && nonNegativeSafeInt(older.historyFragmentEnd)
+    && nonNegativeSafeInt(newer.historyFragmentStart)
     && older.historyFragmentEnd === newer.historyFragmentStart
 }
 
 export function transcriptHistoryFragmentShouldDefer(
   entry: TranscriptHistoryFragmentRange,
 ): boolean {
-  return typeof entry.historyFragmentStart === "number" && entry.historyFragmentStart > 0
+  return nonNegativeSafeInt(entry?.historyFragmentStart) && entry.historyFragmentStart > 0
 }
 
 export function applyTranscriptHistoryDeferral<T extends TranscriptHistoryDeferrableEntry>(entry: T): T {
