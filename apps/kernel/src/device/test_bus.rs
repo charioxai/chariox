@@ -80,6 +80,7 @@ impl PrivateBus {
             rfkill_dir: dir.join("no-rfkill-state"),
             lock_state_path: dir.join("device-lock.json"),
             devices: Default::default(),
+            ringer_volume_path: Some(dir.join("call-volume.json")),
             waits: super::DeviceWaits {
                 call: wait,
                 wifi_join: wait,
