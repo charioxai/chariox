@@ -784,8 +784,12 @@ test("Store install clears waiting banner and restores Get cleanly when approval
   const ring = shell.doc.querySelector(ringSel)
   assert.ok(ring !== null, "circular progress ring replaces Get button")
   assert.equal(ring.textContent?.trim(), "", "progress ring shows no number text")
+  assert.equal(ring.getAttribute("role"), "progressbar")
   assert.equal(ring.getAttribute("data-store-install-progress"), "indeterminate", "waiting for approval reports no measured progress, so the ring must not show a fraction")
+  assert.equal(shell.doc.querySelector(`${ringSel} svg`)?.getAttribute("data-indeterminate"), "true", "ring spins while waiting for approval")
   assert.equal(ring.getAttribute("aria-valuenow"), null, "no invented percentage while waiting for approval")
+  assert.equal(ring.getAttribute("aria-valuetext"), null, "no percentage text while waiting for approval")
+  assert.ok(!/\d\s*%/.test(shell.doc.querySelector("[data-store-window]")?.textContent ?? ""), "no percentage anywhere in the Store while waiting for approval")
   assert.equal(ring.getAttribute("aria-label"), "Waiting for your approval…")
 
   // Wait for poll #2 ("cancelled") to clear the progress ring and restore "Get" cleanly.
@@ -795,20 +799,9 @@ test("Store install clears waiting banner and restores Get cleanly when approval
   assert.ok(!shell.doc.querySelector("[data-store-action-error]"), "owner cancellation does not show a red error alert")
 })
 
-test("Row 1419: Store install ring follows the kernel-reported phase with no invented progress (no number, no top banner) and renders cleanly at 360x780 and 1280x800", async t => {
-  const { readStoreInstallProgress } = await import("./data/use-app-store.js")
+test("Row 1419: Store install ring stays indeterminate through every kernel-reported phase, with no percentage, no number and no top banner, and renders cleanly at 360x780 and 1280x800", async t => {
   // The kernel's Store install contract (Store install_started / AppInstallOperationStatus -> AppInstallOperationSummary)
-  // reports a lifecycle phase and no measured fraction or byte counts, so every running phase is indeterminate.
-  const summary = (phase: string) => ({ request_id: "r1", phase, installation_id: null, generation: null, package_digest: "sha256:00", interaction_id: null, failure: null })
-  assert.equal(readStoreInstallProgress(null), null)
-  assert.equal(readStoreInstallProgress({ phase: "unknown" }), null)
-  for (const phase of ["preparing", "awaiting_approval", "queued", "starting"]) {
-    assert.equal(readStoreInstallProgress(summary(phase)), null, `${phase}: a lifecycle phase is not measured progress`)
-    // Fields the kernel contract does not define are never read as progress.
-    assert.equal(readStoreInstallProgress({ ...summary(phase), downloaded_bytes: 250_000, total_bytes: 1_000_000, progress: 0.5 }), null, `${phase}: fields outside the kernel contract are ignored`)
-  }
-  assert.equal(readStoreInstallProgress(summary("committed")), 1, "committed is the kernel's reported completion")
-
+  // reports a lifecycle phase and no measured fraction or byte counts, so the ring stays indeterminate until it clears.
   const shell = await mount(t)
   const original = shell.kernel.send.bind(shell.kernel)
   let appStatus: "not_installed" | "installed" = "not_installed"
@@ -965,8 +958,11 @@ test("Row 1419: Store install ring follows the kernel-reported phase with no inv
     const ring = shell.doc.querySelector(cardRingSel)
     assert.ok(ring !== null, `${where}: ring present`)
     assert.equal(ring.getAttribute("data-store-install-progress"), "indeterminate", `${where}: no measured progress, ring is indeterminate`)
+    assert.equal(ring.getAttribute("role"), "progressbar", `${where}: ring is a progressbar`)
     assert.equal(ring.getAttribute("aria-valuenow"), null, `${where}: no invented percentage`)
+    assert.equal(ring.getAttribute("aria-valuetext"), null, `${where}: no percentage text`)
     assert.equal(ring.getAttribute("data-store-progress-value"), null, `${where}: no invented fraction`)
+    assert.ok(!/\d\s*%/.test(shell.doc.querySelector("[data-store-window]")?.textContent ?? ""), `${where}: no percentage anywhere in the Store`)
     assert.equal(ring.getAttribute("aria-label"), label, `${where}: ring follows the kernel-reported phase`)
     assert.equal(shell.doc.querySelector(`${cardRingSel} svg`)?.getAttribute("data-indeterminate"), "true", `${where}: ring spins`)
     assert.equal(ring.textContent?.trim(), "", `${where}: no number text`)
@@ -992,7 +988,14 @@ test("Row 1419: Store install ring follows the kernel-reported phase with no inv
 
   // 3) Kernel reports committed -> ring clears and Open button renders cleanly.
   releasePolls = true
-  for (let i = 0; i < 120 && !shell.doc.querySelector("[data-store-detail='com.chariox.mail'] [data-store-action='open']"); i++) await settle()
+  for (let i = 0; i < 120 && !shell.doc.querySelector("[data-store-detail='com.chariox.mail'] [data-store-action='open']"); i++) {
+    const ring = shell.doc.querySelector("[data-store-install-progress]")
+    if (ring) {
+      assert.equal(ring.getAttribute("data-store-install-progress"), "indeterminate", "the ring never becomes a determinate fill, even on committed")
+      assert.equal(ring.getAttribute("aria-valuenow"), null, "no percentage on the way to committed")
+    }
+    await settle()
+  }
   assert.ok(!shell.doc.querySelector("[data-store-install-progress]"), "progress ring clears on completion")
   assert.equal(shell.doc.querySelector("[data-store-detail='com.chariox.mail'] [data-store-action='open']")?.textContent?.trim(), "Open")
 
@@ -1027,6 +1030,8 @@ test("Row 1419: Store install ring follows the kernel-reported phase with no inv
       try {
         await page.setContent(wrapHtml(markupBusy, look, vp.compact))
         const m10 = await page.evaluate(() => {
+          // The ring spins; hold the spin on its first frame so the box of the rotated svg is measured unrotated.
+          for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = 0 }
           const wrap = document.querySelector<HTMLElement>("[data-store-install-progress]")!
           const svgEl = wrap.querySelector<SVGSVGElement>("svg")!
           const fill = wrap.querySelector<SVGCircleElement>(".store-progress-fill")!

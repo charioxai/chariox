@@ -386,7 +386,6 @@ const STORE_CSS = `
   stroke: var(--accent);
   stroke-width: calc(var(--px) * 3);
   stroke-linecap: round;
-  transition: stroke-dashoffset calc(var(--ms) * 220) ease;
 }
 @keyframes store-progress-spin {
   from { transform: rotate(-90deg); }
@@ -395,9 +394,6 @@ const STORE_CSS = `
 @media (prefers-reduced-motion: reduce) {
   .store-progress-ring[data-indeterminate="true"] {
     animation: none;
-  }
-  .store-progress-fill {
-    transition: none;
   }
 }
 .store-card-error {

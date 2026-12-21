@@ -23,8 +23,6 @@ export interface StoreInstallTracker {
   readonly kernelId: KernelId
   readonly requestId: string
   readonly label: string
-  /** Measured install progress in [0, 1] reported by the kernel, or null while indeterminate. */
-  readonly progress: number | null
 }
 
 export interface StoreActionError {
@@ -80,18 +78,6 @@ export function plainStoreErrorMessage(err: unknown, mode: "read" | "install"): 
   return mode === "install"
     ? "Couldn't start the install right now. Try again in a moment."
     : "The Store isn't reachable right now. Try again in a moment."
-}
-
-/**
- * Measured install progress in [0, 1], or null while indeterminate. Reads only the kernel's Store install contract
- * (`install_started` / `AppInstallOperationStatus` -> `AppInstallOperationSummary`). That contract reports a lifecycle
- * phase but no byte counts or fraction: the kernel finishes the package download before it answers `install_started`.
- * So every running phase is indeterminate; only `committed` (the kernel's reported completion) is a full ring.
- * Never estimate progress from the phase or from fields outside the contract.
- */
-export function readStoreInstallProgress(operation: unknown): number | null {
-  if (!operation || typeof operation !== "object") return null
-  return (operation as { phase?: unknown }).phase === "committed" ? 1 : null
 }
 
 function phaseLabel(phase: string): string {
@@ -286,7 +272,7 @@ export function useAppStore(
     if (!targetKernelId || installing) return
     clearPoll()
     const requestId = `store-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
-    setInstalling({ appId: app.appId, kernelId: targetKernelId, requestId, label: "Installing", progress: null })
+    setInstalling({ appId: app.appId, kernelId: targetKernelId, requestId, label: "Installing" })
     setActionErrorByScope(null)
     try {
       const op = await installStoreApp(req => navigator.requestKernel(targetKernelId, req), {
@@ -294,20 +280,14 @@ export function useAppStore(
         version: app.version,
         requestId,
       })
-      setInstalling({
-        appId: app.appId,
-        kernelId: targetKernelId,
-        requestId: op.requestId,
-        label: phaseLabel(op.phase),
-        progress: readStoreInstallProgress(op),
-      })
+      setInstalling({ appId: app.appId, kernelId: targetKernelId, requestId: op.requestId, label: phaseLabel(op.phase) })
 
       let attempts = 0
       const poll = async () => {
         attempts += 1
         try {
           const statusRes = await navigator.requestKernel(targetKernelId, getAppInstallOperationRequest(op.requestId))
-          const rawOp = (statusRes as { AppInstallOperationStatus?: { operation?: Record<string, unknown> } })?.AppInstallOperationStatus?.operation
+          const rawOp = (statusRes as { AppInstallOperationStatus?: { operation?: { phase?: string } } })?.AppInstallOperationStatus?.operation
           const progress = readAppInstallOperation(statusRes, op.requestId)
           if (progress.state === "done") {
             clearPoll()
@@ -328,21 +308,8 @@ export function useAppStore(
             }
             return
           }
-          const nextRatio = readStoreInstallProgress(rawOp)
-          const nextPhase = typeof rawOp?.phase === "string" ? phaseLabel(rawOp.phase) : null
-          if (nextRatio !== null || nextPhase !== null) {
-            setInstalling(prev => {
-              if (!prev || prev.requestId !== op.requestId) return prev
-              const mergedProgress = nextRatio === null
-                ? prev.progress
-                : prev.progress === null
-                  ? nextRatio
-                  : Math.max(prev.progress, nextRatio)
-              const mergedLabel = nextPhase ?? prev.label
-              return mergedProgress === prev.progress && mergedLabel === prev.label
-                ? prev
-                : { ...prev, label: mergedLabel, progress: mergedProgress }
-            })
+          if (rawOp?.phase) {
+            setInstalling(prev => (prev && prev.requestId === op.requestId ? { ...prev, label: phaseLabel(rawOp.phase!) } : prev))
           }
         } catch {
           // Keep waiting while kernel prepares or awaits owner approval.
