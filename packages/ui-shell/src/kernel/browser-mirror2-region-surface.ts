@@ -510,25 +510,25 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (video !== element) video.remove()
     lastVideoFrame = undefined; lastSnapshot = undefined
     const snapshotCanvas = paintHasFrame ? paint : (!workerTrack ? lastSource : undefined)
-    if (overlay && stream && snapshotCanvas && element.isConnected && validPlacement) {
-      // The sandboxed mirror draws no canvas bitmap: the held frame is an image.
-      const doc = video.ownerDocument, snap = doc.createElement('img')
-      snap.src = snapshotCanvas.toDataURL?.('image/jpeg', 0.85) ?? paint.toDataURL('image/jpeg', 0.85); snap.style.cssText = video.style.cssText; snap.setAttribute('data-chariox-region-held', '')
-      const heldClip = clip
+    const mountHeldPatch = (doc: Document, snap: HTMLImageElement, heldClip: Mirror2RegionGeometry | undefined, fixedSize?: [number, number]) => {
+      if (!doc.documentElement) { release(element); return }
       const placeHeld = (): boolean => {
         if (!element.isConnected || !snap.isConnected) { release(element); return false }
         const r = rootRect(element, owner), view = r.doc.defaultView
         if (!view || r.width < 1 || r.height < 1) { release(element); return false }
         const x = r.x + (heldClip?.x ?? 0), y = r.y + (heldClip?.y ?? 0)
-        const wVal = heldClip?.width ?? width, hVal = heldClip?.height ?? height
-        const cp = overlayClipPath(x, y, wVal, hVal, ancestorClipRect(element, owner))
+        const wVal = heldClip?.width ?? fixedSize?.[0] ?? r.width
+        const hVal = heldClip?.height ?? fixedSize?.[1] ?? r.height
+        const z = patchZoom(snap, view)
+        const clipBounds = ancestorClipRect(element, owner)
+        const cp = overlayClipPath(x / z, y / z, wVal / z, hVal / z, clipBounds && { left: clipBounds.left / z, top: clipBounds.top / z, right: clipBounds.right / z, bottom: clipBounds.bottom / z })
         const offViewport = view.innerWidth > 0 && view.innerHeight > 0 && (x + wVal <= 0 || x >= view.innerWidth || y + hVal <= 0 || y >= view.innerHeight)
         if (!cp.visible || offViewport) { release(element); return false }
-        snap.style.setProperty('width', `${wVal}px`, 'important'); snap.style.setProperty('height', `${hVal}px`, 'important')
-        snap.style.setProperty('left', `${x + view.scrollX}px`, 'important'); snap.style.setProperty('top', `${y + view.scrollY}px`, 'important')
+        snap.style.setProperty('width', `${wVal / z}px`, 'important'); snap.style.setProperty('height', `${hVal / z}px`, 'important')
+        snap.style.setProperty('left', `${(x + view.scrollX) / z}px`, 'important'); snap.style.setProperty('top', `${(y + view.scrollY) / z}px`, 'important')
         const b = snap.getBoundingClientRect()
         if (Math.abs(b.x - x) > 0.5 || Math.abs(b.y - y) > 0.5) {
-          snap.style.setProperty('left', `${x + view.scrollX + x - b.x}px`, 'important'); snap.style.setProperty('top', `${y + view.scrollY + y - b.y}px`, 'important')
+          snap.style.setProperty('left', `${(x + view.scrollX + x - b.x) / z}px`, 'important'); snap.style.setProperty('top', `${(y + view.scrollY + y - b.y) / z}px`, 'important')
         }
         if (cp.css) snap.style.setProperty('clip-path', cp.css, 'important')
         else snap.style.removeProperty('clip-path')
@@ -538,6 +538,12 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       const cleanup = watchOverlayMovement(element, doc, owner, () => { placeHeld() }, false)
       held.set(element, { node: snap, timer: setTimeout(() => release(element), HOLD_MS), cleanup })
       placeHeld()
+    }
+    if (overlay && stream && snapshotCanvas && element.isConnected && validPlacement) {
+      // The sandboxed mirror draws no canvas bitmap: the held frame is an image.
+      const doc = video.ownerDocument, snap = doc.createElement('img')
+      snap.src = snapshotCanvas.toDataURL?.('image/jpeg', 0.85) ?? paint.toDataURL('image/jpeg', 0.85); snap.style.cssText = video.style.cssText; snap.setAttribute('data-chariox-region-held', '')
+      mountHeldPatch(doc, snap, clip, [width, height])
     } else if (holdDirectVideo) {
       const r = rootRect(element, owner), rView = r.doc.defaultView
       if (rView && r.width > 0 && r.height > 0 && r.doc.documentElement) {
@@ -547,14 +553,9 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
           const [key, value] = PATCH_STYLE_ENTRIES[i]!
           snap.style.setProperty(key, value, 'important')
         }
-        snap.style.setProperty('left', `${r.x + rView.scrollX}px`, 'important')
-        snap.style.setProperty('top', `${r.y + rView.scrollY}px`, 'important')
-        snap.style.setProperty('width', `${r.width}px`, 'important')
-        snap.style.setProperty('height', `${r.height}px`, 'important')
         snap.style.setProperty('object-fit', 'fill', 'important')
         snap.setAttribute('data-chariox-region-held', '')
-        release(element); patchBackdrop(r.doc); r.doc.documentElement.append(snap); raisePatch(snap)
-        held.set(element, { node: snap, timer: setTimeout(() => release(element), HOLD_MS) })
+        mountHeldPatch(r.doc, snap, undefined)
       } else release(element)
     } else if (overlay || originalVideo) release(element)
     if (iframe) { iframe.setAttribute('sandbox', ''); iframe.removeAttribute('srcdoc') }

@@ -14,9 +14,10 @@ const compositing = (style: CSSStyleDeclaration): boolean =>
   style.filter !== 'none' || !translation(style.transform) || style.rotate !== 'none' || style.scale !== 'none' || Number(style.opacity) < 1 || style.mixBlendMode !== 'normal' || hasMask(style.maskImage) || hasMask((style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage)
 
 // A mirrored <video> renders its stream into its content box, while the kernel captures its border box.
-// Border, padding, or object-fit:none would apply twice on the <video>, so promote it to a root patch.
+// Border, padding, or object-fit:none/scale-down would shrink or apply twice on the <video>, so promote it to a root patch.
 const videoBoxInset = (style: CSSStyleDeclaration): boolean =>
   style.objectFit === 'none' ||
+  style.objectFit === 'scale-down' ||
   parseFloat(style.borderTopWidth) > 0 ||
   parseFloat(style.borderRightWidth) > 0 ||
   parseFloat(style.borderBottomWidth) > 0 ||
