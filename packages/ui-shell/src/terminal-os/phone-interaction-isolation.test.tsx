@@ -11568,3 +11568,65 @@ test("1394 Wave 118: NotificationCenter defers seen_at_ms past phone slide-in an
     host.remove()
   }
 })
+
+test("1394 Wave 119: clearActiveDeskFocus and selectTabAssistant preserve structural sharing with 0 structuredClone calls", async () => {
+  const { clearActiveDeskFocus } = await import("./index.js")
+  const { selectTabAssistant } = await import("./assistants/assistant-actions.js")
+  const { readFileSync } = await import("node:fs")
+
+  const siblingFrame = { id: "w-settings", kind: "feature", feature: { id: "settings" }, title: "Settings" }
+  const singleAssistantFrame = { id: "w-ast-1", kind: "feature", feature: { id: "assistants", assistantKey: "a1" }, title: "Assistants" }
+  const multiSiblingTab = { id: "t-other", kind: "feature", feature: { id: "files" }, title: "Files" }
+  const multiAssistantFrame = {
+    id: "w-ast-2",
+    activeTabId: "t-ast",
+    tabs: [
+      { id: "t-ast", kind: "feature", feature: { id: "assistants", assistantKey: "a1" }, title: "Assistants" },
+      multiSiblingTab,
+    ],
+  }
+  const desk2 = { id: "desk-2", windows: [{ id: "w-d2", kind: "feature", feature: { id: "files" }, title: "Files" }], tiling: null, focusedWindowId: "w-d2" }
+  const state = {
+    version: 1 as const,
+    activeDeskId: "desk-1",
+    desks: [
+      { id: "desk-1", windows: [siblingFrame, singleAssistantFrame, multiAssistantFrame], tiling: null, focusedWindowId: "w-settings" },
+      desk2,
+    ],
+  } as unknown as Parameters<typeof clearActiveDeskFocus>[0]
+
+  const realClone = globalThis.structuredClone
+  let clones = 0
+  globalThis.structuredClone = ((...args: Parameters<typeof structuredClone>) => {
+    clones += 1
+    return realClone(...args)
+  }) as typeof structuredClone
+
+  try {
+    const home = clearActiveDeskFocus(state)
+    assert.strictEqual(clones, 0)
+    assert.strictEqual(home.desks[0]!.focusedWindowId, null)
+    assert.strictEqual(home.desks[1], desk2)
+    assert.strictEqual(home.desks[0]!.windows, state.desks[0]!.windows)
+    assert.strictEqual(clearActiveDeskFocus(home), home)
+
+    const s1 = selectTabAssistant(state, "w-ast-1", "w-ast-1", "a2")
+    assert.strictEqual(clones, 0)
+    assert.strictEqual(s1.desks[1], desk2)
+    assert.strictEqual(s1.desks[0]!.windows[0], siblingFrame)
+    assert.strictEqual((s1.desks[0]!.windows[1]!.feature as { assistantKey?: string }).assistantKey, "a2")
+    assert.strictEqual(selectTabAssistant(s1, "w-ast-1", "w-ast-1", "a2"), s1)
+
+    const s2 = selectTabAssistant(state, "w-ast-2", "t-ast", null)
+    assert.strictEqual(clones, 0)
+    assert.strictEqual(s2.desks[1], desk2)
+    assert.strictEqual(s2.desks[0]!.windows[0], siblingFrame)
+    assert.strictEqual(s2.desks[0]!.windows[2]!.tabs![1], multiSiblingTab)
+    assert.strictEqual("assistantKey" in (s2.desks[0]!.windows[2]!.tabs![0]!.feature as object), false)
+  } finally {
+    globalThis.structuredClone = realClone
+  }
+
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /const returnToDesk = useCallback\(\(\) => change\?\.\(clearActiveDeskFocus\), \[change\]\)/)
+})

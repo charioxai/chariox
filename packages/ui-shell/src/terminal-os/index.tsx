@@ -20,7 +20,7 @@ import { createRoot } from "react-dom/client"
 import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
 import {
   deskName, activeDesk, activeTabForFrame, forgetRoomPlaces, savePanePlace, tabsForFrame, addDesk, favoriteRoomKey, arrangeRoomViewTiles, arrangeWindowTabs, closeRoomViewTile, closeRoomWindows, moveRoomView, removeRoomView, resizeRoomViews, selectRoomView, selectRoomSubAgent, setRoomSubAgents, toggleRoomViewsFullScreen, closeWindowTab, detachWindowTab, focusWindow, minimizeWindow, moveWindowTab, mostRecentlyFocused, openOrRevealRoomWindow, openRoomView, openWindow, removeDesk, retitleWindowTab, resizeSplit, setFloatRect, revealWindow, selectRoomWorkflow, setWorkflowSurface, takeRoomBrowserPage, takeRoomRevealHit, showWorkflowRun, selectWindowPromptTarget, selectWindowTab, shellPromptContext, switchDesk, switchShellMachine, isFrameVisibleOnDesk, isTabPutAway,
-  loadHeadersHidden, saveHeadersHidden, loadTopBarAutoHide, saveTopBarAutoHide, type ShellState, type WindowFrame, type WindowTab,
+  loadHeadersHidden, saveHeadersHidden, loadTopBarAutoHide, saveTopBarAutoHide, type Desk, type ShellState, type WindowFrame, type WindowTab,
 } from "@chariox/terminal-os-model"
 
 import { PasskeyContext } from "./passkey-context.js"
@@ -576,11 +576,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
       return focusWindow(selectWindowTab(revealWindow(switchDesk(current, deskId), windowId), windowId, tabId), windowId)
     })
   }, [popouts.focus, change])
-  const returnToDesk = useCallback(() => change?.(state => {
-    const next = structuredClone(state)
-    activeDesk(next).focusedWindowId = null
-    return next
-  }), [change])
+  const returnToDesk = useCallback(() => change?.(clearActiveDeskFocus), [change])
   const onPhoneCloseTab = useCallback((id: string, tab: string) => change?.(state => closeWindowTab(state, id, tab)), [change])
   const onOpenDesks = useCallback(() => setOverlay("desks"), [])
   const onOpenShortcuts = useCallback(() => setOverlay("shortcuts"), [])
@@ -1386,6 +1382,17 @@ const previewChange: Change = () => {}
 const emptyStringSet: ReadonlySet<string> = new Set()
 const emptyKernelChoices: readonly OutlineKernel[] = []
 const singletonKernelChoices = new WeakMap<OutlineKernel, readonly [OutlineKernel]>()
+
+/** Clears the active Desk's focused window with structural sharing (0 structuredClone) so swipe-home keeps every Desk and WindowFrame reference intact. */
+export function clearActiveDeskFocus(state: ShellState): ShellState {
+  const index = state.desks.findIndex(desk => desk.id === state.activeDeskId)
+  if (index === -1) return state
+  const current = state.desks[index]!
+  if (current.focusedWindowId === null) return state
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = { ...current, focusedWindowId: null }
+  return { ...state, desks }
+}
 
 export function desktopNeedsFullOutline(state: ShellState | null): boolean {
   if (!state) return false
