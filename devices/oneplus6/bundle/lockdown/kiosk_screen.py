@@ -272,7 +272,7 @@ def parse_lock_state_file(path):
     if not isinstance(data, dict):
         return False, False
     pin_configured = bool(data.get("pin_salt_b64")) and bool(data.get("pin_hash_b64"))
-    chariox_locked = bool(data.get("chariox_locked")) and pin_configured
+    chariox_locked = bool(data.get("chariox_locked"))
     return chariox_locked, pin_configured
 
 
@@ -364,11 +364,13 @@ class ScreenController:
         self._cover_release_deadline = None
         self._cancel_cover_release()
 
-    def _complete_power_off(self):
+    def _complete_power_off(self, now):
         self._pending_power_off = False
         if not self.display_off:
+            if self._set_display_power(False) is False:
+                self._wake(now, absorb_touch=False)
+                return
             self.display_off = True
-            self._set_display_power(False)
 
     def _hide_cover_now(self):
         self._cancel_release()
@@ -377,12 +379,12 @@ class ScreenController:
             self.cover_committed = False
             self._hide_cover()
 
-    def _request_blank(self):
+    def _request_blank(self, now):
         self._disarm_idle()
         self._cancel_release()
         self.screen_off = True
         if self.cover_visible and self.cover_committed:
-            self._complete_power_off()
+            self._complete_power_off(now)
             return
         self._pending_power_off = True
         if not self.cover_visible:
@@ -390,12 +392,12 @@ class ScreenController:
             self.cover_committed = False
             self._show_cover()
 
-    def on_cover_committed(self, _now):
+    def on_cover_committed(self, now):
         if not self.cover_visible:
             return None
         self.cover_committed = True
         if self._pending_power_off and self.screen_off:
-            self._complete_power_off()
+            self._complete_power_off(now)
             return "display_off"
         return "committed"
 
@@ -491,7 +493,7 @@ class ScreenController:
             if not self.ringing_in and not (was_pending and not self.screen_off):
                 if not self.screen_off:
                     self._blanked_by_lock_at = now
-                self._request_blank()
+                self._request_blank(now)
             elif not self.ringing_in and not self.screen_off and not self.cover_visible:
                 self._arm_idle(now)
         elif not self.locked and prev_locked:
@@ -534,7 +536,7 @@ class ScreenController:
                 self._lock_pending = True
                 self._locked_at = now
                 self._lock_paint_confirmed = False
-            self._request_blank()
+            self._request_blank(now)
             return "blank"
         if (
             self._blanked_by_lock_at is not None
@@ -567,7 +569,7 @@ class ScreenController:
     def on_idle_timeout(self, now):
         if self.locked and not self.screen_off and not self.cover_visible and not self.ringing_in:
             if self._idle_deadline is not None and now + 1e-6 >= self._idle_deadline:
-                self._request_blank()
+                self._request_blank(now)
                 return "blank"
         return None
 
@@ -764,11 +766,12 @@ class ScreenGuard:
 
     def _set_display_power(self, on):
         if on:
-            self.output_power.set_power(True)
+            ok = self.output_power.set_power(True)
             write_screen_state_file(self.screen_state_path, False, pid=os.getpid())
-        else:
-            write_screen_state_file(self.screen_state_path, True, pid=os.getpid())
-            self.output_power.set_power(False)
+            return ok
+        ok = self.output_power.set_power(False)
+        write_screen_state_file(self.screen_state_path, bool(ok), pid=os.getpid())
+        return ok
 
     def _sync_lock_file(self, *_):
         locked, pin_configured = parse_lock_state_file(self.lock_state_path)
@@ -833,9 +836,11 @@ class ScreenGuard:
                 buf,
             )
             self._input_watches[path] = (fd, source_id)
-        if missing_any and self._retry_attempts < 10:
-            self._retry_attempts += 1
+        if missing_any or not power_paths:
+            self._retry_attempts = min(self._retry_attempts + 1, 4)
             self._schedule_input_reattach()
+        else:
+            self._retry_attempts = 0
 
     def _schedule_input_reattach(self, *, reset_attempts=False):
         if reset_attempts:
@@ -843,13 +848,14 @@ class ScreenGuard:
         if self._retry_source is not None:
             return
         GLib = self._GLib
+        delay = min(15, 2 * (1 << max(0, self._retry_attempts - 1)))
 
         def retry():
             self._retry_source = None
             self._attach_input_devices()
             return False
 
-        self._retry_source = GLib.timeout_add_seconds(2, retry)
+        self._retry_source = GLib.timeout_add_seconds(delay, retry)
 
     def _detach_input(self, path, *, remove_source=True):
         entry = self._input_watches.pop(path, None)

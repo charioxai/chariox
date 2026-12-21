@@ -645,14 +645,135 @@ class KioskScreenTests(unittest.TestCase):
                 "chariox_locked": True,
             }))
             self.assertEqual(ks.parse_lock_state_file(lock_file), (True, True))
-            # Locked without a configured PIN is treated as unlocked (matches kernel).
+            # Locked without a configured PIN is preserved (swipe-to-unlock matches kernel).
             lock_file.write_text(json.dumps({"chariox_locked": True}))
-            self.assertEqual(ks.parse_lock_state_file(lock_file), (False, False))
+            self.assertEqual(ks.parse_lock_state_file(lock_file), (True, False))
+
+            # UI-initiated PIN-less lock blanks display and waking arms the 7s locked idle timer.
+            ctrl, events, scheduled, _releases = self._make_controller(auto_commit=True)
+            ctrl.set_initial_lock(False, False, 0.0)
+            ctrl.on_lock_changed(True, False, 10.0)
+            self.assertTrue(ctrl.screen_off)
+            self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
+            self.assertEqual(ctrl.on_touch(True, 15.0), "wake")
+            release_at = 15.0 + max(ks.WAKE_ABSORB_SECS, ks.LOCK_COVER_WAKE_PAINT_SECS)
+            self.assertEqual(ctrl.on_cover_release_timeout(release_at), "hide_cover")
+            self.assertEqual(scheduled[-1], ("schedule", 7.0))
 
             screen_file = tmp_path / "chariox-kiosk-screen.json"
             ks.write_screen_state_file(screen_file, True, pid=os.getpid())
             parsed = json.loads(screen_file.read_text())
             self.assertEqual(parsed, {"screen_blanked": True, "pid": os.getpid()})
+
+    def test_display_power_off_failure_does_not_wedge_screen_off_or_poison_state_file(self):
+        # When zwlr_output_power_v1 fails to power off the display, the controller must not
+        # wedge screen_off=True (which would make the next power press try to wake an already
+        # awake screen) and ScreenGuard must not poison chariox-kiosk-screen.json with True.
+        events = []
+        fail_off = [True]
+
+        def set_power(on):
+            events.append("display_on" if on else "display_off")
+            if not on and fail_off[0]:
+                return False
+            return True
+
+        ctrl = ks.ScreenController(
+            show_cover=lambda: events.append("show_cover"),
+            hide_cover=lambda: events.append("hide_cover"),
+            set_display_power=set_power,
+            schedule_idle=lambda secs: events.append(f"idle:{secs}"),
+            cancel_idle=lambda: None,
+            schedule_cover_release=lambda secs: events.append(f"release:{secs}"),
+            cancel_cover_release=lambda: None,
+        )
+        ctrl.set_initial_lock(False, True, 0.0)
+        ctrl.on_power_key(1, 1.0)
+        self.assertEqual(ctrl.on_power_key(0, 1.1), "blank")
+        ctrl.on_cover_committed(1.15)
+        self.assertFalse(ctrl.display_off)
+        self.assertFalse(ctrl.screen_off)
+        self.assertTrue(ctrl.cover_visible)
+        # Cover release timer must be scheduled so the user is never stranded on a black cover.
+        self.assertTrue(any(ev.startswith("release:") for ev in events))
+        # Once lock-paint settle completes, cover hides, idle timer arms, and touch works again.
+        ctrl.on_lock_changed(True, True, 1.2)
+        t_release = 1.1 + ks.LOCK_COVER_MIN_LOCK_AGE_SECS + 0.05
+        self.assertEqual(
+            ctrl.on_cover_release_timeout(t_release),
+            "hide_cover",
+        )
+        self.assertFalse(ctrl.cover_visible)
+        self.assertEqual(events[-1], "idle:7.0")
+        t_touch = t_release + ks.TOUCH_ACTIVITY_COALESCE_SECS + 0.1
+        self.assertEqual(ctrl.on_touch(True, t_touch), "reset_idle")
+
+        # Failed 7s locked-idle blank also releases the cover immediately (lock paint already
+        # settled) and restores touch + idle timer.
+        t_idle = t_touch + 7.0
+        self.assertEqual(ctrl.on_idle_timeout(t_idle), "blank")
+        ctrl.on_cover_committed(t_idle + 0.05)
+        self.assertFalse(ctrl.display_off)
+        self.assertFalse(ctrl.screen_off)
+        self.assertFalse(ctrl.cover_visible)
+        t_touch2 = t_idle + 0.05 + ks.TOUCH_ACTIVITY_COALESCE_SECS + 0.1
+        self.assertEqual(ctrl.on_touch(True, t_touch2), "reset_idle")
+
+        # Once output power recovers, the next power press blanks cleanly.
+        fail_off[0] = False
+        ctrl.on_power_key(1, t_touch2 + 1.0)
+        self.assertEqual(ctrl.on_power_key(0, t_touch2 + 1.1), "blank")
+        ctrl.on_cover_committed(t_touch2 + 1.15)
+        self.assertTrue(ctrl.display_off)
+        self.assertTrue(ctrl.screen_off)
+
+        # ScreenGuard._set_display_power(False) writes screen_blanked=False when set_power fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+            guard.screen_state_path = pathlib.Path(tmp) / "chariox-kiosk-screen.json"
+
+            class FailingOutputPower:
+                def __init__(self):
+                    self.result = False
+
+                def set_power(self, _on):
+                    return self.result
+
+            guard.output_power = FailingOutputPower()
+            self.assertFalse(guard._set_display_power(False))
+            self.assertFalse(json.loads(guard.screen_state_path.read_text())["screen_blanked"])
+            guard.output_power.result = True
+            self.assertTrue(guard._set_display_power(False))
+            self.assertTrue(json.loads(guard.screen_state_path.read_text())["screen_blanked"])
+
+    def test_input_attach_retries_when_power_devices_missing_and_beyond_ten_attempts(self):
+        scheduled = []
+
+        class FakeGLib:
+            @staticmethod
+            def timeout_add_seconds(secs, fn):
+                scheduled.append((secs, fn))
+                return len(scheduled)
+
+        guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+        guard._GLib = FakeGLib
+        guard._input_watches = {}
+        guard._retry_attempts = 0
+        guard._retry_source = None
+
+        orig_discover = ks.discover_input_devices
+        try:
+            ks.discover_input_devices = lambda: ([], [])
+            # Even after 12 consecutive empty/denied polls, kiosk_screen keeps retrying with
+            # bounded backoff (2, 4, 8, 15s cap) instead of permanently giving up.
+            for _ in range(12):
+                guard._retry_source = None
+                guard._attach_input_devices()
+            self.assertEqual(len(scheduled), 12)
+            self.assertEqual([s for s, _ in scheduled[:5]], [2, 4, 8, 15, 15])
+            self.assertEqual(scheduled[-1][0], 15)
+        finally:
+            ks.discover_input_devices = orig_discover
 
 
 if __name__ == "__main__":

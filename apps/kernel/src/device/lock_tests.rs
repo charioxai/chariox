@@ -77,12 +77,30 @@ async fn pin_lifecycle_backoff_persistence_and_redaction() {
         "PIN leaked into sanitized_payload: {payload_text}"
     );
 
-    // Locking without a PIN or shell fails with lock_pin_required.
-    let err = controller
+    // Locking without a PIN succeeds (swipe-to-unlock mode), persists across restart, and unlocks
+    // cleanly with an empty PIN.
+    let pinless_locked = controller
         .run_command(LockCommand::Lock, None, async { false })
         .await
-        .unwrap_err();
-    assert_eq!(err_code(&err), "lock_pin_required");
+        .unwrap();
+    assert!(!pinless_locked.pin_configured);
+    assert!(pinless_locked.locked);
+    assert!(pinless_locked.chariox_locked);
+    let pinless_restarted = LockController::new(state_path.clone());
+    assert!(pinless_restarted.is_locked());
+    assert!(!pinless_restarted.is_pin_configured());
+    let pinless_unlocked = controller
+        .run_command(
+            LockCommand::Unlock {
+                pin: DevicePin::new(""),
+            },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+    assert!(!pinless_unlocked.locked);
+    assert!(!pinless_unlocked.chariox_locked);
 
     // Set PIN, configure auto-lock, then lock.
     let configured = controller
@@ -974,9 +992,38 @@ async fn power_key_short_press_tracking_and_kiosk_screen_state_file() {
         Some(&runtime_dir)
     ));
 
-    // Without PIN, power/sleep lock is a no-op; with PIN, it locks and notifies subscribers.
+    // Without PIN, power/sleep lock still locks immediately (swipe-to-unlock), notifies
+    // subscribers, is idempotent while locked, and unlocks on empty PIN.
+    let mut lock_rx = controller.subscribe_lock_changes();
+    assert!(controller.lock_from_power_or_sleep().await);
+    assert!(controller.is_locked());
+    assert!(controller.locked_since_ms().is_some());
+    lock_rx
+        .changed()
+        .await
+        .expect("power/sleep lock without PIN notifies lock subscribers");
+    assert!(*lock_rx.borrow());
+    // Pressing power again while already locked is idempotent (returns false).
     assert!(!controller.lock_from_power_or_sleep().await);
-    assert!(!controller.is_locked());
+    // Swipe-to-unlock (empty PIN) clears the PIN-less lock.
+    let unlocked = controller
+        .run_command(
+            LockCommand::Unlock {
+                pin: DevicePin::new(""),
+            },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+    assert!(!unlocked.locked);
+    lock_rx
+        .changed()
+        .await
+        .expect("unlock without PIN notifies lock subscribers");
+    assert!(!*lock_rx.borrow());
+
+    // With PIN configured, power/sleep lock also locks and notifies subscribers.
     controller
         .run_command(
             LockCommand::SetPin {
@@ -988,16 +1035,14 @@ async fn power_key_short_press_tracking_and_kiosk_screen_state_file() {
         )
         .await
         .unwrap();
-    let mut lock_rx = controller.subscribe_lock_changes();
     assert!(controller.lock_from_power_or_sleep().await);
     assert!(controller.is_locked());
     assert!(controller.locked_since_ms().is_some());
     lock_rx
         .changed()
         .await
-        .expect("power/sleep lock notifies lock subscribers");
+        .expect("power/sleep lock with PIN notifies lock subscribers");
     assert!(*lock_rx.borrow());
-    // Pressing power again while already locked is idempotent (returns false).
     assert!(!controller.lock_from_power_or_sleep().await);
 }
 
@@ -1487,4 +1532,206 @@ async fn pin_length_tracks_configured_length_and_clears_on_clear_pin() {
         .await
         .unwrap();
     assert_eq!(cleared.pin_length, None);
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[test]
+fn discover_power_key_devices_matches_pm8941_pwrkey_by_name_and_capability_bit() {
+    let temp = TestTempDir::new("device-lock-discover-pwrkey");
+    let sys_input = temp.path().join("sys-input");
+    let dev_input = temp.path().join("dev-input");
+    std::fs::create_dir_all(&dev_input).unwrap();
+
+    // event0: matched by pm8941_pwrkey name even without a readable capabilities/key file
+    std::fs::create_dir_all(sys_input.join("event0/device")).unwrap();
+    std::fs::write(sys_input.join("event0/device/name"), "pm8941_pwrkey\n").unwrap();
+    std::fs::write(dev_input.join("event0"), b"").unwrap();
+
+    // event1: matched by KEY_POWER (bit 116) capability mask
+    std::fs::create_dir_all(sys_input.join("event1/device/capabilities")).unwrap();
+    std::fs::write(sys_input.join("event1/device/name"), "gpio-keys\n").unwrap();
+    std::fs::write(
+        sys_input.join("event1/device/capabilities/key"),
+        "10000000000000 0\n",
+    )
+    .unwrap();
+    std::fs::write(dev_input.join("event1"), b"").unwrap();
+
+    // event2: unrelated touchscreen without KEY_POWER must not be returned
+    std::fs::create_dir_all(sys_input.join("event2/device/capabilities")).unwrap();
+    std::fs::write(sys_input.join("event2/device/name"), "s3320-touch\n").unwrap();
+    std::fs::write(sys_input.join("event2/device/capabilities/key"), "0 0\n").unwrap();
+    std::fs::write(dev_input.join("event2"), b"").unwrap();
+
+    let found = crate::device::lock::linux::discover_power_key_devices_in(&sys_input, &dev_input);
+    assert_eq!(
+        found,
+        vec![dev_input.join("event0"), dev_input.join("event1")]
+    );
+}
+
+#[tokio::test]
+async fn pinless_lock_engages_via_router_and_autolock_and_unlocks_with_empty_pin() {
+    // 1. Auto-lock arms and engages even without a PIN configured.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    {
+        let dir = TestTempDir::new("chariox-lock-pinless-autolock");
+        let controller = LockController::new(dir.path().join("lock.json"));
+        controller
+            .run_command(
+                LockCommand::SetAutoLock { seconds: Some(300) },
+                None,
+                async { false },
+            )
+            .await
+            .unwrap();
+        assert!(!controller.is_pin_configured());
+        assert_eq!(controller.auto_lock_secs(), Some(300));
+        controller.set_shell_observation(Some(false), Some(true));
+        assert!(controller.lock_from_auto_timer().await);
+        assert!(controller.is_locked());
+        let unlocked = controller
+            .run_command(
+                LockCommand::Unlock {
+                    pin: DevicePin::new(""),
+                },
+                None,
+                async { false },
+            )
+            .await
+            .unwrap();
+        assert!(!unlocked.locked);
+    }
+
+    // 2. Full router check: Lock without PIN blocks device screen, blocks external-agent unlock,
+    //    allows remote owner, and unlocks via human empty-PIN Unlock.
+    let harness = LockRouterHarness::new();
+    let phone_thumbprint = "phone-screen-pinless-r1431";
+    harness
+        .router
+        .runtime_state()
+        .device_services()
+        .record_device_screen_thumbprint(phone_thumbprint);
+    let local_terminal = harness
+        .router
+        .local_terminal_caller(KernelCommandSource::LocalCli, "phone-local-pinless")
+        .await;
+    let ws_dir = harness._temp.path().join("ws-pinless");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let ws_str = ws_dir.to_string_lossy().to_string();
+    let created = harness
+        .dispatch(
+            KernelCommandSource::LocalCli,
+            local_terminal.clone(),
+            true,
+            LocalDaemonRequest::CreateSession(
+                serde_json::from_value(serde_json::json!({
+                    "workspace_id": ws_str,
+                    "worktree_id": ws_str,
+                    "alias": "lock-pinless"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    let session_id = match created {
+        LocalDaemonResponse::SessionCreated { session, .. } => session.id().to_owned(),
+        other => panic!("unexpected CreateSession response: {other:?}"),
+    };
+    let grant_id = harness
+        .router
+        .runtime_state()
+        .insert_access_grant_for_test(&session_id);
+    let phone_relay = relay_caller(phone_thumbprint);
+    let laptop_relay = relay_caller("laptop-remote-pinless-r1431");
+    let mut external_agent = KernelCaller::for_source(&KernelCommandSource::LocalCli)
+        .with_connection_class(crate::local::KernelConnectionClass::ExternalAgent);
+    external_agent.caller_id = grant_id;
+
+    // Lock without configuring a PIN.
+    let locked_resp = harness
+        .dispatch(
+            KernelCommandSource::LocalCli,
+            local_terminal,
+            true,
+            LocalDaemonRequest::Device(DeviceRequest {
+                command: DeviceCommand::Lock(LockCommand::Lock),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        locked_resp,
+        LocalDaemonResponse::Device {
+            result: DeviceResult::Lock { ref lock }
+        } if lock.locked && lock.chariox_locked && !lock.pin_configured
+    ));
+
+    // Device screen requests are refused while locked; remote owner still succeeds.
+    let refused = harness
+        .dispatch(
+            KernelCommandSource::RelayClient,
+            phone_relay.clone(),
+            false,
+            LocalDaemonRequest::ListSessions(ListSessionsRequest),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_code(&refused), "device_locked");
+    harness
+        .dispatch(
+            KernelCommandSource::RelayClient,
+            laptop_relay,
+            false,
+            LocalDaemonRequest::ListSessions(ListSessionsRequest),
+        )
+        .await
+        .unwrap();
+
+    // External agents still cannot unlock even when no PIN is set.
+    let agent_err = harness
+        .dispatch(
+            KernelCommandSource::LocalCli,
+            external_agent,
+            true,
+            LocalDaemonRequest::Device(DeviceRequest {
+                command: DeviceCommand::Lock(LockCommand::Unlock {
+                    pin: DevicePin::new(""),
+                }),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_code(&agent_err), "kernel_access_human_only");
+
+    // Human swipe-to-unlock sends Unlock { pin: "" } and restores phone screen access.
+    let unlocked_resp = harness
+        .dispatch(
+            KernelCommandSource::RelayClient,
+            phone_relay.clone(),
+            false,
+            LocalDaemonRequest::Device(DeviceRequest {
+                command: DeviceCommand::Lock(LockCommand::Unlock {
+                    pin: DevicePin::new(""),
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        unlocked_resp,
+        LocalDaemonResponse::Device {
+            result: DeviceResult::Lock { ref lock }
+        } if !lock.locked && !lock.chariox_locked && !lock.pin_configured
+    ));
+    harness
+        .dispatch(
+            KernelCommandSource::RelayClient,
+            phone_relay,
+            false,
+            LocalDaemonRequest::ListSessions(ListSessionsRequest),
+        )
+        .await
+        .unwrap();
 }
