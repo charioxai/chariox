@@ -127,6 +127,7 @@ impl RoomExecService {
         let running = streams.is_some();
         let record = Arc::new(Record {
             stdin_file: None,
+            stdin_null: true,
             scope: intent.session_id.clone(),
             intent,
             launch_command: Vec::new(),

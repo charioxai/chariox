@@ -740,3 +740,84 @@ async fn direct_exec_open_job_immediate_and_auto_resumed_finish_without_read_or_
     assert_eq!(String::from_utf8_lossy(&stdout), "direct-auto-resumed\n");
     service.close("room", &resumed).unwrap();
 }
+
+#[tokio::test]
+async fn row1283_direct_and_enveloped_jobs_get_dev_null_eof_instead_of_hanging_on_stdin() {
+    let directory = TempDir::new();
+    let service = limited(2 * 1024 * 1024 * 1024, 1 << 40);
+
+    // 1) Direct ExecOpenJob running `grep foo` (reads stdin with no file argument) must get
+    // immediate `/dev/null` EOF (exit 1) without any ExecStdinClose call.
+    let direct_id = service
+        .open_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &["grep".into(), "foo".into()],
+            &crate::local::JobNeeds {
+                memory_gib: Some(1),
+                cpus: None,
+            },
+            None,
+            Some("agent".into()),
+            None,
+        )
+        .unwrap();
+    let (stdout, stderr, outcome) =
+        tokio::time::timeout(Duration::from_secs(5), tests::collect(&service, &direct_id))
+            .await
+            .expect("direct ExecOpenJob `grep foo` must get EOF instead of hanging on stdin");
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 1 },
+        "stderr={stderr:?}"
+    );
+    assert!(stdout.is_empty());
+    service.close("room", &direct_id).unwrap();
+
+    // 2) Enveloped job running `grep foo`: COMMAND_WRAPPER reads the envelope line, redirects
+    // fd 0 to `/dev/null`, and execs `grep foo` — must get immediate EOF even without close_stdin.
+    let command = vec!["grep".into(), "foo".into()];
+    let env_id = service
+        .open_enveloped_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &command,
+            &crate::local::JobNeeds {
+                memory_gib: Some(1),
+                cpus: None,
+            },
+            None,
+            Some("agent".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    let envelope = serde_json::json!({
+        "argv": command,
+        "env": {},
+        "job_id": "job-row1283-eof"
+    })
+    .to_string()
+        + "\n";
+    let _ = service
+        .write(
+            "room",
+            &env_id,
+            0,
+            &base64::engine::general_purpose::STANDARD.encode(envelope.as_bytes()),
+        )
+        .unwrap();
+    let (stdout, stderr, outcome) =
+        tokio::time::timeout(Duration::from_secs(5), tests::collect(&service, &env_id))
+            .await
+            .expect("enveloped job `grep foo` must get /dev/null EOF even without close_stdin");
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 1 },
+        "stderr={stderr:?}"
+    );
+    assert!(stdout.is_empty());
+    service.close("room", &env_id).unwrap();
+}

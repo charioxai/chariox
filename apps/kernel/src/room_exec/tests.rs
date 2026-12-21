@@ -980,7 +980,7 @@ async fn an_offloaded_job_whose_run_cannot_be_read_past_its_wait_keeps_its_leade
     let go = directory.path().join("go");
     let service = RoomExecService::default();
     let id = service
-        .open_job_as(
+        .open_enveloped_job_as(
             "room",
             crate::session::DEFAULT_LOCAL_USER_ID,
             directory.path(),
@@ -988,6 +988,7 @@ async fn an_offloaded_job_whose_run_cannot_be_read_past_its_wait_keeps_its_leade
             &crate::local::JobNeeds::default(),
             None,
             Some("agent".into()),
+            None,
             None,
         )
         .unwrap();

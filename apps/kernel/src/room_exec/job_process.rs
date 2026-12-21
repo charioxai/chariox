@@ -371,14 +371,17 @@ pub(super) fn start(
         );
         return;
     };
-    let stdin = process.child.stdin.take().expect("piped stdin");
-    let writer = process::start_input(stdin, input, cancel.clone());
+    let writer = process
+        .child
+        .stdin
+        .take()
+        .map(|stdin| process::start_input(stdin, input, cancel.clone()));
     // The leader started a session of its own, so its PID names its group.
     let run_group = process.child.id();
     let supervisor = Supervisor {
         child: Some(JobChild::Started(process)),
         permit: Some(permit),
-        writer: Some(writer),
+        writer,
         stdout: Some(stdout),
         stderr: Some(stderr),
         outcome: None,
