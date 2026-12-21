@@ -18,7 +18,7 @@ const highlightStylePattern = /^(?:--h[ld]:#[0-9a-f]{3,8}|font-style:italic|font
 const allowedHrefPattern = /^(?:https?:|mailto:)/i
 // Remote images never get a `src` from the renderer: they load only after a
 // click (see markdown-interactions.ts), so a pane never leaks the viewer's IP.
-const allowedImageSourcePattern = /^data:image\/(?:png|jpe?g|gif|webp);base64,/i
+const allowedImageSourcePattern = /^data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/i
 const allowedTextAlign = /^text-align:(?:left|right|center)$/
 
 let purifier: DOMPurifyInstance | null | undefined

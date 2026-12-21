@@ -43,9 +43,10 @@ export function ensureMarkdownInteractions(target: Document | undefined = global
 
 export function tableMarkdown(table: HTMLTableElement | null): string {
   if (!table) return ""
-  const rows = [...table.rows].map((row) => [...row.cells].map((cell) => (cell.textContent ?? "").trim().replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ")))
+  const rows = [...table.rows].map((row) => [...row.cells].map((cell) => (cell.textContent ?? "").trim().replace(/\|/g, "\\|").replace(/\s*[\r\n]+\s*/g, " ")))
   if (rows.length === 0) return ""
   const width = Math.max(...rows.map((row) => row.length))
+  if (width === 0) return ""
   const line = (cells: string[]) => `| ${Array.from({ length: width }, (_, index) => cells[index] ?? "").join(" | ")} |`
   const [header, ...body] = rows
   return [line(header!), line(Array.from({ length: width }, () => "---")), ...body.map(line)].join("\n")
@@ -53,7 +54,9 @@ export function tableMarkdown(table: HTMLTableElement | null): string {
 
 async function copyText(target: Document, text: string): Promise<boolean> {
   try {
-    await target.defaultView?.navigator.clipboard.writeText(text)
+    const clipboard = target.defaultView?.navigator?.clipboard
+    if (typeof clipboard?.writeText !== "function") return false
+    await clipboard.writeText(text)
     return true
   } catch {
     return false
