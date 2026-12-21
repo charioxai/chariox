@@ -23,7 +23,7 @@ pub(crate) struct UiTarget {
 }
 
 impl UiTarget {
-    fn named(&self) -> bool {
+    pub(crate) fn named(&self) -> bool {
         self.client.is_some() || self.name.is_some() || self.kind.is_some()
     }
 

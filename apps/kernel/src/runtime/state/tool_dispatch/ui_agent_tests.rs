@@ -1027,3 +1027,164 @@ fn the_assistants_browser_open_without_a_screen_says_so_and_is_not_refused() {
         assert_eq!(assistant_opens_a_page(&world, None).await, Some(false));
     });
 }
+
+/// A scripted browser controller for the person: one tab on google.com; `open` loads example.org in a new tab,
+/// or fails when `<root>/fail` exists.
+fn person_browser(world: &World) -> std::path::PathBuf {
+    let root = world._worktree.path().join("browser-fixture");
+    std::fs::create_dir_all(&root).unwrap();
+    let script = root.join("controller.sh");
+    std::fs::write(&script, r#"set -eu
+root=$1
+google='{"tab_id":"host-tab-google","document_id":"d0","url":"https://www.google.com/","title":"Google"}'
+page='{"tab_id":"host-tab-page","document_id":"d1","url":"https://example.org/","title":"Example Domain"}'
+while IFS= read -r request; do
+ id=${request#*:}; id=${id%%,*}
+ tabs=$google; [ -f "$root/opened" ] && tabs="$google,$page"
+ case "$request" in
+  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+  *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+  *'"op":"open"'*)
+   if [ -f "$root/fail" ]; then
+    printf '{"id":%s,"ok":false,"error":{"code":"navigation_failed","message":"net::ERR_NAME_NOT_RESOLVED"}}\n' "$id"
+   else
+    touch "$root/opened"
+    printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"host-tab-page","tabs":[%s,%s]}}\n' "$id" "$google" "$page"
+   fi ;;
+  *'"method":"host.browser"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":[%s]}}\n' "$id" "$tabs" ;;
+  *) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+ esac
+done
+"#).unwrap();
+    world
+        .router
+        .runtime_state()
+        .owned
+        .kernel_browser_host
+        .install_fixture_backend(OWNER, &script, &root);
+    root
+}
+
+/// The Assistant asks `app.open` for a page on the person's screen.
+async fn assistant_asks_for_a_page(world: &World) -> (bool, Value) {
+    world
+        .tool(
+            "chariox.ui_invoke",
+            json!({"action": "app.open", "input": {"app": "browser", "url": "https://example.org/"}}),
+        )
+        .await
+}
+
+#[test]
+fn the_assistants_page_opens_in_front_and_the_answer_is_the_tab_it_opened() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        let (mut screen, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        world.person_prompts("relay-client-7").await;
+        let root = person_browser(&world);
+
+        let state = world.router.runtime_state();
+        let answer = async {
+            let (call_id, action, _) = pushed_call(&mut screen).await;
+            assert_eq!(action, "app.open");
+            state
+                .ui_surfaces()
+                .answer(
+                    &owners_client("relay-client-7"),
+                    AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(json!({"opened": "browser"})),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .unwrap();
+        };
+        let ((ok, payload), ()) = tokio::join!(assistant_asks_for_a_page(&world), answer);
+        assert!(ok, "{payload}");
+        assert!(
+            root.join("opened").exists(),
+            "the page was opened, not only the window"
+        );
+        assert_eq!(payload["value"]["shown_on_screen"], true, "{payload}");
+        assert!(
+            payload.to_string().contains("host-tab-page"),
+            "the answer names the tab that loaded: {payload}"
+        );
+        assert!(
+            screen.events.try_recv().is_err(),
+            "one window open, no more"
+        );
+    });
+}
+
+#[test]
+fn a_page_the_browser_cannot_open_is_reported_as_not_opened() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        let (mut screen, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        world.person_prompts("relay-client-7").await;
+        let root = person_browser(&world);
+        std::fs::write(root.join("fail"), "").unwrap();
+
+        let (ok, payload) = assistant_asks_for_a_page(&world).await;
+        assert!(!ok, "{payload}");
+        assert_eq!(payload["code"], "page_not_opened", "{payload}");
+        assert!(
+            payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("https://example.org/"),
+            "{payload}"
+        );
+        assert!(
+            screen.events.try_recv().is_err(),
+            "no Browser window that would look like success"
+        );
+    });
+}
+
+#[test]
+fn only_a_web_address_opens_as_a_page() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        let (mut screen, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        world.person_prompts("relay-client-7").await;
+
+        for url in ["file:///etc/hostname", "javascript:alert(1)", "example.org"] {
+            let (ok, payload) = world
+                .tool(
+                    "chariox.ui_invoke",
+                    json!({"action": "app.open", "input": {"app": "browser", "url": url}}),
+                )
+                .await;
+            assert!(!ok, "{url}: {payload}");
+            assert_eq!(payload["code"], "invalid_input", "{url}: {payload}");
+        }
+        assert!(
+            screen.events.try_recv().is_err(),
+            "no Browser window for a refused page"
+        );
+    });
+}
+
+#[test]
+fn a_room_agent_cannot_open_a_page_in_the_persons_browser() {
+    run_in_large_stack(async {
+        let world = world_of(false);
+        let (mut screen, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        world.person_prompts("relay-client-7").await;
+
+        let (ok, payload) = assistant_asks_for_a_page(&world).await;
+        assert!(!ok, "{payload}");
+        assert!(
+            payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("only the person's Assistant"),
+            "{payload}"
+        );
+        assert!(screen.events.try_recv().is_err());
+    });
+}
