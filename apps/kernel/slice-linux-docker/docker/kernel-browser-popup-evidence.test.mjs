@@ -78,3 +78,95 @@ test('MP-08 delayed creation follows the input reply, while later native input c
  assert.deepEqual(evidence.inventory([{target_id:'delayed-popup',tab_id:'delayed'},{target_id:'human-popup',tab_id:'human'}]),{delayed:'async-agent'});
  evidence.clear();assert.equal(handlers.size,0);
 });
+
+test('Row 1449: overlapping captures on the same tab preserve sibling dispatch windows and end() is idempotent', async () => {
+  const { evidence, browser, create, handlers } = fixture();
+  let releaseA, releaseB, readyA, readyB;
+  const gateA = new Promise(r => { releaseA = r; }), gateB = new Promise(r => { releaseB = r; });
+  const aStarted = new Promise(r => { readyA = r; }), bStarted = new Promise(r => { readyB = r; });
+
+  const capA = evidence.capture(browser, { target_id: 'same-tab' }, 'act-a', async dispatch => {
+    const end = dispatch();
+    readyA();
+    await gateA;
+    end(); end();
+  });
+  await aStarted;
+
+  const capB = evidence.capture(browser, { target_id: 'same-tab' }, 'act-b', async dispatch => {
+    const end = dispatch();
+    readyB();
+    await gateB;
+    for (const fn of handlers) fn({ method: 'Runtime.bindingCalled', sessionId: 'same-tab', params: { name: 'charioxPopupNativeInput', payload: '' } });
+    create('popup-b', 'same-tab');
+    end();
+  });
+  await bStarted;
+
+  releaseA();
+  await capA;
+
+  releaseB();
+  await capB;
+
+  assert.deepEqual(evidence.inventory([{ target_id: 'popup-b', tab_id: 'popup-b' }]), { 'popup-b': 'act-b' });
+  evidence.clear();
+});
+
+test('Row 1449: concurrent source() calls share one install and clear() mid-install does not re-insert stale source', async () => {
+  const handlers = new Set();
+  let releaseFrameTree, addBindingCalls = 0;
+  const frameTreeGate = new Promise(r => { releaseFrameTree = r; });
+  const connection = {
+    send: async method => {
+      if (method === 'Page.getFrameTree') { await frameTreeGate; return { frameTree: { frame: { id: 'f1' } } }; }
+      if (method === 'Runtime.addBinding') { addBindingCalls++; return {}; }
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 };
+      return {};
+    },
+    subscribe: handler => { handlers.add(handler); return () => handlers.delete(handler); },
+  };
+  const browser = { ensureConnection: async () => connection, ensureTargetSession: async (_c, t) => t };
+  const evidence = new BrowserPopupEvidence();
+
+  const p1 = evidence.source(browser, { target_id: 't1' });
+  const p2 = evidence.source(browser, { target_id: 't1' });
+  await new Promise(r => setImmediate(r));
+  releaseFrameTree();
+  const [s1, s2] = await Promise.all([p1, p2]);
+  assert.equal(s1, s2, 'concurrent source() returns the exact same source record');
+  assert.equal(addBindingCalls, 1, 'observer binding installed only once per session');
+
+  let releaseSecond;
+  const secondGate = new Promise(r => { releaseSecond = r; });
+  const connection2 = {
+    send: async method => {
+      if (method === 'Page.getFrameTree') { await secondGate; return { frameTree: { frame: { id: 'f2' } } }; }
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 2 };
+      return {};
+    },
+    subscribe: handler => { handlers.add(handler); return () => handlers.delete(handler); },
+  };
+  const browser2 = { ensureConnection: async () => connection2, ensureTargetSession: async (_c, t) => t };
+  const p3 = evidence.source(browser2, { target_id: 't2' });
+  await new Promise(r => setImmediate(r));
+  evidence.clear();
+  releaseSecond();
+  await p3;
+  assert.equal(evidence.sources.size, 0, 'clear() during install leaves no stale source entry');
+});
+
+test('Row 1449: browser disconnect clears popup evidence state and unsubscribes stale connection', async () => {
+  const { evidence, browser, create, handlers } = fixture();
+  await evidence.capture(browser, { target_id: 'source' }, 'act-1', async dispatch => {
+    const end = dispatch();
+    create('popup-1', 'source');
+    end();
+  });
+  assert.equal(evidence.sources.size, 1);
+  assert.equal(evidence.targets.size, 1);
+  for (const fn of handlers) fn({ method: 'Chariox.browserDisconnected', params: {} });
+  assert.equal(evidence.sources.size, 0);
+  assert.equal(evidence.targets.size, 0);
+  assert.equal(handlers.size, 0);
+});
