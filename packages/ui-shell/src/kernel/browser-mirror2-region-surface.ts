@@ -79,6 +79,12 @@ const watchOverlayMovement = (element: Element, rootDoc: Document, owner: Docume
         const ro = new RO(schedule)
         const targets = new Set<Element>([element])
         if (element.parentElement) targets.add(element.parentElement)
+        for (let slot = element.assignedSlot, depth = 0; slot && depth < 16; depth++) {
+          const nextSlot = slot.assignedSlot
+          if (nextSlot) { slot = nextSlot; continue }
+          if (slot.parentElement) targets.add(slot.parentElement)
+          break
+        }
         if (rootDoc.body) targets.add(rootDoc.body)
         if (rootDoc.documentElement) targets.add(rootDoc.documentElement)
         for (const t of targets) { try { ro.observe(t) } catch { /* fake target */ } }
@@ -93,7 +99,7 @@ const watchOverlayMovement = (element: Element, rootDoc: Document, owner: Docume
           try { mo.observe(at, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] }) } catch { /* fake node */ }
           const root = at.getRootNode?.() as (Node & { host?: Element }) | undefined
           const frame: Element | null | undefined = at.ownerDocument?.defaultView?.frameElement
-          at = at.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null) ?? (frame && frame.ownerDocument !== owner ? frame : null)
+          at = at.assignedSlot ?? at.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null) ?? (frame && frame.ownerDocument !== owner ? frame : null)
         }
         cleanups.push(() => mo.disconnect())
       } catch { /* test fake element */ }
