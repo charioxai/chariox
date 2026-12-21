@@ -30,3 +30,20 @@ test("import consent serializes only explicit metadata and requires protocol 317
   source.domains.push("unapproved.example")
   assert.deepEqual(prepared.PrepareBrowserImport.selection.domains, ["example.com"])
 })
+
+test("import consent builders reject malformed selection fields and blank request ids", () => {
+  const base = {
+    session_id: "room-1", attachment_id: "attachment-1", environment_id: "environment-1",
+    runtime_generation: 2, tab_id: "tab-1", document_revision: 3, source_store_id: "0",
+    domains: ["example.com"], partition_sites: [], overwrite: false,
+  }
+  assert.throws(() => prepareBrowserImportRequest(null as never), /selection is required/)
+  assert.throws(() => prepareBrowserImportRequest({ ...base, session_id: "   " }), /session_id/)
+  assert.throws(() => prepareBrowserImportRequest({ ...base, runtime_generation: -1 }), /runtime_generation/)
+  assert.throws(() => prepareBrowserImportRequest({ ...base, document_revision: 1.5 }), /document_revision/)
+  assert.throws(() => prepareBrowserImportRequest({ ...base, domains: ["example.com", ""] }), /domains/)
+  assert.throws(() => prepareBrowserImportRequest({ ...base, partition_sites: "bad" as never }), /partition_sites/)
+  assert.throws(() => prepareBrowserImportRequest({ ...base, overwrite: "no" as never }), /overwrite/)
+  assert.throws(() => approveBrowserImportRequest("  ", base), /request_id/)
+  assert.throws(() => cancelBrowserImportRequest("room-1", "", "req-1"), /attachment_id/)
+})
