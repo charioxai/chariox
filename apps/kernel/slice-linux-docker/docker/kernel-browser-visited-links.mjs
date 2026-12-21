@@ -9,6 +9,7 @@ export class VisitedLinks {
   constructor(limit = VISITED_LINKS) { this.keys = new Set(); this.limit = limit; this.requested = new Map(); this.listeners = new Set(); }
   // The URLs visited from `origin`, for a snapshot of a page on that origin.
   from(origin) { const prefix = `${origin} `, out = []; for (const key of this.keys) if (key.startsWith(prefix)) out.push(key.slice(prefix.length)); return out; }
+  dropTarget(targetId) { this.requested.delete(targetId); }
   record(origin, url) {
     if (!/^https?:\/\//.test(origin ?? '') || !/^https?:\/\//.test(url ?? '')) return;
     const key = `${origin} ${url}`, fresh = !this.keys.delete(key);
@@ -31,7 +32,10 @@ export class VisitedLinks {
       // A redirected request is visited as asked and as committed (Chrome marks the whole chain).
       if (request) { this.record(request.origin, request.url); this.record(request.origin, url); } else this.record(originOf(url), url);
     } else if (message?.method === 'Page.navigatedWithinDocument' && params?.frameId === targetId) {
+      this.requested.delete(targetId);
       this.record(originOf(params?.url), params?.url);
+    } else if (message?.method === 'Page.frameStoppedLoading' && params?.frameId === targetId) {
+      this.requested.delete(targetId);
     }
   }
 }

@@ -34,7 +34,7 @@ async function mirrored(html, run, routes = {}, initialOptions = {}, environment
     // one with `referer` answers `denied` to a request whose Referer is not that path (an image only its own page may load).
     const refused = own?.cookie && !(request.headers.cookie ?? "").split(/;\s*/).includes(own.cookie) || own?.referer && new URL(request.headers.referer ?? "http://none/").pathname !== own.referer;
     const route = refused ? own.denied : own;
-    if (route) { response.setHeader("Content-Type", route.type); for (const [name, value] of Object.entries(route.headers ?? {})) response.setHeader(name, value); const send = () => response.end(route.binary ?? route.body.replaceAll("PORT", port)); if (route.delay_ms) setTimeout(send, route.delay_ms); else send(); return; }
+    if (route) { if (route.status) response.statusCode = route.status; response.setHeader("Content-Type", route.type); for (const [name, value] of Object.entries(route.headers ?? {})) response.setHeader(name, value); const send = () => response.end(route.binary ?? route.body.replaceAll("PORT", port)); if (route.delay_ms) setTimeout(send, route.delay_ms); else send(); return; }
     response.setHeader("Content-Type", "text/html"); response.end(`<!doctype html>${html.replaceAll("PORT", port)}`);
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -3475,6 +3475,24 @@ test("MP-08/MP-10 protocol 629: a link visited after the snapshot re-marks witho
   }
   assert.deepEqual(marked, { op: "attr", id: part[0], name: "href", value: "" });
 }, visitedRoutes));
+
+test("MP-08/MP-10 Row 1449: a 204 link click does not poison visited attribution for a subsequent typed navigation", () => mirrored(
+  `<p><a id="no-content" href="/204">204</a></p>`,
+  async ({ host, tab_id, generation, evaluate }) => {
+    const port = new URL(await evaluate("location.href")).port;
+    const originA = `http://127.0.0.1:${port}`, originB = `http://localhost:${port}`;
+    await evaluate("document.getElementById('no-content').click(), true");
+    await settle(300);
+    await host.request({ op: "navigate", tab_id, generation, url: `${originB}/typed` });
+    for (let i = 0; i < 40 && !host.visitedLinks.from(originB).length && host.visitedLinks.from(originA).length <= 1; i++) await settle(50);
+    assert.deepEqual(host.visitedLinks.from(originA), [`${originA}/`], "204 link must not be marked visited and must not hijack originB");
+    assert.deepEqual(host.visitedLinks.from(originB), [`${originB}/typed`], "typed navigation to localhost must count on localhost");
+  },
+  {
+    "/204": { status: 204, type: "text/plain", body: "" },
+    "/typed": { type: "text/html", body: "<!doctype html><p>Typed</p>" },
+  },
+));
 
 
 // Row 1310: the same on a page scrolled before the resize: the frame a headed resize waits for is the one at the real scroll offset.

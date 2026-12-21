@@ -31,3 +31,28 @@ test("MP-08/MP-10 protocol 629: the visited set keeps the most recent visits", (
   visited.record("null", "https://a.test/4"); visited.record("https://a.test", "data:text/html,x");
   assert.deepEqual(visited.from("https://a.test"), ["https://a.test/1", "https://a.test/3"], "opaque origins and non-web URLs are not kept");
 });
+
+test("MP-08/MP-10 Row 1449: cancelled/204 navigation, within-document nav, and target detach clear stale requested link", () => {
+  const visited = new VisitedLinks();
+  // 1. Link click gets 204 / download -> frameStoppedLoading fires without frameNavigated.
+  visited.observe("T", requested("https://a.test/download"), "https://a.test/");
+  visited.observe("T", { method: "Page.frameStoppedLoading", params: { frameId: "T" } }, "https://a.test/");
+  // Later typed navigation to another origin must record under b.test (not a.test) and must NOT mark a.test/download visited.
+  visited.observe("T", committed("https://b.test/typed"), "https://a.test/");
+  assert.deepEqual(visited.from("https://a.test"), [], "cancelled/204 link must not be recorded as visited");
+  assert.deepEqual(visited.from("https://b.test"), ["https://b.test/typed"], "subsequent typed navigation must count on its own origin");
+
+  // 2. Pending request followed by same-document navigation clears requested.
+  visited.observe("T", requested("https://b.test/aborted"), "https://b.test/typed");
+  visited.observe("T", { method: "Page.navigatedWithinDocument", params: { frameId: "T", url: "https://b.test/typed#sec" } }, "https://b.test/typed");
+  visited.observe("T", committed("https://c.test/"), "https://b.test/typed#sec");
+  assert.deepEqual(visited.from("https://b.test"), ["https://b.test/typed", "https://b.test/typed#sec"]);
+  assert.deepEqual(visited.from("https://c.test"), ["https://c.test/"]);
+
+  // 3. Target detach clears requested entry cleanly.
+  visited.observe("T2", requested("https://c.test/pending"), "https://c.test/");
+  visited.dropTarget("T2");
+  visited.observe("T2", committed("https://d.test/"), "https://c.test/");
+  assert.deepEqual(visited.from("https://c.test"), ["https://c.test/"]);
+  assert.deepEqual(visited.from("https://d.test"), ["https://d.test/"]);
+});

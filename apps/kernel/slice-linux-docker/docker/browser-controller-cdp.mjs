@@ -1741,6 +1741,7 @@ export class BrowserCdpClient {
         this.historyRevisionByTarget?.delete(targetId);
         this.pagePermissions?.dropTarget(targetId);
         this.pageFonts.dropTarget(targetId);
+        this.visitedLinks?.dropTarget(targetId);
         this.dialogDefaults.delete(targetId);
         this.targetsByFrame.removeTarget(targetId);
         void this.frameSessions.removeTarget(targetId);
