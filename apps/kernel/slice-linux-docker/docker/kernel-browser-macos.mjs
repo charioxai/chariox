@@ -41,7 +41,7 @@ const DEFAULT_DEADLINE_MS = 4_000;
 
 export function candidates(environment) {
   const applications = ["/Applications"];
-  if (environment.HOME && path.isAbsolute(environment.HOME)) applications.push(path.join(environment.HOME, "Applications"));
+  if (environment?.HOME && path.isAbsolute(environment.HOME)) applications.push(path.join(environment.HOME, "Applications"));
   return applications.flatMap(root => [
     path.join(root, "Chromium.app/Contents/MacOS/Chromium"),
     path.join(root, "Google Chrome.app/Contents/MacOS/Google Chrome"),
@@ -180,8 +180,12 @@ export async function pruneOrphanedCodeSignClones({
   removeEntry = defaultRemoveEntry,
 } = {}) {
   if (platform !== "darwin") return { removed: 0, kept: 0, timedOut: false };
+  const safeMinAgeMs = Number.isFinite(minAgeMs) && minAgeMs >= 0 ? minAgeMs : DEFAULT_MIN_AGE_MS;
+  const safeDeadlineMs = Number.isFinite(deadlineMs)
+    ? Math.min(deadlineMs, 2_147_483_647)
+    : DEFAULT_DEADLINE_MS;
   const startedAt = now();
-  const remainingMs = () => Math.max(0, deadlineMs - (now() - startedAt));
+  const remainingMs = () => Math.max(0, safeDeadlineMs - (now() - startedAt));
   if (remainingMs() <= 0) return { removed: 0, kept: 0, timedOut: true };
 
   let expired = false;
@@ -195,10 +199,14 @@ export async function pruneOrphanedCodeSignClones({
       expired = true;
       resolve({ removed, kept: Math.max(kept, totalCandidates - removed), timedOut: true });
     }, remainingMs());
+    timer.unref?.();
   });
 
   const work = (async () => {
-    const xDir = translocationDir ?? await resolveTranslocationDir(environment, runCommand, remainingMs);
+    const rawXDir = translocationDir ?? await resolveTranslocationDir(environment, runCommand, remainingMs);
+    const xDir = typeof rawXDir === "string" && !rawXDir.includes("\0") && !rawXDir.split("/").includes("..")
+      ? rawXDir
+      : null;
     if (expired || remainingMs() <= 0) return { removed, kept, timedOut: true };
     if (!xDir || !(await isRealDirectory(xDir))) return { removed: 0, kept: 0, timedOut: false };
 
@@ -246,7 +254,7 @@ export async function pruneOrphanedCodeSignClones({
         return { removed, kept: Math.max(kept, candidatesList.length - removed), timedOut: true };
       }
       const liveStarts = parsed.liveBrowsersByBundle.get(candidate.bundleName) ?? [];
-      if (isCloneProtected(candidate.stats, candidate.suffix, liveStarts, parsed.activeCleanupSuffixes, snapshotNow, minAgeMs)) {
+      if (isCloneProtected(candidate.stats, candidate.suffix, liveStarts, parsed.activeCleanupSuffixes, snapshotNow, safeMinAgeMs)) {
         kept++;
         continue;
       }
