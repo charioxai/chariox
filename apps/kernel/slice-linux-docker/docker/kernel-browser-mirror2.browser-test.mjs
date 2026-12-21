@@ -4359,3 +4359,74 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: external SVG sprite preserves root <svg> attributes and CDATA <style>/<text> while stripping embedded javascript:', () => mirrored(
+  '<svg width="40" height="40"><use id="u" href="/sprite-cdata.svg#icon" width="40" height="40"/></svg>',
+  async ({ next, evaluate }) => {
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const packets = [await next()];
+    const use = rows(packets[0].nodes).find(r => r.tag === 'use');
+    assert.equal(use?.attrs?.href, '#icon');
+    assert.match(use?.res ?? '', /^r[0-9]+$/);
+    for (let i = 0; i < 6 && !packets.some(p => p.resources.some(r => r.key === use.res)); i++) packets.push(await next(1000));
+    const res = packets.flatMap(p => p.resources).find(r => r.key === use.res);
+    assert.ok(res?.data_base64, 'sanitized SVG sprite resource must arrive');
+    const text = Buffer.from(res.data_base64, 'base64').toString('utf8');
+
+    // Parse in real Chrome DOMParser to verify valid XML, root attributes, CDATA text/style, and viewer-validator compatibility.
+    const parsed = await evaluate(`(() => {
+      const xml = ${JSON.stringify(text)};
+      const doc = new DOMParser().parseFromString(xml, 'image/svg+xml');
+      const root = doc.documentElement;
+      const nodes = [root, ...root.querySelectorAll('*')];
+      const badNodeTypes = [];
+      const badAttrs = [];
+      for (const el of nodes) {
+        for (const ch of el.childNodes) if (ch.nodeType !== 1 && ch.nodeType !== 3) badNodeTypes.push(ch.nodeType);
+        for (const { name, value } of el.attributes) {
+          const lower = name.toLowerCase();
+          if (lower.startsWith('on') || /javascript:/i.test(value) || /evil\\.test/i.test(value)) badAttrs.push([name, value]);
+        }
+      }
+      return {
+        tag: root?.localName,
+        ns: root?.namespaceURI,
+        parserError: !!doc.querySelector('parsererror'),
+        rootId: root?.getAttribute('id'),
+        rootViewBox: root?.getAttribute('viewBox'),
+        rootFill: root?.getAttribute('fill'),
+        rootStroke: root?.getAttribute('stroke'),
+        rootStrokeWidth: root?.getAttribute('stroke-width'),
+        rootClass: root?.getAttribute('class'),
+        rootStyle: root?.getAttribute('style') ?? '',
+        styleText: doc.querySelector('style')?.textContent ?? '',
+        labelText: doc.querySelector('text')?.textContent ?? '',
+        badNodeTypes,
+        badAttrs,
+      };
+    })()`);
+
+    assert.equal(parsed.parserError, false, `sprite XML must parse cleanly: ${text}`);
+    assert.equal(parsed.tag, 'svg');
+    assert.equal(parsed.ns, 'http://www.w3.org/2000/svg');
+    assert.equal(parsed.rootId, 'root-badge', `root <svg id> must be preserved (${text})`);
+    assert.equal(parsed.rootViewBox, '0 0 24 24', 'root <svg viewBox> must be preserved');
+    assert.equal(parsed.rootFill, 'none', 'root <svg fill> must be preserved');
+    assert.equal(parsed.rootStroke, 'currentColor', 'root <svg stroke> must be preserved');
+    assert.equal(parsed.rootStrokeWidth, '2', 'root <svg stroke-width> must be preserved');
+    assert.equal(parsed.rootClass, 'icon-set', 'root <svg class> must be preserved');
+    assert.match(parsed.rootStyle, /color:\s*rgb\(12,\s*34,\s*56\)/, `root <svg style> must preserve safe rules (${parsed.rootStyle})`);
+    assert.match(parsed.styleText, /\.st0\s*\{\s*fill:\s*rgb\(10,\s*120,\s*200\)/, `CDATA <style> rule must survive (${parsed.styleText})`);
+    assert.equal(parsed.labelText, 'OK', `CDATA <text> content must survive (${parsed.labelText})`);
+    assert.deepEqual(parsed.badNodeTypes, [], 'emitted sprite must contain only element/text nodes');
+    assert.deepEqual(parsed.badAttrs, [], `emitted sprite must strip on*, embedded javascript:, and evil.test (${JSON.stringify(parsed.badAttrs)})`);
+    assert.ok(!text.includes('evil.test'), 'external URLs in root style and CDATA style must be stripped');
+    assert.ok(!/javascript:/i.test(text), 'embedded javascript: substrings must be stripped so viewer validator accepts sprite');
+  },
+  {
+    '/sprite-cdata.svg': {
+      type: 'image/svg+xml',
+      body: '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" id="root-badge" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="icon-set" style="color: rgb(12, 34, 56); background: url(http://evil.test/root.png)" onclick="alert(1)" data-note="see javascript:alert(1)"><style><![CDATA[.st0{fill:rgb(10,120,200)} .bad{background:url(http://evil.test/cdata.png)}]]></style><symbol id="icon" viewBox="0 0 24 24"><path class="st0" d="M2 2 L22 22" data-desc="prefix javascript:bad"/><text><![CDATA[OK]]></text></symbol></svg>',
+    },
+  },
+));

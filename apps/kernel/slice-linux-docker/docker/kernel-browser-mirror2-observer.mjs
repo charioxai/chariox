@@ -2753,23 +2753,40 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const source = new DOMParser().parseFromString(String(text), 'image/svg+xml').documentElement;
       if (source?.namespaceURI !== SVG || source.localName !== 'svg') return null;
       const doc = document.implementation.createDocument(SVG, 'svg', null); let count = 0;
+      const copyAttrs = (from, to) => {
+        for (const { name, value } of from.attributes) {
+          const lower = name.toLowerCase();
+          if (lower === 'xmlns' || (!/^[a-zA-Z_][-a-zA-Z0-9_.]*$/.test(name) && lower !== 'xlink:href') || value.length > 65536 || lower.startsWith('on') || /javascript:/i.test(value)) continue;
+          if (lower === 'href' || lower === 'xlink:href') { if (/^#[\w-]+$/.test(value)) to.setAttribute('href', value); continue; }
+          if (lower === 'style') { to.setAttribute('style', sanitizeMirrorCss(value, location.href, () => null)); continue; }
+          if (DENY_ATTR.has(lower) || /url\s*\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/.test(value)) continue;
+          to.setAttribute(name, value);
+        }
+      };
       const copy = (from, to, depth) => {
+        if (to.localName === 'style') {
+          let rawCss = '';
+          for (const child of from.childNodes) {
+            if (++count > 20000 || depth > 64) throw new Error('mirror2:sprite_budget');
+            if (child.nodeType === 3 || child.nodeType === 4) {
+              rawCss += child.data;
+              if (rawCss.length > 4 * 1024 * 1024) throw new Error('mirror2:sprite_budget');
+            }
+          }
+          const clean = sanitizeMirrorCss(rawCss, location.href, () => null);
+          if (clean) to.appendChild(doc.createTextNode(clean));
+          return;
+        }
         for (const child of from.childNodes) {
           if (++count > 20000 || depth > 64) throw new Error('mirror2:sprite_budget');
-          if (child.nodeType === 3) { to.appendChild(doc.createTextNode(to.localName === 'style' ? sanitizeMirrorCss(child.data, location.href, () => null) : child.data)); continue; }
+          if (child.nodeType === 3 || child.nodeType === 4) { to.appendChild(doc.createTextNode(child.data)); continue; }
           if (child.nodeType !== 1 || child.namespaceURI !== SVG || !SPRITE_TAGS.has(child.localName)) continue;
           const element = doc.createElementNS(SVG, child.localName);
-          for (const { name, value } of child.attributes) {
-            const lower = name.toLowerCase();
-            if (!/^[a-zA-Z_][-a-zA-Z0-9_.]*$/.test(name) && lower !== 'xlink:href' || value.length > 65536 || lower.startsWith('on') || /^\s*javascript:/i.test(value)) continue;
-            if (lower === 'href' || lower === 'xlink:href') { if (/^#[\w-]+$/.test(value)) element.setAttribute('href', value); continue; }
-            if (lower === 'style') { element.setAttribute('style', sanitizeMirrorCss(value, location.href, () => null)); continue; }
-            if (DENY_ATTR.has(lower) || /url\s*\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/.test(value)) continue;
-            element.setAttribute(name, value);
-          }
+          copyAttrs(child, element);
           to.appendChild(element); copy(child, element, depth + 1);
         }
       };
+      copyAttrs(source, doc.documentElement);
       copy(source, doc.documentElement, 0);
       const out = new XMLSerializer().serializeToString(doc);
       return out.length <= 4 * 1024 * 1024 ? out : null;
