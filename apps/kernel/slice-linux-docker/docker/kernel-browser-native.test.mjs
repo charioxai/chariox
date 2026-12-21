@@ -534,14 +534,28 @@ test('MP-08/MP-10 an occluded or transient readback is no document paint',async(
  assert.equal(source.paintHold,null);assert.equal(source.sample()?.serial,5);
  await source.close();
 });
-test('MP-08/MP-10 parking a Tab display source pauses its worker readback and unparking resumes it',()=>{
- return import('./kernel-browser-native.mjs').then(({LinuxCapture})=>{
-  const controls=[],source=new LinuxCapture({tab:{target_id:'t',tab_id:'tab',document_id:'d'},policy:{},allowed:()=>true});
-  source.valid=()=>!source.closed;source.child={stdin:{destroyed:false,write:text=>controls.push(JSON.parse(text))}};
-  source.park(true);source.park(true);source.park(false);
-  assert.deepEqual(controls,[{pause:true},{pause:false}]);
-  assert.equal(source.lastPublishedSample,null,'parking clears stale fingerprint from prior previews');
- });
+test('MP-08/MP-10 parking a Tab display source pauses its worker readback and unparking resumes it',async()=>{
+ const {LinuxCapture}=await import('./kernel-browser-native.mjs');
+ const {DisplayStream}=await import('./kernel-browser-display.mjs');
+ const controls=[],source=new LinuxCapture({tab:{target_id:'t',tab_id:'tab',document_id:'d'},policy:{},allowed:()=>true});
+ source.valid=()=>!source.closed;source.child={stdin:{destroyed:false,write:text=>controls.push(JSON.parse(text))}};
+ let released=0;
+ source.latest={raw:{release(){released++}},serial:1};source.pending={release(){released++}};
+ source.park(true);source.park(true);
+ assert.equal(source.latest,null,'parking drops stale pre-park sample so unpark waits for fresh pixels');
+ assert.equal(source.pending,null,'parking drops stale pending readback');
+ assert.equal(released,2,'parking releases stale raster slots');
+ source.park(false);
+ assert.deepEqual(controls,[{pause:true},{pause:false}]);
+ assert.equal(source.lastPublishedSample,null,'parking clears stale fingerprint from prior previews');
+ // Ending a direct lease must also drop stale pre-lease samples so adoptLease never encodes an old frame as an IDR.
+ source.latest={raw:{release(){released++}},serial:2};
+ const stream=new DisplayStream({subscription_id:'s',tab_id:'tab',regionSource:source});
+ stream.leased=true;stream.sequence=10;
+ assert.equal(stream.adoptLease(15),5);
+ assert.equal(source.latest,null,'adoptLease drops stale pre-lease sample');
+ assert.equal(released,3,'adoptLease releases stale pre-lease raster slot');
+ await stream.close();
 });
 test('MP-08/MP-10 paintHold does not publish unchanged pre-paint frames after 20 ms',async()=>{
  const {LinuxCapture}=await import('./kernel-browser-native.mjs');const {NativeRegionProtection}=await import('./kernel-browser-region-protection.mjs');

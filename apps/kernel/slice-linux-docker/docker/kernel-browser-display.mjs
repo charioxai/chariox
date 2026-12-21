@@ -346,7 +346,7 @@ export class DisplayStream {
     if(!this.leased)return 0;
     this.endLease();this.leased=false;this.streak=0;
     if(!Number.isSafeInteger(afterSequence)||afterSequence<=this.sequence)return 0;
-    const frames=afterSequence-this.sequence;this.sequence=afterSequence;this.invalidate(true,'lease');return frames;
+    const frames=afterSequence-this.sequence;this.sequence=afterSequence;this.regionSource?.dropStale?.();this.invalidate(true,'lease');return frames;
   }
   endLease(){if(this.leased||this.leaseTimer)this.keyReason='lease_end';clearInterval(this.leaseTimer);this.leaseTimer=null;this.encoder?.nativeRetireState?.(this.encoder.nativeSession);}
   // `reencode` false: the frame in hand is itself an independent key, so the producer's chain already restarts with it.

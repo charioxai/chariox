@@ -66,7 +66,7 @@ export async function startNativeReadback(capture,config){
     if(header.windows_changed!==undefined){capture.windowsChanged?.();return;}
     if(header.reply!==undefined){capture.nativeWorker.receive(header,pixels);return;}
     if(header.generation!==undefined){capture.nativeWorker.autoReceive(header,pixels);return;}
-    if(header.ended!==undefined){capture.nativeWorker.ended(header.ended);return;}
+    if(header.ended!==undefined){capture.dropStale?.();capture.nativeWorker.ended(header.ended);return;}
     const received=performance.timeOrigin+performance.now();
     if(Array.isArray(header.native_cpu)&&header.native_cpu.length===3)for(const [index,stage] of ['native_cpu_xshm_fence_read','native_cpu_damage_compare','native_cpu_capture_copy'].entries()){const cpu=header.native_cpu[index];if(Number.isFinite(cpu)&&cpu>=0)capture.timing?.(stage,header.captured_ms,header.captured_ms+cpu);}
     if(Number.isFinite(header.native_read_ms))capture.timing?.('native_capture_compare_copy',header.captured_ms,header.native_read_ms);

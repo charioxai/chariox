@@ -7986,3 +7986,37 @@ test('stale pipelined credits after byte_budget fallback skip mirror2_reset re-s
   await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 0 }, 'viewer');
   assert.equal(snapshots, 1, 'fresh subscription (after_sequence 0) must still probe via snapshotOnce');
 });
+
+test('stale pipelined credits after byte_budget fallback wait for mirror_close instead of flooding ahead of video', async () => {
+  const policy = { id: 'p1' };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const stream = {
+    id: 's', tab_id: 't', scope: 'viewer', issued: 3, resetAt: 1, acked: 2, document_id: 'D1', policy,
+    fallback: 'byte_budget', header: {}, resources: new Map(), attrSequence: new Map(),
+    clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '',
+  };
+  let closed = false;
+  const host = {
+    generation: 1, pageSize: () => ({ width: 1280, height: 720 }), scales: new Map([['t', 1]]),
+    protection: policy,
+    browser: { connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) }, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false } },
+    mirrorTarget: async () => tab,
+    timing: Object.assign(() => {}, { event() {} }),
+  };
+  const mirror = new Mirror2({ host, require: () => { if (closed) throw new Error('MP-11: stale or foreign mirror'); return stream; }, streams: new Map([['s', stream]]) });
+  const world = { connection: host.browser.connection, sessionId: 'S1', frame: { loaderId: 'D1', url: tab.url }, ref: 'obs' };
+  mirror.world = async () => world;
+  mirror.syncScriptFonts = async () => {};
+  mirror.protectTargets = async () => {};
+  mirror.prefetchSheets = () => {};
+
+  let settled = false;
+  const pending = mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 2 }, 'viewer', undefined, Date.now() + 5000);
+  pending.then(() => { settled = true; }, () => { settled = true; });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(settled, false, 'stale pipelined credit must hold off the wire while video takes over');
+  closed = true;
+  mirror.dispose(stream);
+  await assert.rejects(pending, /stale or foreign mirror/);
+  assert.equal(stream.issued, 3, 'cancelled stale credit must never issue a duplicate fallback packet');
+});
