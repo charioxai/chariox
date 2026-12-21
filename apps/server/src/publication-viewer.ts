@@ -510,7 +510,10 @@ function normalizeViewerMessage(message) {
       return nested === null ? message : normalizeViewerMessage(nested);
     }
     if (parsed && typeof parsed.message === 'string') return normalizeViewerMessage(parsed.message);
-  } catch {}
+  } catch {
+    // Plain-text messages are not JSON envelopes; render the raw string as-is.
+    return message;
+  }
   return message;
 }
 
@@ -531,7 +534,10 @@ function renderableOutput(message) {
       }
       if (mode === 'serve' && typeof parsed.response.entry === 'string') return { html: null, src: parsed.response.entry };
     }
-  } catch {}
+  } catch {
+    // Non-JSON output falls back to plain-text rendering.
+    return null;
+  }
   return null;
 }
 
@@ -694,8 +700,10 @@ function naturalTraceMessage(message) {
     const parsed = JSON.parse(trimmed);
     const natural = naturalStructuredMessage(parsed);
     return natural || 'Produced a structured workflow update.';
-  } catch {}
-  return message;
+  } catch {
+    // Non-JSON trace messages are already plain text.
+    return message;
+  }
 }
 
 function naturalStructuredMessage(value) {

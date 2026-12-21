@@ -35,8 +35,9 @@ test("restoreAndExit disables terminal modes, destroys the renderer, sleeps, and
   assert.deepEqual(events, ["kitty", "stdout", "destroy", "sleep", "exit"])
 })
 
-test("restoreAndExit tolerates terminal mode cleanup failures", async () => {
+test("restoreAndExit tolerates terminal mode cleanup failures and reports them when observed", async () => {
   const events: string[] = []
+  const modeFailures: Array<{ step: string; message: string }> = []
   const controller = createTerminalExitController({
     renderer: {
       isDestroyed: false,
@@ -58,11 +59,18 @@ test("restoreAndExit tolerates terminal mode cleanup failures", async () => {
       throw new Error("process exit")
     },
     onRendererDestroyFailed: () => {},
+    onModeRestoreFailed: (step, error) => {
+      modeFailures.push({ step, message: error instanceof Error ? error.message : String(error) })
+    },
   })
 
   await assert.rejects(() => controller.restoreAndExit(0), /process exit/)
 
   assert.deepEqual(events, ["destroy", "sleep", "exit"])
+  assert.deepEqual(modeFailures, [
+    { step: "kitty_keyboard", message: "kitty failed" },
+    { step: "stdout_interception", message: "stdout failed" },
+  ])
 })
 
 test("restoreAndExit skips destroyed renderers and reports destroy failures", async () => {

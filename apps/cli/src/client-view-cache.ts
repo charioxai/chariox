@@ -68,7 +68,10 @@ export function writeClientView(view:CliCachedView):Promise<void>{
  writes=writes.catch(()=>{}).then(async()=>{
   if(generation!==epoch||!valid(view)||Buffer.byteLength(JSON.stringify(view))>2*1024*1024)return
   let rows:CliCachedView[]=[]
-  try{if((await stat(destination())).size<=maxBytes){const old=JSON.parse(await readFile(destination(),"utf8"));if(Array.isArray(old))rows=old.filter(valid)}}catch{}
+  try{if((await stat(destination())).size<=maxBytes){const old=JSON.parse(await readFile(destination(),"utf8"));if(Array.isArray(old))rows=old.filter(valid)}}catch{
+    // Missing or corrupt cache file is replaced atomically on this write.
+    rows=[]
+  }
   const same=(row:CliCachedView)=>row.scope.kernel===view.scope.kernel&&row.sessionId===view.sessionId&&row.agentId===view.agentId
   if(rows.some(row=>row.scope.owner===view.scope.owner&&same(row)&&row.savedAt>view.savedAt))return
   rows=rows.filter(row=>row.scope.owner===view.scope.owner&&!same(row)).sort((a,b)=>a.savedAt-b.savedAt);rows.push(view)

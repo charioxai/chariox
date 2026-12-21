@@ -95,16 +95,24 @@ async function armCloudWithRetry(
   deps: ClaudeCredentialEnrollmentArmDeps,
   binding: Omit<ClaudeCredentialEnrollmentBinding, "attachmentId" | "enrollmentExpiresAt">,
 ): Promise<DeploymentCredentialCallbackChannelResult> {
+  let firstError: unknown = null
   try {
     return await deps.armCloudCallbackChannel(binding)
-  } catch {}
+  } catch (error) {
+    firstError = error
+  }
   const delayMs = Math.max(0, deps.cloudRetryDelayMs ?? 150)
   if (delayMs > 0) await delay(delayMs)
   try {
     return await deps.armCloudCallbackChannel(binding)
   } catch (error) {
+    const retryReason = errorMessage(error)
+    const initialReason = errorMessage(firstError)
+    const initialSuffix = initialReason && initialReason !== retryReason
+      ? ` (initial attempt: ${initialReason})`
+      : ""
     throw new Error(
-      `Cloud credential callback channel arm failed after an exact-binding retry: ${errorMessage(error)}`,
+      `Cloud credential callback channel arm failed after an exact-binding retry: ${retryReason}${initialSuffix}`,
     )
   }
 }
