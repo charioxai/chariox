@@ -176,10 +176,162 @@ jobs:
           done
           exit "$failed"
 
+  rust-kernel-build:
+    name: Rust (kernel library build)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || fromJSON('["self-hosted","chariox-oss-big"]') }}
+    timeout-minutes: 120
+    # MP-08/MP-10: CI does not consume DWARF; compile the kernel lib test binary once and share it across shards.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      CARGO_BUILD_JOBS: ${{ github.event_name == 'pull_request' && '2' || '8' }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Verify source revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Add swap for the kernel test build
+        run: |
+          mem_total_gib=$(awk '/MemTotal:/{print int($2/1048576)}' /proc/meminfo)
+          if [ "$mem_total_gib" -ge 40 ]; then
+            echo "Runner has ${mem_total_gib} GiB RAM; skipping /mnt swap file."
+            free -h
+            df -h / /mnt
+            exit 0
+          fi
+          mnt_avail_gib=$(df -Pm /mnt | awk 'NR==2 {print int($4/1024)}')
+          target_reserve_gib=25
+          swap_gib=24
+          if [ "$mnt_avail_gib" -ge $((32 + target_reserve_gib)) ]; then
+            swap_gib=32
+          elif [ "$mnt_avail_gib" -gt $((24 + target_reserve_gib)) ]; then
+            swap_gib=$((mnt_avail_gib - target_reserve_gib))
+          fi
+          sudo fallocate -l "${swap_gib}G" /mnt/chariox-swap
+          sudo chmod 600 /mnt/chariox-swap
+          sudo mkswap /mnt/chariox-swap
+          sudo swapon /mnt/chariox-swap
+          mnt_post_gib=$(df -Pm /mnt | awk 'NR==2 {print int($4/1024)}')
+          if [ "$mnt_post_gib" -ge "$target_reserve_gib" ]; then
+            sudo mkdir -p /mnt/chariox-target
+            sudo chown "$(id -u):$(id -g)" /mnt/chariox-target
+            echo "CARGO_TARGET_DIR=/mnt/chariox-target" >> "$GITHUB_ENV"
+          fi
+          free -h
+          df -h / /mnt
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build kernel library test binaries
+        run: python3 scripts/ci/run-rust-tests.py kernel-build --out-dir "$RUNNER_TEMP/kernel-lib-bins"
+
+      - name: Upload kernel library test binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-lib-bins
+          path: ${{ runner.temp }}/kernel-lib-bins
+          retention-days: 1
+          if-no-files-found: error
+
+  rust-kernel:
+    name: Rust (${{ matrix.label }})
+    needs: [rust-kernel-build]
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || fromJSON('["self-hosted","chariox-oss-big"]') }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: kernel library 1 of 3
+            shard: 0
+          - label: kernel library 2 of 3
+            shard: 1
+          - label: kernel library 3 of 3
+            shard: 2
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Verify source revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install trusted system Node binary
+        # app-node-worker and node_v2 require a root-owned 0755 Node 22 binary
+        # whose entire ancestor directory chain is non-group/world-writable
+        # (/opt/hostedtoolcache and /usr/local/bin are group-writable on ubuntu-latest).
+        run: |
+          node_src="$(readlink -f "$(command -v node)")"
+          if [ "$node_src" != "/usr/bin/node" ]; then
+            sudo rm -f /usr/local/bin/node /usr/bin/node
+            sudo install -m 0755 -o root -g root "$node_src" /usr/bin/node
+          fi
+          stat -c '%u:%g %a %n' / /usr /usr/bin /usr/bin/node
+          /usr/bin/node --version
+
+      - name: Install Linux test dependencies
+        run: |
+          if ! command -v bwrap >/dev/null || ! command -v zsh >/dev/null; then
+            sudo apt-get update && sudo apt-get install -y bubblewrap zsh
+          fi
+
+      - name: Allow unprivileged user namespaces for Bubblewrap
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Install official provider test harnesses
+        run: |
+          if [ "$(claude --version 2>/dev/null || true)" != "2.1.296 (Claude Code)" ] || \
+             [ "$(codex --version 2>/dev/null || true)" != "codex-cli 0.159.3" ] || \
+             [ "$(opencode --version 2>/dev/null || true)" != "1.18.23" ]; then
+            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 opencode-ai@1.18.23
+          fi
+          test "$(claude --version)" = "2.1.296 (Claude Code)"
+          test "$(codex --version)" = "codex-cli 0.159.3"
+          test "$(opencode --version)" = "1.18.23"
+
+      - name: Download kernel library test binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-lib-bins
+          path: ${{ runner.temp }}/kernel-lib-bins
+
+      - name: Test kernel library shard
+        # The kernel contains provider processes in a cgroup of its own.
+        # Reuse the prebuilt binary from rust-kernel-build instead of recompiling per shard.
+        run: >-
+          scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py kernel
+          --shard "$TEST_SHARD" --shards 3 --prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins"
+        env:
+          TEST_SHARD: ${{ matrix.shard }}
+          RUST_MIN_STACK: 16777216
+
   rust:
     name: Rust (${{ matrix.label }})
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || fromJSON('["self-hosted","chariox-oss-big"]') }}
     timeout-minutes: 330
     strategy:
       fail-fast: false
@@ -198,15 +350,6 @@ jobs:
             suite: workspace
             part: tests
             shard: 0
-          - label: kernel library 1 of 3
-            suite: kernel
-            shard: 0
-          - label: kernel library 2 of 3
-            suite: kernel
-            shard: 1
-          - label: kernel library 3 of 3
-            suite: kernel
-            shard: 2
           - label: native display worker
             suite: display
             shard: 0
@@ -231,6 +374,13 @@ jobs:
         # writes ~17 GiB to target/ (near root / free space). Size /mnt swap up to 32 GiB
         # while reserving >= 25 GiB on /mnt for CARGO_TARGET_DIR so root / stays free.
         run: |
+          mem_total_gib=$(awk '/MemTotal:/{print int($2/1048576)}' /proc/meminfo)
+          if [ "$mem_total_gib" -ge 40 ]; then
+            echo "Runner has ${mem_total_gib} GiB RAM; skipping /mnt swap file."
+            free -h
+            df -h / /mnt
+            exit 0
+          fi
           mnt_avail_gib=$(df -Pm /mnt | awk 'NR==2 {print int($4/1024)}')
           target_reserve_gib=25
           swap_gib=24
@@ -268,8 +418,11 @@ jobs:
         # whose entire ancestor directory chain is non-group/world-writable
         # (/opt/hostedtoolcache and /usr/local/bin are group-writable on ubuntu-latest).
         run: |
-          sudo rm -f /usr/local/bin/node /usr/bin/node
-          sudo install -m 0755 -o root -g root "$(readlink -f "$(command -v node)")" /usr/bin/node
+          node_src="$(readlink -f "$(command -v node)")"
+          if [ "$node_src" != "/usr/bin/node" ]; then
+            sudo rm -f /usr/local/bin/node /usr/bin/node
+            sudo install -m 0755 -o root -g root "$node_src" /usr/bin/node
+          fi
           stat -c '%u:%g %a %n' / /usr /usr/bin /usr/bin/node
           /usr/bin/node --version
 
@@ -279,11 +432,17 @@ jobs:
       - name: Install Linux test dependencies
         # MP-01/MP-03: inner-slice/shared-host launch assembly validates bwrap.
         # The room terminal tests drive real zsh shells (/usr/bin/zsh).
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap zsh
+        run: |
+          if ! command -v bwrap >/dev/null || ! command -v zsh >/dev/null; then
+            sudo apt-get update && sudo apt-get install -y bubblewrap zsh
+          fi
 
       - name: Install native display build dependencies
         # Clippy builds --all-features, which compiles the native-display C sources.
-        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm pkg-config xz-utils
+        run: |
+          if ! command -v xvfb-run >/dev/null || ! command -v nasm >/dev/null || ! pkg-config --exists x11 xext xdamage xcomposite xtst x264 libwebp; then
+            sudo apt-get update && sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm pkg-config xz-utils
+          fi
 
       - name: Build pinned LGPL FFmpeg display codec libraries
         run: |
@@ -346,7 +505,11 @@ jobs:
 
       - name: Install official provider test harnesses
         run: |
-          npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 opencode-ai@1.18.23
+          if [ "$(claude --version 2>/dev/null || true)" != "2.1.296 (Claude Code)" ] || \
+             [ "$(codex --version 2>/dev/null || true)" != "codex-cli 0.159.3" ] || \
+             [ "$(opencode --version 2>/dev/null || true)" != "1.18.23" ]; then
+            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 opencode-ai@1.18.23
+          fi
           test "$(claude --version)" = "2.1.296 (Claude Code)"
           test "$(codex --version)" = "codex-cli 0.159.3"
           test "$(opencode --version)" = "1.18.23"
@@ -359,17 +522,6 @@ jobs:
           --workspace-command cargo test --workspace --exclude chariox-kernel --locked --no-fail-fast
         env:
           RUST_MIN_STACK: 16777216
-
-      - name: Test kernel library shard
-        if: matrix.suite == 'kernel'
-        # The kernel contains provider processes in a cgroup of its own.
-        # Cap cargo jobs to 2 during the kernel lib compile so parallel LLVM codegen
-        # stays ~2.4 GiB lower in peak RSS (35.57 -> 33.17 GiB) on 16 GiB hosted runners.
-        run: scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py kernel --shard "$TEST_SHARD" --shards 3
-        env:
-          TEST_SHARD: ${{ matrix.shard }}
-          RUST_MIN_STACK: 16777216
-          CARGO_BUILD_JOBS: '2'
 
       - name: Native display worker
         if: ${{ !cancelled() && matrix.suite == 'display' }}
