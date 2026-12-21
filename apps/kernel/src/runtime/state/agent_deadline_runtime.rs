@@ -23,6 +23,8 @@ impl KernelRuntimeOwnedState {
     }
 }
 
+pub(super) const DEADLINE_CLOCK_BEAT_INTERVAL_MS: u64 = 30_000;
+
 impl KernelRuntimeState {
     pub(crate) async fn set_agent_deadline(
         &self,
@@ -194,15 +196,24 @@ impl KernelRuntimeState {
     /// Called by A03's scheduler independently of Room-tool configuration and caller life.
     pub(super) async fn tick_agent_deadlines(&self, now: u64) -> Result<(), DaemonError> {
         let _deadline_edit = self.owned.agent_deadline_edit.lock().await;
+        if !self.owned.durable_state_store.has_agent_deadlines() {
+            self.forget_deadline_work(&[]);
+            return Ok(());
+        }
         let mut due = Vec::new();
         let deadlines = self.owned.durable_state_store.agent_deadlines()?;
-        if deadlines
-            .iter()
-            .any(|deadline| deadline.state == AgentDeadlineState::Armed)
-        {
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::BeatDeadlineClock { now })?;
+        if deadlines.iter().any(|deadline| {
+            deadline.state == AgentDeadlineState::Armed && deadline.deadline_ms > now
+        }) {
+            let last_beat = self.owned.durable_state_store.last_deadline_clock_beat_ms();
+            if last_beat == 0
+                || now < last_beat
+                || now.saturating_sub(last_beat) >= DEADLINE_CLOCK_BEAT_INTERVAL_MS
+            {
+                self.owned
+                    .durable_state_store
+                    .agent_lifecycle(Operation::BeatDeadlineClock { now })?;
+            }
         }
         self.warn_of_deadlines(&deadlines, now);
         self.forget_deadline_work(&deadlines);
@@ -282,6 +293,28 @@ impl KernelRuntimeState {
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .map(|_| ())
+    }
+
+    /// Records a final deadline uptime heartbeat during graceful shutdown when
+    /// at least one deadline is armed, avoiding up to one beat interval of drift.
+    pub(super) fn beat_deadline_clock_for_shutdown(&self) {
+        if !self.owned.durable_state_store.has_agent_deadlines() {
+            return;
+        }
+        let Ok(deadlines) = self.owned.durable_state_store.agent_deadlines() else {
+            return;
+        };
+        if deadlines
+            .iter()
+            .any(|deadline| deadline.state == AgentDeadlineState::Armed)
+        {
+            let _ = self
+                .owned
+                .durable_state_store
+                .agent_lifecycle(Operation::BeatDeadlineClock {
+                    now: crate::session::unix_epoch_ms(),
+                });
+        }
     }
 
     pub(super) fn agent_work_remains(&self, room: &str, agent: &str) -> Result<bool, DaemonError> {

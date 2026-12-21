@@ -1094,3 +1094,75 @@ async fn row754_expired_child_with_stopped_parent_keeps_pane_status_without_list
         "{kernel_decisions}"
     );
 }
+
+#[tokio::test]
+async fn tick_agent_deadlines_paces_deadline_clock_beats_and_beats_on_shutdown() {
+    let team = team_with("deadline-clock-paced-beats", None, false).await;
+    let db_path = team.runtime.owned.durable_state_store.path().to_path_buf();
+    let read_clock = || -> Option<u64> {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        connection
+            .query_row(
+                "SELECT last_seen_ms FROM agent_deadline_clock WHERE id=1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+            .map(|value| value as u64)
+    };
+
+    // With no armed deadlines, repeated ticks must not write any deadline heartbeat.
+    let before_idle_clock = read_clock();
+    let now = crate::session::unix_epoch_ms();
+    for step in 1..=5 {
+        team.runtime
+            .tick_agent_deadlines(now + step * 1_000)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        read_clock(),
+        before_idle_clock,
+        "idle deadline ticks must not write agent_deadline_clock"
+    );
+
+    // Arming writes an initial heartbeat; ticks inside the 30 s window must not
+    // issue 1 Hz BeatDeadlineClock SQLite writes.
+    set_deadline(&team, &team.child, now + 600_000).await;
+    let armed_beat = read_clock().expect("arming a deadline writes the initial clock beat");
+    for offset in [1_000_u64, 5_000, 15_000, 29_999] {
+        team.runtime
+            .tick_agent_deadlines(armed_beat + offset)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_clock(),
+            Some(armed_beat),
+            "tick at +{offset} ms must not emit an intermediate BeatDeadlineClock fsync"
+        );
+    }
+
+    // Crossing the 30 s beat interval records one coarse heartbeat, and
+    // subsequent ticks within the next 30 s stay quiet.
+    let coarse_beat = armed_beat + 30_000;
+    team.runtime
+        .tick_agent_deadlines(coarse_beat)
+        .await
+        .unwrap();
+    assert_eq!(read_clock(), Some(coarse_beat));
+
+    team.runtime
+        .tick_agent_deadlines(coarse_beat + 10_000)
+        .await
+        .unwrap();
+    assert_eq!(read_clock(), Some(coarse_beat));
+
+    // Graceful shutdown records a final beat so uptime shift has no beat-interval drift.
+    let shutdown_floor = crate::session::unix_epoch_ms();
+    team.runtime.begin_shutdown().await;
+    let shutdown_beat = read_clock().expect("shutdown beat recorded while deadline is armed");
+    assert!(
+        shutdown_beat >= shutdown_floor.saturating_sub(1_000) && shutdown_beat != coarse_beat,
+        "graceful shutdown must persist a fresh beat while a deadline is armed (got {shutdown_beat}, floor {shutdown_floor}, coarse {coarse_beat})"
+    );
+}

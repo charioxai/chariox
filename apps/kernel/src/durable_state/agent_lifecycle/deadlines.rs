@@ -1,6 +1,71 @@
 //! Deadline edits and receipts share the lifecycle writer.
 use super::*;
 use crate::local::{AgentDeadline, AgentDeadlineState};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Tracks whether `agent_deadlines` has any rows and the latest durable
+/// `agent_deadline_clock` heartbeat committed through the sole durable writer.
+#[derive(Debug, Default)]
+pub(in crate::durable_state) struct DeadlineClockState {
+    has_deadlines: AtomicBool,
+    last_beat_ms: AtomicU64,
+}
+
+impl DeadlineClockState {
+    pub(in crate::durable_state) fn initialize(db: &Connection) -> Result<Self, DaemonError> {
+        let has_deadlines: bool = db
+            .query_row("SELECT EXISTS(SELECT 1 FROM agent_deadlines)", [], |row| {
+                row.get(0)
+            })
+            .map_err(sql)?;
+        let last_beat_ms: i64 = db
+            .query_row(
+                "SELECT COALESCE((SELECT last_seen_ms FROM agent_deadline_clock WHERE id=1), 0)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        Ok(Self {
+            has_deadlines: AtomicBool::new(has_deadlines),
+            last_beat_ms: AtomicU64::new(last_beat_ms.max(0) as u64),
+        })
+    }
+
+    pub(in crate::durable_state) fn has_deadlines(&self) -> bool {
+        self.has_deadlines.load(Ordering::Acquire)
+    }
+
+    pub(in crate::durable_state) fn last_beat_ms(&self) -> u64 {
+        self.last_beat_ms.load(Ordering::Acquire)
+    }
+
+    pub(super) fn sync_after_commit(
+        &self,
+        db: &Connection,
+        update_presence: bool,
+        update_beat: bool,
+    ) {
+        if update_presence {
+            if let Ok(has_deadlines) =
+                db.query_row("SELECT EXISTS(SELECT 1 FROM agent_deadlines)", [], |row| {
+                    row.get::<_, bool>(0)
+                })
+            {
+                self.has_deadlines.store(has_deadlines, Ordering::Release);
+            }
+        }
+        if update_beat {
+            if let Ok(last_beat_ms) = db.query_row(
+                "SELECT COALESCE((SELECT last_seen_ms FROM agent_deadline_clock WHERE id=1), 0)",
+                [],
+                |row| row.get::<_, i64>(0),
+            ) {
+                self.last_beat_ms
+                    .store(last_beat_ms.max(0) as u64, Ordering::Release);
+            }
+        }
+    }
+}
 
 pub(super) fn initialize(db: &Connection) -> Result<(), DaemonError> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS agent_deadlines(room_id TEXT NOT NULL,agent_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(room_id,agent_id));
@@ -117,8 +182,10 @@ pub(super) fn set(
             Outcome::Deadline(None)
         }
     };
-    // The first armed deadline starts the heartbeat, so a kernel stopped right after has one to resume from.
-    deadline_clock::beat(db, crate::session::unix_epoch_ms())?;
+    // Arming starts the heartbeat so a kernel stopped right after has one to resume from.
+    if deadline.is_some() {
+        deadline_clock::beat(db, crate::session::unix_epoch_ms())?;
+    }
     Ok(outcome)
 }
 

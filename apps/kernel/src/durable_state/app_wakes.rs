@@ -3,7 +3,10 @@
 use super::{DurableKernelStateStore, DurableWriterRequest};
 use chariox_app_runtime::managed_state::{self, DueWake, StateError, WakeFailureOutcome};
 use rusqlite::Connection;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+
+const APP_WAKE_CLOCK_RECHECK_MS: u64 = 30_000;
+const APP_WAKE_ERROR_RETRY_MS: u64 = 5_000;
 
 pub(crate) enum AppWakeOperation {
     Due {
@@ -32,6 +35,7 @@ pub(crate) enum AppWakeOutcome {
 
 pub(super) struct AppWakeRequest {
     operation: AppWakeOperation,
+    wake_changed: Arc<tokio::sync::Notify>,
     response: mpsc::Sender<Result<AppWakeOutcome, StateError>>,
 }
 impl std::fmt::Debug for AppWakeRequest {
@@ -60,10 +64,19 @@ impl DurableKernelStateStore {
     }
 
     /// Wait for the durable deadline or a committed schedule change. The one
-    /// scheduler reads again after notifications and periodically rechecks wall
-    /// time so a clock correction cannot strand a monotonic sleep (#764).
+    /// scheduler parks without polling when no wake is scheduled, and rechecks
+    /// wall time periodically while a wake is armed so a clock correction cannot
+    /// strand a monotonic sleep (#764).
     pub(crate) async fn wait_for_app_wake(&self) {
         loop {
+            let notified = self.app_wake_changed.notified();
+            tokio::pin!(notified);
+            // Register interest before reading SQLite so a wake committed
+            // while the blocking read is in flight cannot be missed.
+            notified.as_mut().enable();
+            #[cfg(test)]
+            self.app_wake_poll_count
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let store = self.clone();
             let next = tokio::task::spawn_blocking(move || {
                 store
@@ -76,14 +89,24 @@ impl DurableKernelStateStore {
             })
             .await;
             let now = crate::session::unix_epoch_ms();
-            let delay_ms = match next {
+            match next {
                 Ok(Ok(Some(due))) if due <= now => return,
-                Ok(Ok(Some(due))) => due.saturating_sub(now).min(1_000),
-                _ => 1_000,
-            };
-            tokio::select! {
-                _ = self.app_wake_changed.notified() => {},
-                _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {},
+                Ok(Ok(Some(due))) => {
+                    let delay_ms = due.saturating_sub(now).min(APP_WAKE_CLOCK_RECHECK_MS);
+                    tokio::select! {
+                        _ = notified => {},
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {},
+                    }
+                }
+                Ok(Ok(None)) => {
+                    notified.await;
+                }
+                Err(_) | Ok(Err(_)) => {
+                    tokio::select! {
+                        _ = notified => {},
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(APP_WAKE_ERROR_RETRY_MS)) => {},
+                    }
+                }
             }
         }
     }
@@ -96,6 +119,7 @@ impl DurableKernelStateStore {
         self.writer
             .enqueue(DurableWriterRequest::AppWake(Box::new(AppWakeRequest {
                 operation,
+                wake_changed: self.app_wake_changed.clone(),
                 response,
             })))
             .map_err(|_| StateError::Corrupt)?;
@@ -104,6 +128,10 @@ impl DurableKernelStateStore {
 }
 
 pub(super) fn execute(connection: &mut Connection, request: AppWakeRequest) {
+    let changes_schedule = matches!(
+        request.operation,
+        AppWakeOperation::Failed { .. } | AppWakeOperation::Postponed { .. }
+    );
     let result = match request.operation {
         AppWakeOperation::Due { now_ms, limit } => {
             managed_state::due_wakes(connection, now_ms, limit).map(AppWakeOutcome::Due)
@@ -121,6 +149,9 @@ pub(super) fn execute(connection: &mut Connection, request: AppWakeRequest) {
                 .map(|()| AppWakeOutcome::Recorded)
         }
     };
+    if result.is_ok() && changes_schedule {
+        request.wake_changed.notify_one();
+    }
     let _ = request.response.send(result);
 }
 
