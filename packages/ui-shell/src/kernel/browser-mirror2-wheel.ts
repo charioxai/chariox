@@ -54,7 +54,7 @@ const scrollContainer = (overflow: string): boolean => scrollable(overflow) || o
 const matchesPseudo = (el: Element, selector: string): boolean => {
   try { return el.matches(selector) } catch { return false }
 }
-const isTopLayer = (el: Element): boolean => matchesPseudo(el, ':modal') || matchesPseudo(el, ':popover-open')
+const isTopLayer = (el: Element): boolean => matchesPseudo(el, ':modal') || matchesPseudo(el, ':popover-open') || matchesPseudo(el, ':fullscreen')
 const TEXT_INPUT_TYPES = new Set(['text', 'search', 'url', 'email', 'tel', 'password', 'number'])
 const textInput = (el: Element): boolean => el.localName === 'input' && (el.namespaceURI === null || el.namespaceURI === 'http://www.w3.org/1999/xhtml') && TEXT_INPUT_TYPES.has(((el as HTMLInputElement).type || 'text').toLowerCase())
 const hiddenVisibility = (style: CSSStyleDeclaration): boolean => style.visibility === 'hidden' || style.visibility === 'collapse'
@@ -70,7 +70,7 @@ const establishesFixedBlock = (style: CSSStyleDeclaration): boolean =>
   || Boolean(style.perspective && style.perspective !== 'none')
   || /\b(?:paint|layout|strict|content)\b/.test(style.contain ?? '')
   || style.contentVisibility === 'auto' || style.contentVisibility === 'hidden'
-  || /\b(?:transform|translate|rotate|scale|filter|backdrop-filter|perspective)\b/.test(style.willChange ?? '')
+  || /(?:^|[\s,])(?:transform|translate|rotate|scale|filter|backdrop-filter|perspective|contain)(?=$|[\s,])/.test(style.willChange ?? '')
 // Scroll chaining follows CSS containing blocks: fixed/absolute boxes skip non-containing overflow ancestors.
 const nextScrollAncestor = (el: Element, style: CSSStyleDeclaration): Element | null => {
   const pos = style.position
@@ -78,7 +78,9 @@ const nextScrollAncestor = (el: Element, style: CSSStyleDeclaration): Element | 
   for (let up = parentOf(el); up; up = parentOf(up)) {
     if (root(up)) return null
     const upStyle = view(up).getComputedStyle(up)
+    if (upStyle.display === 'contents') continue
     if (establishesFixedBlock(upStyle) || (pos === 'absolute' && Boolean(upStyle.position && upStyle.position !== 'static'))) return up
+    if (isTopLayer(up)) return null
   }
   return null
 }
@@ -310,7 +312,7 @@ export class Mirror2Wheel {
       const nextHost = (): Element | null => {
         if (!chainable || !topDoc || doc === topDoc) return null
         const frame = doc.defaultView?.frameElement as Element | null
-        return frame && frame.ownerDocument !== doc ? frame.parentElement ?? ((frame.getRootNode() as ShadowRoot).host ?? null) : null
+        return frame && frame.ownerDocument !== doc ? flatParent(frame) : null
       }
       if (!top) {
         const parent = nextHost()
