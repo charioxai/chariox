@@ -5,7 +5,6 @@ import { randomUUID } from "node:crypto";
 import { retirePipeBrowserUploads } from './browser-controller-upload-staging.mjs';
 import { access, mkdir, readlink, open, mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import {OwnedDisplay} from "./kernel-browser-owned-display.mjs";
 import * as linux from "./kernel-browser-linux.mjs";
 import * as macos from "./kernel-browser-macos.mjs";
@@ -233,30 +232,40 @@ export class HostChromium {
       try{environment={...environment,...await this.display.start()};}
       catch(error){await this.display.close();this.display=null;throw error;}
     }
-    const temporary = this.desktop?.runtime ?? (this.browserUser ? await this.browserUser.directory('temporary') : this.root);
-    if (process.platform === 'linux' && !this.browserUser) {
-      this.temporaryDirectory = await open(temporary, 'r');
-      environment = chromiumTemporaryEnvironment(environment, this.temporaryDirectory.fd);
+    let child;
+    try {
+      const temporary = this.desktop?.runtime ?? (this.browserUser ? await this.browserUser.directory('temporary') : this.root);
+      if (process.platform === 'linux' && !this.browserUser) {
+        this.temporaryDirectory = await open(temporary, 'r');
+        environment = chromiumTemporaryEnvironment(environment, this.temporaryDirectory.fd);
+      }
+      const headless = headlessLaunch(process.platform, environment);
+      const identity = headless ? headlessIdentityArguments(process.platform, await readBrowserMajor(binary, environment)) : [];
+      const ownedDesktop = Boolean(this.desktop?.binding());
+      const args = launchArguments(profile,
+        headless, featureOn("CHARIOX_KERNEL_BROWSER_DISPLAY",environment) || featureOn("CHARIOX_KERNEL_BROWSER_MIRROR",environment), ownedDesktop ? 1 : this.scale,
+        platformPolicy(process.platform).videoDecodeArguments(environment), identity, ownedDesktop, platformPolicy(process.platform).disableFeatures());
+      this.policy = (this.browserUser || process.platform === "linux" && linux.policyNamespaceAvailable()) ? "managed" : "unavailable";
+      if (process.platform === "linux" && this.appStorageRoot && this.policy !== "managed") throw new Error("MP-11: browser isolation unavailable; run Chariox browser Setup to enable private namespaces");
+      // Root's mount construction must never write through a browser-writable
+      // parent. Chromium only receives the separate owned /tmp bind afterwards.
+      if(this.browserUser)this.namespaceRoot=await mkdtemp(path.join(this.root,'browser-namespace-'));
+      const launch = this.browserUser
+        ? linux.rootPolicyLaunch(await writePolicyLayer(this.root, this.environment), temporary, binary, args, this.browserUser, this.namespaceRoot, undefined, this.appStorageRoot)
+        : this.policy === "managed" ? linux.policyLaunch(await writePolicyLayer(this.root, this.environment), temporary, binary, args, undefined, undefined, undefined, this.appStorageRoot) : { command: binary, args };
+      const command = ownedDesktop ? desktopCommand(launch.command, launch.args) : { binary: launch.command, args: launch.args };
+      const spawnEnv = ownedDesktop ? { ...environment, CHARIOX_SUPERVISOR_REPORT_EXIT: '1' } : environment;
+      child = spawn(command.binary, command.args, {
+        stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: spawnEnv,
+      });
+    } catch (error) {
+      try { if (!keepDesktop && this.display && this.display !== this.desktop) { await this.display.close(); this.display = null; } }
+      finally {
+        try { await this.temporaryDirectory?.close(); this.temporaryDirectory = null; }
+        finally { await this.retireNamespace(); }
+      }
+      throw error;
     }
-    const headless = headlessLaunch(process.platform, environment);
-    const identity = headless ? headlessIdentityArguments(process.platform, await readBrowserMajor(binary, environment)) : [];
-    const ownedDesktop = Boolean(this.desktop?.binding());
-    const args = launchArguments(profile,
-      headless, featureOn("CHARIOX_KERNEL_BROWSER_DISPLAY",environment) || featureOn("CHARIOX_KERNEL_BROWSER_MIRROR",environment), ownedDesktop ? 1 : this.scale,
-      platformPolicy(process.platform).videoDecodeArguments(environment), identity, ownedDesktop, platformPolicy(process.platform).disableFeatures());
-    this.policy = (this.browserUser || process.platform === "linux" && linux.policyNamespaceAvailable()) ? "managed" : "unavailable";
-    if (process.platform === "linux" && this.appStorageRoot && this.policy !== "managed") throw new Error("MP-11: browser isolation unavailable; run Chariox browser Setup to enable private namespaces");
-    // Root's mount construction must never write through a browser-writable
-    // parent. Chromium only receives the separate owned /tmp bind afterwards.
-    if(this.browserUser)this.namespaceRoot=await mkdtemp(path.join(this.root,'browser-namespace-'));
-    const launch = this.browserUser
-      ? linux.rootPolicyLaunch(await writePolicyLayer(this.root, this.environment), temporary, binary, args, this.browserUser, this.namespaceRoot, undefined, this.appStorageRoot)
-      : this.policy === "managed" ? linux.policyLaunch(await writePolicyLayer(this.root, this.environment), temporary, binary, args, undefined, undefined, undefined, this.appStorageRoot) : { command: binary, args };
-    const command = ownedDesktop ? desktopCommand(launch.command, launch.args) : { binary: launch.command, args: launch.args };
-    const spawnEnv = ownedDesktop ? { ...environment, CHARIOX_SUPERVISOR_REPORT_EXIT: '1' } : environment;
-    const child = spawn(command.binary, command.args, {
-      stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: spawnEnv,
-    });
     this.child = child;
     child.on('error', () => {});
     // MP-11: startup and runtime stderr remain bounded in memory and raw text is never logged/replied.
@@ -376,39 +385,72 @@ export class HostChromium {
       this.activeLaunch.stopping = true;
       clearTimeout(this.activeLaunch.cdpTimer);
       this.activeLaunch.cdpTimer = null;
+      this.activeLaunch.exitResolved = true;
+      for (const done of this.activeLaunch.exitWaiters.splice(0)) done();
     }
     const keepDesktop = preserveDesktop && this.desktop?.isLive?.() === true;
     const child = this.child;
     this.child = null;
     this.browserPid = null;
     this.connection = null;
+    const releaseResources = async () => {
+      try { await this.temporaryDirectory?.close(); this.temporaryDirectory = null; }
+      finally { await this.retireNamespace(); }
+    };
+    const stopDisplay = async () => {
+      if (keepDesktop) await this.desktop.stopBrowser();
+      else { if (this.desktop) await this.desktop.stop(); else await this.display?.close(); this.display = null; }
+    };
     if (!Number.isSafeInteger(child?.pid) || child.pid <= 1) {
-      if (!keepDesktop) { await this.display?.close();this.display=null; }
-      if (child?.pid !== undefined) throw new Error("MD-2: refusing unsafe browser process ID");
-      if (keepDesktop) await this.desktop.stopBrowser(); else await this.desktop?.stop();
-      await this.temporaryDirectory?.close(); this.temporaryDirectory = null;
-      await this.retireNamespace();
+      try {
+        if (!keepDesktop) { await this.display?.close();this.display=null; }
+        if (child?.pid !== undefined) throw new Error("MD-2: refusing unsafe browser process ID");
+        if (keepDesktop) await this.desktop.stopBrowser(); else await this.desktop?.stop();
+      } finally {
+        await releaseResources();
+      }
       return;
     }
-    if (connection?.isOpen()) await connection.send("Browser.close").catch(() => {});
     const exited = () => child.exitCode !== null || child.signalCode !== null;
-    for (let count = 0; count < 40 && !exited(); count++) await delay(50);
-    if (!exited()) {
+    const waitExit = ms => exited() ? Promise.resolve(true) : new Promise(resolve => {
+      const done = () => {
+        clearTimeout(timer);
+        child.off?.("exit", done);
+        child.off?.("error", done);
+        resolve(exited());
+      };
+      const timer = setTimeout(done, ms);
+      child.once?.("exit", done);
+      child.once?.("error", done);
+    });
+    const tryKill = signal => {
       if (!Number.isSafeInteger(child.pid) || child.pid <= 1) throw new Error("MP-11: invalid owned browser PID");
-      child.kill("SIGTERM");
+      try { child.kill(signal); return true; } catch (error) { if (error?.code === "ESRCH") return false; throw error; }
+    };
+    try {
+      if (connection?.isOpen()) await connection.send("Browser.close").catch(() => {});
+      await waitExit(2000);
+      let gone = false;
+      if (!exited()) {
+        if (tryKill("SIGTERM")) await waitExit(2000);
+        else gone = true;
+      }
+      if (!gone && !exited()) {
+        if (tryKill("SIGKILL")) await waitExit(2000);
+      }
+      await connection?.close('host_stop');
+    } finally {
+      try { await stopDisplay(); }
+      finally {
+        try { await retirePipeBrowserUploads(connection); }
+        finally {
+          try { await releaseResources(); }
+          finally {
+            if (process.platform === "darwin") await macos.pruneOrphanedCodeSignClones({ environment: this.environment }).catch(() => {});
+          }
+        }
+      }
     }
-    for (let count = 0; count < 40 && !exited(); count++) await delay(50);
-    if (!exited()) {
-      if (!Number.isSafeInteger(child.pid) || child.pid <= 1) throw new Error("MP-11: invalid owned browser PID");
-      child.kill("SIGKILL");
-    }
-    if (!exited()) await new Promise(resolve => child.once("exit", resolve));
-    await connection?.close('host_stop');
-    if (keepDesktop) await this.desktop.stopBrowser(); else { if (this.desktop) await this.desktop.stop(); else await this.display?.close(); this.display = null; }
-    await retirePipeBrowserUploads(connection);
-    await this.temporaryDirectory?.close(); this.temporaryDirectory = null;
-    await this.retireNamespace();
-    if (process.platform === "darwin") await macos.pruneOrphanedCodeSignClones({ environment: this.environment }).catch(() => {});
   }
   async retireNamespace() {
     if(this.namespaceRoot)await rm(this.namespaceRoot,{recursive:true,force:true});
