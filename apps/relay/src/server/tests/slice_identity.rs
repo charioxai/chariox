@@ -41,10 +41,7 @@ async fn same_named_slices_on_two_machines_keep_distinct_signed_routes() {
             port: 0,
             shared_token: None,
         },
-        RelayAuthVerifier::scoped_hmac(
-            BTreeMap::from([("test-issuer".to_owned(), secret.to_owned())]),
-            Some(10_000),
-        ),
+        RelayAuthVerifier::test_issuer("test-issuer", secret, Some(10_000)),
     );
     let registry = server.registry();
     let listener = server.bind_listener().await.unwrap();

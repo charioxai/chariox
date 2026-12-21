@@ -852,7 +852,6 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
                 (source.relay_token.clone().unwrap(), claim(&source)),
                 (target.relay_token.clone().unwrap(), claim(&target)),
             ]),
-            BTreeMap::new(),
             None,
         );
         let relay = RelayServer::with_auth_verifier(
@@ -2514,7 +2513,6 @@ fn a_login_added_after_connect_is_published_to_the_relay() {
         let mut source = config(&root, "late-source");
         let verifier = ScopedTokenVerifier::new(
             BTreeMap::from([(source.relay_token.clone().unwrap(), claim(&source))]),
-            BTreeMap::new(),
             None,
         );
         let relay = RelayServer::with_auth_verifier(
@@ -2650,7 +2648,6 @@ fn account_copy_pull_and_push_newer_peer_decode_refusals_through_encrypted_relay
                 (local.relay_token.clone().unwrap(), claim(&local)),
                 (peer_cfg.relay_token.clone().unwrap(), claim(&peer_cfg)),
             ]),
-            BTreeMap::new(),
             None,
         );
         let relay = RelayServer::with_auth_verifier(
@@ -3015,7 +3012,6 @@ fn row1003_copy_offers_name_each_kernel_machine_in_full() {
                 (peer_a.relay_token.clone().unwrap(), claim(&peer_a)),
                 (peer_b.relay_token.clone().unwrap(), claim(&peer_b)),
             ]),
-            BTreeMap::new(),
             None,
         );
         let relay = RelayServer::with_auth_verifier(

@@ -560,10 +560,7 @@ async fn daemon_heartbeat_renews_turn_credentials_and_keeps_allocation_live_past
     use std::net::{IpAddr, Ipv4Addr};
 
     let issuer_secret = "heartbeat-turn-renewal-secret";
-    let verifier = RelayAuthVerifier::scoped_hmac(
-        BTreeMap::from([("test-issuer".to_string(), issuer_secret.to_string())]),
-        None,
-    );
+    let verifier = RelayAuthVerifier::test_issuer("test-issuer", issuer_secret, None);
     let server = RelayServer::with_auth_verifier(
         RelayConfig {
             host: "127.0.0.1".to_string(),
@@ -774,10 +771,7 @@ async fn a_kernel_is_sent_only_the_envelope_kinds_its_protocol_reads() {
     use std::net::{IpAddr, Ipv4Addr};
 
     let issuer_secret = "kernel-kinds-secret";
-    let verifier = RelayAuthVerifier::scoped_hmac(
-        BTreeMap::from([("test-issuer".to_string(), issuer_secret.to_string())]),
-        None,
-    );
+    let verifier = RelayAuthVerifier::test_issuer("test-issuer", issuer_secret, None);
     let server = RelayServer::with_auth_verifier(
         RelayConfig {
             host: "127.0.0.1".to_string(),

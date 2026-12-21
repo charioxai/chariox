@@ -4,8 +4,6 @@ use super::*;
 use chariox_relay::protocol::{ClientTarget, DaemonRegistration, RelayEnvelope};
 use chariox_relay::{RelayAuthVerifier, RelayConfig, RelayServer};
 use futures_util::{SinkExt, StreamExt};
-use hmac::{Hmac, Mac};
-use std::collections::BTreeMap;
 use tokio::time::{timeout, Duration};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -41,8 +39,6 @@ fn registration(
     parent: Option<&str>,
 ) -> DaemonRegistration {
     let now = crate::session::unix_epoch_ms() / 1000;
-    let header =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
     let claims = serde_json::json!({
         "iss": "issuer-1", "sub": id, "subject_kind": "kernel",
         "realm_id": "realm-1", "allowed_actions": ["daemon.register", "daemon.heartbeat", "packet.route", "peer.request", "peer.event"],
@@ -50,15 +46,8 @@ fn registration(
         "jti": format!("synthetic-{id}"), "account_id": "account-1", "user_id": "user-1",
         "machine_id": machine, "public_key_thumbprint": public_key_thumbprint(public_key)
     });
-    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(serde_json::to_vec(&claims).unwrap());
-    let signing_input = format!("{header}.{payload}");
-    let mut mac = Hmac::<Sha256>::new_from_slice(ISSUER_SECRET.as_bytes()).unwrap();
-    mac.update(signing_input.as_bytes());
-    let signature =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
     DaemonRegistration {
-        auth_token: format!("{signing_input}.{signature}"),
+        auth_token: chariox_relay::auth::sign_test_payload(claims, ISSUER_SECRET),
         daemon_id: id.to_owned(),
         machine_id: machine.to_owned(),
         machine_alias: None,
@@ -246,10 +235,7 @@ async fn signed_slice_relay_preserves_kernel_authority_for_owner_confirmation_an
             port: 0,
             shared_token: None,
         },
-        RelayAuthVerifier::scoped_hmac(
-            BTreeMap::from([("issuer-1".to_owned(), ISSUER_SECRET.to_owned())]),
-            None,
-        ),
+        RelayAuthVerifier::test_issuer("issuer-1", ISSUER_SECRET, None),
     );
     let registry = server.registry();
     let listener = server.bind_listener().await.unwrap();

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { access, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises"
@@ -33,18 +35,18 @@ test("isolated Drill C kernel credential covers the bounded local observer windo
   const nowMs = 1_000
   const token = mintDrillCKernelRelayToken({
     issuer: "fixture",
-    secret: "test-only-secret",
+    testIssuer: relayTestIssuer(),
     machineId: "machine-1",
     daemonId: "kernel-1",
     nowMs,
   })
   const [format, payload] = token.split(".")
-  assert.equal(format, "chariox-scoped-v1")
+  assert.equal(JSON.parse(Buffer.from(format, "base64url")).alg, "EdDSA")
   const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"))
   assert.equal(claims.machine_id, "machine-1")
-  assert.equal(claims.subject, "kernel-1")
-  assert.ok(claims.expires_at_ms >= nowMs + 2 * 60 * 60_000)
-  assert.ok(claims.expires_at_ms <= nowMs + 2 * 60 * 60_000 + 15 * 60_000)
+  assert.equal(claims.sub, "kernel-1")
+  assert.ok(claims.exp * 1000 >= nowMs + 2 * 60 * 60_000)
+  assert.ok(claims.exp * 1000 <= nowMs + 2 * 60 * 60_000 + 15 * 60_000)
 })
 
 const setup = {
@@ -202,17 +204,17 @@ test("Drill C setup modes require loopback endpoints and explicit existing-kerne
   const scoped = parseArgs([], {
     HOME: "/home/test",
     CHARIOX_RELAY_SCOPED_ISSUER: "local-test-issuer",
-    CHARIOX_RELAY_SCOPED_HMAC_SECRET: "local-test-secret",
+    CHARIOX_ROOM_DRILL_SIGNING_KEY: "local-test-secret",
   })
   assert.doesNotThrow(() => assertModeOptions(scoped))
   assert.throws(() => assertModeOptions(parseArgs([], {
     HOME: "/home/test",
     CHARIOX_RELAY_SCOPED_ISSUER: "local-test-issuer",
-  })), /requires both issuer and HMAC secret/)
+  })), /requires both issuer and signing key/)
   assert.throws(() => assertModeOptions(parseArgs(["--relay-token", "shared-token"], {
     HOME: "/home/test",
     CHARIOX_RELAY_SCOPED_ISSUER: "local-test-issuer",
-    CHARIOX_RELAY_SCOPED_HMAC_SECRET: "local-test-secret",
+    CHARIOX_ROOM_DRILL_SIGNING_KEY: "local-test-secret",
   })), /do not pass --relay-token/)
 
   const existingEnv = {

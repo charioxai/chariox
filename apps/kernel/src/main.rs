@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use chariox_kernel::{DaemonApp, DaemonConfig};
 use std::time::Instant;
 
@@ -164,13 +166,26 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
                 }
             });
         }
-        kernel_arguments::Command::Run => {}
+        kernel_arguments::Command::ExportDirectIdentity(_)
+        | kernel_arguments::Command::ApproveDirectPeer(_)
+        | kernel_arguments::Command::Run => {}
     }
     // Row 1028: before anything is created or tightened, and without a log file, which would be
     // created under that same home.
     if let Err(refusal) = chariox_kernel::config::refuse_system_directories() {
         eprintln!("Cannot start kernel. {refusal}");
         std::process::exit(1);
+    }
+    match command {
+        kernel_arguments::Command::ExportDirectIdentity(path) => {
+            return DaemonConfig::load_from_env()?.export_direct_identity(&path);
+        }
+        kernel_arguments::Command::ApproveDirectPeer(path) => {
+            let id = DaemonConfig::load_from_env()?.approve_direct_peer(&path)?;
+            println!("Approved {id}");
+            return Ok(());
+        }
+        _ => {}
     }
     let open_files_limit = chariox_kernel::open_files::configure();
     #[cfg(unix)]

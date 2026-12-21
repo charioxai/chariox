@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import { strict as assert } from "node:assert"
 import { mkdtempSync, rmSync } from "node:fs"
 import os from "node:os"
@@ -552,7 +553,7 @@ test("Cloud-free pairing keeps operator transport while the kernel admits the pe
 // MP-08 / MP-11: exercise the final production bootstrap client, commands and events.
 for (const source of ["automatic", "argv", "environment"] as const) {
 test(`Cloud pairing ${source} bootstrap keeps commands and events across repeated grant expiries`, async t => {
-  t.mock.timers.enable({apis:["Date","setTimeout","setInterval"],now:Date.now()})
+  t.mock.timers.enable({apis:["Date","setTimeout","setInterval"],now:Math.floor(Date.now()/1000)*1000})
   const server = new WebSocketServer({host:"127.0.0.1",port:0})
   await new Promise<void>(resolve => server.once("listening",resolve))
   const address = server.address()
@@ -573,11 +574,15 @@ test(`Cloud pairing ${source} bootstrap keeps commands and events across repeate
       await new Promise<void>(resolve=>setImmediate(resolve))
     }
   }
-  const grantLifetimeMs=2_000
+  // JWT timestamps use whole seconds. Advance past renewal at 75% while
+  // keeping every new grant on a second boundary.
+  const grantLifetimeMs=5_000
+  const renewalTickMs=4_000
   const grant = () => {
     const expiresAtMs=Date.now()+grantLifetimeMs
-    const payload=Buffer.from(JSON.stringify({sub:"paired-subject",public_key_thumbprint:identity.publicKeyThumbprint,allowed_targets:["home"],expires_at_ms:expiresAtMs})).toString("base64url")
-    return {token:`chariox-scoped-v1.${payload}.synthetic`,expiresAtMs}
+    const payload=Buffer.from(JSON.stringify({sub:"paired-subject",public_key_thumbprint:identity.publicKeyThumbprint,allowed_targets:["home"],iss:"account",aud:relayUrl,exp:expiresAtMs/1000})).toString("base64url")
+    const header=Buffer.from(JSON.stringify({alg:"EdDSA",typ:"JWT"})).toString("base64url")
+    return {token:`${header}.${payload}.synthetic`,expiresAtMs}
   }
   server.on("connection",socket => {
     let expiryTimer: ReturnType<typeof setTimeout> | undefined
@@ -586,12 +591,13 @@ test(`Cloud pairing ${source} bootstrap keeps commands and events across repeate
       if(frame.kind==="client_connect") {
         if(socket===subscribedSocket)reauthorizations++
         if(expiryTimer) {clearTimeout(expiryTimer);timers.delete(expiryTimer)}
-        const expiry=frame.auth_token==="bootstrap" ? Date.now()+5_000 : JSON.parse(Buffer.from(frame.auth_token.split(".")[1],"base64url").toString()).expires_at_ms
+        const expiry=frame.auth_token==="bootstrap" ? Date.now()+5_000 : JSON.parse(Buffer.from(frame.auth_token.split(".")[1],"base64url").toString()).exp*1000
         expiryTimer=setTimeout(()=>socket.close(),Math.max(0,expiry-Date.now()));timers.add(expiryTimer)
         socket.send(JSON.stringify({kind:"client_connected",target:frame.target,daemon_public_key:daemon.publicKeyBase64}))
       }
       if(frame.kind==="client_request") {
-        const request=JSON.parse(daemon.decrypt(frame.encrypted_request)).request
+        const parsed=JSON.parse(daemon.decrypt(frame.encrypted_request,identity.publicKeyBase64))
+        const request=parsed.request ?? parsed
         let response: unknown={accepted:true}
         if(request.JoinTerminalPairingLink) {
           const g=grant()
@@ -638,7 +644,7 @@ test(`Cloud pairing ${source} bootstrap keeps commands and events across repeate
     // This verifies continuity without making CI scheduler pauses expire grants.
     for(let round=0;round<5;round++){
       const before=renewals, previousAuthorizations=reauthorizations
-      t.mock.timers.tick(grantLifetimeMs-100)
+      t.mock.timers.tick(renewalTickMs)
       await waitForProgress(()=>renewals>before && reauthorizations>previousAuthorizations,"paired renewal must reauthorize the existing socket")
       assert.deepEqual(await finalClient.send({GetDaemonHealth:null}),{accepted:true})
       await new Promise<void>(resolve=>setImmediate(resolve))
@@ -653,7 +659,7 @@ test(`Cloud pairing ${source} bootstrap keeps commands and events across repeate
     receivingRevoked=true
     const issuedBeforeRevoke=renewals
     const checksBeforeRevoke=receivingChecks, denialsBeforeRevoke=receivingDenials
-    t.mock.timers.tick(grantLifetimeMs-100)
+    t.mock.timers.tick(renewalTickMs)
     await waitForProgress(()=>source==="automatic" ? receivingChecks>checksBeforeRevoke : receivingDenials>denialsBeforeRevoke,"revoked receiving authority must reject renewal")
     await new Promise<void>(resolve=>setImmediate(resolve))
     t.mock.timers.tick(grantLifetimeMs+100)

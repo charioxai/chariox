@@ -1,5 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 import { spawn } from 'node:child_process'
-import { createHmac } from 'node:crypto'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -50,21 +51,15 @@ const DEFAULT_WORKTREE = repoRoot
 const DEFAULT_TIMEOUT_MS = 180_000
 const DEFAULT_POLL_MS = 1_000
 const RELAY_ISSUER = 'chariox-remote-machine-runtime-drill'
-const RELAY_SECRET = 'chariox-remote-machine-runtime-drill-secret'
+const testIssuer = relayTestIssuer()
 const RELAY_REALM = 'remote-machine-runtime-drill'
 
 function nowStamp() {
   return new Date().toISOString().replace(/[:.]/g, '-')
 }
 
-function base64url(input) {
-  return Buffer.from(input).toString('base64url')
-}
-
 function signRelayToken(claims) {
-  const payload = base64url(JSON.stringify(claims))
-  const signature = createHmac('sha256', RELAY_SECRET).update(payload).digest('base64url')
-  return `chariox-scoped-v1.${payload}.${signature}`
+  return testIssuer.issue(claims)
 }
 
 function relayClaims({ subject, subjectKind, actions, userId = null, targets = null }) {
@@ -301,7 +296,7 @@ async function main() {
     CHARIOX_RELAY_HOST: '127.0.0.1',
     CHARIOX_RELAY_PORT: String(ports.relayPort),
     CHARIOX_RELAY_SCOPED_ISSUER: RELAY_ISSUER,
-    CHARIOX_RELAY_SCOPED_HMAC_SECRET: RELAY_SECRET,
+    ...testIssuer.env,
   }
   const homeDaemonId = `remote-machine-home-${process.pid}-${Date.now()}`
   const workerDaemonId = `remote-machine-worker-${process.pid}-${Date.now()}`

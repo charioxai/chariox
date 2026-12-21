@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Cloud presence publication: one request at a time, newest intent wins.
 //!
 //! A blocking HTTP request cannot be cancelled once sent, so overlapping
@@ -6,7 +8,7 @@
 //! failure, and drops intents a newer one has replaced.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use chariox_relay::protocol::DaemonRegistration;
 use std::time::Duration;
@@ -14,6 +16,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::runtime::cloud_relay_control::DirectScreenRoute;
 use crate::runtime::router::CommandRouter;
 
 // The final offline intent can be behind one request already in flight.
@@ -25,27 +28,79 @@ const CLOUD_PRESENCE_SHUTDOWN_TIMEOUT: Duration =
 const CLOUD_PRESENCE_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const CLOUD_PRESENCE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PresenceIntent {
     online: bool,
+    screens: usize,
+    route: Option<DirectScreenRoute>,
     reason: String,
 }
 
 pub(super) struct CloudPresencePublisher {
-    intent: watch::Sender<Option<PresenceIntent>>,
+    intent: Arc<watch::Sender<PresenceIntent>>,
     worker: JoinHandle<()>,
     registration: Arc<Mutex<Option<Arc<DaemonRegistration>>>>,
 }
 
+/// Only admitted sessions count. A suspended handshake cannot keep a machine online.
+pub(super) struct DirectPresence(Weak<watch::Sender<PresenceIntent>>);
+
+pub(super) struct ActiveScreen(Weak<watch::Sender<PresenceIntent>>);
+
+impl DirectPresence {
+    pub(super) fn advertise(&self, route: Option<DirectScreenRoute>) {
+        if let Some(intent) = self.0.upgrade() {
+            intent.send_modify(|state| {
+                state.route = route;
+                state.reason = "direct screen endpoint changed".into();
+            });
+        }
+    }
+
+    pub(super) fn connected(&self) -> ActiveScreen {
+        if let Some(intent) = self.0.upgrade() {
+            intent.send_if_modified(|state| {
+                state.screens += 1;
+                if !state.online && state.screens == 1 {
+                    state.reason = "direct screen connected".into();
+                    return true;
+                }
+                false
+            });
+        }
+        ActiveScreen(self.0.clone())
+    }
+}
+
+impl Drop for ActiveScreen {
+    fn drop(&mut self) {
+        if let Some(intent) = self.0.upgrade() {
+            intent.send_if_modified(|state| {
+                state.screens -= 1;
+                if !state.online && state.screens == 0 {
+                    state.reason = "last direct screen disconnected".into();
+                    return true;
+                }
+                false
+            });
+        }
+    }
+}
+
 impl CloudPresencePublisher {
+    pub(super) fn direct(&self) -> DirectPresence {
+        DirectPresence(Arc::downgrade(&self.intent))
+    }
+
     pub(super) fn start(router: Arc<CommandRouter>) -> Self {
-        Self::start_with(move |online, reason, registration| {
+        Self::start_with(move |intent, registration| {
             let router = Arc::clone(&router);
             async move {
                 match super::connection_state::publish_cloud_presence(
                     &router,
-                    online,
-                    &reason,
+                    intent.online,
+                    &intent.reason,
+                    intent.route.as_ref(),
                     registration.as_deref(),
                 )
                 .await
@@ -66,18 +121,18 @@ impl CloudPresencePublisher {
 
     fn start_with<P, F>(publish: P) -> Self
     where
-        P: Fn(bool, String, Option<Arc<DaemonRegistration>>) -> F + Send + Sync + 'static,
+        P: Fn(PresenceIntent, Option<Arc<DaemonRegistration>>) -> F + Send + Sync + 'static,
         F: Future<Output = Result<(), String>> + Send + 'static,
     {
-        let (intent, intents) = watch::channel(None);
+        let (intent, intents) = watch::channel(PresenceIntent::default());
         let registration = Arc::new(Mutex::new(None::<Arc<DaemonRegistration>>));
         let latest = Arc::clone(&registration);
-        let worker = tokio::spawn(run_presence_worker(intents, move |online, reason| {
+        let worker = tokio::spawn(run_presence_worker(intents, move |intent| {
             let registration = latest.lock().expect("presence registration lock").clone();
-            publish(online, reason, registration)
+            publish(intent, registration)
         }));
         Self {
-            intent,
+            intent: Arc::new(intent),
             worker,
             registration,
         }
@@ -85,10 +140,10 @@ impl CloudPresencePublisher {
 
     /// Replace whatever is pending with this state; it is sent next.
     pub(super) fn publish(&self, online: bool, reason: impl Into<String>) {
-        self.intent.send_replace(Some(PresenceIntent {
-            online,
-            reason: reason.into(),
-        }));
+        self.intent.send_modify(|intent| {
+            intent.online = online;
+            intent.reason = reason.into();
+        });
     }
 
     /// Drain the final intent before the runtime drops its tasks on shutdown.
@@ -119,17 +174,27 @@ impl CloudPresencePublisher {
     }
 }
 
-async fn run_presence_worker<P, F>(mut intents: watch::Receiver<Option<PresenceIntent>>, publish: P)
+async fn run_presence_worker<P, F>(mut intents: watch::Receiver<PresenceIntent>, publish: P)
 where
-    P: Fn(bool, String) -> F,
+    P: Fn(PresenceIntent) -> F,
     F: Future<Output = Result<(), String>>,
 {
-    // An intent sent just before the publisher drops (shutdown) still goes
-    // out once; retries end with the publisher.
-    while intents.changed().await.is_ok() {
-        let Some(intent) = intents.borrow_and_update().clone() else {
-            continue;
-        };
+    // A direct session still needs fresh HTTP presence to renew after the
+    // relay stops sending heartbeats. Keep both paths on the same writer.
+    let mut refresh_direct = false;
+    loop {
+        tokio::select! {
+            changed = intents.changed() => {
+                if changed.is_err() { break; }
+            }
+            _ = tokio::time::sleep(super::CLOUD_RELAY_PRESENCE_REFRESH_INTERVAL), if refresh_direct => {}
+        }
+        let mut intent = intents.borrow_and_update().clone();
+        refresh_direct = !intent.online && (intent.screens > 0 || intent.route.is_some());
+        if refresh_direct {
+            intent.online = true;
+            intent.reason = "direct screen available".into();
+        }
         let mut attempt = 0_u32;
         while publish_once(&publish, &intent, attempt).await.is_err() {
             let delay = presence_retry_delay(attempt);
@@ -139,7 +204,6 @@ where
                     if changed.is_err() {
                         return;
                     }
-                    // A newer intent replaces this one; the outer loop takes it.
                     intents.mark_changed();
                     break;
                 }
@@ -147,28 +211,34 @@ where
             }
         }
     }
+    // A session task may still be closing when its connector shuts down.
+    if refresh_direct {
+        let offline = PresenceIntent {
+            reason: "direct service stopped".into(),
+            ..Default::default()
+        };
+        let _ = publish_once(&publish, &offline, 0).await;
+    }
 }
 
 async fn publish_once<P, F>(publish: &P, intent: &PresenceIntent, attempt: u32) -> Result<(), ()>
 where
-    P: Fn(bool, String) -> F,
+    P: Fn(PresenceIntent) -> F,
     F: Future<Output = Result<(), String>>,
 {
-    publish(intent.online, intent.reason.clone())
-        .await
-        .map_err(|outcome| {
-            crate::logging::warn_with_fields(
-                "daemon.relay_client",
-                "cloud presence publish will retry",
-                serde_json::json!({
-                    "online": intent.online,
-                    "reason": intent.reason,
-                    "outcome": outcome,
-                    "attempt": attempt,
-                    "retry_ms": presence_retry_delay(attempt).as_millis(),
-                }),
-            );
-        })
+    publish(intent.clone()).await.map_err(|outcome| {
+        crate::logging::warn_with_fields(
+            "daemon.relay_client",
+            "cloud presence publish will retry",
+            serde_json::json!({
+                "online": intent.online,
+                "reason": intent.reason,
+                "outcome": outcome,
+                "attempt": attempt,
+                "retry_ms": presence_retry_delay(attempt).as_millis(),
+            }),
+        );
+    })
 }
 
 fn presence_retry_delay(attempt: u32) -> Duration {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use crate::runtime::browser_controller_process::{
     BrowserControllerProcessStore, CONTROLLER_RESTARTED_BEFORE_OPERATION,
 };
@@ -71,7 +73,7 @@ impl KernelRuntimeState {
         request: RelayPeerRequest,
         timeout: std::time::Duration,
     ) -> Result<RelayPeerResponse, DaemonError> {
-        let result = match self.connected_relay_state_for_config(config).await {
+        let result = match self.transport_for_peer(config, &target).await {
             Some(relay_state) => {
                 crate::transport::relay_client::send_peer_request_via_connected_relay_authorized(
                     config,

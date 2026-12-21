@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Relay connection state transitions and Cloud presence publication.
 
 use std::collections::BTreeMap;
@@ -29,6 +31,12 @@ const MANAGED_SLICE_ACTIVATION_EXPECTATION_TTL: Duration = Duration::from_secs(3
 const MANAGED_SLICE_ACTIVATION_CONFIRMATION_TTL: Duration = Duration::from_secs(30);
 const MANAGED_SLICE_ACTIVATION_CONFIRMATION_MAX_ATTEMPTS: u8 = 3;
 
+#[derive(Debug)]
+pub(super) struct PeerReply {
+    pub(super) direct: bool,
+    pub(super) sender: oneshot::Sender<RelayPeerResponseEnvelope>,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Default)]
 pub struct RelayClientState {
@@ -44,7 +52,7 @@ pub struct RelayClientState {
     pub(super) outgoing_tx: Option<RelayOutgoingSender>,
     pub(super) peer_direct: Arc<super::peer_direct::PeerDirectManager>,
     pub(super) router_weak: Option<std::sync::Weak<CommandRouter>>,
-    pub(super) pending_peer_requests: BTreeMap<String, oneshot::Sender<RelayPeerResponseEnvelope>>,
+    pub(super) pending_peer_requests: BTreeMap<String, PeerReply>,
     /// Kernel-list questions sent over this connection, by request id.
     pub(super) pending_metadata_requests: BTreeMap<String, oneshot::Sender<RelayEnvelope>>,
     pub(super) next_peer_request_id: u64,
@@ -196,6 +204,13 @@ impl RelayClientState {
 
     pub(crate) fn connected_relay_url(&self) -> Option<String> {
         self.connected_relay_url.clone()
+    }
+
+    pub(crate) fn direct_worker(
+        &self,
+        id: &str,
+    ) -> Option<chariox_relay::protocol::RelayKernelPresence> {
+        self.peer_direct.paired_worker(id)
     }
 
     pub(crate) fn peer_public_key(&self, target_ref: &str) -> Option<String> {
@@ -718,12 +733,13 @@ pub(super) async fn publish_cloud_presence(
     router: &Arc<CommandRouter>,
     online: bool,
     reason: &str,
+    route: Option<&crate::runtime::cloud_relay_control::DirectScreenRoute>,
     registration: Option<&chariox_relay::protocol::DaemonRegistration>,
 ) -> CloudPresencePublishOutcome {
     let publish_started = Instant::now();
     match timeout(
         CLOUD_RELAY_PRESENCE_PUBLISH_TIMEOUT,
-        router.publish_cloud_kernel_presence(online, registration),
+        router.publish_cloud_kernel_presence(online, route, registration),
     )
     .await
     {
@@ -799,12 +815,15 @@ pub(super) async fn set_disconnected(state: &Arc<RwLock<RelayClientState>>) {
         // Dropping the senders ends each waiting question; its caller asks again.
         guard.pending_metadata_requests.clear();
         (
-            std::mem::take(&mut guard.pending_peer_requests),
+            guard
+                .pending_peer_requests
+                .extract_if(.., |_, pending| !pending.direct)
+                .collect::<Vec<_>>(),
             std::mem::take(&mut guard.pending_display_tunnel_registrations),
         )
     };
     for (_, sender) in pending_peer {
-        let _ = sender.send(RelayPeerResponseEnvelope {
+        let _ = sender.sender.send(RelayPeerResponseEnvelope {
             from_daemon_id: String::new(),
             encrypted_response: None,
             error: Some(relay_error(

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-11: same-machine carrier for the paired web terminal.
 //!
 //! A relay-authenticated browser mints a short single-use grant over its
@@ -20,11 +22,13 @@ use super::request_errors::relay_error;
 use super::*;
 
 mod admission;
+mod direct_renew;
 mod leases;
 pub(crate) mod local_ui;
 pub(super) mod port_mapping;
 pub(super) mod rtc;
 mod session;
+pub(super) mod signal;
 #[cfg(test)]
 mod tests;
 
@@ -87,6 +91,7 @@ pub(crate) struct LocalBrowserDirect {
     leases: std::sync::Mutex<BTreeMap<String, leases::LocalBrowserLease>>,
     authority: watch::Sender<Option<LocalBrowserAuthority>>,
     authority_watch: std::sync::Once,
+    pub(super) presence: std::sync::OnceLock<super::cloud_presence::DirectPresence>,
     /// Start gates of the requests every session has running; revocation cancels the ones that have not begun.
     start_gates: std::sync::Mutex<StartGateRegistry>,
     next_gate_session: std::sync::atomic::AtomicU64,
@@ -174,6 +179,7 @@ impl LocalBrowserDirect {
             leases: std::sync::Mutex::new(BTreeMap::new()),
             authority: watch::channel(authority.clone()).0,
             authority_watch: std::sync::Once::new(),
+            presence: std::sync::OnceLock::new(),
             start_gates: std::sync::Mutex::new(StartGateRegistry {
                 authority,
                 gates: Vec::new(),
@@ -300,7 +306,12 @@ impl LocalBrowserDirect {
         let (grant, authority) = self.mint_grant(identity, LocalDirectClient::Terminal)?;
         let (answer, epoch) = self
             .rtc
-            .accept(Arc::downgrade(self), offer, &grant.lease_id)
+            .accept(
+                Arc::downgrade(self),
+                offer,
+                &grant.lease_id,
+                rtc::IcePhase::Turn,
+            )
             .await
             .inspect_err(|_| self.forget_grant(&grant.lease_id))?;
         Ok(serde_json::json!({"LocalTerminalConnectIssued": {
@@ -351,11 +362,21 @@ impl LocalBrowserDirect {
         identity: &RelayCallerIdentity,
         offer: &str,
     ) -> Result<serde_json::Value, RelayError> {
+        self.issue_screen_grant(identity, offer, rtc::IcePhase::Turn)
+            .await
+    }
+
+    async fn issue_screen_grant(
+        self: &Arc<Self>,
+        identity: &RelayCallerIdentity,
+        offer: &str,
+        ice: rtc::IcePhase,
+    ) -> Result<serde_json::Value, RelayError> {
         self.watch_authority_once();
         let (grant, _) = self.mint_grant(identity, LocalDirectClient::Browser)?;
         let (answer, epoch) = self
             .rtc
-            .accept(Arc::downgrade(self), offer, &grant.lease_id)
+            .accept(Arc::downgrade(self), offer, &grant.lease_id, ice)
             .await
             .inspect_err(|_| self.forget_grant(&grant.lease_id))?;
         Ok(serde_json::json!({"LocalBrowserConnectIssued": {
@@ -616,6 +637,9 @@ struct StartGateRegistry {
 
 fn current_authority(config: &crate::config::DaemonConfig) -> Option<LocalBrowserAuthority> {
     let profile = config.cloud_relay.as_ref()?;
+    if profile.kernel_unlinked || profile.kernel_removal_pending {
+        return None;
+    }
     Some(LocalBrowserAuthority {
         realm_id: profile.realm_id.clone(),
         account_id: profile.account_id.clone(),

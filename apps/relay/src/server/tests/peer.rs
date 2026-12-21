@@ -3,15 +3,13 @@ use super::*;
 #[tokio::test(flavor = "multi_thread")]
 async fn hosted_kernel_temporary_peer_keeps_machine_binding_and_rejects_alias_forgery() {
     let issuer_secret = "hosted-issuer-secret";
-    let mut issuers = BTreeMap::new();
-    issuers.insert("hosted-cloud".to_string(), issuer_secret.to_string());
     let server = RelayServer::with_auth_verifier(
         RelayConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
             shared_token: None,
         },
-        RelayAuthVerifier::scoped_hmac(issuers, Some(10_000)),
+        RelayAuthVerifier::test_issuer("hosted-cloud", issuer_secret, Some(10_000)),
     );
     let listener = server.bind_listener().await.expect("relay listener");
     let addr = listener.local_addr().expect("relay address");
@@ -447,8 +445,7 @@ async fn scoped_daemon_tokens_gate_peer_routing_actions() {
             Some(vec!["daemon-c"]),
         ),
     );
-    let auth_verifier =
-        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, BTreeMap::new(), Some(10)));
+    let auth_verifier = RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, Some(10)));
     let server = RelayServer::with_auth_verifier(
         RelayConfig {
             host: "127.0.0.1".to_string(),

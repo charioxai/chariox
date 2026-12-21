@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Worker-confirmed profile changes for remote agents.
 
 use super::*;
@@ -229,7 +231,7 @@ impl KernelRuntimeState {
         );
         // Only the reply may take long; reaching the relay never waits forever.
         let queued = tokio::time::timeout(REMOTE_PROFILE_QUEUE_DEADLINE, async {
-            match self.connected_relay_state_for_config(config).await {
+            match self.transport_for_peer(config, &target).await {
                 Some(relay_state) => crate::transport::relay_client::enqueue_peer_request_via_connected_relay_with_timeout(
                     config,
                     &relay_state,

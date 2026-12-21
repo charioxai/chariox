@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 import {withPrivateDrillRuntime} from "./lib/private-drill-runtime.mjs"
 import { spawn } from 'node:child_process'
-import { createHmac } from 'node:crypto'
 import { mkdir, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -33,7 +34,7 @@ const cliRoot = path.resolve(scriptDir, '..')
 const repoRoot = path.resolve(cliRoot, '..', '..')
 
 const RELAY_ISSUER = 'chariox-relay-freeform-multi-user-drill'
-const RELAY_SECRET = 'chariox-relay-freeform-multi-user-drill-secret'
+const testIssuer = relayTestIssuer()
 const RELAY_REALM = 'relay-freeform-multi-user-drill'
 const DEFAULT_PROVIDER = 'codex'
 const DEFAULT_MODEL = 'gpt-5.4-mini'
@@ -109,14 +110,8 @@ function assert(condition, message, details = null) {
   }
 }
 
-function base64url(input) {
-  return Buffer.from(input).toString('base64url')
-}
-
 function signRelayToken(claims) {
-  const payload = base64url(JSON.stringify(claims))
-  const signature = createHmac('sha256', RELAY_SECRET).update(payload).digest('base64url')
-  return `chariox-scoped-v1.${payload}.${signature}`
+  return testIssuer.issue(claims)
 }
 
 function relayClaims({ subject, subjectKind, actions, userId = null }) {
@@ -168,7 +163,7 @@ function makeEnv(ports, rootDir, daemonRuntimeEnv) {
       CHARIOX_RELAY_HOST: '127.0.0.1',
       CHARIOX_RELAY_PORT: String(ports.relayPort),
       CHARIOX_RELAY_SCOPED_ISSUER: RELAY_ISSUER,
-      CHARIOX_RELAY_SCOPED_HMAC_SECRET: RELAY_SECRET,
+      ...testIssuer.env,
     },
     daemonEnv: {
       ...daemonRuntimeEnv,
@@ -463,7 +458,7 @@ async function runDrill(privateRoot) {
         CHARIOX_RELAY_HOST: '127.0.0.1',
         CHARIOX_RELAY_PORT: String(ports.relayPort),
         CHARIOX_RELAY_SCOPED_ISSUER: RELAY_ISSUER,
-        CHARIOX_RELAY_SCOPED_HMAC_SECRET: RELAY_SECRET,
+        ...testIssuer.env,
       }, `mkdir -p ${shellQuote(remoteRelayRoot)}; echo $$ > ${shellQuote(path.posix.join(remoteRelayRoot, 'relay.pid'))}; exec ./apps/relay/target/debug/chariox-relay`, {
         stdio: ['ignore', 'ignore', 'inherit'],
       })

@@ -716,7 +716,7 @@ fn test_relay_auth(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, BTreeMap::new(), None))
+    RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, None))
 }
 
 fn dispatch_public(

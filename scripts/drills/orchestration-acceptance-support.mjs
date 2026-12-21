@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Private real kernels, encrypted relay, provider account enrollment and shipped TUI.
+import { relayTestIssuer } from "../lib/relay-test-issuer.mjs"
 import assert from "node:assert/strict"
 import { spawn, spawnSync, execFileSync } from "node:child_process"
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync, rmSync } from "node:fs"
 import { createServer, createConnection } from "node:net"
 import { join, resolve } from "node:path"
@@ -160,14 +162,12 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
     }
   }
   try {
-    const secret = randomBytes(32).toString("base64url"), realm = `ao-${randomUUID()}`
+    const testIssuer = relayTestIssuer(), realm = `ao-${randomUUID()}`
     const token = (subject, kind, actions, thumbprint, targets) => {
-      const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")
-      const b = Buffer.from(JSON.stringify({ iss: realm, sub: subject, subject_kind: kind, realm_id: realm, allowed_actions: actions, allowed_targets: targets ?? null, ...(thumbprint ? { public_key_thumbprint: thumbprint } : {}), iat: Math.floor(Date.now()/1000)-1, exp: Math.floor(Date.now()/1000)+7200, jti: randomUUID(), user_id: "local" })).toString("base64url")
-      return `${h}.${b}.${createHmac("sha256", secret).update(`${h}.${b}`).digest("base64url")}`
+      return testIssuer.sign({ iss: realm, sub: subject, subject_kind: kind, realm_id: realm, allowed_actions: actions, allowed_targets: targets ?? null, ...(thumbprint ? { public_key_thumbprint: thumbprint } : {}), iat: Math.floor(Date.now()/1000)-1, exp: Math.floor(Date.now()/1000)+7200, jti: randomUUID(), user_id: "local" })
     }
     const relayPort = await freePort()
-    const startRelay = () => start(required("--relay-binary"), [], { CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: realm, CHARIOX_RELAY_SCOPED_HMAC_SECRET: secret }, "relay")
+    const startRelay = () => start(required("--relay-binary"), [], { CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: realm, ...testIssuer.env }, "relay")
     let relayProcess = startRelay()
     // A drill may cut the relay and bring it back on the same port.
     const relay = {

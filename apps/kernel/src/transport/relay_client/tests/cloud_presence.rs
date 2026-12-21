@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A Cloud that answers a presence heartbeat slowly (home Wi-Fi, dead IPv6
 //! first) still counts as published; real socket regression, not hosted
 //! acceptance.
@@ -60,7 +62,8 @@ fn cloud_presence_publish_survives_a_slow_cloud_answer() {
         let registration = busy_app.relay_registration_source().registration();
 
         let outcome =
-            publish_cloud_presence(&router, true, "slow cloud drill", Some(&registration)).await;
+            publish_cloud_presence(&router, true, "slow cloud drill", None, Some(&registration))
+                .await;
         drop(busy_app);
 
         assert_eq!(outcome, CloudPresencePublishOutcome::Published);

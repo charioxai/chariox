@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::*;
 
 pub(crate) enum ProviderLaunchStartOutcome {
@@ -371,7 +373,7 @@ impl KernelRuntimeState {
                     required_mcps,
                     remote_extension_manifest: manifest,
                 };
-                let relay_state = state.connected_relay_state_for_config(&relay_config).await;
+                let relay_state = state.transport_for_peer(&relay_config, &target).await;
                 state.authorize_provider_launch_grant(grant_id.as_deref(), &request)?;
                 match relay_state {
                     Some(relay_state) => {

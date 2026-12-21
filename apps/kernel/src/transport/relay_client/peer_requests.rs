@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Inbound relay peer request dispatch for leased runtimes and forwarded tools.
 
 use std::sync::Arc;
@@ -195,7 +197,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                 Arc::clone(state),
                 stable_sender,
                 &requester_public_key,
-                caller_identity,
+                super::peer_direct::Admission::Relay(caller_identity),
                 &offer,
             )
             .await

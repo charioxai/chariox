@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! An admitted direct session: relay client frames in, relay client frames out.
 
 use tokio::task::JoinSet;
@@ -14,19 +16,24 @@ const PING_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 
 pub(super) async fn run<S, E>(
-    direct: Arc<LocalBrowserDirect>,
     socket: S,
-    grant: LocalBrowserGrant,
+    mut active: super::leases::ActiveLease,
     datagram_is_local: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) where
     S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin,
 {
+    let direct = Arc::clone(&active.direct);
+    let grant = &active.grant;
     let local_ui = grant.local_ui;
     let _local_ui_admission =
         local_ui.then(|| direct.router.admit_local_ui_terminal(&grant.thumbprint));
-    let mut identity = grant.identity.clone();
-    let lease_id = grant.lease_id.clone();
-    let mut lease = direct.activate_lease(&lease_id, &grant);
+    let lease = &mut active.expiry;
+    let mut identity = lease.borrow().identity.clone();
+    let presence = direct
+        .presence
+        .get()
+        .filter(|_| grant.client == LocalDirectClient::Browser)
+        .map(|publisher| publisher.connected());
     let (outgoing_tx, mut priority_rx, mut event_rx) =
         RelayOutgoingSender::channel(SESSION_QUEUE_LIMIT);
     let subscription_tasks: RelaySubscriptionTasks = Arc::new(Mutex::new(BTreeMap::new()));
@@ -35,14 +42,11 @@ pub(super) async fn run<S, E>(
     let (mut writer, mut reader) = socket.split();
     let mut shutdown = direct.shutdown.clone();
     let mut authority = direct.authority.subscribe();
-    let expiry_ms = if local_ui {
-        u64::MAX
+    let expiry = sleep(if local_ui {
+        Duration::from_millis(86_400_000)
     } else {
-        grant
-            .expires_at_ms
-            .saturating_sub(crate::session::unix_epoch_ms())
-    };
-    let expiry = sleep(Duration::from_millis(expiry_ms.min(86_400_000)));
+        lease_remaining(lease)
+    });
     tokio::pin!(expiry);
     // The upgrade just proved the connection live: the first keepalive is one interval out.
     let mut ping =
@@ -70,7 +74,7 @@ pub(super) async fn run<S, E>(
             _ = shutdown.changed() => break "daemon shutting down",
             _ = &mut expiry, if !local_ui => {
                 if lease.borrow().expires_at_ms > crate::session::unix_epoch_ms() {
-                    expiry.as_mut().reset(tokio::time::Instant::now() + lease_remaining(&lease));
+                    expiry.as_mut().reset(tokio::time::Instant::now() + lease_remaining(lease));
                     continue;
                 }
                 break if identity.expires_at_ms <= crate::session::unix_epoch_ms() { "relay token expired" } else { "local browser lease expired" };
@@ -91,17 +95,17 @@ pub(super) async fn run<S, E>(
                 if last_read.elapsed() >= IDLE_TIMEOUT {
                     break "local browser connection idle timeout";
                 }
-                if guarded_io(local_ui, &lease, &mut authority, &mut shutdown, writer.send(Message::Ping(Vec::new().into()))).await.is_none_or(|result| result.is_err()) {
+                if guarded_io(local_ui, lease, &mut authority, &mut shutdown, writer.send(Message::Ping(Vec::new().into()))).await.is_none_or(|result| result.is_err()) {
                     break "local browser connection closed";
                 }
             }
             Some(envelope) = priority_rx.recv() => {
-                if !guarded_io(local_ui, &lease, &mut authority, &mut shutdown, write_client_frame(&mut writer, envelope)).await.unwrap_or(false) {
+                if !guarded_io(local_ui, lease, &mut authority, &mut shutdown, write_client_frame(&mut writer, envelope)).await.unwrap_or(false) {
                     break "local browser connection closed";
                 }
             }
             Some(envelope) = event_rx.recv() => {
-                if !guarded_io(local_ui, &lease, &mut authority, &mut shutdown, write_client_frame(&mut writer, envelope)).await.unwrap_or(false) {
+                if !guarded_io(local_ui, lease, &mut authority, &mut shutdown, write_client_frame(&mut writer, envelope)).await.unwrap_or(false) {
                     break "local browser connection closed";
                 }
             }
@@ -121,7 +125,20 @@ pub(super) async fn run<S, E>(
                     }
                     identity = lease.borrow().identity.clone();
                 }
-                match guarded_io(local_ui, &lease, &mut authority, &mut shutdown, handle_client_frame(
+                identity = lease.borrow().identity.clone();
+                let envelope = match serde_json::from_str::<RelayEnvelope>(&payload) {
+                    Ok(envelope) => envelope,
+                    Err(_) => {
+                        let Some(reply) = direct.renew_direct(grant, &payload) else {
+                            break "local browser authority revoked";
+                        };
+                        if guarded_io(local_ui, lease, &mut authority, &mut shutdown, writer.send(reply)).await.is_none_or(|result| result.is_err()) {
+                            break "local browser connection closed";
+                        }
+                        continue;
+                    }
+                };
+                match guarded_io(local_ui, lease, &mut authority, &mut shutdown, handle_client_frame(
                     &direct,
                     FrameCaller {
                         identity: &identity,
@@ -133,7 +150,7 @@ pub(super) async fn run<S, E>(
                     &input_order,
                     &mut requests,
                     (gate_session, &grant.authority),
-                    &payload,
+                    envelope,
                 )).await
                 {
                     Some(Ok(())) => {},
@@ -143,7 +160,8 @@ pub(super) async fn run<S, E>(
             }
         }
     };
-    direct.retire_lease(&lease_id);
+    drop(active);
+    drop(presence);
     // This session lost its authority: a mutation of its own still waiting in a command lane never begins. A begun one
     // settles below. A pairing change already cancelled every session's waiting mutations when it was published.
     if close_reason == "local browser authority revoked" {
@@ -236,15 +254,13 @@ async fn handle_client_frame(
     input_order: &super::super::browser_input_order::BrowserInputOrder,
     requests: &mut JoinSet<()>,
     (gate_session, admitted): (u64, &LocalBrowserAuthority),
-    payload: &str,
+    envelope: RelayEnvelope,
 ) -> Result<(), &'static str> {
     let FrameCaller {
         identity,
         same_computer,
         local_ui,
     } = caller;
-    let envelope = serde_json::from_str::<RelayEnvelope>(payload)
-        .map_err(|_| "local browser sent an invalid frame")?;
     match envelope {
         RelayEnvelope::ClientRequest {
             request_id,

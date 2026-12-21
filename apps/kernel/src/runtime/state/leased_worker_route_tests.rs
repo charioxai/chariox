@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-09/MP-10/MP-11 A04: every home-to-worker request for a leased
 //! agent takes the relay connection that already reaches the worker. A hosted
 //! or slice worker is not visible to a temporary connection's metadata lookup.
@@ -79,4 +81,81 @@ async fn room_terminal_request_goes_over_the_connected_relay_that_reaches_the_wo
         request,
         RelayPeerRequest::RoomTerminal { leased_agent_id, .. } if leased_agent_id == LEASED_AGENT
     ));
+}
+
+#[tokio::test]
+async fn prompt_completion_uses_the_connected_worker_without_new_discovery() {
+    use crate::session::{PromptCompletion, PromptQueueItem, PromptStatus};
+
+    let mut home = leased_home("leased-route-completion").await;
+    let prompt_id = home
+        .state
+        .with_app_side_effect(|app| {
+            let attachment = crate::app::KernelSessionService::new(app)
+                .attach(crate::attachment::AttachRequest::new(
+                    home.session_id.as_str(),
+                    "completion-client",
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ))
+                .unwrap();
+            let prompt = PromptQueueItem::new(
+                app.sessions_mut().reserve_prompt_id(),
+                attachment.id(),
+                home.agent_id.as_str(),
+                "finish",
+                PromptStatus::Queued,
+            );
+            let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+                .prompt_owner_submit_prepared_prompt(&home.session_id, prompt, false)
+                .unwrap()
+            else {
+                panic!("the worker prompt must be active");
+            };
+            app.mark_active_prompt_delivery(
+                &home.session_id,
+                &home.agent_id,
+                prompt.id(),
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(WORKER_RUN.into()),
+                None,
+            )
+            .unwrap();
+            prompt.id().to_owned()
+        })
+        .await;
+    let complete = home.state.complete_remote_agent_prompt_if_remote(
+        &home.session_id,
+        &home.agent_id,
+        None,
+        None,
+        None,
+    );
+    let reply = home
+        .rig
+        .answer(|_| RelayPeerResponse::LeasedPromptCompleted {
+            provider_run_id: Some(WORKER_RUN.into()),
+            provider_diagnostic: None,
+            provider_termination: None,
+            git_observations: vec![],
+            workspace_live_sync_change: None,
+            completion: PromptCompletion {
+                completed: PromptQueueItem::new(
+                    "worker-prompt",
+                    "worker-attachment",
+                    LEASED_AGENT,
+                    "finish",
+                    PromptStatus::Completed,
+                ),
+                started_next: None,
+            },
+        });
+    let (result, request) = tokio::join!(complete, reply);
+    assert!(matches!(
+        request,
+        RelayPeerRequest::CompleteLeasedPrompt {
+            leased_agent_id, home_prompt_id, worker_provider_run_id,
+        } if leased_agent_id == LEASED_AGENT && home_prompt_id == prompt_id
+            && worker_provider_run_id == WORKER_RUN
+    ));
+    assert_eq!(result.unwrap().unwrap().completed.id(), prompt_id);
 }

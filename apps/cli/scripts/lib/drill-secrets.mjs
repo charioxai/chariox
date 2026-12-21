@@ -1,6 +1,9 @@
-const SENSITIVE_KEY_PATTERN = /token|secret|password|credential|cookie|authorization|api[-_]?key/i
+// SPDX-License-Identifier: AGPL-3.0-only
+const SENSITIVE_KEY_PATTERN = /token|secret|password|credential|cookie|authorization|(?:api|signing|private)[-_]?key/i
 
 const SECRET_VALUE_PATTERNS = [
+  /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
+  /-----BEGIN PRIVATE KEY-----[\s\S]*?-----END PRIVATE KEY-----/g,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
   /\bchariox-scoped-v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
   /\bsk-[A-Za-z0-9_-]{16,}\b/g,

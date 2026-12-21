@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Unified same-machine loopback HTTP + WebSocket admission and mutual key-proof handshake.
 //!
 //! One `127.0.0.1:<port>` listener serves both:
@@ -364,8 +366,8 @@ fn handle_websocket_upgrade(
         .await
         .unwrap_or(Err("local browser handshake timed out"));
         match admitted {
-            Ok(grant) => {
-                session::run(direct, socket, grant, None).await;
+            Ok(lease) => {
+                session::run(socket, lease, None).await;
             }
             Err(reason) => refuse(peer, reason),
         }
@@ -385,12 +387,12 @@ fn handle_websocket_upgrade(
 /// browser's proof under its key, then the kernel's proof. A carrier set up
 /// for one grant (a WebRTC offer) admits only that grant.
 pub(super) async fn handshake<S, E>(
-    direct: &LocalBrowserDirect,
+    direct: &Arc<LocalBrowserDirect>,
     epoch: &str,
     socket: &mut S,
     origin: &str,
     expected_grant: Option<&str>,
-) -> Result<LocalBrowserGrant, &'static str>
+) -> Result<super::leases::ActiveLease, &'static str>
 where
     S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin,
 {
@@ -412,13 +414,13 @@ where
 }
 
 async fn handshake_with_redeemer<S, E, F>(
-    direct: &LocalBrowserDirect,
+    direct: &Arc<LocalBrowserDirect>,
     epoch: &str,
     socket: &mut S,
     origin: &str,
     expected_grant: Option<&str>,
     redeem: F,
-) -> Result<LocalBrowserGrant, &'static str>
+) -> Result<super::leases::ActiveLease, &'static str>
 where
     S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin,
     F: FnOnce(&str, &str) -> Result<LocalBrowserGrant, &'static str>,
@@ -447,6 +449,7 @@ where
     .await;
     match result {
         Ok((grant, proof)) => {
+            let lease = direct.activate_lease(grant);
             send_frame(
                 socket,
                 &ServerHandshakeFrame::LocalConnected {
@@ -455,7 +458,7 @@ where
                 },
             )
             .await?;
-            Ok(grant)
+            Ok(lease)
         }
         Err(reason) => {
             let _ = send_frame(socket, &ServerHandshakeFrame::Close { reason }).await;

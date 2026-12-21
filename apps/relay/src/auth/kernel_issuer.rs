@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Self-hosted relay admission without Cloud (M5.5 "Token Issuers"). The
 //! operator token admits the home kernel; clients present short-lived tokens
 //! that kernel signs with an Ed25519 key whose PUBLIC half is pinned here, so
@@ -124,7 +125,9 @@ impl SelfHostedVerifier {
         if operator {
             return Ok(VerifiedRelayIdentity::bootstrap(request.action));
         }
-        let claims = decode_kernel_issued_token(request.token, &self.kernel_issuers)?;
+        let claims = verify_signed_grant(request.token, |issuer, kid, _, _| {
+            self.kernel_issuers.key(issuer, kid)
+        })?;
         // A kernel issues CLIENT grants only; daemon and peer admission stay
         // with the operator token.
         if claims.subject_kind != RelaySubjectKind::Client {
@@ -208,9 +211,9 @@ pub fn encode_kernel_issued_client_token(
     ))
 }
 
-fn decode_kernel_issued_token(
+pub(super) fn verify_signed_grant<'a>(
     token: &str,
-    issuers: &KernelIssuerKeys,
+    select: impl FnOnce(&str, &str, Option<&str>, &str) -> Option<&'a VerifyingKey>,
 ) -> Result<super::RelayTokenClaims, RelayAuthError> {
     let mut parts = token.trim().split('.');
     let (Some(header_b64), Some(claims_b64), Some(signature_b64), None) =
@@ -229,10 +232,14 @@ fn decode_kernel_issued_token(
     let payload = URL_SAFE_NO_PAD
         .decode(claims_b64)
         .map_err(|_| RelayAuthError::InvalidToken)?;
-    let claims = parse_cloud_jwt_claims(&payload)?;
-    let key = issuers
-        .key(&claims.issuer, &header.kid)
-        .ok_or(RelayAuthError::InvalidToken)?;
+    let (claims, audience) = parse_cloud_jwt_claims(&payload)?;
+    let key = select(
+        &claims.issuer,
+        &header.kid,
+        audience.as_deref(),
+        &claims.realm_id,
+    )
+    .ok_or(RelayAuthError::InvalidToken)?;
     let signature: [u8; 64] = URL_SAFE_NO_PAD
         .decode(signature_b64)
         .ok()
@@ -246,7 +253,7 @@ fn decode_kernel_issued_token(
     Ok(claims)
 }
 
-fn action_name(action: RelayAction) -> &'static str {
+pub(super) fn action_name(action: RelayAction) -> &'static str {
     match action {
         RelayAction::DaemonRegister => "daemon.register",
         RelayAction::DaemonHeartbeat => "daemon.heartbeat",

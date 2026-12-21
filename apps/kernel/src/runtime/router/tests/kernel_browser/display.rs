@@ -25,8 +25,7 @@ async fn live_display() {
     // MD-DISPLAY: disposable local relay, using the product scoped-token API.
     // Issuer material exists only in this run's memory, never output/evidence.
     use chariox_relay::auth::{
-        encode_scoped_hmac_token, RelayAction, RelayAuthVerifier, RelaySubjectKind,
-        RelayTokenClaims,
+        encode_test_token, RelayAction, RelayAuthVerifier, RelaySubjectKind, RelayTokenClaims,
     };
     let issuer_secret: String = rand::random::<[u8; 32]>()
         .iter()
@@ -75,18 +74,15 @@ async fn live_display() {
         public_key_thumbprint: None,
         entitlements_version: None,
     };
-    let client_token = encode_scoped_hmac_token(&claims(true), &issuer_secret).unwrap();
-    let daemon_token = encode_scoped_hmac_token(&claims(false), &issuer_secret).unwrap();
+    let client_token = encode_test_token(&claims(true), &issuer_secret).unwrap();
+    let daemon_token = encode_test_token(&claims(false), &issuer_secret).unwrap();
     let relay = chariox_relay::server::RelayServer::with_auth_verifier(
         chariox_relay::config::RelayConfig {
             host: "127.0.0.1".into(),
             port: 0,
             shared_token: None,
         },
-        RelayAuthVerifier::scoped_hmac(
-            std::collections::BTreeMap::from([("md-display-disposable".into(), issuer_secret)]),
-            None,
-        ),
+        RelayAuthVerifier::test_issuer("md-display-disposable", &issuer_secret, None),
     );
     let relay_listener = relay.bind_listener().await.unwrap();
     let relay_url = format!("ws://{}", relay_listener.local_addr().unwrap());

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-10 / MP-11: harness-native skills of a leased worker, asked by the home kernel.
 use super::skills_dispatch::ReportedWorkerRun;
 use super::*;
@@ -206,7 +208,7 @@ impl KernelRuntimeState {
             daemon_alias: None,
         };
         let timeout = std::time::Duration::from_millis(config.relay_request_timeout_ms);
-        let response = match self.connected_relay_state_for_config(&config).await {
+        let response = match self.transport_for_peer(&config, &target).await {
             Some(state) => {
                 crate::transport::relay_client::send_peer_request_via_connected_relay_with_timeout(
                     &config, &state, target, request, timeout,
@@ -313,7 +315,7 @@ impl KernelRuntimeState {
             daemon_alias: None,
         };
         let timeout = std::time::Duration::from_millis(config.relay_request_timeout_ms);
-        let response = match self.connected_relay_state_for_config(config).await {
+        let response = match self.transport_for_peer(config, &target).await {
             Some(state) => {
                 crate::transport::relay_client::send_peer_request_via_connected_relay_with_timeout(
                     config, &state, target, request, timeout,

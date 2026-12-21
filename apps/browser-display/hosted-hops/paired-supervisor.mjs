@@ -1,9 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Paired ABAB supervisor for Chariox vs Pinned Selkies 10-cell benchmark.
 // Runs ONLY one arm at a time on a quiet host, alternates arm order across runs,
 // enforces identical Chrome + network shaping + PhysicalPixels observer,
 // checks disk fsync p99 & host CPU P95, and outputs the Gap Table.
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 import { spawn, execFileSync } from 'node:child_process';
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { openSync, closeSync, fsyncSync, writeSync, unlinkSync } from 'node:fs';
 import { mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import net from 'node:net';
@@ -138,11 +140,9 @@ console.log(`Quiet-host fsync probe: p50=${fsyncStats.p50.toFixed(2)}ms p95=${fs
 const cert = generateLocalhostCert();
 const fixture = await startFixtureServer();
 
-function signScopedKernelToken({ issuer, secret, daemonId, realmId, accountId, userId }) {
-  const b64u = (v) => Buffer.from(JSON.stringify(v)).toString('base64url');
+function signScopedKernelToken({ issuer, testIssuer, daemonId, realmId, accountId, userId }) {
   const nowSec = Math.floor(Date.now() / 1000);
-  const header = b64u({ alg: 'HS256', typ: 'JWT' });
-  const payload = b64u({
+  return testIssuer.sign({
     iss: issuer,
     sub: daemonId,
     realm_id: realmId,
@@ -155,8 +155,6 @@ function signScopedKernelToken({ issuer, secret, daemonId, realmId, accountId, u
     account_id: accountId,
     user_id: userId,
   });
-  const sig = createHmac('sha256', secret).update(`${header}.${payload}`).digest('base64url');
-  return `${header}.${payload}.${sig}`;
 }
 
 async function runCharioxArm(runIndex, runDir) {
@@ -175,11 +173,12 @@ async function runCharioxArm(runIndex, runDir) {
   const expectedCarrier = shaped ? 'relay' : (suite.forceCarrier ?? 'direct');
   const useScopedDirect = expectedCarrier === 'direct';
   const scopedIssuer = 'chariox-cloud-dev';
-  const scopedSecret = 'dev-only-relay-token-secret';
+  const { privateKey } = generateKeyPairSync('ed25519');
   const relayToken = 'local-browser-terminal-relay-token';
   const tlsRelay = await startTlsProxy({ targetPort: relayPort, key: cert.key, cert: cert.cert });
   const relayPublicWss = `wss://127.0.0.1:${tlsRelay.port}`;
 
+  const testIssuer = relayTestIssuer({ privateKey, audience: relayPublicWss, realms: 'default' });
   const children = [];
   const spawnLogged = (bin, args, env, name, { replaceEnv = false } = {}) => {
     const fd = openSync(path.join(logsDir, `${name}.log`), 'a');
@@ -195,7 +194,7 @@ async function runCharioxArm(runIndex, runDir) {
       CHARIOX_RELAY_HOST: '127.0.0.1',
       CHARIOX_RELAY_PORT: String(relayPort),
       CHARIOX_RELAY_SCOPED_ISSUER: scopedIssuer,
-      CHARIOX_RELAY_SCOPED_HMAC_SECRET: scopedSecret,
+      ...testIssuer.env,
     } : {
       CHARIOX_RELAY_HOST: '127.0.0.1',
       CHARIOX_RELAY_PORT: String(relayPort),
@@ -210,7 +209,7 @@ async function runCharioxArm(runIndex, runDir) {
     if (useScopedDirect) {
       const kernelJwt = signScopedKernelToken({
         issuer: scopedIssuer,
-        secret: scopedSecret,
+        testIssuer,
         daemonId: directDaemonId,
         realmId: 'default',
         accountId: 'local-dev-account',
@@ -320,7 +319,7 @@ async function runCharioxArm(runIndex, runDir) {
       CHARIOX_LOCAL_REALM_ID: 'default',
       ...(useScopedDirect ? {
         CHARIOX_RELAY_SCOPED_ISSUER: scopedIssuer,
-        CHARIOX_RELAY_SCOPED_HMAC_SECRET: scopedSecret,
+        CHARIOX_CLOUD_RELAY_SIGNING_KEY: privateKey.export({ format: 'pem', type: 'pkcs8' }),
         CHARIOX_LOCAL_ACCOUNT_ID: 'local-dev-account',
         CHARIOX_LOCAL_USER_ID: 'local',
       } : {}),

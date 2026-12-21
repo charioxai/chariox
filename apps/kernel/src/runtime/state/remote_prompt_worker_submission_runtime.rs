@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Relay worker submission and stale remote-agent binding refresh for remote prompts.
 
 use super::agent_inbox_delivery::RelaySendBoundary;
@@ -246,7 +248,7 @@ pub(super) async fn query_remote_prompt_worker_receipt(
 ) -> Result<Option<crate::transport::relay_peer::LeasedPromptReceipt>, DaemonError> {
     query_remote_prompt_worker_receipt_with_transport(state, dispatch, |config, target, request| {
         async move {
-            let relay_state = state.connected_relay_state_for_config(&config).await;
+            let relay_state = state.transport_for_peer(&config, &target).await;
             match relay_state {
                 Some(relay_state) => {
                     crate::transport::relay_client::send_peer_request_via_connected_relay_with_timeout(

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-11 protocol 917: the direct carrier over a WebRTC data channel.
 //!
 //! The browser's SDP offer arrives inside an encrypted relay request from a
@@ -130,6 +132,8 @@ struct NewPeer {
     turn: Option<TurnClient>,
 }
 
+pub(super) use super::super::rtc_dial::IcePhase;
+
 impl RtcEndpoint {
     pub(super) fn new(port: Option<u16>, interfaces: Interfaces) -> Self {
         Self {
@@ -160,6 +164,7 @@ impl RtcEndpoint {
         direct: std::sync::Weak<LocalBrowserDirect>,
         offer: &str,
         grant: &str,
+        ice: IcePhase,
     ) -> Result<(String, String), RelayError> {
         if offer.len() > MAX_OFFER_BYTES {
             return Err(invalid_offer("WebRTC offer is too large"));
@@ -174,13 +179,16 @@ impl RtcEndpoint {
             .map(|d| (d.router.relay_config_snapshot().relay_url, d.ice_servers()))
             .unwrap_or((None, Vec::new()));
         let reflexive_fut = async {
+            if ice == IcePhase::Host {
+                return Vec::new();
+            }
             match relay_url.clone() {
                 Some(url) => self.known_reflexive(&bound, url).await,
                 None => Vec::new(),
             }
         };
         let turn_fut = async {
-            if ice_servers.is_empty() {
+            if ice != IcePhase::Turn || ice_servers.is_empty() {
                 None
             } else {
                 TurnClient::allocate(
@@ -1066,7 +1074,7 @@ async fn admit(
     .await
     .unwrap_or(Err("direct WebRTC handshake timed out"));
     match admitted {
-        Ok(grant) => super::session::run(direct, socket, grant, Some(same_computer)).await,
+        Ok(lease) => super::session::run(socket, lease, Some(same_computer)).await,
         Err(reason) => {
             direct.forget_grant(&grant);
             crate::logging::warn_with_fields(

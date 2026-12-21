@@ -1,0 +1,27 @@
+{
+  "publicKey": "zl5G_PGAUcRQ7rsbOFpXZ5QqZ8hfLk-bUGLk_vb0QMs",
+  "token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6ImZlZmUwZDhiZGRhZmU4ZGIifQ.eyJpc3MiOiJjaGFyaW94LWNsb3VkLWNvbmZvcm1hbmNlIiwiYXVkIjoid3NzOi8vcmVsYXkuZXhhbXBsZS50ZXN0L3dzIiwic3ViIjoiY2xpZW50LTEiLCJyZWFsbV9pZCI6InJlYWxtLTEiLCJzdWJqZWN0X2tpbmQiOiJjbGllbnQiLCJhbGxvd2VkX2FjdGlvbnMiOlsiY2xpZW50LmNvbm5lY3QiLCJjbGllbnQubWV0YWRhdGEucmVhZCIsInBhY2tldC5yb3V0ZSJdLCJhbGxvd2VkX3RhcmdldHMiOlsiZGFlbW9uLTEiXSwiaWF0IjoxMDAwMDAwMDAwLCJleHAiOjEwMDAwMDAzMDAsImp0aSI6ImNvbmZvcm1hbmNlLXRva2VuLTEiLCJhY2NvdW50X2lkIjoiYWNjb3VudC0xIiwidXNlcl9pZCI6InVzZXItMSIsImNsaWVudF9pZCI6ImNsaWVudC0xIiwic2Vzc2lvbl9pZCI6InNlc3Npb24tMSIsInB1YmxpY19rZXlfdGh1bWJwcmludCI6InRodW1iLTEifQ.Omw1pDNhzxoH59aB0bYtRZnqqc3L9v8yTrKlvb_NKCH7QXEVazqyODmR5kdrzbqDXebraoPqv3TDe8cWt_iWAQ",
+  "expectedClaims": {
+    "issuer": "chariox-cloud-conformance",
+    "subject": "client-1",
+    "subjectKind": "client",
+    "realmId": "realm-1",
+    "allowedActions": [
+      "client.connect",
+      "client.metadata.read",
+      "packet.route"
+    ],
+    "allowedTargets": [
+      "daemon-1"
+    ],
+    "issuedAtMs": 1000000000000,
+    "expiresAtMs": 1000000300000,
+    "tokenId": "conformance-token-1",
+    "accountId": "account-1",
+    "userId": "user-1",
+    "clientId": "client-1",
+    "sessionId": "session-1",
+    "publicKeyThumbprint": "thumb-1",
+    "audience": "wss://relay.example.test/ws"
+  }
+}

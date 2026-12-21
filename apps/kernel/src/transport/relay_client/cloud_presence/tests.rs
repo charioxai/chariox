@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use tokio::sync::Notify;
 
 use super::*;
@@ -13,7 +15,8 @@ struct FakeCloud {
 }
 
 fn fake_publisher(cloud: Arc<FakeCloud>) -> CloudPresencePublisher {
-    CloudPresencePublisher::start_with(move |online, _reason, _registration| {
+    CloudPresencePublisher::start_with(move |intent, _registration| {
+        let online = intent.online;
         let cloud = Arc::clone(&cloud);
         async move {
             {
@@ -139,4 +142,69 @@ async fn shutdown_aborts_a_presence_request_that_never_finishes() {
     let started = tokio::time::Instant::now();
     publisher.finish().await;
     assert_eq!(started.elapsed(), CLOUD_PRESENCE_SHUTDOWN_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_screens_keep_presence_fresh_until_the_last_session_ends() {
+    let cloud = Arc::new(FakeCloud::default());
+    let publisher = fake_publisher(Arc::clone(&cloud));
+    publisher.publish(true, "relay connected");
+    settle().await;
+    let direct = publisher.direct();
+    let first = direct.connected();
+    let second = direct.connected();
+    publisher.publish(false, "relay disconnected");
+    settle().await;
+    assert_eq!(*cloud.published.lock().unwrap(), vec![true, true]);
+    drop(first);
+    tokio::time::advance(super::super::CLOUD_RELAY_PRESENCE_REFRESH_INTERVAL).await;
+    settle().await;
+    assert_eq!(*cloud.published.lock().unwrap(), vec![true, true, true]);
+    drop(second);
+    settle().await;
+    assert_eq!(
+        *cloud.published.lock().unwrap(),
+        vec![true, true, true, false]
+    );
+    assert_eq!(*cloud.max_in_flight.lock().unwrap(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_screens_do_not_outlive_shutdown_or_hide_a_restored_relay() {
+    let cloud = Arc::new(FakeCloud::default());
+    let publisher = fake_publisher(Arc::clone(&cloud));
+    let direct = publisher.direct();
+    let first = direct.connected();
+    settle().await;
+    publisher.publish(true, "relay connected");
+    settle().await;
+    drop(first);
+    settle().await;
+    assert_eq!(*cloud.published.lock().unwrap(), vec![true, true]);
+    let second = direct.connected();
+    publisher.publish(false, "relay disconnected");
+    settle().await;
+    publisher.finish().await;
+    drop(second);
+    assert_eq!(
+        *cloud.published.lock().unwrap(),
+        vec![true, true, true, false]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_endpoint_advertises_before_the_first_screen_and_withdraws_on_stop() {
+    let cloud = Arc::new(FakeCloud::default());
+    let publisher = fake_publisher(Arc::clone(&cloud));
+    let direct = publisher.direct();
+    direct.advertise(Some(DirectScreenRoute {
+        url: "https://desk.example/direct/v1/signal".into(),
+        network: "lan".into(),
+    }));
+    publisher.publish(false, "relay unavailable");
+    settle().await;
+    assert_eq!(*cloud.published.lock().unwrap(), vec![true]);
+    direct.advertise(None);
+    settle().await;
+    assert_eq!(*cloud.published.lock().unwrap(), vec![true, false]);
 }

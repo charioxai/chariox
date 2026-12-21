@@ -239,7 +239,6 @@ fn upgraded_kernel_rebinds_then_stays_registered_with_a_matching_token() {
                     (relay_token(&base, OLD_MACHINE), token_claims(OLD_MACHINE)),
                     (relay_token(&base, NEW_MACHINE), token_claims(NEW_MACHINE)),
                 ]),
-                BTreeMap::new(),
                 None,
             )),
         );

@@ -2,7 +2,7 @@
 //! registered, must see a bounded number of reconnects, not one per second.
 use super::*;
 use chariox_relay::auth::{
-    encode_scoped_hmac_token, RelayAction, RelayAuthVerifier, RelaySubjectKind, RelayTokenClaims,
+    encode_test_token, RelayAction, RelayAuthVerifier, RelaySubjectKind, RelayTokenClaims,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -52,7 +52,7 @@ async fn count_connector_connections(
 fn expired_kernel_token(issuer: &str, issuer_secret: &str) -> String {
     let daemon_id = crate::config::DaemonConfig::for_tests().daemon_id;
     let now = crate::session::unix_epoch_ms();
-    encode_scoped_hmac_token(
+    encode_test_token(
         &RelayTokenClaims {
             issuer: issuer.into(),
             subject: daemon_id.clone(),
@@ -99,10 +99,7 @@ async fn refused_relay_token_is_not_reused(invalid: bool) {
             port: 0,
             shared_token: None,
         },
-        RelayAuthVerifier::scoped_hmac(
-            std::collections::BTreeMap::from([("refused-token-test".into(), issuer_secret)]),
-            None,
-        ),
+        RelayAuthVerifier::test_issuer("refused-token-test", &issuer_secret, None),
     );
     let listener = relay.bind_listener().await.unwrap();
     let (proxy_url, accepted) = counting_proxy(listener.local_addr().unwrap()).await;
@@ -255,21 +252,18 @@ async fn token_refused_by_one_relay_is_tried_at_the_corrected_relay() {
         });
         (url, registry, stop, task)
     };
-    // The first relay verifies HMAC tokens, so it answers this token with
+    // The first relay verifies signed grants, so it answers this token with
     // "invalid relay token"; the second relay knows the token.
     let (refusing_url, refusing_registry, stop_refusing, refusing_task) =
-        start_relay(RelayAuthVerifier::scoped_hmac(
-            BTreeMap::from([(
-                "refused-scope-test".into(),
-                "refused-scope-secret-0123456789abcdef".to_string(),
-            )]),
+        start_relay(RelayAuthVerifier::test_issuer(
+            "refused-scope-test",
+            "refused-scope-secret-0123456789abcdef",
             None,
         ))
         .await;
     let (accepting_url, accepting_registry, stop_accepting, accepting_task) = start_relay(
         RelayAuthVerifier::ScopedToken(chariox_relay::auth::ScopedTokenVerifier::new(
             BTreeMap::from([(token.to_string(), claims)]),
-            BTreeMap::new(),
             None,
         )),
     )

@@ -1,19 +1,13 @@
-import { createHmac } from "node:crypto"
-
-function base64url(input) {
-  return Buffer.from(input).toString("base64url")
-}
+// SPDX-License-Identifier: AGPL-3.0-only
 
 export function createRemoteHomeExtensionRelayTokenFactory({
   issuer,
-  secret,
+  testIssuer,
   realm,
   accountId = "remote-home-extension-drill-account",
 }) {
   function signRelayToken(claims) {
-    const payload = base64url(JSON.stringify(claims))
-    const signature = createHmac("sha256", secret).update(payload).digest("base64url")
-    return `chariox-scoped-v1.${payload}.${signature}`
+    return testIssuer.issue(claims)
   }
 
   function relayClaims({ subject, subjectKind, actions, userId = null }) {
