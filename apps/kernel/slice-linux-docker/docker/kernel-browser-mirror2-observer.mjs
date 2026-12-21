@@ -311,8 +311,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // While a snapshot continues, a record about a node it has not reached is moot (the walk reads that node
     // live) unless a protected box or a style element holds it; consecutive child-list changes of one parent are
     // one change. A parsing document (WHATWG, 15.8 MB) otherwise overflows and restarts its whole snapshot.
+    const isStylesheetLink = node => node?.nodeType === 1 && node.namespaceURI === HTML && node.localName === 'link' && /(^|\s)stylesheet(\s|$)/i.test(node.rel) && !/(^|\s)alternate(\s|$)/i.test(node.rel);
     const moot = record => {
       if (!continuation || record.target.parentNode?.localName === 'style') return false;
+      if (record.type === 'attributes' && record.attributeName === 'rel' && isStylesheetLink(record.target)) return false;
       for (let n = record.target, depth = 0; n && depth < DEPTH; depth++) { const id = mirrored(n); if (id) return n !== record.target && !['mask', 'tile'].includes(kindOf.get(id)); n = n.parentNode ?? n.host; }
       return true;
     };
@@ -323,7 +325,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const armStacks = () => { stacksTimer ||= setTimeout(() => { stacksTimer = 0; if (!stacksDirty) return; if (stacksDue()) wake(); else armStacks(); }, 400); };
     const observer = new MutationObserver(list => {
       revision++;
-      if (list.some(record => record.type === 'attributes' ? ['class', 'style', 'lang', 'face'].includes(record.attributeName) : record.type === 'childList' && record.addedNodes.length)) {
+      if (list.some(record => record.type === 'attributes' ? (['class', 'style', 'lang', 'face'].includes(record.attributeName) || record.attributeName === 'rel' && isStylesheetLink(record.target)) : record.type === 'childList' && record.addedNodes.length)) {
         stacksDirty = true; stacksMarkedAt = performance.now(); armStacks();
       }
       for (const record of list) {
@@ -1108,7 +1110,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const tag = node.localName, ns = node.namespaceURI, base = node.baseURI;
       if (ns === HTML) {
         if (DROP.has(tag)) return null;
-        if (tag === 'link') { if (!/(^|\s)stylesheet(\s|$)/i.test(node.rel) || /(^|\s)alternate(\s|$)/i.test(node.rel)) return null; }
+        if (tag === 'link' && !isStylesheetLink(node)) return null;
       } else if (ns === SVG) { if (!SVG_TAGS.has(tag)) { if (tag !== 'foreignObject') return null; } }
       else if (ns === MATH) { if (!MATH_TAGS.has(tag)) return null; }
       else return null;
@@ -1584,7 +1586,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       // Protection status and opaque-kind changes replace the node under a new id.
       for (const [node, names] of dirty.attrs) {
-        const id = mirrored(node); if (!id) { const mask = insideMask(node); if (mask) dirty.masks.add(mask); continue; }
+        const id = mirrored(node);
+        if (!id) {
+          const mask = insideMask(node);
+          if (mask) dirty.masks.add(mask);
+          else if (names.has('rel') && isStylesheetLink(node) && node.parentNode) dirty.children.add(node.parentNode);
+          continue;
+        }
         const kind = kindOf.get(id);
         if (node.nodeType !== 1) continue;
         if ((kind === 'mask') !== secretElement(node)) { dirty.replace.add(node); continue; }

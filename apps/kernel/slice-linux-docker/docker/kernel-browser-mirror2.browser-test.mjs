@@ -4359,3 +4359,61 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: <link rel="preload" as="style"> and alternate stylesheet links mirror when rel mutates to stylesheet (same-origin, cross-origin, shadow DOM, and deactivation)', () => mirrored(
+  '<link id="pre" rel="preload" as="style" href="/async.css">' +
+  '<link id="xpre" rel="preload" as="style" href="http://localhost:PORT/xasync.css">' +
+  '<link id="alt" rel="alternate stylesheet" href="/theme.css">' +
+  '<style>#later { z-index: 2; }</style>' +
+  '<p id="target">hello</p><div id="host"></div>' +
+  '<script>const r = document.getElementById("host").attachShadow({ mode: "open" }); r.innerHTML = \'<link id="spre" rel="preload" as="style" href="/shadow.css"><span class="sh">in-shadow</span>\';</script>',
+  async ({ next, evaluate }) => {
+    const first = await next();
+    assert.equal(first.reset, true);
+    const initialWire = JSON.stringify([first.nodes, first.ops]);
+    assert.doesNotMatch(initialWire, /rgb\(11, 22, 33\)/, 'preloaded sheet must not apply before rel becomes stylesheet');
+    assert.doesNotMatch(initialWire, /rgb\(44, 55, 66\)/, 'cross-origin preloaded sheet must not apply before rel becomes stylesheet');
+    assert.doesNotMatch(initialWire, /rgb\(77, 88, 99\)/, 'alternate sheet must not apply before rel becomes stylesheet');
+    assert.doesNotMatch(initialWire, /rgb\(12, 34, 56\)/, 'shadow preloaded sheet must not apply before rel becomes stylesheet');
+
+    // Flip all four links to rel="stylesheet" (the standard Lighthouse preload onload pattern).
+    await evaluate(`(() => {
+      document.getElementById('pre').rel = 'stylesheet';
+      document.getElementById('xpre').rel = 'stylesheet';
+      document.getElementById('alt').rel = 'stylesheet';
+      document.getElementById('host').shadowRoot.getElementById('spre').rel = 'stylesheet';
+      return true;
+    })()`);
+
+    let seen = '';
+    for (let i = 0; i < 16; i++) {
+      const p = await next(400);
+      seen += JSON.stringify([p.ops, p.sheets]);
+      if (
+        seen.includes('rgb(11, 22, 33)') &&
+        seen.includes('rgb(44, 55, 66)') &&
+        seen.includes('rgb(77, 88, 99)') &&
+        seen.includes('rgb(12, 34, 56)')
+      ) break;
+    }
+    assert.match(seen, /rgb\(11, 22, 33\)/, 'same-origin preload link must mirror CSS when rel flips to stylesheet');
+    assert.match(seen, /rgb\(44, 55, 66\)/, 'cross-origin preload link must mirror CSS when rel flips to stylesheet');
+    assert.match(seen, /rgb\(77, 88, 99\)/, 'alternate stylesheet link must mirror CSS when rel flips to stylesheet');
+    assert.match(seen, /rgb\(12, 34, 56\)/, 'shadow DOM preload link must mirror CSS when rel flips to stylesheet');
+
+    // Removing `stylesheet` from `rel` (e.g. back to `preload`) detaches `link.sheet` in Chrome and clears its mirrored CSS.
+    await evaluate(`document.getElementById('alt').rel = 'preload'; true`);
+    let cleared = false;
+    for (let i = 0; i < 8 && !cleared; i++) {
+      const p = await next(400);
+      for (const op of p.ops) if (op.op === 'css' && op.css === '') cleared = true;
+    }
+    assert.equal(cleared, true, 'deactivating a stylesheet link back to preload must clear its mirrored CSS');
+  },
+  {
+    '/async.css': { type: 'text/css', body: '#target { color: rgb(11, 22, 33); }' },
+    '/xasync.css': { type: 'text/css', body: '#target { background-color: rgb(44, 55, 66); }' },
+    '/theme.css': { type: 'text/css', body: '#target { border-color: rgb(77, 88, 99); }' },
+    '/shadow.css': { type: 'text/css', body: '.sh { color: rgb(12, 34, 56); }' },
+  },
+));
