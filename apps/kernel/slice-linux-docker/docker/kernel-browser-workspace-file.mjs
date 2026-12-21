@@ -24,12 +24,15 @@ export async function planWorkspaceFile(roots, candidate) {
     try { real = await realpath(probe); break; }
     catch (error) {
       if (error?.code !== 'ENOENT') throw new AgentToolRefusal('save_path_invalid');
-      probe = path.dirname(probe);
-      if (probe.length < root.length) throw new UserDomainRefusal('not_granted');
+      const parent = path.dirname(probe);
+      if (parent === probe || parent.length < root.length) throw new UserDomainRefusal('not_granted');
+      probe = parent;
     }
   }
   if (real !== root && !within(root, real)) throw new UserDomainRefusal('not_granted');
-  const existing = await lstat(target).catch(() => null);
+  let existing = null;
+  try { existing = await lstat(target); }
+  catch (error) { if (error?.code !== 'ENOENT') throw new AgentToolRefusal('save_path_invalid'); }
   if (existing?.isSymbolicLink()) throw new UserDomainRefusal('not_granted');
   if (existing && !existing.isFile()) throw new AgentToolRefusal('save_path_invalid');
   return {
@@ -39,10 +42,14 @@ export async function planWorkspaceFile(roots, candidate) {
       const realDirectory = await realpath(directory);
       if (realDirectory !== root && !within(root, realDirectory)) throw new UserDomainRefusal('not_granted');
       const final = path.join(realDirectory, path.basename(target));
-      if ((await lstat(final).catch(() => null))?.isSymbolicLink()) throw new UserDomainRefusal('not_granted');
+      let finalStat = null;
+      try { finalStat = await lstat(final); }
+      catch (error) { if (error?.code !== 'ENOENT') throw new AgentToolRefusal('save_path_invalid'); }
+      if (finalStat?.isSymbolicLink()) throw new UserDomainRefusal('not_granted');
+      if (finalStat && !finalStat.isFile()) throw new AgentToolRefusal('save_path_invalid');
       const partial = path.join(realDirectory, `.save-${randomBytes(6).toString('hex')}.part`);
       try { await writeFile(partial, bytes, { flag: 'wx', mode: 0o644 }); await fence(); await rename(partial, final); }
-      catch (error) { await rm(partial, { force: true }); throw error; }
+      catch (error) { await rm(partial, { force: true }).catch(() => undefined); throw error; }
       return path.relative(root, final).split(path.sep).join('/');
     },
   };

@@ -159,3 +159,27 @@ test('a save whose document changes during the fetch writes nothing', () => fixt
   assert.equal(await readFile(path.join(f.workspace, 'logo.png'), 'utf8'), 'kept');
   assert.deepEqual(await readdir(f.workspace), ['logo.png']);
 }, { gate: (() => { let frames = 0; return async method => { if (method === 'Page.getFrameTree' && ++frames > 2) throw Object.assign(new Error('moved'), { code: 'stale_document_reference' }); }; })() }));
+
+test('Row 1449: planWorkspaceFile rejects non-directory parent and non-file final target before fence/rename', async () => {
+  const { planWorkspaceFile } = await import('./kernel-browser-workspace-file.mjs');
+  const root = await mkdtemp(path.join(tmpdir(), 'kernel-workspace-file-'));
+  try {
+    await writeFile(path.join(root, 'blocker'), 'not a dir');
+    await assert.rejects(
+      planWorkspaceFile([root], 'blocker/child.png'),
+      error => error?.reason === 'save_path_invalid',
+    );
+
+    const plan = await planWorkspaceFile([root], 'nested/out.png');
+    await mkdir(path.join(root, 'nested/out.png'), { recursive: true });
+    let fenced = false;
+    await assert.rejects(
+      plan.commit(Buffer.from('hi'), async () => { fenced = true; }),
+      error => error?.reason === 'save_path_invalid',
+    );
+    assert.equal(fenced, false, 'fence must not run when final target is a directory');
+    assert.deepEqual(await readdir(path.join(root, 'nested')), ['out.png']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
