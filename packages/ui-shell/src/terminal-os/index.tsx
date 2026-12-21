@@ -533,7 +533,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     })
   }, [pendingApp, change, session, selectedMachine.kernel, directory.state])
   const openShellAppView = useAppViews(popouts.changeWindows)
-  const chooseOverviewWindow = (deskId: string, windowId: string, tabId: string) => {
+  const chooseOverviewWindow = useCallback((deskId: string, windowId: string, tabId: string) => {
     setOverlay(null)
     // A window open in its own browser tab is brought forward there, showing the chosen tab.
     if (popouts.focus(windowId, tabId)) return
@@ -547,12 +547,15 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
       }
       return focusWindow(selectWindowTab(revealWindow(switchDesk(current, deskId), windowId), windowId, tabId), windowId)
     })
-  }
-  const returnToDesk = () => change?.(state => {
+  }, [popouts.focus, change])
+  const returnToDesk = useCallback(() => change?.(state => {
     const next = structuredClone(state)
     activeDesk(next).focusedWindowId = null
     return next
-  })
+  }), [change])
+  const onPhoneCloseTab = useCallback((id: string, tab: string) => change?.(state => closeWindowTab(state, id, tab)), [change])
+  const onOpenDesks = useCallback(() => setOverlay("desks"), [])
+  const onOpenShortcuts = useCallback(() => setOverlay("shortcuts"), [])
   const actions: ShellOpeners = {
     openProject: (kernel, project) => { change?.(state => openProjectWindow(state, kernel.id, project)) },
     openEnvironment: (kernel, project) => { change?.(state => openEnvironmentWindow(state, kernel.id, project)) },
@@ -937,6 +940,13 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     compact: compact && !popouts.child,
   }), [signedOut, compact, popouts.child])
 
+  const phoneCameraIndicator = useMemo(() => <CameraInUsePill navigator={navigator} kernelId={selectedUpdateKernel} compact />, [navigator, selectedUpdateKernel])
+  const phoneAgentPresence = useMemo(() => <AgentPresencePill presence={uiPresence} />, [uiPresence])
+  const phoneAudioIndicator = useMemo(() => audibleSources.length > 0 ? <Suspense fallback={null}><LazyBrowserAudioPill sources={audibleSources} compact onReveal={revealAudibleSource} onMuteAll={muteAllBrowserAudio} /></Suspense> : null, [audibleSources, revealAudibleSource, muteAllBrowserAudio])
+  const phoneMachineChip = useMemo(() => <MachineChip compact navigator={navigator} kernels={outline} desk={desk} />, [navigator, outline, desk])
+  const phoneUsagePill = useMemo(() => <ProviderUsage compact navigator={navigator} storage={storage} principal={shellPrincipal} />, [navigator, storage, shellPrincipal])
+  const activeDeskIdForPhone = desk?.id
+  const onPhoneChooseWindow = useCallback((id: string, tab: string) => { if (activeDeskIdForPhone) chooseOverviewWindow(activeDeskIdForPhone, id, tab) }, [activeDeskIdForPhone, chooseOverviewWindow])
   const hasPhoneWindow = Boolean(phoneFrame)
   const openDockRef = useRef<ReadonlySet<string>>(new Set())
   const nextOpenDock = openDockApps(shown)
@@ -1046,15 +1056,15 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
           onClose={() => setPhoneAssistant(null)} />}
       {ownerViewTab && <Suspense fallback={null}><LazyOwnerViewIndicator tabIdentity={ownerViewTab} navigator={navigator} kernelIds={outline.filter(kernel => kernel.availability.listed).map(kernel => kernel.id).join("\n")} principal={session.status === "ready" ? session.principal : null} host={host} /></Suspense>}
       {compact && !popouts.child ? <PhoneBarSlot key={desk?.id} desk={desk} frame={phoneFrame} name={shown && desk ? deskName(shown, desk) : "Desk"} totals={totals}
-        cameraIndicator={<CameraInUsePill navigator={navigator} kernelId={selectedUpdateKernel} compact />}
-        agentPresence={<AgentPresencePill presence={uiPresence} />}
-        audioIndicator={audibleSources.length > 0 ? <Suspense fallback={null}><LazyBrowserAudioPill sources={audibleSources} compact onReveal={revealAudibleSource} onMuteAll={muteAllBrowserAudio} /></Suspense> : null}
-        onCloseTab={(id, tab) => change?.(state => closeWindowTab(state, id, tab))}
+        cameraIndicator={phoneCameraIndicator}
+        agentPresence={phoneAgentPresence}
+        audioIndicator={phoneAudioIndicator}
+        onCloseTab={onPhoneCloseTab}
         outline={outline} rooms={rooms}
-        machine={<MachineChip compact navigator={navigator} kernels={outline} desk={desk} />}
-        usage={<ProviderUsage compact navigator={navigator} storage={storage} principal={shellPrincipal} />}
-        onDesk={returnToDesk} onDesks={() => setOverlay("desks")} onChoose={(id, tab) => desk && chooseOverviewWindow(desk.id, id, tab)}
-        startOrigin={agentsPanel.controls.phone?.opened} onStart={agentsPanel.toggle} onClose={windowClose.requestClose} shortcuts={() => setOverlay("shortcuts")} fullscreen={fullscreen.active} toggleFullscreen={fullscreen.toggle} topBarRight={topBarRight} topBarSlotContext={topBarSlotContext} /> : <SystemBar
+        machine={phoneMachineChip}
+        usage={phoneUsagePill}
+        onDesk={returnToDesk} onDesks={onOpenDesks} onChoose={onPhoneChooseWindow}
+        startOrigin={agentsPanel.controls.phone?.opened} onStart={agentsPanel.toggle} onClose={windowClose.requestClose} shortcuts={onOpenShortcuts} fullscreen={fullscreen.active} toggleFullscreen={fullscreen.toggle} topBarRight={topBarRight} topBarSlotContext={topBarSlotContext} /> : <SystemBar
         clock={<Clock calendar={desktopCalendar && {
           navigator, app: desktopCalendar,
           openCalendar: () => openShellAppView(desktopCalendar.kernelId, desktopCalendar.installationId, desktopCalendar.name, desktopCalendar.windowMode),
@@ -1219,11 +1229,11 @@ function closeAppViewTabs(state: ShellState, kernelId: KernelId, installationId:
 
 type PhoneBarProps = ComponentProps<typeof import("./phone-bar.js")["default"]>
 
-function PhoneBarSlot(props: PhoneBarProps) {
+const PhoneBarSlot = memo(function PhoneBarSlot(props: PhoneBarProps) {
   const chunk = useDeferredChunk(phoneBarChunk)
   if (chunk === "loading" || chunk === "failed") return null
   return <chunk.default {...props} />
-}
+})
 
 const preloadRoomTerminal = () => { if (roomTerminalChunk.state() === "loading") void roomTerminalChunk.load().catch(() => {}) }
 

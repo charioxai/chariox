@@ -121,8 +121,18 @@ export function QuickSettings({ navigator, kernel, status, close, onSettings, on
   useLayoutEffect(() => {
     const element = dialog.current!
     element.showModal()
-    element.focus({ preventScroll: true })
-    return () => element.close()
+    const view = element.ownerDocument.defaultView
+    let frame = 0
+    const focusDialog = () => {
+      frame = 0
+      if (element.isConnected && element.open) element.focus({ preventScroll: true })
+    }
+    if (typeof view?.requestAnimationFrame === "function") frame = view.requestAnimationFrame(focusDialog)
+    else focusDialog()
+    return () => {
+      if (frame && typeof view?.cancelAnimationFrame === "function") view.cancelAnimationFrame(frame)
+      element.close()
+    }
   }, [])
   return <dialog ref={dialog} className="phone-quick" aria-label="Quick settings" onCancel={close}
     onPointerDown={event => {

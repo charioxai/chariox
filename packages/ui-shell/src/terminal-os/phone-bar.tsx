@@ -3,7 +3,7 @@ import { loadPhoneSheetControls, PhoneSheet } from "./phone-sheet.js"
 import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
-import { lazy, Suspense, useCallback, useEffect, Fragment, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { lazy, memo, Suspense, useCallback, useEffect, Fragment, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { activeTabForFrame, tabsForFrame, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 import { PhoneRoomMenu, type RoomMenuVisit } from "./phone-room-menu.js"
 import { PhoneWindowSwitcher } from "./phone-window-switcher.js"
@@ -22,7 +22,7 @@ import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
 const PhoneKeyboardHost = lazy(() => import("./phone-keyboard/keyboard-view.js"))
 warmHeadStyle("phone-shell", phoneShellStyles)
 
-export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndicator, agentPresence, audioIndicator, totals, onDesk, onDesks, onChoose, onStart, onClose, onCloseTab, shortcuts, fullscreen, toggleFullscreen, outline, rooms, startOrigin, topBarRight, topBarSlotContext }: {
+const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cameraIndicator, agentPresence, audioIndicator, totals, onDesk, onDesks, onChoose, onStart, onClose, onCloseTab, shortcuts, fullscreen, toggleFullscreen, outline, rooms, startOrigin, topBarRight, topBarSlotContext }: {
   desk: Desk | null; name: string; frame?: WindowFrame; usage: ReactNode; /** The machine chip, the one place that picks the machine. */ machine: ReactNode; cameraIndicator?: ReactNode; agentPresence?: ReactNode; audioIndicator?: ReactNode; totals: PersonAgentTotals
   onDesk: () => void; onDesks: () => void; onChoose: (id: string, tab: string) => void; onStart: () => void
   onCloseTab: (id: string, tab: string) => void; onClose: (id: string) => void; shortcuts: () => void; fullscreen: boolean; toggleFullscreen: () => void
@@ -86,9 +86,19 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
   }, [])
   useLayoutEffect(() => {
     if (switcher || !returnToSwitcherButton.current) return
-    // The title becomes focusable when the switcher leaves the shell.
+    // The title becomes focusable when the switcher leaves the shell; defer focus to rAF so dismiss avoids synchronous layout (Row 1394).
     returnToSwitcherButton.current = false
-    switcherButton.current?.focus({ preventScroll: true })
+    const button = switcherButton.current
+    if (!button) return
+    const restore = () => {
+      if (button.isConnected && !button.closest("[inert]")) button.focus({ preventScroll: true })
+    }
+    const view = button.ownerDocument.defaultView
+    if (typeof view?.requestAnimationFrame === "function") {
+      const frame = view.requestAnimationFrame(restore)
+      return () => view.cancelAnimationFrame(frame)
+    }
+    restore()
   }, [switcher])
   const allWindows = <button ref={switcherButton} type="button" className="bar-button" disabled={!desk} data-action="window-switcher" aria-label="All windows and Desk" aria-haspopup="dialog" onClick={() => setSwitcher(true)}><Icon name="cascade" /></button>
   return <>
@@ -153,7 +163,9 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
       onChoose={(id, tab) => { setSwitcher(false); onChoose(id, tab) }} closeWindow={onClose} start={() => { setSwitcher(false); onStart() }} totals={totals} status={status} />}
     <Suspense fallback={null}><PhoneKeyboardHost /></Suspense>
   </>
-}
+})
+
+export default PhoneBar
 
 function WindowPageHistory({ button }: { button: HTMLButtonElement }) {
   usePhoneScreenBack(() => button.click())

@@ -2384,3 +2384,62 @@ test("1394 Wave 39: PhoneWindow, MessagesWindow, and ContactsWindow are memoized
   await act(async () => { key5.dispatchEvent(te) })
   assert.deepEqual(digits, ["5"], "PhoneKeypad must emit digit synchronously on clean touchend")
 })
+
+test("1394 Wave 40: PhoneBar is memoized and QuickSettings defers dialog focus to rAF", async t => {
+  const { default: PhoneBar } = await import("./phone-bar.js")
+  const { QuickSettings } = await import("./phone-quick-settings.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  assert.equal((PhoneBar as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  const prevShowModal = window.HTMLDialogElement.prototype.showModal
+  const prevClose = window.HTMLDialogElement.prototype.close
+  const prevFocus = window.HTMLElement.prototype.focus
+  const rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = []
+  const focused: Array<{ el: HTMLElement; options: FocusOptions | undefined }> = []
+  let nextRaf = 1
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    const id = nextRaf++
+    rafQueue.push({ id, cb })
+    return id
+  }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = (id: number) => {
+    const idx = rafQueue.findIndex(item => item.id === id)
+    if (idx >= 0) rafQueue.splice(idx, 1)
+  }
+  window.HTMLDialogElement.prototype.showModal = function () { this.setAttribute("open", "") }
+  window.HTMLDialogElement.prototype.close = function () { this.removeAttribute("open") }
+  window.HTMLElement.prototype.focus = function (options?: FocusOptions) { focused.push({ el: this, options }) }
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+    window.HTMLDialogElement.prototype.showModal = prevShowModal
+    window.HTMLDialogElement.prototype.close = prevClose
+    window.HTMLElement.prototype.focus = prevFocus
+  })
+
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  const status = { areas: [], wifi: null, bluetooth: null, mobile: null, airplane: null, notifications: null, output: null, display: null, power: null, camera: null, linkDown: false } as unknown as Parameters<typeof QuickSettings>[0]["status"]
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <QuickSettings navigator={{} as never} kernel={"k1" as never} status={status} close={() => {}} onSettings={() => {}} />
+    </DataProvider>,
+  ))
+  const dialog = host.querySelector<HTMLDialogElement>("dialog.phone-quick")!
+  assert.ok(dialog, "QuickSettings dialog mounts synchronously")
+  assert.equal(dialog.hasAttribute("open"), true, "QuickSettings calls showModal synchronously")
+  assert.equal(focused.length, 0, "QuickSettings must not force synchronous focus layout on mount")
+  assert.equal(rafQueue.length, 1, "QuickSettings schedules one rAF for focus")
+  const pending = rafQueue.splice(0, rafQueue.length)
+  for (const item of pending) item.cb(16)
+  assert.equal(focused.length, 1, "QuickSettings focuses dialog once on the scheduled animation frame")
+  assert.equal(focused[0]?.el === dialog, true, "QuickSettings focuses the dialog element")
+  assert.deepEqual(focused[0]?.options, { preventScroll: true }, "QuickSettings focuses with preventScroll: true")
+})
