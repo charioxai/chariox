@@ -717,6 +717,7 @@ class CallVolumeController:
             media_pct, _muted = self._read_wpctl()
             self._media_before_call = media_pct
             self._media_restore_pending = False
+            self._log(f"chariox-ringd: call started; media volume was {media_pct}%")
             self._refresh_card_route()
             route = self.active_route()
             pct = self.call_volumes[route]
@@ -730,6 +731,7 @@ class CallVolumeController:
             self._expected_call_pct = None
             if prev_mode == 1:
                 self._restore_hifi_hw()
+                self._log(f"chariox-ringd: call ended; media volume back to {self._media_before_call}% soon")
                 if self._media_before_call is not None:
                     self._media_restore_pending = True
                     self.pending_sync_at = self._clock() + self.MEDIA_RESTORE_AFTER_S
