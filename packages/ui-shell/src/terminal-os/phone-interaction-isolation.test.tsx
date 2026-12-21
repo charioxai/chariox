@@ -1850,3 +1850,60 @@ test("1394 Wave 31: NotificationCenterWindow and SettingsWindow are memoized and
   ))
   assert.equal(dataSubscriptions, 0, "NotificationCenterWindow must not subscribe to navigator.data when live entries are already present")
 })
+
+test("1394 Wave 32: Desk tile touchstart pre-warms its hidden feature WindowFrame and cleans up on cancel or after fast-tap click", async t => {
+  const host = document.createElement("div")
+  host.innerHTML = `<div class="desktop"><div class="desktop-home"><div class="desktop-icon-grid"><div class="desktop-tile desktop-app-tile desktop-builtin-tile" data-desktop-builtin="settings">Settings</div></div></div><div class="window-layer"><section class="window-frame" hidden data-window-id="w-set" data-window-feature="settings"></section></div></div>`
+  document.body.appendChild(host)
+  const mountNode = document.createElement("div")
+  host.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  const grid = host.querySelector<HTMLDivElement>(".desktop-icon-grid")!
+  const tile = host.querySelector<HTMLElement>('[data-desktop-builtin="settings"]')!
+  const frame = host.querySelector<HTMLElement>('[data-window-feature="settings"]')!
+  let prewarmedDuringClick: string | undefined
+  let clicks = 0
+  tile.addEventListener("click", () => {
+    clicks += 1
+    prewarmedDuringClick = frame.dataset.phonePrewarm
+  })
+
+  function Harness() {
+    const ref = useRef<HTMLDivElement | null>(grid)
+    useFastTouchTap(ref, true, ".desktop-app-tile", ".desktop-home", target => {
+      if (target.dataset.desktopBuiltin !== "settings") return
+      frame.dataset.phonePrewarm = "true"
+      return () => { delete frame.dataset.phonePrewarm }
+    })
+    return null
+  }
+  await act(async () => root.render(<Harness />))
+
+  const fireTouch = (type: string, x: number, y: number) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const list = [{ clientX: x, clientY: y, identifier: 3 }]
+    Object.assign(ev, { touches: type === "touchend" || type === "touchcancel" ? [] : list, changedTouches: list })
+    tile.dispatchEvent(ev)
+  }
+
+  // Drag cancels prewarm immediately.
+  fireTouch("touchstart", 100, 100)
+  assert.equal(frame.dataset.phonePrewarm, "true", "touchstart must pre-warm hidden feature window")
+  fireTouch("touchmove", 100, 125)
+  assert.equal(frame.dataset.phonePrewarm, undefined, "drag >= 10px must clear pre-warm")
+
+  // Clean tap keeps pre-warm active across synchronous click handoff and clears immediately after.
+  fireTouch("touchstart", 100, 100)
+  assert.equal(frame.dataset.phonePrewarm, "true")
+  fireTouch("touchend", 101, 101)
+  assert.equal(clicks, 1)
+  assert.equal(prewarmedDuringClick, "true", "pre-warm must stay set until click reveals the window")
+  assert.equal(frame.dataset.phonePrewarm, undefined, "pre-warm attribute must clear after click handoff")
+
+  assert.match(phoneShellStyles, /\.window-frame\[hidden\]\[data-phone-prewarm="true"\]:not\(\[data-has-app-view\]\)\s*\{\s*content-visibility:\s*visible;\s*visibility:\s*visible;\s*opacity:\s*0\.001;\s*will-change:\s*transform,\s*opacity;/)
+})

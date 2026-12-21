@@ -149,8 +149,11 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
   // Working in a sub-window makes its tab the window's selected one: the Prompt bar and the shortcuts follow the selected tab.
   const selectSubwindow = (tab: WindowTab) => { if (tab.id !== active.id) actions.selectTab(frame.id, tab.id) }
   const preserveAppLayout = mountedTabs.some(tab => tab.kind === "app-view")
+  const activeFeature = active.kind === "feature" && typeof active.feature === "object" && active.feature !== null && typeof (active.feature as { id?: unknown }).id === "string"
+    ? (active.feature as { id: string }).id
+    : undefined
   return (
-    <section hidden={hidden} inert={hidden} className={`window-frame tiled-window window-${windowKind(active)}${actions.returnWindow ? " browser-popout-window" : ""}${focused ? " focused" : ""}`} data-window-id={frame.id} data-has-app-view={preserveAppLayout ? "" : undefined} data-floating={frame.float ? true : undefined} data-put-away={putAway ? "true" : undefined} data-focused={deskActive && focused} data-desktop-drop={splitting ? "split" : undefined} data-desktop-drop-axis={splitting?.axis} tabIndex={-1} aria-label={`Window ${windowTitle(frame)}`}
+    <section hidden={hidden} inert={hidden} className={`window-frame tiled-window window-${windowKind(active)}${actions.returnWindow ? " browser-popout-window" : ""}${focused ? " focused" : ""}`} data-window-id={frame.id} data-window-feature={activeFeature} data-has-app-view={preserveAppLayout ? "" : undefined} data-floating={frame.float ? true : undefined} data-put-away={putAway ? "true" : undefined} data-focused={deskActive && focused} data-desktop-drop={splitting ? "split" : undefined} data-desktop-drop-axis={splitting?.axis} tabIndex={-1} aria-label={`Window ${windowTitle(frame)}`}
       style={{ display: hidden && !preserveAppLayout && !phone ? "none" : undefined, left: `calc(${rect.x * 100}% + var(--desktop-tile-gap, 4px))`, top: `calc(${rect.y * 100}% + var(--desktop-tile-gap, 4px))`, width: `calc(${rect.w * 100}% - var(--desktop-tile-gap, 4px) * 2)`, height: `calc(${rect.h * 100}% - var(--desktop-tile-gap, 4px) * 2)`, zIndex: hidden && (preserveAppLayout || phone) ? -1 : placed.z }}
       onPointerDown={() => { if (!focused) actions.focusWindow(frame.id) }}
       onFocus={event => { if (phone) lastControl.current = event.target; if (!focused) actions.focusWindow(frame.id) }}>

@@ -97,7 +97,25 @@ const DesktopHomeGrid = memo(function DesktopHomeGrid({ showStore, kept, badges,
   const scheduleWarm = (warm?: () => void) => { cancelWarm(); if (!warm) return; warmTimer.current = setTimeout(() => { warmTimer.current = null; warm() }, 120) }
   useEffect(() => () => cancelWarm(), [])
   const gridRef = useRef<HTMLDivElement>(null)
-  useFastTouchTap(gridRef, phone, ".desktop-app-tile, .desktop-tile-open", ".desktop-home")
+  const prewarmTileWindow = useCallback((target: HTMLElement) => {
+    const feature = target.dataset.desktopBuiltin
+    if (!feature) return
+    const desktop = target.closest<HTMLElement>(".desktop")
+    if (!desktop) return
+    const frames = desktop.querySelectorAll<HTMLElement>(":scope > .window-layer > .window-frame[hidden]")
+    let match: HTMLElement | null = null
+    for (let i = 0; i < frames.length; i++) {
+      const candidate = frames[i]!
+      if (candidate.dataset.windowFeature === feature && !candidate.hasAttribute("data-has-app-view")) {
+        match = candidate
+        break
+      }
+    }
+    if (!match) return
+    match.dataset.phonePrewarm = "true"
+    return () => { delete match.dataset.phonePrewarm }
+  }, [])
+  useFastTouchTap(gridRef, phone, ".desktop-app-tile, .desktop-tile-open", ".desktop-home", prewarmTileWindow)
   const tileCount = tilesForDesktop.length + apps.length + favorites.projects.length + favorites.rooms.length
   return (
     <div ref={gridRef} className="desktop-icon-grid" data-dense={tileCount >= 16 ? "true" : undefined} aria-label="Quick access">

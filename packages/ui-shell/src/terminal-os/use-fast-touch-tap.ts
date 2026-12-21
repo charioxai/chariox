@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, type RefObject } from "react"
+import { useEffect, useRef, type RefObject } from "react"
 
 const TAP_SLOP_PX = 10
 const SCROLL_SLOP_PX = 4
@@ -17,13 +17,17 @@ function findTouch(list: TouchList, id: number): Touch | undefined {
  * Dispatches a clean single-finger tap directly on `touchend` (with `preventDefault()` suppressing the
  * browser's delayed compatibility `click`) while cancelling on movement, scroll, multi-touch, or hold.
  * Matches `useOverviewSwipeClose` so taps start their transition on Frame 1 without tap-through.
+ * Optional `onTouchStartTarget` pre-warms the target during the finger-down window and returns a cleanup.
  */
 export function useFastTouchTap(
   containerRef: RefObject<HTMLElement | null>,
   enabled: boolean,
   targetSelector: string,
   scrollContainerSelector?: string,
+  onTouchStartTarget?: (target: HTMLElement) => (() => void) | void,
 ) {
+  const prewarmRef = useRef(onTouchStartTarget)
+  prewarmRef.current = onTouchStartTarget
   useEffect(() => {
     const container = containerRef.current
     if (!enabled || !container) return
@@ -37,9 +41,27 @@ export function useFastTouchTap(
       readonly scrollTop: number
       readonly scrollLeft: number
       moved: boolean
+      cleanup: (() => void) | null
+      cleanupTimer: ReturnType<typeof setTimeout> | null
     } | null = null
 
-    const cancel = () => { active = null }
+    const clearPrewarm = (origin: typeof active) => {
+      if (!origin) return
+      if (origin.cleanupTimer !== null) {
+        clearTimeout(origin.cleanupTimer)
+        origin.cleanupTimer = null
+      }
+      if (origin.cleanup) {
+        const fn = origin.cleanup
+        origin.cleanup = null
+        fn()
+      }
+    }
+
+    const cancel = () => {
+      clearPrewarm(active)
+      active = null
+    }
 
     const onTouchStart = (event: TouchEvent) => {
       if (event.touches.length !== 1) return cancel()
@@ -48,8 +70,10 @@ export function useFastTouchTap(
       if (!touch || !raw || raw.closest("input,textarea,select,[contenteditable=true]")) return cancel()
       const target = raw.closest<HTMLElement>(targetSelector)
       if (!target || !container.contains(target) || target.hasAttribute("disabled") || target.getAttribute("aria-disabled") === "true") return cancel()
+      clearPrewarm(active)
       const scroller = scrollContainerSelector ? target.closest(scrollContainerSelector) : null
-      active = {
+      const cleanup = prewarmRef.current?.(target) ?? null
+      const next: NonNullable<typeof active> = {
         id: touch.identifier,
         x: touch.clientX,
         y: touch.clientY,
@@ -59,7 +83,13 @@ export function useFastTouchTap(
         scrollTop: scroller?.scrollTop ?? 0,
         scrollLeft: scroller?.scrollLeft ?? 0,
         moved: false,
+        cleanup,
+        cleanupTimer: null,
       }
+      if (cleanup) {
+        next.cleanupTimer = setTimeout(() => { clearPrewarm(next) }, LONG_PRESS_GUARD_MS + 50)
+      }
+      active = next
     }
 
     const onTouchMove = (event: TouchEvent) => {
@@ -81,17 +111,28 @@ export function useFastTouchTap(
         if (event.touches.length === 0) cancel()
         return
       }
-      cancel()
-      if (event.touches.length !== 0 || origin.moved || !event.cancelable) return
-      if (Date.now() - origin.startedAt >= LONG_PRESS_GUARD_MS) return
-      if (Math.hypot(touch.clientX - origin.x, touch.clientY - origin.y) >= TAP_SLOP_PX) return
-      if (origin.scroller && (
-        Math.abs(origin.scroller.scrollTop - origin.scrollTop) > SCROLL_SLOP_PX
-        || Math.abs(origin.scroller.scrollLeft - origin.scrollLeft) > SCROLL_SLOP_PX
-      )) return
-      if (!origin.target.isConnected || !origin.target.contains(event.target as Node)) return
+      active = null
+      const valid = event.touches.length === 0
+        && !origin.moved
+        && event.cancelable
+        && Date.now() - origin.startedAt < LONG_PRESS_GUARD_MS
+        && Math.hypot(touch.clientX - origin.x, touch.clientY - origin.y) < TAP_SLOP_PX
+        && (!origin.scroller || (
+          Math.abs(origin.scroller.scrollTop - origin.scrollTop) <= SCROLL_SLOP_PX
+          && Math.abs(origin.scroller.scrollLeft - origin.scrollLeft) <= SCROLL_SLOP_PX
+        ))
+        && origin.target.isConnected
+        && origin.target.contains(event.target as Node)
+      if (!valid) {
+        clearPrewarm(origin)
+        return
+      }
       event.preventDefault()
-      origin.target.click()
+      try {
+        origin.target.click()
+      } finally {
+        clearPrewarm(origin)
+      }
     }
 
     container.addEventListener("touchstart", onTouchStart, { passive: true })
