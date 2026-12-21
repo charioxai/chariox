@@ -102,7 +102,7 @@ export function SubscriptionsView({ navigator, entries, kernels, actions, select
     { key: "health", label: "Health", width: "18%", sort: { value: entry => healthWords[rowWords(entry, kernels).health] } },
     { key: "actions", label: "Actions", srOnly: true, width: "calc(var(--px) * 34)" },
   ], [kernels])
-  return <div className="center-split" role="tabpanel">
+  return <div className="center-split" data-has-inspector={inspected ? "true" : undefined} role="tabpanel">
     <DataTable
       columns={subscriptionColumns}
       rows={entries}

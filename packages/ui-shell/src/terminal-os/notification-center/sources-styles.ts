@@ -5,7 +5,6 @@ export const sourcesStyles = `
 .terminal-os .center-view .machines-tabs .window-action[aria-pressed="true"] { background: var(--surface-selected); color: var(--ink); }
 .terminal-os .center-talk .agent-terminal, .terminal-os .center-talk .agent-terminal p { line-height: 1.5; }
 .terminal-os .center-dry + .center-text { margin-top: var(--density-gap); }
-.terminal-os .center-name { height: var(--density-row-compact); min-width: 0; width: min(100%, 256px); margin-left: auto; margin-bottom: var(--density-pad-block); padding: 0 var(--density-pad-inline); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); background: var(--paper); color: var(--ink); font: inherit; }
 .terminal-os .center-view .inventory-table { min-width: 0; }
 .terminal-os .center-text { margin: 0; line-height: 1.45; }
 .terminal-os .center-dry { display: grid; gap: var(--density-gap); margin: 0; padding: 0; list-style: none; }
@@ -35,9 +34,6 @@ export const sourcesStyles = `
 .terminal-os .center-runs-on .kernel-status-dot { margin-top: 0.45em; }
 @container (max-width: 768px) {
   .terminal-os .center-view .machines-tabs { flex-wrap: wrap; row-gap: var(--density-gap); }
-  .terminal-os .center-view .machines-tabs:has(.center-name) { border-bottom: 0; }
-  .terminal-os .center-view .machines-tabs:has(.center-name) .machines-tablist { flex: 1 0 100%; border-bottom: var(--rule); }
-  .terminal-os .center-view .machines-tabs .center-name { flex: 1 0 100%; width: 100%; margin-left: 0; margin-bottom: 0; }
   .terminal-os .center-build { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(224px, 1fr) auto; gap: calc(var(--density-gap) * 1.25); }
   .terminal-os .center-talk { min-height: 224px; }
   .terminal-os .center-preview { flex: 0 0 auto; }

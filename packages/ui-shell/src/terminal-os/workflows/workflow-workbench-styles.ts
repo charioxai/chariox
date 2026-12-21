@@ -1322,7 +1322,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   width: var(--nav-compact-icon-size);
   height: var(--nav-compact-icon-size);
 }
-.terminal-os .workflow-canvas-shell:has(> .workflow-settings-inspector) > .workflow-react-flow { width: auto; right: min(var(--workflow-settings-width), 45%); }
+.terminal-os .workflow-canvas-shell[data-has-inspector="true"] > .workflow-react-flow { width: auto; right: min(var(--workflow-settings-width), 45%); }
 .terminal-os .workflow-settings-tabs {
   position: sticky;
   z-index: 2;

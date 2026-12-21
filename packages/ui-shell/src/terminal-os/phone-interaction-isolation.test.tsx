@@ -8439,3 +8439,22 @@ test("1394 Wave 84: PhonePromptSettings skips kernel heartbeats, AgentPane narro
   })
   assert.ok(phoneSettingsCommits > basePhoneSettings, "PhonePromptSettings must commit when target k1 launch state changes")
 })
+
+test("1394 Wave 85: NotificationCenter, SystemBar, and WorkflowWorkbench replace structural :has() selectors with explicit data attributes and remove dead .center-name :has() rules", async () => {
+  const { notificationCenterStyles } = await import("./notification-center/notification-center-styles.js")
+  const { sourcesStyles } = await import("./notification-center/sources-styles.js")
+  const { terminalOsStyles } = await import("./styles.js")
+  const { workflowWorkbenchStyles } = await import("./workflows/workflow-workbench-styles.js")
+
+  assert.doesNotMatch(notificationCenterStyles, /\.center-split:has\(/, "notificationCenterStyles must not use .center-split:has()")
+  assert.match(notificationCenterStyles, /\.center-split\[data-has-inspector="true"\]\s*>\s*\.inventory-table-scroll/, "notificationCenterStyles must match data-has-inspector")
+
+  assert.doesNotMatch(sourcesStyles, /:has\(/, "sourcesStyles must not contain :has() selectors")
+  assert.doesNotMatch(sourcesStyles, /\.center-name\b/, "sourcesStyles must not retain dead .center-name rules")
+
+  assert.doesNotMatch(terminalOsStyles, /\.system-window-reference:has\(/, "terminalOsStyles must not use .system-window-reference:has()")
+  assert.match(terminalOsStyles, /\.system-window-reference\[data-has-reveal="true"\]/, "terminalOsStyles must match .system-window-reference[data-has-reveal]")
+
+  assert.doesNotMatch(workflowWorkbenchStyles, /\.workflow-canvas-shell:has\(/, "workflowWorkbenchStyles must not use .workflow-canvas-shell:has()")
+  assert.match(workflowWorkbenchStyles, /\.workflow-canvas-shell\[data-has-inspector="true"\]\s*>\s*\.workflow-react-flow/, "workflowWorkbenchStyles must match data-has-inspector")
+})

@@ -167,7 +167,7 @@ export default function WorkflowWorkbench({ controller, navigator, kernelId, roo
     </header>
     <div className="workflow-workbench-content">
       {recovery}
-      {surface === "canvas" || phone ? <div className="workflow-canvas-shell" hidden={surface !== "canvas"}><div className="workflow-stage workflow-react-flow" data-workflow-react-flow={workflow.id}>
+      {surface === "canvas" || phone ? <div className="workflow-canvas-shell" data-has-inspector={inspector ? "true" : undefined} hidden={surface !== "canvas"}><div className="workflow-stage workflow-react-flow" data-workflow-react-flow={workflow.id}>
         <WorkflowFlow key={workflow.id} viewKey={`${tab.id}:${kernelId}:${roomId}:${workflow.id}`} viewports={viewports} graph={graph} inspect={inspect} select={select} onReady={setCanvasReady} move={patch => run(() => controller.move(workflow.id, patch))} connect={(source, target, sourceSide, targetSide) => run(() => controller.design({ kind: "edge_add", workflow_id: workflow.id, edge: { id: crypto.randomUUID(), from_node_id: source, to_node_id: target, source_side: sourceSide, target_side: targetSide } }))} add={trigger => setAdding(value => value ? null : trigger)} />
         {adding ? <WorkflowMemberPicker trigger={adding} session={session} workflow={workflow} controller={controller} run={run} added={() => setAdding(null)} /> : null}
       </div>{phone && surface === "canvas" && picking && <DeferredWorkflowPhonePicker nodes={graph.nodes} edges={graph.edges} close={() => setPicking(false)} choose={target => {

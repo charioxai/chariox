@@ -42,7 +42,7 @@ const shellStyles = `
 .terminal-os .owner-view-indicator { position: absolute; z-index: 90; top: var(--top-h); right: 0; padding: 4px 8px; border: var(--rule); border-radius: 0 0 0 8px; background: var(--chrome); color: var(--ink); }
 .terminal-os .owner-view-indicator > div { display: flex; align-items: center; gap: 8px; }
 
-.terminal-os .system-window-reference:has(.system-window-reveal) { min-width: 58px; gap: 0; padding: 0; }
+.terminal-os .system-window-reference[data-has-reveal="true"] { min-width: 58px; gap: 0; padding: 0; }
 .terminal-os .system-window-reveal { display: inline-flex; min-width: 0; height: 100%; flex: 1 1 auto; align-items: center; gap: var(--density-pad-block); padding: 0 var(--density-pad-block) 0 var(--density-pad-inline); border: 0; background: transparent; color: inherit; cursor: pointer; }
 .terminal-os .system-window-reveal:only-child { padding: 0 var(--density-pad-inline); }
 .terminal-os .system-window-close { position: relative; display: grid; width: calc(var(--px) * 24); height: calc(var(--px) * 24); flex: 0 0 calc(var(--px) * 24); margin-right: var(--px); padding: 0; place-items: center; border: 0; border-radius: calc(var(--density-radius) - var(--px) * 3); background: transparent; color: var(--muted); cursor: pointer; }

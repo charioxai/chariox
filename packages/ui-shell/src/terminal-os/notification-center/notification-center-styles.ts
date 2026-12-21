@@ -111,7 +111,7 @@ export const notificationCenterStyles = `
 .terminal-os .center-view .workflow-settings-actions .button-inverted { height:var(--density-row-compact); min-height:var(--density-row-compact); border-radius:var(--density-radius); }
 @container (max-width: 704px) {
   .terminal-os .center-split { flex-direction:column; gap:calc(var(--density-gap) * 1.5); }
-  .terminal-os .center-split:has(.center-inspector) > .inventory-table-scroll { flex:0 1 auto; max-height:44%; }
+  .terminal-os .center-split[data-has-inspector="true"] > .inventory-table-scroll { flex:0 1 auto; max-height:44%; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr { flex-wrap:wrap; align-items:center; gap:var(--density-pad-block) var(--density-gap); padding:var(--density-gap) var(--density-pad-inline); border-radius:var(--density-radius); }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > :is(th, td:first-child) { display:block; flex:1 1 calc(100% - var(--density-row) - var(--density-gap)); order:0; min-width:0; padding:0; border:0; color:var(--ink); font-weight:500; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr[aria-selected="true"] > :is(th, td:first-child) { font-weight:600; }
