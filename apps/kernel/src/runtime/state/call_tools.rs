@@ -282,7 +282,7 @@ impl KernelRuntimeState {
         if !self.acts_for_room_owner(&session, &owner) {
             return Err(refusal(
                 "call_not_owner",
-                "Only the agents of this kernel's owner use its phone.",
+                "Only the agents of this phone's owner use its phone.",
             ));
         }
         Ok(CallAgent {
@@ -541,7 +541,7 @@ impl KernelRuntimeState {
         if conversation.has_agent_failed() {
             return Err(refusal(
                 "call_handing_over",
-                "The kernel is already handing this call over.",
+                "This call is already being handed over.",
             ));
         }
         let requester = self.owned.calls.requester_of(&call_id);
@@ -676,7 +676,7 @@ impl KernelRuntimeState {
         if conversation.has_agent_failed() {
             return Err(refusal(
                 "call_handing_over",
-                "The kernel is already handing this call over.",
+                "This call is already being handed over.",
             ));
         }
         conversation.note(&format!(

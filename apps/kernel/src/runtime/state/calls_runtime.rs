@@ -303,15 +303,38 @@ const AGENT_CHIPS: [(&str, &str, &str); 3] = [
 
 /// The agent's part on the phone's own voice. Every call to a tool before the reply is time the caller waits in
 /// silence (row 1334: a note before the reply cost 0.6 s), so the reply comes first.
-const PHONE_VOICE_ROLE: &str = "The kernel has already told the other side that they are talking to an automated \
+const PHONE_VOICE_ROLE: &str = "The phone has already told the other side that they are talking to an automated \
      assistant. Talk only through chariox.call.speak (wait returns what the caller says next). Reply to the caller \
      first, in one short chariox.call.speak; only after that, show the person notes with chariox.call.note. Use \
      chariox.call.hand_over when the caller needs the person, and end with chariox.call.hang_up {farewell, \
      summary}: the summary is what the person reads afterwards.";
 
+fn looks_like_raw_agent_id(label: &str) -> bool {
+    let trimmed = label.trim();
+    trimmed.len() > 6
+        && trimmed
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("agent-"))
+        && trimmed[6..]
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn plain_requester_label(candidate: Option<&str>) -> String {
+    match candidate.map(str::trim) {
+        Some(name) if !name.is_empty() && !looks_like_raw_agent_id(name) => name.to_owned(),
+        _ => "another assistant".to_owned(),
+    }
+}
+
 /// The prompt that starts the bound agent's turn: that one turn is the call. On a live voice the agent supervises:
 /// the voice talks, the agent follows, steers and answers its questions.
-fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> String {
+fn call_prompt(
+    call: &CallSnapshot,
+    binding: &AgentBinding,
+    live: bool,
+    requested_by: Option<&str>,
+) -> String {
     let who = call_peer_label(call);
     let how = match call.direction {
         crate::local::CallDirection::Incoming => format!("Phone call from {who}"),
@@ -344,10 +367,14 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> Strin
     );
     let system_prompt =
         crate::calls::compose_call_agent_system_prompt(binding.system_prompt_additions.as_deref());
+    let instruction_line = match requested_by.map(str::trim).filter(|who| !who.is_empty()) {
+        Some(who) => format!("Requested by {who}: {}", binding.instruction),
+        None => binding.instruction.clone(),
+    };
     format!(
         "{how} (call {}). {}{}\n\n{context_block}\n\nYou are on the call now. {role}\n\n{messages_guidance}\n\n{system_prompt}",
         call.call_id,
-        binding.instruction,
+        instruction_line,
         if call.audit.guidance.is_empty() {
             String::new()
         } else {
@@ -368,7 +395,7 @@ pub(super) fn call_recovery_prompt(
     lines: &[CallTranscriptLine],
     attempt: u8,
 ) -> String {
-    let base = call_prompt(call, binding, live);
+    let base = call_prompt(call, binding, live, None);
     let max_retries = crate::calls::agent_call::MAX_CALL_AGENT_TURN_RETRIES;
     let recent_start = lines.len().saturating_sub(24);
     let transcript = lines[recent_start..]
@@ -498,7 +525,7 @@ impl KernelRuntimeState {
                 match calls.place_for_agent(&number, binding.clone(), actor).await {
                     Ok(PlaceOutcome::Placed(call)) => {
                         self.mark_missed_calls_handled_for_callback(&number);
-                        self.submit_call_prompt(&binding, &call).await?;
+                        self.submit_call_prompt(&binding, &call, None).await?;
                         *call
                     }
                     Ok(PlaceOutcome::EmergencyNumber(number)) => {
@@ -539,7 +566,7 @@ impl KernelRuntimeState {
                 let (call, _) = calls
                     .answer_by_agent(&call_id, binding.clone(), actor)
                     .await?;
-                self.submit_call_prompt(&binding, &call).await?;
+                self.submit_call_prompt(&binding, &call, None).await?;
                 call
             }
             CallCommand::TakeOver { call_id } => {
@@ -1157,6 +1184,32 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Resolves a plain human display name for the requesting assistant/agent (used only in the call
+    /// agent's prompt, never stored as a raw internal `agent-<id>` token in `CallSnapshot.audit.instruction`).
+    fn call_requester_label(
+        &self,
+        requester: Option<&crate::local::CallRequester>,
+    ) -> Option<String> {
+        let requester = requester?;
+        let candidate = if requester.kernel_id.is_none() {
+            self.owned
+                .session_store
+                .get_session(&requester.session_id)
+                .ok()
+                .and_then(|session| {
+                    session
+                        .assistant()
+                        .map(|assistant| assistant.name.trim())
+                        .filter(|name| !name.is_empty() && !looks_like_raw_agent_id(name))
+                        .map(str::to_owned)
+                        .or_else(|| session.agent_display_name(&requester.agent_id))
+                })
+        } else {
+            None
+        };
+        Some(plain_requester_label(candidate.as_deref()))
+    }
+
     /// `request_call`: the call agent dials for an agent (or the person) with a goal; the outcome goes back to the
     /// requester when the call ends. Emergency numbers are refused with the person's own Call offer.
     pub(crate) async fn request_call(
@@ -1171,23 +1224,17 @@ impl KernelRuntimeState {
         if crate::calls::emergency::is_emergency_number(&dial, &[]) {
             return Ok(CallResult::EmergencyNumber { number: dial });
         }
-        if goal.trim().is_empty() {
+        let plain_goal = goal.trim();
+        if plain_goal.is_empty() {
             return Err(call_error(
                 "call_invalid_instruction",
                 "Say what the call is for.",
             ));
         }
-        let asked_by = match &requester {
-            Some(requester) => format!("Agent {} asks you", requester.agent_id),
-            None => "The person asks you".to_string(),
-        };
+        let requested_by = self.call_requester_label(requester.as_ref());
         let context = self.resolve_call_context(Some(&dial)).await;
         let binding = self
-            .call_agent_binding(
-                &format!("{asked_by} to call {dial}: {}", goal.trim()),
-                None,
-                context,
-            )
+            .call_agent_binding(plain_goal, None, context)
             .map_err(|reason| call_error("call_agent_unavailable", &reason))?;
         let call = match self
             .owned
@@ -1207,7 +1254,8 @@ impl KernelRuntimeState {
         if let Some(requester) = requester {
             self.owned.calls.set_requester(&call.call_id, requester);
         }
-        self.submit_call_prompt(&binding, &call).await?;
+        self.submit_call_prompt(&binding, &call, requested_by.as_deref())
+            .await?;
         self.publish_calls(vec![call.clone()]).await;
         Ok(CallResult::CallRequested {
             request_id: call.call_id.clone(),
@@ -1220,6 +1268,7 @@ impl KernelRuntimeState {
         &self,
         binding: &AgentBinding,
         call: &CallSnapshot,
+        requested_by: Option<&str>,
     ) -> Result<(), DaemonError> {
         let conversation = self.owned.calls.conversation(&call.call_id);
         if let Some(failure) = conversation
@@ -1232,6 +1281,7 @@ impl KernelRuntimeState {
             call,
             binding,
             conversation.is_some_and(|conversation| conversation.is_live()),
+            requested_by,
         );
         self.submit_call_prompt_text(binding, prompt_text).await
     }
@@ -1612,7 +1662,7 @@ impl KernelRuntimeState {
             .await
         {
             Ok((call, _)) => {
-                if let Err(error) = self.submit_call_prompt(&binding, &call).await {
+                if let Err(error) = self.submit_call_prompt(&binding, &call, None).await {
                     // The modem has answered. Do not leave an open line with no recipient.
                     crate::logging::warn_with_fields(
                         "calls.watcher",
@@ -1925,7 +1975,7 @@ mod card_copy_tests {
             context: crate::calls::CallContext::default(),
             system_prompt_additions: None,
         };
-        let prompt = call_prompt(&call, &binding, true);
+        let prompt = call_prompt(&call, &binding, true, None);
         assert!(
             prompt.contains("chariox.notify_person"),
             "call prompt must wire notify_person for message/request delivery: {prompt}"
@@ -1934,6 +1984,80 @@ mod card_copy_tests {
             prompt.to_ascii_lowercase().contains("appointment"),
             "call prompt must explicitly allow taking appointment requests without agreeing: {prompt}"
         );
+    }
+
+    #[test]
+    fn l22_section_1a_requester_label_uses_plain_name_and_hides_raw_agent_ids() {
+        assert_eq!(plain_requester_label(Some("Ops Lead")), "Ops Lead");
+        assert_eq!(plain_requester_label(Some("  Assistant  ")), "Assistant");
+        assert_eq!(
+            plain_requester_label(Some("agent-795369cf1a41f30bb546c64d8a7e90e9")),
+            "another assistant"
+        );
+        assert_eq!(plain_requester_label(Some("agent-2")), "another assistant");
+        assert_eq!(plain_requester_label(Some("   ")), "another assistant");
+        assert_eq!(plain_requester_label(None), "another assistant");
+        assert!(
+            !PHONE_VOICE_ROLE.to_ascii_lowercase().contains("kernel"),
+            "PHONE_VOICE_ROLE must not expose internal kernel wording: {PHONE_VOICE_ROLE}"
+        );
+    }
+
+    #[test]
+    fn l22_section_1a_call_prompt_formats_plain_requester_separately_from_stored_goal() {
+        let call = CallSnapshot {
+            call_id: "call-1a".into(),
+            direction: crate::local::CallDirection::Outgoing,
+            number: Some("+358401234567".into()),
+            contact_name: None,
+            state: CallState::Dialing,
+            handler: crate::local::CallHandler::None,
+            audio: crate::local::CallAudioRoute::default(),
+            audio_owner: None,
+            started_at_ms: 0,
+            answered_at_ms: None,
+            ended_at_ms: None,
+            audit: crate::local::CallAudit {
+                handler_chosen_by: None,
+                ended_by: None,
+                instruction: Some("Ask for the opening hours.".into()),
+                voice_mode: crate::local::CallVoiceMode::Duplex,
+                voice_services: Vec::new(),
+                disclosure_played: false,
+                tools_used: Vec::new(),
+                summary: None,
+                audio_kept: false,
+                guidance: Vec::new(),
+                voice_fallback: None,
+                voice_timing: None,
+                system_prompt_version: None,
+            },
+            agent_unavailable: None,
+        };
+        let binding = AgentBinding {
+            owner_id: "owner-1".into(),
+            session_id: "room-1".into(),
+            agent_id: "agent-1".into(),
+            instruction: "Ask for the opening hours.".into(),
+            opening: None,
+            live_voice: crate::voice_capabilities::LiveVoiceSettings::default(),
+            context: crate::calls::CallContext::default(),
+            system_prompt_additions: None,
+        };
+        let with_requester = call_prompt(&call, &binding, true, Some("Ops Lead"));
+        assert!(
+            with_requester.contains("Requested by Ops Lead: Ask for the opening hours."),
+            "{with_requester}"
+        );
+        assert!(
+            !with_requester.contains("asks you to call"),
+            "{with_requester}"
+        );
+        assert!(!with_requester.contains("agent-"), "{with_requester}");
+        let direct = call_prompt(&call, &binding, false, None);
+        assert!(direct.contains("Ask for the opening hours."), "{direct}");
+        assert!(!direct.contains("Requested by"), "{direct}");
+        assert!(!direct.to_ascii_lowercase().contains("kernel"), "{direct}");
     }
 
     #[test]
