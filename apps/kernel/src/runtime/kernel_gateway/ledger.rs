@@ -1223,6 +1223,9 @@ mod tests {
         let pair = device(
             serde_json::json!({"op": "bluetooth", "action": "pair", "address": "AA:00:00:00:00:03"}),
         );
+        let connect = device(
+            serde_json::json!({"op": "bluetooth", "action": "connect", "address": "AA:00:00:00:00:03"}),
+        );
         let switch =
             device(serde_json::json!({"op": "wifi", "action": "set_enabled", "enabled": true}));
         assert_eq!(
@@ -1231,8 +1234,15 @@ mod tests {
                 + crate::local::WIFI_JOIN_WAIT
                 + crate::local::WIFI_PASSWORD_WAIT
         );
+        // A pairing may also wait for the owner's answer on its card (row 1079).
         assert_eq!(
             deadline_for(&pair),
+            super::super::REQUEST_DEADLINE
+                + crate::local::BLUETOOTH_LINK_WAIT
+                + crate::local::BLUETOOTH_PAIR_ANSWER_WAIT
+        );
+        assert_eq!(
+            deadline_for(&connect),
             super::super::REQUEST_DEADLINE + crate::local::BLUETOOTH_LINK_WAIT
         );
         assert_eq!(deadline_for(&switch), super::super::REQUEST_DEADLINE);
