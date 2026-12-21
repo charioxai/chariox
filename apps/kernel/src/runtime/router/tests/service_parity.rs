@@ -1630,3 +1630,53 @@ async fn row242_files_path_in_use_lists_holder_names_and_pids_only_and_reports_i
     assert_eq!(cleared["in_use"], false);
     assert_eq!(cleared["status"], "not in use");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row609_machines_identity_reports_process_identity_protocol_and_executable_sha256() {
+    let f = fixture("row609-identity");
+
+    let search = f
+        .call_tool(
+            "chariox.commands.search",
+            serde_json::json!({ "query": "kernel identity binary sha" }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        search.payload.to_string().contains("machines"),
+        "expected machines command in search result: {}",
+        search.payload
+    );
+
+    let identity = f.run_line("machines identity").await;
+    assert!(
+        identity.ok,
+        "machines identity failed: {}",
+        identity.payload
+    );
+    let payload = &identity.payload;
+    assert_eq!(payload["pid"].as_u64(), Some(u64::from(std::process::id())));
+    assert_eq!(
+        payload["local_daemon_protocol_version"].as_u64(),
+        Some(u64::from(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION))
+    );
+    assert_eq!(
+        payload["release_version"].as_str(),
+        Some(crate::release_version())
+    );
+    assert!(payload["started_at_ms"].as_u64().is_some_and(|v| v > 0));
+    assert!(payload["linux_boot_id"]
+        .as_str()
+        .is_some_and(|b| b.len() == 36));
+    assert!(payload["start_time_ticks"]
+        .as_str()
+        .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())));
+    let sha = payload["executable_sha256"]
+        .as_str()
+        .expect("executable_sha256 must be present on Linux");
+    assert_eq!(sha.len(), 64);
+    assert!(sha
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+}

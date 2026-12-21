@@ -190,6 +190,7 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
     let open_files_limit = chariox_kernel::open_files::configure();
     #[cfg(unix)]
     chariox_kernel::hot_reload::remember_start();
+    chariox_kernel::init_runtime_process_identity();
     chariox_kernel::secret::init_vault_process_started_at_ms();
     chariox_kernel::slice::initialize_managed_docker_broker();
     chariox_kernel::runtime_transport::initialize_kernel_local_auth_from_env()?;

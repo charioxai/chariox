@@ -121,6 +121,11 @@ pub fn release_version() -> &'static str {
     option_env!("CHARIOX_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
+/// Pre-computes this running kernel binary's SHA-256 on a background thread at startup (Row 609).
+pub fn init_runtime_process_identity() {
+    runtime::kernel_process_identity::warm_executable_sha256_async();
+}
+
 #[cfg(test)]
 mod lib_tests;
 #[cfg(test)]
