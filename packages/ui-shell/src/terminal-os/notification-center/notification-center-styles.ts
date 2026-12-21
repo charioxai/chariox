@@ -150,5 +150,23 @@ export const notificationCenterStyles = `
     max-height:75dvh !important;
     padding-bottom:max(var(--density-gap), env(safe-area-inset-bottom));
   }
+  /* Single-column phone lists have no sibling column to align via subgrid; use independent flex cards with content-visibility:auto. */
+  .terminal-os .center-card-grid {
+    display:flex;
+    flex-direction:column;
+    gap:calc(var(--density-gap) * 1.25);
+  }
+  .terminal-os .center-card-grid > .center-card {
+    display:flex;
+    flex-direction:column;
+    gap:var(--density-gap);
+    margin-bottom:0;
+    content-visibility:auto;
+    contain-intrinsic-size:auto calc(var(--px) * 200);
+    contain:layout style;
+  }
+  .terminal-os .center-card-grid > .center-card > .center-card-message {
+    max-height:calc(var(--ui-text) * 7.5);
+  }
 }
 `

@@ -172,6 +172,11 @@ const STORE_CSS = `
 .store-window[data-compact="true"] .store-grid {
   grid-template-columns: minmax(0, 1fr);
 }
+.store-window[data-compact="true"] .store-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--px) * 76);
+  contain: layout style;
+}
 .store-card {
   display: grid;
   grid-template-columns: calc(var(--px) * 48) minmax(0, 1fr) auto;

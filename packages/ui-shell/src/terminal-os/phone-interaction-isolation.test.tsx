@@ -31,6 +31,9 @@ import { filesStyles, phoneFilesStyles } from "./programs/files/files-styles.js"
 import { contactsProgramStyles } from "./programs/contacts/contacts-styles.js"
 import { messagesProgramStyles } from "./programs/messages/messages-styles.js"
 import { WindowView } from "./window-view.js"
+import { usePhoneNavigation } from "./use-phone-navigation.js"
+import { notificationCenterStyles } from "./notification-center/notification-center-styles.js"
+import { storeStyles } from "./programs/store-styles.js"
 import { vaultStyles } from "./programs/vault-styles.js"
 import { CallDock } from "./programs/phone/call-layer.js"
 import { incomingCallStyles } from "./programs/phone/incoming-call-surface.js"
@@ -628,6 +631,52 @@ test("1365 Wave 12: minimized phone windows preserve layout via content-visibili
     await act(async () => { root.render(<WindowView phone={false} {...props} />) })
     const desktopSection = host.querySelector<HTMLElement>(".window-frame")!
     assert.equal(desktopSection.style.display, "none", "hidden desktop window keeps display:none")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})
+
+test("1365 Wave 13: usePhoneNavigation preserves windowActions identity across unchanged refreshes and phone cards use content-visibility:auto", async () => {
+  assert.match(notificationCenterStyles, /@media \(max-width: 700px\)[\s\S]*\.center-card-grid\s*\{[^}]*display\s*:\s*flex/)
+  assert.match(notificationCenterStyles, /\.center-card-grid\s*>\s*\.center-card\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
+  assert.match(storeStyles, /\.store-window\[data-compact="true"\]\s*\.store-card\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
+
+  const host = document.createElement("div")
+  host.innerHTML = `<div class="desktop"><section data-window-id="w-nav"><button type="button" data-phone-section="inbox" aria-current="true">Inbox</button></section></div><div id="mount"></div>`
+  document.body.appendChild(host)
+  const mountNode = host.querySelector<HTMLElement>("#mount")!
+  const root = createRoot(mountNode)
+  const frame = { id: "w-nav", tabs: [{ id: "t-nav", kind: "program" as const, program: "notifications" as const, title: "Inbox" }], activeTabId: "t-nav", minimized: false }
+  let renders = 0
+  const actionRefs: unknown[] = []
+  function Harness() {
+    renders += 1
+    const nav = usePhoneNavigation(frame, () => {})
+    actionRefs.push(nav.windowActions)
+    return null
+  }
+  try {
+    await act(async () => { root.render(<Harness />) })
+    const rendersAfterMount = renders
+    const sec = host.querySelector<HTMLButtonElement>("[data-phone-section]")!
+    await act(async () => {
+      sec.setAttribute("aria-label", "Inbox updated")
+      await new Promise(resolve => setTimeout(resolve, 10))
+    })
+    assert.ok(renders > rendersAfterMount, "section label change refreshes sections")
+    assert.equal(actionRefs.at(-1), actionRefs[0], "unchanged empty windowActions keeps stable array identity")
+
+    const rendersBeforeNoop = renders
+    const win = host.querySelector<HTMLElement>("[data-window-id='w-nav']")!
+    await act(async () => {
+      const btn = document.createElement("button")
+      btn.setAttribute("data-phone-service-subtitle", "")
+      btn.textContent = ""
+      win.appendChild(btn)
+      await new Promise(resolve => setTimeout(resolve, 10))
+    })
+    assert.equal(renders, rendersBeforeNoop, "mutation with unchanged service/sections/windowActions triggers zero redundant renders")
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
