@@ -33,8 +33,10 @@ fn remember_running_turn_context(state: &mut CodexRuntimeState, envelope: &Promp
         return;
     }
     let full = envelope.hidden_system_context.trim();
+    // Same trimmed base `delivered_hidden_base` is compared against.
+    let base = hidden_context_for_provider(&envelope.hidden_base).unwrap_or_default();
     state.running_turn_hidden_context =
-        (!full.is_empty()).then(|| (envelope.hidden_base.clone(), full.to_string()));
+        (!full.is_empty()).then(|| (base.to_string(), full.to_string()));
     state.running_turn_context_redelivery_due = false;
 }
 
@@ -91,14 +93,18 @@ pub fn submit_codex_prompt(
     }
     let effort = normalize_variant(run.variant());
     state.observe_buffered_context_compactions();
-    let existing_thread = state.thread_ready() || state.pending_thread_id().is_some();
-    let base_already_delivered = state.thread_ready()
-        && !envelope.hidden_base.is_empty()
-        && state.delivered_hidden_base.as_deref() == Some(envelope.hidden_base.as_str());
-    let context = if base_already_delivered {
-        envelope.hidden_turn_context()
+    let thread_was_ready = state.thread_ready();
+    let resuming_thread = !thread_was_ready && state.pending_thread_id().is_some();
+    let hidden_base = hidden_context_for_provider(&envelope.hidden_base);
+    // Thread-level `developerInstructions` persists across turns and compactions
+    // in Codex, so only the conversation-stable `hidden_base` belongs there —
+    // never per-turn `<chariox-work-context>` / `<chariox-agent-message-origin>`
+    // IDs. On resume without a base, pass an empty string to clear any stale
+    // instructions persisted by an earlier rollout.
+    let thread_developer_instructions = if resuming_thread {
+        Some(hidden_base.unwrap_or(""))
     } else {
-        envelope.hidden_system_context.trim()
+        hidden_base
     };
     // Durable steering settles only on an RPC acknowledgement, never a buffered error.
     if let Err(error) = ensure_codex_thread_ready(
@@ -107,7 +113,7 @@ pub fn submit_codex_prompt(
         state,
         cwd.as_deref(),
         model.as_deref(),
-        hidden_context_for_provider(context),
+        thread_developer_instructions,
     ) {
         if run.resume_state().required_native_session().is_some() {
             let error = match error {
@@ -120,56 +126,62 @@ pub fn submit_codex_prompt(
         // of requiring another read to deliver a buffered failure.
         return Err(error.steer_not_submitted(envelope.steering));
     }
-    // Every existing thread keeps its conversation and provider identity.
-    // Fresh thread/start already carries this context; later refreshes use the
-    // same documented developer-item seam as native/resumed threads.
+    let base_delivered_by_init = !thread_was_ready && hidden_base.is_some();
+    let base_already_delivered = thread_was_ready
+        && hidden_base.is_some()
+        && state.delivered_hidden_base.as_deref() == hidden_base;
+    let base_covered = base_delivered_by_init || base_already_delivered;
+    let turn_context = if base_covered {
+        envelope.hidden_turn_context()
+    } else {
+        envelope.hidden_system_context.trim()
+    };
+    // Every turn delivers its own work_id / origin_prompt_id and per-turn notes
+    // through a turn-scoped developer item so they never stick to future turns.
     let thread_id = state.thread_id().to_string();
-    if existing_thread {
-        if let Some(context) = hidden_context_for_provider(context) {
+    if let Some(context) = hidden_context_for_provider(turn_context) {
+        if let Err(error) = client.thread_inject_hidden_context(
+            &mut state.socket,
+            &mut state.next_request_id,
+            &thread_id,
+            context,
+            &mut state.buffered_notifications,
+        ) {
+            return Err(error.steer_not_submitted(envelope.steering));
+        }
+        // The injection RPC can read a standalone compaction before its
+        // acknowledgement. A suffix accepted after that event no longer
+        // proves the base is present; restore it before starting the turn.
+        let compacted = state.observe_buffered_context_compactions();
+        let full_delivery_compacted = if base_covered && compacted {
             if let Err(error) = client.thread_inject_hidden_context(
                 &mut state.socket,
                 &mut state.next_request_id,
                 &thread_id,
-                context,
+                envelope.hidden_system_context.trim(),
                 &mut state.buffered_notifications,
             ) {
                 return Err(error.steer_not_submitted(envelope.steering));
             }
-            // The injection RPC can read a standalone compaction before its
-            // acknowledgement. A suffix accepted after that event no longer
-            // proves the base is present; restore it before starting the turn.
-            let compacted = state.observe_buffered_context_compactions();
-            let full_delivery_compacted = if base_already_delivered && compacted {
-                if let Err(error) = client.thread_inject_hidden_context(
-                    &mut state.socket,
-                    &mut state.next_request_id,
-                    &thread_id,
-                    envelope.hidden_system_context.trim(),
-                    &mut state.buffered_notifications,
-                ) {
-                    return Err(error.steer_not_submitted(envelope.steering));
-                }
-                state.observe_buffered_context_compactions()
-            } else {
-                compacted
-            };
-            if full_delivery_compacted {
-                // Do not erase a second invalidation or retry forever. A later
-                // submission must acknowledge a full base before it can run.
-                return Err(DaemonError::ProviderProtocol {
-                    provider_run_id: run.id().to_string(),
-                    operation: "thread/inject_items",
-                    message: "Codex compacted during hidden context delivery; retry the prompt"
-                        .to_string(),
-                }
-                .steer_not_submitted(envelope.steering));
+            state.observe_buffered_context_compactions()
+        } else {
+            compacted
+        };
+        if full_delivery_compacted {
+            // Do not erase a second invalidation or retry forever. A later
+            // submission must acknowledge a full base before it can run.
+            return Err(DaemonError::ProviderProtocol {
+                provider_run_id: run.id().to_string(),
+                operation: "thread/inject_items",
+                message: "Codex compacted during hidden context delivery; retry the prompt"
+                    .to_string(),
             }
+            .steer_not_submitted(envelope.steering));
         }
     }
     // Only acknowledged thread initialization or injection delivers the base.
     // Turn-specific origins, grants and selected instructions still go every time.
-    state.delivered_hidden_base =
-        (!envelope.hidden_base.is_empty()).then(|| envelope.hidden_base.clone());
+    state.delivered_hidden_base = hidden_base.map(str::to_string);
     remember_running_turn_context(state, envelope);
     // The private directory the attachments were materialized in (o#2053 keeps it 0700).
     let attachment_root = run
@@ -218,7 +230,7 @@ pub fn submit_codex_prompt(
             run.write_access_mode(),
             run.execution_mode(),
             run.permission_level(),
-            hidden_context_for_provider(&envelope.hidden_system_context),
+            None,
             input,
             &mut state.buffered_notifications,
         ),
@@ -446,6 +458,10 @@ mod prompt_tests {
             assert_codex_hidden_context_continuity(true, false, false, false, true);
         }
         {
+            // Resumed codex sends stable base in developerInstructions and turn context per turn.
+            assert_codex_hidden_context_continuity(true, true, false, false, true);
+        }
+        {
             // Attached codex sends stable base once and turn context each time.
             assert_codex_hidden_context_continuity(false, false, false, false, true);
         }
@@ -499,15 +515,13 @@ mod prompt_tests {
                         "thread/start"
                     },
                 );
-                assert!(init["params"]["developerInstructions"]
-                    .as_str()
-                    .unwrap()
-                    .contains("FIRST"));
+                let dev = init["params"]["developerInstructions"].as_str();
                 if base_once {
-                    assert!(init["params"]["developerInstructions"]
-                        .as_str()
-                        .unwrap()
-                        .contains("STABLE RUNTIME"));
+                    assert_eq!(dev, Some("STABLE RUNTIME"));
+                } else if resumed {
+                    assert_eq!(dev, Some(""));
+                } else {
+                    assert_eq!(dev, None);
                 }
                 if resumed {
                     assert_eq!(init["params"]["threadId"], "native-thread");
@@ -523,20 +537,14 @@ mod prompt_tests {
                     .expect("initialize thread");
             }
             for index in 0..if base_once { 3 } else { 2 } {
-                let context = if managed && !resumed && index == 0 {
-                    // Fresh thread/start already supplied its developer context.
-                    serde_json::Value::Null
-                } else {
-                    let context = read_json_request(&mut socket, "thread/inject_items");
-                    socket
-                        .send(Message::Text(
-                            json!({"id": context["id"], "result": {}})
-                                .to_string()
-                                .into(),
-                        ))
-                        .expect("inject context");
-                    context
-                };
+                let context = read_json_request(&mut socket, "thread/inject_items");
+                socket
+                    .send(Message::Text(
+                        json!({"id": context["id"], "result": {}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .expect("inject context");
                 let request = read_json_request(&mut socket, "turn/start");
                 socket
                     .send(Message::Text(
@@ -681,7 +689,10 @@ mod prompt_tests {
                 .expect("hidden channel");
             assert!(text.contains(marker));
             if base_once {
-                assert_eq!(text.contains("STABLE RUNTIME"), marker == "FIRST");
+                assert_eq!(
+                    text.contains("STABLE RUNTIME"),
+                    !managed && marker == "FIRST"
+                );
                 assert_eq!(text.contains("CHANGED RUNTIME"), marker == "THIRD");
             }
         }
@@ -1195,6 +1206,178 @@ mod prompt_tests {
             b"current turn output",
             "only current-turn output may be projected after resume"
         );
+    }
+
+    #[test]
+    fn row1108_codex_init_and_resume_never_pin_per_turn_work_ids_in_developer_instructions() {
+        for (resumed, base, first_id, second_id) in [
+            (
+                true,
+                Some("STABLE ROOM INSTRUCTIONS"),
+                "agent-event-agent-a-332018",
+                "agent-event-agent-a-334283",
+            ),
+            (
+                false,
+                Some("STABLE ROOM INSTRUCTIONS"),
+                "agent-event-agent-b-333537",
+                "agent-event-agent-b-334569",
+            ),
+            (
+                true,
+                None,
+                "agent-event-agent-c-332018",
+                "agent-event-agent-c-334592",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture");
+            let address = listener.local_addr().expect("fixture address");
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("accept fixture");
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .expect("bound fixture reads");
+                let mut socket = accept(stream).expect("upgrade fixture");
+                let init = read_json_request(
+                    &mut socket,
+                    if resumed {
+                        "thread/resume"
+                    } else {
+                        "thread/start"
+                    },
+                );
+                let init_dev = init["params"]["developerInstructions"]
+                    .as_str()
+                    .map(str::to_string);
+                socket
+                    .send(Message::Text(
+                        json!({"id": init["id"], "result": {
+                            "thread": {"id": "row1108-thread"}, "model": "gpt-6.1-sol"
+                        }})
+                        .to_string()
+                        .into(),
+                    ))
+                    .expect("init reply");
+
+                let mut injected = Vec::new();
+                for turn_idx in 0..2 {
+                    let ctx = read_json_request(&mut socket, "thread/inject_items");
+                    let text = ctx["params"]["items"][0]["content"][0]["text"]
+                        .as_str()
+                        .expect("developer item text")
+                        .to_string();
+                    injected.push(text);
+                    socket
+                        .send(Message::Text(
+                            json!({"id": ctx["id"], "result": {}}).to_string().into(),
+                        ))
+                        .expect("inject reply");
+                    let turn = read_json_request(&mut socket, "turn/start");
+                    socket
+                        .send(Message::Text(
+                            json!({"id": turn["id"], "result": {"turn": {"id": format!("t-{turn_idx}")}}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .expect("turn reply");
+                }
+                (init_dev, injected)
+            });
+
+            let endpoint = format!("ws://{address}");
+            let (socket, _) = connect(&endpoint).expect("connect fixture");
+            let request =
+                LaunchProviderRequest::new("session-r1108", "codex", "codex", "default", "default")
+                    .with_agent_id("agent-r1108");
+            let run = RuntimeProviderRun::new(
+                "run-r1108",
+                &request,
+                ProviderLaunchResult {
+                    endpoint_mode: AgentEndpointMode::Managed,
+                    process_label: "r1108-fixture".into(),
+                    pty_target: None,
+                    pty_program: None,
+                    pty_args: Vec::new(),
+                    pty_env: BTreeMap::new(),
+                    pty_env_remove: Vec::new(),
+                    working_directory: None,
+                    structured_endpoint: None,
+                },
+            );
+            let mut state = super::super::state::CodexRuntimeState::pending(
+                endpoint,
+                resumed.then(|| "row1108-thread".to_string()),
+                socket,
+                1,
+            );
+            for (visible, id) in [("turn 1", first_id), ("turn 2", second_id)] {
+                state.active_turn_id = None;
+                let turn_tags = format!(
+                    "<chariox-work-context>For chariox.events and chariox.jobs tools use work_id `{id}` and origin_prompt_id `{id}`.</chariox-work-context>\n\n{}",
+                    crate::prompt_assembly::agent_message_origin_context(id)
+                );
+                let full_hidden = match base {
+                    Some(stable) => format!("{stable}\n\n{turn_tags}"),
+                    None => turn_tags,
+                };
+                let mut envelope = PromptEnvelope::new(
+                    visible,
+                    full_hidden,
+                    Vec::new(),
+                    PromptManifest::current(),
+                );
+                if let Some(stable) = base {
+                    envelope.hidden_base = stable.into();
+                }
+                super::submit_codex_prompt(&run, &mut state, &envelope).expect("submit prompt");
+                // Simulate a compaction between turn 1 and turn 2 on the resumed thread:
+                // turn 2 must re-deliver only the stable base + turn 2's IDs, never turn 1's.
+                if resumed && base.is_some() && id == first_id {
+                    state.observe_context_compaction(&CodexNotification::ContextCompacted {
+                        thread_id: "row1108-thread".into(),
+                    });
+                }
+            }
+            drop(state);
+            let (init_dev, injected) = server.join().expect("join fixture");
+            match base {
+                Some(stable) => {
+                    assert_eq!(
+                        init_dev.as_deref(),
+                        Some(stable),
+                        "resumed={resumed}: developerInstructions must contain ONLY stable hidden_base"
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        init_dev.as_deref(),
+                        Some(""),
+                        "resumed without hidden_base must clear stale developerInstructions"
+                    );
+                }
+            }
+            let dev_str = init_dev.as_deref().unwrap_or("");
+            assert!(
+                !dev_str.contains(first_id)
+                    && !dev_str.contains("<chariox-work-context>")
+                    && !dev_str.contains("<chariox-agent-message-origin>"),
+                "per-turn work/origin IDs must never be pinned in developerInstructions: {dev_str}"
+            );
+            assert_eq!(injected.len(), 2);
+            assert!(injected[0].contains(first_id) && !injected[0].contains(second_id));
+            assert!(injected[1].contains(second_id) && !injected[1].contains(first_id));
+            if let Some(stable) = base {
+                assert!(
+                    !injected[0].contains(stable),
+                    "stable hidden_base already sent via developerInstructions should not be duplicated on turn 1"
+                );
+                assert_eq!(
+                    injected[1].contains(stable),
+                    resumed,
+                    "resumed compacted turn 2 must re-include stable base; uncompacted turn 2 omits it"
+                );
+            }
+        }
     }
 
     fn read_json_request(

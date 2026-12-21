@@ -164,13 +164,13 @@ fn cancelled_codex_turn_continuity(through_kernel: bool, next_context: &str, idl
                 }
                 "turn/start" => {
                     turn_count += 1;
-                    json!({"turn": {"id": format!("turn-{}", methods.len())}})
+                    json!({"turn": {"id": format!("turn-{turn_count}")}})
                 }
                 "turn/interrupt" => {
                     // MP-08 / MP-10: The kernel targets the active managed
                     // provider turn, preserving its conversation for follow-up.
                     assert_eq!(request["params"]["threadId"], "thread-original");
-                    assert_eq!(request["params"]["turnId"], "turn-2");
+                    assert_eq!(request["params"]["turnId"], "turn-1");
                     json!({})
                 }
                 "thread/backgroundTerminals/clean" => json!({}),
@@ -453,6 +453,7 @@ fn cancelled_codex_turn_continuity(through_kernel: bool, next_context: &str, idl
         assert_eq!(applied_context, "context before cancellation");
         let mut expected = vec![
             "thread/start",
+            "thread/inject_items",
             "turn/start",
             "turn/interrupt",
             "thread/backgroundTerminals/clean",
@@ -475,6 +476,7 @@ fn cancelled_codex_turn_continuity(through_kernel: bool, next_context: &str, idl
         methods,
         [
             "thread/start",
+            "thread/inject_items",
             "turn/start",
             "turn/interrupt",
             "thread/backgroundTerminals/clean",
