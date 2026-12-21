@@ -1176,7 +1176,7 @@ test("1394 Wave 24: bottom home-edge swipe tracks finger 1:1 on touchmove, commi
   assert.equal(deskCount, 0, "dragging must follow finger instead of snapping mid-drag")
 
   // Verify production styles reveal the inert dragging home layer over prototype-styles' visibility:hidden rule.
-  assert.match(phoneShellStyles, /\[data-phone-window="true"\]\s*>\s*\.desktop\s*>\s*\.desktop-home\[inert\]\[data-home-dragging="true"\]\s*\{\s*visibility:\s*visible;\s*\}/)
+  assert.match(phoneShellStyles, /\[data-phone-window="true"\]\s*>\s*\.desktop\s*>\s*\.desktop-home\[inert\]\[data-home-dragging="true"\]\s*\{[^}]*visibility:\s*visible;/)
 
   // Releasing below threshold (slow drag) springs back cleanly without returning to Desk.
   await act(async () => {
@@ -1629,4 +1629,13 @@ test("1394 Wave 27: useEdgeSwipe pre-warms Desk on touchstart with clean cancel,
   // Narrow-container settings tabs stay desktop-only and phone window-body rules do not flip on [data-phone-window].
   assert.equal(terminalOsStyles.includes(".shell:not([data-phone-window=\"true\"]) .settings-shell"), false)
   assert.equal(phoneShellStyles.includes("[data-phone-window=\"true\"] .window-body"), false)
+})
+
+test("1394 Wave 28: phone shell grid height and window-layer prompt reserve stay invariant across Home <-> App and drag reveals Desk at opacity 1", () => {
+  assert.equal(phoneShellStyles.includes('.shell.variant-a[data-phone-window="true"] { grid-template-rows:'), false, "opening a phone window must not resize .shell grid-template-rows")
+  assert.match(phoneShellStyles, /\.shell\.variant-a,\s*\.terminal-os\s+\.shell\.variant-a\[data-has-toast="true"\]\s*\{\s*grid-template:\s*"system"\s*0px\b/)
+  assert.match(phoneShellStyles, /\.phone-bar\s*\{[^}]*position:\s*absolute;[^}]*height:\s*var\(--system-row-h\)/)
+  assert.match(phoneShellStyles, /\.desktop-home\[inert\]\[data-home-dragging="true"\]\s*\{[^}]*visibility:\s*visible;[^}]*opacity:\s*1/)
+  assert.equal(phonePromptStyles.includes('[data-phone-window="true"] > .desktop > .window-layer'), false, "--phone-prompt-reserve on .window-layer must not flip on [data-phone-window]")
+  assert.match(phonePromptStyles, /\.shell\s*>\s*\.desktop\s*>\s*\.window-layer\s*\{\s*--phone-prompt-reserve:/)
 })

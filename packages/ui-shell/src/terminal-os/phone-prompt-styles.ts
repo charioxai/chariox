@@ -7,7 +7,7 @@ export const phonePromptStyles = `
   .terminal-os .shell > .desktop {
     --phone-prompt-reserve: calc(var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
   }
-  .terminal-os .shell[data-phone-window="true"] > .desktop > .window-layer {
+  .terminal-os .shell > .desktop > .window-layer {
     --phone-prompt-reserve: calc(env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
   }
   /* content-visibility: hidden is non-inherited (avoids ~98-node dock recalcs on prompt focus/blur) while excluding the hidden dock from Tab focus and the accessibility tree. */

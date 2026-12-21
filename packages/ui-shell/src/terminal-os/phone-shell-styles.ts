@@ -46,11 +46,12 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os[data-phone-status-bar="true"] > :is(.phone-model-sheet-scrim, .device-lock-screen) { top: var(--phone-status-height); }
   .terminal-os .shell.variant-a { --phone-dock-height: 4rem; --dock-column: 0px; --dock-room: 0px; --top-h: calc(var(--touch-target) + env(safe-area-inset-top)); --system-row-h: var(--top-h); }
   .terminal-os .shell.variant-a, .terminal-os .shell.variant-a[data-has-toast="true"] {
-    grid-template: "system" var(--system-row-h) "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
+    grid-template: "system" 0px "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
   }
-  .terminal-os .shell.variant-a[data-phone-window="true"] { grid-template-rows: 0px auto minmax(0, 1fr) auto; background: var(--panel); }
+  .terminal-os .shell.variant-a[data-phone-window="true"] { background: var(--panel); }
   /* When a notice appears, keep the floating controls with the window below it. */
   .terminal-os .shell[data-phone-window="true"][data-has-toast="true"] .phone-controls { grid-area: desktop; }
+  .terminal-os .shell:not([data-phone-window="true"]) > .toast { margin-top: var(--system-row-h); }
   .terminal-os .shell[data-phone-window="true"] > .toast { margin-top: env(safe-area-inset-top); }
   .terminal-os .phone-controls { position: absolute; z-index: calc(var(--z-toast) + var(--z-modal) - 1); inset: max(calc(8 * var(--px)), env(safe-area-inset-top)) max(calc(8 * var(--px)), env(safe-area-inset-right)) auto max(calc(8 * var(--px)), env(safe-area-inset-left)); display: flex; align-items: center; gap: var(--density-pad-block); pointer-events: none; }
   .terminal-os .phone-controls > :not(.phone-switch-edge) { pointer-events: auto; height: var(--touch-target); border: var(--rule); border-radius: calc(22 * var(--px)); background: color-mix(in srgb, var(--panel) 96%, transparent); backdrop-filter: none; box-shadow: var(--window-shadow) !important; }
@@ -82,7 +83,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-controls .phone-switch-edge { position: fixed; top: calc(3.5rem + env(safe-area-inset-top)); right: 0; width: 1rem; height: 5rem; background: transparent; border: 0; border-radius: 0; box-shadow: none !important; backdrop-filter: none; pointer-events: auto; touch-action: none; }
   .terminal-os .desktop-home, .terminal-os .dock { contain: layout style; }
   .terminal-os .shell[data-phone-window="true"] > .desktop > .desktop-home[inert]:not([data-home-dragging="true"]) { content-visibility: hidden; }
-  .terminal-os .shell[data-phone-window="true"] > .desktop > .desktop-home[inert][data-home-dragging="true"] { visibility: visible; }
+  .terminal-os .shell[data-phone-window="true"] > .desktop > .desktop-home[inert][data-home-dragging="true"] { visibility: visible; opacity: 1; }
   .terminal-os .shell > .desktop > .window-layer > .window-frame[data-home-dragging="true"] { will-change: transform, opacity; }
   .terminal-os .desktop-icon-grid { justify-content: center; grid-auto-rows: 1fr; }
   .terminal-os .desktop-icon-grid .desktop-tile { height: auto; padding-block: 0; padding-inline: 0; grid-template-rows: calc(80 * var(--px)) auto; }
@@ -97,10 +98,12 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell .apps-launcher-grid .desktop-tile-caption > strong { box-sizing: border-box; max-width: 100%; margin-inline: 0; padding-inline: var(--density-pad-block); }
   .terminal-os .apps-launcher-sheet .apps-launcher-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .terminal-os .shell .desktop-home {
+    top: var(--system-row-h);
     bottom: var(--phone-prompt-reserve, 4rem);
     padding-bottom: var(--density-gap);
     scroll-padding-bottom: var(--density-gap);
   }
+  .terminal-os .shell[data-has-toast="true"] > .desktop > .desktop-home { top: 0; }
   .terminal-os .shell .window-frame :is(.room-shell[data-room-window],[data-window-id] .agent-terminal,.project-view,.settings-view,.skills-page,.files-list,.files-icons,.files-column,.vault-credentials-page,.vault-table-scroll,.room-section-items,.extensions-window,.workspace-extensions) {
     padding-bottom: var(--phone-prompt-reserve, 4rem); scroll-padding-bottom: var(--phone-prompt-reserve, 4rem);
   }
@@ -156,7 +159,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell > .provider-menu { z-index: calc(var(--z-toast) * 4); }
   .terminal-os .phone-room-menu-list { min-height: 0; overflow: auto; overscroll-behavior: contain; }
   .terminal-os .phone-room-menu .nav-row { width: 100%; min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }
-  .terminal-os .phone-bar { grid-area: system; z-index: calc(var(--z-toast) + var(--z-modal) + 1); display: flex; align-items: center; padding: env(safe-area-inset-top) max(var(--density-radius), env(safe-area-inset-right)) 0 max(var(--density-radius), env(safe-area-inset-left)); background: var(--chrome); border-bottom: var(--rule); }
+  .terminal-os .phone-bar { position: absolute; inset: 0 0 auto; height: var(--system-row-h); z-index: calc(var(--z-toast) + var(--z-modal) + 1); display: flex; align-items: center; padding: env(safe-area-inset-top) max(var(--density-radius), env(safe-area-inset-right)) 0 max(var(--density-radius), env(safe-area-inset-left)); background: var(--chrome); border-bottom: var(--rule); }
   .terminal-os .phone-bar .bar-button { display: flex; align-items: center; justify-content: center; gap: var(--density-radius); min-width: var(--touch-target); height: var(--touch-target); flex: none; }
   .terminal-os .phone-bar .bar-button .icon, .terminal-os .phone-controls .bar-button .icon { width: calc(var(--touch-target) / 2); height: calc(var(--touch-target) / 2); }
   .terminal-os .phone-bar .bar-button[data-action="desk-overview"] { flex: 1; min-width: min(28vw, calc(100 * var(--px))); justify-content: start; width: auto; }
