@@ -561,3 +561,68 @@ test('MP-08/MP-10: revalidateStreamLeases coalesces overlapping layout deltas an
   assert.equal(lease.isAlive(), false);
   assert.deepEqual(f.host.removed, ['display-2']);
 });
+
+test('Row 1449: Shadow DOM container scroll fences slotted light-DOM and nested-shadow leases while sparing same-shadow and external siblings', async () => {
+  const f = fixture();
+  // Tree:
+  // n1 (doc)
+  //  ├─ n2 (scroll-host)
+  //  │   ├─ n3 (shadow)
+  //  │   │   ├─ n4 (scroller inside shadow)
+  //  │   │   │   └─ n12 (inner-host) -> n13 (shadow) -> n14 (deep scroller)
+  //  │   │   └─ n10 (sibling tile in same shadow, NOT inside n4)
+  //  │   ├─ n6 (slotted light-DOM tile)
+  //  │   └─ n7 (slotted card host) -> n8 (shadow) -> n9 (nested shadow tile)
+  //  └─ n11 (unrelated external tile)
+  f.regions.record(f.stream, {
+    reset: true,
+    nodes: [
+      { id: 'n1', parent: null, kind: 'document' },
+      { id: 'n2', parent: 'n1', kind: 'element' },
+      { id: 'n3', parent: 'n2', kind: 'shadow' },
+      { id: 'n4', parent: 'n3', kind: 'element' },
+      { id: 'n12', parent: 'n4', kind: 'element' },
+      { id: 'n13', parent: 'n12', kind: 'shadow' },
+      { id: 'n14', parent: 'n13', kind: 'element' },
+      { id: 'n10', parent: 'n3', kind: 'tile' },
+      { id: 'n6', parent: 'n2', kind: 'tile' },
+      { id: 'n7', parent: 'n2', kind: 'element' },
+      { id: 'n8', parent: 'n7', kind: 'shadow' },
+      { id: 'n9', parent: 'n8', kind: 'tile' },
+      { id: 'n11', parent: 'n1', kind: 'tile' },
+    ],
+  });
+  for (const id of ['n4', 'n6', 'n7', 'n8', 'n9', 'n10', 'n11', 'n12', 'n13', 'n14']) f.stream.introduced.set(id, 3);
+  f.setBoxes([
+    { id: 'n6', box: [10, 20, 200, 100] },
+    { id: 'n9', box: [10, 140, 200, 100] },
+    { id: 'n10', box: [240, 20, 120, 80] },
+    { id: 'n11', box: [400, 20, 120, 80] },
+  ]);
+  const ended = { n6: 0, n9: 0, n10: 0, n11: 0 };
+  const leases = {};
+  for (const rid of ['n6', 'n9', 'n10', 'n11']) {
+    const l = await f.regions.resolve({ ...f.target, region_id: rid }, 'owner');
+    const disp = { subscription_id: `disp-${rid}`, observed_by: 'owner', tab_id: 'tab', endLease() { ended[rid]++; } };
+    l.attachDisplay(disp);
+    f.host.displays.set(disp.subscription_id, disp);
+    leases[rid] = l;
+  }
+
+  // Scrolling n4 (inside n2's shadow) must fence n6 (slotted light tile) and n9 (tile inside slotted card shadow),
+  // while keeping n10 (same-shadow sibling of n4) and n11 (external sibling) steady!
+  const watchedOuter = f.regions.prepareScroll(f.stream, 'n4').sort();
+  assert.deepEqual(watchedOuter, ['n6', 'n9'], 'Shadow DOM scroller n4 must watch slotted n6 and nested-shadow n9 only');
+  assert.equal(ended.n6, 1, 'slotted light-DOM tile n6 must end direct lease');
+  assert.equal(ended.n9, 1, 'nested-shadow tile n9 inside slotted card must end direct lease');
+  assert.equal(ended.n10, 0, 'same-shadow sibling n10 outside n4 must stay untouched');
+  assert.equal(ended.n11, 0, 'unrelated external tile n11 must stay untouched');
+  assert.equal(leases.n10.isSteady(), true);
+  assert.equal(leases.n11.isSteady(), true);
+
+  // Scrolling deeper nested Shadow DOM scroller n14 (inside n12 -> n4 -> n3 -> n2) must also watch n6 and n9, never n10/n11!
+  const watchedDeep = f.regions.prepareScroll(f.stream, 'n14').sort();
+  assert.deepEqual(watchedDeep, ['n6', 'n9'], 'nested Shadow DOM scroller n14 must still watch outer slotted n6 and n9 only');
+  assert.equal(ended.n10, 0);
+  assert.equal(ended.n11, 0);
+});

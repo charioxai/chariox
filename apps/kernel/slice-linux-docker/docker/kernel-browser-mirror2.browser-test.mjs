@@ -4359,3 +4359,54 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: Shadow DOM scroller prepareScroll fences slotted canvas lease in real Chrome while sparing same-shadow and external canvases', () => mirrored(
+  `<style>body { margin: 0; display: flex; gap: 16px; }</style>
+  <div id="scrollHost"><canvas id="slottedCanvas" width="120" height="80" style="display:block;width:120px;height:80px"></canvas></div>
+  <canvas id="extCanvas" width="120" height="80" style="display:block;width:120px;height:80px"></canvas>
+  <script>
+    const draw = (c, color) => { const g = c.getContext('2d'); g.fillStyle = color; g.fillRect(0, 0, c.width, c.height); };
+    draw(document.getElementById('slottedCanvas'), '#2563eb');
+    draw(document.getElementById('extCanvas'), '#16a34a');
+    const sr = document.getElementById('scrollHost').attachShadow({ mode: 'open' });
+    sr.innerHTML = '<div style="display:flex;gap:12px"><div id="scroller" style="width:160px;height:100px;overflow:auto"><div style="height:400px"><slot></slot></div></div><canvas id="sibShadowCanvas" width="120" height="80" style="display:block;width:120px;height:80px"></canvas></div>';
+    draw(sr.getElementById('sibShadowCanvas'), '#d97706');
+  </script>`,
+  async ({ next, host, subscription_id, generation, tab_id }) => {
+    const first = await next();
+    await settle(150);
+    const ready = await next().catch(() => first);
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = host.tabs.get(tab_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const sr = document.getElementById('scrollHost').shadowRoot;
+      return {
+        scroller: obs.idOfNode.call(sr.getElementById('scroller')),
+        slotted: obs.idOfNode.call(document.getElementById('slottedCanvas')),
+        sibShadow: obs.idOfNode.call(sr.getElementById('sibShadowCanvas')),
+        ext: obs.idOfNode.call(document.getElementById('extCanvas')),
+      };
+    })()`);
+    assert(ids.scroller && ids.slotted && ids.sibShadow && ids.ext, `all ids mirrored: ${JSON.stringify(ids)}`);
+    const seq = ready.sequence || first.sequence;
+    const mkTarget = region_id => ({ mirror_subscription_id: subscription_id, document_id: tab.document_id, generation, sequence: seq, region_id });
+    const leases = {};
+    const ended = { slotted: 0, sibShadow: 0, ext: 0 };
+    try {
+      for (const key of ['slotted', 'sibShadow', 'ext']) {
+        const lease = await host.mirror.v2.regions.resolve(mkTarget(ids[key]), stream.scope);
+        lease.attachDisplay({ subscription_id: `disp-${key}`, observed_by: stream.scope, tab_id, endLease() { ended[key]++; }, close() {} });
+        leases[key] = lease;
+      }
+      const watched = host.mirror.v2.regions.prepareScroll(stream, ids.scroller);
+      assert.deepEqual(watched, [ids.slotted], 'Shadow DOM scroller must watch slotted light-DOM canvas only');
+      assert.equal(ended.slotted, 1, 'slotted canvas direct lease must end on Shadow DOM container scroll');
+      assert.equal(ended.sibShadow, 0, 'same-shadow sibling canvas outside scroller must stay untouched');
+      assert.equal(ended.ext, 0, 'external sibling canvas must stay untouched');
+    } finally {
+      for (const lease of Object.values(leases)) await lease.close();
+    }
+  },
+  {},
+));
