@@ -4,12 +4,13 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { KernelLaunch } from "../navigator/launch-store.js"
 import type { PromptAgentConfiguration } from "./prompt-service.js"
-import { registerRecordedKernelProviders } from "../kernel-wire/recorded-kernel-wire.fixture.js"
+import { recordedKernelReply, registerRecordedKernelProviders, type RecordedKernelReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 
 registerRecordedKernelProviders()
 const configuration = { accountProfile: "default", worktree: "", provider: "codex", model: "gpt-0-demo", effort: "low", mode: "build", permission: "yolo" } as const
 const launch = (catalog: unknown): KernelLaunch => ({ target: null, defaults: null, projects: null, worktrees: null, catalog: { catalog: catalog as NonNullable<KernelLaunch["catalog"]>["catalog"], accounts: null, revisions: null } })
 import { profileChoices } from "./profile-choices.js"
+import { launchCatalogScopeKey, readCatalogReply } from "../launch/launch-data.js"
 
 test("provider choices use the same connected backends as New Room", async () => {
   const data = launch({
@@ -134,5 +135,38 @@ test("each profile offers only its models and the selected model's variants, wit
     for (const field of ["provider", "account", "model", "effort"] as const) {
       assert.ok(profileChoices(data, agent, field).every(choice => !/\bdefault\b/i.test(choice.label)))
     }
+  }
+})
+
+// The owner's Room, as a kernel with two Codex accounts that offer different models sends it (recorded by chariox
+// apps/kernel/tests/client_wire.rs in o#2949): both agents are bound explicitly to a Codex profile and the kernel
+// stores a concrete model for each.
+const defaultAccount = "<codex-profile-id>", linkedAccount = "<codex-secondary-profile-id>"
+const accountsLaunch = (): KernelLaunch => {
+  const read = (name: RecordedKernelReply) => readCatalogReply(recordedKernelReply(name), null)
+  const scope = (account: string) => launchCatalogScopeKey({ provider: "codex", account })
+  return { ...launch(null), catalog: read("client-catalog-snapshot-two-codex-accounts"), accountCatalogs: { [scope(defaultAccount)]: read("client-catalog-snapshot-codex-default-account")!, [scope(linkedAccount)]: read("client-catalog-snapshot-codex-linked-account")! } }
+}
+const accountAgent = (extra: Partial<PromptAgentConfiguration>): PromptAgentConfiguration => ({ ...configuration, accountProfile: defaultAccount, model: "", effort: "", ...extra })
+
+test("a Variant menu offers only the model's own variants, never a default entry", () => {
+  const data = accountsLaunch()
+  assert.deepEqual(profileChoices(data, accountAgent({ model: "gpt-6.1-sol", effort: "high" }), "effort").map(choice => choice.value), ["low", "medium", "high", "xhigh", "max", "ultra"])
+  assert.deepEqual(profileChoices(data, accountAgent({ model: "gpt-6-luna", effort: "low" }), "effort").map(choice => choice.value), ["low", "medium", "high", "xhigh", "max"])
+})
+
+test("no picker lists a default entry", () => {
+  const data = accountsLaunch()
+  for (const field of ["provider", "account", "model", "effort"] as const) {
+    const labels = profileChoices(data, accountAgent({ model: "gpt-6-luna", effort: "low" }), field).map(choice => `${choice.value} ${choice.label}`.toLowerCase())
+    assert.ok(!labels.some(label => /(^|\s)default(\s|$)/.test(label)), `${field} lists a default entry: ${labels.join(", ")}`)
+  }
+})
+
+test("each account offers the models its own catalog lists, for an agent with or without a model", () => {
+  const data = accountsLaunch()
+  for (const model of ["gpt-6.1-sol", "gpt-6-luna"]) {
+    assert.equal(profileChoices(data, accountAgent({ model }), "model").length, 8, "the default account lists all of its Codex models")
+    assert.deepEqual(profileChoices(data, accountAgent({ model, accountProfile: linkedAccount }), "model").map(choice => choice.value), ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-6-luna"])
   }
 })

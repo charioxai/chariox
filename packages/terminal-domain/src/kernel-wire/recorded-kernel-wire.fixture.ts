@@ -6,7 +6,10 @@ import { clearProviderRegistry, readProviderRegistry, setProviderRegistry, type 
 /** The recorded replies, each named for the request and the kernel that produced it (apps/kernel/tests/client-wire/manifest.json). */
 export type RecordedKernelReply =
   | "client-catalog-snapshot"
+  | "client-catalog-snapshot-codex-default-account"
+  | "client-catalog-snapshot-codex-linked-account"
   | "client-catalog-snapshot-codex-signed-in"
+  | "client-catalog-snapshot-two-codex-accounts"
   | "provider-command-catalogs"
   | "provider-catalog"
   | "session-state"
