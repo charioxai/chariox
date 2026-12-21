@@ -1219,15 +1219,22 @@ export class BrowserCdpClient {
             }
             // A submit may replace the document: report that as the success it is.
             const { submit_handled_by_page: pageHandled, ...rest } = result;
-            const submitted = await awaitSubmitOutcome({
-              pageHandled,
-              replaced: () => browserFillReplaced(connection, target),
-              page: async () => {
-                const { targetInfo } = await connection.send("Target.getTargetInfo", { targetId });
-                const { result: ready } = await connection.send("Runtime.evaluate", { expression: 'document.readyState !== "loading"', returnByValue: true }, sessionId);
-                return { url: targetInfo.url, title: targetInfo.title, ready: ready?.value === true };
-              },
-            });
+            let submitted;
+            try {
+              submitted = await awaitSubmitOutcome({
+                pageHandled,
+                signal: options.signal,
+                replaced: () => browserFillReplaced(connection, target),
+                page: async () => {
+                  const { targetInfo } = await connection.send("Target.getTargetInfo", { targetId });
+                  const { result: ready } = await connection.send("Runtime.evaluate", { expression: 'document.readyState !== "loading"', returnByValue: true }, sessionId);
+                  return { url: targetInfo.url, title: targetInfo.title, ready: ready?.value === true };
+                },
+              });
+            } catch (error) {
+              await finishBrowserFill(connection, target, { submitted: true }).catch(() => {});
+              throw error;
+            }
             await finishBrowserFill(connection, target, { submitted: true });
             return { ...rest, submitted };
           }
