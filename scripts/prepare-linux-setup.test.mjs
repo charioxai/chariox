@@ -178,10 +178,10 @@ test("Row 1476: multi-platform Setup release includes signed darwin-arm64, enfor
   const platforms = "linux-x64,darwin-arm64"
   const x64Exec = join(scratch, "exec-x64"), x64Out = join(scratch, "out-x64")
   await mkdir(join(x64Exec, "bin"), { recursive: true })
-  for (const name of PLATFORMS["linux-x64"].bin) await writeFile(join(x64Exec, "bin", name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+  for (const name of PLATFORMS["linux-x64"].bin) await writeFile(join(x64Exec, "bin", name), createMinimalLinuxElfFixture("linux-x64", "executable", name), { mode: 0o755 })
   for (const rel of PLATFORMS["linux-x64"].lib) {
     await mkdir(join(x64Exec, "lib", dirname(rel)), { recursive: true })
-    await writeFile(join(x64Exec, "lib", rel), "stub-codec\n", { mode: 0o644 })
+    await writeFile(join(x64Exec, "lib", rel), /\.so(?:\.\d+)*$/.test(rel) ? createMinimalLinuxElfFixture("linux-x64", "codec", rel) : "stub-codec\n", { mode: 0o644 })
   }
   run("scripts/prepare-linux-setup.mjs", "prepare", "--platform", "linux-x64", "--platforms", platforms,
     "--version", version, "--public-key", pin, "--executables", x64Exec,

@@ -763,7 +763,7 @@ fn resolve_store_url(config: &DaemonConfig) -> Result<Option<ResolvedStoreUrl>, 
 }
 
 enum CatalogFetchResult {
-    Verified((String, SignedCatalogV1, TrustedPublisher)),
+    Verified(Box<(String, SignedCatalogV1, TrustedPublisher)>),
     NotConfigured,
 }
 
@@ -773,7 +773,7 @@ async fn fetch_verified_catalog(
     store_config: &UserStoreConfig,
 ) -> Result<(String, SignedCatalogV1, TrustedPublisher), DaemonError> {
     match fetch_verified_catalog_with_policy(store_url, store_config, false).await? {
-        CatalogFetchResult::Verified(verified) => Ok(verified),
+        CatalogFetchResult::Verified(verified) => Ok(*verified),
         CatalogFetchResult::NotConfigured => Err(store_error(
             "store_unavailable",
             "Store catalog returned HTTP 404",
@@ -800,11 +800,11 @@ async fn fetch_verified_catalog_with_policy(
             && entry.catalog.expires_at_ms > now_ms
             && cached_key_is_trusted(entry, &trusted)
         {
-            return Ok(CatalogFetchResult::Verified((
+            return Ok(CatalogFetchResult::Verified(Box::new((
                 store_url,
                 entry.catalog.clone(),
                 entry.verified_key.clone(),
-            )));
+            ))));
         }
     }
 
@@ -894,11 +894,11 @@ async fn fetch_verified_catalog_with_policy(
                     *catalog_cache()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry.clone());
-                    return Ok(CatalogFetchResult::Verified((
+                    return Ok(CatalogFetchResult::Verified(Box::new((
                         store_url,
                         entry.catalog,
                         entry.verified_key,
-                    )));
+                    ))));
                 }
             }
             *catalog_cache()
@@ -947,11 +947,11 @@ async fn fetch_verified_catalog_with_policy(
                 catalog: catalog.clone(),
                 verified_key: verified_key.clone(),
             });
-            Ok(CatalogFetchResult::Verified((
+            Ok(CatalogFetchResult::Verified(Box::new((
                 store_url,
                 catalog,
                 verified_key,
-            )))
+            ))))
         }
     }
 }
@@ -1171,7 +1171,7 @@ pub(crate) async fn execute(
     )
     .await?
     {
-        CatalogFetchResult::Verified(verified) => verified,
+        CatalogFetchResult::Verified(verified) => *verified,
         CatalogFetchResult::NotConfigured => {
             return Ok(LocalDaemonResponse::Store {
                 result: StoreResponse::NotConfigured {

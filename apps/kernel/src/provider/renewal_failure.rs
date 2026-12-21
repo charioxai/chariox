@@ -72,8 +72,8 @@ pub(crate) fn account_verification_required(provider: &str, error: &str) -> bool
 pub(crate) fn extract_verification_url(error: &str) -> Option<String> {
     error.split_whitespace().find_map(|token| {
         let candidate = token
-            .trim_matches(|ch: char| matches!(ch, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>'))
-            .trim_end_matches(|ch: char| matches!(ch, '.' | ',' | ';' | ':' | '!' | '?'));
+            .trim_matches(['"', '\'', '(', ')', '[', ']', '<', '>'])
+            .trim_end_matches(['.', ',', ';', ':', '!', '?']);
         let lower = candidate.to_ascii_lowercase();
         if (lower.starts_with("https://")
             || lower.starts_with("http://127.0.0.1")
