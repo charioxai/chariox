@@ -156,6 +156,57 @@ class VolumeKeysTest(unittest.TestCase):
         self.assertEqual(speaker_back.get(ringd.SPEAKER_CALL_PATH), 1, "any level above 0% connects it again")
         self.assertEqual(earpiece_muted.get("RX0 Digital Volume"), 0, "0% mutes the earpiece")
 
+    def test_row_1491_volume_down_first_after_a_speaker_switch_stays_down_over_the_media_restore(self):
+        # phone2's 04:52Z journal: after earpiece -> speaker, WirePlumber restores the shared Speaker port's media
+        # level onto the call sink. If a Volume Down press is the first event ringd sees after the switch, that
+        # later restore must not become the call level.
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"earpiece": 30, "speaker": 15}, f)
+        self.card_route = "earpiece"
+        ctrl = self.make_ctrl()
+        ctrl.on_audio_mode(1)
+        self.now += 2.0
+        ctrl.maybe_run_pending_sync()
+        self.card_route = "speaker"  # the switch happens; ringd has not seen a card event yet
+        self.now += 0.1
+        self.assertEqual(ctrl.on_volume_key(-1), 5)
+        self.now += 0.2
+        self.wpctl_pct = 80  # WirePlumber restores the media level onto the new call sink
+        self.hw_calls.clear()
+        self.assertIsNone(ctrl.on_sink_change_event())
+        self.assertEqual(ctrl.call_volumes["speaker"], 5)
+        self.assertEqual(self.hw_calls, [], "the restore never reaches the hardware")
+        # A later restore event in the settle window is put back at once, and the scheduled re-apply holds the level.
+        self.now += 0.3
+        self.wpctl_pct = 80
+        self.assertIsNone(ctrl.on_sink_change_event())
+        ctrl.maybe_run_pending_sync()
+        self.assertTrue(self.hw_calls and all(call == ("speaker", 5) for call in self.hw_calls), self.hw_calls)
+        self.assertEqual(self.wpctl_pct, 5, "the call sink shows the person's level again")
+        with open(self.state_path, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["speaker"], 5, "the restore is never saved as the person's level")
+        # After the route has settled, a real Settings -> Sound change is still the person's choice.
+        self.now += 2.0
+        self.wpctl_pct = 10
+        self.assertEqual(ctrl.on_sink_change_event(), 10)
+        self.assertEqual(ctrl.call_volumes["speaker"], 10)
+
+    def test_row_1491_a_new_call_sink_holds_the_saved_level_over_the_route_restore(self):
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"earpiece": 30, "speaker": 15}, f)
+        self.card_route = "speaker"
+        ctrl = self.make_ctrl()
+        ctrl.on_audio_mode(1)
+        self.now += 2.0
+        ctrl.maybe_run_pending_sync()
+        ctrl.on_sink_created()
+        self.now += 0.5
+        self.wpctl_pct = 80
+        self.hw_calls.clear()
+        self.assertIsNone(ctrl.on_sink_change_event())
+        self.assertEqual(ctrl.call_volumes["speaker"], 15)
+        self.assertEqual(self.hw_calls, [("speaker", 15)])
+
     def test_row_1491_speaker_route_opens_at_the_quietest_level(self):
         with open(VOICECALL_UCM_PATH, "r", encoding="utf-8") as f:
             ucm = f.read()
