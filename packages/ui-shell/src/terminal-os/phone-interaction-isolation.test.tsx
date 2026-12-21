@@ -2662,3 +2662,106 @@ test("1394 Wave 43: agent-work-item replaces all :has() selectors with explicit 
     assert.equal(item.dataset.workChoice, "true", "work items with choice buttons must set data-work-choice='true'")
   }
 })
+
+test("1394 Wave 44: windowPreview skips scrollTop reads on hidden source frames and useWindowPreviews yields one rAF between idle card clones", async t => {
+  const prevMatchMedia = window.matchMedia
+  const prevIO = (window as { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver
+  const prevRaf = window.requestAnimationFrame
+  const prevCancelRaf = window.cancelAnimationFrame
+  const prevRic = (window as { requestIdleCallback?: unknown }).requestIdleCallback
+  const prevCic = (window as { cancelIdleCallback?: unknown }).cancelIdleCallback
+
+  // 1) Hidden source frame (content-visibility: hidden) must not read scrollTop on mount or paint.
+  const desktop = document.createElement("div")
+  desktop.className = "desktop"
+  desktop.innerHTML = `<section data-window-id="w-hidden" hidden><div class="window-body"><div class="inner"><p>Hidden</p></div></div></section><section data-window-id="w-vis"><div class="window-body"><div class="inner"><p>Visible</p></div></div></section>`
+  const surfaceHidden = document.createElement("div")
+  const surfaceVis = document.createElement("div")
+  document.body.append(desktop, surfaceHidden, surfaceVis)
+
+  const hiddenBody = desktop.querySelector<HTMLElement>('[data-window-id="w-hidden"] .window-body')!
+  const hiddenInner = hiddenBody.querySelector<HTMLElement>(".inner")!
+  const visBody = desktop.querySelector<HTMLElement>('[data-window-id="w-vis"] .window-body')!
+  let hiddenScrollReads = 0
+  for (const el of [hiddenBody, hiddenInner]) {
+    Object.defineProperty(el, "scrollTop", { configurable: true, get: () => { hiddenScrollReads += 1; return 0 } })
+  }
+  Object.defineProperty(visBody, "scrollTop", { configurable: true, value: 140 })
+
+  const pHidden = windowPreview(hiddenBody, surfaceHidden)
+  pHidden.paint()
+  assert.equal(hiddenScrollReads, 0, "hidden source subtree must incur zero scrollTop layout reads")
+
+  const pVis = windowPreview(visBody, surfaceVis)
+  assert.equal((surfaceVis.firstElementChild as HTMLElement).scrollTop, 140, "visible source still copies scrollTop")
+  pHidden.close()
+  pVis.close()
+
+  // 2) useWindowPreviews with requestIdleCallback must yield one rAF between card #1 and scheduling card #2.
+  const rafs: FrameRequestCallback[] = []
+  const idles: Array<() => void> = []
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("prefers-reduced-motion: reduce"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  delete (window as { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+  ;(window as { requestIdleCallback?: unknown }).requestIdleCallback = (cb: () => void) => { idles.push(cb); return idles.length }
+  ;(window as { cancelIdleCallback?: unknown }).cancelIdleCallback = () => {}
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    desktop.remove()
+    surfaceHidden.remove()
+    surfaceVis.remove()
+    window.matchMedia = prevMatchMedia
+    if (prevIO !== undefined) (window as { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver = prevIO
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCancelRaf
+    ;(window as { requestIdleCallback?: unknown }).requestIdleCallback = prevRic
+    ;(window as { cancelIdleCallback?: unknown }).cancelIdleCallback = prevCic
+  })
+
+  function Harness() {
+    const track = useRef<HTMLDivElement>(null)
+    useWindowPreviews(track, "w44", { defer: true })
+    return (
+      <div className="phone-switcher-layer">
+        <div ref={track}>
+          <article data-phone-card="w-vis" data-origin><div className="phone-card-preview"><div data-preview-window="w-vis" /></div></article>
+          <article data-phone-card="w-hidden"><div className="phone-card-preview"><div data-preview-window="w-hidden" /></div></article>
+        </div>
+      </div>
+    )
+  }
+
+  await act(async () => root.render(<Harness />))
+  // Frame 1 (reduced-motion detection) -> Frame 2 (beginHydration queues card #1 idle).
+  await act(async () => rafs.shift()!(16))
+  await act(async () => rafs.shift()!(32))
+  assert.equal(idles.length, 1, "first idle callback scheduled for origin card")
+
+  // Running card #1 idle must NOT immediately schedule card #2 idle before painting card #1 (1 rAF yield first).
+  await act(async () => { idles.shift()!() })
+  const previews = [...host.querySelectorAll<HTMLElement>(".phone-card-preview")]
+  assert.equal(previews[0]?.dataset.hasPreview, "true", "card #1 hydrated")
+  assert.equal(previews[1]?.dataset.hasPreview, undefined, "card #2 deferred")
+  assert.equal(idles.length, 0, "card #2 must wait for a paint rAF before scheduling its idle callback")
+  assert.equal(rafs.length, 1, "one paint-boundary rAF scheduled between card #1 and card #2")
+
+  await act(async () => rafs.shift()!(48))
+  assert.equal(idles.length, 1, "card #2 idle callback scheduled after paint rAF")
+  await act(async () => { idles.shift()!() })
+  assert.equal(previews[1]?.dataset.hasPreview, "true", "card #2 hydrates cleanly on next idle")
+})

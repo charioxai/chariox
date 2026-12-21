@@ -221,7 +221,8 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
     }
   }
   const paint = (force = false, syncSourceScroll = true) => {
-    if (syncSourceScroll) {
+    const syncVisibleScroll = syncSourceScroll && !source.closest("[hidden]")
+    if (syncVisibleScroll) {
       const sourceCopy = nodes.get(source) as Element | undefined
       if (sourceCopy) copyScroll(source, sourceCopy)
     }
@@ -231,7 +232,7 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
       const copy = scrolling && nodes.get(scrolling) as Element | undefined
       if (scrolling && copy) copyScroll(scrolling, copy)
     }
-    if (syncSourceScroll) {
+    if (syncVisibleScroll) {
       for (const element of scrolledNodes) {
         const copy = nodes.get(element) as Element | undefined
         if (!copy || !copyScroll(element, copy)) scrolledNodes.delete(element)
@@ -294,25 +295,30 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
       sheets.delete(root)
     }
     // Read scroll offsets from the clean source tree BEFORE attaching `body` to `surface`,
-    // so initial switcher hydration incurs zero forced synchronous layout.
+    // skipping hidden (content-visibility: hidden) window subtrees where reading scrollTop forces layout (Row 1394).
+    const sourceHidden = Boolean(source.closest("[hidden]"))
     const pendingScrolls: Array<{ readonly original: Element; readonly copy: Element; readonly top: number; readonly left: number }> = []
-    for (const [original, copy] of nodes) {
-      if (original.nodeType !== 1) continue
-      const el = original as Element
-      if (!mayHaveScrollOffset(el)) continue
-      const top = el.scrollTop, left = el.scrollLeft
-      if (top !== 0 || left !== 0) pendingScrolls.push({ original: el, copy: copy as Element, top, left })
+    if (!sourceHidden) {
+      for (const [original, copy] of nodes) {
+        if (original.nodeType !== 1) continue
+        const el = original as Element
+        if (!mayHaveScrollOffset(el)) continue
+        const top = el.scrollTop, left = el.scrollLeft
+        if (top !== 0 || left !== 0) pendingScrolls.push({ original: el, copy: copy as Element, top, left })
+      }
     }
     if (needsAttach) surface.replaceChildren(body)
     if (deferredFrames?.length) {
       const beforeFrameNodes = new Set(nodes.keys())
       for (const [frame, target] of deferredFrames) syncFrame(frame, target, seen)
-      for (const [original, copy] of nodes) {
-        if (beforeFrameNodes.has(original) || original.nodeType !== 1) continue
-        const el = original as Element
-        if (!mayHaveScrollOffset(el)) continue
-        const top = el.scrollTop, left = el.scrollLeft
-        if (top !== 0 || left !== 0) pendingScrolls.push({ original: el, copy: copy as Element, top, left })
+      if (!sourceHidden) {
+        for (const [original, copy] of nodes) {
+          if (beforeFrameNodes.has(original) || original.nodeType !== 1) continue
+          const el = original as Element
+          if (!mayHaveScrollOffset(el)) continue
+          const top = el.scrollTop, left = el.scrollLeft
+          if (top !== 0 || left !== 0) pendingScrolls.push({ original: el, copy: copy as Element, top, left })
+        }
       }
     }
     for (const { original, copy, top, left } of pendingScrolls) {

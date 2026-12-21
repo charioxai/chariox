@@ -94,12 +94,27 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
         if (cancelled) return
         buildFrame = 0
         buildIdle = 0
+        let hydrated = false
         while (queue.length > 0) {
           const next = queue.shift()!
-          if (buildOne(next)) break
+          if (buildOne(next)) {
+            hydrated = true
+            break
+          }
         }
-        if (queue.length > 0) scheduleQueue()
-        else startPaintLoop()
+        if (queue.length > 0) {
+          const ric = (view as Window & { requestIdleCallback?: unknown }).requestIdleCallback
+          // Yield one animation frame after hydrating a card so Chromium paints it
+          // before requestIdleCallback clones the next card (Row 1394).
+          if (hydrated && typeof ric === "function") {
+            buildFrame = view.requestAnimationFrame(() => {
+              buildFrame = 0
+              scheduleQueue()
+            })
+          } else {
+            scheduleQueue()
+          }
+        } else startPaintLoop()
       }
       const enqueue = (surface: HTMLElement) => {
         if (cancelled || built.has(surface) || queue.includes(surface)) return
