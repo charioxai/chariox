@@ -610,6 +610,7 @@ impl ProviderCatalogProjectionStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn update(&self, catalog: OpenCodeProviderCatalog) {
         self.update_scoped("", catalog);
     }
@@ -640,6 +641,7 @@ impl ProviderCatalogProjectionStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn update_scoped(&self, cache_key: &str, catalog: OpenCodeProviderCatalog) {
         let changed = {
             let mut catalogs = self

@@ -480,6 +480,7 @@ impl DaemonApp {
         cleanup_remote_agent_binding_refresh(refresh).await;
     }
 
+    #[cfg(test)]
     pub(crate) fn remote_extension_manifest_for_agent(
         &self,
         agent: &AgentInstance,
@@ -606,6 +607,7 @@ impl DaemonApp {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn required_remote_mcps_for_native_provider_launch(
         &self,
         agent: &AgentInstance,

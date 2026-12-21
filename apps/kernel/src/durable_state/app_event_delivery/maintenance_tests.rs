@@ -167,13 +167,16 @@ fn a_delivery_to_a_deleted_target_breaks_the_automation_and_tells_the_owner() {
         receipt,
         classification: AppEventClassification::TargetGone,
     };
-    let AppEventMaintenanceOutcome::Classified(failed) = store
+    let AppEventMaintenanceOutcome::Classified = store
         .maintain_app_events(classify(receipt.clone()), budget())
         .unwrap()
     else {
         panic!("expected a classified receipt");
     };
-    assert_eq!(failed.state, ReceiptState::Failed);
+    assert_eq!(
+        status(&store, &fixture, &receipt.receipt_id).state,
+        ReceiptState::Failed
+    );
     let AppAutomationOutcome::Listed(automations) = store
         .mutate_app_automation(
             "local",
@@ -200,12 +203,12 @@ fn a_delivery_to_a_deleted_target_breaks_the_automation_and_tells_the_owner() {
 fn an_undeliverable_event_tells_the_owner() {
     let fixture = Fixture::new();
     let (store, _sessions, _session, receipt) = setup(&fixture);
-    let AppEventMaintenanceOutcome::Classified(failed) = store
+    let AppEventMaintenanceOutcome::Classified = store
         .maintain_app_events(
             AppEventMaintenanceOperation::Classify {
                 owner: "local".into(),
                 catalog: fixture.catalog.clone(),
-                receipt,
+                receipt: receipt.clone(),
                 classification: AppEventClassification::Failed,
             },
             budget(),
@@ -214,7 +217,10 @@ fn an_undeliverable_event_tells_the_owner() {
     else {
         panic!("expected a classified receipt");
     };
-    assert_eq!(failed.state, ReceiptState::Failed);
+    assert_eq!(
+        status(&store, &fixture, &receipt.receipt_id).state,
+        ReceiptState::Failed
+    );
     let logs = store
         .app_logs("local", fixture.catalog.installation_id(), 0, 10)
         .unwrap();

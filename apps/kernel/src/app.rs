@@ -135,9 +135,11 @@ use crate::durable_state::DurableKernelStateStore;
 use crate::error::DaemonError;
 use crate::execution_lease::{ExecutionLease, LeasedWorkflowTurnBinding};
 use crate::history::{OperationalHistoryStore, SessionHistoryStore};
+#[cfg(test)]
+use crate::provider::OpenCodeProviderCatalog;
 use crate::provider::{
-    OpenCodeProviderCatalog, ProviderProcessInfo, ProviderProcessService,
-    ProviderProcessServiceStore, ProviderRunOperationLanes, RuntimeProviderRun,
+    ProviderProcessInfo, ProviderProcessService, ProviderProcessServiceStore,
+    ProviderRunOperationLanes, RuntimeProviderRun,
 };
 use crate::pty::{PtyManager, PtyOutputSignal};
 use crate::runtime::projection::{
@@ -862,6 +864,7 @@ impl DaemonApp {
         self.remote_relay_inventory_projection.clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn update_provider_catalog_projection(&self, catalog: OpenCodeProviderCatalog) {
         self.provider_catalog_projection.update(catalog);
     }

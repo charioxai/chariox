@@ -66,11 +66,7 @@ pub(crate) enum AppEventMaintenanceOutcome {
         maintenance: Maintenance,
         queued_sessions: Vec<String>,
     },
-    #[allow(
-        dead_code,
-        reason = "Keep the existing typed writer operation or receipt payload for API and regression compatibility"
-    )]
-    Classified(Receipt),
+    Classified,
 }
 pub(super) struct AppEventMaintenanceRequest {
     operation: AppEventMaintenanceOperation,
@@ -214,7 +210,7 @@ fn apply(
             receipt,
             classification,
         } => {
-            let value = match classification {
+            let _ = match classification {
                 AppEventClassification::Retryable => {
                     let automation = VerifiedAutomation::load_in(
                         &tx,
@@ -322,7 +318,7 @@ fn apply(
                     now,
                 )?,
             };
-            AppEventMaintenanceOutcome::Classified(value)
+            AppEventMaintenanceOutcome::Classified
         }
     };
     budget.check()?;
