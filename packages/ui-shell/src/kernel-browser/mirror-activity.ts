@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { unlockRemoteBrowserAudio } from "./remote-browser-audio.js"
+
 /**
  * Rows 497/489: the mirrored page is its own document inside an iframe, so a pointer or key in it never reaches the
  * surfaces around it. This watches that document (again after each load of the frame) and reports the person's own
@@ -8,7 +10,11 @@ const TYPES = ["pointerdown", "keydown", "wheel"] as const
 
 export function watchMirrorActivity(frame: HTMLIFrameElement, note: () => void): () => void {
   let win: Window | null = null
-  const seen = (event: Event) => { if (event.isTrusted) note() }
+  const seen = (event: Event) => {
+    if (!event.isTrusted) return
+    if (event.type === "pointerdown" || event.type === "keydown") unlockRemoteBrowserAudio()
+    note()
+  }
   const unbind = () => { for (const type of TYPES) win?.removeEventListener(type, seen, true); win = null }
   const bind = () => {
     unbind()
