@@ -22,15 +22,26 @@ type HistoryShortcutEvent = {
   ctrlKey: boolean
   metaKey: boolean
   shiftKey: boolean
+  isComposing?: boolean
+  keyCode?: number
   target?: EventTarget | null
   composedPath?: () => EventTarget[]
+}
+
+function parentOrHost(node: { parentElement?: Element | null; parentNode?: Node | null; getRootNode?: () => Node }): Element | null {
+  if (node.parentElement) return node.parentElement
+  const parent = node.parentNode as { nodeType?: number; host?: Element | null } | null | undefined
+  if (parent?.nodeType === 1) return parent as unknown as Element
+  if (parent?.host) return parent.host
+  const root = node.getRootNode?.() as { host?: Element | null } | undefined
+  return root?.host ?? null
 }
 
 function isEditableTarget(event: HistoryShortcutEvent): boolean {
   const raw = event.composedPath?.()[0] ?? event.target ?? null
   if (!raw || typeof raw !== "object") return false
-  const node = raw as { nodeType?: number; parentElement?: Element | null }
-  let cur: Element | null = node.nodeType === 1 ? (raw as Element) : node.parentElement ?? null
+  const node = raw as { nodeType?: number; parentElement?: Element | null; parentNode?: Node | null; getRootNode?: () => Node }
+  let cur: Element | null = node.nodeType === 1 ? (raw as Element) : parentOrHost(node)
   if (!cur) return false
   const tag = cur.localName?.toLowerCase() ?? cur.tagName?.toLowerCase() ?? ""
   if (tag === "textarea") return true
@@ -38,8 +49,7 @@ function isEditableTarget(event: HistoryShortcutEvent): boolean {
     const type = (cur.getAttribute?.("type") ?? (cur as HTMLInputElement).type ?? "text").trim().toLowerCase()
     return !NON_TEXT_INPUT_TYPES.has(type)
   }
-  const ice = (cur as HTMLElement).isContentEditable
-  if (typeof ice === "boolean") return ice
+  if ((cur as HTMLElement).isContentEditable === true) return true
   if ((cur.ownerDocument as { designMode?: string } | null)?.designMode?.toLowerCase() === "on") return true
   while (cur) {
     const attr = cur.getAttribute?.("contenteditable")
@@ -48,12 +58,13 @@ function isEditableTarget(event: HistoryShortcutEvent): boolean {
       if (value === "false") return false
       if (value === "" || value === "true" || value === "plaintext-only") return true
     }
-    cur = cur.parentElement
+    cur = parentOrHost(cur)
   }
   return false
 }
 
 export function historyShortcut(event: HistoryShortcutEvent): "back" | "forward" | null {
+  if (event.isComposing || event.key === "Process" || event.keyCode === 229) return null
   if (!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
     if (event.key === "BrowserBack") return "back"
     if (event.key === "BrowserForward") return "forward"
