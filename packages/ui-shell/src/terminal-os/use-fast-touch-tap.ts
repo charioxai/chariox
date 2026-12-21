@@ -5,6 +5,23 @@ const TAP_SLOP_PX = 10
 const SCROLL_SLOP_PX = 4
 const LONG_PRESS_GUARD_MS = 400
 
+/** Pre-warm a minimized built-in phone feature window on touchstart so touchend reveals a GPU-warm layer (Row 1394). */
+export function prewarmHiddenPhoneFeature(desktop: HTMLElement | null, feature: string | undefined): (() => void) | undefined {
+  if (!desktop || !feature) return
+  const frames = desktop.querySelectorAll<HTMLElement>(":scope > .window-layer > .window-frame[hidden]")
+  let match: HTMLElement | null = null
+  for (let i = 0; i < frames.length; i++) {
+    const candidate = frames[i]!
+    if (candidate.dataset.windowFeature === feature && !candidate.hasAttribute("data-has-app-view")) {
+      match = candidate
+      break
+    }
+  }
+  if (!match) return
+  match.dataset.phonePrewarm = "true"
+  return () => { delete match.dataset.phonePrewarm }
+}
+
 function findTouch(list: TouchList, id: number): Touch | undefined {
   for (let i = 0; i < list.length; i++) {
     const touch = list[i]
@@ -131,6 +148,13 @@ export function useFastTouchTap(
         return
       }
       event.preventDefault()
+      // Suppressing compatibility click also skips the browser's tap blur of an unrelated control
+      // (e.g., a prompt-bar button intercepting Escape after tapping the phone Dock Start button).
+      const doc = origin.target.ownerDocument
+      const activeEl = doc.activeElement as HTMLElement | null
+      if (activeEl && activeEl !== doc.body && !origin.target.contains(activeEl)) {
+        activeEl.blur?.()
+      }
       try {
         origin.target.click()
       } finally {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Start / Agents status button: the person's agent totals with the product's own state marks
 // (working ring and waiting, blocked and done dots). Reused by both the Dock and the phone overview.
+import { memo } from "react"
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
 
 import { Icon } from "./icon.js"
@@ -18,7 +19,7 @@ export function AgentTotalsMarks({ totals, className }: { readonly totals: Perso
   )
 }
 
-export function StartButton({ totals, open, onClick, variant = "dock" }: {
+export const StartButton = memo(function StartButton({ totals, open, onClick, variant = "dock" }: {
   readonly totals: PersonAgentTotals
   readonly open: boolean
   readonly onClick: () => void
@@ -45,4 +46,4 @@ export function StartButton({ totals, open, onClick, variant = "dock" }: {
       </span>}
     </button>
   )
-}
+})

@@ -4,7 +4,7 @@ import { useAppVisibility } from "./data/use-messages-unread.js"
 // that are not kept after a divider, and Settings and Start at its foot. A tile opens its app; its menu (right click) keeps or
 // removes it; tiles are dragged onto the dock, along it and off it. Hidden from the top bar, the dock slides in over the content
 // while the pointer rests at the left screen edge.
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react"
 import { createPortal } from "react-dom"
 
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
@@ -19,6 +19,7 @@ import { StartButton } from "./start-button.js"
 import { useMenuKeys } from "./use-choice-menu.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
 import { useTileLongPress } from "./use-tile-long-press.js"
+import { prewarmHiddenPhoneFeature, useFastTouchTap } from "./use-fast-touch-tap.js"
 
 /** A tile's menu, opened at the pointer from the dock, Desktop, or Apps launcher. */
 export type DockMenu =
@@ -53,7 +54,7 @@ export const tileLabel = (app: DockApp, count: number, playingAudio = false, sho
   return playingAudio ? `${base}, playing audio` : base
 }
 
-export function Dock({ list, element, kept, open, badges, audioApps, totals, panelOpen, drag, hidden, revealed, installedApps = [], onOpen, onOpenInstalled, onSettings, onStart, onMenu, beginDrag, onEnter, onLeave }: {
+export const Dock = memo(function Dock({ list, element, kept, open, badges, audioApps, totals, panelOpen, drag, hidden, revealed, installedApps = [], onOpen, onOpenInstalled, onSettings, onStart, onMenu, beginDrag, onEnter, onLeave }: {
   /** The kept tiles' list, where a dragged tile lands. */
   readonly list: RefObject<HTMLUListElement | null>
   readonly element: RefObject<HTMLElement | null>
@@ -96,6 +97,17 @@ export function Dock({ list, element, kept, open, badges, audioApps, totals, pan
   const transient = [...open].filter(id => !kept.includes(id) && id !== settingsApp.id && id !== drag?.app.id).flatMap(id => resolve(id) ?? []).filter(isVisible)
   const gapAt = drag?.overDock ? drag.index : -1
   const compact = useCompact()
+  const prewarmDockWindow = useCallback((target: HTMLElement) => {
+    if (target.hasAttribute("data-dock-app")) return
+    const feature = target.dataset.dockItem
+    if (!feature) return
+    const shell = target.closest<HTMLElement>(".shell")
+    const desktop = shell?.querySelector<HTMLElement>(":scope > .desktop[data-desk-active='true']")
+      ?? shell?.querySelector<HTMLElement>(":scope > .desktop:not([data-desk-active='false'])")
+      ?? null
+    return prewarmHiddenPhoneFeature(desktop, feature)
+  }, [])
+  useFastTouchTap(element, compact, ".dock-tile", ".dock-list", prewarmDockWindow)
   const updates = badges[settingsApp.id] ?? 0
   const settings = <li className="dock-row">
           <button type="button" className="dock-tile" data-dock-item="settings" data-open={open.has(settingsApp.id) ? "true" : undefined} aria-label={tileLabel(settingsApp, updates)} data-tooltip={settingsApp.label} data-tooltip-placement="right" onClick={onSettings}>
@@ -122,7 +134,7 @@ export function Dock({ list, element, kept, open, badges, audioApps, totals, pan
       </ul>
     </aside>
   )
-}
+})
 
 function InstalledDockTile({ dockId, app, open, gapBefore, onOpen, onMenu, transient = false }: {
   readonly dockId: string

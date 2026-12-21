@@ -3130,3 +3130,116 @@ test("1394 Wave 46: NotificationCenterWindow paces 5-card batches and SettingsWi
   assert.equal(renders, 1, "SettingsWindowSlot must bail out when props are unchanged across parent renders")
   assert.equal(seenPrograms.length, 1)
 })
+
+test("1394 Wave 47: phone Dock uses fast touch tap with active-desk feature prewarm and memoizes Dock + StartButton", async t => {
+  const { Dock } = await import("./dock.js")
+  const { StartButton } = await import("./start-button.js")
+  assert.equal((Dock as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.equal((StartButton as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell">
+    <main class="desktop" data-desk-active="false"><div class="window-layer"><section class="window-frame" data-window-feature="settings" hidden></section></div></main>
+    <main class="desktop" data-desk-active="true"><div class="window-layer"><section class="window-frame" data-window-feature="settings" hidden></section></div></main>
+    <div data-dock-mount></div>
+  </div>`
+  document.body.appendChild(host)
+  const mountNode = host.querySelector<HTMLElement>("[data-dock-mount]")!
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  let settingsOpens = 0
+  let startOpens = 0
+  function Harness() {
+    const listRef = useRef<HTMLUListElement>(null)
+    const dockRef = useRef<HTMLElement>(null)
+    return (
+      <Dock
+        list={listRef}
+        element={dockRef}
+        kept={["rooms", "phone", "settings"]}
+        open={new Set()}
+        badges={{}}
+        totals={{ working: 0, waiting: 0, blocked: 0, done: 0, idle: 0 }}
+        panelOpen={false}
+        drag={null}
+        hidden={false}
+        revealed={false}
+        onOpen={() => {}}
+        onSettings={() => { settingsOpens += 1 }}
+        onStart={() => { startOpens += 1 }}
+        onMenu={() => {}}
+        beginDrag={() => {}}
+        onEnter={() => {}}
+        onLeave={() => {}}
+      />
+    )
+  }
+
+  await act(async () => root.render(<Harness />))
+  const inactiveFrame = host.querySelector<HTMLElement>('.desktop[data-desk-active="false"] .window-frame')!
+  const activeFrame = host.querySelector<HTMLElement>('.desktop[data-desk-active="true"] .window-frame')!
+  const settingsBtn = host.querySelector<HTMLButtonElement>('[data-dock-item="settings"]')!
+  const startBtn = host.querySelector<HTMLButtonElement>("[data-dock-start]")!
+
+  const fireTouch = (target: HTMLElement, type: string, x: number, y: number, idNum = 19) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const list = [{ clientX: x, clientY: y, identifier: idNum }]
+    Object.assign(ev, { touches: type === "touchend" ? [] : list, changedTouches: list })
+    target.dispatchEvent(ev)
+    return ev.defaultPrevented
+  }
+
+  // Dragging cancels fast tap and clears prewarm.
+  await act(async () => { fireTouch(settingsBtn, "touchstart", 200, 860, 21) })
+  assert.equal(activeFrame.dataset.phonePrewarm, "true", "touchstart on phone dock tile pre-warms active desk hidden feature")
+  assert.equal(inactiveFrame.dataset.phonePrewarm, undefined, "inactive desk hidden feature must not be pre-warmed")
+  await act(async () => {
+    fireTouch(settingsBtn, "touchmove", 225, 860, 21)
+    fireTouch(settingsBtn, "touchend", 225, 860, 21)
+  })
+  assert.equal(settingsOpens, 0, "drag >= 10px must cancel dock fast touch tap")
+  assert.equal(activeFrame.dataset.phonePrewarm, undefined, "drag cancel clears dock prewarm")
+
+  // Clean tap on Settings dock tile fires synchronously on touchend and clears prewarm.
+  let settingsPrevented = false
+  await act(async () => { fireTouch(settingsBtn, "touchstart", 200, 860, 22) })
+  assert.equal(activeFrame.dataset.phonePrewarm, "true")
+  await act(async () => { settingsPrevented = fireTouch(settingsBtn, "touchend", 201, 861, 22) })
+  assert.equal(settingsPrevented, true, "clean dock tap suppresses delayed compatibility click")
+  assert.equal(settingsOpens, 1, "clean dock tap opens Settings on touchend")
+  assert.equal(activeFrame.dataset.phonePrewarm, undefined, "touchend clears prewarm after click")
+
+  // Clean tap on StartButton blurs any unrelated focused prompt control and fires synchronously on touchend.
+  const promptBtn = document.createElement("button")
+  promptBtn.type = "button"
+  promptBtn.className = "prompt-plus"
+  host.appendChild(promptBtn)
+  promptBtn.focus()
+  assert.equal(document.activeElement, promptBtn)
+  let startPrevented = false
+  await act(async () => {
+    fireTouch(startBtn, "touchstart", 360, 860, 23)
+    startPrevented = fireTouch(startBtn, "touchend", 360, 860, 23)
+  })
+  assert.equal(startPrevented, true, "clean StartButton tap suppresses delayed compatibility click")
+  assert.equal(startOpens, 1, "clean StartButton tap opens Agents panel on touchend")
+  assert.notEqual(document.activeElement, promptBtn, "fast touch tap on Dock blurs unrelated focused control")
+})
