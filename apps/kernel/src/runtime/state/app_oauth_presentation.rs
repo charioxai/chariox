@@ -301,27 +301,40 @@ impl KernelRuntimeState {
             {
                 Some(snapshot) => snapshot,
                 None => {
-                    // Row 1379: the person closed the sign-in page: the App hears `cancelled` and
-                    // gets the screen back. A code already being exchanged still finishes.
                     tab_closed = true;
-                    self.app_control()
-                        .oauth_flows()
-                        .abandon_flow(&spec.owner, &spec.flow_id);
-                    wait_for_oauth_flow_end(&mut flow_rx).await
+                    self.end_oauth_flow_of_closed_tab(&spec, &mut flow_rx).await
                 }
             };
             let should_return = should_return_to_calling_app(&final_snapshot);
             (final_snapshot.state, should_return)
         } else {
-            let state = match self
-                .await_oauth_consent_region(&spec, &card_id, &tab_id, &mut flow_rx)
-                .await
-            {
-                Ok(region) => {
-                    self.present_oauth_consent_card(&spec, &card_id, &tab_id, region, &mut flow_rx)
+            // Row 1379: with no screen to bring Browser forward, the consent card shows the page;
+            // closing its tab in Browser ends the card and the flow the same way.
+            let mut watch_rx = flow_rx.clone();
+            let card = async {
+                match self
+                    .await_oauth_consent_region(&spec, &card_id, &tab_id, &mut flow_rx)
+                    .await
+                {
+                    Ok(region) => {
+                        self.present_oauth_consent_card(
+                            &spec,
+                            &card_id,
+                            &tab_id,
+                            region,
+                            &mut flow_rx,
+                        )
                         .await
+                    }
+                    Err(state) => state,
                 }
-                Err(state) => state,
+            };
+            let state = tokio::select! {
+                state = card => state,
+                None = self.wait_while_oauth_tab_open(&spec, &tab_id, &mut watch_rx) => {
+                    tab_closed = true;
+                    self.end_oauth_flow_of_closed_tab(&spec, &mut watch_rx).await.state
+                }
             };
             (state, false)
         };
@@ -387,6 +400,19 @@ impl KernelRuntimeState {
                 false
             }
         }
+    }
+
+    /// Row 1379: the person closed the sign-in page: the App hears `cancelled` (and, with Browser
+    /// in front, gets the screen back). A code already being exchanged still finishes.
+    async fn end_oauth_flow_of_closed_tab(
+        &self,
+        spec: &AppOAuthPresentationSpec,
+        flow_rx: &mut FlowReceiver,
+    ) -> OAuthFlowSnapshot {
+        self.app_control()
+            .oauth_flows()
+            .abandon_flow(&spec.owner, &spec.flow_id);
+        wait_for_oauth_flow_end(flow_rx).await
     }
 
     /// Row 1379: the sign-in page's tab, read from the Browser without starting it, parked on
