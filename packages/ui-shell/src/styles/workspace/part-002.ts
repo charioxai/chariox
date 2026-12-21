@@ -4,7 +4,7 @@ export const workspaceStylesPart002 = `display: block;overflow: hidden;text-over
 .workspace-file-viewer-header strong {font-size: var(--ui-text);}
 .workspace-file-viewer-header span {color: var(--muted);font-size: var(--ui-text-small);}
 .workspace-file-viewer-icon {display: grid;width: calc(var(--px)*24);height: calc(var(--px)*24);place-items: center;border: var(--px) solid color-mix(in srgb, var(--line) 64%, transparent);border-radius: calc(var(--px)*3);color: var(--accent);font-size: var(--ui-text-small);}
-.workspace-file-viewer-header button {display: grid;width: calc(var(--px)*28);height: calc(var(--px)*28);place-items: center;border: var(--px) solid color-mix(in srgb, var(--line) 70%, transparent);border-radius: calc(var(--px)*3);padding: 0;color: var(--text);background: color-mix(in srgb, var(--surface-selected) 72%, transparent);font: inherit;cursor: pointer;}
+.workspace-file-viewer-header button {display: grid;width: calc(var(--px)*28);height: calc(var(--px)*28);place-items: center;border: var(--px) solid color-mix(in srgb, var(--line) 70%, transparent);border-radius: calc(var(--px)*3);padding: 0;color: var(--text);background: color-mix(in srgb, var(--surface-selected) 72%, transparent);font: inherit;cursor: var(--cursor-pointer);}
 .workspace-file-viewer-header button:hover {color: var(--accent);}
 .workspace-file-viewer-meta,
 .workspace-file-viewer-notice {display: flex;min-width: 0;gap: var(--ap-kind);align-items: center;justify-content: space-between;padding: var(--density-pad-inline) var(--ap-kind);border-bottom: var(--px) solid color-mix(in srgb, var(--line) 52%, transparent);color: var(--muted);font-size: var(--ui-text-small);}
