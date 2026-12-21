@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { feedsGutter, feedsGutterSheets, nativeScrollbarStyle, RelationalGutter, syncNativeScrollbarGutter } from './browser-mirror2-scrollbar.js'
 import { forwardsDrag, pageDragPoint, pointerFocusTarget, type MirrorPageDrag } from './browser-mirror2-drag.js'
-import { mirror2AbsentFont, Mirror2FontStyle, mirror2RenderedFontReady, mirror2DocumentFontsReady, mirror2FontsHold, mirror2FontsWithin, mirror2HandoverOverdue } from './browser-mirror2-fonts.js'
+import { mirror2AbsentFont, Mirror2FontStyle, patchMirror2FontSheet, mirror2RenderedFontReady, mirror2DocumentFontsReady, mirror2FontsHold, mirror2FontsWithin, mirror2HandoverOverdue } from './browser-mirror2-fonts.js'
 import { Mirror2SheetCache } from './browser-mirror2-sheets.js'
 import { Mirror2FontCache } from './browser-mirror2-font-cache.js'
 import { Mirror2Retention } from './browser-mirror2-retention.js'
@@ -124,7 +124,8 @@ const isInputRangeChord = (e: KeyboardEvent): boolean => {
   }
   return key === 'PageUp' || key === 'PageDown'
 }
-type Styled = { kind: 'css' | 'attr'; raw: string; node: Element; keys: string[]; fontStyle?: Mirror2FontStyle } | { kind: 'adopted'; raw: string[]; node: Document | ShadowRoot; keys: string[] }
+type AdoptedSheetSlot = { raw: string; rendered: string; sheet: CSSStyleSheet }
+type Styled = { kind: 'css' | 'attr'; raw: string; node: Element; keys: string[]; fontStyle?: Mirror2FontStyle } | { kind: 'adopted'; raw: string[]; node: Document | ShadowRoot; keys: string[]; adopted?: AdoptedSheetSlot[] }
 // The kernel's still for a canvas proven clear (kernel-browser-mirror2.mjs CLEAR_STILL: a 1x1 transparent PNG).
 const CLEAR_STILL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII='
 const PENDING_IMAGE = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%220%22 height=%220%22/%3E'
@@ -2528,9 +2529,34 @@ export class BrowserMirror2Renderer {
     if (entry.kind === 'css') { if (entry.fontStyle) entry.fontStyle.paint(text => this.substitute(text)); else entry.node.textContent = this.substitute(entry.raw) }
     else if (entry.kind === 'attr') { entry.node.setAttribute('style', this.substitute(entry.raw)); if (entry.node === entry.node.ownerDocument?.documentElement) (entry.node as HTMLElement).style.setProperty('overflow-anchor', 'none', 'important'); const record = this.records.get(this.ids.get(entry.node) ?? ''); if (record) this.opaqueLayout(record, entry.node); keepRegionSurfaceLayout(entry.node as HTMLElement) }
     else {
-      const { node: root, raw } = entry as Extract<Styled, { kind: 'adopted' }>
+      const adoptedEntry = entry as Extract<Styled, { kind: 'adopted' }>
+      const { node: root, raw } = adoptedEntry
       const view = (root.nodeType === 9 ? root as Document : (root as ShadowRoot).ownerDocument).defaultView as (Window & typeof globalThis) | null
-      if (view) this.adopt(root, raw.map(text => { const sheet = new view.CSSStyleSheet(); sheet.replaceSync(this.substitute(text)); return sheet }))
+      if (!view?.CSSStyleSheet) return
+      const previous = (adoptedEntry.adopted ?? []).filter(slot => slot.sheet instanceof view.CSSStyleSheet)
+      const claimed = new Set<number>()
+      const matched: Array<AdoptedSheetSlot | null> = raw.map(() => null)
+      for (let i = 0; i < raw.length; i++) {
+        const hit = previous.findIndex((slot, index) => !claimed.has(index) && slot.raw === raw[i])
+        if (hit >= 0) { claimed.add(hit); matched[i] = previous[hit]! }
+      }
+      for (let i = 0; i < raw.length; i++) {
+        if (!matched[i] && i < previous.length && !claimed.has(i)) { claimed.add(i); matched[i] = previous[i]! }
+      }
+      const next: AdoptedSheetSlot[] = raw.map((source, i) => {
+        const text = this.substitute(source), slot = matched[i]
+        if (slot) {
+          if (text !== slot.rendered) {
+            const patched = /@font-face\b/i.test(source) && patchMirror2FontSheet(slot.sheet, text, view)
+            if (!patched) slot.sheet.replaceSync(text)
+          }
+          return { raw: source, rendered: text, sheet: slot.sheet }
+        }
+        const sheet = new view.CSSStyleSheet(); sheet.replaceSync(text)
+        return { raw: source, rendered: text, sheet }
+      })
+      adoptedEntry.adopted = next
+      this.adopt(root, next.map(slot => slot.sheet))
     }
   }
   // Author sheets of a document, led by its font shadow: for each stack name the native machine lacks, a valid empty face that covers no
@@ -2551,7 +2577,9 @@ export class BrowserMirror2Renderer {
   }
   private adopt(root: Document | ShadowRoot, sheets: CSSStyleSheet[]): void {
     const leading = root.nodeType === 9 ? this.shadows.get(root as Document) : this.shadowScrollbarSheet((root as ShadowRoot).ownerDocument)
-    root.adoptedStyleSheets = leading ? [leading, ...sheets] : sheets
+    const next = leading ? [leading, ...sheets] : sheets
+    const current = root.adoptedStyleSheets
+    if (current.length !== next.length || next.some((sheet, i) => current[i] !== sheet)) root.adoptedStyleSheets = next
   }
   private shadowFonts(doc: Document, names: readonly string[]): void {
     const held = this.shadows.get(doc), view = doc.defaultView as (Window & typeof globalThis) | null
@@ -2564,11 +2592,13 @@ export class BrowserMirror2Renderer {
     this.adopt(doc, doc.adoptedStyleSheets.filter(sheet => sheet !== held))
   }
   private setStyled(id: string, entry: Styled | null): void {
-    const previous = this.styled.get(id)
-    if (!entry) { if (previous?.kind === 'css') previous.fontStyle?.remove(); this.styled.delete(id); return }
+    const key = entry?.kind === 'adopted' ? `${id}#adopted` : entry?.kind === 'attr' ? `${id}#style` : id
+    const previous = this.styled.get(key)
+    if (!entry) { if (previous?.kind === 'css') previous.fontStyle?.remove(); this.styled.delete(key); return }
     if (entry.kind === 'css') { entry.fontStyle = (previous?.kind === 'css' && previous.node === entry.node ? previous.fontStyle : undefined) ?? new Mirror2FontStyle(entry.node); entry.fontStyle.set(entry.raw) }
+    if (entry.kind === 'adopted' && previous?.kind === 'adopted' && previous.node === entry.node) entry.adopted = previous.adopted
     entry.keys = entry.kind === 'adopted' ? entry.raw.flatMap(text => this.keysOf(text)) : this.keysOf(entry.raw)
-    this.styled.set(entry.kind === 'adopted' ? `${id}#adopted` : entry.kind === 'attr' ? `${id}#style` : id, entry)
+    this.styled.set(key, entry)
     this.restyle(entry)
   }
   // ---- DOM construction

@@ -22,6 +22,20 @@ export function mirror2AbsentFont(): Blob {
 // shorthand declaration, and identical lossy cssText hides URL updates inside it.
 const LOSSY_CSSOM = /(?:^|[;{])\s*(?!--)[a-z-][a-z0-9-]*:\s*;/i
 type MutableRule = CSSRule & { style?: CSSStyleDeclaration; selectorText?: string }
+export function patchMirror2FontSheet(sheet: CSSStyleSheet, text: string, view: Window & typeof globalThis): boolean {
+  try {
+    const parsed = new view.CSSStyleSheet(); parsed.replaceSync(text)
+    const next = [...parsed.cssRules]
+    if (next.length !== sheet.cssRules.length || next.some(rule => LOSSY_CSSOM.test(rule.cssText))) return false
+    for (let i = 0; i < next.length; i++) {
+      const before = sheet.cssRules[i] as MutableRule, after = next[i] as MutableRule
+      if (before.cssText === after.cssText) continue
+      if (before.type === after.type && before.style && after.style && before.selectorText === after.selectorText) before.style.cssText = after.style.cssText
+      else { sheet.deleteRule(i); sheet.insertRule(after.cssText, i) }
+    }
+    return true
+  } catch { return false }
+}
 export class Mirror2FontStyle {
   private raw = ''
   private rendered = ''
@@ -34,22 +48,7 @@ export class Mirror2FontStyle {
     const text = resolve(this.raw), sheet = this.current()
     if (!this.dirty && text === this.rendered && sheet === this.sheet) return
     const view = this.node.ownerDocument.defaultView as (Window & typeof globalThis) | null
-    let edited = false
-    if (!this.dirty && sheet && sheet === this.sheet && /@font-face\b/i.test(this.raw) && view?.CSSStyleSheet) {
-      try {
-        const parsed = new view.CSSStyleSheet(); parsed.replaceSync(text)
-        const next = [...parsed.cssRules]
-        if (next.length === sheet.cssRules.length && !next.some(rule => LOSSY_CSSOM.test(rule.cssText))) {
-          for (let i = 0; i < next.length; i++) {
-            const before = sheet.cssRules[i] as MutableRule, after = next[i] as MutableRule
-            if (before.cssText === after.cssText) continue
-            if (before.type === after.type && before.style && after.style && before.selectorText === after.selectorText) before.style.cssText = after.style.cssText
-            else { sheet.deleteRule(i); sheet.insertRule(after.cssText, i) }
-          }
-          edited = true
-        }
-      } catch { /* use the original complete-sheet path if CSSOM editing is unavailable */ }
-    }
+    const edited = !this.dirty && Boolean(sheet && sheet === this.sheet && /@font-face\b/i.test(this.raw) && view?.CSSStyleSheet && patchMirror2FontSheet(sheet, text, view))
     if (!edited) this.node.textContent = text
     this.rendered = text; this.sheet = this.current(); this.dirty = false
   }
