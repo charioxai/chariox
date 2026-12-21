@@ -199,7 +199,6 @@ export async function pruneOrphanedCodeSignClones({
       expired = true;
       resolve({ removed, kept: Math.max(kept, totalCandidates - removed), timedOut: true });
     }, remainingMs());
-    timer.unref?.();
   });
 
   const work = (async () => {
