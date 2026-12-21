@@ -25,6 +25,9 @@ test('MP-11 visible page refuses missing, overflowing or auxiliary window geomet
  for(const change of [w=>w.role='auxiliary',w=>w.page_rect.top=0,w=>w.page_rect.height=800,w=>w.page_rect.left=-1,w=>w.page_rect.width=1281,w=>w.xid=1,w=>w.isCurrent=()=>false]){
   const w=binding();change(w);assert.throws(()=>visiblePageGeometry(w));
  }
+ for(const change of [w=>w.bounds=null,w=>w.scale=3,w=>w.scale=NaN,w=>w.page_rect.width=NaN,w=>w.page_rect.height=1,w=>w.bounds.width=NaN]){
+  const w=binding();change(w);assert.throws(()=>visiblePageGeometry(w),/MP-11: visible page origin unavailable/);
+ }
 });
 
 test('MP-08/MP-10/MP-11 visible-page lease uses the shared region pump and retires before delivery',async()=>{
