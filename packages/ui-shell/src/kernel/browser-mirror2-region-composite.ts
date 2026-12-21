@@ -51,10 +51,15 @@ const OVERFLOW_CLIPS = (value: string | undefined): boolean =>
 
 const createsFixedContainingBlock = (style: CSSStyleDeclaration): boolean =>
   (style.transform !== undefined && style.transform !== 'none')
+  || (style.translate !== undefined && style.translate !== '' && style.translate !== 'none')
+  || (style.rotate !== undefined && style.rotate !== '' && style.rotate !== 'none')
+  || (style.scale !== undefined && style.scale !== '' && style.scale !== 'none')
   || (style.filter !== undefined && style.filter !== 'none')
   || (style.perspective !== undefined && style.perspective !== 'none')
   || (style.backdropFilter !== undefined && style.backdropFilter !== '' && style.backdropFilter !== 'none')
   || /\b(?:paint|layout|strict|content)\b/.test(style.contain ?? '')
+  || style.contentVisibility === 'auto' || style.contentVisibility === 'hidden'
+  || /\b(?:transform|translate|rotate|scale|filter|backdrop-filter|perspective)\b/.test(style.willChange ?? '')
 
 /**
  * Visible clip rectangle (in root mirror viewport coordinates) imposed on `element` by enclosing
