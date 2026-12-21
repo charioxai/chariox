@@ -427,7 +427,14 @@ test("Location Quick Settings tiles surface failure notices and save/retry issue
     if ("Device" in request) {
       writes.push((request.Device as { readonly command: unknown }).command)
       if (failure) throw failure
-      return { ok: true, result: { op: "location", location: { ...locationState, issue: null } } } as T
+      return {
+        Device: {
+          result: {
+            op: "location",
+            location: { ...locationState, enabled: true, allow_agents: false, issue: null },
+          },
+        },
+      } as T
     }
     return send<T>(request)
   }
@@ -466,9 +473,10 @@ test("Location Quick Settings tiles surface failure notices and save/retry issue
   assert.match(toast()!.textContent!, /Couldn’t turn off agent location access.*Storage read-only/)
 
   failure = null
+  const toastBeforeRetry = toast()?.textContent ?? null
   await act(async () => retry()!.click())
   assert.deepEqual(writes.at(-1), { op: "location", action: "set_agents", allowed: false })
-  await publish({ op: "location", location: { ...locationState, enabled: true, allow_agents: false, issue: null } }, true)
+  assert.equal(toast()?.textContent ?? null, toastBeforeRetry, "successful retry must not emit a new failure notice")
   assert.equal(dialog().querySelector('[role="alert"]'), null)
   assert.equal(retry(), null)
 })
