@@ -31,7 +31,12 @@ export function installScriptFontRecorder(bindingName) {
   const sourceOf = value => {
     if (typeof value === 'string') return value.length <= MAX_SRC ? { src: value, base: document.baseURI } : null;
     const view = value instanceof ArrayBuffer ? new Uint8Array(value) : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null;
-    return view && view.byteLength <= MAX_BYTES ? { data: base64(view) } : null;
+    if (view) return view.byteLength <= MAX_BYTES ? { data: base64(view) } : null;
+    if (value != null) {
+      const text = toStringValue(value);
+      return text.length <= MAX_SRC ? { src: text, base: document.baseURI } : null;
+    }
+    return null;
   };
   const RecordedFontFace = new Proxy(NativeFontFace, {
     construct(target, args, newTarget) {

@@ -52,9 +52,17 @@ function srcItem(text, base) {
   else { try { css = `url(${cssString(new URL(value, base).href)})`; } catch { return null; } }
   let rest = text.slice(source[0].length);
   for (let hint; (hint = hintPart.exec(rest)); rest = rest.slice(hint[0].length)) {
-    const names = hint[2].split(',').map(name => name.trim().replace(/^(['"])([\w.-]*)\1$/, '$2'));
-    if (!names.every(name => /^[\w.-]+$/.test(name))) return null;
-    css += hint[1].toLowerCase() === 'format' ? ` format(${names.map(cssString).join(',')})` : ` tech(${names.join(',')})`;
+    const hintKind = hint[1].toLowerCase();
+    const names = [];
+    for (const raw of hint[2].split(',')) {
+      const trimmed = raw.trim();
+      const quoted = /^(['"])([\w. \t-]*)\1$/.exec(trimmed);
+      const name = quoted ? quoted[2].trim().replace(/[ \t]+/g, ' ') : trimmed;
+      const valid = hintKind === 'format' && quoted ? /^[\w.-]+(?: [\w.-]+)*$/ : /^[\w.-]+$/;
+      if (!valid.test(name)) return null;
+      names.push(name);
+    }
+    css += hintKind === 'format' ? ` format(${names.map(cssString).join(',')})` : ` tech(${names.join(',')})`;
   }
   return rest.trim() === '' ? css : null;
 }
@@ -65,6 +73,13 @@ const descriptors = [['style', 'font-style'], ['weight', 'font-weight'], ['stret
 /** @font-face and @property rules for script-made faces and CSS.registerProperty calls (browser-page-font-recorder.mjs). */
 export function scriptFontsCss(faces, properties = []) {
   const rules = [];
+  let totalLength = 0;
+  const appendRule = rule => {
+    const added = rule.length + (rules.length ? 1 : 0);
+    if (totalLength + added > MAX_CSS) return;
+    rules.push(rule);
+    totalLength += added;
+  };
   for (const face of faces.slice(0, MAX_FACES)) {
     if (!face || typeof face !== 'object') continue;
     const family = typeof face.family === 'string' ? face.family.trim().replace(/^(['"])(.*)\1$/, '$2') : '';
@@ -74,7 +89,7 @@ export function scriptFontsCss(faces, properties = []) {
     else if (!(src = srcCss(face.src, face.base))) continue;
     const parts = [`font-family:${cssString(family)}`, `src:${src}`];
     for (const [key, property] of descriptors) if (plain(face[key])) parts.push(`${property}:${face[key]}`);
-    rules.push(`@font-face{${parts.join(';')}}`);
+    appendRule(`@font-face{${parts.join(';')}}`);
   }
   for (const prop of (Array.isArray(properties) ? properties : []).slice(0, MAX_PROPERTIES)) {
     if (!prop || typeof prop !== 'object') continue;
@@ -86,10 +101,9 @@ export function scriptFontsCss(faces, properties = []) {
       if (typeof prop.initialValue !== 'string' || prop.initialValue.length > 4096 || unsafePropertyValue.test(prop.initialValue) || !balancedPropertyValue(prop.initialValue)) continue;
       if (prop.initialValue.trim() !== '') parts.push(`initial-value:${prop.initialValue}`);
     }
-    rules.push(`@property ${prop.name}{${parts.join(';')}}`);
+    appendRule(`@property ${prop.name}{${parts.join(';')}}`);
   }
-  const css = rules.join('\n');
-  return css.length <= MAX_CSS ? css : '';
+  return rules.join('\n');
 }
 
 // Owned by the kernel browser's CDP client, beside BrowserPagePermissions. Only the main frame's page world reports: a page
