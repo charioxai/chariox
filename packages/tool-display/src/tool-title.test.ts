@@ -137,3 +137,84 @@ test("shell search titles preserve pattern-file operands", () => {
     assert.equal(toolDisplayTitle({ id: "patterns", tool: "bash", status: "completed", input: { command } }), "Searched using patterns from patterns.txt in src")
   }
 })
+
+// Row 763: kernel browser tool calls render plain-English titles across all provider naming shapes.
+test("kernel browser tool calls use plain-English titles across provider naming shapes", () => {
+  const screenshotInput = { command: { generation: 2, op: "screenshot", tab_id: "host-tab-c5126a4d-73db-4eb2-82a7-48c242ba3c1f" } }
+  for (const tool of [
+    "mcp__chariox__chariox_kernel_browser",
+    "mcp__chariox__kernel_browser",
+    "chariox.kernel_browser",
+    "chariox_kernel_browser",
+    "chariox.kernel browser",
+    "kernel_browser",
+  ]) {
+    const done = { id: "kb-s", tool, status: "completed", input: screenshotInput }
+    const running = { id: "kb-sr", tool, status: "running", input: screenshotInput }
+    assert.equal(toolDisplayTitle(done), "Looked at the browser page", tool)
+    assert.equal(toolDisplayTitle(running), "Looking at the browser page", tool)
+    assert.doesNotMatch(toolDisplayTitle(done), /screenshot/i, tool)
+    assert.doesNotMatch(toolDisplayTitle(running), /screenshot/i, tool)
+    assert.equal(toolDisplayIcon(done), "browser", tool)
+  }
+
+  const ops: Array<[Record<string, unknown>, string, string]> = [
+    [{ command: { op: "open", url: "http://127.0.0.1:42921/signin.html" } }, "Opened http://127.0.0.1:42921/signin.html", "Opening http://127.0.0.1:42921/signin.html"],
+    [{ command: { op: "navigate", url: "https://example.com" } }, "Navigated to https://example.com", "Navigating to https://example.com"],
+    [{ command: { op: "close", tab_id: "t", generation: 1 } }, "Closed a browser tab", "Closing a browser tab"],
+    [{ command: { op: "snapshot", tab_id: "t", generation: 1 } }, "Inspected the browser page", "Inspecting the browser page"],
+    [{ command: { op: "state" } }, "Checked browser tabs", "Checking browser tabs"],
+    [{ command: { op: "find", tab_id: "t", generation: 1, query: "Sign in" } }, "Searched the browser page for Sign in", "Searching the browser page for Sign in"],
+    [{ command: { op: "input", tab_id: "t", generation: 1, input: { kind: "click", x: 10, y: 20 } } }, "Clicked in the browser", "Clicking in the browser"],
+    [{ command: { op: "input", tab_id: "t", generation: 1, input: { kind: "text", text: "hi" } } }, "Typed in the browser", "Typing in the browser"],
+    [{ command: { op: "input", tab_id: "t", generation: 1, input: { kind: "key", key: "Enter" } } }, "Pressed a key in the browser", "Pressing a key in the browser"],
+    [{ command: { op: "input", tab_id: "t", generation: 1, input: { kind: "scroll", x: 1, y: 2, delta_x: 0, delta_y: 40 } } }, "Scrolled the browser", "Scrolling the browser"],
+    [{ command: { op: "save", tab_id: "t", generation: 1, path: "out.png" } }, "Saved out.png", "Saving out.png"],
+    [{ command: { op: "wait", tab_id: "t", generation: 1, text: "Welcome" } }, "Waited for the browser", "Waiting for the browser"],
+    [{ command: { op: "start" } }, "Started the browser", "Starting the browser"],
+    [{ command: { op: "stop" } }, "Stopped the browser", "Stopping the browser"],
+    [{ command: { op: "restart" } }, "Restarted the browser", "Restarting the browser"],
+  ]
+  for (const [input, expectedDone, expectedRunning] of ops) {
+    assert.equal(toolDisplayTitle({ id: "kb", tool: "chariox.kernel_browser", status: "completed", input }), expectedDone)
+    assert.equal(toolDisplayTitle({ id: "kb", tool: "chariox.kernel_browser", status: "running", input }), expectedRunning)
+  }
+
+  assert.equal(toolDisplayTitle({ id: "kl", tool: "chariox.load_kernel_browser", status: "completed", input: {} }), "Loaded the browser")
+  assert.equal(toolDisplayTitle({ id: "kl", tool: "mcp__chariox__chariox_load_kernel_browser", status: "running", input: {} }), "Loading the browser")
+  assert.equal(toolDisplayTitle({ id: "kp", tool: "chariox.kernel_browser_paste_secret", status: "completed", input: {} }), "Filled a secret in the browser")
+})
+
+test("chariox.events.* housekeeping tool calls render plain-English titles across all provider naming shapes", () => {
+  const shapes: Array<[Parameters<typeof toolDisplayTitle>[0], string, string]> = [
+    [{ id: "e1", tool: "chariox.events.ack", input: { sequence: 42 } }, "Acknowledged events", "Acknowledging events"],
+    [{ id: "e2", tool: "chariox_events_ack", input: { sequence: 42 } }, "Acknowledged events", "Acknowledging events"],
+    [{ id: "e3", tool: "mcp__chariox__chariox_events_ack", input: { sequence: 42 } }, "Acknowledged events", "Acknowledging events"],
+    [{ id: "e4", tool: "mcp__chariox__events_ack", input: { sequence: 42 } }, "Acknowledged events", "Acknowledging events"],
+    [{ id: "e5", tool: "events_ack", title: "chariox", input: { sequence: 42 } }, "Acknowledged events", "Acknowledging events"],
+    [{ id: "e6", tool: "chariox.events.inbox", input: { after: 41 } }, "Checked inbox", "Checking inbox"],
+    [{ id: "e7", tool: "mcp__chariox_local__chariox_events_inbox", input: { after: 41 } }, "Checked inbox", "Checking inbox"],
+    [{ id: "e8", tool: "events.inbox", title: "chariox", input: { after: 41 } }, "Checked inbox", "Checking inbox"],
+    [{ id: "e9", tool: "chariox.events.yield", input: { sources: [] } }, "Waited for updates", "Waiting for updates"],
+    [{ id: "e10", tool: "chariox.events.wait", input: {} }, "Waited for updates", "Waiting for updates"],
+    [{ id: "e11", tool: "chariox.events.blocked", input: { reason: "need choice" } }, "Paused for input", "Pausing for input"],
+    [{ id: "e12", tool: "chariox.events.process", input: { pid: 1234 } }, "Tracked a background command", "Tracking a background command"],
+    [{ id: "e13", tool: "chariox.events.timer", input: { delay_seconds: 20 } }, "Scheduled a reminder", "Scheduling a reminder"],
+    [{ id: "e14", tool: "chariox.events.schedule", input: { cron: "*/5 * * * *" } }, "Scheduled a reminder", "Scheduling a reminder"],
+    [{ id: "e15", tool: "chariox.events.cancel", input: { id: "t1" } }, "Cancelled a background wait", "Cancelling a background wait"],
+    [{ id: "e16", tool: "chariox.events.unknown_op", input: {} }, "Handled background events", "Handling background events"],
+  ]
+  for (const [base, expectedDone, expectedRunning] of shapes) {
+    const done = toolDisplayTitle({ ...base, status: "completed" })
+    const running = toolDisplayTitle({ ...base, status: "running" })
+    assert.equal(done, expectedDone, base.tool)
+    assert.equal(running, expectedRunning, base.tool)
+    assert.doesNotMatch(done, /chariox\.events|events_/i, base.tool)
+    assert.doesNotMatch(running, /chariox\.events|events_/i, base.tool)
+  }
+  assert.equal(
+    toolDisplayTitle({ id: "other", tool: "events_ack", title: "other-server", status: "completed", input: {} }),
+    "Called other-server.events ack",
+    "unrelated MCP servers keep their server.tool fallback",
+  )
+})

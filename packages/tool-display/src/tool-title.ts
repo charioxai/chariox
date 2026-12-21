@@ -27,6 +27,10 @@ export function toolDisplayTitle(update: ToolTranscriptUpdate, patchFiles: reado
   if (name.endsWith("requestpopup")) {
     return toolTitlePopup(update, input, verb)
   }
+  const eventsOp = charioxEventsOp(update, name)
+  if (eventsOp !== null) {
+    return charioxEventsTitle(eventsOp, verb)
+  }
   const path = toolTitleString(input, "file_path", "filePath", "path", "notebook_path", "notebookPath", "file")
   const pattern = toolTitleString(input, "pattern", "query", "q", "regex")
   switch (name) {
@@ -348,7 +352,7 @@ function kernelBrowserTitle(input: Record<string, unknown> | null, verb: (done: 
   const op = toolTitleString(command, "op")?.toLowerCase()
   switch (op) {
     case "screenshot":
-      return verb("Took a browser screenshot", "Taking a browser screenshot")
+      return verb("Looked at the browser page", "Looking at the browser page")
     case "open":
       return `${verb("Opened", "Opening")} ${toolTitleShort(toolTitleString(command, "url")) ?? "a browser tab"}`
     case "navigate": {
@@ -394,6 +398,53 @@ function kernelBrowserTitle(input: Record<string, unknown> | null, verb: (done: 
       return verb("Restarted the browser", "Restarting the browser")
     default:
       return verb("Controlled the browser", "Controlling the browser")
+  }
+}
+
+function charioxEventsOp(update: ToolTranscriptUpdate, name: string): string | null {
+  const raw = typeof update.tool === "string" ? update.tool.trim() : ""
+  const mcp = raw.match(/^mcp__(.+?)__(.+)$/)
+  if (mcp) {
+    const toolPart = compactToolName(mcp[2])
+    if (toolPart.startsWith("charioxevents")) {
+      return toolPart.slice("charioxevents".length)
+    }
+    const serverPart = compactToolName(mcp[1])
+    if (serverPart === "chariox" && toolPart.startsWith("events")) {
+      return toolPart.slice("events".length)
+    }
+    return null
+  }
+  if (name.startsWith("charioxevents")) {
+    return name.slice("charioxevents".length)
+  }
+  const server = typeof update.title === "string" ? update.title.trim().toLowerCase() : ""
+  if (server === "chariox" && name.startsWith("events")) {
+    return name.slice("events".length)
+  }
+  return null
+}
+
+function charioxEventsTitle(op: string, verb: (done: string, running: string) => string) {
+  switch (op) {
+    case "inbox":
+      return verb("Checked inbox", "Checking inbox")
+    case "ack":
+      return verb("Acknowledged events", "Acknowledging events")
+    case "yield":
+    case "wait":
+      return verb("Waited for updates", "Waiting for updates")
+    case "blocked":
+      return verb("Paused for input", "Pausing for input")
+    case "process":
+      return verb("Tracked a background command", "Tracking a background command")
+    case "timer":
+    case "schedule":
+      return verb("Scheduled a reminder", "Scheduling a reminder")
+    case "cancel":
+      return verb("Cancelled a background wait", "Cancelling a background wait")
+    default:
+      return verb("Handled background events", "Handling background events")
   }
 }
 

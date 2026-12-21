@@ -398,7 +398,7 @@ test("browser rows keep raster images and omission counts across status updates"
     images_omitted: 1,
   }, { id: "capture", status: "completed" })
   const display = formatToolDisplay(update)
-  assert.equal(display.title, "Took a browser screenshot")
+  assert.equal(display.title, "Looked at the browser page")
   assert.doesNotMatch(JSON.stringify(display), /local\/capture/)
   assert.doesNotMatch(formatToolTranscriptUpdate(update), /local\/capture/)
   assert.deepEqual(display.blocks.slice(-2), [{ kind: "image", src: png }, { kind: "text", text: "Image omitted (too large)" }])

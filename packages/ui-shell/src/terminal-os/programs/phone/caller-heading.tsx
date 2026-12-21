@@ -36,7 +36,7 @@ export function CallerHeading({ name, number }: { readonly name: string; readonl
 
 const shell = ".terminal-os[data-look] .shell"
 export const conversationMaterial = `
-${shell} :is(.phone-incall-primary,.incoming-call-screen-actions) > button {
+${shell} :is(.phone-incall-primary,.incoming-call-screen-actions):not(.phone-conversation-actions) > button {
   min-height: calc(56 * var(--px));
   height: auto;
   justify-content: center;
@@ -62,15 +62,15 @@ ${contactAvatarStyles}
 .terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions {
   display: flex; align-items: center; justify-content: center; gap: calc(var(--px) * 24);
 }
-.terminal-os .shell .phone-conversation-actions > button.button-danger[data-solid=true] {
-  flex: none; width: calc(68 * var(--px)); height: calc(68 * var(--px)); padding: 0;
+.terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-danger[data-solid=true] {
+  flex: none; width: calc(68 * var(--px)); height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding: 0;
   display: grid; place-items: center; border-radius: 50%; corner-shape: round;
 }
 .terminal-os .phone-conversation-actions .icon-phone {
   transform: rotate(135deg); width: calc(30 * var(--px)); height: calc(30 * var(--px));
 }
-.terminal-os .shell .phone-conversation-actions > button.button-inverted {
-  flex: none; width: auto; min-height: calc(68 * var(--px)); padding-inline: calc(24 * var(--px)); border-radius: calc(999 * var(--px)); corner-shape: round;
+.terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-inverted {
+  flex: none; width: auto; height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding-inline: calc(24 * var(--px)); border-radius: calc(999 * var(--px)); corner-shape: round;
 }
 `
 

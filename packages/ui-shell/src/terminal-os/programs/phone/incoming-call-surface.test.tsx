@@ -2368,3 +2368,70 @@ test("row 1425: CompactPersonCallBanner offers Assistant takes over on active pe
     "clicking Assistant takes over in CompactPersonCallBanner sends hand_to_agent to the kernel",
   )
 })
+
+test("active Agent Call row-2 Take over and Hang up buttons lock to identical 68px height regardless of style order", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(() => {
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  const phoneId = id("oneplus-symmetry")
+  const phoneKernel = {
+    id: phoneId,
+    name: "mobian",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1041 },
+    availability: { listed: true },
+  } as unknown as OutlineKernel
+
+  const call: CallSnapshot = {
+    call_id: "call-agent-symmetry",
+    direction: "outbound",
+    number: "+491705550101",
+    state: "active",
+    handler: { kind: "agent", instruction: "Confirm appointment" },
+    voice_mode: "duplex",
+    started_at_ms: Date.UTC(2026, 11, 18, 21, 50),
+    answered_at_ms: Date.UTC(2026, 11, 18, 21, 50, 5),
+    muted: false,
+    speaker: false,
+    missed: false,
+  }
+
+  await act(async () => {
+    root.render(
+      <IncomingCallSurface
+        entries={[]}
+        agentCalls={[{ key: `${phoneId}:${call.call_id}`, kernel: phoneKernel, call, agentName: "Call agent" }]}
+        device="phone"
+        compact
+        localKernelId={phoneId}
+        pendingKeys={new Set()}
+        onAnswer={() => {}}
+      />,
+    )
+  })
+
+  const css = [...host.querySelectorAll("style")].map(el => el.textContent ?? "").join("\n")
+  // conversationMaterial's 56px incoming-choice rule must not match .phone-conversation-actions
+  // (otherwise late-mounted IncomingCallSurface/PhoneWindow styles shrink Take over from 68px to 56px).
+  assert.match(
+    css,
+    /:is\(\.phone-incall-primary,\s*\.incoming-call-screen-actions\):not\(\.phone-conversation-actions\)\s*>\s*button\s*\{[^}]*min-height:\s*calc\(56 \* var\(--px\)\);/,
+    "conversationMaterial excludes .phone-conversation-actions from its 56px incoming-choice rule",
+  )
+  // Take over must explicitly lock height + min-height to calc(68 * var(--px)), matching red Hang up.
+  assert.match(
+    css,
+    /\.terminal-os \.shell :is\(\.phone-incall,\s*\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-inverted\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);/,
+    "Take over sets explicit 68px height + min-height matching red Hang up at container-scoped specificity",
+  )
+  assert.match(
+    css,
+    /\.terminal-os \.shell :is\(\.phone-incall,\s*\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-danger\[data-solid=true\]\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);/,
+    "Hang up sets matching 68px height + min-height at container-scoped specificity",
+  )
+})
