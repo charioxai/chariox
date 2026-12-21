@@ -89,11 +89,14 @@ export function blockedUrl(url) {
 // Agents are refused it this iteration; installs by agents come later through /sudo.
 export function extensionManagementUrl(url) {
   if (typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
   let u;
-  try { u = new URL(/^[a-z][a-z0-9+.-]*:/i.test(url) ? url : `https://${url}`); } catch { return false; }
+  try { u = new URL(/^[a-z][a-z0-9+.-]*:/i.test(trimmed) ? trimmed : `https://${trimmed}`); } catch { return false; }
   const web = u.protocol === "https:" || u.protocol === "http:";
-  return u.protocol === "chrome-extension:" || u.protocol === "chrome:" && u.hostname === "extensions"
-    || web && (u.hostname === "chromewebstore.google.com" || u.hostname === "chrome.google.com" && /^\/webstore(\/|$)/.test(u.pathname));
+  const host = u.hostname.replace(/\.+$/, "");
+  return u.protocol === "chrome-extension:" || u.protocol === "chrome:" && host === "extensions"
+    || web && (host === "chromewebstore.google.com" || host === "chrome.google.com" && /^\/webstore(\/|$)/i.test(u.pathname));
 }
 
 
