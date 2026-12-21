@@ -256,7 +256,6 @@ async fn revoked_daemon_is_not_route_admitted_before_watch_cleanup() {
     let auth_verifier = RelayAuthVerifier::ScopedToken(
         ScopedTokenVerifier::new(
             BTreeMap::from([("old-kernel-token".to_string(), claims)]),
-            BTreeMap::new(),
             Some(10),
         )
         .with_revocations(revocations.clone()),
@@ -362,7 +361,6 @@ async fn daemon_route_admission_distinguishes_expired_token_from_missing_sender(
                 entitlements_version: None,
             },
         )]),
-        BTreeMap::new(),
         Some(10),
     ));
 

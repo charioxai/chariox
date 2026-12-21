@@ -3,6 +3,9 @@ name = "chariox-relay"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+test-issuer = []
+
 [dependencies]
 futures-util = "0.3.31"
 base64 = "0.22.1"

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 #[test]
 fn generated_machine_client_command_passes_signed_relay_target_admission() {
@@ -28,16 +29,10 @@ fn generated_machine_client_command_passes_signed_relay_target_admission() {
     assert!(!claims.allows_target(Some(alias)));
 
     let issuer = fixture["claims"]["iss"].as_str().unwrap();
-    let secret = b"synthetic-cli-relay-target-test-secret";
-    let signature = URL_SAFE_NO_PAD.encode(sign_hmac(secret, signing_input.as_bytes()).unwrap());
-    let token = format!("{signing_input}.{signature}");
-    let verifier = RelayAuthVerifier::scoped_hmac(
-        BTreeMap::from([(
-            issuer.to_owned(),
-            String::from_utf8(secret.to_vec()).unwrap(),
-        )]),
-        fixture["validationTimeMs"].as_u64(),
-    );
+    let seed = "cli-target";
+    let token = sign_test_payload(fixture["claims"].clone(), seed);
+    let verifier =
+        RelayAuthVerifier::test_issuer(issuer, seed, fixture["validationTimeMs"].as_u64());
     verifier
         .verify(RelayAuthRequest {
             token: &token,

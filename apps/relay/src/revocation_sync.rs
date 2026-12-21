@@ -346,8 +346,8 @@ mod tests {
                 ),
             ),
         ]);
-        let verifier = ScopedTokenVerifier::new(tokens, BTreeMap::new(), Some(1_000))
-            .with_revocations(registry.clone());
+        let verifier =
+            ScopedTokenVerifier::new(tokens, Some(1_000)).with_revocations(registry.clone());
         let body = serde_json::json!({
             "revocations": [
                 {
@@ -416,8 +416,8 @@ mod tests {
                 ),
             ),
         ]);
-        let verifier = ScopedTokenVerifier::new(tokens, BTreeMap::new(), Some(1_000))
-            .with_revocations(registry.clone());
+        let verifier =
+            ScopedTokenVerifier::new(tokens, Some(1_000)).with_revocations(registry.clone());
         let body = serde_json::json!({
             "revocations": [{
                 "accountId": "account-1",
@@ -503,7 +503,6 @@ mod tests {
                     ),
                 ),
             ]),
-            BTreeMap::new(),
             Some(1_000),
         )
         .with_revocations(registry.clone());

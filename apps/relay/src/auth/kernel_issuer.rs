@@ -253,7 +253,7 @@ pub(super) fn verify_signed_grant<'a>(
     Ok(claims)
 }
 
-fn action_name(action: RelayAction) -> &'static str {
+pub(super) fn action_name(action: RelayAction) -> &'static str {
     match action {
         RelayAction::DaemonRegister => "daemon.register",
         RelayAction::DaemonHeartbeat => "daemon.heartbeat",

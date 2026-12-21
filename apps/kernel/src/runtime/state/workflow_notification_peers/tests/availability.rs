@@ -61,10 +61,7 @@ impl Drill {
                 port: 0,
                 shared_token: None,
             },
-            RelayAuthVerifier::scoped_hmac(
-                BTreeMap::from([("fixture".into(), secret.clone())]),
-                None,
-            ),
+            RelayAuthVerifier::test_issuer("fixture", &secret, None),
         ));
         let listener = server.bind_listener().await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());

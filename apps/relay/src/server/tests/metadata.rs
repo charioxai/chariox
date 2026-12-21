@@ -236,8 +236,7 @@ async fn scoped_tokens_route_and_list_only_within_their_realm() {
             None,
         ),
     );
-    let auth_verifier =
-        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, BTreeMap::new(), Some(10)));
+    let auth_verifier = RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, Some(10)));
     let server = RelayServer::with_auth_verifier(
         RelayConfig {
             host: "127.0.0.1".to_string(),
@@ -408,8 +407,7 @@ async fn accepted_daemon_socket_is_closed_when_initial_token_expires() {
     daemon_claim.expires_at_ms = now_ms + 100;
     let mut claims = BTreeMap::new();
     claims.insert("daemon-token".to_string(), daemon_claim);
-    let auth_verifier =
-        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, BTreeMap::new(), None));
+    let auth_verifier = RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, None));
     let server = RelayServer::with_auth_verifier(
         RelayConfig {
             host: "127.0.0.1".to_string(),
@@ -500,8 +498,7 @@ async fn accepted_client_socket_is_closed_when_initial_token_expires() {
     let mut claims = BTreeMap::new();
     claims.insert("daemon-token".to_string(), daemon_claim);
     claims.insert("client-token".to_string(), client_claim);
-    let auth_verifier =
-        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, BTreeMap::new(), None));
+    let auth_verifier = RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, None));
     let server = RelayServer::with_auth_verifier(
         RelayConfig {
             host: "127.0.0.1".to_string(),
@@ -616,8 +613,7 @@ async fn expired_token_is_rejected_for_new_client_connection() {
     );
     expired_client_claim.expires_at_ms = 5;
     claims.insert("expired-client-token".to_string(), expired_client_claim);
-    let auth_verifier =
-        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, BTreeMap::new(), Some(10)));
+    let auth_verifier = RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, Some(10)));
     let server = RelayServer::with_auth_verifier(
         RelayConfig {
             host: "127.0.0.1".to_string(),
@@ -732,7 +728,7 @@ async fn client_admission_refusals_report_the_reason_before_closing() {
             port: 0,
             shared_token: None,
         },
-        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, BTreeMap::new(), Some(10))),
+        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, Some(10))),
     );
     let listener = server.bind_listener().await.expect("listener should bind");
     let url = format!("ws://{}", listener.local_addr().unwrap());

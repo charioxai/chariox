@@ -533,7 +533,6 @@ exit 90
                 (source.relay_token.clone().unwrap(), claim(&source)),
                 (target.relay_token.clone().unwrap(), claim(&target)),
             ]),
-            BTreeMap::new(),
             None,
         );
         let relay = RelayServer::with_auth_verifier(
@@ -963,7 +962,6 @@ fn codex_copy_succeeds_immediately_when_target_vault_is_locked() {
                 (source.relay_token.clone().unwrap(), claim(&source)),
                 (target.relay_token.clone().unwrap(), claim(&target)),
             ]),
-            BTreeMap::new(),
             None,
         );
         let relay = RelayServer::with_auth_verifier(
@@ -1250,7 +1248,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns"
                 (source.relay_token.clone().unwrap(), claim(&source)),
                 (target.relay_token.clone().unwrap(), claim(&target)),
             ]),
-            BTreeMap::new(),
             None,
         );
         let relay = RelayServer::with_auth_verifier(

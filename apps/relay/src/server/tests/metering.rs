@@ -315,15 +315,13 @@ async fn a_binary_daemon_reply_is_counted_once_at_its_wire_size() {
 #[tokio::test(flavor = "multi_thread")]
 async fn two_realms_on_one_relay_are_counted_apart() {
     let issuer_secret = "hosted-issuer-secret";
-    let mut issuers = BTreeMap::new();
-    issuers.insert("hosted-cloud".to_string(), issuer_secret.to_string());
     let server = RelayServer::with_auth_verifier(
         RelayConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
             shared_token: None,
         },
-        RelayAuthVerifier::scoped_hmac(issuers, Some(10_000)),
+        RelayAuthVerifier::test_issuer("hosted-cloud", issuer_secret, Some(10_000)),
     );
     let meter = server.usage_meter();
     let listener = server.bind_listener().await.expect("relay listener");
@@ -493,8 +491,7 @@ async fn a_connection_that_authenticated_one_realm_refuses_another() {
             ),
         );
     }
-    let auth_verifier =
-        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, BTreeMap::new(), Some(10)));
+    let auth_verifier = RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, Some(10)));
     let probe = RelayServer::with_auth_verifier(
         RelayConfig {
             host: "127.0.0.1".to_string(),
@@ -603,8 +600,7 @@ async fn a_connection_bound_to_one_realm_cannot_register_a_daemon_of_another() {
             ),
         );
     }
-    let auth_verifier =
-        RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, BTreeMap::new(), Some(10)));
+    let auth_verifier = RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, Some(10)));
     let probe = RelayServer::with_auth_verifier(
         RelayConfig {
             host: "127.0.0.1".to_string(),

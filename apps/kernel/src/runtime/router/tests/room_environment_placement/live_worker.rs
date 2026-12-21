@@ -739,11 +739,7 @@ fn managed_slice_relay_auth(
     .into_iter()
     .map(|(token, claims)| (token.to_string(), claims))
     .collect();
-    RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(
-        claims,
-        std::collections::BTreeMap::new(),
-        Some(10),
-    ))
+    RelayAuthVerifier::ScopedToken(ScopedTokenVerifier::new(claims, Some(10)))
 }
 
 fn managed_slice_runtime_token(

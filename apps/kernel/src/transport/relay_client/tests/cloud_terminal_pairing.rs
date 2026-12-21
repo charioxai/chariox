@@ -1,7 +1,7 @@
 //! MP-08 / MP-11: ordinary enrolled kernels issue only key-bound terminal grants.
 use super::support::*;
 use chariox_relay::auth::{
-    encode_scoped_hmac_token, RelayAction, RelayAuthVerifier, RelaySubjectKind, RelayTokenClaims,
+    encode_test_token, RelayAction, RelayAuthVerifier, RelaySubjectKind, RelayTokenClaims,
 };
 use chariox_relay::protocol::DaemonRegistration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -51,10 +51,7 @@ fn cloud_enrolled_kernel_pairing_creates_safe_links_and_redeems_over_scoped_rela
             relay_crypto::public_key_from_private_key_base64(&terminal_private).unwrap();
         let pin = crate::runtime::terminal_pairings::public_key_thumbprint(&terminal_public);
         let secret = "synthetic-pairing-fixture-secret";
-        let verifier = RelayAuthVerifier::scoped_hmac(
-            BTreeMap::from([("pairing-fixture".into(), secret.into())]),
-            None,
-        );
+        let verifier = RelayAuthVerifier::test_issuer("pairing-fixture", secret, None);
         let server = Arc::new(RelayServer::with_auth_verifier(
             RelayConfig {
                 host: "127.0.0.1".into(),
@@ -118,7 +115,7 @@ fn cloud_enrolled_kernel_pairing_creates_safe_links_and_redeems_over_scoped_rela
             assert_eq!(body["subjectKind"], "client");
             assert_eq!(body["publicKeyThumbprint"], cloud_pin);
             assert_eq!(body["allowedTargets"], serde_json::json!([cloud_target]));
-            let issued = encode_scoped_hmac_token(
+            let issued = encode_test_token(
                 &claims(
                     body["subject"].as_str().unwrap(),
                     RelaySubjectKind::Client,
@@ -134,7 +131,7 @@ fn cloud_enrolled_kernel_pairing_creates_safe_links_and_redeems_over_scoped_rela
         });
         config.relay_url = Some(url.clone());
         config.relay_token = Some(
-            encode_scoped_hmac_token(
+            encode_test_token(
                 &claims(
                     &target,
                     RelaySubjectKind::Kernel,
@@ -273,7 +270,7 @@ fn cloud_enrolled_kernel_pairing_creates_safe_links_and_redeems_over_scoped_rela
         };
         // The receiver supplies its own CLIENT transport authority; the link
         // never tries to export an unkeyed grant using the kernel credential.
-        let bootstrap = encode_scoped_hmac_token(
+        let bootstrap = encode_test_token(
             &claims("receiver", RelaySubjectKind::Client, &target, &pin),
             secret,
         )
@@ -313,7 +310,7 @@ fn cloud_enrolled_kernel_pairing_creates_safe_links_and_redeems_over_scoped_rela
             send_client_envelope(
                 &mut viewer,
                 &RelayEnvelope::ClientConnect {
-                    auth_token: encode_scoped_hmac_token(&viewer_claims, secret).unwrap(),
+                    auth_token: encode_test_token(&viewer_claims, secret).unwrap(),
                     target: ClientTarget {
                         daemon_id: Some(target.clone()),
                         daemon_alias: None,
