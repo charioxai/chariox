@@ -2,7 +2,7 @@
 // The one stripe for every sub-agent of a room agent, at the top of the stack under its panel, and the lazy card it opens:
 // the sub-agents as a list, status only. Both reuse the other stripes and the navigator's tree rows. A decision a
 // sub-agent holds for the person is an ordinary question card of the room agent, never shown here.
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import type { AgentRef, Navigator } from "@chariox/terminal-domain"
 import { useDeferredChunk } from "./deferred-chunk.js"
 import { Icon } from "./icon.js"
@@ -21,7 +21,7 @@ import type { SubAgentsCardHostDeps } from "./sub-agent-ui.js"
 import type { AgentTree } from "./sub-agent-tree.js"
 
 /** `null` while the room agent has no sub-agents: the stripe is absent then, and its card with it. */
-export function SubAgentsStripe({ navigator, room, tree, onOpenSubAgent, readOnly = false }: { readonly navigator: Navigator; readonly room: AgentRef; readonly tree: AgentTree; readonly onOpenSubAgent: (agentId: string) => void; readonly readOnly?: boolean }) {
+export const SubAgentsStripe = memo(function SubAgentsStripe({ navigator, room, tree, onOpenSubAgent, readOnly = false }: { readonly navigator: Navigator; readonly room: AgentRef; readonly tree: AgentTree; readonly onOpenSubAgent: (agentId: string) => void; readonly readOnly?: boolean }) {
   const [open, setOpen] = useState(false)
   const stop = useAction("sub-agent.stop", (counted: AgentRef, running: SubAgentStripe["running"]) => stopAll(navigator, counted, running))
   // What the × counted when it was clicked: the confirmation stops exactly these turns in this Room, never a turn that replaced one while it was open.
@@ -48,7 +48,7 @@ export function SubAgentsStripe({ navigator, room, tree, onOpenSubAgent, readOnl
         onClose={() => setConfirming(null)} onConfirm={() => { setConfirming(null); void stop.run(confirming.room, confirming.running) }} /> : null}
     </>
   )
-}
+})
 
 /** A row's × asks first, in the shell's headerless popup (the one a window close with several tabs asks in): nothing is
  * cancelled until the person confirms; Esc, a click outside or the first button leaves everything running. */
@@ -80,8 +80,10 @@ function SubAgentsCardHost({ navigator, room, tree, unreachable, onOpenSubAgent,
   const chunk = useDeferredChunk(subAgentUiChunk)
   const ticking = tree.nodes.some(node => node.state !== "idle" && node.state !== "ended" && node.state !== "error" && node.state !== "time_limit_ended" && livenessNeedsClock(node.liveness))
   const now = usePaneNow(ticking)
-  const kernels = useStore(navigator.kernels)
-  const kernelName = kernels.byId[room.kernelId]?.name ?? room.kernelId
+  const kernelName = useSyncExternalStore(
+    navigator.kernels.subscribe,
+    () => navigator.kernels.get().byId[room.kernelId]?.name ?? room.kernelId,
+  )
   const deps: SubAgentsCardHostDeps = useMemo(() => ({
     useChoiceMenu,
     useAgents: () => useStore(navigator.agents),

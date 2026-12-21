@@ -27,6 +27,7 @@ function ensureAppLinkStyles() {
   style.textContent = appLinkStyles
   document.head.append(style)
 }
+ensureAppLinkStyles()
 
 /** Styled inline chip for a matched App deep link (`chariox-app://` or manifest external HTTPS matcher). */
 export function AppDeepLinkChip({ match, label, onOpen }: { readonly match: MatchedAppDeepLink; readonly label?: string; readonly onOpen: (match: MatchedAppDeepLink) => void }) {

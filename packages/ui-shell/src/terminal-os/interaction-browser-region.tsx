@@ -16,6 +16,8 @@ import { keepCardForeground } from "../kernel-browser/foreground-claim.js"
 import { ensureInteractionBrowserRegionStyles } from "./interaction-browser-region-styles.js"
 import { reportUiError } from "./ui-error.js"
 
+ensureInteractionBrowserRegionStyles()
+
 export type InteractionBrowser = {
   readonly host: RoomBrowserHost
   readonly kernelId: KernelId

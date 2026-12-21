@@ -19,6 +19,8 @@ import {
   type SessionHistoryOutlineTurn,
 } from "@chariox/terminal-domain"
 import { ensureDeleteAgentConfirmStyles } from "./delete-agent-confirm-styles.js"
+
+ensureDeleteAgentConfirmStyles(typeof document !== "undefined" ? document : null)
 import { useKernelUnreachable } from "./kernel-unreachable.js"
 import { Overlay } from "./overlay.js"
 import { subAgentRows, type SubAgentRow } from "./sub-agent-list.js"

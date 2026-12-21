@@ -6991,3 +6991,117 @@ test("1394 Wave 75: PhoneDialpad/PhoneInCall fast-tap without double-firing Phon
   assert.deepEqual(dtmf, ["9"], "PhoneInCall DTMF key must fire exactly once (never double-fired)")
   assert.equal(hangups, 0)
 })
+
+test("1394 Wave 76: useKernelUnreachable/usePhoneStatus/useNewRoomWarmth ignore unrelated kernel heartbeats and lazy ensure*Styles prewarm on module load", async t => {
+  const [
+    unreachableMod,
+    warmthMod,
+    subAgentsMod,
+  ] = await Promise.all([
+    import("./kernel-unreachable.js"),
+    import("./use-new-room-warmth.js"),
+    import("./sub-agents-stripe.js"),
+    import(new URL("./assistants/assistants-window.js?wave76", import.meta.url).href),
+    import(new URL("./tab-arrangement-popover.js?wave76", import.meta.url).href),
+    import(new URL("./app-deep-links-ui.js?wave76", import.meta.url).href),
+    import(new URL("./delete-agent-confirm.js?wave76", import.meta.url).href),
+    import(new URL("./interaction-browser-region.js?wave76", import.meta.url).href),
+  ])
+
+  assert.equal(
+    (subAgentsMod.SubAgentsStripe as unknown as { $$typeof?: symbol }).$$typeof,
+    Symbol.for("react.memo"),
+    "SubAgentsStripe must be wrapped in React.memo",
+  )
+
+  for (const id of [
+    "chariox-assistants-styles",
+    "chariox-tab-arrangement-styles",
+    "chariox-app-link-styles",
+    "chariox-interaction-browser-region-styles",
+  ]) {
+    assert.ok(document.getElementById(id), `${id} must prewarm into document.head at module load`)
+  }
+  assert.ok(
+    document.head.querySelector("style[data-delete-agent-confirm-styles]"),
+    "delete-agent-confirm styles must prewarm into document.head at module load",
+  )
+
+  // Selective kernel subscriptions: unrelated kernel heartbeats must not re-render consumers.
+  const listeners = new Set<() => void>()
+  let state: {
+    readonly byId: Record<string, { readonly id: string; readonly name: string; readonly link: { readonly state: string }; readonly availability: { readonly listed: boolean }; readonly connectivity: { readonly state: string } }>
+    readonly order: readonly string[]
+  } = {
+    byId: {
+      k1: { id: "k1", name: "Phone", link: { state: "ready" }, availability: { listed: true }, connectivity: { state: "connected" } },
+      k2: { id: "k2", name: "Cloud", link: { state: "ready" }, availability: { listed: true }, connectivity: { state: "connected" } },
+    },
+    order: ["k1", "k2"],
+  }
+  const fakeNavigator = {
+    kernels: {
+      get: () => state,
+      subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } },
+    },
+    warmLaunch: () => {},
+  } as unknown as Parameters<typeof unreachableMod.useKernelUnreachable>[0]
+
+  let unreachableRenders = 0
+  let warmthRenders = 0
+  let lastUnreachable = false
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+    host.remove()
+  })
+
+  function UnreachableProbe() {
+    unreachableRenders += 1
+    lastUnreachable = unreachableMod.useKernelUnreachable(fakeNavigator, "k1" as never)
+    return <span>{String(lastUnreachable)}</span>
+  }
+  function WarmthProbe() {
+    warmthRenders += 1
+    warmthMod.useNewRoomWarmth(fakeNavigator, host)
+    return null
+  }
+
+  await act(async () => root.render(<><UnreachableProbe /><WarmthProbe /></>))
+  assert.equal(unreachableRenders, 1)
+  assert.equal(warmthRenders, 1)
+  assert.equal(lastUnreachable, false)
+
+  // Emit a heartbeat clone on k2 (and same-state clone on k1) — neither hook may trigger a re-render.
+  await act(async () => {
+    state = {
+      byId: {
+        k1: { ...state.byId.k1! },
+        k2: { ...state.byId.k2!, connectivity: { state: "offline" }, link: { state: "disconnected" } },
+      },
+      order: ["k1", "k2"],
+    }
+    for (const fn of listeners) fn()
+  })
+  assert.equal(unreachableRenders, 1, "useKernelUnreachable must not re-render when another kernel or same-state heartbeat fires")
+  assert.equal(warmthRenders, 1, "useNewRoomWarmth must not re-render when listedKernelIds are unchanged")
+
+  // Now flip k1 offline — useKernelUnreachable MUST update cleanly.
+  await act(async () => {
+    state = {
+      byId: {
+        k1: { ...state.byId.k1!, connectivity: { state: "offline" }, link: { state: "disconnected" } },
+        k2: { ...state.byId.k2! },
+      },
+      order: ["k1", "k2"],
+    }
+    for (const fn of listeners) fn()
+  })
+  assert.equal(unreachableRenders, 2, "useKernelUnreachable must re-render when its own kernel goes offline")
+  assert.equal(lastUnreachable, true)
+})

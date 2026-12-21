@@ -14,6 +14,8 @@ import { useChoiceMenu } from "./use-choice-menu.js"
 import { trackPointerDrag } from "./tab-drag.js"
 import { windowIcon } from "./window-title.js"
 
+ensureTabArrangementStyles()
+
 const dragStartDistance = 4
 const dropTargets = "[data-tab-arrangement-slot], [data-tab-arrangement-tray]"
 const CUSTOM_SIDES = ["left", "right"] as const

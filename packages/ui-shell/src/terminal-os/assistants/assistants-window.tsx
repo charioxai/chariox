@@ -19,6 +19,8 @@ import { useStore } from "../use-store.js"
 import { AssistantThread } from "./assistant-thread.js"
 import { ensureAssistantsStyles } from "./assistants-styles.js"
 
+ensureAssistantsStyles()
+
 export interface AssistantsWindowProps {
   readonly tab: WindowTab
   readonly navigator: Navigator

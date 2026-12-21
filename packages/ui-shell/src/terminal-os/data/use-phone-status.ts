@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import {
   deviceAirplaneResource, deviceCameraResource, deviceDisplayResource, deviceNotificationsResource, kernelConnectivity, phoneStatusResource, deviceAreasResource, deviceBluetoothResource, deviceMobileResource, devicePowerResource, deviceSoundResource, deviceWifiResource, type KernelId, type Navigator, type Resource,
 } from "@chariox/terminal-domain"
 import { startKernelDevice } from "@chariox/terminal-domain/device"
 import type { DeviceArea, MobileState } from "@chariox/kernel-client/device"
-import { useStore } from "../use-store.js"
 import { useDataStore, useOptionalDataStore } from "./data-context.js"
 import { useDeviceFeed } from "./use-device-feed.js"
 import { useOptionalResource } from "./use-resource.js"
@@ -35,9 +34,13 @@ function useModemAvailability(kernel: KernelId | null) {
 }
 
 export function usePhoneStatus(navigator: Navigator, kernel: KernelId | null) {
-  const kernels = useStore(navigator.kernels)
-  const kernelItem = kernel ? kernels.byId[kernel] : undefined
-  const linkDown = kernelItem ? ["reconnecting", "offline", "unreachable"].includes(kernelConnectivity(kernelItem).state) : false
+  const linkDown = useSyncExternalStore(
+    navigator.kernels.subscribe,
+    () => {
+      const kernelItem = kernel ? navigator.kernels.get().byId[kernel] : undefined
+      return kernelItem ? ["reconnecting", "offline", "unreachable"].includes(kernelConnectivity(kernelItem).state) : false
+    },
+  )
   const areas = useDeviceFeed(navigator, kernel, deviceAreasResource)
   const source = (area: DeviceArea) => areas?.some(row => row.area === area && row.availability.state === "available") ? kernel : null
   const power = useDeviceFeed(navigator, source("power"), devicePowerResource, "power")
