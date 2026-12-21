@@ -514,3 +514,96 @@ test('Row 1066: inline_initial_packet default wait captures a 320ms cold v2 snap
   service.clear();
  }
 });
+
+test('row 1449: mirror observer locate(), focus(), and activeTarget() terminate when shadowRoot returns host and tolerate iframe SecurityError', async () => {
+ const vm = await import('node:vm');
+ const { mirrorObserverExpression } = await import('./kernel-browser-mirror-observer.mjs');
+
+ const box = { x: 10, y: 10, width: 100, height: 40 };
+ const hostNode = {
+  nodeType: 1,
+  localName: 'div',
+  isConnected: true,
+  attributes: [],
+  childNodes: [],
+  scrollLeft: 0,
+  scrollTop: 0,
+  parentElement: null,
+  hasAttribute: () => false,
+  matches: () => false,
+  contains: (other) => other === hostNode,
+  getBoundingClientRect: () => box,
+  getRootNode: () => documentObj,
+  focus() { documentObj.activeElement = hostNode; },
+ };
+ // Chromium returns the shadow host itself from shadowRoot.elementFromPoint when hitting host background/slotted content.
+ hostNode.shadowRoot = {
+  nodeType: 11,
+  childNodes: [],
+  elementFromPoint: () => hostNode,
+  activeElement: hostNode,
+ };
+ const documentObj = {
+  nodeType: 9,
+  documentElement: hostNode,
+  activeElement: hostNode,
+  styleSheets: [],
+  adoptedStyleSheets: [],
+  baseURI: 'https://example.test/',
+  getAnimations: () => [],
+  getSelection: () => null,
+  elementFromPoint: () => hostNode,
+ };
+ hostNode.ownerDocument = documentObj;
+ documentObj.defaultView = null;
+
+ const sandbox = {
+  document: documentObj,
+  innerWidth: 1280,
+  innerHeight: 800,
+  scrollX: 0,
+  scrollY: 0,
+  MutationObserver: class { observe() {} disconnect() {} },
+  CSSRule: { FONT_FACE_RULE: 5, STYLE_RULE: 1 },
+  getComputedStyle: () => Object.assign(
+   [Symbol.iterator],
+   {
+    [Symbol.iterator]: () => [][Symbol.iterator](),
+    getPropertyValue: () => '',
+    backgroundImage: 'none',
+    appearance: 'none',
+    content: 'none',
+    transform: 'none',
+    paddingLeft: '0px',
+    paddingTop: '0px',
+   },
+  ),
+  WeakMap, WeakSet, Map, Set, Object, Array, JSON, Math, String, Number, Error, URL, RegExp, parseFloat,
+ };
+ sandbox.window = sandbox;
+ sandbox.globalThis = sandbox;
+ const ctx = vm.createContext(sandbox);
+ vm.runInContext('window = globalThis; document.defaultView = window;', ctx);
+ assert.equal(vm.runInContext(mirrorObserverExpression({}), ctx, { timeout: 250 }), true);
+ const snap = vm.runInContext('globalThis.__charioxMirror.read()', ctx, { timeout: 250 });
+ const hostId = snap.root;
+
+ // Before fix, locate() and focus() spin forever when shadowRoot.elementFromPoint / shadowRoot.activeElement returns host.
+ const point = vm.runInContext(`globalThis.__charioxMirror.locate({ node_id: ${JSON.stringify(hostId)} })`, ctx, { timeout: 250 });
+ assert.equal(point.x, 60);
+ assert.equal(point.y, 30);
+ assert.equal(vm.runInContext(`globalThis.__charioxMirror.focus({ node_id: ${JSON.stringify(hostId)} })`, ctx, { timeout: 250 }), true);
+
+ // activeTarget() must not throw uncaught SecurityError if an iframe throws on contentDocument access.
+ const badIframe = {
+  nodeType: 1,
+  localName: 'iframe',
+  isConnected: true,
+  get contentDocument() { throw new Error('SecurityError'); },
+ };
+ documentObj.activeElement = badIframe;
+ assert.throws(
+  () => vm.runInContext('globalThis.__charioxMirror.activeTarget([], false)', ctx, { timeout: 250 }),
+  /unavailable native text focus/,
+ );
+});
