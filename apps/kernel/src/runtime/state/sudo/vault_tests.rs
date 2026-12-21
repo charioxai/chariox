@@ -1697,6 +1697,227 @@ async fn row1062_single_use_vault_unlock_not_relocked_when_payment_card_asks_app
     f.state.shutdown_cleanup().await.unwrap();
 }
 
+#[tokio::test]
+async fn row1062_outlived_payment_approval_binds_to_its_wake_turn_and_does_not_leak_later() {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+    crate::test_support::isolated_env_test!();
+    let login = card_room(SITE).await;
+    let f = &login.f;
+    unlock(f);
+    let _turn = running(f);
+    saved_card(f);
+    let payment = payment();
+    let agent = f.request.target_agent_id.clone().unwrap();
+    let first_task = asking_task(f);
+
+    // Turn 1 asks to fill the card, raising a vault-card-* decision.
+    let asked = call(f, PASTE, card_fill("number", Some(&payment))).await;
+    assert!(asked.is_err());
+    let decision = card_decision(f).await;
+
+    // Turn 1 ends cleanly while the card stays open (Row 1216 — e.g. task was stopped or
+    // settled after an intermediate wake without re-yielding).
+    let now = crate::session::unix_epoch_ms();
+    f.state
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Settle {
+            room: f.request.session_id.clone(),
+            agent: agent.clone(),
+            prompt: first_task.clone(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: true,
+            now,
+        })
+        .unwrap();
+    let settled = f
+        .state
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&f.request.session_id), Some(&agent))
+        .unwrap()
+        .into_iter()
+        .find(|t| t.task_id == first_task)
+        .unwrap();
+    assert_eq!(settled.state, ExecutionState::Cancelled);
+    let session = f
+        .state
+        .owned
+        .session_store
+        .get_session(&f.request.session_id)
+        .unwrap();
+    f.state
+        .owned
+        .prompt_state_owner
+        .cancel_active_prompt_only(&session, &agent)
+        .unwrap();
+    assert!(
+        card_pending(f),
+        "payment card stays open after its asking turn ends (Row 1216)"
+    );
+
+    // Owner types their Vault passphrase and clicks Allow once.
+    answer_card(f, decision.id(), "allow", Some(PASSKEY))
+        .await
+        .unwrap();
+    assert!(!card_pending(f));
+
+    // Deliver the after_turn wake event to start the agent's wake turn (a new task_id != first_task).
+    f.state
+        .deliver_agent_inbox(&f.request.session_id, &agent)
+        .await
+        .unwrap();
+    let wake_event = f
+        .state
+        .owned
+        .durable_state_store
+        .agent_inbox(&f.request.session_id, &agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.source_id == decision.id())
+        .expect("resolved payment card writes an inbox wake event");
+    assert_eq!(wake_event.payload["after_turn"], json!(true));
+    let wake_prompt_id = wake_event
+        .prompt_id
+        .clone()
+        .expect("deliver_agent_inbox admits the wake prompt");
+    let wake_task = asking_task(f);
+    assert_eq!(wake_task, wake_prompt_id);
+    assert_ne!(
+        wake_task, first_task,
+        "after_turn wake starts a distinct task id"
+    );
+
+    // The wake turn must fill every card field under the owner's single approval without re-asking.
+    for (field, expected) in [
+        ("number", CARD_NUMBER),
+        ("expiry", "12/99"),
+        ("security_code", CARD_CODE),
+        ("name", "Ada Lovelace"),
+    ] {
+        let filled = call(f, PASTE, card_fill(field, Some(&payment))).await;
+        assert!(
+            filled.is_ok(),
+            "wake turn must fill {field} without asking for a fresh approval: {filled:?}"
+        );
+        no_card_data(&filled.unwrap().to_string());
+        assert_eq!(inserted(&login).as_deref(), Some(expected));
+        assert!(
+            !card_pending(f),
+            "filling {field} must not raise a second payment card"
+        );
+    }
+    let approvals = f.state.vault_browser_payment_approvals(&agent);
+    assert!(
+        approvals.iter().any(|a| a["id"] == decision.id()),
+        "wake turn must carry browser payment authority for the Pay button: {approvals:?}"
+    );
+
+    // Once the wake turn ends, a later unrelated turn must still ask the owner again.
+    let _ = std::fs::remove_file(login.root.path().join("echo"));
+    next_turn(f, "after-outlived-payment-wake");
+    let (asked_again, late_result) = card_use(f, "cancel", None, || {
+        call(f, PASTE, card_fill("number", Some(&payment)))
+    })
+    .await;
+    assert!(
+        asked_again.is_some() && late_result.is_err() && inserted(&login).is_none(),
+        "an unrelated later turn must not inherit the outlived payment approval"
+    );
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn row1062_outlived_payment_approval_rollback_and_inbox_read_bind_once() {
+    use crate::durable_state::agent_lifecycle::Operation;
+    crate::test_support::isolated_env_test!();
+    let login = card_room(SITE).await;
+    let f = &login.f;
+    unlock(f);
+    let _turn = running(f);
+    saved_card(f);
+    let payment = payment();
+    let agent = f.request.target_agent_id.clone().unwrap();
+    let first_task = asking_task(f);
+
+    assert!(call(f, PASTE, card_fill("number", Some(&payment)))
+        .await
+        .is_err());
+    let decision = card_decision(f).await;
+
+    // End the asking task while the payment card stays open.
+    f.state
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Settle {
+            room: f.request.session_id.clone(),
+            agent: agent.clone(),
+            prompt: first_task.clone(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: true,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    // Start another active turn T2 before the owner answers, so the answer does not auto-start an idle turn.
+    next_turn(f, "active-turn-reading-inbox");
+    let second_task = asking_task(f);
+    assert_ne!(second_task, first_task);
+
+    answer_card(f, decision.id(), "allow", Some(PASSKEY))
+        .await
+        .unwrap();
+
+    // Uncommitted delivery binding must roll back on drop without losing the grant.
+    {
+        let _rolled_back = f.state.owned.bind_vault_payment_grants_for_delivery(
+            &agent,
+            &[decision.id().to_owned()],
+            "failed-wake-attempt",
+        );
+    }
+
+    // Active turn T2 reads the after_turn approval from its inbox, binding the grant once to T2.
+    let inbox = call(
+        f,
+        "chariox.events.inbox",
+        json!({
+            "work_id": second_task,
+            "origin_prompt_id": second_task,
+            "after": 0
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        inbox["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["source"]["id"] == decision.id()),
+        "inbox read returns the resolved payment card event: {inbox}"
+    );
+
+    let filled = call(f, PASTE, card_fill("number", Some(&payment))).await;
+    assert!(
+        filled.is_ok(),
+        "turn that read the outlived approval from inbox must fill without re-asking: {filled:?}"
+    );
+    assert_eq!(inserted(&login).as_deref(), Some(CARD_NUMBER));
+    assert!(!card_pending(f));
+
+    // A later turn T3 must ask again.
+    let _ = std::fs::remove_file(login.root.path().join("echo"));
+    next_turn(f, "third-turn-after-inbox-read");
+    let (asked_again, late_result) = card_use(f, "cancel", None, || {
+        call(f, PASTE, card_fill("number", Some(&payment)))
+    })
+    .await;
+    assert!(asked_again.is_some() && late_result.is_err() && inserted(&login).is_none());
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
 // MP-08 / MP-09 / MP-10 / MP-11: one card pays at any site. The decision names the origin the
 // kernel observed, and a payment approved at one site fills nothing at another.
 #[tokio::test]

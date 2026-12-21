@@ -573,7 +573,7 @@ impl KernelRuntimeState {
                     agent: agent.into(),
                     sequence: event.sequence,
                     prompt: prompt_id.clone(),
-                    target: target_prompt,
+                    target: target_prompt.clone(),
                     run,
                     now: crate::session::unix_epoch_ms(),
                     work,
@@ -595,6 +595,14 @@ impl KernelRuntimeState {
             };
             self.owned.record_woken_waits(&waiting, &attempt);
             self.mark_prompt_events_shown(room, agent, &shown)?;
+            let payment_binding = self.bind_outlived_payment_approvals_for_delivery(
+                room,
+                agent,
+                &event,
+                &batch,
+                target_prompt.as_deref(),
+                &prompt_id,
+            )?;
             if let Some(dispatch) = steer {
                 if !self
                     .owned
@@ -692,6 +700,7 @@ impl KernelRuntimeState {
                     return Ok(InboxDeliveryOutcome::HandedOff);
                 }
                 result?;
+                payment_binding.commit();
             } else {
                 let result = Box::pin(self.submit_prepared_prompt_with_queue_policy(
                     crate::app::KernelPreparedPromptSubmission {
@@ -705,6 +714,7 @@ impl KernelRuntimeState {
                 .await;
                 match result {
                     Ok(mut submission) => {
+                        payment_binding.commit();
                         // A10: home ordering is already committed; the worker's exact
                         // receipt settles this attempt through the leased dispatch.
                         if let Some(dispatch) = submission.remote_dispatch.take() {
@@ -759,6 +769,43 @@ impl KernelRuntimeState {
         }
         Ok(InboxDeliveryOutcome::Settled)
     }
+    fn bind_outlived_payment_approvals_for_delivery(
+        &self,
+        room: &str,
+        agent: &str,
+        lead: &ledger::InboxEvent,
+        batch: &[ledger::InboxEvent],
+        target_prompt: Option<&str>,
+        prompt_id: &str,
+    ) -> Result<super::vault_use::VaultPaymentDeliveryBinding, DaemonError> {
+        let approval_ids: Vec<String> = std::iter::once(lead)
+            .chain(batch)
+            .filter(|row| {
+                row.payload["after_turn"] == true
+                    && super::vault_use::is_vault_payment_decision(&row.source_id)
+            })
+            .map(|row| row.source_id.clone())
+            .collect();
+        let target_task = if approval_ids.is_empty() {
+            None
+        } else if let Some(target_prompt) = target_prompt {
+            self.owned
+                .durable_state_store
+                .agent_turn_task(room, agent, target_prompt)?
+                .map(|task| task.task_id)
+        } else {
+            Some(prompt_id.to_owned())
+        };
+        let Some(target_task) = target_task else {
+            return Ok(self
+                .owned
+                .bind_vault_payment_grants_for_delivery(agent, &[], ""));
+        };
+        Ok(self
+            .owned
+            .bind_vault_payment_grants_for_delivery(agent, &approval_ids, &target_task))
+    }
+
     fn first_pending_in_batch(
         &self,
         room: &str,
