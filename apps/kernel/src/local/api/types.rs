@@ -898,5 +898,5 @@ pub use workspace::*;
 /// Local 1041 (row 1246, relay peer unchanged): dictation `set_languages {languages, auto_detect}` replaces
 /// `set_language`, and status reports `languages`, `auto_detect` and `languages_chosen`.
 /// Local 1041 (row 1399): `PowerState.not_charging_reason` (`NotChargingReason`) explaining why a plugged-in battery is not charging.
-/// Local 1041 (row 1291): `CreateSessionRequest.no_default_agent` and optional `SessionCreated.agent` so a Room can be created without spawning an unwanted default idle agent.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
+/// Local 1042 (row 1291): `CreateSessionRequest.no_default_agent` and optional `SessionCreated.agent` so a Room can be created without spawning an unwanted default idle agent.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1042;
