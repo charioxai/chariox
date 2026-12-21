@@ -63,10 +63,14 @@ function parseFlags(args: readonly string[]): Flags {
     const arg = args[index]!
     if (arg === "--project") flags.project = true
     else if (arg === "--revision" || arg === "--rename" || arg === "--replace" || arg === "--package" || arg === "--name" || arg === "--only") {
+      const key = arg.slice(2)
+      if (flags.values.has(key)) throw new SkillsCommandError(`${arg} is given twice`)
       const value = args[index + 1]
-      if (!value) throw new SkillsCommandError(`${arg} needs a value`)
-      flags.values.set(arg.slice(2), value)
+      if (!value || !value.trim() || value.startsWith("--")) throw new SkillsCommandError(`${arg} needs a value`)
+      flags.values.set(key, value)
       index += 1
+    } else if (arg.startsWith("--")) {
+      throw new SkillsCommandError(`unknown option ${arg}`)
     } else flags.positional.push(arg)
   }
   return flags
@@ -79,8 +83,19 @@ function parseState(value: string | undefined): SkillState | null {
 }
 
 function sourceFrom(value: string, revision: string | null): SkillInstallSource {
-  if (/^https?:\/\//.test(value)) return { kind: "url", url: value, pinned_revision: revision }
-  if (!value.startsWith("/")) throw new SkillsCommandError("give an absolute folder on the kernel machine or an https URL")
+  if (/^https?:\/\//.test(value)) {
+    let parsed: URL
+    try { parsed = new URL(value) } catch {
+      throw new SkillsCommandError("give a valid https URL or an absolute folder on the kernel machine")
+    }
+    if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || parsed.username || parsed.password) {
+      throw new SkillsCommandError("skill URL must be a credential-free http:// or https:// URL")
+    }
+    return { kind: "url", url: value, pinned_revision: revision }
+  }
+  if (!value.startsWith("/") || value.includes("\0") || !value.trim()) {
+    throw new SkillsCommandError("give an absolute folder on the kernel machine or an https URL")
+  }
   return { kind: "folder", path: value }
 }
 
@@ -116,9 +131,16 @@ export function createSkillsCommand(deps: SkillsCommandDeps): (args: readonly st
     body: { SkillsV2: SkillsV2Request },
     kind: K,
   ): Promise<Extract<SkillsV2Response, { kind: K }>> => {
-    const result = await deps.send(body)
-    if (result.kind !== kind) throw new SkillsCommandError(`the kernel answered ${result.kind} instead of ${kind}; refresh with /skills list`)
-    return result as Extract<SkillsV2Response, { kind: K }>
+    const result = await deps.send(body) as unknown
+    if (
+      typeof result !== "object" || result === null || Array.isArray(result)
+      || !Object.hasOwn(result, "kind") || typeof (result as { kind?: unknown }).kind !== "string"
+    ) {
+      throw new SkillsCommandError(`the kernel returned an unexpected response instead of ${kind}; refresh with /skills list`)
+    }
+    const typed = result as SkillsV2Response
+    if (typed.kind !== kind) throw new SkillsCommandError(`the kernel answered ${typed.kind} instead of ${kind}; refresh with /skills list`)
+    return typed as Extract<SkillsV2Response, { kind: K }>
   }
 
   const catalog = (): Promise<Catalog> => {
@@ -436,7 +458,10 @@ function formatReview(mutation: SkillCatalogMutation, preview: Preview): string 
     for (const file of skill.files) lines.push(`      ${file.path} · ${file.bytes} bytes${file.executable ? " · executable" : ""}`)
   }
   if (preview.collisions.length) lines.push(`  name collisions: ${preview.collisions.join(", ")}`)
-  lines.push(`Review expires ${new Date(preview.review_receipt.expires_at_ms).toISOString()}. /skills confirm publishes all of it together; /skills cancel discards it.`)
+  const expiresAt = preview.review_receipt.expires_at_ms
+  const expiryDate = typeof expiresAt === "number" && Number.isFinite(expiresAt) ? new Date(expiresAt) : null
+  const expiryLabel = expiryDate && !Number.isNaN(expiryDate.getTime()) ? expiryDate.toISOString() : "unknown"
+  lines.push(`Review expires ${expiryLabel}. /skills confirm publishes all of it together; /skills cancel discards it.`)
   return lines.join("\n")
 }
 
