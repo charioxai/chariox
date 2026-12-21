@@ -1048,16 +1048,7 @@ impl PromptStateOwner {
                 return Ok(outcome);
             }
         }
-        let key = PromptStateKey::new(session.id(), &agent_id);
-        let profile_transition_pending = owner.execution_transition_pending(&key)
-            || owner.agent_profile_waiting_for_settlement(&agent_id);
-        let continues_resumed_task =
-            continues_owner_resumed_task(&prompt) && !owner.queue_promotions.contains(&key);
-        // A paused task parks its notes on purpose; they resume with the task and
-        // must not hold back the owner's own prompt.
-        let backlog_parked = session
-            .metaagent_task(&agent_id)
-            .is_some_and(|task| task.status() == crate::session::MetaagentTaskStatus::Paused);
+        let backlog_parked = backlog_parked(session, &agent_id);
         let state = owner.ensure_agent_state(session, &agent_id);
         if let Some(reason) = state
             .queued_prompts
@@ -1067,21 +1058,7 @@ impl PromptStateOwner {
         {
             prompt.set_launch_wait(Some(reason.to_owned()));
         }
-        let should_start = {
-            // Detached queue promotion can still be preparing Project/Vault
-            // inputs after a profile claim is released or a run becomes ready.
-            // Its backlog reserves admission until the oldest turn is activated.
-            !force_queue
-                && !profile_transition_pending
-                && !self.holds_ended_turn(session.id(), &agent_id)
-                && state.active_prompt.is_none()
-                && (state.queued_prompts.is_empty()
-                    || backlog_parked
-                    || (continues_resumed_task && prompt.launch_wait().is_none())
-                    || state.sudo_holds(prompt.id()))
-                && state.sudo_admits(prompt.id())
-        };
-        if should_start {
+        if self.admission_starts(&mut owner, session, &prompt, force_queue) {
             let state = owner.ensure_agent_state(session, &agent_id);
             prompt.set_durable_initially_queued(false);
             prompt.set_durable_delivery(
@@ -2541,6 +2518,7 @@ impl PromptStateOwner {
         agent_id: &str,
         prompt_id: &str,
         prompt: impl Into<String>,
+        pending_goal: Option<crate::session::PendingGoal>,
         editor: &crate::attachment::RuntimeAttachment,
     ) -> Option<PromptQueueItem> {
         let mut owner =
@@ -2559,6 +2537,10 @@ impl PromptStateOwner {
         // MP-08/MP-11 R1: text and acquisition provenance change under one
         // queue lock. An automated edit cannot keep a human owner's request.
         *queued = queued.clone().with_source_attachment(editor);
+        // Row 1465: a queued `/goal` keeps its goal in step with its edited text.
+        if let Some(goal) = pending_goal {
+            queued.set_pending_goal(goal);
+        }
         Some(queued.clone())
     }
 
@@ -4339,7 +4321,66 @@ mod tests {
 #[path = "prompt_state/dispatch_intent_tests.rs"]
 mod dispatch_intent_tests;
 
+/// A paused task parks its notes on purpose; they resume with the task and must not hold back
+/// the owner's own prompt.
+fn backlog_parked(session: &RuntimeSession, agent_id: &str) -> bool {
+    session
+        .metaagent_task(agent_id)
+        .is_some_and(|task| task.status() == crate::session::MetaagentTaskStatus::Paused)
+}
+
 impl PromptStateOwner {
+    /// Whether admitting `prompt` now starts its turn rather than queueing it.
+    fn admission_starts(
+        &self,
+        owner: &mut PromptStateOwnerState,
+        session: &RuntimeSession,
+        prompt: &PromptQueueItem,
+        force_queue: bool,
+    ) -> bool {
+        let agent_id = prompt.target_agent_id();
+        let key = PromptStateKey::new(session.id(), agent_id);
+        let profile_transition_pending = owner.execution_transition_pending(&key)
+            || owner.agent_profile_waiting_for_settlement(agent_id);
+        let continues_resumed_task =
+            continues_owner_resumed_task(prompt) && !owner.queue_promotions.contains(&key);
+        let backlog_parked = backlog_parked(session, agent_id);
+        let state = owner.ensure_agent_state(session, agent_id);
+        // Admission inherits the backlog's launch wait (see the submit path).
+        let launch_wait = prompt.launch_wait().is_some()
+            || (!backlog_parked
+                && state
+                    .queued_prompts
+                    .iter()
+                    .any(|queued| queued.launch_wait().is_some()));
+        // Detached queue promotion can still be preparing Project/Vault
+        // inputs after a profile claim is released or a run becomes ready.
+        // Its backlog reserves admission until the oldest turn is activated.
+        !force_queue
+            && !profile_transition_pending
+            && !self.holds_ended_turn(session.id(), agent_id)
+            && state.active_prompt.is_none()
+            && (state.queued_prompts.is_empty()
+                || backlog_parked
+                || (continues_resumed_task && !launch_wait)
+                || state.sudo_holds(prompt.id()))
+            && state.sudo_admits(prompt.id())
+    }
+
+    /// Whether a prompt submitted now would wait in its agent's queue instead of starting
+    /// (Row 1465: a queued `/goal` starts its goal with its own turn).
+    pub(crate) fn admission_would_queue(
+        &self,
+        session: &RuntimeSession,
+        prompt: &PromptQueueItem,
+        force_queue: bool,
+    ) -> bool {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !self.admission_starts(&mut owner, session, prompt, force_queue)
+    }
+
     /// Holds (or, with `None`, forgets) the agent's turn whose removal is durable and whose
     /// settlement is not published yet; it stays held until `release_ended_turn`.
     pub(crate) fn hold_ended_turn(

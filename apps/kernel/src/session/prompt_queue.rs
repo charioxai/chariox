@@ -268,6 +268,9 @@ pub(crate) struct DurablePromptPrivateState {
     /// and no longer rewrites the prompt from its occurrences.
     #[serde(default, skip_serializing_if = "is_false_bool")]
     queued_text_edited: bool,
+    /// The goal this queued `/goal` prompt starts when its turn starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_goal: Option<PendingGoal>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -301,6 +304,15 @@ struct PromptPrivateMetadata {
     queued_notifications: Vec<QueuedNotification>,
     inbox_wakes: Vec<u64>,
     queued_text_edited: bool,
+    pending_goal: Option<PendingGoal>,
+}
+
+/// A `/goal` the owner sent while the agent was busy: it starts when its turn starts, so the goal
+/// never shows as working while its prompt waits in the queue (Row 1465).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingGoal {
+    pub(crate) objective: String,
+    pub(crate) minutes: u32,
 }
 
 /// One notification occurrence a queued prompt delivers: what happened, where it
@@ -375,6 +387,7 @@ impl DurablePromptPrivateState {
             queued_notifications: metadata.queued_notifications,
             inbox_wakes: metadata.inbox_wakes,
             queued_text_edited: metadata.queued_text_edited,
+            pending_goal: metadata.pending_goal,
         })
     }
 }
@@ -1052,6 +1065,19 @@ impl PromptQueueItem {
             .and_then(|metadata| metadata.operation_fingerprint.as_deref())
     }
 
+    /// The goal a queued `/goal` prompt starts when its turn starts (Row 1465).
+    pub(crate) fn pending_goal(&self) -> Option<&PendingGoal> {
+        self.private_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.pending_goal.as_ref())
+    }
+
+    pub(crate) fn set_pending_goal(&mut self, goal: PendingGoal) {
+        self.private_metadata
+            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
+            .pending_goal = Some(goal);
+    }
+
     pub(crate) fn durable_initially_queued(&self) -> Option<bool> {
         self.private_metadata
             .as_ref()
@@ -1296,6 +1322,7 @@ impl PromptQueueItem {
             && private.remote_steer_uncertainty.is_none()
             && !private.local_steer_submitted
             && !private.question_wait_stopped
+            && private.pending_goal.is_none()
         {
             self.private_metadata = None;
             self.restore_remote_steer_outcome_uncertainty(private.remote_steer_uncertainty.clone());
@@ -1331,6 +1358,7 @@ impl PromptQueueItem {
             queued_notifications: private.queued_notifications.clone(),
             inbox_wakes: private.inbox_wakes.clone(),
             queued_text_edited: private.queued_text_edited,
+            pending_goal: private.pending_goal.clone(),
         }));
         self.restore_remote_steer_outcome_uncertainty(private.remote_steer_uncertainty.clone());
     }

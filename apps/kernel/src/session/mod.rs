@@ -146,7 +146,9 @@ pub use types::{
     DEFAULT_WORKFLOW_SCHEDULE_MAX_RUNS, DEFAULT_WORKFLOW_WATCHDOG_MAX_WAKEUPS,
     OUTCOME_DETAIL_CHARS,
 };
-pub(crate) use types::{DurablePromptDeliveryPhase, DurablePromptPrivateState, QueuedNotification};
+pub(crate) use types::{
+    DurablePromptDeliveryPhase, DurablePromptPrivateState, PendingGoal, QueuedNotification,
+};
 pub(crate) use workflow_definition::{
     WorkflowCodeSourceDescriptor, WorkflowCodeStructureReplacement,
 };

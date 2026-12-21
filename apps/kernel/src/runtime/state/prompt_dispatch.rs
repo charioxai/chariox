@@ -894,7 +894,11 @@ impl KernelRuntimeState {
             };
             authorize()?;
             let admitted = self.owned.admit_agent_task(&prepared)?;
-            self.owned.admit_goal_prompt(&mut prepared)?;
+            let goal_waits = self.owned.goal_prompt_waits_in_queue(
+                &prepared,
+                awaiting_vault || prepared.prompt.launch_wait().is_some(),
+            )?;
+            self.owned.admit_goal_prompt(&mut prepared, goal_waits)?;
             let delegated_parent = self.delegated_prompt_parent()?;
             // Boxed: keeps the outer submission future small on deep call stacks.
             let submission = Box::pin(async {

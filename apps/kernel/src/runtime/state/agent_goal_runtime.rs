@@ -58,6 +58,35 @@ pub(crate) fn parse_goal_prompt(text: &str) -> Result<Option<GoalPrompt>, Daemon
     }))
 }
 
+/// Row 1465: the text and goal of an edited queued `/goal`. Plain text is the new objective with
+/// the same check-in interval; a new `/goal [--interval N] <objective>` is parsed and validated as
+/// at admission, and its objective becomes the text.
+pub(super) fn edited_queued_goal(
+    text: &str,
+    current: &crate::session::PendingGoal,
+) -> Result<(String, crate::session::PendingGoal), DaemonError> {
+    if let Some(goal) = parse_goal_prompt(text)? {
+        return Ok((
+            goal.objective.clone(),
+            crate::session::PendingGoal {
+                objective: goal.objective,
+                minutes: goal.minutes,
+            },
+        ));
+    }
+    let objective = text.trim();
+    if objective.is_empty() || objective.len() > ledger::goals::RESULT_LIMIT {
+        return Err(ledger::error("usage: /goal [--interval 1–60] <objective>"));
+    }
+    Ok((
+        objective.to_string(),
+        crate::session::PendingGoal {
+            objective: objective.to_string(),
+            minutes: current.minutes,
+        },
+    ))
+}
+
 pub(super) fn goal_resume_has_unsettled_turn(
     task: &AgentTaskExecution,
     active: Option<&str>,
@@ -115,49 +144,157 @@ impl KernelRuntimeOwnedState {
                 "only the room owner can start a goal on an ordinary room agent",
             ));
         }
-        if self
+        let tasks = self
             .durable_state_store
-            .agent_tasks(Some(session.id()), Some(agent.id()))?
-            .iter()
-            .any(|t| {
-                t.goal.is_some()
-                    && t.task_id != prepared.prompt.id()
-                    && !matches!(
-                        t.state,
-                        ledger::ExecutionState::Done | ledger::ExecutionState::Cancelled
-                    )
-            })
-        {
+            .agent_tasks(Some(session.id()), Some(agent.id()))?;
+        if tasks.iter().any(|t| {
+            t.goal.is_some()
+                && t.task_id != prepared.prompt.id()
+                && !matches!(
+                    t.state,
+                    ledger::ExecutionState::Done | ledger::ExecutionState::Cancelled
+                )
+        }) {
             return Err(ledger::error(
                 "this agent already has an unfinished goal; resume, edit or cancel it",
+            ));
+        }
+        let (active, queued) = self.prompt_state_owner.state_parts(&session, agent.id());
+        let queued_goal = active
+            .into_iter()
+            .chain(queued)
+            // A turn whose goal already started keeps the field; only a goal still waiting counts.
+            .any(|p| {
+                p.id() != prepared.prompt.id()
+                    && p.pending_goal().is_some()
+                    && !tasks
+                        .iter()
+                        .any(|t| t.task_id == p.id() && t.goal.is_some())
+            });
+        if queued_goal {
+            return Err(ledger::error(
+                "this agent already has a goal waiting in its queue; remove it from the queue first",
             ));
         }
         Ok(())
     }
 
+    /// Admits the goal a `/goal` prompt names. A prompt that will wait in its agent's queue keeps
+    /// the goal on the prompt and starts it when its turn starts (`start_pending_goal`): until
+    /// then the agent shows only the queued prompt, never a working goal (Row 1465).
     pub(super) fn admit_goal_prompt(
         &self,
         prepared: &mut crate::app::KernelPreparedPromptSubmission,
+        waits_in_queue: bool,
     ) -> Result<(), DaemonError> {
         let Some(goal) = parse_goal_prompt(prepared.prompt.prompt())? else {
             return Ok(());
         };
         self.validate_goal_prompt(prepared)?;
+        if waits_in_queue {
+            prepared.prompt = prepared
+                .prompt
+                .clone()
+                .with_prompt_text(goal.objective.clone());
+            prepared
+                .prompt
+                .set_pending_goal(crate::session::PendingGoal {
+                    objective: goal.objective,
+                    minutes: goal.minutes,
+                });
+            return Ok(());
+        }
+        self.start_goal(
+            &prepared.session_id,
+            prepared.prompt.id(),
+            goal.objective.clone(),
+            goal.minutes,
+        )?;
+        prepared.prompt = prepared.prompt.clone().with_prompt_text(goal.objective);
+        Ok(())
+    }
+
+    /// Whether a `/goal` prompt for a local agent waits behind other work: the queue owner would
+    /// queue it (the agent runs or queues a turn, or it is forced), or it waits for a provider
+    /// launch or a Vault unlock.
+    /// A remote agent's goal starts at admission as before; its worker owns the queue.
+    pub(super) fn goal_prompt_waits_in_queue(
+        &self,
+        prepared: &crate::app::KernelPreparedPromptSubmission,
+        queued_for_launch: bool,
+    ) -> Result<bool, DaemonError> {
+        if parse_goal_prompt(prepared.prompt.prompt())?.is_none() {
+            return Ok(false);
+        }
+        let agent_id = prepared.prompt.target_agent_id();
+        if self
+            .agent_store
+            .get_agent(agent_id)?
+            .remote_execution()
+            .is_some()
+        {
+            return Ok(false);
+        }
+        if queued_for_launch {
+            return Ok(true);
+        }
+        let session = self.session_store.get_session(&prepared.session_id)?;
+        Ok(self.prompt_state_owner.admission_would_queue(
+            &session,
+            &prepared.prompt,
+            prepared.force_queue,
+        ))
+    }
+
+    /// Starts the goal a queued `/goal` prompt carries once its turn binds its provider run.
+    /// A goal that cannot start leaves the turn running as ordinary work, with a log line.
+    pub(super) fn start_pending_goal(&self, room: &str, agent: &str, prompt: &str) {
+        let active = self
+            .session_store
+            .get_session(room)
+            .ok()
+            .and_then(|session| {
+                self.prompt_state_owner
+                    .active_prompt_for_agent(&session, agent)
+            });
+        let active_id = active.as_ref().map(|active| active.id().to_string());
+        let Some(active) = active.filter(|active| active.id() == prompt) else {
+            crate::logging::warn_with_fields(
+                "runtime.agent_goal",
+                "a turn bound its run while another prompt was active; a queued goal on it cannot start",
+                serde_json::json!({"room_id": room, "agent_id": agent, "prompt_id": prompt, "active_prompt_id": active_id}),
+            );
+            return;
+        };
+        let Some(goal) = active.pending_goal().cloned() else {
+            return;
+        };
+        if let Err(error) = self.start_goal(room, prompt, goal.objective, goal.minutes) {
+            crate::logging::warn_with_fields(
+                "runtime.agent_goal",
+                "a queued goal did not start with its turn",
+                serde_json::json!({"room_id": room, "agent_id": agent, "prompt_id": prompt, "error": error.to_string()}),
+            );
+        }
+    }
+
+    fn start_goal(
+        &self,
+        room: &str,
+        task: &str,
+        objective: String,
+        minutes: u32,
+    ) -> Result<(), DaemonError> {
         self.durable_state_store
             .agent_lifecycle(Operation::StartGoal {
-                task: prepared.prompt.id().into(),
-                owner: self
-                    .session_store
-                    .get_session(&prepared.session_id)?
-                    .owner_user_id()
-                    .into(),
+                task: task.into(),
+                owner: self.session_store.get_session(room)?.owner_user_id().into(),
                 // The owner typed the objective; Room protection covers values
                 // the product holds, never the owner's own text.
-                objective: goal.objective.clone(),
-                minutes: goal.minutes,
+                objective,
+                minutes,
                 now: crate::session::unix_epoch_ms(),
             })?;
-        prepared.prompt = prepared.prompt.clone().with_prompt_text(goal.objective);
         Ok(())
     }
 

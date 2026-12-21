@@ -264,6 +264,32 @@ impl<'a> KernelAgentService<'a> {
                 ),
             });
         }
+        // A queued `/goal` starts its goal with its own turn (Row 1465). The runtime dispatcher
+        // starts it when it binds the run; a queued turn this path sends (after a completed,
+        // cancelled or failed turn) starts it here.
+        if let Some(goal) = active.pending_goal().cloned() {
+            let owner = self
+                .app
+                .sessions
+                .get_session(session_id)?
+                .owner_user_id()
+                .to_string();
+            if let Err(error) = self.app.durable_state_store().agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::StartGoal {
+                    task: active.id().into(),
+                    owner,
+                    objective: goal.objective,
+                    minutes: goal.minutes,
+                    now: crate::session::unix_epoch_ms(),
+                },
+            ) {
+                crate::logging::warn_with_fields(
+                    "runtime.agent_goal",
+                    "a queued goal did not start with its turn",
+                    serde_json::json!({"room_id": session_id, "agent_id": agent_id, "prompt_id": active.id(), "error": error.to_string()}),
+                );
+            }
+        }
         let source_attachment_id = self
             .app
             .promoted_prompt_source_attachment_id(session_id, active.source_attachment_id())?;

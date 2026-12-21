@@ -1100,6 +1100,15 @@ impl KernelRuntimeOwnedState {
             .iter()
             .find(|prompt| prompt.id() == prompt_id)
         {
+            // A queued `/goal` starts its goal with its own turn (Row 1465); steered into the
+            // running turn it would never start.
+            if prompt.pending_goal().is_some() {
+                return Err(DaemonError::LocalTransport {
+                    operation: "steer queued prompt",
+                    message: "a queued /goal starts with its own turn; it cannot be steered into the current turn".into(),
+                }
+                .steer_not_submitted(true));
+            }
             if let Some((
                 target_home_prompt_id,
                 worker_provider_run_id,
@@ -2390,9 +2399,31 @@ impl KernelRuntimeOwnedState {
             "update queued prompt",
             "updated",
         )?;
+        // Row 1465: editing a queued `/goal` edits its goal: plain text is the new objective,
+        // and a new `/goal [--interval N] <objective>` is parsed and validated as at admission.
+        let (_, queued) = self.prompt_state_owner.state_parts(&session, agent_id);
+        let (prompt_text, pending_goal) = match queued
+            .iter()
+            .find(|queued| queued.id() == prompt_id)
+            .and_then(|queued| queued.pending_goal())
+        {
+            Some(current) => {
+                let (text, goal) =
+                    super::agent_goal_runtime::edited_queued_goal(prompt_text, current)?;
+                (text, Some(goal))
+            }
+            None => (prompt_text.to_string(), None),
+        };
         let prompt = self
             .prompt_state_owner
-            .update_queued_prompt(&session, agent_id, prompt_id, prompt_text, &attachment)
+            .update_queued_prompt(
+                &session,
+                agent_id,
+                prompt_id,
+                prompt_text,
+                pending_goal,
+                &attachment,
+            )
             .ok_or_else(|| DaemonError::LocalTransport {
                 operation: "update queued prompt",
                 message: format!(
