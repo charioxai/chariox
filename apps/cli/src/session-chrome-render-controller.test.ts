@@ -163,3 +163,14 @@ test("MP-08 / MP-10 OWNER-24 pending chrome identifies the selected session with
   assert(calls.some(line => line.includes("Loading session session-1")))
   assert(calls.every(line => !line.includes("Waiting room")))
 })
+
+test("session chrome render controller handles non-finite terminal width or summary column without blanking footer", () => {
+  const calls: string[] = []
+  const controller = createSessionChromeRenderController({
+    ...createDeps({ calls, attached: true, terminalWidth: Number.NaN }),
+    getFooterSummaryColumn: () => Number.NaN,
+  })
+  controller.apply()
+  const summary = calls.find((call) => call.startsWith("summary:"))!.split(":")[5]!
+  assert.match(summary, /Session session-1/)
+})

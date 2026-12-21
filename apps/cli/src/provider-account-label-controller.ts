@@ -42,8 +42,14 @@ export function createProviderAccountLabelController(deps: {
         // A lookup refusal can come from an older kernel's home-only namespace,
         // or before a managed replica is materialized. It is not proof that the
         // account cannot run. Definitive auth/capacity comes from profile data.
-        void deps.readProfile(family, reference).then(profile => {
-          if (profile.provider !== family) {
+        let pendingProfile: Promise<ProviderAccountProfile>
+        try {
+          pendingProfile = Promise.resolve(deps.readProfile(family, reference))
+        } catch (error) {
+          pendingProfile = Promise.reject(error)
+        }
+        void pendingProfile.then(profile => {
+          if (!profile || profile.provider !== family) {
             throw new Error("account observation does not match the selected profile")
           }
           return providerAccountDisplayLabel(profile)

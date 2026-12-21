@@ -17,10 +17,13 @@ export type SessionChromeUpdateController = {
 export function createSessionChromeUpdateController<TimerHandle>(
   options: SessionChromeUpdateControllerOptions<TimerHandle>,
 ): SessionChromeUpdateController {
+  const delayMs = Number.isFinite(options.delayMs) && options.delayMs > 0 ? options.delayMs : 0
   let pendingTimer: TimerHandle | undefined
+  let timerGeneration = 0
   let deferredUpdate = false
 
   const clearPendingTimer = () => {
+    timerGeneration += 1
     if (pendingTimer === undefined) {
       return
     }
@@ -56,10 +59,14 @@ export function createSessionChromeUpdateController<TimerHandle>(
       if (pendingTimer !== undefined) {
         return
       }
+      const generation = ++timerGeneration
       pendingTimer = options.scheduleTimer(() => {
+        if (generation !== timerGeneration) {
+          return
+        }
         pendingTimer = undefined
         applyOrDefer()
-      }, options.delayMs)
+      }, delayMs)
     },
     flush,
     flushDeferred() {
