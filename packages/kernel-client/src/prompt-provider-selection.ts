@@ -145,20 +145,28 @@ export function normalizePromptProvider(provider?: string | null): string | null
   return trimmed
 }
 
-// OpenCode runs report their backend provider (e.g. "openai").
-const harnessIds = new Set(["opencode", "codex", "claude-headless", "claude-p", "antigravity"])
 // Only the kernel commits a provider switch: a run describes its agent when it
 // runs the agent's provider or one of its turn substitutes, so a lagging run of
 // the previous provider cannot revert the switch.
 function runDescribesAgent(run: RuntimeProviderRun, agent: AgentInstance): boolean {
-  return sameHarness(run.provider, agent.provider)
+  return runMatchesProvider(run, agent.provider)
     || (agent.substitutes ?? []).some((substitute) =>
-      sameHarness(substitute.provider, run.provider)
+      runMatchesProvider(run, substitute.provider)
       && substitute.model === run.model
       && (!substitute.account_profile || substitute.account_profile === run.account_profile))
 }
 
-function sameHarness(left: string, right: string): boolean {
-  const harness = (id: string) => id === "claude" ? "claude-p" : harnessIds.has(id) ? id : "opencode"
-  return harness(left) === harness(right)
+function normalizeHarnessId(id: string): string {
+  return id === "claude" ? "claude-p" : id
+}
+
+function runMatchesProvider(run: RuntimeProviderRun, targetProvider: string): boolean {
+  const runProvider = normalizeHarnessId(run.provider)
+  const target = normalizeHarnessId(targetProvider)
+  if (runProvider === target) return true
+  if (target !== "opencode") return false
+  // OpenCode runs report their upstream backend provider (e.g. "openai") while
+  // adapter_key stays "opencode" (or a test stub carrying an opencode/ model ref).
+  const adapter = normalizeHarnessId(run.adapter_key)
+  return adapter === "opencode" || (adapter !== runProvider && run.model.startsWith("opencode/"))
 }

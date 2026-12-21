@@ -194,10 +194,10 @@ function toneForProvider(provider: string): PromptMetaTone {
   if (normalized.includes("openai") || normalized.includes("github")) {
     return "info"
   }
-  if (normalized.includes("anthropic") || normalized.includes("claude")) {
+  if (normalized.includes("anthropic")) {
     return "warning"
   }
-  if (normalized.includes("google") || normalized.includes("gemini") || normalized.includes("antigravity") || normalized.includes("deepseek")) {
+  if (normalized.includes("google") || normalized.includes("gemini") || normalized.includes("deepseek")) {
     return "success"
   }
   if (normalized.includes("xai") || normalized.includes("grok")) {
