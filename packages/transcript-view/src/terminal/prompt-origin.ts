@@ -40,26 +40,28 @@ export function terminalPromptOriginIsExternal(origin: string | null | undefined
 }
 
 export function normalizeTerminalPromptOrigin(origin: string | null | undefined): string | null {
-  const normalized = origin?.trim().toLowerCase()
+  if (typeof origin !== "string") return null
+  const normalized = origin.trim().toLowerCase()
   return normalized ? normalized : null
 }
 
 export function terminalSourceAttachmentImpliesCharioxPromptOrigin(
   sourceAttachmentId: string | null | undefined,
 ): boolean {
-  return sourceAttachmentId?.startsWith(WORKFLOW_PROMPT_SOURCE_ATTACHMENT_PREFIX) === true
+  return typeof sourceAttachmentId === "string" && sourceAttachmentId.startsWith(WORKFLOW_PROMPT_SOURCE_ATTACHMENT_PREFIX)
 }
 
 export function terminalPromptTextImpliesCharioxPromptOrigin(
   text: string | null | undefined,
 ): boolean {
-  return Boolean(text && WORKFLOW_PROMPT_TEXT_MARKERS.some((marker) => text.includes(marker)))
+  return typeof text === "string" && text.length > 0 && WORKFLOW_PROMPT_TEXT_MARKERS.some((marker) => text.includes(marker))
 }
 
 export function terminalPromptTextIsPrivateContinuation(
   text: string | null | undefined,
 ): boolean {
-  const normalized = text?.trim()
+  if (typeof text !== "string") return false
+  const normalized = text.trim()
   return normalized === "<metaagent-event/>"
     || Boolean(
       normalized
