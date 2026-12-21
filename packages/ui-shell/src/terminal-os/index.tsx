@@ -688,7 +688,19 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   }, [])
   const [uiPresence] = useState(() => createStore(noPresence))
   // The Apps an agent may open by name (`app.open_installed`): the machines' own lists, the ones the Apps launcher shows.
-  const uiSurface = <UiSurface host={host} navigator={navigator} outline={outline} enabled={session.status === "ready" && !popouts.child} presence={uiPresence}
+  const readyState = session.status === "ready" ? session.state : null
+  const uiSurfaceHasRoomTab = readyState !== null && readyState.desks.some(candidate => candidate.windows.some(frame => typeof activeTabForFrame(frame).roomId === "string"))
+  const uiSurfaceOutline = uiSurfaceHasRoomTab ? outline : kernelChoicesOutline
+  const uiSurfaceTheme = look.current().theme
+  const uiSurfaceSnapshot = useMemo(() => readyState ? {
+    state: readyState,
+    outline: uiSurfaceOutline,
+    dock: { kept: dock.preferences.kept, hidden: dock.preferences.hidden },
+    panel: { open: agentsPanel.open, pinned: agentsPanel.controls.pinned, width: agentsPanel.controls.width },
+    theme: uiSurfaceTheme,
+    compact,
+  } : null, [readyState, uiSurfaceOutline, dock.preferences.kept, dock.preferences.hidden, agentsPanel.open, agentsPanel.controls.pinned, agentsPanel.controls.width, uiSurfaceTheme, compact])
+  const uiSurface = <UiSurface host={host} navigator={navigator} outline={kernelChoicesOutline} enabled={session.status === "ready" && !popouts.child} presence={uiPresence}
     onSurfaceOpened={floating ? parkPhoneAssistant : undefined}
     context={session.status === "ready" && change ? {
       state: session.state, change, outline, currentKernel: selectedMachine.kernel, openers: actions,
@@ -699,7 +711,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
       panel: { open: agentsPanel.open, pinned: agentsPanel.controls.pinned, width: agentsPanel.controls.width, setOpen: agentsPanel.setOpen, setPinned: agentsPanel.controls.setPinned, setWidth: agentsPanel.controls.setWidth,
         choose: setPanelChoice },
     } : null}
-    snapshot={session.status === "ready" ? { state: session.state, outline, dock: { kept: dock.preferences.kept, hidden: dock.preferences.hidden }, panel: { open: agentsPanel.open, pinned: agentsPanel.controls.pinned, width: agentsPanel.controls.width }, theme: look.current().theme, compact } : null} />
+    snapshot={uiSurfaceSnapshot} />
   const focusPrompt = useCallback(() => {
     // On a phone the agents panel lies over the Prompt bar, as the Sidebar drawer did; it closes first.
     if (compact && agentsPanel.open) agentsPanel.setOpen(false)
@@ -720,10 +732,10 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     }
     focusPrompt()
   }, [compact, agentsPanel, host, focusPrompt])
-  const enforcedLock = useEnforcedDeviceLock(navigator, outline)
-  useDeviceAutoLock(navigator, outline)
+  const enforcedLock = useEnforcedDeviceLock(navigator, kernelChoicesOutline)
+  useDeviceAutoLock(navigator, kernelChoicesOutline)
   const screenLocked = Boolean(enforcedLock && !popouts.child)
-  const screenBlanked = useEnforcedScreenBlanked(outline) && !popouts.child
+  const screenBlanked = useEnforcedScreenBlanked(kernelChoicesOutline) && !popouts.child
   useEffect(() => {
     setPageScreenBlanked(screenBlanked)
     return () => setPageScreenBlanked(false)
@@ -842,21 +854,21 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const createAssistant = useCallback((machineId: KernelId | null) => {
     const startInput = personInput.current
     void import("./assistants/assistant-actions.js").then(m => m.runCreateAssistant({
-      machineId, outline, selectedKernel: selectedMachine.kernel, navigator, controller: assistantsController,
+      machineId, outline: kernelChoicesOutline, selectedKernel: selectedMachine.kernel, navigator, controller: assistantsController,
       existingCount: assistantRows.length,
       // Opening it finishes the person's own click: that is their navigation.
       openAssistant: row => { if (personInput.current === startInput) openAssistant(row) },
       announce,
     }))
-  }, [outline, selectedMachine.kernel, navigator, assistantsController, assistantRows.length, openAssistant, announce])
+  }, [kernelChoicesOutline, selectedMachine.kernel, navigator, assistantsController, assistantRows.length, openAssistant, announce])
   const mutateAssistant = useCallback((change: () => void | Promise<void>) => { void import("./assistants/assistant-actions.js").then(m => m.runAssistantMutation(change, announce)) }, [announce])
   const setDefaultAssistant = useCallback((key: string) => mutateAssistant(() => assistantsController.setDefault(key)), [mutateAssistant, assistantsController])
   const renameAssistant = useCallback((key: string, name: string) => mutateAssistant(() => assistantsController.rename(key, name)), [mutateAssistant, assistantsController])
   const deleteAssistant = useCallback((key: string) => mutateAssistant(() => assistantsController.remove(key)), [mutateAssistant, assistantsController])
   const ensureDefaultAssistant = useCallback(async (draft: EnsureDefaultAssistantInput): Promise<PersonAssistantRow | null> =>
-    (await import("./assistants/assistant-actions.js")).runEnsureDefaultAssistant({ draft, outline, controller: assistantsController, announce }),
-  [outline, assistantsController, announce])
-  const defaultAssistantTargetKernel = (selectedMachine.kernel?.id ?? outline[0]?.id)
+    (await import("./assistants/assistant-actions.js")).runEnsureDefaultAssistant({ draft, outline: kernelChoicesOutline, controller: assistantsController, announce }),
+  [kernelChoicesOutline, assistantsController, announce])
+  const defaultAssistantTargetKernel = (selectedMachine.kernel?.id ?? kernelChoicesOutline[0]?.id)
   const canEnsureDefaultAssistant = Boolean(providedAssistants)
     || Boolean(defaultAssistantTargetKernel && kernelEntryMaySupportAssistants(kernels.byId[defaultAssistantTargetKernel]))
   const phoneRow = phoneAssistant && assistantRows.find(row => assistantKey(row) === phoneAssistant.key)

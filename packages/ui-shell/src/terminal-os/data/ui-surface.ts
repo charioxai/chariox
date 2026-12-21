@@ -90,10 +90,18 @@ export function UiSurface({ host, navigator, outline, enabled, context, snapshot
     return () => { view.removeEventListener("focus", focused); view.removeEventListener("resize", resized) }
   }, [view])
 
-  const uiState = useMemo(() => snapshot ? shellUiState({ ...snapshot, identity, focusedAtMs, viewport }) : null, [snapshot, identity, focusedAtMs, viewport])
-  const stateKey = useMemo(() => uiState ? JSON.stringify(uiState) : null, [uiState])
-  const latestState = useRef(uiState)
-  latestState.current = uiState
-  useEffect(() => { if (stateKey && latestState.current) hub.setState(latestState.current) }, [hub, stateKey])
+  // Defer shellUiState assembly and JSON diffing to a post-paint effect so tap/transition renders never serialize state synchronously.
+  const lastPublishedRef = useRef<{ readonly hub: typeof hub; readonly stateKey: string } | null>(null)
+  useEffect(() => {
+    if (!snapshot) {
+      lastPublishedRef.current = null
+      return
+    }
+    const uiState = shellUiState({ ...snapshot, identity, focusedAtMs, viewport })
+    const stateKey = JSON.stringify(uiState)
+    if (lastPublishedRef.current?.hub === hub && lastPublishedRef.current.stateKey === stateKey) return
+    lastPublishedRef.current = { hub, stateKey }
+    hub.setState(uiState)
+  }, [hub, snapshot, identity, focusedAtMs, viewport])
   return null
 }

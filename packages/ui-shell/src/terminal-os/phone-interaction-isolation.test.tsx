@@ -11442,3 +11442,23 @@ test("1394 Wave 115: usePersonInboxWithLoaded preserves entry identity across he
   assert.match(indexSource, /const desktopTabLabel = useCallback\([\s\S]*?\[roomTabMetaKey\],/)
   assert.match(indexSource, /const desktopTabStatus = useCallback\([\s\S]*?\[roomTabMetaKey\],/)
 })
+
+test("1394 Wave 116: UiSurface defers shellUiState serialization post-paint and root lock/assistant/UiSurface hooks consume kernelChoicesOutline", async () => {
+  const { readFileSync } = await import("node:fs")
+
+  const uiSurfaceSource = readFileSync(new URL("../../src/terminal-os/data/ui-surface.ts", import.meta.url), "utf8")
+  // shellUiState and JSON.stringify must run inside useEffect (post-paint), never in synchronous render useMemo.
+  assert.doesNotMatch(uiSurfaceSource, /useMemo\(\(\) => snapshot \? shellUiState/)
+  assert.doesNotMatch(uiSurfaceSource, /useMemo\(\(\) => uiState \? JSON\.stringify/)
+  assert.match(uiSurfaceSource, /useEffect\(\(\) => \{[\s\S]*shellUiState\(\{ \.\.\.snapshot, identity, focusedAtMs, viewport \}\)[\s\S]*JSON\.stringify\(uiState\)[\s\S]*hub\.setState\(uiState\)/)
+
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /const uiSurfaceSnapshot = useMemo\(\(\) => readyState \? \{/)
+  assert.match(indexSource, /<UiSurface[^>]*outline=\{kernelChoicesOutline\}[\s\S]*snapshot=\{uiSurfaceSnapshot\}/)
+  assert.match(indexSource, /useEnforcedDeviceLock\(navigator, kernelChoicesOutline\)/)
+  assert.match(indexSource, /useDeviceAutoLock\(navigator, kernelChoicesOutline\)/)
+  assert.match(indexSource, /useEnforcedScreenBlanked\(kernelChoicesOutline\)/)
+  assert.match(indexSource, /runCreateAssistant\(\{[\s\S]*outline: kernelChoicesOutline/)
+  assert.match(indexSource, /runEnsureDefaultAssistant\(\{ draft, outline: kernelChoicesOutline/)
+  assert.match(indexSource, /defaultAssistantTargetKernel = \(selectedMachine\.kernel\?\.id \?\? kernelChoicesOutline\[0\]\?\.id\)/)
+})
