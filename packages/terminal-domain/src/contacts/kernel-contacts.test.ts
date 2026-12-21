@@ -14,6 +14,8 @@ import {
   contactsGetRequest,
   contactsImportVcardRequest,
   contactsListAllRequest,
+  contactsListPageLimit,
+  contactsServiceMinimumProtocolVersion,
   contactsPreviewImportRequest,
   contactsUndoImportRequest,
   contactsUpdateRequest,
@@ -325,4 +327,21 @@ test("a name-only edit keeps both flags and clearing either flag is explicit", a
       Device: { command: { op: "contacts", action: "update", ...fields, name: "New name", favorite, is_me: true } },
     })
   }
+})
+
+test("Row 1145: a contacts list page fits every kernel Contacts supports, so the oldest one never refuses the request", async () => {
+  // Protocol 1040 kernels hold 1 to 200 contacts per list call; 1041 raised the maximum to 2000.
+  assert.equal(contactsServiceMinimumProtocolVersion, 1040)
+  assert.ok(contactsListPageLimit >= 1 && contactsListPageLimit <= 200, `page ${contactsListPageLimit} must fit a 1040 kernel`)
+  const sent: KernelRequest[] = []
+  const client = createKernelContactsClient("k-1" as KernelId, {
+    send: async <T,>(request: KernelRequest): Promise<T> => {
+      sent.push(request)
+      return { Device: { result: { op: "contacts", contacts: { kind: "list", contacts: [], total: 0 } } } } as T
+    },
+  })
+  await client.list()
+  await client.list(undefined, undefined, 400)
+  assert.deepEqual(sent.map(r => (r as { Device: { command: { limit: number } } }).Device.command.limit), [contactsListPageLimit, contactsListPageLimit])
+  assert.deepEqual(contactsListAllRequest(), { Device: { command: { op: "contacts", action: "list", limit: contactsListPageLimit } } })
 })

@@ -23,8 +23,8 @@ export type {
 /** Minimum protocol version where `Device.Contacts` exists. */
 export const contactsServiceMinimumProtocolVersion = 1040
 
-/** Maximum contacts requested in one list call (matches OSS `CONTACTS_LIST_LIMIT_MAX`). */
-export const contactsListMaxLimit = 2000
+/** Contacts asked for in one list page: kernels from `contactsServiceMinimumProtocolVersion` (1040) take at most 200. */
+export const contactsListPageLimit = 200
 
 export type ContactDetail = Contact
 export type ContactDraft = ContactFields
@@ -240,7 +240,7 @@ const contactsReq = (command: ContactsCommand): KernelRequest => ({
   Device: { command: { op: "contacts", ...command } },
 })
 
-export const contactsListAllRequest = (query?: string, limit = contactsListMaxLimit, offset?: number): KernelRequest =>
+export const contactsListAllRequest = (query?: string, limit = contactsListPageLimit, offset?: number): KernelRequest =>
   contactsReq({
     action: "list",
     ...(query && query.trim() ? { query: query.trim() } : {}),
@@ -401,7 +401,7 @@ export function createKernelContactsClient(
   }
   return {
     kernelId,
-    list: (query, limit = contactsListMaxLimit, offset?: number) =>
+    list: (query, limit = contactsListPageLimit, offset?: number) =>
       send(contactsListAllRequest(query, limit, offset), readContactsListResponse, "Could not load contacts."),
     get: id =>
       send(contactsGetRequest(id), readContactDetailResponse, "Could not load this contact."),
