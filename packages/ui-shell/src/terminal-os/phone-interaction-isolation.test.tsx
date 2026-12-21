@@ -10502,3 +10502,44 @@ test("1394 Wave 102: ReadyDesktop memoizes DesktopActions and callbacks and root
   assert.match(indexSource, /const desktopTabStatus = useCallback\(/)
   assert.match(indexSource, /openApp=\{openDesktopApp\}[\s\S]*tabLabel=\{desktopTabLabel\} tabStatus=\{desktopTabStatus\}/)
 })
+
+test("1394 Wave 103: sameOutlineKernelChoices ignores Room/Agent/heartbeat churn while detecting kernel metadata and connectivity changes", async () => {
+  const { sameOutlineKernelChoices } = await import("./kernel-status.js")
+  const { readFileSync } = await import("node:fs")
+  const baseKernel = {
+    id: "k1",
+    name: "Phone",
+    machineName: "oneplus6",
+    lastSeenAt: 1000,
+    heartbeatAt: 1000,
+    connectivity: { state: "connected", protocol: 1041 },
+    connectivityLabel: "Connected",
+    machinePresence: "online",
+    availability: { machineUp: true, shown: true, listed: true },
+    roomList: { state: "ready" },
+    unreadAgentCount: 0,
+    projects: [],
+  } as unknown as Parameters<typeof sameOutlineKernelChoices>[0][number]
+
+  // Room/project/agent/unread/heartbeatAt-only churn must be treated as equal.
+  const churned = [{
+    ...baseKernel,
+    heartbeatAt: 2000,
+    unreadAgentCount: 5,
+    projects: [{ id: "p1", name: "Proj", pinned: false, rooms: [] }],
+  }] as unknown as Parameters<typeof sameOutlineKernelChoices>[0]
+  assert.equal(sameOutlineKernelChoices([baseKernel], churned), true)
+
+  // Real kernel rename, connectivity transition, availability flip, or lastSeenAt change must invalidate.
+  assert.equal(sameOutlineKernelChoices([baseKernel], [{ ...baseKernel, name: "Phone 2" }]), false)
+  assert.equal(sameOutlineKernelChoices([baseKernel], [{ ...baseKernel, connectivity: { state: "reconnecting", reason: "drop" } }]), false)
+  assert.equal(sameOutlineKernelChoices([baseKernel], [{ ...baseKernel, availability: { ...baseKernel.availability, listed: false } }]), false)
+  assert.equal(sameOutlineKernelChoices([baseKernel], [{ ...baseKernel, lastSeenAt: 2000 }]), false)
+  assert.equal(sameOutlineKernelChoices([baseKernel], []), false)
+
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /sameOutlineKernelChoices\(kernelChoicesOutlineRef\.current, outline\)/)
+  assert.match(indexSource, /kernels=\{kernelChoicesOutline\}/)
+  assert.match(indexSource, /outline=\{kernelChoicesOutline\} roomsStore=\{navigator\.rooms\}/)
+  assert.match(indexSource, /assistantMachines\.find\(kernel => kernel\.id === id\)\?\.name/)
+})

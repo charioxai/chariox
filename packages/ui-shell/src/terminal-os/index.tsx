@@ -94,6 +94,7 @@ import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { Clock } from "./calendar-clock.js"
 import { SystemBar } from "./system-bar.js"
 import { locateAudibleSources, muteAudibleSources, useAudibleBrowserTabs, type LocatedAudibleSource } from "./browser-audio.js"
+import { sameOutlineKernelChoices } from "./kernel-status.js"
 import { MachineChip, machineChipFocusedRoom, type MachineChipFocusedRoom } from "./machine-chip.js"
 import { AgentPresenceLayer, AgentPresencePill } from "./ui-actions/agent-presence-chunk.js"
 import { CameraInUsePill } from "./camera-indicator.js"
@@ -972,7 +973,12 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     phoneFocusedRoomRef.current = nextPhoneFocusedRoom
   }
   const phoneFocusedRoom = phoneFocusedRoomRef.current
-  const phoneMachineChip = useMemo(() => <MachineChip compact navigator={navigator} kernels={outline} focusedRoom={phoneFocusedRoom} />, [navigator, outline, phoneFocusedRoom])
+  const kernelChoicesOutlineRef = useRef<readonly OutlineKernel[]>([])
+  if (!sameOutlineKernelChoices(kernelChoicesOutlineRef.current, outline)) {
+    kernelChoicesOutlineRef.current = outline
+  }
+  const kernelChoicesOutline = kernelChoicesOutlineRef.current
+  const phoneMachineChip = useMemo(() => <MachineChip compact navigator={navigator} kernels={kernelChoicesOutline} focusedRoom={phoneFocusedRoom} />, [navigator, kernelChoicesOutline, phoneFocusedRoom])
   const phoneUsagePill = useMemo(() => <ProviderUsage compact navigator={navigator} storage={storage} principal={shellPrincipal} />, [navigator, storage, shellPrincipal])
   const activeDeskIdForPhone = desk?.id
   const onPhoneChooseWindow = useCallback((id: string, tab: string) => { if (activeDeskIdForPhone) chooseOverviewWindow(activeDeskIdForPhone, id, tab) }, [activeDeskIdForPhone, chooseOverviewWindow])
@@ -1078,7 +1084,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   }), [popouts.changeWindows])
   const onSelectPhoneAssistant = useCallback((key: string) => setPhoneAssistant(current => current && { ...current, key, focused: true }), [])
   const onClosePhoneAssistant = useCallback(() => setPhoneAssistant(null), [])
-  const machineNameOf = useCallback((id: string) => outline.find(kernel => kernel.id === id)?.name, [outline])
+  const machineNameOf = useCallback((id: string) => assistantMachines.find(kernel => kernel.id === id)?.name, [assistantMachines])
   useLayoutEffect(() => {
     if (!hasPhoneWindow) return
     host.dataset.phoneWindow = "true"
@@ -1128,7 +1134,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         agentPresence={phoneAgentPresence}
         audioIndicator={phoneAudioIndicator}
         onCloseTab={onPhoneCloseTab}
-        outline={outline} roomsStore={navigator.rooms}
+        outline={kernelChoicesOutline} roomsStore={navigator.rooms}
         machine={phoneMachineChip}
         usage={phoneUsagePill}
         onDesk={returnToDesk} onDesks={onOpenDesks} onChoose={onPhoneChooseWindow}

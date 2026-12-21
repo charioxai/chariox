@@ -91,6 +91,28 @@ export function kernelConnectivitySignature(connectivity: KernelConnectivity | n
   }
 }
 
+/** Shallow equality over the kernel-level fields of `OutlineKernel` (ignoring Room/Project/Agent/heartbeat churn) for phone bar and MachineChip stability. */
+export function sameOutlineKernelChoices(prev: readonly OutlineKernel[], next: readonly OutlineKernel[]): boolean {
+  if (prev === next) return true
+  if (prev.length !== next.length) return false
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i]!
+    const b = next[i]!
+    if (
+      a.id !== b.id
+      || a.name !== b.name
+      || a.machineName !== b.machineName
+      || a.lastSeenAt !== b.lastSeenAt
+      || a.machinePresence !== b.machinePresence
+      || a.availability.machineUp !== b.availability.machineUp
+      || a.availability.shown !== b.availability.shown
+      || a.availability.listed !== b.availability.listed
+      || kernelConnectivitySignature(a.connectivity) !== kernelConnectivitySignature(b.connectivity)
+    ) return false
+  }
+  return true
+}
+
 /** Subscribes selectively to one kernel's derived connectivity so heartbeats with unchanged connectivity do not re-render. */
 export const LiveKernelStatus = memo(function LiveKernelStatus({ kernelsStore, id, name }: {
   readonly kernelsStore: { readonly subscribe: (fn: () => void) => () => void; readonly get: () => KernelsState }
