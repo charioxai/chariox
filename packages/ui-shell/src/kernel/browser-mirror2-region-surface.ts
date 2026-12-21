@@ -45,12 +45,14 @@ const watchOverlayMovement = (element: Element, rootDoc: Document, owner: Docume
     coalesced()
   }
   const scrollTargets = new Set<EventTarget>([rootDoc])
+  const docTargets = new Set<Document>([rootDoc])
   const resizeViews = new Set<Window>()
   if (rootDoc.defaultView) resizeViews.add(rootDoc.defaultView)
   for (let at: Element | null = element, depth = 0; at && depth < 64; depth++) {
     const nodeDoc: Document | null = at.ownerDocument
     if (nodeDoc) {
       scrollTargets.add(nodeDoc)
+      docTargets.add(nodeDoc)
       if (nodeDoc.defaultView) resizeViews.add(nodeDoc.defaultView)
     }
     const root = at.getRootNode?.() as (Node & { host?: Element }) | undefined
@@ -67,20 +69,27 @@ const watchOverlayMovement = (element: Element, rootDoc: Document, owner: Docume
     cleanups.push(() => view.removeEventListener?.('resize', schedule))
   }
   if (observeResize) {
-    for (const type of ['load', 'transitionend', 'animationend'] as const) {
-      rootDoc.addEventListener?.(type, coalesced, { capture: true, passive: true })
-      cleanups.push(() => rootDoc.removeEventListener?.(type, coalesced, true))
+    for (const d of docTargets) {
+      for (const type of ['load', 'transitionend', 'animationend'] as const) {
+        d.addEventListener?.(type, coalesced, { capture: true, passive: true })
+        cleanups.push(() => d.removeEventListener?.(type, coalesced, true))
+      }
+      d.fonts?.addEventListener?.('loadingdone', coalesced)
+      cleanups.push(() => d.fonts?.removeEventListener?.('loadingdone', coalesced))
     }
-    rootDoc.fonts?.addEventListener?.('loadingdone', coalesced)
-    cleanups.push(() => rootDoc.fonts?.removeEventListener?.('loadingdone', coalesced))
     const RO = owner.defaultView?.ResizeObserver ?? globalThis.ResizeObserver
     if (typeof RO === 'function') {
       try {
         const ro = new RO(schedule)
         const targets = new Set<Element>([element])
         if (element.parentElement) targets.add(element.parentElement)
-        if (rootDoc.body) targets.add(rootDoc.body)
-        if (rootDoc.documentElement) targets.add(rootDoc.documentElement)
+        for (let slot = element.assignedSlot, depth = 0; slot && depth < 16; slot = slot.assignedSlot, depth++) {
+          if (slot.parentElement) targets.add(slot.parentElement)
+        }
+        for (const d of docTargets) {
+          if (d.body) targets.add(d.body)
+          if (d.documentElement) targets.add(d.documentElement)
+        }
         for (const t of targets) { try { ro.observe(t) } catch { /* fake target */ } }
         cleanups.push(() => ro.disconnect())
       } catch { /* test fake element */ }
@@ -93,7 +102,7 @@ const watchOverlayMovement = (element: Element, rootDoc: Document, owner: Docume
           try { mo.observe(at, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] }) } catch { /* fake node */ }
           const root = at.getRootNode?.() as (Node & { host?: Element }) | undefined
           const frame: Element | null | undefined = at.ownerDocument?.defaultView?.frameElement
-          at = at.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null) ?? (frame && frame.ownerDocument !== owner ? frame : null)
+          at = at.assignedSlot ?? at.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null) ?? (frame && frame.ownerDocument !== owner ? frame : null)
         }
         cleanups.push(() => mo.disconnect())
       } catch { /* test fake element */ }
