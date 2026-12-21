@@ -4,7 +4,9 @@
 // (with bounded OIDC/WorkOS/Auth0 redirect tracking during /auth/ sign-in), never embeds a
 // general-purpose browser, and fences renderer permissions away from untrusted/srcdoc frames.
 
-export const DEFAULT_CLOUD_CONTROL_PLANE_URL = "https://chariox.com"
+import { DEFAULT_CONTROL_PLANE_URL } from "@chariox/kernel-client/default-control-plane"
+
+export const DEFAULT_CLOUD_CONTROL_PLANE_URL = DEFAULT_CONTROL_PLANE_URL
 export const MAX_AUTH_ORIGIN_HOPS = 6
 export const ELECTRON_ERR_ABORTED = -3
 export const ELECTRON_ERR_CONNECTION_REFUSED = -102
