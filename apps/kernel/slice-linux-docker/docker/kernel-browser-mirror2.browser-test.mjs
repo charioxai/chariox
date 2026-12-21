@@ -4359,3 +4359,75 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: first-paint CSS pruning keeps Tailwind escaped brackets/parens/hashes/variants, quoted attrs, non-ASCII, and newline combinators', () => mirrored(
+  `<meta charset="utf-8"><link rel="stylesheet" href="/tw.css">
+   <div class="w-[120px] bg-[#123456] bg-(--brand) [&_svg]:size-4 dark:hover:text-white md:before:block sm:focus:ring café" id="résumé">
+     <svg></svg>
+     <a class="attr-hit" data-x="a) b:hover" href="/x">link</a>
+   </div>
+   <section><span class="ml-hit">a</span><span class="ml-hit">b</span><span class="ml-hit">c</span></section>`,
+  async ({ next, host, subscription_id }) => {
+    const first = await next();
+    const style = first.nodes.find(row => row[2] === 'style');
+    const css = style?.[4]?.css ?? first.sheets?.[style?.[4]?.css_ref] ?? '';
+    assert(css.length > 0, 'first-paint stylesheet present');
+    for (const [label, needle] of [
+      ['arbitrary width [120px]', 'rgb(11, 12, 13)'],
+      ['arbitrary hex color [#123456]', 'rgb(14, 15, 16)'],
+      ['Tailwind v4 (--brand)', 'rgb(17, 18, 19)'],
+      ['arbitrary variant [&_svg]:size-4', 'rgb(20, 21, 22)'],
+      ['escaped dark:hover variant', 'rgb(23, 24, 25)'],
+      ['escaped md:before variant', 'rgb(26, 27, 28)'],
+      ['escaped sm:focus variant', 'rgb(29, 30, 31)'],
+      ['quoted paren/colon attr selector', 'rgb(32, 33, 34)'],
+      ['non-ASCII class .café', 'rgb(35, 36, 37)'],
+      ['non-ASCII id #résumé', 'rgb(38, 39, 40)'],
+      ['newline descendant combinator', 'rgb(41, 42, 43)'],
+    ]) {
+      assert(css.includes(needle), `first-paint pruned CSS must keep ${label} (${needle})`);
+    }
+    assert(!css.includes('rgb(99, 98, 97)'), 'unused Tailwind/filler rules must still be pruned on first paint');
+
+    // Cross-origin raw selector pruning (usedSelectors) preserves raw whitespace combinators & escapes too.
+    const stream = host.mirror.streams.get(subscription_id);
+    const bits = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.usedSelectors(${JSON.stringify(style[4] ? `n${first.nodes.reduce((n, row) => (row === style ? -n - row[0] : n < 0 ? n : n + row[0]), 0) * -1}` : 'n1')}, ${JSON.stringify([
+      '.w-\\[120px\\]',
+      '.bg-\\[\\#123456\\]',
+      '.bg-\\(--brand\\)',
+      '.\\[\\&_svg\\]\\:size-4',
+      '.dark\\:hover\\:text-white:hover',
+      '.md\\:before\\:block::before',
+      '.sm\\:focus\\:ring:focus',
+      'a[data-x="a) b:hover"].attr-hit',
+      '.café',
+      '#résumé',
+      'section\n.ml-hit',
+      'section\t.ml-hit',
+      '.w-\\[999px\\]',
+      '.dark\\:hover\\:text-black:hover',
+    ])})`);
+    assert.equal(bits, '11111111111100', `usedSelectors bitmask should keep all 12 matched raw selectors and prune both unused ones (got ${bits})`);
+  },
+  {
+    '/tw.css': {
+      type: 'text/css; charset=utf-8',
+      body: [
+        '.w-\\[120px\\]{color:rgb(11, 12, 13)}',
+        '.bg-\\[\\#123456\\]{color:rgb(14, 15, 16)}',
+        '.bg-\\(--brand\\){color:rgb(17, 18, 19)}',
+        '.\\[\\&_svg\\]\\:size-4{color:rgb(20, 21, 22)}',
+        '.dark\\:hover\\:text-white:hover{color:rgb(23, 24, 25)}',
+        '.md\\:before\\:block::before{color:rgb(26, 27, 28)}',
+        '.sm\\:focus\\:ring:focus{color:rgb(29, 30, 31)}',
+        'a[data-x="a) b:hover"].attr-hit{color:rgb(32, 33, 34)}',
+        '.café{color:rgb(35, 36, 37)}',
+        '#résumé{color:rgb(38, 39, 40)}',
+        'section\n.ml-hit{color:rgb(41, 42, 43)}',
+        '.w-\\[999px\\]{color:rgb(99, 98, 97)}',
+        '.dark\\:hover\\:text-black:hover{color:rgb(99, 98, 97)}',
+        ...Array.from({ length: 2000 }, (_, i) => `.unused-${i}{color:rgb(99, 98, 97)}`),
+      ].join('\n'),
+    },
+  },
+));

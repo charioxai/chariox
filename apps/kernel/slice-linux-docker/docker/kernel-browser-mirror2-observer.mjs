@@ -413,9 +413,23 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // GATE-bytes: a first paint carries only the style rules some node under the sheet's root matches now
     // (state pseudo-classes and pseudo-elements ignored; an unparseable selector is kept); every other rule
     // (@font-face, @keyframes, ...) stays. The kernel asks for the full text once the page is quiet.
-    const DYNAMIC = /::?(?:before|after|marker|placeholder|selection|first-line|first-letter|backdrop|file-selector-button|-webkit-[\w-]+|-moz-[\w-]+)|:(?:hover|active|focus-visible|focus-within|focus|visited|target)(?![\w-])/g;
+    const DYNAMIC = /\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(::?(?:before|after|marker|placeholder|selection|first-line|first-letter|backdrop|file-selector-button|-webkit-[\w-]+|-moz-[\w-]+)(?![\w-])|:(?:hover|active|focus-visible|focus-within|focus|visited|target)(?![\w-]))/gi;
     // Top-level pieces of a selector, split where `at` says (commas, or combinators for the rightmost compound).
-    const split = (text, at) => { const out = []; let depth = 0, start = 0; for (let i = 0; i < text.length; i++) { const c = text[i]; if (c === '\\') i++; else if (c === '(' || c === '[') depth++; else if (c === ')' || c === ']') depth--; else if (!depth && at(c)) { out.push(text.slice(start, i)); start = i + 1; } } out.push(text.slice(start)); return out; };
+    const split = (text, at) => {
+      const out = []; let depth = 0, quote = '', start = 0;
+      for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (c === '\\') { i++; continue; }
+        if (quote) { if (c === quote) quote = ''; continue; }
+        if (c === '"' || c === "'") { quote = c; continue; }
+        if (c === '(' || c === '[') depth++;
+        else if (c === ')' || c === ']') depth = Math.max(0, depth - 1);
+        else if (!depth && at(c)) { out.push(text.slice(start, i)); start = i + 1; }
+      }
+      out.push(text.slice(start));
+      return out;
+    };
+    const IDENT = /(?:[\w-]|[^\x00-\x7f]|\\.)+/y;
     // The document's classes, ids and tags (per root, until the next mutation) reject most unused selectors
     // without a query: a member whose rightmost compound names one the document lacks cannot match. The index also
     // lists the elements per class, id and tag, so a member is checked against the few elements its rightmost compound
@@ -430,17 +444,49 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       const { classes, ids, tags, cache } = usedIndex;
       // The shortest element list the member's rightmost compound names, [] when the document lacks one of its names,
-      // or null when only a query can tell (escaped or namespaced names, quirks mode, no tag, class or id).
+      // or null when only a query can tell (hex-escaped or namespaced names, quirks mode, no tag, class or id).
       const candidates = member => {
-        const last = split(member, c => c === ' ' || c === '>' || c === '+' || c === '~').at(-1);
-        if (/\\[0-9a-fA-F]|\|/.test(last) || document.compatMode === 'BackCompat') return null;
-        let flat = '', depth = 0; for (const c of last) { if (c === '(' || c === '[') depth++; else if (c === ')' || c === ']') { depth--; continue; } if (!depth) flat += c; }
-        const name = token => token.replace(/\\(.)/g, '$1'), tag = /^[a-zA-Z][\w-]*/.exec(flat)?.[0];
-        let best = null;
+        const last = split(member, c => /\s/.test(c) || c === '>' || c === '+' || c === '~').at(-1);
+        if (!last || /\\[0-9a-fA-F]|\|/.test(last) || document.compatMode === 'BackCompat') return null;
+        let flat = '', depth = 0, quote = '';
+        for (let i = 0; i < last.length; i++) {
+          const c = last[i];
+          if (c === '\\') { if (!depth) flat += last.slice(i, i + 2); i++; continue; }
+          if (quote) { if (c === quote) quote = ''; continue; }
+          if (c === '"' || c === "'") { quote = c; continue; }
+          if (c === '(' || c === '[') depth++;
+          else if (c === ')' || c === ']') depth = Math.max(0, depth - 1);
+          else if (!depth) flat += c;
+        }
+        if (depth || quote) return null;
+        const name = token => token.replace(/\\(.)/g, '$1');
+        let best = null, pos = 0;
         const narrow = list => { if (!list) return false; if (!best || list.length < best.length) best = list; return true; };
-        if (tag && !narrow(tags.get(tag.toLowerCase()))) return [];
-        for (const [, token] of flat.matchAll(/\.((?:[\w-]|\\.)+)/g)) if (!narrow(classes.get(name(token)))) return [];
-        for (const [, token] of flat.matchAll(/#((?:[\w-]|\\.)+)/g)) if (!narrow(ids.get(name(token)))) return [];
+        if (pos < flat.length && !'.#:*'.includes(flat[pos])) {
+          IDENT.lastIndex = 0;
+          const tag = IDENT.exec(flat)?.[0];
+          if (!tag) return null;
+          if (!narrow(tags.get(name(tag).toLowerCase()))) return [];
+          pos = IDENT.lastIndex;
+        }
+        while (pos < flat.length) {
+          const ch = flat[pos];
+          if (ch === '.' || ch === '#') {
+            IDENT.lastIndex = ++pos;
+            const token = IDENT.exec(flat)?.[0];
+            if (!token) return null;
+            if (!narrow((ch === '.' ? classes : ids).get(name(token)))) return [];
+            pos = IDENT.lastIndex;
+          } else if (ch === ':') {
+            while (flat[pos] === ':') pos++;
+            IDENT.lastIndex = pos;
+            if (IDENT.exec(flat)) pos = IDENT.lastIndex;
+          } else if (ch === '*') {
+            pos++;
+          } else {
+            return null;
+          }
+        }
         return best;
       };
       // `:scope` and pseudo-elements mean something else to Element.matches than to a document query. A long list
@@ -451,7 +497,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       };
       const matches = selector => {
         // A cross-origin sheet is pruned after the sanitizer: its href values and `:target` read as the page wrote them.
-        const plain = selector.replace(/\[(\s*)chariox-(href|src)(?=\s*[~|^$*]?=)/gi, '[$1$2').replace(/\[chariox-target\]/g, '').replace(DYNAMIC, '');
+        const plain = selector.replace(/\[(\s*)chariox-(href|src)(?=\s*[~|^$*]?=)/gi, '[$1$2').replace(/\[chariox-target\]/g, '').replace(DYNAMIC, (match, dyn) => (dyn ? '' : match));
         if (!plain.trim() || /(^|,)\s*(,|$)/.test(plain)) return true;
         try { return split(plain, c => c === ',').some(member => used(member.trim())); } catch { return true; }
       };
