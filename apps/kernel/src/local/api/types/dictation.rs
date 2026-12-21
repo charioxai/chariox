@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel dictation: speech-to-text on the kernel the user is connected to.
 use super::*;
 

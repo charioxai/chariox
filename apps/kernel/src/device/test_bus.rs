@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A private D-Bus for device tests: the real daemon, a socket in the test's own directory.
 use std::os::fd::AsRawFd;
 use std::process::{Child, Command, Stdio};

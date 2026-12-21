@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The machine's desktop notification service (`org.freedesktop.Notifications` on the session
 //! bus), which a phone shell or a desktop serves to show notifications. The kernel shows the
 //! owner's Inbox cards there, so they appear where the machine's own notifications do with no

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Service parity room commands (Rows 1139–1141): `files`, `notifications` and `machines`, found through
 //! chariox.commands.docs/search and run with chariox.room.run_command, never listed as tools. Each runs the
 //! same kernel request the person's UI button uses.

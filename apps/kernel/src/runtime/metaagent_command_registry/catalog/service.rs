@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::super::{MetaCommandDoc, MetaCommandPolicy};
 
 /// Rows 1139–1141: the person's Files, Notifications and Machines buttons as room commands. The

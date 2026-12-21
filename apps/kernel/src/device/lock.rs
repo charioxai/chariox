@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Device screen lock (Row 1013 / plan 3c): Chariox PIN lock and Linux desktop shell lock
 //! observation. While locked, the kernel refuses agent inference and data requests from the
 //! device's own screen, including across browser reloads.

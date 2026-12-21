@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Exercise the release transaction with real files and an isolated service manager."""
 import hashlib
 import io

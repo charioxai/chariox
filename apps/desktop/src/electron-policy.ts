@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Pure launch, navigation, popup, and permission policy for the Chariox Electron host.
 // Keeps Electron strictly on Chariox's own local kernel UI or configured Cloud control plane

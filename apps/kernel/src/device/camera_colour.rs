@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Sensor colour calibration for Linux `libcamerasrc` pipelines (shared by viewfinder preview, still photos, and
 //! video recording), scoped by the device pack ([`ColourScope`]). On uncalibrated sensors (for example the OnePlus 6
 //! `sdm845` `imx376` and `imx371` under `libcamera 0.4.0`,

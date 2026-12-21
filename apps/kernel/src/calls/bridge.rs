@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Call audio bridge: the call audio path the calls service starts and stops with each call, and a test loopback.
 
 use std::collections::BTreeMap;

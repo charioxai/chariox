@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel phone call service: ModemManager backend, person-owned call policy, and audio bridge.
 
 mod agent_book;

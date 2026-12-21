@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! ModemManager's signals for the calls service.
 //!
 //! A `gdbus monitor` child follows ModemManager on the system bus; every call or modem change it reports makes

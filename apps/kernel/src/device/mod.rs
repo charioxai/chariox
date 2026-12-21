@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Device services: a phone's system controls (Wi-Fi, Bluetooth, mobile data, sound, brightness,
 //! battery, contacts) on the standard Linux services the desktop shell uses, so Chariox and the
 //! phone's own apps always see the same state. Clients and agents reach them through one kernel
