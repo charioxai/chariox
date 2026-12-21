@@ -433,8 +433,8 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     const doc = targetEl.ownerDocument
     const Observer = doc.defaultView?.MutationObserver
     if (!Observer || !doc.body) return
-    // Observe the nearest containing subtree (e.g. .prompt-bar) instead of the entire document body.
-    const scopeRoot = targetEl.closest<HTMLElement>(".prompt-bar, dialog, .shell-overlay, .window-frame") ?? doc.body
+    // Observe direct childList along the focused target's ancestor chain instead of subtree: true on .window-frame/doc.body
+    // so streaming Room/terminal updates inside the window never wake the disconnect observer.
     const observer = new Observer(() => {
       if (!isTargetConnected(activeTarget)) {
         activeTargetRef.current = null
@@ -442,7 +442,9 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
         closeKeyboard(false)
       }
     })
-    observer.observe(scopeRoot, { childList: true, subtree: true })
+    for (let parent = targetEl.parentElement; parent; parent = parent.parentElement) {
+      observer.observe(parent, { childList: true })
+    }
     return () => observer.disconnect()
   }, [visible, activeTarget, closeKeyboard])
 
@@ -469,8 +471,20 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     const TitleObserver = view.MutationObserver
     let titleObserver: MutationObserver | null = null
     if (TitleObserver && doc.head) {
-      titleObserver = new TitleObserver(() => ensureTitleSentinel())
-      titleObserver.observe(doc.head, { childList: true, subtree: true, characterData: true })
+      let observedTitle = doc.querySelector("title")
+      const observeTitle = () => {
+        if (!titleObserver || !doc.head) return
+        titleObserver.disconnect()
+        titleObserver.observe(doc.head, { childList: true })
+        observedTitle = doc.querySelector("title")
+        if (observedTitle) titleObserver.observe(observedTitle, { childList: true, characterData: true, subtree: true })
+      }
+      titleObserver = new TitleObserver(() => {
+        const currentTitle = doc.querySelector("title")
+        if (currentTitle !== observedTitle) observeTitle()
+        ensureTitleSentinel()
+      })
+      observeTitle()
     }
 
     const ownsMirrorFrame = (node: Node | null): boolean => {

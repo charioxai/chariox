@@ -12130,3 +12130,102 @@ test("1394 Wave 128: Tooltip skips touch pointerover layout/observer work and us
     else delete (window as unknown as { visualViewport?: unknown }).visualViewport
   }
 })
+
+test("1394 Wave 129: useNewRoomWarmth skips touch pointerover and PhoneStatusBar skips redundant fieldFocused deletes on non-field focus", async () => {
+  const { useNewRoomWarmth } = await import("./use-new-room-warmth.js")
+  const { default: PhoneStatusBar } = await import("./phone-status-bar.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  const roomBtn = document.createElement("button")
+  roomBtn.type = "button"
+  roomBtn.dataset.dockItem = "room"
+  const plainBtn = document.createElement("button")
+  plainBtn.type = "button"
+  const mount = document.createElement("div")
+  host.append(roomBtn, plainBtn, mount)
+  document.body.appendChild(host)
+
+  let warmCalls = 0
+  const fakeNav = {
+    kernels: {
+      subscribe: () => () => {},
+      get: () => ({
+        order: ["k-1"],
+        byId: {
+          "k-1": {
+            id: "k-1",
+            name: "k1",
+            machineName: "m1",
+            lastSeenAt: 1,
+            machinePresence: "running",
+            listed: true,
+            connectivity: { state: "ready" },
+            link: { state: "ready" },
+          },
+        },
+      }),
+    },
+    warmLaunch: () => { warmCalls += 1 },
+    phoneStatus: () => ({ subscribe: () => () => {}, get: () => null }),
+    device: () => ({
+      power: { subscribe: () => () => {}, get: () => null },
+      mobile: { subscribe: () => () => {}, get: () => null },
+      bluetooth: { subscribe: () => () => {}, get: () => null },
+      wifi: { subscribe: () => () => {}, get: () => null },
+      airplane: { subscribe: () => () => {}, get: () => null },
+      notifications: { subscribe: () => () => {}, get: () => null },
+      camera: { subscribe: () => () => {}, get: () => null },
+    }),
+  } as unknown as Parameters<typeof useNewRoomWarmth>[0]
+
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  function Harness() {
+    useNewRoomWarmth(fakeNav, host)
+    return <DataProvider store={store}>
+      <PhoneStatusBar navigator={fakeNav} kernel={null} height={28} onDesk={() => {}} onSettings={() => {}} cards={[]} openApp={() => {}} />
+    </DataProvider>
+  }
+
+  const root = createRoot(mount)
+  const origRemoveAttr = window.Element.prototype.removeAttribute
+  let fieldFocusedDeletes = 0
+  try {
+    await act(async () => { root.render(<Harness />) })
+    warmCalls = 0
+
+    // Touch pointerover must not trigger warmLaunch (pointerdown covers touch taps).
+    const touchOver = new window.Event("pointerover", { bubbles: true })
+    Object.defineProperty(touchOver, "pointerType", { value: "touch" })
+    roomBtn.dispatchEvent(touchOver)
+    assert.strictEqual(warmCalls, 0, "touch pointerover must skip useNewRoomWarmth")
+
+    // Mouse pointerover and touch pointerdown still warm normally.
+    const mouseOver = new window.Event("pointerover", { bubbles: true })
+    Object.defineProperty(mouseOver, "pointerType", { value: "mouse" })
+    roomBtn.dispatchEvent(mouseOver)
+    assert.ok(warmCalls >= 1, "mouse pointerover still warms New Room")
+
+    const beforeDown = warmCalls
+    const touchDown = new window.Event("pointerdown", { bubbles: true })
+    Object.defineProperty(touchDown, "pointerType", { value: "touch" })
+    roomBtn.dispatchEvent(touchDown)
+    assert.ok(warmCalls > beforeDown, "touch pointerdown still warms New Room")
+
+    // Non-field focusin/focusout must not call removeAttribute("data-field-focused") when unset.
+    window.Element.prototype.removeAttribute = function (name: string) {
+      if (name === "data-field-focused") fieldFocusedDeletes += 1
+      return origRemoveAttr.call(this, name)
+    }
+    plainBtn.focus()
+    plainBtn.dispatchEvent(new window.FocusEvent("focusin", { bubbles: true }))
+    plainBtn.dispatchEvent(new window.FocusEvent("focusout", { bubbles: true }))
+    assert.strictEqual(fieldFocusedDeletes, 0, "non-field focusin/focusout must skip redundant data-field-focused deletes")
+  } finally {
+    window.Element.prototype.removeAttribute = origRemoveAttr
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})

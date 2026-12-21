@@ -166,7 +166,7 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
       const active = doc.activeElement
       const focused = active && active.isConnected && "matches" in active && active.matches("input, textarea, [contenteditable='true']") ? active : null
       if (focused) {
-        edge.dataset.fieldFocused = "true"
+        if (edge.dataset.fieldFocused !== "true") edge.dataset.fieldFocused = "true"
         if (focused !== tracked) {
           stopTracking()
           tracked = focused
@@ -183,7 +183,7 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
         }
       } else {
         stopTracking()
-        delete edge.dataset.fieldFocused
+        if (edge.dataset.fieldFocused !== undefined) delete edge.dataset.fieldFocused
       }
     }
     sync()

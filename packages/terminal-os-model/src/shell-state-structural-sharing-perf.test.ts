@@ -2,10 +2,12 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import { setFilesLocation } from "./files-location.js"
+import { setFilesSplit } from "./files-split.js"
 import { retitleWindowTab, selectWindowPromptTarget } from "./prompt-context.js"
 import { openRoomView, removeRoomView, requestRoomBrowserPage, selectRoomSubAgent, selectRoomView, selectRoomWorkflow, setRoomSubAgents, setWorkflowSurface, showWorkflowRun, takeRoomBrowserPage } from "./room-view-state.js"
-import { activateWindowTab, addDesk, addWindowTab, focusWindow, initialShellState, openWindow, selectWindowTab, switchDesk, updatedActiveDesk } from "./shell-state.js"
-import { bringTabForward, revealWindow, toggleWindowMaximized } from "./window-arrangement.js"
+import { activateWindowTab, addDesk, addWindowTab, closeWindow, focusWindow, initialShellState, openWindow, selectWindowTab, switchDesk, updatedActiveDesk } from "./shell-state.js"
+import { bringTabForward, minimizeWindow, revealWindow, toggleWindowMaximized } from "./window-arrangement.js"
 
 test("updatedActiveDesk preserves exact object references for inactive Desks", () => {
   let state = initialShellState()
@@ -173,6 +175,77 @@ test("1394 Wave 123: room-view-state and prompt-context updaters preserve siblin
     assert.equal(next.desks[0]!.windows[0]!.promptAgentId, "agent-7")
     assert.equal(next.desks[0]!.windows[0]!.workflowRunId, "run-9")
     assert.equal(next.desks[0]!.windows[0]!.browserPage, undefined)
+  } finally {
+    globalThis.structuredClone = realClone
+  }
+})
+
+test("1394 Wave 129: openWindow, minimizeWindow, revealWindow, closeWindow, and Files updaters preserve sibling frames and inactive Desks without Desk structuredClone", () => {
+  let state = initialShellState()
+  state = openWindow(state, { id: "t-1", kind: "room", kernel: "k-1", roomId: "room-a", title: "Room A" })
+  const winRoom = state.desks[0]!.windows[0]!.id
+  state = openWindow(state, { id: "t-2", kind: "files", kernel: "k-1", title: "Files" })
+  const winFiles = state.desks[0]!.windows[1]!.id
+  state = addDesk(state)
+  state = openWindow(state, { id: "t-3", kind: "settings", kernel: "k-1", title: "Settings" })
+  state = switchDesk(state, state.desks[0]!.id)
+
+  const desk1Before = state.desks[1]!
+  const roomFrameBefore = state.desks[0]!.windows[0]!
+  const filesFrameBefore = state.desks[0]!.windows[1]!
+
+  const realClone = globalThis.structuredClone
+  let clones = 0
+  globalThis.structuredClone = ((...args: Parameters<typeof structuredClone>) => {
+    clones += 1
+    return realClone(...args)
+  }) as typeof structuredClone
+
+  try {
+    const split = setFilesSplit(state, winFiles, winFiles, 0.42)
+    const located = setFilesLocation(split, winFiles, winFiles, {
+      kernel: "k-1" as never,
+      folder: "/tmp",
+      view: "finder",
+      mode: "list",
+      treeRoot: "/",
+      expanded: ["/"],
+      active: null,
+      tabs: [],
+    })
+    assert.equal(clones, 0, `expected 0 structuredClone calls in Files updaters, got ${clones}`)
+    assert.equal(located.desks[1] === desk1Before, true)
+    assert.equal(located.desks[0]!.windows[0] === roomFrameBefore, true)
+    assert.equal(located.desks[0]!.windows[1]!.filesSplit, 0.42)
+
+    const opened = openWindow(located, { id: "t-4", kind: "contacts", kernel: "k-1", title: "Contacts" })
+    const winContacts = opened.desks[0]!.windows[2]!.id
+    assert.equal(clones, 1, `openWindow may clone only the incoming tab, got ${clones}`)
+    assert.equal(opened.desks[1] === desk1Before, true)
+    assert.equal(opened.desks[0]!.windows[0] === roomFrameBefore, true, "openWindow must preserve existing sibling WindowFrame references")
+    assert.equal(opened.desks[0]!.windows[1] === located.desks[0]!.windows[1], true)
+
+    clones = 0
+    const minimized = minimizeWindow(opened, winContacts)
+    assert.equal(clones, 0, `minimizeWindow must run 0 structuredClone calls, got ${clones}`)
+    assert.equal(minimized.desks[1] === desk1Before, true)
+    assert.equal(minimized.desks[0]!.windows[0] === roomFrameBefore, true)
+    assert.equal(minimized.desks[0]!.windows[2]!.minimized, true)
+
+    const revealed = revealWindow(minimized, winContacts)
+    assert.equal(clones, 0, `revealWindow from minimized must run 0 structuredClone calls, got ${clones}`)
+    assert.equal(revealed.desks[1] === desk1Before, true)
+    assert.equal(revealed.desks[0]!.windows[0] === roomFrameBefore, true)
+    assert.equal(revealed.desks[0]!.windows[2]!.minimized, undefined)
+    assert.equal(revealed.desks[0]!.focusedWindowId, winContacts)
+
+    const closed = closeWindow(revealed, winContacts)
+    assert.equal(clones, 0, `closeWindow must run 0 structuredClone calls, got ${clones}`)
+    assert.equal(closed.desks[1] === desk1Before, true)
+    assert.equal(closed.desks[0]!.windows[0] === roomFrameBefore, true)
+    assert.equal(closed.desks[0]!.windows.length, 2)
+    assert.equal(filesFrameBefore.filesSplit, undefined, "previous state must remain unmutated")
+    assert.equal(winRoom, closed.desks[0]!.windows[0]!.id)
   } finally {
     globalThis.structuredClone = realClone
   }

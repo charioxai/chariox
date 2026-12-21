@@ -24,7 +24,10 @@ export function useNewRoomWarmth(navigator: Navigator, host: HTMLElement) {
     }
     const view = host.ownerDocument.defaultView
     const idle = view?.requestIdleCallback ? view.requestIdleCallback(warm) : view?.setTimeout(warm, 200)
-    const near = (event: Event) => { if ((event.target as Element | null)?.closest?.(newRoomControls)) warm() }
+    const near = (event: Event) => {
+      if (event.type === "pointerover" && (event as PointerEvent).pointerType === "touch") return
+      if ((event.target as Element | null)?.closest?.(newRoomControls)) warm()
+    }
     host.addEventListener("pointerover", near)
     host.addEventListener("pointerdown", near)
     host.addEventListener("focusin", near)

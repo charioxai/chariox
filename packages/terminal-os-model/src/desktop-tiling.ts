@@ -249,10 +249,16 @@ export function reconcileDesktopTiles(desk: TilingDesk, excluded: ReadonlySet<st
 
 export function openTiledWindow(desk: TilingDesk, frame: WindowFrame, focusedId?: string | null, excluded: ReadonlySet<string> = new Set()): string {
   reconcileDesktopTiles(desk, excluded)
-  desk.windows.forEach(win => {
-    if (!win.minimized && !excluded.has(win.id)) win.maximized = false
-  })
-  desk.windows.push(frame)
+  let windows = desk.windows
+  let cloned = false
+  for (let i = 0; i < windows.length; i++) {
+    const win = windows[i]!
+    if (win.maximized && !win.minimized && !excluded.has(win.id)) {
+      if (!cloned) { windows = [...windows]; cloned = true }
+      windows[i] = { ...win, maximized: false }
+    }
+  }
+  desk.windows = [...windows, frame]
   return insert(desk, frame.id, focusedId, deskAspect(desk))
 }
 
