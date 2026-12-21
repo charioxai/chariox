@@ -1884,10 +1884,23 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const alpha = rgba[1].endsWith('%') ? parseFloat(rgba[1]) / 100 : parseFloat(rgba[1]);
       return Number.isFinite(alpha) && alpha >= 0.999;
     };
+    const styleOf = node => (node?.ownerDocument?.defaultView ?? window).getComputedStyle(node);
+    const flatAncestor = (node, acrossFrames = false) =>
+      node.assignedSlot ?? node.parentElement ?? node.getRootNode?.()?.host ?? (acrossFrames ? node.ownerDocument?.defaultView?.frameElement : null);
+    const hasMask = st => Boolean((st.maskImage && st.maskImage !== 'none') || (st.webkitMaskImage && st.webkitMaskImage !== 'none'));
+    const layoutParentDisplay = e => {
+      for (let a = flatAncestor(e), d = 0; a && d < DEPTH; d++, a = flatAncestor(a)) {
+        const disp = styleOf(a).display;
+        if (disp !== 'contents') return disp;
+      }
+      return '';
+    };
     const makesContext = e => {
       if (e === e.ownerDocument.documentElement) return true;
-      const st = getComputedStyle(e), parent = e.parentElement && getComputedStyle(e.parentElement).display;
-      return st.position === 'fixed' || st.position === 'sticky' || st.zIndex !== 'auto' && (st.position !== 'static' || /flex|grid/.test(parent ?? '')) || st.opacity !== '1' || st.transform !== 'none' || st.filter !== 'none' || st.backdropFilter !== 'none' || st.mixBlendMode !== 'normal' || st.isolation === 'isolate' || st.clipPath !== 'none' || st.maskImage !== 'none' || st.perspective !== 'none' || /paint|layout|strict|content/.test(st.contain) || /transform|opacity|filter|z-index|position/.test(st.willChange);
+      const st = styleOf(e);
+      if (st.display === 'contents') return false;
+      const parent = layoutParentDisplay(e);
+      return st.position === 'fixed' || st.position === 'sticky' || st.zIndex !== 'auto' && (st.position !== 'static' || /flex|grid/.test(parent)) || st.opacity !== '1' || st.transform !== 'none' || Boolean(st.translate && st.translate !== 'none') || Boolean(st.rotate && st.rotate !== 'none') || Boolean(st.scale && st.scale !== 'none') || st.filter !== 'none' || st.backdropFilter !== 'none' || st.mixBlendMode !== 'normal' || st.isolation === 'isolate' || st.clipPath !== 'none' || hasMask(st) || st.perspective !== 'none' || Boolean(st.contentVisibility && st.contentVisibility !== 'visible') || /paint|layout|strict|content/.test(st.contain) || /\b(?:transform|translate|rotate|scale|opacity|filter|backdrop-filter|clip-path|mask|mask-image|isolation|mix-blend-mode|perspective|contain|z-index|position)\b/.test(st.willChange);
     };
     // Row 1218 Fix 7: CSS 2.1 Appendix E painting-order comparison between two same-document elements
     // (used when pointer-events:none omits a backdrop canvas from elementsFromPoint).
@@ -1897,13 +1910,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const root = below.ownerDocument.documentElement;
       const chain = el => {
         const list = [];
-        for (let at = el, d = 0; at && d < DEPTH; d++, at = at.parentElement ?? (at.parentNode instanceof ShadowRoot ? at.parentNode.host : null)) {
+        for (let at = el, d = 0; at && d < DEPTH; d++, at = flatAncestor(at)) {
           list.push(at);
           if (at === root) break;
         }
         return list;
       };
-      const cb = chain(below), ca = chain(above), caSet = new Set(ca);
+      const cb = chain(below), ca = chain(above), caSet = new Set(ca), cbSet = new Set(cb);
+      if (caSet.has(below) || cbSet.has(above)) return false;
       let shared = root;
       for (const el of cb) {
         if (caSet.has(el) && makesContext(el)) { shared = el; break; }
@@ -1913,11 +1927,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         for (const a of ch) {
           if (a === shared) break;
           if (makesContext(a)) topCtx = a;
-          if (getComputedStyle(a).position !== 'static') topPos = a;
+          if (styleOf(a).position !== 'static') topPos = a;
         }
         const p = topCtx ?? topPos ?? el;
-        const st = getComputedStyle(p), pDisp = p.parentElement && getComputedStyle(p.parentElement).display;
-        const hasZ = st.zIndex !== 'auto' && (st.position !== 'static' || /flex|grid/.test(pDisp ?? ''));
+        const st = styleOf(p), pDisp = layoutParentDisplay(p);
+        const hasZ = st.zIndex !== 'auto' && (st.position !== 'static' || /flex|grid/.test(pDisp));
         const z = hasZ ? parseInt(st.zIndex, 10) : 0;
         const tier = z < 0 ? -1 : z > 0 ? 2 : (st.position !== 'static' || makesContext(p)) ? 1 : 0;
         return { p, tier, z };
@@ -1925,8 +1939,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const pb = participant(below, cb), pa = participant(above, ca);
       if (pb.tier !== pa.tier) return pb.tier < pa.tier;
       if (pb.z !== pa.z) return pb.z < pa.z;
-      if (pb.p === pa.p || pb.p.getRootNode() !== pa.p.getRootNode()) return false;
-      return Boolean(pb.p.compareDocumentPosition(pa.p) & 4);
+      if (pb.p === pa.p) return false;
+      const cbP = cb.slice(cb.indexOf(pb.p)), caP = ca.slice(ca.indexOf(pa.p));
+      let ib = cbP.length - 1, ia = caP.length - 1;
+      if (cbP[ib] !== caP[ia]) return false;
+      while (ib >= 0 && ia >= 0 && cbP[ib] === caP[ia]) { ib--; ia--; }
+      if (ib < 0 || ia < 0) return false;
+      const bNode = cbP[ib], aNode = caP[ia];
+      if (bNode.getRootNode() !== aNode.getRootNode()) return false;
+      return Boolean(bNode.compareDocumentPosition(aNode) & 4);
     };
     // Row 1218 Fix 4/7: detect when a background <canvas> (e.g. YouTube #cinematics ambient glow,
     // including pointer-events:none canvases omitted by elementsFromPoint) is completely hidden behind
@@ -1939,6 +1960,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!(r.width > 2 && r.height > 2)) return false;
       const left = Math.max(r.left + 1, 0), top = Math.max(r.top + 1, 0), right = Math.min(r.right - 1, view.innerWidth - 1), bottom = Math.min(r.bottom - 1, view.innerHeight - 1);
       if (right <= left || bottom <= top) return false;
+      const nodeAncestors = new Set();
+      for (let a = flatAncestor(node), d = 0; a && d < DEPTH; d++, a = flatAncestor(a)) nodeAncestors.add(a);
       let cover = null;
       for (const [x, y] of [[(left + right) / 2, (top + bottom) / 2], [left, top], [right, top], [left, bottom], [right, bottom]]) {
         const stack = doc.elementsFromPoint(x, y), at = stack.indexOf(node);
@@ -1947,12 +1970,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (at === 0) return false;
         const candidates = at > 0 ? stack.slice(0, at) : stack;
         const above = candidates.find(e => {
-          if (e === node || e.contains(node) || node.contains(e)) return false;
+          if (e === node || nodeAncestors.has(e) || e.contains(node) || node.contains(e)) return false;
           if (at < 0 && !paintsBehind(node, e)) return false;
           const b = e.getBoundingClientRect();
           if (b.left > r.left + 0.5 || b.top > r.top + 0.5 || b.right < r.right - 0.5 || b.bottom < r.bottom - 0.5) return false;
-          const st = getComputedStyle(e);
-          if (st.visibility !== 'visible' || st.opacity !== '1' || st.mixBlendMode !== 'normal' || st.clipPath !== 'none' || (st.maskImage ?? st.webkitMaskImage ?? 'none') !== 'none') return false;
+          const st = view.getComputedStyle(e);
+          if (st.visibility !== 'visible' || st.opacity !== '1' || st.mixBlendMode !== 'normal' || st.clipPath !== 'none' || hasMask(st)) return false;
           if ([st.borderTopLeftRadius, st.borderTopRightRadius, st.borderBottomLeftRadius, st.borderBottomRightRadius].some(v => parseFloat(v) > 0)) return false;
           return opaqueElementColor(st.backgroundColor);
         });
@@ -1960,10 +1983,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         cover = above;
       }
       if (!cover) return false;
-      for (let a = cover.parentElement, d = 0; a && d < DEPTH; d++, a = a.parentElement) {
-        if (a.contains(node)) break;
-        const st = getComputedStyle(a);
-        if (st.opacity !== '1' || st.mixBlendMode !== 'normal' || st.clipPath !== 'none') return false;
+      for (let a = flatAncestor(cover), d = 0; a && d < DEPTH; d++, a = flatAncestor(a)) {
+        if (a === node || nodeAncestors.has(a) || a.contains(node)) break;
+        const st = view.getComputedStyle(a);
+        if (st.opacity !== '1' || st.mixBlendMode !== 'normal' || st.clipPath !== 'none' || hasMask(st)) return false;
       }
       return true;
     };
@@ -1973,7 +1996,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // 60 fps display subscription. Mirror2's opaqueBoxes() stills still paint it behind the player at 1 Hz.
     const backdropCanvasBehindVideo = (node, clip, videos) => {
       if (node.namespaceURI !== HTML || node.localName !== 'canvas') return false;
-      if (getComputedStyle(node).pointerEvents !== 'none') return false;
+      if (styleOf(node).pointerEvents !== 'none') return false;
       for (const { node: videoNode, clip: vclip } of videos) {
         const ox = Math.min(clip[0] + clip[2], vclip[0] + vclip[2]) - Math.max(clip[0], vclip[0]);
         const oy = Math.min(clip[1] + clip[3], vclip[1] + vclip[3]) - Math.max(clip[1], vclip[1]);
@@ -1983,9 +2006,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     const effectiveOpacity = node => {
       let op = 1;
-      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) {
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) {
         if (at.nodeType !== 1) continue;
-        const v = Number(getComputedStyle(at).opacity);
+        const v = Number(styleOf(at).opacity);
         if (Number.isFinite(v)) op *= v;
         if (op <= 0) return 0;
       }
@@ -1997,10 +2020,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // opaqueBoxes() stills still paint it in its real CSS z-order behind the player.
     const blurredAmbientCanvas = node => {
       if (node.namespaceURI !== HTML || node.localName !== 'canvas') return false;
-      if (getComputedStyle(node).pointerEvents !== 'none') return false;
-      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = at.parentElement ?? at.getRootNode?.()?.host ?? at.ownerDocument?.defaultView?.frameElement) {
+      if (styleOf(node).pointerEvents !== 'none') return false;
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) {
         if (at.nodeType !== 1) continue;
-        const filter = getComputedStyle(at).filter;
+        const filter = styleOf(at).filter;
         if (filter && filter !== 'none' && /\bblur\(\s*(?:[1-9]\d*(?:\.\d+)?|0?\.[1-9]\d*)/i.test(filter)) return true;
       }
       return false;
@@ -2025,7 +2048,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (msg.includes('frame unavailable')) return { missing: 'frame' };
         return { missing: 'shape' };
       }
-      if (node.namespaceURI === HTML && node.localName === 'canvas' && getComputedStyle(node).pointerEvents === 'none') {
+      if (node.namespaceURI === HTML && node.localName === 'canvas' && styleOf(node).pointerEvents === 'none') {
         const videos = [];
         for (const [otherId] of nodes) {
           if (otherId === id || kindOf.get(otherId) !== 'tile') continue;
@@ -2093,13 +2116,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // ancestor or a same-origin frame owner), which the mirrored DOM applies again: such regions are flagged (the service then needs the
     // element's own pixels, else labelled video).
     const linear = transform => { if (transform === 'none') return false; const m = new DOMMatrixReadOnly(transform); return !(m.is2D && m.a === 1 && m.b === 0 && m.c === 0 && m.d === 1); };
-    const flatAncestor = (node, acrossFrames = false) =>
-      node.assignedSlot ?? node.parentElement ?? node.getRootNode?.()?.host ?? (acrossFrames ? node.ownerDocument?.defaultView?.frameElement : null);
     // A fully transparent or hidden element paints nothing: there is no pixel to capture, and the mirrored element
     // keeps its own opacity/visibility (DuckDuckGo result videos sit at opacity 0 until hovered).
     const invisible = node => {
       if (node.nodeType !== 1) return true;
-      const styleOf = el => (el.ownerDocument?.defaultView ?? window).getComputedStyle(el);
       if (styleOf(node).visibility !== 'visible') return true;
       for (let at = node, depth = 0, crossedFrame = false; at && depth < DEPTH; depth++) {
         if (at.nodeType === 1) {

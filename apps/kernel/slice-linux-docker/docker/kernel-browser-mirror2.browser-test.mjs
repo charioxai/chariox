@@ -4359,3 +4359,91 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('row 1449: paintsBehind and occludedByOpaqueElement honor Shadow DOM slots, individual transforms, and cross-realm iframe ShadowRoot', () => mirrored(
+  `<html><body style="margin:0;background:#fff">
+      <!-- 1) Canvas slotted into z-index:10 shadow wrapper above z-index:5 opaque cover -->
+      <div id="coverA" style="position:fixed;left:10px;top:10px;width:120px;height:80px;z-index:5;background:#000"></div>
+      <div id="slotHost"><canvas id="slottedFront" slot="front" width="120" height="80" style="position:fixed;left:10px;top:10px;width:120px;height:80px;pointer-events:none;display:block"></canvas></div>
+
+      <!-- 2) Canvas behind opaque cover slotted into opacity:0.5 shadow wrapper (not opaque!) -->
+      <canvas id="underFade" width="120" height="80" style="position:fixed;left:150px;top:10px;width:120px;height:80px;pointer-events:none;display:block"></canvas>
+      <div id="fadeHost"><div id="slottedCover" slot="cover" style="position:fixed;left:150px;top:10px;width:120px;height:80px;background:#000"></div></div>
+
+      <!-- 3) Canvas with individual translate stacking context (tier 1) earlier in DOM than static opaque cover (tier 0) -->
+      <canvas id="txFront" width="120" height="80" style="display:block;width:120px;height:80px;margin-left:290px;margin-top:10px;pointer-events:none;translate:0px 0px"></canvas>
+      <div id="txBack" style="width:120px;height:80px;margin-left:290px;margin-top:-80px;background:#000"></div>
+
+      <!-- 4) Same-origin iframe with ShadowRoot canvas inside z-index:10 host above z-index:5 sibling cover -->
+      <iframe id="child" src="/child" style="position:fixed;left:10px;top:120px;width:120px;height:80px;border:0"></iframe>
+
+      <!-- 5) Flat-tree slot reordering: canvas earlier in light DOM but slotted AFTER opaque cover -->
+      <div id="orderHost">
+        <canvas id="slotSecond" slot="second" width="120" height="80" style="position:fixed;left:290px;top:120px;width:120px;height:80px;pointer-events:none;display:block"></canvas>
+        <div id="slotFirst" slot="first" style="position:fixed;left:290px;top:120px;width:120px;height:80px;background:#000"></div>
+      </div>
+
+      <!-- 6) Control: genuinely occluded canvas behind z-index:5 opaque cover -->
+      <canvas id="trulyHidden" width="120" height="80" style="position:fixed;left:150px;top:120px;width:120px;height:80px;pointer-events:none;display:block"></canvas>
+      <div id="solidCover" style="position:fixed;left:150px;top:120px;width:120px;height:80px;z-index:5;background:#000"></div>
+
+      <script>
+        const s1 = document.getElementById('slotHost').attachShadow({ mode: 'open' });
+        s1.innerHTML = '<div style="position:relative;z-index:10"><slot name="front"></slot></div>';
+        const s2 = document.getElementById('fadeHost').attachShadow({ mode: 'open' });
+        s2.innerHTML = '<div style="opacity:0.5"><slot name="cover"></slot></div>';
+        const s3 = document.getElementById('orderHost').attachShadow({ mode: 'open' });
+        s3.innerHTML = '<slot name="first"></slot><slot name="second"></slot>';
+        for (const id of ['slottedFront', 'underFade', 'txFront', 'slotSecond', 'trulyHidden']) {
+          const ctx = document.getElementById(id).getContext('2d');
+          ctx.fillStyle = '#09f'; ctx.fillRect(0, 0, 120, 80);
+        }
+      </script>
+    </body></html>`,
+  async ({ host, next, subscription_id }) => {
+    await settle(250);
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = [...host.tabs.values()][0];
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const frameDoc = document.getElementById('child').contentDocument;
+      const frameCanvas = frameDoc.getElementById('frameHost').shadowRoot.getElementById('frameCanvas');
+      return {
+        slottedFront: obs.idOfNode.call(document.getElementById('slottedFront')),
+        underFade: obs.idOfNode.call(document.getElementById('underFade')),
+        txFront: obs.idOfNode.call(document.getElementById('txFront')),
+        frameCanvas: obs.idOfNode.call(frameCanvas),
+        slotSecond: obs.idOfNode.call(document.getElementById('slotSecond')),
+        trulyHidden: obs.idOfNode.call(document.getElementById('trulyHidden')),
+      };
+    })()`);
+    for (const [k, v] of Object.entries(ids)) assert.ok(v, `missing mirrored id for ${k}`);
+
+    const boxes = (await host.mirror.v2.regionBoxes(stream, tab)).map(b => b.id);
+    assert.equal(boxes.includes(ids.slottedFront), true, 'canvas slotted into z-index:10 shadow wrapper must NOT be excluded by z-index:5 cover');
+    assert.equal(boxes.includes(ids.underFade), true, 'canvas behind cover slotted into opacity:0.5 shadow wrapper must NOT be excluded');
+    assert.equal(boxes.includes(ids.txFront), true, 'canvas with translate stacking context must NOT be excluded by static cover');
+    assert.equal(boxes.includes(ids.frameCanvas), true, 'canvas inside same-origin iframe ShadowRoot must NOT be excluded by host or lower-z sibling cover');
+    assert.equal(boxes.includes(ids.slotSecond), true, 'canvas slotted after opaque cover in flat tree must NOT be excluded');
+    assert.equal(boxes.includes(ids.trulyHidden), false, 'control: genuinely occluded canvas behind opaque z-index:5 cover must stay excluded');
+  },
+  {
+    '/child': {
+      type: 'text/html',
+      body: `<!doctype html><html><body style="margin:0;background:#fff">
+        <div id="frameCover" style="position:fixed;left:0;top:0;width:120px;height:80px;z-index:5;background:#000"></div>
+        <div id="frameHost" style="position:fixed;left:0;top:0;width:120px;height:80px;z-index:10;background:#000"></div>
+        <script>
+          const h = document.getElementById('frameHost');
+          const sr = h.attachShadow({ mode: 'open' });
+          const c = document.createElement('canvas');
+          c.id = 'frameCanvas'; c.width = 120; c.height = 80;
+          c.style.cssText = 'position:fixed;left:0;top:0;width:120px;height:80px;pointer-events:none;display:block';
+          const ctx = c.getContext('2d'); ctx.fillStyle = '#0f0'; ctx.fillRect(0, 0, 120, 80);
+          sr.appendChild(c);
+        </script>
+      </body></html>`,
+    },
+  },
+));
