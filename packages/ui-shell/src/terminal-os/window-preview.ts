@@ -23,6 +23,87 @@ export function rememberWindowScrollOffset(element: Element): void {
   storeScrollOffset(element, element.scrollTop, element.scrollLeft)
 }
 
+/** Passively track scroll offsets across a visible window, its open shadow roots, and same-origin mirror iframes. */
+export function trackWindowScrollOffsets(container: HTMLElement): () => void {
+  const view = container.ownerDocument.defaultView
+  const trackedTargets = new Set<EventTarget>()
+  const trackedFrames = new Set<HTMLIFrameElement>()
+  const observers = new Map<Node, MutationObserver>()
+
+  const onScroll = (event: Event) => {
+    if (container.hidden) return
+    const target = event.target as Node | null
+    if (!target) return
+    const el = target.nodeType === 9
+      ? ((target as Document).scrollingElement ?? (target as Document).documentElement)
+      : target.nodeType === 1 ? target as Element : null
+    if (el) rememberWindowScrollOffset(el)
+  }
+
+  const watchTarget = (target: EventTarget) => {
+    if (trackedTargets.has(target)) return
+    trackedTargets.add(target)
+    target.addEventListener("scroll", onScroll, scrollOptions)
+  }
+
+  const observeSubtree = (root: Node) => {
+    if (!view || observers.has(root)) return
+    const obs = new view.MutationObserver(records => {
+      for (const record of records) {
+        for (const added of record.addedNodes) scanNode(added)
+      }
+    })
+    obs.observe(root, { childList: true, subtree: true })
+    observers.set(root, obs)
+  }
+
+  const onFrameLoad = (event: Event) => {
+    const frame = event.currentTarget as HTMLIFrameElement | null
+    if (frame) watchFrameDocument(frame)
+  }
+
+  const watchFrameDocument = (frame: HTMLIFrameElement) => {
+    if (frame.getAttribute("sandbox") !== "allow-same-origin") return
+    const doc = frame.contentDocument
+    if (!doc?.documentElement) return
+    watchTarget(doc)
+    observeSubtree(doc)
+    scanNode(doc.documentElement)
+  }
+
+  const scanNode = (node: Node) => {
+    if (node.nodeType !== 1) return
+    const el = node as HTMLElement
+    if (el.shadowRoot) {
+      watchTarget(el.shadowRoot)
+      observeSubtree(el.shadowRoot)
+      for (const child of el.shadowRoot.childNodes) scanNode(child)
+    }
+    if (el.localName === "iframe" && el.getAttribute("sandbox") === "allow-same-origin") {
+      const frame = el as HTMLIFrameElement
+      if (!trackedFrames.has(frame)) {
+        trackedFrames.add(frame)
+        frame.addEventListener("load", onFrameLoad)
+      }
+      watchFrameDocument(frame)
+    }
+    for (const child of el.children) scanNode(child)
+  }
+
+  watchTarget(container)
+  observeSubtree(container)
+  scanNode(container)
+
+  return () => {
+    for (const obs of observers.values()) obs.disconnect()
+    observers.clear()
+    for (const frame of trackedFrames) frame.removeEventListener("load", onFrameLoad)
+    trackedFrames.clear()
+    for (const target of trackedTargets) target.removeEventListener("scroll", onScroll, scrollOptions)
+    trackedTargets.clear()
+  }
+}
+
 /** Copy only the presented DOM and media. The kernel's admitted mirror remains the sole browser viewer. */
 export function windowPreview(source: HTMLElement, surface: HTMLElement, options?: { readonly onRefresh?: () => void }) {
   const view = source.ownerDocument.defaultView!
@@ -53,7 +134,7 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
   const scroll = (event: Event) => {
     if (source.closest("[hidden]")) return
     const original = event.target as Node
-    const element = original.nodeType === 9 ? (original as Document).scrollingElement : original as Element
+    const element = original.nodeType === 9 ? ((original as Document).scrollingElement ?? (original as Document).documentElement) : original as Element
     const copy = element && nodes.get(element) as Element | undefined
     if (element && copy) {
       if (copyScroll(element, copy)) scrolledNodes.add(element)
@@ -243,7 +324,7 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
       if (sourceCopy) copyScroll(source, sourceCopy)
       for (const root of roots) {
         if (root.nodeType !== 9) continue
-        const scrolling = (root as Document).scrollingElement
+        const scrolling = (root as Document).scrollingElement ?? (root as Document).documentElement
         const copy = scrolling && nodes.get(scrolling) as Element | undefined
         if (scrolling && copy) copyScroll(scrolling, copy)
       }

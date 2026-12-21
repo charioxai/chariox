@@ -2719,16 +2719,43 @@ test("1394 Wave 44: windowPreview preserves remembered scroll offsets on hidden 
   await act(async () => winRoot.render(renderWindow(false)))
   const hiddenBody = visHost.querySelector<HTMLElement>('[data-window-id="w-hidden"] .window-body')!
   const hiddenNested = hiddenBody.querySelector<HTMLElement>(".nested-scroller")!
+
+  // Also mount a shadow-root scroller and an allow-same-origin mirror iframe inside the visible window.
+  const shadowHost = document.createElement("div")
+  const shadowRoot = shadowHost.attachShadow({ mode: "open" })
+  const shadowScroller = document.createElement("div")
+  shadowScroller.className = "shadow-scroller"
+  shadowScroller.innerHTML = "<p>Shadow</p>"
+  shadowRoot.appendChild(shadowScroller)
+  const mirrorFrame = document.createElement("iframe")
+  mirrorFrame.setAttribute("sandbox", "allow-same-origin")
+  hiddenBody.append(shadowHost, mirrorFrame)
+  const mirrorDoc = mirrorFrame.contentDocument!
+  mirrorDoc.open()
+  mirrorDoc.write("<!doctype html><html><body><div class='frame-scroller'><p>Mirror</p></div></body></html>")
+  mirrorDoc.close()
+  mirrorFrame.dispatchEvent(new window.Event("load"))
+  // Flush microtask MutationObserver before scrolling the newly attached shadow root and iframe.
+  await act(async () => { await Promise.resolve() })
+  const mirrorScrolling = (mirrorDoc.scrollingElement ?? mirrorDoc.documentElement) as HTMLElement
+  const mirrorNested = mirrorDoc.querySelector<HTMLElement>(".frame-scroller")!
+
   hiddenBody.scrollTop = 260
   hiddenNested.scrollTop = 85
   hiddenNested.scrollLeft = 40
+  shadowScroller.scrollTop = 120
+  mirrorScrolling.scrollTop = 310
+  mirrorNested.scrollTop = 55
   hiddenBody.dispatchEvent(new window.Event("scroll"))
   hiddenNested.dispatchEvent(new window.Event("scroll"))
+  shadowScroller.dispatchEvent(new window.Event("scroll"))
+  mirrorDoc.dispatchEvent(new mirrorDoc.defaultView!.Event("scroll"))
+  mirrorNested.dispatchEvent(new mirrorDoc.defaultView!.Event("scroll"))
 
-  // Switch away on phone: WindowView marks the frame hidden.
+  // Switch away on phone: WindowView marks the frame hidden before Switcher opens for the first time.
   await act(async () => winRoot.render(renderWindow(true)))
   let hiddenScrollReads = 0
-  for (const el of [hiddenBody, hiddenNested]) {
+  for (const el of [hiddenBody, hiddenNested, shadowScroller, mirrorScrolling, mirrorNested]) {
     Object.defineProperty(el, "scrollTop", { configurable: true, get: () => { hiddenScrollReads += 1; return 0 }, set: () => {} })
     Object.defineProperty(el, "scrollLeft", { configurable: true, get: () => { hiddenScrollReads += 1; return 0 }, set: () => {} })
   }
@@ -2737,12 +2764,19 @@ test("1394 Wave 44: windowPreview preserves remembered scroll offsets on hidden 
 
   const pHidden = windowPreview(hiddenBody, surfaceHidden)
   pHidden.paint()
-  assert.equal(hiddenScrollReads, 0, "hidden source subtree must incur zero scrollTop/scrollLeft layout reads")
+  assert.equal(hiddenScrollReads, 0, "hidden source subtree (light, shadow, and mirror iframe) must incur zero scrollTop/scrollLeft layout reads")
   const clonedBody = surfaceHidden.firstElementChild as HTMLElement
   const clonedNested = clonedBody.querySelector<HTMLElement>(".nested-scroller")!
+  const clonedShadowScroller = [...clonedBody.children].find(el => (el as HTMLElement).shadowRoot)?.shadowRoot?.querySelector<HTMLElement>(".shadow-scroller")
+  const clonedFrameDoc = clonedBody.querySelector<HTMLIFrameElement>("iframe")?.contentDocument
+  const clonedMirrorScrolling = (clonedFrameDoc?.scrollingElement ?? clonedFrameDoc?.documentElement) as HTMLElement | undefined
+  const clonedMirrorNested = clonedFrameDoc?.querySelector<HTMLElement>(".frame-scroller")
   assert.equal(clonedBody.scrollTop, 260, "hidden preview restores outer scrollTop remembered while visible")
   assert.equal(clonedNested.scrollTop, 85, "hidden preview restores nested scrollTop remembered while visible")
   assert.equal(clonedNested.scrollLeft, 40, "hidden preview restores nested scrollLeft remembered while visible")
+  assert.equal(clonedShadowScroller?.scrollTop, 120, "hidden preview restores shadow-root scroller offset remembered while visible")
+  assert.equal(clonedMirrorScrolling?.scrollTop, 310, "hidden preview restores mirror iframe document scrollTop remembered while visible")
+  assert.equal(clonedMirrorNested?.scrollTop, 55, "hidden preview restores nested mirror iframe scroller offset remembered while visible")
   pHidden.close()
 
   // Returning to top while visible clears the remembered offset so subsequent hidden previews start at 0.

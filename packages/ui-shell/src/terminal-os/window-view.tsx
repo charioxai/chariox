@@ -13,7 +13,7 @@ import { TabArrangementPopover } from "./lazy-surfaces.js"
 import type { TabDragView } from "./use-tab-drag.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 import { AgentDot } from "./agent-dot.js"
-import { rememberWindowScrollOffset } from "./window-preview.js"
+import { trackWindowScrollOffsets } from "./window-preview.js"
 
 export type WindowActions = {
   readonly popOutWindow: (windowId: string) => void
@@ -100,13 +100,7 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
   useEffect(() => {
     const el = frameRef.current
     if (!el || hidden) return
-    const onScroll = (event: Event) => {
-      if (el.hidden) return
-      const target = event.target as Node | null
-      if (target?.nodeType === 1) rememberWindowScrollOffset(target as Element)
-    }
-    el.addEventListener("scroll", onScroll, { capture: true, passive: true })
-    return () => el.removeEventListener("scroll", onScroll, { capture: true })
+    return trackWindowScrollOffsets(el)
   }, [hidden])
   useEffect(() => {
     const revealed = wasHidden.current && hidden === false
