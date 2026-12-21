@@ -387,3 +387,27 @@ test("display protocol mismatches and oversized packets permanently close the st
     await stream.close()
   }
 })
+
+test("display stream rejects non-string controls, overflowing timeouts, pre-aborted receive, and throwing close promptly", async () => {
+  const { stream, socket } = await openFixture()
+  const spoofedControl = { toString: () => "CLIENT_FRAME_ACK 1" }
+  await assert.rejects(
+    stream.sendControl(spoofedControl as unknown as "START_VIDEO"),
+    /rejected an unsafe viewer control/,
+  )
+  await assert.rejects(
+    stream.receive({ timeoutMs: 2_147_483_648 }),
+    /receive timeout must be positive/,
+  )
+  const preAborted = new AbortController()
+  preAborted.abort()
+  const receivePromise = stream.receive({ signal: preAborted.signal })
+  await assert.rejects(receivePromise, /was aborted before receiving display data/)
+
+  socket.close = () => {
+    throw new Error("socket close failed")
+  }
+  const started = Date.now()
+  await stream.close()
+  assert.ok(Date.now() - started < 500, "throwing socket.close() must not stall stream.close() for the full close timeout")
+})
