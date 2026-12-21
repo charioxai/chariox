@@ -82,6 +82,10 @@ importers:
         version: 1.9.9(@babel/core@7.28.0)(solid-js@1.9.11)
 
   apps/desktop:
+    dependencies:
+      '@chariox/kernel-client':
+        specifier: workspace:*
+        version: link:../../packages/kernel-client
     devDependencies:
       '@chariox/app-view-host':
         specifier: workspace:*

@@ -13,6 +13,9 @@
     "test": "node --test --test-timeout=120000 --test-concurrency=1 'dist/*.test.js'",
     "start:restricted": "node dist/cli.js"
   },
+  "dependencies": {
+    "@chariox/kernel-client": "workspace:*"
+  },
   "devDependencies": {
     "@chariox/app-view-host": "workspace:*",
     "@chariox/kernel-transport": "workspace:*",
