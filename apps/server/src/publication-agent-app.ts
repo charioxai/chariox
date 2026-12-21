@@ -557,7 +557,7 @@ async function serveAgentAppAsset(
       reply.code(404)
       return { error: "not found" }
     }
-    reply.type(contentTypeForPath(realAssetPath))
+    reply.type(contentTypeForPath(assetPath))
     return await readFile(realAssetPath)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {

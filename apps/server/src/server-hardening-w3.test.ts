@@ -63,6 +63,49 @@ test("serveAgentAppAsset blocks symlinks escaping assetRoot, malformed percent-e
   assert.equal(okRes.body, "<h1>ok</h1>")
 })
 
+test("serveAgentAppAsset picks Content-Type from requested asset path for in-root symlinks whose target has a different extension", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "chariox-agent-app-symlink-mime-"))
+  const appDir = join(root, "app")
+  const cssTarget = join(appDir, "theme-blob.bin")
+  const svgTarget = join(appDir, "logo-blob")
+  await mkdir(appDir, { recursive: true })
+  await writeFile(cssTarget, "body { color: green; }\n", "utf8")
+  await writeFile(svgTarget, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n", "utf8")
+  await symlink(cssTarget, join(appDir, "theme.css"))
+  await symlink(svgTarget, join(appDir, "logo.svg"))
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+
+  const pub: WorkflowPublicationConfig = {
+    publication_id: "pub-agent-app-mime",
+    workflow_id: "wf-1",
+    endpoint_id: "ep-1",
+    workflow_ref: "wf-1",
+    endpoint_ref: "ep-1",
+    session_id: "sess-1",
+    package_root: root,
+    agent_app: {
+      enabled: true,
+      assets: { public_dir: "app", index: "index.html" },
+      routes: [],
+    },
+  } as unknown as WorkflowPublicationConfig
+
+  const { app } = buildServer(pub, {
+    invokeWorkflow: async (inv) => ({ accepted: true, response: inv.input }),
+  })
+  t.after(() => app.close())
+
+  const cssRes = await app.inject({ method: "GET", url: "/theme.css" })
+  assert.equal(cssRes.statusCode, 200)
+  assert.equal(cssRes.headers["content-type"], "text/css; charset=utf-8")
+  assert.equal(cssRes.body, "body { color: green; }\n")
+
+  const svgRes = await app.inject({ method: "GET", url: "/logo.svg" })
+  assert.equal(svgRes.statusCode, 200)
+  assert.equal(svgRes.headers["content-type"], "image/svg+xml")
+  assert.equal(svgRes.body, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n")
+})
+
 test("human_http form invoke rejects artifacts with negative/non-finite size_bytes or non-data: URLs", async (t) => {
   const pub: WorkflowPublicationConfig = {
     publication_id: "pub-form",
