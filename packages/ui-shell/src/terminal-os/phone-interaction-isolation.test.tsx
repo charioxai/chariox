@@ -4366,3 +4366,165 @@ test("1394 Wave 56: StoreWindow and MachinesWindow are memoized and fast-tap pho
   assert.equal(prevented, true, "Machines phone row must fast-tap on clean touchend")
   assert.ok(document.querySelector(".phone-machine-detail"), "Machines detail overlay must open synchronously")
 })
+
+test("1394 Wave 57: PhoneFiles and VaultWindow are memoized and fast-tap phone entries with scroll cancellation", async t => {
+  const { PhoneFiles } = await import("./programs/files/phone-files.js")
+  const { VaultWindow } = await import("./programs/vault-window.js")
+  assert.equal((PhoneFiles as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PhoneFiles must be memoized")
+  assert.equal((VaultWindow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "VaultWindow must be memoized")
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  // 1) PhoneFiles: scrolling .phone-files-list cancels fast tap; clean tap opens entry; row menu button stays on native click.
+  const openedFiles: string[] = []
+  const menuCalls: string[] = []
+  const fileEntries = [
+    { path: "/docs/readme.md", name: "readme.md", kind: "file" as const, size: 512, modifiedMs: 1_700_000_000_000 },
+  ]
+  const filesContext = {
+    selected: new Set<string>(),
+    cut: new Set<string>(),
+    open: (entry: { path: string }) => openedFiles.push(entry.path),
+    menu: (entry: { path: string }) => menuCalls.push(entry.path),
+  } as unknown as Parameters<typeof PhoneFiles>[0]["context"]
+  await act(async () => root.render(
+    <PhoneFiles
+      folder="/docs"
+      active={null}
+      read={{ status: "ready", listing: { path: "/docs", entries: fileEntries }, refusal: null } as never}
+      context={filesContext}
+      viewer={null}
+      restore={() => {}}
+    />,
+  ))
+  const filesList = host.querySelector<HTMLElement>(".phone-files-list")!
+  const entryBtn = host.querySelector<HTMLButtonElement>('[data-files-entry="/docs/readme.md"]')!
+  const menuBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Actions for readme.md"]')!
+  let filesScrollTop = 0
+  Object.defineProperty(filesList, "scrollTop", { configurable: true, get: () => filesScrollTop, set: v => { filesScrollTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(entryBtn, "touchstart", 120, 200, 111)
+    filesScrollTop = 28
+    prevented = fireTouch(entryBtn, "touchend", 120, 200, 111)
+  })
+  assert.equal(prevented, false, "scrolling .phone-files-list must cancel file entry fast tap")
+  assert.deepEqual(openedFiles, [])
+
+  await act(async () => {
+    fireTouch(entryBtn, "touchstart", 120, 200, 112)
+    prevented = fireTouch(entryBtn, "touchend", 121, 201, 112)
+  })
+  assert.equal(prevented, true, "PhoneFiles entry button must fast-tap on clean touchend")
+  assert.deepEqual(openedFiles, ["/docs/readme.md"])
+
+  await act(async () => {
+    fireTouch(menuBtn, "touchstart", 380, 200, 113)
+    prevented = fireTouch(menuBtn, "touchend", 380, 200, 113)
+  })
+  assert.equal(prevented, false, "PhoneFiles row menu button must keep native pointer coordinates")
+  assert.deepEqual(menuCalls, [])
+
+  // 2) VaultWindow: scrolling .inventory-table-scroll cancels fast tap; clean tap on entry and New secret fires synchronously.
+  const vaultEntriesState = {
+    received: true,
+    busy: false,
+    entries: [{
+      id: "sec-1",
+      name: "GitHub token",
+      kind: "API key",
+      usage: "api.github.com",
+      hosts: ["api.github.com"],
+      creator: "Owner",
+      provider: null,
+      createdAt: 1_700_000_000_000,
+      vaultKey: true,
+      ownerCreated: true,
+      paymentCard: false,
+      wifiSsid: null,
+    }],
+  }
+  const vaultModelState = {
+    locked: false,
+    offered: true,
+    expiresAt: null,
+    singleUse: false,
+    awaitingPassphrase: false,
+    lockable: true,
+    copyUnlockRequests: [],
+    unlockAtStart: false,
+    options: { durations: [] },
+  }
+  const vaults = {
+    vaultForKernel: () => ({
+      state: { get: () => vaultModelState, subscribe: () => () => {} },
+      retain() {},
+      release() {},
+      lock: async () => ({ ok: true }),
+      setUnlockAtStart: async () => ({ ok: true }),
+      cancelCopyUnlock: async () => ({ ok: true }),
+    }),
+    entriesForKernel: () => ({
+      state: { get: () => vaultEntriesState, subscribe: () => () => {} },
+      create: async () => ({ ok: true, id: "sec-2" }),
+      activity: async () => ({ ok: true, events: [] }),
+    }),
+  } as unknown as Parameters<typeof VaultWindow>[0]["vaults"]
+  const kernel = {
+    id: "k1",
+    name: "Phone",
+    connectivity: { state: "connected", protocol: 1041 },
+    projects: [],
+  } as unknown as NonNullable<Parameters<typeof VaultWindow>[0]["kernel"]>
+  await act(async () => root.render(
+    <VaultWindow vaults={vaults} kernel={kernel} kernels={[kernel]} deskActive />,
+  ))
+  const vaultScroll = host.querySelector<HTMLElement>(".inventory-table-scroll")!
+  const vaultEntryBtn = host.querySelector<HTMLButtonElement>('[data-vault-entry="sec-1"]')!
+  const vaultNewBtn = host.querySelector<HTMLButtonElement>("[data-vault-new]")!
+  assert.ok(vaultScroll && vaultEntryBtn && vaultNewBtn)
+
+  let vaultScrollTop = 0
+  Object.defineProperty(vaultScroll, "scrollTop", { configurable: true, get: () => vaultScrollTop, set: v => { vaultScrollTop = v } })
+  await act(async () => {
+    fireTouch(vaultEntryBtn, "touchstart", 120, 260, 114)
+    vaultScrollTop = 36
+    prevented = fireTouch(vaultEntryBtn, "touchend", 120, 260, 114)
+  })
+  assert.equal(prevented, false, "scrolling Vault table must cancel fast tap")
+
+  await act(async () => {
+    fireTouch(vaultNewBtn, "touchstart", 330, 120, 115)
+    prevented = fireTouch(vaultNewBtn, "touchend", 331, 121, 115)
+  })
+  assert.equal(prevented, true, "Vault New secret button must fast-tap on clean touchend")
+  assert.ok(document.querySelector(".vault-phone-detail"), "Vault New secret sheet must open synchronously")
+})

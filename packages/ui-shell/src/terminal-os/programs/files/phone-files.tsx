@@ -2,8 +2,9 @@
 import { byteLabel } from "./files-format.js"
 import { localDay } from "../../local-time.js"
 import { Icon } from "../../icon.js"
-import { useLayoutEffect, useRef, type ReactNode } from "react"
+import { memo, useLayoutEffect, useRef, type ReactNode } from "react"
 import { LoadingMark } from "../../loading-mark.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useServiceHistory } from "../use-service-history.js"
 import type { EntryContext } from "./files-entry.js"
 import { EntryGlyph } from "./files-entry.js"
@@ -11,12 +12,14 @@ import { folderLoading, type FolderRead } from "./use-folders.js"
 
 type Place = { folder: string; active: string | null }
 
-export function PhoneFiles({ folder, active, read, context, viewer, restore }: Place & {
+export const PhoneFiles = memo(function PhoneFiles({ folder, active, read, context, viewer, restore }: Place & {
   read: FolderRead; context: EntryContext; viewer: ReactNode; restore: (place: Place) => void
 }) {
   const positions = useRef(new Map<string, number>())
   const focusOnReturn = useRef<string | null>(null)
   const list = useRef<HTMLDivElement>(null)
+  // Only fast-tap entry open buttons; row menu buttons read pointer clientX/clientY to position their menu.
+  useFastTouchTap(list, !active, "button[data-files-entry]", ".phone-files-list")
   const { back, forward } = useServiceHistory({ folder, active }, (a, b) => a.folder === b.folder && a.active === b.active, place => {
     focusOnReturn.current = place.active ? null : active ?? folder
     restore(place)
@@ -47,4 +50,4 @@ export function PhoneFiles({ folder, active, read, context, viewer, restore }: P
     </div>
     {active && <div className="files-viewer-pane">{viewer}</div>}
   </div>
-}
+})
