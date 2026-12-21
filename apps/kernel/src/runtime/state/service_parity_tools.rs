@@ -197,7 +197,35 @@ pub(crate) struct TrashSelection {
 #[derive(serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum NotificationsCommand {
+    /// Every machine's cards as the Notification Center lists them (row 1247), or one machine's.
     ListInbox {
+        #[serde(default)]
+        machine: Option<String>,
+        #[serde(default)]
+        origin: Option<crate::local::PersonInboxCardOriginKind>,
+        #[serde(default)]
+        app_id: Option<String>,
+        #[serde(default)]
+        section: Option<crate::local::InboxSection>,
+        #[serde(default)]
+        unread: bool,
+        #[serde(default)]
+        snoozed: bool,
+    },
+    /// One card in full, with the actions it takes.
+    Show(CardsArgs),
+    /// One of a card's listed actions: an answer, or read, unread or dismiss.
+    Act {
+        card_ids: Vec<String>,
+        choice: String,
+        #[serde(default)]
+        reply: Option<String>,
+        #[serde(default)]
+        machine: Option<String>,
+    },
+    /// Dismiss one group's notices; a card that waits for an answer stays.
+    ClearGroup {
+        group: String,
         #[serde(default)]
         machine: Option<String>,
     },

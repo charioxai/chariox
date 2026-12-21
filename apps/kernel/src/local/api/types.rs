@@ -922,4 +922,5 @@ pub use workspace::*;
 /// - o#2570 (row 1425): `CallCommand::HandToAgent` for mid-call person-to-call-agent handoff.
 /// - o#2599 (row 1437): separate ringer volume control (`SoundTarget::Ringer` and optional `SoundState.ringer: RingerState`).
 /// - o#2611 (row 1446): Location status, machine and shared agent switches, current fix and run log.
+/// - o#2908 (row 1247): `ListInboxCards` -> `InboxCards`, the Inbox as the Notification Center lists it.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1051;

@@ -106,8 +106,15 @@ export const COMMANDS: readonly CommandSpec[] = [
     name: "interaction answer", brief: "Answer a card for the owner",
     flags: [{ name: "--reply", value: "TEXT" }, KERNEL, SOCKET],
     args: ["INTERACTION_ID", "CHOICE_ID"],
-    summary: "answer one of those cards for the person; --reply TEXT with the card's reply_choice_id. Secret entry, Vault unlock, passkeys and payments stay the person's own"
+    summary: "answer one of those cards for the person; --reply TEXT with the card's reply_choice_id. Secret entry, Vault unlock, passkeys, payments and App confirmations stay the person's own"
   },
+  { name: "inbox list", brief: "List the person's Notification Center", flags: [KERNEL, SOCKET, { name: "--origin", value: "room_agent|assistant|app|chariox" }, { name: "--app", value: "APP_ID" }, { name: "--section", value: "needs_you|apps|information" }, { name: "--unread" }, { name: "--snoozed" }], summary: "the cards of the person's Notification Center on every machine they own (one with --kernel), as the center lists them: what needs them first, newest first; each card with its machine, group and actions, and the agents whose notices are muted. --unread keeps what waits for them; --snoozed lists only the cards snoozed now" },
+  { name: "inbox show", brief: "Read one Notification Center card", flags: [KERNEL, SOCKET], args: ["CARD_ID"], summary: "one card in full, with the actions it takes" },
+  { name: "inbox read", brief: "Mark a notice read", flags: [KERNEL, SOCKET], args: ["CARD_ID"], summary: "mark a notice read for every client" },
+  { name: "inbox unread", brief: "Mark a notice unread", flags: [KERNEL, SOCKET], args: ["CARD_ID"], summary: "mark a notice unread for every client" },
+  { name: "inbox dismiss", brief: "Dismiss a card", flags: [KERNEL, SOCKET], args: ["CARD_ID"], summary: "dismiss a card for every client" },
+  { name: "inbox act", brief: "Run one of a card's actions", flags: [KERNEL, SOCKET, { name: "--reply", value: "TEXT" }], args: ["CARD_ID", "ACTION"], summary: "run one of the card's actions as listed (an answer such as Approve, or read, unread, dismiss) on the machine that holds it; --reply for a typed answer" },
+  { name: "inbox clear", brief: "Clear one group of the Notification Center", flags: [KERNEL, SOCKET], args: ["GROUP"], summary: "dismiss every notice of one group, named as inbox list shows it; what needs the person is never cleared" },
   { name: "notifications list", brief: "List notification subscriptions", flags: [KERNEL, SOCKET, { name: "--kernel-url", value: "URL" }], summary: "list notifications subscribed to on this kernel, with subscription IDs and pause state" },
   { name: "notifications pause", brief: "Pause a notification subscription", flags: [KERNEL, SOCKET, { name: "--kernel-url", value: "URL" }, { name: "--command-id", value: "ID" }], args: ["SUBSCRIPTION_ID"], summary: "pause delivery for a notification subscription" },
   { name: "notifications resume", brief: "Resume a notification subscription", flags: [KERNEL, SOCKET, { name: "--kernel-url", value: "URL" }, { name: "--command-id", value: "ID" }], args: ["SUBSCRIPTION_ID"], summary: "resume delivery for a paused notification subscription" },
@@ -245,6 +252,7 @@ const COMMAND_GROUPS: readonly [string, readonly string[]][] = [
   ["Agent events", ["agent", "events", "interaction", "usage", "watch"]],
   ["Access and secrets", ["access", "secret", "sudo"]],
   ["Cloud and apps", ["app", "cloud", "deployments", "publication"]],
+  ["Notification Center", ["inbox"]],
   ["Terminal client", ["claude", "codex", "logs", "opencode"]],
 ]
 
@@ -327,17 +335,13 @@ export function familyUsageOf(family: string, verbs: readonly string[]): string 
   return `Usage: chariox ${family} ${verbs.join("|")} (chariox guide lists the arguments)`
 }
 
-// The guide already walks through file transfers and event subscriptions;
-// assistant and notifications subcommands keep their full details in per-command help.
+// The guide already walks through file transfers and event subscriptions; these families keep one line each in the
+// guide (its line budget) and their full summaries in per-command help.
 function hasBriefGuideEntry(spec: CommandSpec): boolean {
-  return spec.name.startsWith("files ")
-    || spec.name.startsWith("events ")
-    || spec.name.startsWith("assistant ")
-    || spec.name.startsWith("notifications ")
+  return ["files ", "events ", "assistant ", "inbox ", "notifications ", "skills "].some(family => spec.name.startsWith(family))
     || spec.name === "goal"
     || spec.name.startsWith("agent wait ")
     || spec.name.startsWith("agent sub-agents ")
-    || spec.name.startsWith("skills ")
 }
 
 export function usageOf(command: string): string {
@@ -424,6 +428,6 @@ export function guideText(): string {
     ...exits,
     "Sudo outcomes: kernel_sudo_refused means the person refused; kernel_sudo_expired means the approval deadline passed; kernel_sudo_room_owner_local means the Room predates enrollment (re-create the Room after enrollment). None starts elevation or retries automatically. Submit a new request only when needed and approve it in a Chariox client.",
     "Retry rule: on kernel_request_timeout, kernel_connection_lost or steer_unconfirmed retry ONCE with the same --command-id. On kernel_outcome_unknown read the state first; never retry blindly.",
-    "Human-only, never attempted by you: passkey approvals, grants, sudo approvals, secrets and credentials, relay and pairing configuration. You answer the person's other cards for them with interaction list and interaction answer.",
+    "Human-only, never attempted by you: passkey approvals, grants, sudo approvals, App confirmations, secrets and credentials, relay and pairing configuration. You answer the person's other cards for them with interaction list and interaction answer.",
   ].join("\n")
 }

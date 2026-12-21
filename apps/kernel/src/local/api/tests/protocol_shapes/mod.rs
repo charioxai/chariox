@@ -199,6 +199,7 @@ mod session_activity;
 mod daemon_health_cpu;
 mod event_follow;
 mod exec_timeout_phase;
+mod inbox_cards;
 mod owner_vault;
 mod owner_view;
 mod pane_feed;

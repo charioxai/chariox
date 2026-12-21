@@ -4648,8 +4648,9 @@ Workflow trigger and deployment direction:
   from an agent driving a Room through reach settles any open card of the person, in any of
   their Rooms and from any agent depth, except the cards the person keeps for every choice:
   secret entry (credential prompts, secret inputs, hand-offs), Vault unlock, passkey choices
-  (access grants, sudo, critical approvals), Vault card payments and any card marked critical.
-  Those are refused with
+  (access grants, sudo, critical approvals), Vault card payments, App confirmations (an App's
+  person-confirmed action and a remote assistant's App action, rows 1177 and 1182) and any card
+  marked critical. Those are refused with
   `kernel_access_human_only` and stay open; outside events carry them as pointers and every
   other card as a question. `ListOwnerInteractions {}` (terminals and local grant holders)
   answers `OwnerInteractionsListed { interactions }`, oldest first: each `OwnerInteraction` has
@@ -9555,6 +9556,27 @@ its first delivery. On one kernel a subscription to the subscriber's own source,
 refused; across kernels a delivery caused by the subscription itself is answered `LoopDropped` and flagged.
 Relay peer 449 carries the source's `options` and the subscription's `options` and `once` between kernels.
 `person-inbox-1012.json` and its SHA-256 test pin the shape.
+
+### The Inbox as the Notification Center lists it — local 1049
+
+`ListInboxCards {filter}` answers `InboxCards {kernel_id, machine, entries, mutes}`: this kernel's Inbox as the
+Notification Center shows it, for the same callers as `GetPersonInbox` (the person's terminals, the owner's agents
+and an outside agent with the owner's grant). `filter` narrows the list and refuses unknown fields: `origin`
+(`room_agent`, `assistant`, `app`, `chariox`), `app_id`, `section` (`needs_you`, `apps`, `information`), `unread`
+(needs-you cards and unread notices only), `card_ids` (these cards, snoozed or not) and `snoozed` (only the cards
+snoozed now; otherwise snoozed cards are hidden until their time). Each `InboxCardEntry` is `{card, section, group?,
+rank, actions}`. `group` is the Room, the App or "Machine access" the center groups it under. `rank` (`[i64; 3]`)
+orders cards over every machine: Needs you, then Apps, then the rest; high priority first; newest first. Each
+`InboxCardAction` is `{id, label, run}`, where `id` is `read`, `unread`, `dismiss` or a choice id, and `run` is either
+`send {request, takes_reply?}` (the exact `RespondToInteraction` or `SetInboxCardState` to send to the card's
+kernel; with `takes_reply` the typed answer goes in `custom_reply`) or `person_only {reason}` (only the person does
+it, in Chariox). The reason comes from the same rule the answer path applies (`kernel_access_human_only`): secret
+entry, Vault unlock, passkey choices, Vault card payments, App confirmations and critical cards stay the person's own,
+so a listing never offers an action the kernel then refuses. `mutes` names the agents whose notices arrive read. A
+client asks every owned machine through the gateway (`kernel: "all"`), merges by `rank` and names each machine as
+its gateway does. Agents reach it through the `notifications` room command (`list_inbox`, `show`, `act`,
+`clear_group`); outside agents through `chariox inbox` and the events MCP inbox tools. `inbox-cards-1049.json` and its
+SHA-256 test pin the shape.
 
 ### Model names — local 1012
 
