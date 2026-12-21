@@ -96,14 +96,56 @@ const launch: KernelLaunch = {
 test("providerModelChoices lists models across all connected providers with searchable metadata", () => {
   const choices = providerModelChoices(launch, { provider: "codex", accountProfile: "default", model: "gpt-0.2-example" })
   assert.deepEqual(
-    choices.map(item => [item.provider, item.model, item.label]),
+    choices.map(item => [item.provider, item.providerLabel, item.model, item.label]),
     [
-      ["claude-p", "claude-opus-5-5", "Opus 5.5"],
-      ["codex", "gpt-0-demo", "GPT-0 Demo"],
-      ["codex", "gpt-0.2-example", "GPT-0.2 Example"],
+      ["claude-p", "Claude", "claude-opus-5-5", "Opus 5.5"],
+      ["codex", "Codex", "gpt-0.2-example", "GPT-0.2 Example"],
+      ["codex", "Codex", "gpt-0-demo", "GPT-0 Demo"],
     ],
   )
   assert.ok(choices[0]!.searchText.includes("claude") && choices[0]!.searchText.includes("opus"))
+})
+
+test("row 1167: providerModelChoices uses clean provider headers, deduplicates Claude backends, and orders newest first per family", () => {
+  const claudeModels = {
+    "claude-fable-5": { id: "claude-fable-5", name: "Fable 5", status: "available", variants: { high: {} } },
+    "claude-fable-5-1": { id: "claude-fable-5-1", name: "Fable 5.1", status: "available", variants: { high: {} } },
+    "claude-sonnet-5": { id: "claude-sonnet-5", name: "Sonnet 5", status: "available", variants: { high: {} } },
+    "claude-sonnet-5-5": { id: "claude-sonnet-5-5", name: "Sonnet 5.5", status: "available", variants: { high: {} } },
+  }
+  const bothBackends: KernelLaunch = {
+    ...launch,
+    catalog: {
+      catalog: {
+        connected: ["claude-p", "claude-headless", "codex"],
+        default: { "claude-p": "claude-sonnet-5-5", "claude-headless": "claude-sonnet-5-5", codex: "gpt-0.2-example" },
+        all: [
+          { id: "claude-p", name: "Claude", models: claudeModels },
+          { id: "claude-headless", name: "Claude interactive", models: claudeModels },
+          multiCatalog.all[0]!,
+        ],
+      },
+      accounts: null,
+      revisions: null,
+    },
+  }
+  const fromCodex = providerModelChoices(bothBackends, { provider: "codex", accountProfile: "default", model: "gpt-0.2-example" })
+  const claudeFromCodex = fromCodex.filter(item => item.providerLabel === "Claude")
+  assert.deepEqual(
+    claudeFromCodex.map(item => [item.provider, item.model, item.label]),
+    [
+      ["claude-p", "claude-fable-5-1", "Fable 5.1"],
+      ["claude-p", "claude-fable-5", "Fable 5"],
+      ["claude-p", "claude-sonnet-5-5", "Sonnet 5.5"],
+      ["claude-p", "claude-sonnet-5", "Sonnet 5"],
+    ],
+    "only one Claude group appears with clean header, uniform plain names, and newest first per family",
+  )
+  assert.ok(fromCodex.every(item => !item.providerLabel.includes("-p") && !item.providerLabel.toLowerCase().includes("headless")))
+
+  const fromHeadless = providerModelChoices(bothBackends, { provider: "claude-headless", accountProfile: "default", model: "claude-fable-5" })
+  const claudeFromHeadless = fromHeadless.filter(item => item.providerLabel === "Claude")
+  assert.deepEqual(claudeFromHeadless.map(item => item.provider), ["claude-headless", "claude-headless", "claude-headless", "claude-headless"])
 })
 
 test("serviceTierChoices reads provider-advertised speed tiers for Codex and Claude models", () => {

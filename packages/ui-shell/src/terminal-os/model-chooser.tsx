@@ -96,7 +96,7 @@ export function ModelChooser({
     onChooseExecutionMode(mode.id)
     anchor.focus()
   }
-  const showGroups = groups.length > 1 || groups.some(group => Boolean(group.serviceLabel))
+  const showGroups = groups.length > 0
 
   return createPortal(
     <div
@@ -163,7 +163,7 @@ export function ModelChooser({
                     data-service={choice.serviceId}
                     data-value={choice.model}
                     data-catalog-id={choice.catalogId}
-                    data-tooltip={`${choice.groupLabel} · ${choice.label}`}
+                    data-tooltip={choice.serviceLabel ? `${choice.groupLabel} · ${choice.label}` : choice.label}
                     data-tooltip-overflow="span"
                     className={`agent-option-choice${isSelected ? " selected" : ""}`}
                     disabled={busy}

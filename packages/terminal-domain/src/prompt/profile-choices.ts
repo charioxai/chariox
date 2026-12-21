@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { providerCatalogBackendOptions, providerFamilyId, isAlternateBackendProvider, formatBackendProviderLabel, formatModelServiceGroupLabel, modelOptionServiceLabel, normalizeBackendProviderId, catalogModelOptions, modelIdForBackend, modelDisplayName, modelServiceTiers, providerHostsThirdPartyModels, type BackendProviderId, type ProviderModelServiceTier } from "../launch/provider-catalog.js"
+import { providerCatalogBackendOptions, providerFamilyId, providerFamilyName, isAlternateBackendProvider, formatBackendProviderLabel, formatModelServiceGroupLabel, modelOptionServiceLabel, normalizeBackendProviderId, catalogModelOptions, catalogModelDisplayLabel, modelIdForBackend, modelDisplayName, modelServiceTiers, providerHostsThirdPartyModels, type BackendProviderId, type ProviderModelServiceTier } from "../launch/provider-catalog.js"
 import { providerAccountOptionLabel, providerAccountProfilesForProvider } from "../launch/account-options.js"
 import { launchCatalogScopeKey } from "../launch/launch-data.js"
 import { createWorktreeValue } from "../launch/new-room-form.js"
@@ -75,6 +75,38 @@ function scopedAccountCatalog(
   return null
 }
 
+function providerChoiceLabel(providerId: string): string {
+  const family = providerFamilyName(providerId)
+  return family !== providerId ? family : formatBackendProviderLabel(providerId)
+}
+
+function parseModelOrderKey(label: string): { readonly family: string; readonly version: readonly number[]; readonly suffix: string } | null {
+  const match = /^([^\d]*?)(\d+(?:\.\d+)*)(.*)$/.exec(label.trim())
+  if (!match) return null
+  const family = match[1]!.replace(/[-_\s]+$/g, "").trim().toLowerCase()
+  const version = match[2]!.split(".").map(Number)
+  const suffix = match[3]!.replace(/^[-_\s]+/g, "").trim().toLowerCase()
+  return { family, version, suffix }
+}
+
+/** Order models alphabetically by family, newest version first within each family (e.g. Fable 5.1 before Fable 5). */
+function compareModelLabelsNewestFirst(left: string, right: string): number {
+  const a = parseModelOrderKey(left)
+  const b = parseModelOrderKey(right)
+  if (a && b) {
+    const familyDiff = a.family.localeCompare(b.family)
+    if (familyDiff !== 0) return familyDiff
+    const len = Math.max(a.version.length, b.version.length)
+    for (let i = 0; i < len; i += 1) {
+      const diff = (b.version[i] ?? 0) - (a.version[i] ?? 0)
+      if (diff !== 0) return diff
+    }
+    const suffixDiff = a.suffix.localeCompare(b.suffix)
+    if (suffixDiff !== 0) return suffixDiff
+  }
+  return left.localeCompare(right)
+}
+
 /** Combined list of models across connected provider families (one active backend per family so alternate execution modes never mix into the model picker). */
 export function providerModelChoices(
   launch: KernelLaunch,
@@ -108,15 +140,16 @@ export function providerModelChoices(
   const out: ProviderModelChoice[] = []
   for (const provider of providers) {
     const providerCatalog = (provider === currentBackend && activeScope ? activeScope.catalog : base?.catalog) ?? null
-    const providerLabel = formatBackendProviderLabel(provider)
+    const providerLabel = providerChoiceLabel(provider)
+    const providerOut: ProviderModelChoice[] = []
     for (const option of catalogModelOptions(providerCatalog, provider)) {
       const model = modelIdForBackend(option.id, provider)
-      const label = modelDisplayName(model)
+      const label = catalogModelDisplayLabel(option.label, model, provider)
       const serviceLabel = modelOptionServiceLabel(option, provider)
       const serviceId = serviceLabel ? option.providerId : undefined
       const groupKey = serviceId ? `${provider}:${serviceId}` : provider
       const groupLabel = serviceLabel ? formatModelServiceGroupLabel(providerLabel, serviceLabel) : providerLabel
-      out.push({
+      providerOut.push({
         key: `${provider}:${model}`,
         provider,
         providerLabel,
@@ -129,10 +162,12 @@ export function providerModelChoices(
         searchText: `${providerLabel} ${provider} ${groupLabel} ${serviceLabel ?? ""} ${serviceId ?? ""} ${label} ${option.label} ${model} ${option.id}`.toLowerCase(),
       })
     }
+    providerOut.sort((left, right) => left.groupLabel.localeCompare(right.groupLabel) || compareModelLabelsNewestFirst(left.label, right.label))
+    out.push(...providerOut)
   }
   if (!out.length && current.provider && current.model && current.provider !== "default") {
     const provider = normalizeBackendProviderId(current.provider)
-    const providerLabel = formatBackendProviderLabel(current.provider)
+    const providerLabel = providerChoiceLabel(current.provider)
     const label = modelDisplayName(current.model)
     const slash = providerHostsThirdPartyModels(provider) ? current.model.indexOf("/") : -1
     const serviceId = slash > 0 ? current.model.slice(0, slash) : undefined
@@ -243,7 +278,7 @@ export function profileChoices(launch: KernelLaunch, agent: PromptAgentConfigura
     for (let i = 0; i < models.length; i += 1) {
       const model = models[i]!
       const id = modelIdForBackend(model.id, agent.provider)
-      const display = modelDisplayName(id)
+      const display = catalogModelDisplayLabel(model.label, id, agent.provider)
       const service = multiService ? modelOptionServiceLabel(model, agent.provider) : undefined
       out[i] = { value: id, label: service ? `${display} · ${service}` : display }
     }

@@ -55,16 +55,16 @@ const claudeModels = {
 }
 
 const expectedClaudeLabels = [
-  "Fable 5",
   "Fable 5.1",
-  "Haiku 4.5",
+  "Fable 5",
   "Haiku 5.5",
-  "Opus 4.7",
-  "Opus 4.8",
+  "Haiku 4.5",
   "Opus 5.5",
-  "Sonnet 4.6",
-  "Sonnet 5",
+  "Opus 4.8",
+  "Opus 4.7",
   "Sonnet 5.5",
+  "Sonnet 5",
+  "Sonnet 4.6",
 ]
 
 function buildLaunch(singleProvider = false): KernelLaunch {
@@ -107,9 +107,8 @@ test("Row 1167: Desktop ModelChooser shows uniform clean names in both Claude gr
   document.body.appendChild(anchor)
   t.after(() => anchor.remove())
 
-  // Row 1416: the model list offers one execution mode per provider family (the agent's own); the other
-  // Claude mode is chosen in the separate Execution mode control. Render each Claude mode in turn.
-  for (const [backend, heading, other] of [["claude-headless", "Claude", "Claude interactive"], ["claude-p", "Claude interactive", "Claude"]] as const) {
+  // Row 1416 + Row 1167: the model list offers one execution mode per provider family under the plain "Claude" header.
+  for (const backend of ["claude-headless", "claude-p"] as const) {
     let view: ReturnType<typeof render> | undefined
     await act(async () => {
       view = render(
@@ -125,11 +124,11 @@ test("Row 1167: Desktop ModelChooser shows uniform clean names in both Claude gr
     })
 
     const sections = [...document.querySelectorAll<HTMLElement>(".model-chooser-section")]
-    const section = sections.find(el => el.querySelector(".choice-section-label")?.textContent === heading)
-    assert.ok(section, `missing desktop section "${heading}"`)
+    const section = sections.find(el => el.querySelector(".choice-section-label")?.textContent === "Claude")
+    assert.ok(section, `missing desktop section "Claude" for ${backend}`)
     const labels = [...section.querySelectorAll<HTMLButtonElement>("[role='menuitemradio'] > span")].map(el => el.textContent)
-    assert.deepEqual(labels, expectedClaudeLabels, `${heading} must render uniform names without mixed "Claude " prefix`)
-    assert.equal(sections.some(el => el.querySelector(".choice-section-label")?.textContent === other), false, `${other} stays out of the model list while ${heading} is the execution mode`)
+    assert.deepEqual(labels, expectedClaudeLabels, `${backend} must render uniform names newest-first without mixed "Claude " prefix`)
+    assert.equal(sections.some(el => el.querySelector(".choice-section-label")?.textContent === "Claude interactive"), false, `backend label stays out of model picker headers for ${backend}`)
     view?.unmount()
   }
 })
@@ -172,23 +171,23 @@ test("Row 1167: PhoneModelSheet renders clean display names with zero raw model 
       onClose={() => {}}
     />
   )
-  // Row 1416: one Claude execution mode is listed at a time (the selected one); render each in turn.
+  // Row 1416 + Row 1167: one Claude execution mode is listed at a time under the plain "Claude" header.
   const view = render(renderSheet("claude-p"))
-  for (const [backend, heading] of [["claude-p", "Claude interactive"], ["claude-headless", "Claude"]] as const) {
+  for (const backend of ["claude-p", "claude-headless"] as const) {
     view.rerender(renderSheet(backend))
     const groups = [...host.querySelectorAll<HTMLElement>(".phone-model-sheet-group")]
-    const group = groups.find(el => el.querySelector(".phone-model-sheet-section-label")?.textContent === heading)
-    assert.ok(group, `missing phone section "${heading}"`)
+    const group = groups.find(el => el.querySelector(".phone-model-sheet-section-label")?.textContent === "Claude")
+    assert.ok(group, `missing phone section "Claude" for ${backend}`)
     const rows = [...group.querySelectorAll<HTMLButtonElement>(".phone-model-sheet-row[data-sheet-model]")]
     assert.deepEqual(
       rows.map(row => row.querySelector("strong")?.textContent),
       expectedClaudeLabels,
-      `phone ${heading} must show uniform clean model names`,
+      `phone ${backend} must show uniform clean model names newest-first`,
     )
     assert.deepEqual(
       rows.map(row => row.querySelector(".phone-model-sheet-caption")?.textContent ?? null),
       expectedClaudeLabels.map(() => null),
-      `phone ${heading} must not leak raw model IDs or repeat the section heading`,
+      `phone ${backend} must not leak raw model IDs or repeat the section heading`,
     )
   }
 
@@ -206,7 +205,7 @@ test("Row 1167: PhoneModelSheet renders clean display names with zero raw model 
     assert.equal(allVisibleText.includes(rawId), false, `phone picker must never render raw model id "${rawId}"`)
   }
 
-  // Single-provider ungrouped sheet shows the human provider label (never raw model id).
+  // Single-provider sheet renders the plain "Claude" section header and omits redundant per-row captions.
   view.rerender(
     <PhoneModelSheet
       mode="newRoom"
@@ -221,7 +220,8 @@ test("Row 1167: PhoneModelSheet renders clean display names with zero raw model 
     />,
   )
   const singleRows = [...host.querySelectorAll<HTMLButtonElement>(".phone-model-sheet-row[data-sheet-model]")]
-  assert.equal(singleRows[0]?.querySelector("strong")?.textContent, "Fable 5")
-  assert.equal(singleRows[0]?.querySelector(".phone-model-sheet-caption")?.textContent, "Claude")
+  assert.equal(host.querySelector(".phone-model-sheet-section-label")?.textContent, "Claude")
+  assert.equal(singleRows[0]?.querySelector("strong")?.textContent, "Fable 5.1")
+  assert.equal(singleRows[0]?.querySelector(".phone-model-sheet-caption"), null)
   assert.equal((host.textContent ?? "").includes("claude-fable-5"), false)
 })

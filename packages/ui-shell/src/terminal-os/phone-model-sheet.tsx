@@ -215,6 +215,8 @@ const phoneModelSheetStyles = `
   overflow-y: auto;
   min-height: 0;
 }
+.terminal-os .phone-model-sheet-group { display: flex; flex-direction: column; gap: var(--density-gap); flex: 0 0 auto; }
+.terminal-os .phone-model-sheet-section-label { padding: 0 var(--density-pad-inline); color: var(--muted); font-weight: 500; }
 .terminal-os .phone-model-sheet-card {
   display: flex;
   flex-direction: column;
@@ -241,8 +243,6 @@ const phoneModelSheetStyles = `
   cursor: var(--cursor-pointer);
 }
 .terminal-os .phone-model-sheet-row + .phone-model-sheet-row { border-top: var(--rule); }
-.terminal-os .phone-model-sheet-group + .phone-model-sheet-group { border-top: var(--rule); }
-.terminal-os .phone-model-sheet-section-label { padding: var(--density-pad-inline) calc(var(--density-pad-inline) * 2) var(--density-pad-block); color: var(--muted); font-weight: 600; letter-spacing: 0.02em; background: var(--panel); }
 .terminal-os .phone-model-sheet-row:hover:not(:disabled),
 .terminal-os .phone-model-sheet-row:focus-visible:not(:disabled) { background: var(--surface-hover); }
 .terminal-os .phone-model-sheet-row:is(.selected, [aria-checked="true"]) { font-weight: 600 !important; background: var(--surface-selected); color: var(--ink); }
@@ -263,9 +263,8 @@ const phoneModelSheetStyles = `
 .terminal-os .phone-model-sheet-input-wrap button:disabled { opacity: 0.45; cursor: var(--cursor-default); }
 `
 
-function modelCaption(choice: ProviderModelChoice, grouped: boolean): string | null {
+function modelCaption(choice: ProviderModelChoice): string | null {
   if (choice.serviceLabel) return choice.groupLabel || choice.serviceLabel
-  if (!grouped) return choice.providerLabel || null
   return null
 }
 
@@ -355,7 +354,7 @@ function SheetBody({
     () => providerModelChoices(launch, { provider: selectedProvider, accountProfile: selectedAccount, model: selectedModel, workerKernelId }),
     [launch, selectedProvider, selectedAccount, selectedModel, workerKernelId, providerRegistry],
   )
-  const modelGroups = useMemo(() => {
+  const groups = useMemo(() => {
     const grouped: { readonly key: string; readonly label: string; readonly serviceLabel?: string; readonly items: ProviderModelChoice[] }[] = []
     for (const item of choices) {
       const existing = grouped.find(group => group.key === item.groupKey)
@@ -364,7 +363,6 @@ function SheetBody({
     }
     return grouped
   }, [choices])
-  const showModelGroups = modelGroups.length > 1 || modelGroups.some(group => Boolean(group.serviceLabel))
   const selectedBackend = normalizeBackendProviderId(selectedProvider)
   const activeSetting = subKey ? settings.find(item => item.key === subKey) ?? null : null
   const primarySettings = settings.filter(item => item.group === "primary")
@@ -582,45 +580,49 @@ function SheetBody({
               )
             ) : (
               <>
-                <div className="phone-model-sheet-card" role="menu" aria-label="Models">
-                  {choices.length === 0 ? (
+                {groups.length === 0 ? (
+                  <div className="phone-model-sheet-card" role="menu" aria-label="Models">
                     <span className="phone-model-sheet-empty">No models available</span>
-                  ) : modelGroups.map(group => (
+                  </div>
+                ) : (
+                  groups.map(group => (
                     <div key={group.key} className="phone-model-sheet-group" role="group" aria-label={group.label}>
-                      {showModelGroups ? <div className="phone-model-sheet-section-label">{group.label}</div> : null}
-                      {group.items.map(choice => {
-                        const isSelected = choice.provider === selectedBackend && (choice.model === selectedModel || choice.catalogId === selectedModel)
-                        const caption = modelCaption(choice, showModelGroups)
-                        return (
-                          <button
-                            key={choice.key}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={isSelected}
-                            data-sheet-model={choice.model}
-                            data-provider={choice.provider}
-                            data-service={choice.serviceId}
-                            data-catalog-id={choice.catalogId}
-                            className={`phone-model-sheet-row${isSelected ? " selected" : ""}`}
-                            onMouseDown={event => event.preventDefault()}
-                            onClick={() => {
-                              onChooseModel({ provider: choice.provider, model: choice.model, catalogId: choice.catalogId })
-                              onClose()
-                            }}
-                          >
-                            <span className="phone-model-sheet-row-copy">
-                              <span className="phone-model-sheet-model-name">
-                                <ProviderIcon provider={choice.provider} />
-                                <strong>{choice.label}</strong>
+                      <div className="phone-model-sheet-section-label choice-section-label">{group.label}</div>
+                      <div className="phone-model-sheet-card" role="menu" aria-label={`${group.label} models`}>
+                        {group.items.map(choice => {
+                          const isSelected = choice.provider === selectedBackend && (choice.model === selectedModel || choice.catalogId === selectedModel)
+                          const caption = modelCaption(choice)
+                          return (
+                            <button
+                              key={choice.key}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={isSelected}
+                              data-sheet-model={choice.model}
+                              data-provider={choice.provider}
+                              data-service={choice.serviceId}
+                              data-catalog-id={choice.catalogId}
+                              className={`phone-model-sheet-row${isSelected ? " selected" : ""}`}
+                              onMouseDown={event => event.preventDefault()}
+                              onClick={() => {
+                                onChooseModel({ provider: choice.provider, model: choice.model, catalogId: choice.catalogId })
+                                onClose()
+                              }}
+                            >
+                              <span className="phone-model-sheet-row-copy">
+                                <span className="phone-model-sheet-model-name">
+                                  <ProviderIcon provider={choice.provider} />
+                                  <strong>{choice.label}</strong>
+                                </span>
+                                {caption ? <small className="phone-model-sheet-caption">{caption}</small> : null}
                               </span>
-                              {caption ? <small className="phone-model-sheet-caption">{caption}</small> : null}
-                            </span>
-                          </button>
-                        )
-                      })}
+                            </button>
+                          )
+                        })}
+                      </div>
                     </div>
-                  ))}
-                </div>
+                  ))
+                )}
                 {primarySettings.length > 0 ? (
                   <div className="phone-model-sheet-card">
                     {primarySettings.map(row => (

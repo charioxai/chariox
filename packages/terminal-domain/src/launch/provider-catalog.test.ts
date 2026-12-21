@@ -199,9 +199,10 @@ test("UIHC-LEAKS a model shows in a person's words, not as its raw id", () => {
   assert.equal(modelDisplayName("sonnet"), "Sonnet")
 })
 
-test("row 1167: Claude single-integer, dated, legacy, and provider-prefixed model ids format uniformly without a Claude prefix", () => {
+test("row 1167: Claude single-integer, dated, legacy, context-window, and provider-prefixed model ids format uniformly without a Claude prefix", () => {
   assert.equal(modelDisplayName("claude-fable-5"), "Fable 5")
   assert.equal(modelDisplayName("claude-fable-5-1"), "Fable 5.1")
+  assert.equal(modelDisplayName("claude-fable-5-1[1m]"), "Fable 5.1 (1M)")
   assert.equal(modelDisplayName("claude-sonnet-5"), "Sonnet 5")
   assert.equal(modelDisplayName("claude-sonnet-5-5"), "Sonnet 5.5")
   assert.equal(modelDisplayName("claude-sonnet-5-20261001"), "Sonnet 5")

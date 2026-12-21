@@ -33,7 +33,7 @@ test("OpenCode model and variant choices retain their catalog provider lane", as
     connected: ["opencode-go"], default: {},
   })
   const agent: PromptAgentConfiguration = { ...configuration, provider: "opencode", model: "opencode-go/glm-5.3-flash" }
-  assert.deepEqual(await profileChoices(data, agent, "model"), [{ value: "opencode-go/glm-5.3-flash", label: "GLM-5.3 Flash" }])
+  assert.deepEqual(await profileChoices(data, agent, "model"), [{ value: "opencode-go/glm-5.3-flash", label: "GLM 5.3 Flash" }])
   assert.deepEqual(await profileChoices(data, agent, "effort"), [{ value: "low", label: "low" }, { value: "high", label: "high" }])
 })
 
