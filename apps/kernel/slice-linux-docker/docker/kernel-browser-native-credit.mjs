@@ -17,7 +17,7 @@ export function nativeRegionBaseCurrent(stream,source,document,policy){
 // MP-08/MP-10/MP-11: the capture proved this readback byte-identical to the
 // previous one, which is the delivered frame when the serials are adjacent.
 export function identicalToDelivered(stream,sample){
- return sample?.raw?.identical===true&&Number.isSafeInteger(stream.compositorSerial)&&sample.serial===stream.compositorSerial+1;
+ return sample?.raw?.identical===true&&Number.isSafeInteger(stream?.compositorSerial)&&Number.isSafeInteger(sample.serial)&&sample.serial===stream.compositorSerial+1;
 }
 export function nativeCreditEmpty(stream,source,policy,epoch,changedAt,after,now=performance.now()){
  const producer=stream.producer,refiner=stream.refiner;
@@ -33,11 +33,12 @@ export function nativeCreditEmpty(stream,source,policy,epoch,changedAt,after,now
   // A fresh motion sample otherwise repeats reconcile/layout CDP work for
   // every empty pipelined slot. Ready exact patches and retired mask bindings
   // still take the full path; this shortcut can only return an empty credit.
-  return sample.serial>stream.compositorSerial&&stream.compositorRegionRevision===source.regionRevision&&
-   now-Math.max(source.changedAt,changedAt)<quiet&&stream.canPatchNative?.(sample)===false&&!stream.shiftCandidate?.(sample);
+  return Number.isSafeInteger(sample.serial)&&Number.isSafeInteger(stream.compositorSerial)&&sample.serial>stream.compositorSerial&&
+   stream.compositorRegionRevision===source.regionRevision&&
+   Number.isFinite(quiet)&&quiet>0&&now-Math.max(source.changedAt,changedAt)<quiet&&stream.canPatchNative?.(sample)===false&&!stream.shiftCandidate?.(sample);
  }
- if(sample.serial!==stream.compositorSerial)return false;
- if(now-Math.max(source.changedAt,changedAt)<quiet)return true;
+ if(!Number.isSafeInteger(sample.serial)||sample.serial!==stream.compositorSerial)return false;
+ if(Number.isFinite(quiet)&&quiet>0&&now-Math.max(source.changedAt,changedAt)<quiet)return true;
  // MP-08/MP-10/MP-11: complete exact bytes remain exact after every
  // admitted contiguous native tile patch. No lossy-source equality inference.
  // Row 341 (A): a page-density exact canvas still owes a viewer above that density its still.
@@ -48,6 +49,9 @@ export function nativeCreditEmpty(stream,source,policy,epoch,changedAt,after,now
 // counts encodes no frame took (an armed auto-encode of a readback the stream patched). Only a hand-off after the plan
 // raises the encoder's revision past it. Equality refused every plan of a static page: no later encode resynchronised.
 export function nativeRevisionCurrent(source,encoder){
- if(source.native_revision===undefined||source.native_revision===encoder.nativeRevision)return true;
- return source.native_exact===true&&Number.isSafeInteger(encoder.nativeRevision)&&source.native_revision>encoder.nativeRevision;
+ if(!source||!encoder)return false;
+ if(source.native_revision===undefined)return true;
+ if(!Number.isSafeInteger(source.native_revision)||!Number.isSafeInteger(encoder.nativeRevision))return false;
+ if(source.native_revision===encoder.nativeRevision)return true;
+ return source.native_exact===true&&source.native_revision>encoder.nativeRevision;
 }
