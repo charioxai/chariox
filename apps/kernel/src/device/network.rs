@@ -15,6 +15,7 @@ use zbus::Connection;
 const SERVICE: &str = "org.freedesktop.NetworkManager";
 const MANAGER: &str = "/org/freedesktop/NetworkManager";
 const ACCESS_POINT: &str = "org.freedesktop.NetworkManager.AccessPoint";
+const ACTIVE_CONNECTION: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const SCAN_NOT_ALLOWED: &str = "org.freedesktop.NetworkManager.Device.NotAllowed";
 const SECURITY: &str = "802-11-wireless-security";
 const DEVICE_TYPE_WIFI: u32 = 2;
@@ -202,6 +203,22 @@ impl KeyManagement {
             Self::Wep
         } else {
             Self::Open
+        }
+    }
+
+    /// The key management a saved profile names, for a joined network no scan lists.
+    fn of_profile(settings: &SettingsMap) -> Self {
+        let key_mgmt = settings
+            .get("802-11-wireless-security")
+            .and_then(|security| security.get("key-mgmt"))
+            .and_then(|value| value.downcast_ref::<&str>().ok().map(str::to_owned));
+        match key_mgmt.as_deref() {
+            None => Self::Open,
+            Some("wpa-psk") => Self::Psk,
+            Some("sae") => Self::Sae,
+            Some("owe") => Self::Owe,
+            Some("none") => Self::Wep,
+            Some(_) => Self::Enterprise,
         }
     }
 
@@ -451,16 +468,48 @@ impl<'a> Wifi<'a> {
         let wireless = self.wireless(&device).await?;
         // NetworkManager names the access point as soon as a join starts; the network is joined
         // only once the device is activated.
-        let joined = if device.state().await.map_err(refused)? == DEVICE_ACTIVATED {
+        let active = if device.state().await.map_err(refused)? == DEVICE_ACTIVATED {
             Some(wireless.active_access_point().await.map_err(refused)?)
         } else {
             None
         };
         let saved = self.saved().await?;
-        let in_range = self.in_range(&wireless).await?;
-        let joined = joined
-            .and_then(|joined| in_range.iter().find(|ap| ap.path == joined))
+        let mut in_range = self.in_range(&wireless).await?;
+        let listed = active
+            .as_ref()
+            .and_then(|active| in_range.iter().find(|ap| ap.path == *active))
             .map(|ap| ap.ssid.clone());
+        let joined = match (active, listed) {
+            (None, _) => None,
+            (Some(_), Some(ssid)) => Some(ssid),
+            // After a roam between access points of one network NetworkManager can keep the device
+            // activated while it names an access point it does not list, or none ("/"). Read the
+            // named one, else take the network of the profile the device has up, so the joined
+            // network stays joined (row 1483).
+            (Some(active), None) => match self.unlisted_access_point(active).await? {
+                Some(ap) => {
+                    let ssid = ap.ssid.clone();
+                    in_range.push(ap);
+                    Some(ssid)
+                }
+                None => match self.joined_profile(&device, &saved).await? {
+                    Some(profile) => {
+                        if !in_range.iter().any(|ap| ap.ssid == profile.ssid) {
+                            in_range.push(InRange {
+                                path: OwnedObjectPath::from(ObjectPath::from_static_str_unchecked(
+                                    "/",
+                                )),
+                                ssid: profile.ssid.clone(),
+                                strength: 0,
+                                key_management: KeyManagement::of_profile(&profile.settings),
+                            });
+                        }
+                        Some(profile.ssid.clone())
+                    }
+                    None => None,
+                },
+            },
+        };
         let mut networks: Vec<WifiNetwork> = strongest(in_range)
             .into_iter()
             .map(|ap| WifiNetwork {
@@ -831,38 +880,78 @@ impl<'a> Wifi<'a> {
     }
 
     /// The named access points in range, each read in one call.
+    /// The access point NetworkManager names as active when it is not among the listed ones;
+    /// `None` for "/" (no access point named) or one that is gone.
+    async fn unlisted_access_point(
+        &self,
+        active: OwnedObjectPath,
+    ) -> Result<Option<InRange>, DaemonError> {
+        if active.as_str() == "/" {
+            return Ok(None);
+        }
+        self.access_point(active).await
+    }
+
+    /// The saved profile the device has up, through its active connection.
+    async fn joined_profile<'s>(
+        &self,
+        device: &DeviceProxy<'a>,
+        saved: &'s [Saved],
+    ) -> Result<Option<&'s Saved>, DaemonError> {
+        let active = device.active_connection().await.map_err(refused)?;
+        if active.as_str() == "/" {
+            return Ok(None);
+        }
+        let connection = match properties(self.bus, SERVICE, &active, ACTIVE_CONNECTION).await {
+            Ok(connection) => connection,
+            Err(error) if vanished(&error) => return Ok(None),
+            Err(error) => return Err(refused(error)),
+        };
+        let Some(profile) = connection
+            .get("Connection")
+            .and_then(|profile| profile.downcast_ref::<ObjectPath<'_>>().ok())
+            .map(OwnedObjectPath::from)
+        else {
+            return Ok(None);
+        };
+        Ok(saved.iter().find(|saved| saved.path == profile))
+    }
+
     async fn in_range(&self, wireless: &WirelessProxy<'a>) -> Result<Vec<InRange>, DaemonError> {
         let mut found = Vec::new();
         for path in wireless.get_all_access_points().await.map_err(refused)? {
-            let ap = match properties(self.bus, SERVICE, &path, ACCESS_POINT).await {
-                Ok(ap) => ap,
-                // Out of range since NetworkManager listed it.
-                Err(error) if vanished(&error) => continue,
-                Err(error) => return Err(refused(error)),
-            };
-            let Some(ssid) = ap.get("Ssid").and_then(network_name) else {
-                continue;
-            };
-            let flags = |name: &str| {
-                ap.get(name)
-                    .and_then(|flags| flags.downcast_ref::<u32>().ok())
-                    .unwrap_or(0)
-            };
-            found.push(InRange {
-                key_management: KeyManagement::of(
-                    flags("Flags"),
-                    flags("WpaFlags"),
-                    flags("RsnFlags"),
-                ),
-                strength: ap
-                    .get("Strength")
-                    .and_then(|strength| strength.downcast_ref::<u8>().ok())
-                    .unwrap_or(0),
-                ssid,
-                path,
-            });
+            if let Some(ap) = self.access_point(path).await? {
+                found.push(ap);
+            }
         }
         Ok(found)
+    }
+
+    /// One access point with a network name; `None` when it is out of range since NetworkManager
+    /// named it, or hides its name.
+    async fn access_point(&self, path: OwnedObjectPath) -> Result<Option<InRange>, DaemonError> {
+        let ap = match properties(self.bus, SERVICE, &path, ACCESS_POINT).await {
+            Ok(ap) => ap,
+            Err(error) if vanished(&error) => return Ok(None),
+            Err(error) => return Err(refused(error)),
+        };
+        let Some(ssid) = ap.get("Ssid").and_then(network_name) else {
+            return Ok(None);
+        };
+        let flags = |name: &str| {
+            ap.get(name)
+                .and_then(|flags| flags.downcast_ref::<u32>().ok())
+                .unwrap_or(0)
+        };
+        Ok(Some(InRange {
+            key_management: KeyManagement::of(flags("Flags"), flags("WpaFlags"), flags("RsnFlags")),
+            strength: ap
+                .get("Strength")
+                .and_then(|strength| strength.downcast_ref::<u8>().ok())
+                .unwrap_or(0),
+            ssid,
+            path,
+        }))
     }
 
     async fn saved(&self) -> Result<Vec<Saved>, DaemonError> {
