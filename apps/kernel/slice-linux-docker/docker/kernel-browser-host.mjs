@@ -2697,6 +2697,7 @@ export class KernelBrowserHost {
     if (this.protection.unknown) throw new Error("MD-5: observation registry unavailable");
     const tab = await this.target(params);
     if (tab.document_id !== params.document_id) throw new UserDomainRefusal("stale_reference");
+    await this.wakeTarget(tab.target_id);
     // Row 558: a QR capture is a picture (Page.captureScreenshot). A Tab behind the shown one renders only while it holds a background
     // lease, and the lease ends BACKGROUND_IDLE_MS after the agent's last call: without this the picture timed out and every retry failed.
     await this.holdBackground(tab).catch(() => {});
@@ -2804,6 +2805,7 @@ export class KernelBrowserHost {
         if (this.protection.unknown) throw new Error("MD-5: observation registry unavailable");
         const tab = await this.target(params);
         if (tab.document_id !== params.document_id) throw new UserDomainRefusal("stale_reference");
+        await this.wakeTarget(tab.target_id);
         if (webBotAuth !== undefined) {
           await this.browser.configureWebBotAuth(params.tab_id, webBotAuth, tab.target_id);
           if (disablesWebBotAuth(webBotAuth)) this.webBotAuthProjects.delete(params.tab_id);
@@ -2889,7 +2891,8 @@ export class KernelBrowserHost {
         return { id: request.id, ok: true, result };
       }
       if (request.method === "host.browser" && request.params?.op === "audio_unsubscribe") {
-        const unsubscribed = await this.audio.unsubscribe(request.params?.subscription_id);
+        const { unsubscribed, tab_id } = await this.audio.unsubscribe(request.params?.subscription_id);
+        if (tab_id) this.noteTabUnwatched(tab_id);
         return { id: request.id, ok: true, result: { unsubscribed } };
       }
       if (request.method === "host.browser") {
