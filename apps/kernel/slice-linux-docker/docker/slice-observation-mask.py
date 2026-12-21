@@ -18,12 +18,15 @@ class ObservationRedacted(Exception):
 
 
 def mask_image(image, regions, margin=8):
+    if not isinstance(regions, (list, tuple)) or type(margin) is not int or margin < 0:
+        raise ObservationRedacted(RETRY_MESSAGE)
     # Copy pixels, not PNG metadata that may itself contain pre-redaction text.
     masked = Image.new('RGB', image.size)
     masked.paste(image.convert('RGB'))
     draw = ImageDraw.Draw(masked)
     for region in regions:
-        if len(region) != 4 or not all(math.isfinite(v) for v in region):
+        if (not isinstance(region, (list, tuple)) or len(region) != 4
+                or not all(type(v) in (int, float) and math.isfinite(v) for v in region)):
             raise ObservationRedacted(RETRY_MESSAGE)
         x, y, width, height = region
         if width <= 0 or height <= 0:
@@ -48,13 +51,18 @@ def capture_masked(policy, locate, capture, native=None):
                 next_coverage = native() if native else None
                 if before != after or coverage != next_coverage:
                     continue  # Drop only this frame. Re-locate and re-capture.
+                if coverage is not None and not isinstance(coverage, dict):
+                    continue
                 registered = mask_image(image, before)
                 if coverage is None:
                     return registered
                 try:
                     # Native masks already include window borders and stacking
                     # subtraction. Do not pad into an accessible window above.
-                    return mask_image(registered, coverage.get('masks', []), margin=0)
+                    native_masks = coverage.get('masks', [])
+                    if not isinstance(native_masks, (list, tuple)):
+                        raise ObservationRedacted(RETRY_MESSAGE)
+                    return mask_image(registered, native_masks, margin=0)
                 finally:
                     registered.close()
             finally:
