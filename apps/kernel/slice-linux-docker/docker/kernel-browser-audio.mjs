@@ -28,11 +28,12 @@ function validAudioFrame(event) {
   const channels = Number.isSafeInteger(event.channels) && event.channels >= 1 && event.channels <= 2
     ? event.channels
     : AUDIO_CHANNELS;
+  if (event.codec !== undefined && event.codec !== AUDIO_CODEC) return null;
   return {
     seq,
     timestamp_us,
     duration_us,
-    codec: event.codec === AUDIO_CODEC ? AUDIO_CODEC : AUDIO_CODEC,
+    codec: AUDIO_CODEC,
     sample_rate_hz,
     channels,
     data_base64: event.data_base64,
@@ -73,7 +74,7 @@ export class BrowserAudioHub {
     let group = this.byTarget.get(target_id);
     const createdGroup = !group;
     if (!group) {
-      group = { ids: new Set(), starting: null, meta: null };
+      group = { ids: new Set(), starting: null, started: false, meta: null };
       this.byTarget.set(target_id, group);
     }
 
@@ -95,7 +96,16 @@ export class BrowserAudioHub {
       if (createdGroup) {
         group.starting = Promise.resolve().then(() => this.startCapture(target_id));
       }
-      const meta = group.starting ? await group.starting : group.meta;
+      const starting = group.starting;
+      let meta = group.meta;
+      if (starting) {
+        try {
+          meta = await starting;
+          group.started = true;
+        } finally {
+          if (group.starting === starting) group.starting = null;
+        }
+      }
       // Guard against retirement/unsubscribe while startCapture was awaiting.
       if (!this.subscriptions.has(subscription_id) || entry.ended) {
         throw new UserDomainRefusal("stale_reference", "audio_subscription_closed");
@@ -118,9 +128,13 @@ export class BrowserAudioHub {
     } catch (error) {
       this.subscriptions.delete(subscription_id);
       group.ids.delete(subscription_id);
-      if (group.ids.size === 0 && this.byTarget.get(target_id) === group) {
-        this.byTarget.delete(target_id);
-        if (!createdGroup) {
+      const activeGroup = this.byTarget.get(target_id);
+      if (group.ids.size === 0) {
+        if (activeGroup === group && !group.starting) {
+          this.byTarget.delete(target_id);
+        }
+        if (group.started && (activeGroup === group || !activeGroup)) {
+          group.started = false;
           await Promise.resolve(this.stopCapture?.(target_id)).catch(() => {});
         }
       }
@@ -202,9 +216,12 @@ export class BrowserAudioHub {
     const group = this.byTarget.get(entry.target_id);
     if (group) {
       group.ids.delete(subscription_id);
-      if (group.ids.size === 0) {
+      if (group.ids.size === 0 && !group.starting) {
         this.byTarget.delete(entry.target_id);
-        await Promise.resolve(this.stopCapture?.(entry.target_id)).catch(() => {});
+        if (group.started) {
+          group.started = false;
+          await Promise.resolve(this.stopCapture?.(entry.target_id)).catch(() => {});
+        }
       }
     }
     return true;
@@ -221,7 +238,8 @@ export class BrowserAudioHub {
       entry.reason ??= reason;
       this.wake(entry);
     }
-    if (!notifyStop) return Promise.resolve();
+    if (!notifyStop || !group.started) return Promise.resolve();
+    group.started = false;
     return Promise.resolve(this.stopCapture?.(target_id)).catch(() => {});
   }
 

@@ -136,3 +136,77 @@ test("Row 1347: admitComputerMutation exempts only the kernel's pinned audio off
     "foreign extension background_page must stay fenced",
   );
 });
+
+test("Row 1347: BrowserAudioHub stops capture if sole viewer unsubscribes or target retires mid-start, and reuses in-flight start for a second viewer", async () => {
+  // Case 1: Sole subscriber unsubscribes while startCapture is still awaiting -> stopCapture must run AFTER startCapture resolves (not prematurely before).
+  let resolveStart1;
+  const events1 = [];
+  const hub1 = new BrowserAudioHub({
+    startCapture: target => new Promise(resolve => {
+      events1.push(`start:${target}`);
+      resolveStart1 = () => {
+        events1.push(`started:${target}`);
+        resolve({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 });
+      };
+    }),
+    stopCapture: async target => { events1.push(`stop:${target}`); },
+  });
+  const sub1Promise = hub1.subscribe({ tab_id: "tab-1", target_id: "target-a", generation: 1 });
+  const sub1Id = [...hub1.subscriptions.keys()][0];
+  assert.ok(sub1Id, "subscription registered while startCapture awaits");
+  assert.equal(await hub1.unsubscribe(sub1Id), true);
+  assert.deepEqual(events1, ["start:target-a"], "must not call stopCapture before startCapture finishes");
+  const staleErr = err => err?.code === "user_domain_stale_reference" && err?.race === "audio_subscription_closed";
+  resolveStart1();
+  await assert.rejects(sub1Promise, staleErr);
+  assert.deepEqual(events1, ["start:target-a", "started:target-a", "stop:target-a"], "must stop leaked capture once startCapture settles");
+  assert.equal(hub1.size, 0);
+
+  // Case 2: Target retires while startCapture is still awaiting -> stopCapture runs once after startCapture settles.
+  let resolveStart2;
+  const events2 = [];
+  const hub2 = new BrowserAudioHub({
+    startCapture: target => new Promise(resolve => {
+      events2.push(`start:${target}`);
+      resolveStart2 = () => {
+        events2.push(`started:${target}`);
+        resolve({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 });
+      };
+    }),
+    stopCapture: async target => { events2.push(`stop:${target}`); },
+  });
+  const sub2Promise = hub2.subscribe({ tab_id: "tab-2", target_id: "target-b", generation: 1 });
+  await hub2.retireTarget("target-b", "tab_closed");
+  resolveStart2();
+  await assert.rejects(sub2Promise, staleErr);
+  assert.deepEqual(events2, ["start:target-b", "started:target-b", "stop:target-b"], "must stop capture when target retired mid-start");
+
+  // Case 3: Sub1 unsubscribes mid-start, then Sub2 subscribes before startCapture settles -> reuses single in-flight startCapture without stopping.
+  let resolveStart3;
+  let startCalls3 = 0;
+  const stops3 = [];
+  const hub3 = new BrowserAudioHub({
+    startCapture: () => new Promise(resolve => {
+      startCalls3++;
+      resolveStart3 = () => resolve({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 });
+    }),
+    stopCapture: async target => { stops3.push(target); },
+  });
+  const s3a = hub3.subscribe({ tab_id: "tab-3", target_id: "target-c", generation: 1 });
+  const s3aId = [...hub3.subscriptions.keys()][0];
+  await hub3.unsubscribe(s3aId);
+  const s3b = hub3.subscribe({ tab_id: "tab-3", target_id: "target-c", generation: 1 });
+  resolveStart3();
+  await assert.rejects(s3a, staleErr);
+  const sub3b = await s3b;
+  assert.equal(startCalls3, 1, "second viewer reuses in-flight startCapture instead of starting a conflicting capture");
+  assert.deepEqual(stops3, [], "capture remains live for second viewer");
+
+  // Case 4: Non-Opus frames are rejected instead of being mislabeled as opus.
+  hub3.onCaptureEvent({ op: "frame", target: "target-c", seq: 1, codec: "pcm", data_base64: "AAAA" });
+  const empty = await hub3.next({ subscription_id: sub3b.subscription_id, wait_ms: 0 });
+  assert.equal(empty.frames.length, 0, "non-opus frames must not be queued");
+
+  assert.equal(await hub3.unsubscribe(sub3b.subscription_id), true);
+  assert.deepEqual(stops3, ["target-c"], "capture stops once second viewer unsubscribes");
+});
