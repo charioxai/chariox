@@ -521,7 +521,7 @@
         "label": "import providers",
         "description": "Import MCPs from provider configs into Chariox",
         "value": "/extension import providers ",
-        "searchAliases": [
+        "search_aliases": [
           "extension import",
           "import provider extensions",
           "import provider mcp",
@@ -572,7 +572,7 @@
         "label": "sync-status",
         "description": "Show home-authoritative manifest sync, worker projection, and recovery for an agent",
         "value": "/extension sync-status ",
-        "searchAliases": [
+        "search_aliases": [
           "home proxy manifest",
           "home-proxy manifest",
           "home-proxy status",
@@ -593,7 +593,7 @@
         "label": "sync-retry",
         "description": "Retry worker projection of a home-authoritative extension manifest",
         "value": "/extension sync-retry ",
-        "searchAliases": [
+        "search_aliases": [
           "home proxy retry",
           "home-proxy retry",
           "manifest retry",
@@ -618,14 +618,14 @@
             "label": "--limit",
             "description": "Show a bounded audit history; append count and agent ref",
             "value": "/extension audit --limit ",
-            "searchAliases": [
+            "search_aliases": [
               "home extension audit",
               "remote extension audit",
               "home proxy audit"
             ]
           }
         ],
-        "searchAliases": [
+        "search_aliases": [
           "worker mismatch",
           "denial authority"
         ]

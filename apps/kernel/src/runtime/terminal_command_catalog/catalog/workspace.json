@@ -71,7 +71,7 @@
         "description": "Check slice worker, display, scope, operation, and provider account health",
         "value": "/slice doctor ",
         "surfaces": ["session", "room_list"],
-        "searchAliases": [
+        "search_aliases": [
           "slice readiness",
           "slice provider auth",
           "slice account",
@@ -111,7 +111,7 @@
         "description": "Show saved slice state and restart requirements",
         "value": "/slice state ",
         "surfaces": ["session", "room_list"],
-        "searchAliases": [
+        "search_aliases": [
           "slice state",
           "slice snapshot",
           "saved slice state",
@@ -154,7 +154,7 @@
             "surfaces": ["session", "room_list"]
           }
         ],
-        "searchAliases": [
+        "search_aliases": [
           "slice snapshot",
           "snapshot slice",
           "save slice state"
@@ -182,7 +182,7 @@
             "surfaces": ["session", "room_list"]
           }
         ],
-        "searchAliases": [
+        "search_aliases": [
           "recover state",
           "slice state recovery",
           "backup slice state"
@@ -194,7 +194,7 @@
         "description": "Reset saved slice state after agents are detached",
         "value": "/slice reset-state ",
         "surfaces": ["session", "room_list"],
-        "searchAliases": [
+        "search_aliases": [
           "reset slice state",
           "clear slice state",
           "discard slice state",
@@ -228,7 +228,7 @@
         "description": "Open or show the slice screen URL",
         "value": "/slice screen ",
         "surfaces": ["session", "room_list"],
-        "searchAliases": [
+        "search_aliases": [
           "headed slice",
           "slice display",
           "slice browser",
@@ -263,7 +263,7 @@
             "description": "Start provider login inside the slice for a different account",
             "value": "/slice auth login ",
             "surfaces": ["session", "room_list"],
-            "searchAliases": [
+            "search_aliases": [
               "slice account login",
               "provider account login",
               "different account",
@@ -278,7 +278,7 @@
             "description": "Copy this machine's provider credentials into the slice; credentials stay slice-scoped",
             "value": "/slice auth import ",
             "surfaces": ["session", "room_list"],
-            "searchAliases": [
+            "search_aliases": [
               "slice account import",
               "copy credentials",
               "provider credentials"
@@ -290,14 +290,14 @@
             "description": "Remove slice-local provider credentials and account summary",
             "value": "/slice auth remove ",
             "surfaces": ["session", "room_list"],
-            "searchAliases": [
+            "search_aliases": [
               "slice account remove",
               "remove credentials",
               "provider account remove"
             ]
           }
         ],
-        "searchAliases": [
+        "search_aliases": [
           "slice auth login",
           "slice provider account",
           "provider account missing"
@@ -354,7 +354,7 @@
         "label": "sync doctor",
         "description": "Diagnose workspace live sync health, blockers, and recovery commands",
         "value": "/workspace sync doctor",
-        "searchAliases": [
+        "search_aliases": [
           "live sync health",
           "workspace sync health",
           "workspace sync blockers",
@@ -367,7 +367,7 @@
         "label": "sync link",
         "description": "Attach this worktree to a sync link",
         "value": "/workspace sync link ",
-        "searchAliases": [
+        "search_aliases": [
           "link worktree",
           "attach worktree",
           "bind worktree",
@@ -386,7 +386,7 @@
             "label": "sync status",
             "description": "Open Workspace Live Sync status",
             "value": "/workspace sync status",
-            "searchAliases": [
+            "search_aliases": [
               "live sync status",
               "workspace sync status",
               "sync readiness",
@@ -401,7 +401,7 @@
             "label": "sync targets",
             "description": "Open Workspace Live Sync targets",
             "value": "/workspace sync targets",
-            "searchAliases": [
+            "search_aliases": [
               "sync target",
               "workspace sync target",
               "synced worktree"
@@ -412,7 +412,7 @@
             "label": "sync conflicts",
             "description": "Open Workspace Live Sync conflicts",
             "value": "/workspace sync conflicts",
-            "searchAliases": [
+            "search_aliases": [
               "live sync collision",
               "workspace collision",
               "collisions",
@@ -424,7 +424,7 @@
             "label": "sync ignore",
             "description": "Open Workspace Live Sync ignore rules",
             "value": "/workspace sync ignore",
-            "searchAliases": [
+            "search_aliases": [
               "charioxignore",
               ".charioxignore",
               "sync ignore",
@@ -436,7 +436,7 @@
             "label": "sync audit",
             "description": "Open Workspace Live Sync mode audit",
             "value": "/workspace sync audit",
-            "searchAliases": [
+            "search_aliases": [
               "sync history",
               "sync mode history",
               "mode audit",
@@ -448,7 +448,7 @@
             "label": "sync off",
             "description": "Turn Workspace Live Sync off; other repositories stay unrestricted",
             "value": "/workspace sync off",
-            "searchAliases": [
+            "search_aliases": [
               "disable live sync",
               "turn live sync off",
               "no live sync",
@@ -461,7 +461,7 @@
             "label": "sync managed",
             "description": "Use managed sync for the selected workspace/worktree; other repositories stay unrestricted",
             "value": "/workspace sync managed",
-            "searchAliases": [
+            "search_aliases": [
               "managed live sync",
               "workspace managed sync",
               "managed write fencing"
@@ -472,7 +472,7 @@
             "label": "sync tracked",
             "description": "Use tracked sync for the selected workspace/worktree; other repositories stay unrestricted",
             "value": "/workspace sync tracked",
-            "searchAliases": [
+            "search_aliases": [
               "tracked live sync",
               "turn end sync",
               "workspace tracked sync",
@@ -485,7 +485,7 @@
             "description": "Set default live sync for new sessions without changing the current session",
             "value": "/workspace sync default ",
             "surfaces": ["session", "room_list"],
-            "searchAliases": [
+            "search_aliases": [
               "default live sync",
               "new session live sync",
               "sync off by default",
@@ -520,7 +520,7 @@
             "label": "doctor",
             "description": "Diagnose workspace live sync health, blockers, and recovery commands",
             "value": "/workspace sync doctor",
-            "searchAliases": [
+            "search_aliases": [
               "workspace sync health",
               "sync health",
               "sync blockers",
@@ -532,7 +532,7 @@
             "label": "link",
             "description": "Attach this worktree to a sync link",
             "value": "/workspace sync link ",
-            "searchAliases": [
+            "search_aliases": [
               "sync another repo",
               "another repo"
             ]

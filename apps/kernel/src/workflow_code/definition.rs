@@ -18,7 +18,7 @@ pub struct WorkflowCodeDefinition {
     pub endpoints: Vec<WorkflowCodeEndpointDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queues: Vec<WorkflowCodeQueueDefinition>,
-    #[serde(default, alias = "watchdogs", skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<WorkflowCodeScheduleDefinition>,
 }
 

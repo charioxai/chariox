@@ -18,7 +18,6 @@ pub enum PromptStatus {
 #[serde(rename_all = "snake_case")]
 pub enum PromptOrigin {
     #[default]
-    #[serde(alias = "arroba")]
     Chariox,
     CompletionCheck,
     External,
@@ -1863,9 +1862,11 @@ mod tests {
     }
 
     #[test]
-    fn renamed_prompt_origin_restores_and_serializes_canonically() {
+    fn prompt_origin_rejects_removed_alias_and_serializes_canonically() {
+        assert!(serde_json::from_str::<PromptOrigin>(r#""arroba""#).is_err());
+
         let origin: PromptOrigin =
-            serde_json::from_str(r#""arroba""#).expect("renamed prompt origin should restore");
+            serde_json::from_str(r#""chariox""#).expect("canonical prompt origin should decode");
 
         assert_eq!(origin, PromptOrigin::Chariox);
         assert_eq!(
