@@ -65,25 +65,59 @@ const FONT_HOLD_MS = 6000 // the same for fonts: a face that never materializes 
 const FONT_CHECK_MS = 3000 // one readiness check never waits longer than this on a face that is loading
 function mirror2ElementInViewport(frame: HTMLIFrameElement, doc: Document, element: Element, allowUnsizedImg: boolean): boolean {
   if (typeof element.getBoundingClientRect !== 'function') return true
+  if (element.isConnected === false) return false
+  if (typeof element.checkVisibility === 'function' && !element.checkVisibility({ contentVisibilityAuto: true })) return false
+  const box = element.getBoundingClientRect()
+  const sized = box.width > 0 && box.height > 0
+  // The pending image of an unsized <img> has no size yet: its bytes will give it one, so a rendered one holds too.
+  const unsized = allowUnsizedImg && !sized && element.localName === 'img'
+    && (typeof element.getClientRects !== 'function' || element.getClientRects().length > 0)
+  if (!sized && !unsized) return false
+  let left = box.left, top = box.top, right = box.right, bottom = box.bottom
   let current: Element | null = element, depth = 0
   while (current && depth++ < 16) {
-    if (current.isConnected === false) return false
-    if (typeof current.checkVisibility === 'function' && !current.checkVisibility({ contentVisibilityAuto: true })) return false
-    const box = current.getBoundingClientRect()
+    if (current !== element) {
+      if (current.isConnected === false) return false
+      if (typeof current.checkVisibility === 'function' && !current.checkVisibility({ contentVisibilityAuto: true })) return false
+    }
     const owner: Document | null = current.ownerDocument
     const nestedFrame: Element | null = owner && owner !== doc ? owner.defaultView?.frameElement ?? null : null
     if (owner && owner !== doc && owner.nodeType === 9 && !nestedFrame) return false
     const viewWidth = nestedFrame ? (owner!.defaultView?.innerWidth || owner!.documentElement?.clientWidth || nestedFrame.clientWidth) : frame.clientWidth
     const viewHeight = nestedFrame ? (owner!.defaultView?.innerHeight || owner!.documentElement?.clientHeight || nestedFrame.clientHeight) : frame.clientHeight
-    const sized = box.width > 0 && box.height > 0 && box.right > 0 && box.bottom > 0
-    // The pending image of an unsized <img> has no size yet: its bytes will give it one, so a rendered one holds too.
-    const unsized = allowUnsizedImg && current === element && !sized && element.localName === 'img'
-      && (typeof element.getClientRects !== 'function' || element.getClientRects().length > 0)
-      && box.right >= 0 && box.bottom >= 0
-    if (!((sized || unsized) && box.left < viewWidth && box.top < viewHeight)) return false
+    if (unsized) {
+      if (right < 0 || bottom < 0 || left >= viewWidth || top >= viewHeight) return false
+    } else {
+      left = Math.max(left, 0); top = Math.max(top, 0)
+      right = Math.min(right, viewWidth); bottom = Math.min(bottom, viewHeight)
+      if (right <= left || bottom <= top) return false
+    }
+    if (!nestedFrame) return true
+    if (typeof nestedFrame.getBoundingClientRect !== 'function') return true
+    const fbox = nestedFrame.getBoundingClientRect()
+    if (fbox.width <= 0 || fbox.height <= 0) return false
+    const fstyle = nestedFrame.ownerDocument?.defaultView?.getComputedStyle(nestedFrame)
+    const padL = parseFloat(fstyle?.paddingLeft ?? '0') || 0, padT = parseFloat(fstyle?.paddingTop ?? '0') || 0
+    const padR = parseFloat(fstyle?.paddingRight ?? '0') || 0, padB = parseFloat(fstyle?.paddingBottom ?? '0') || 0
+    const ow = (nestedFrame as HTMLElement).offsetWidth, oh = (nestedFrame as HTMLElement).offsetHeight
+    const sx = ow > 0 ? fbox.width / ow : 1, sy = oh > 0 ? fbox.height / oh : 1
+    const ox = fbox.left + (nestedFrame.clientLeft + padL) * sx
+    const oy = fbox.top + (nestedFrame.clientTop + padT) * sy
+    const cw = Math.max(0, nestedFrame.clientWidth - padL - padR) * sx
+    const ch = Math.max(0, nestedFrame.clientHeight - padT - padB) * sy
+    if (cw <= 0 || ch <= 0) return false
+    left = ox + left * sx; right = ox + right * sx
+    top = oy + top * sy; bottom = oy + bottom * sy
+    if (unsized) {
+      if (right < ox || bottom < oy || left >= ox + cw || top >= oy + ch) return false
+    } else {
+      left = Math.max(left, ox); top = Math.max(top, oy)
+      right = Math.min(right, ox + cw); bottom = Math.min(bottom, oy + ch)
+      if (right <= left || bottom <= top) return false
+    }
     current = nestedFrame
   }
-  return current === null
+  return false
 }
 const TEXT_LIMIT = 16384 // UTF-8 bytes per text action, matching the Rust boundary
 const DELETIONS: Record<string, string[]> = {

@@ -255,3 +255,85 @@ test('Row 1449: readyForHandover still holds on visible CSS background-image pla
   assert.equal(out.whilePending, false, `expected visible pending CSS background-image placeholder to hold handover`)
   assert.equal(out.afterArrived, true, `expected handover to succeed once CSS background-image resource arrives`)
 })
+
+test('Row 1449: readyForHandover propagates clipped image rect across partially off-screen child iframe boundaries', async t => {
+  const browser = await launchChrome()
+  t.after(() => browser.close())
+  const page = await openHarness(browser)
+
+  const out = await page.evaluate(async () => {
+    const pngBytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIAMCbHYQAAAABJRU5ErkJggg=='
+    const raw = Uint8Array.from(atob(pngBytes), ch => ch.charCodeAt(0))
+    const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', raw))].map(b => b.toString(16).padStart(2, '0')).join('')
+    const makeResource = key => ({ key, resource_id: digest, mime_type: 'image/png', data_base64: pngBytes })
+    const host = document.getElementById('host')
+    const renderer = new Mirror2.BrowserMirror2Renderer(host, async () => ({ accepted: true }))
+    await renderer.ready()
+    renderer.requireNativeFonts(true)
+
+    // Partially off-screen child iframe: top=-500px, height=600px (with 10px border + 10px padding),
+    // so the iframe intersects the main 800x600 viewport (bottom=140px), while its top child <img>
+    // (child y=0..80 -> main y=-480..-400) is clipped above the main viewport and its lower child <img>
+    // (child y=500..560 -> main y=20..80) is visible inside the main viewport.
+    await renderer.apply({
+      wire: 2,
+      subscription_id: 's1',
+      tab_id: 't1',
+      generation: 1,
+      document_id: 'doc-partial-frame',
+      css_width: 800,
+      css_height: 600,
+      device_scale_factor: 1,
+      scroll: [0, 0],
+      focused: null,
+      selection: null,
+      tiles: [],
+      reset: true,
+      snapshot_complete: true,
+      root: 'n1',
+      page_wheel: false,
+      sequence: 1,
+      base_sequence: null,
+      resources: [makeResource('r1'), makeResource('r2')],
+      ops: [
+        { op: 'fonts', id: 'n1', required: [] },
+        { op: 'fonts', id: 'n6', required: [] },
+      ],
+      nodes: [
+        { id: 'n1', parent: null, kind: 'document' },
+        { id: 'n2', parent: 'n1', kind: 'element', tag: 'html' },
+        { id: 'n3', parent: 'n2', kind: 'element', tag: 'head' },
+        { id: 'n4', parent: 'n2', kind: 'element', tag: 'body', attrs: { style: 'margin:0;position:relative' } },
+        { id: 'n5', parent: 'n4', kind: 'frame', tag: 'iframe', attrs: { style: 'position:absolute;left:0;top:-500px;width:240px;height:600px;border:10px solid transparent;padding:10px;display:block' } },
+        { id: 'n6', parent: 'n5', kind: 'document' },
+        { id: 'n7', parent: 'n6', kind: 'element', tag: 'html' },
+        { id: 'n8', parent: 'n7', kind: 'element', tag: 'body', attrs: { style: 'margin:0' } },
+        { id: 'n9', parent: 'n8', kind: 'element', tag: 'img', attrs: { loading: 'lazy', width: '80', height: '80', style: 'display:block' }, res: 'r1' },
+        { id: 'n10', parent: 'n8', kind: 'element', tag: 'div', attrs: { style: 'height:420px' } },
+        { id: 'n11', parent: 'n8', kind: 'element', tag: 'img', attrs: { width: '80', height: '60', style: 'display:block' }, res: 'r2' },
+      ],
+    })
+
+    const clippedImg = renderer.dom.get('n9')
+    const visibleImg = renderer.dom.get('n11')
+    let clippedDecodeCalls = 0, visibleDecodeCalls = 0, visibleDecoded = false
+    clippedImg.decode = () => { clippedDecodeCalls++; return new Promise(() => {}) }
+    const origVisDecode = visibleImg.decode.bind(visibleImg)
+    visibleImg.decode = () => {
+      visibleDecodeCalls++
+      return new Promise(r => setTimeout(() => { visibleDecoded = true; r(origVisDecode()) }, 40))
+    }
+
+    const t0 = performance.now()
+    const ready = await renderer.readyForHandover()
+    const elapsedMs = +(performance.now() - t0).toFixed(1)
+    renderer.close()
+    return { ready, elapsedMs, clippedDecodeCalls, visibleDecodeCalls, visibleDecoded }
+  })
+
+  assert.equal(out.ready, true, `expected readyForHandover() to skip clipped-away child-iframe <img>, got ${JSON.stringify(out)}`)
+  assert.ok(out.elapsedMs < 1500, `expected no 3s decode timeout on clipped-away child-iframe <img>, got ${out.elapsedMs}ms`)
+  assert.equal(out.clippedDecodeCalls, 0, `expected clipped-away child-iframe <img> decode() skipped, got ${out.clippedDecodeCalls}`)
+  assert.equal(out.visibleDecodeCalls, 1, `expected visible child-iframe <img> decode() awaited, got ${out.visibleDecodeCalls}`)
+  assert.equal(out.visibleDecoded, true, `expected visible child-iframe <img> decode() to finish before handover`)
+})
