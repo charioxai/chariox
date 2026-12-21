@@ -1,28 +1,28 @@
 import type {
-  WaitingRoomRemoteKernel,
-  WaitingRoomRemoteMachine,
-  WaitingRoomRemoteState,
-  WaitingRoomRow,
-  WaitingRoomState,
-} from "./waiting-room-types.js"
+  RoomListRemoteKernel,
+  RoomListRemoteMachine,
+  RoomListRemoteState,
+  RoomListRow,
+  RoomListState,
+} from "./room-list-types.js"
 import {
   remoteKernelReadiness,
   remoteKernelReadinessCounts,
 } from "@chariox/kernel-client/shell-remote-format"
 
-export function waitingRoomInventoryPending(remote: WaitingRoomRemoteState, hasCachedSessions = false): boolean {
+export function roomListInventoryPending(remote: RoomListRemoteState, hasCachedSessions = false): boolean {
   return remote.inventoryStatus === "loading" || (remote.inventoryStatus === "error"
-    && !hasCachedSessions && !(remote.machines?.length) && !waitingRoomRemoteKernels(remote).length
+    && !hasCachedSessions && !(remote.machines?.length) && !roomListRemoteKernels(remote).length
     && !(remote.projects?.length))
 }
 
-export function waitingRoomRemoteRows(
-  state: Pick<WaitingRoomState, "focus" | "machineIndex" | "remoteKernelIndex">,
-  remote: WaitingRoomRemoteState,
+export function roomListRemoteRows(
+  state: Pick<RoomListState, "focus" | "machineIndex" | "remoteKernelIndex">,
+  remote: RoomListRemoteState,
   titleWidth: number,
-): WaitingRoomRow[] {
-  const inventoryLoading = waitingRoomInventoryPending(remote)
-  const loadingText = waitingRoomLoadingText(remote.loadingFrame)
+): RoomListRow[] {
+  const inventoryLoading = roomListInventoryPending(remote)
+  const loadingText = roomListLoadingText(remote.loadingFrame)
   const relay = remote.relay ?? null
   const machines = remote.machines ?? []
   const pendingCount = machines.filter((machine) => machine.pending).length
@@ -34,7 +34,7 @@ export function waitingRoomRemoteRows(
     : relay.connected
       ? `connected ${relay.relay_url ?? ""}`.trim()
       : `connecting ${relay.relay_url ?? ""}`.trim()
-  const rows: WaitingRoomRow[] = [
+  const rows: RoomListRow[] = [
     {
       id: "relay-header",
       title: remote.collaborationBackend === "cloud" && !relay?.configured ? "My kernels" : "Relay",
@@ -85,7 +85,7 @@ export function waitingRoomRemoteRows(
     })
   }
 
-  if (inventoryLoading && machines.length === 0 && waitingRoomRemoteKernels(remote).length === 0) {
+  if (inventoryLoading && machines.length === 0 && roomListRemoteKernels(remote).length === 0) {
     rows.push({
       id: "machines-loading",
       title: "Machines",
@@ -99,7 +99,7 @@ export function waitingRoomRemoteRows(
     return rows
   }
 
-  if (!relay?.configured && machines.length === 0 && waitingRoomRemoteKernels(remote).length === 0) {
+  if (!relay?.configured && machines.length === 0 && roomListRemoteKernels(remote).length === 0) {
     rows.push({
       id: "machines-unavailable",
       title: "Machines",
@@ -127,14 +127,14 @@ export function waitingRoomRemoteRows(
     return rows
   }
 
-  const kernels = waitingRoomRemoteKernels(remote)
+  const kernels = roomListRemoteKernels(remote)
   for (const [index, machine] of machines.entries()) {
-    const label = waitingRoomRemoteMachineLabel(machine)
+    const label = roomListRemoteMachineLabel(machine)
     const providers = (machine.available_providers ?? []).join(",") || "no providers"
     const status = machine.displayFreshness ?? (machine.online === false ? "offline" : machine.pending ? "pending" : "approved")
     const machineKernels = kernels.filter((kernel) => kernel.machine_id === machine.machine_id)
-    const readinessSummary = waitingRoomMachineReadinessSummary(machine, machineKernels)
-    const next = waitingRoomRemoteMachineNextAction(machine, machineKernels)
+    const readinessSummary = roomListMachineReadinessSummary(machine, machineKernels)
+    const next = roomListRemoteMachineNextAction(machine, machineKernels)
     rows.push({
       id: `machine:${machine.machine_id}`,
       title: `${label}${status !== "approved" ? ` (${status})` : ""}`,
@@ -162,7 +162,7 @@ export function waitingRoomRemoteRows(
       const machine = kernel.machine_alias ?? kernel.machine_id
       const providers = (kernel.available_providers ?? []).join(",") || "no providers"
       const status = kernel.displayFreshness ?? remoteKernelReadiness(kernel)
-      const next = waitingRoomRemoteKernelNextAction(kernel)
+      const next = roomListRemoteKernelNextAction(kernel)
       rows.push({
         id: `remote-kernel:${kernel.kernel_id}`,
         title: `${label} @ ${machine}`,
@@ -178,31 +178,31 @@ export function waitingRoomRemoteRows(
   return rows
 }
 
-export function waitingRoomRemoteMachines(remote: WaitingRoomRemoteState) {
+export function roomListRemoteMachines(remote: RoomListRemoteState) {
   return remote.machines ?? []
 }
 
-export function waitingRoomRemoteKernels(remote: WaitingRoomRemoteState) {
+export function roomListRemoteKernels(remote: RoomListRemoteState) {
   return remote.kernels ?? []
 }
 
-export function waitingRoomRemoteMachineCanDelete(machine: WaitingRoomRemoteMachine) {
+export function roomListRemoteMachineCanDelete(machine: RoomListRemoteMachine) {
   return !machine.displayFreshness && (machine.online === false
     || machine.pending === true
     || machine.kernel_count === 0)
 }
 
-export function waitingRoomRemoteKernelIsAttachable(kernel: WaitingRoomRemoteKernel) {
+export function roomListRemoteKernelIsAttachable(kernel: RoomListRemoteKernel) {
   return !kernel.displayFreshness && remoteKernelReadiness(kernel) === "ready"
 }
 
-export function waitingRoomRemoteKernelCanDelete(kernel: WaitingRoomRemoteKernel) {
+export function roomListRemoteKernelCanDelete(kernel: RoomListRemoteKernel) {
   return !kernel.displayFreshness && kernel.accepting_remote_leases === false
     && (kernel.leased_agent_count ?? 0) === 0
     && (kernel.local_session_count ?? 0) === 0
 }
 
-function waitingRoomMachineReadinessSummary(machine: WaitingRoomRemoteMachine, kernels: readonly WaitingRoomRemoteKernel[]): string {
+function roomListMachineReadinessSummary(machine: RoomListRemoteMachine, kernels: readonly RoomListRemoteKernel[]): string {
   if (machine.online === false || machine.pending || machine.kernel_count === 0 || kernels.length === 0) {
     return ""
   }
@@ -217,8 +217,8 @@ function waitingRoomMachineReadinessSummary(machine: WaitingRoomRemoteMachine, k
   return ` · ${parts.join(" ")}`
 }
 
-function waitingRoomRemoteMachineNextAction(machine: WaitingRoomRemoteMachine, kernels: readonly WaitingRoomRemoteKernel[] = []): string {
-  const machineLabel = waitingRoomRemoteMachineLabel(machine)
+function roomListRemoteMachineNextAction(machine: RoomListRemoteMachine, kernels: readonly RoomListRemoteKernel[] = []): string {
+  const machineLabel = roomListRemoteMachineLabel(machine)
   if (machine.online === false) {
     return "connect or restart the kernel"
   }
@@ -231,7 +231,7 @@ function waitingRoomRemoteMachineNextAction(machine: WaitingRoomRemoteMachine, k
   if (kernels.length > 0 && kernels.every((kernel) => remoteKernelReadiness(kernel) === "blocked")) {
     const [firstKernel] = kernels
     const kernelLabel = kernels.length === 1 && firstKernel
-      ? waitingRoomRemoteKernelLabel(firstKernel)
+      ? roomListRemoteKernelLabel(firstKernel)
       : "one of this machine's kernels"
     return `run /machine kernels ${machine.machine_id}; enable remote access on ${kernelLabel} or choose another kernel`
   }
@@ -253,8 +253,8 @@ function waitingRoomRemoteMachineNextAction(machine: WaitingRoomRemoteMachine, k
   return ""
 }
 
-function waitingRoomRemoteKernelNextAction(kernel: WaitingRoomRemoteKernel): string {
-  const kernelLabel = waitingRoomRemoteKernelLabel(kernel)
+function roomListRemoteKernelNextAction(kernel: RoomListRemoteKernel): string {
+  const kernelLabel = roomListRemoteKernelLabel(kernel)
   const inspect = kernel.machine_id ? `run /machine kernels ${kernel.machine_id}; ` : ""
   const readiness = remoteKernelReadiness(kernel)
   if (readiness === "blocked") {
@@ -272,14 +272,14 @@ function waitingRoomRemoteKernelNextAction(kernel: WaitingRoomRemoteKernel): str
   return ""
 }
 
-function waitingRoomRemoteMachineLabel(machine: WaitingRoomRemoteMachine): string {
+function roomListRemoteMachineLabel(machine: RoomListRemoteMachine): string {
   return machine.machine_alias ?? machine.display_name ?? machine.machine_id
 }
 
-function waitingRoomRemoteKernelLabel(kernel: WaitingRoomRemoteKernel): string {
+function roomListRemoteKernelLabel(kernel: RoomListRemoteKernel): string {
   return kernel.relay_alias ?? kernel.kernel_alias ?? kernel.kernel_id
 }
 
-function waitingRoomLoadingText(frame = 0) {
+function roomListLoadingText(frame = 0) {
   return `loading${".".repeat(Math.abs(frame) % 4)}`
 }

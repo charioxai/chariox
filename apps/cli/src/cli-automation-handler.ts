@@ -24,9 +24,9 @@ import {
   promptAttachmentTransferIsForced,
 } from "./prompt-attachment-transfer.js"
 import { submitPromptWithRecovery } from "./prompt-runtime-api.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 import type { RoomListProjectSummary } from "./room-list-projects.js"
-import { waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
+import { roomListProjectsForNavigation } from "./room-list-project-rows.js"
 
 export type CliAutomationActionDeps = {
   client: LocalIpcClient
@@ -62,11 +62,11 @@ export type CliAutomationActionDeps = {
   selectedQueuedPromptIndexForAgent: (agentId: string | null | undefined) => number
   onQueuedPromptAction: (item: QueuedPromptStripItem, action: "steer" | "cancel") => void | Promise<void>
   requestExit: () => Promise<unknown>
-  startState: () => WaitingRoomState
-  setWaitingRoomState: (state: WaitingRoomState) => void
+  startState: () => RoomListState
+  setWaitingRoomState: (state: RoomListState) => void
   externalProviderSessionsState: () => ExternalProviderSessionRecord[]
   waitingRoomProjects?: () => RoomListProjectSummary[]
-  applyWaitingRoomSessionLifecycleAction?: (action: "archive" | "delete", state?: WaitingRoomState) => Promise<void>
+  applyWaitingRoomSessionLifecycleAction?: (action: "archive" | "delete", state?: RoomListState) => Promise<void>
   restoreWaitingRoomProject?: (projectId: string) => Promise<void>
   renameWaitingRoomProject?: (projectId: string, name: string) => Promise<void>
   sleep?: (ms: number) => Promise<void>
@@ -226,7 +226,7 @@ export function createCliAutomationActionHandler(deps: CliAutomationActionDeps) 
           ...deps.startState(),
           ...(machineRef !== undefined ? { selectedMachineRef: machineRef } : {}),
           ...(kernelRef !== undefined ? { selectedKernelRef: kernelRef } : {}),
-          ...(providerId !== undefined ? { providerId: providerId as WaitingRoomState["providerId"] } : {}),
+          ...(providerId !== undefined ? { providerId: providerId as RoomListState["providerId"] } : {}),
           ...(modelId !== undefined ? { modelId } : {}),
           ...(effort !== undefined ? { effort } : {}),
           ...(projectSelectionId !== undefined ? { projectSelectionId } : {}),
@@ -238,7 +238,7 @@ export function createCliAutomationActionHandler(deps: CliAutomationActionDeps) 
       case "select_waiting_room_project": {
         if (deps.isAttached()) throw new Error("cannot select a waiting-room project while attached")
         const projectId = typeof request.projectId === "string" ? request.projectId : ""
-        const projects = waitingRoomProjectsForNavigation(deps.waitingRoomProjects?.() ?? [])
+        const projects = roomListProjectsForNavigation(deps.waitingRoomProjects?.() ?? [])
         const projectIndex = projects.findIndex((project) => project.id === projectId)
         if (projectIndex < 0) throw new Error("usage: select_waiting_room_project projectId=<id>")
         deps.setWaitingRoomState({
@@ -252,7 +252,7 @@ export function createCliAutomationActionHandler(deps: CliAutomationActionDeps) 
       case "waiting_room_project_action": {
         if (deps.isAttached()) throw new Error("cannot mutate a waiting-room project while attached")
         const projectId = typeof request.projectId === "string" ? request.projectId : ""
-        const projects = waitingRoomProjectsForNavigation(deps.waitingRoomProjects?.() ?? [])
+        const projects = roomListProjectsForNavigation(deps.waitingRoomProjects?.() ?? [])
         const projectIndex = projects.findIndex((project) => project.id === projectId)
         if (projectIndex < 0) throw new Error("usage: waiting_room_project_action projectId=<id> projectAction=rename|archive|delete|restore")
         const projectAction = request.projectAction

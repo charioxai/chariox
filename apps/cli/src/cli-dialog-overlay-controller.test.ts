@@ -69,7 +69,7 @@ test("dialog overlay controller opens session browser only when sessions exist",
     hotkeysOpen: true,
     terminalPairingOpen: true,
     sessionCount: 4,
-    waitingRoomSessionIndex: 99,
+    roomListSessionIndex: 99,
   })
   createCliDialogOverlayController(harness.deps).openSessionBrowser()
 
@@ -102,7 +102,7 @@ function createHarness(options: {
   terminalPairingOpen?: boolean
   sessionBrowserOpen?: boolean
   sessionCount?: number
-  waitingRoomSessionIndex?: number
+  roomListSessionIndex?: number
   createTerminalPairingLink?: () => Promise<TerminalPairingLinkView>
 } = {}) {
   let hotkeysOpen = options.hotkeysOpen ?? false
@@ -149,7 +149,7 @@ function createHarness(options: {
       terminalPairingQrLines = lines
     },
     getSessionCount: () => options.sessionCount ?? 2,
-    getWaitingRoomSessionIndex: () => options.waitingRoomSessionIndex ?? 0,
+    getRoomListSessionIndex: () => options.roomListSessionIndex ?? 0,
     setSessionBrowserIndex: (index: number) => {
       sessionBrowserIndex = index
     },

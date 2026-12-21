@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { waitingRoomProjectRows } from "./waiting-room-project-rows.js"
+import { roomListProjectRows } from "./room-list-project-rows.js"
 import type { SessionListEntry } from "./sessions.js"
 import type { RoomListProjectSummary } from "./room-list-projects.js"
 
@@ -26,7 +26,7 @@ test("project rows expose nonzero runtime badges and separate collaboration coun
     ],
   } as SessionListEntry & { workflows: Array<{ id: string; activity: { working: boolean } }> }
 
-  const rows = waitingRoomProjectRows(
+  const rows = roomListProjectRows(
     { focus: "project-entry", projectIndex: 0 },
     [project],
     [session],
@@ -50,13 +50,13 @@ test("project rows hide archived projects until the archive filter is enabled", 
     status: "archived" as const,
     archived_at_ms: 5,
   }
-  const hiddenRows = waitingRoomProjectRows(
+  const hiddenRows = roomListProjectRows(
     { focus: "archived-projects", projectIndex: 0, showArchivedProjects: false },
     [active, archived],
     [],
     { inventoryLoading: false, loadingText: "loading", titleWidth: 24 },
   )
-  const visibleRows = waitingRoomProjectRows(
+  const visibleRows = roomListProjectRows(
     { focus: "project-entry", projectIndex: 1, showArchivedProjects: true },
     [active, archived],
     [],
@@ -88,22 +88,22 @@ function projectSummary(): RoomListProjectSummary {
 
 // MP-08 / MP-10 / MP-11: each project has an owning-kernel line.
 test("ENV-UX-03 TUI shows human kernel below each project",()=>{
- const project=projectSummary();const rows=waitingRoomProjectRows({focus:"project-entry",projectIndex:0},[project],[],{inventoryLoading:false,loadingText:"loading",titleWidth:24,kernelLabel:"Laptop kernel"})
+ const project=projectSummary();const rows=roomListProjectRows({focus:"project-entry",projectIndex:0},[project],[],{inventoryLoading:false,loadingText:"loading",titleWidth:24,kernelLabel:"Laptop kernel"})
  const index=rows.findIndex(r=>r.id===`project-entry:${project.id}`)
  assert.equal(rows[index+1]?.title,"Kernel: Laptop kernel");assert.equal(rows[index+1]?.value,"");assert.equal(rows[index+1]?.selectable,false)
 })
 
 // MP-08 / MP-10 / MP-11: renderer must retain ownership despite wide inventory columns.
 test("ENV-UX-03 kernel alias stays on-screen with long inventory titles", async()=>{
- const {formatWaitingRoomMenuRow}=await import("./waiting-room-menu-row.js")
- const rows=waitingRoomProjectRows({focus:"project-entry",projectIndex:0},[projectSummary()],[],{inventoryLoading:false,loadingText:"loading",titleWidth:200,kernelLabel:"Laptop kernel"})
- assert.match(formatWaitingRoomMenuRow(rows.find(r=>r.id.startsWith("project-kernel:"))!,80),/Kernel: Laptop kernel/)
+ const {formatRoomListMenuRow}=await import("./room-list-menu-row.js")
+ const rows=roomListProjectRows({focus:"project-entry",projectIndex:0},[projectSummary()],[],{inventoryLoading:false,loadingText:"loading",titleWidth:200,kernelLabel:"Laptop kernel"})
+ assert.match(formatRoomListMenuRow(rows.find(r=>r.id.startsWith("project-kernel:"))!,80),/Kernel: Laptop kernel/)
 })
 
 // MP-08 OWNER-15: pinned area and shared navigation use the same project order.
 test("pinned projects precede activity-sorted projects", () => {
   const projects = [{ ...projectSummary(), id: "recent", last_session_activity_at_ms: 90 }, { ...projectSummary(), id: "pin", pinned: true, last_session_activity_at_ms: 1 }]
-  const rows = waitingRoomProjectRows({focus: "project-entry", projectIndex: 0}, projects, [], {inventoryLoading: false, loadingText: "loading", titleWidth: 24})
+  const rows = roomListProjectRows({focus: "project-entry", projectIndex: 0}, projects, [], {inventoryLoading: false, loadingText: "loading", titleWidth: 24})
   assert.deepEqual(rows.filter(row => row.id.startsWith("project-entry:")).map(row => row.id), ["project-entry:pin", "project-entry:recent"])
   assert.ok(rows.some(row => row.title === "Pinned projects"))
 })

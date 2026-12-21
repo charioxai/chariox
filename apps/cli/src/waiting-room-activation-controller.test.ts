@@ -17,9 +17,9 @@ import type {
   WaitingRoomLaunchConfig,
 } from "./waiting-room-controller.js"
 import type {
-  WaitingRoomRemoteState,
-  WaitingRoomState,
-} from "./waiting-room-types.js"
+  RoomListRemoteState,
+  RoomListState,
+} from "./room-list-types.js"
 
 test("MP-08 / MP-11 existing slice activation uses worker-owned authentication", async () => {
   const harness = createHarness({
@@ -632,8 +632,8 @@ function createHarness(options: {
   browseKernelInventory?: (kernelId: string, machineId: string) => Promise<number>
   deleteSlice?: (sliceRef: string) => Promise<void>
   prepareSessionOwnerClient?: (launch: WaitingRoomLaunchConfig) => Promise<void>
-  startState?: Partial<WaitingRoomState>
-  remoteState?: WaitingRoomRemoteState
+  startState?: Partial<RoomListState>
+  remoteState?: RoomListRemoteState
 }) {
   const calls: string[] = []
   const attachedSessions: Array<{
@@ -666,8 +666,8 @@ function createHarness(options: {
     connectKernel: async () => {
       calls.push("connectKernel")
     },
-    getWaitingRoomState: () => (options.startState ?? {}) as WaitingRoomState,
-    getRemoteState: () => options.remoteState ?? ({} as WaitingRoomRemoteState),
+    getWaitingRoomState: () => (options.startState ?? {}) as RoomListState,
+    getRemoteState: () => options.remoteState ?? ({} as RoomListRemoteState),
     getWorkspaceTarget: () => workspaceTarget,
     getWorktreeTarget: () => worktreeTarget,
     getAvailableSessions: () => [],

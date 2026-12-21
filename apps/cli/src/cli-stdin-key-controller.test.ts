@@ -253,7 +253,7 @@ test("cli stdin key controller routes workflow detail pane keys before prompt na
   ])
 })
 
-test("cli stdin key controller falls through to prompt-turn and waiting-room handlers", () => {
+test("cli stdin key controller falls through to prompt-turn and room-list handlers", () => {
   const promptTurnHarness = createHarness({
     promptTurnHandled: true,
     parsedEvent: keyEvent("up", { shift: true }),
@@ -266,17 +266,17 @@ test("cli stdin key controller falls through to prompt-turn and waiting-room han
     "prompt-turn:up",
   ])
 
-  const waitingRoomHarness = createHarness({
-    waitingRoomHandled: true,
+  const roomListHarness = createHarness({
+    roomListHandled: true,
     parsedEvent: keyEvent("down"),
   })
-  assert.equal(waitingRoomHarness.controller.handleData("x"), true)
-  assert.deepEqual(waitingRoomHarness.calls(), [
+  assert.equal(roomListHarness.controller.handleData("x"), true)
+  assert.deepEqual(roomListHarness.calls(), [
     "parse:x",
     "session-browser:down",
     "focused:down",
     "prompt-turn:down",
-    "waiting-room:down",
+    "room-list:down",
   ])
 })
 
@@ -370,7 +370,7 @@ function createHarness(options: {
   currentPromptText?: string
   pendingAttachmentCount?: number
   promptTurnHandled?: boolean
-  waitingRoomHandled?: boolean
+  roomListHandled?: boolean
   workflowDetailHandled?: boolean
 } = {}) {
   const calls: string[] = []
@@ -458,9 +458,9 @@ function createHarness(options: {
       calls.push(`prompt-turn:${event.name}`)
       return options.promptTurnHandled ?? false
     },
-    handleWaitingRoomKey: (event) => {
-      calls.push(`waiting-room:${event.name}`)
-      return options.waitingRoomHandled ?? false
+    handleRoomListKey: (event) => {
+      calls.push(`room-list:${event.name}`)
+      return options.roomListHandled ?? false
     },
   }
   return {

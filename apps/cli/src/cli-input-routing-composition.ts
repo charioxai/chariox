@@ -32,7 +32,7 @@ import { createRoomListPromptBootstrapController } from "./room-list-prompt-boot
 import { handleRoomListSlashCommand } from "./room-list-slash-command-policy.js"
 import { createWorkspaceShellSubmitController } from "./workspace-shell-controller.js"
 import { createWorkflowPromptSubmitController } from "./workflow-prompt-submit-controller.js"
-import { waitingRoomAllocationRemoteState } from "./waiting-room-machine-allocation.js"
+import { roomListAllocationRemoteState } from "./room-list-machine-allocation.js"
 
 type AnyFn = (...args: any[]) => any
 
@@ -247,7 +247,7 @@ export function createCliInputRoutingComposition(deps: CliInputRoutingCompositio
     return {
       ...(targets.workspaceId ? { workspaceId: targets.workspaceId } : {}),
       ...(targets.worktreeId ? { worktreeId: targets.worktreeId } : {}),
-      ...waitingRoomAllocationRemoteState(machineAllocationCapability),
+      ...roomListAllocationRemoteState(machineAllocationCapability),
     }
   }
   const computerCommands = createComputerCommandController({client: deps.client, appendNotice: deps.appendNotice})
@@ -815,7 +815,7 @@ export function createCliInputRoutingComposition(deps: CliInputRoutingCompositio
       ...event,
       eventType: event.eventType ?? "",
     }),
-    handleWaitingRoomKey: waitingRoomKeyController.handleKey,
+    handleRoomListKey: waitingRoomKeyController.handleKey,
   })
 
   onCleanup(bindRendererShortcutInput({

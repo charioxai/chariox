@@ -1,6 +1,6 @@
 import { waitingRoomStartRows } from "./waiting-room-start-rows.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
-import { NEW_MACHINE_ALLOCATION_REF } from "./waiting-room-machine-allocation.js"
+import type { RoomListState } from "./room-list-types.js"
+import { NEW_MACHINE_ALLOCATION_REF } from "./room-list-machine-allocation.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { createWaitingRoomWorkspaceController, createWaitingRoomWorkspacePlacementController, waitingRoomWorkspaceSelection } from "./waiting-room-workspace-controller.js"
@@ -52,7 +52,7 @@ test("TUI restores the selected machine's workspace across Mac Linux Mac and kee
 
 test("TUI cancels a deferred A to B selection when returning to A and restores inventory", async () => {
   const h = harness()
-  let state = { selectedMachineRef: "mac", selectedKernelRef: "mac-1" } as WaitingRoomState
+  let state = { selectedMachineRef: "mac", selectedKernelRef: "mac-1" } as RoomListState
   let finishConnection!: () => void
   const connection = new Promise<void>(resolve => { finishConnection = resolve })
   const refreshed: string[] = []
@@ -94,7 +94,7 @@ for (const repositoryState of ["not-repository", "unborn"] as const) {
       await h.controller.applyInventory(inventory("mac", "/Users/miguel"))
       assert.deepEqual(waitingRoomWorktreeOptions(), [])
       assert.match(waitingRoomWorktreeDisabledHint()!, repositoryState === "unborn" ? /no commits.*create a commit/ : /Worktrees not available/)
-      const rows = waitingRoomStartRows({ focus: "worktree", providerId: "opencode", worktreeSelectionId: "create-worktree" } as WaitingRoomState,
+      const rows = waitingRoomStartRows({ focus: "worktree", providerId: "opencode", worktreeSelectionId: "create-worktree" } as RoomListState,
         { providerId: "opencode", model: null, effort: "" },
         { modelOptions: [], remote: {}, targets: { workspacePath: h.workspace(), worktreePath: h.workspace() }, inventoryLoading: false, loadingText: "loading", visibleSessionCount: 0, titleWidth: 24 })
       assert.equal(rows.find(row => row.id === "worktree")?.selectable, false)
@@ -108,7 +108,7 @@ for (const repositoryState of ["not-repository", "unborn"] as const) {
 }
 
 test("TUI machine selection connects before refreshing and maps local back to the home machine", async () => {
-  let state = { selectedMachineRef: "local", selectedKernelRef: "local" } as WaitingRoomState
+  let state = { selectedMachineRef: "local", selectedKernelRef: "local" } as RoomListState
   const calls: string[] = []
   const controller = createWaitingRoomWorkspacePlacementController({
     getState: () => state, homeMachineId: () => "mac",

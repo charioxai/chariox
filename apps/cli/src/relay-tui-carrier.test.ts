@@ -12,7 +12,7 @@ import { withRoomListWorkspaceClient } from "./room-list-kernel-client.js"
 
 // MP-08 / MP-11 F1: a fresh discovery record and a matching public ID do
 // not authenticate the listener on the kernel's loopback port.
-for (const entry of ["relay launch", "waiting-room switch"] as const) {
+for (const entry of ["relay launch", "room-list switch"] as const) {
   test(`MP-11 F1 ${entry} never probes a replacement TCP listener`, async (t) => {
     const root = mkdtempSync(path.join(tmpdir(), "chariox-mp11-carrier-"))
     const originalHome = process.env.CHARIOX_HOME
@@ -58,7 +58,7 @@ for (const entry of ["relay launch", "waiting-room switch"] as const) {
       await assert.rejects(withRoomListWorkspaceClient(control, {
         kernelRef: "home-1", machineRef: "machine-1", clientId: "cli-1", isActive: () => true,
       }, async () => { read = true }), (error) => error === refused)
-      assert.equal(connections, 0, "waiting room probed an unauthenticated local listener")
+      assert.equal(connections, 0, "room list probed an unauthenticated local listener")
       assert.equal(resolved, true)
       assert.equal(read, false)
     }

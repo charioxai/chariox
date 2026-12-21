@@ -1,22 +1,22 @@
 import type {
-  WaitingRoomRemoteState,
-  WaitingRoomRow,
-  WaitingRoomState,
-  WaitingRoomTerminal,
-  WaitingRoomTerminalType,
-} from "./waiting-room-types.js"
+  RoomListRemoteState,
+  RoomListRow,
+  RoomListState,
+  RoomListTerminal,
+  RoomListTerminalType,
+} from "./room-list-types.js"
 
-export function waitingRoomTerminalRows(
-  state: Pick<WaitingRoomState, "focus" | "terminalIndex">,
-  remote: Pick<WaitingRoomRemoteState, "terminals">,
+export function roomListTerminalRows(
+  state: Pick<RoomListState, "focus" | "terminalIndex">,
+  remote: Pick<RoomListRemoteState, "terminals">,
   titleWidth: number,
-): WaitingRoomRow[] {
-  const terminals = waitingRoomTerminals(remote)
+): RoomListRow[] {
+  const terminals = roomListTerminals(remote)
   const typeWidth = Math.max(
     "Type".length,
-    ...terminals.map((terminal) => formatWaitingRoomTerminalType(terminal.terminal_type).length),
+    ...terminals.map((terminal) => formatRoomListTerminalType(terminal.terminal_type).length),
   )
-  const rows: WaitingRoomRow[] = [
+  const rows: RoomListRow[] = [
     {
       id: "terminals-header",
       title: "Terminals",
@@ -32,7 +32,7 @@ export function waitingRoomTerminalRows(
       title: "Terminal ID",
       value: "",
       titleWidth,
-      columns: [formatWaitingRoomColumnHeader("Type", typeWidth)],
+      columns: [formatRoomListColumnHeader("Type", typeWidth)],
       indent: 1,
       focused: false,
       selectable: false,
@@ -43,10 +43,10 @@ export function waitingRoomTerminalRows(
   for (const [index, terminal] of terminals.entries()) {
     rows.push({
       id: `terminal:${terminal.terminal_id}`,
-      title: formatWaitingRoomTerminalTitle(terminal),
-      value: formatWaitingRoomTerminalType(terminal.terminal_type),
+      title: formatRoomListTerminalTitle(terminal),
+      value: formatRoomListTerminalType(terminal.terminal_type),
       titleWidth,
-      columns: [formatWaitingRoomColumn(formatWaitingRoomTerminalType(terminal.terminal_type), typeWidth)],
+      columns: [formatRoomListColumn(formatRoomListTerminalType(terminal.terminal_type), typeWidth)],
       indent: 1,
       focused: state.focus === "terminal" && state.terminalIndex === index,
       selectable: true,
@@ -68,16 +68,16 @@ export function waitingRoomTerminalRows(
   return rows
 }
 
-export function waitingRoomTerminals(remote: Pick<WaitingRoomRemoteState, "terminals">) {
+export function roomListTerminals(remote: Pick<RoomListRemoteState, "terminals">) {
   return remote.terminals ?? []
 }
 
-export function formatWaitingRoomTerminalTitle(terminal: WaitingRoomTerminal) {
+export function formatRoomListTerminalTitle(terminal: RoomListTerminal) {
   const label = terminal.alias ? `${terminal.terminal_id} (${terminal.alias})` : terminal.terminal_id
   return terminal.revoked ? `${label} (revoked)` : label
 }
 
-export function formatWaitingRoomTerminalType(value: WaitingRoomTerminalType) {
+export function formatRoomListTerminalType(value: RoomListTerminalType) {
   switch (value) {
     case "web":
       return "Web terminal"
@@ -91,10 +91,10 @@ export function formatWaitingRoomTerminalType(value: WaitingRoomTerminalType) {
   }
 }
 
-function formatWaitingRoomColumnHeader(label: string, width: number) {
+function formatRoomListColumnHeader(label: string, width: number) {
   return label.padEnd(width, " ")
 }
 
-function formatWaitingRoomColumn(value: string, width: number) {
+function formatRoomListColumn(value: string, width: number) {
   return value.padEnd(width, " ")
 }

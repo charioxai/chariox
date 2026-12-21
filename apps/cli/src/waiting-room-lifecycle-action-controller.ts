@@ -1,11 +1,11 @@
 import type {
   SliceRecord,
-  WaitingRoomRemoteKernelView,
-  WaitingRoomRemoteMachineView,
+  RoomListRemoteKernelView,
+  RoomListRemoteMachineView,
 } from "./cli-types.js"
 import type { ProviderCatalog } from "./provider-catalog.js"
 import { formatSessionDisplayLabel, type SessionListEntry } from "./sessions.js"
-import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListRemoteState, RoomListState } from "./room-list-types.js"
 import type { WaitingRoomLifecycleConfirmationController } from "./waiting-room-lifecycle-confirmation-controller.js"
 import {
   deriveWaitingRoomDeleteDecision,
@@ -27,8 +27,8 @@ type ProjectLifecycleResult = {
 export type WaitingRoomLifecycleActionControllerDeps = {
   isKernelConnected: () => boolean
   connectDetachedKernel: () => Promise<void>
-  getWaitingRoomState: () => WaitingRoomState
-  getRemoteState: () => WaitingRoomRemoteState
+  getWaitingRoomState: () => RoomListState
+  getRemoteState: () => RoomListRemoteState
   getAvailableSessions: () => SessionListEntry[]
   setAvailableSessions: (sessions: SessionListEntry[]) => void
   getProviderCatalog: () => ProviderCatalog
@@ -42,16 +42,16 @@ export type WaitingRoomLifecycleActionControllerDeps = {
   archiveSessionById: (sessionId: string) => Promise<SessionLifecycleResult>
   deleteSessionByRef: (sessionRef: string, workspace: string) => Promise<SessionLifecycleResult>
   forgetRemoteMachine: (machineRef: string) => Promise<{ machine_id?: string | null }>
-  getRemoteMachines: () => WaitingRoomRemoteMachineView[]
-  setRemoteMachines: (machines: WaitingRoomRemoteMachineView[]) => void
-  getRemoteKernels: () => WaitingRoomRemoteKernelView[]
-  setRemoteKernels: (kernels: WaitingRoomRemoteKernelView[]) => void
+  getRemoteMachines: () => RoomListRemoteMachineView[]
+  setRemoteMachines: (machines: RoomListRemoteMachineView[]) => void
+  getRemoteKernels: () => RoomListRemoteKernelView[]
+  setRemoteKernels: (kernels: RoomListRemoteKernelView[]) => void
   getSlices: () => SliceRecord[]
   setSlices: (slices: SliceRecord[]) => void
   deleteSlice: (sliceRef: string) => Promise<SliceRecord>
   hideRemoteKernel: (kernelId: string) => void
   invalidateInventory: () => void
-  reconcileWaitingRoom: (state: WaitingRoomState) => void
+  reconcileWaitingRoom: (state: RoomListState) => void
   refreshWaitingRoomData: () => Promise<void>
   sessionBrowserOpen: () => boolean
   closeSessionBrowserDialog: () => void
@@ -61,7 +61,7 @@ export type WaitingRoomLifecycleActionControllerDeps = {
 }
 
 export type WaitingRoomLifecycleActionController = {
-  applyAction(action: WaitingRoomSessionLifecycleAction, stateOverride?: WaitingRoomState): Promise<void>
+  applyAction(action: WaitingRoomSessionLifecycleAction, stateOverride?: RoomListState): Promise<void>
   restoreProject(projectId: string): Promise<void>
   renameProject(projectId: string, name: string): Promise<void>
 }
@@ -75,7 +75,7 @@ export function createWaitingRoomLifecycleActionController(
     deps.setAvailableSessions(deps.getAvailableSessions().filter((candidate) => !removedIds.has(candidate.id)))
   }
 
-  const refreshAfterSessionMutation = async (state: WaitingRoomState = deps.getWaitingRoomState()) => {
+  const refreshAfterSessionMutation = async (state: RoomListState = deps.getWaitingRoomState()) => {
     deps.invalidateInventory()
     deps.reconcileWaitingRoom(state)
     await deps.refreshWaitingRoomData()

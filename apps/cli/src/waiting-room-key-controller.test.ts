@@ -4,9 +4,9 @@ import test from "node:test"
 
 
 import type { SessionListEntry } from "./sessions.js"
-import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListRemoteState, RoomListState } from "./room-list-types.js"
 import type { RoomListProjectSummary } from "./room-list-projects.js"
-import { NEW_MACHINE_ALLOCATION_REF } from "./waiting-room-machine-allocation.js"
+import { NEW_MACHINE_ALLOCATION_REF } from "./room-list-machine-allocation.js"
 import {
   createWaitingRoomKeyController,
   type WaitingRoomKeyControllerDeps,
@@ -135,15 +135,15 @@ function createHarness(options: {
   promptFocused?: boolean
   commandCenterOpen?: boolean
   commandCenterQuery?: string
-  state?: WaitingRoomState
+  state?: RoomListState
   sessions?: SessionListEntry[]
   projects?: RoomListProjectSummary[]
-  remote?: WaitingRoomRemoteState
+  remote?: RoomListRemoteState
 } = {}) {
   let state = options.state ?? startState()
   const calls: string[] = []
-  const reconciledStates: WaitingRoomState[] = []
-  const updatedStates: WaitingRoomState[] = []
+  const reconciledStates: RoomListState[] = []
+  const updatedStates: RoomListState[] = []
   const lifecycleActions: Array<Parameters<WaitingRoomKeyControllerDeps["applyLifecycleAction"]>[0]> = []
 
   const controller = createWaitingRoomKeyController({
@@ -201,7 +201,7 @@ function createHarness(options: {
   }
 }
 
-function startState(overrides: Partial<WaitingRoomState> = {}): WaitingRoomState {
+function startState(overrides: Partial<RoomListState> = {}): RoomListState {
   return {
     focus: "new",
     sessionIndex: 0,

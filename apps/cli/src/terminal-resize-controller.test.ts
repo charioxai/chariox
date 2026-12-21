@@ -13,7 +13,7 @@ test("terminal resize controller resizes only attached sessions", () => {
     resizeSession: (id) => {
       resizedSessions.push(id)
     },
-    rebuildWaitingRoom: () => {},
+    rebuildRoomList: () => {},
   })
 
   assert.equal(controller.handleResize(), false)
@@ -28,9 +28,9 @@ test("terminal resize controller resizes only attached sessions", () => {
   assert.deepEqual(resizedSessions, ["session-a", "session-b"])
 })
 
-// The waiting room draws its rows to the terminal width of the moment it was built; a panel that is resized or
+// The room list draws its rows to the terminal width of the moment it was built; a panel that is resized or
 // maximized after the TUI started must redraw it, or its centered rows run past both edges.
-test("terminal resize controller redraws the waiting room when no session is attached", () => {
+test("terminal resize controller redraws the room list when no session is attached", () => {
   let rebuilds = 0
   const resizedSessions: string[] = []
   let attached = false
@@ -38,7 +38,7 @@ test("terminal resize controller redraws the waiting room when no session is att
     isAttached: () => attached,
     sessionId: () => "session-a",
     resizeSession: (id) => { resizedSessions.push(id) },
-    rebuildWaitingRoom: () => { rebuilds += 1 },
+    rebuildRoomList: () => { rebuilds += 1 },
   })
 
   controller.handleResize()

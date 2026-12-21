@@ -157,7 +157,7 @@ test("transcript event controller handles attached and detached cloud notices", 
   const detached = eventHarness({ attached: false })
   detached.controller.appendCloudNotice("waiting")
 
-  assert.equal(detached.waitingRoomCloudNotice, "waiting")
+  assert.equal(detached.roomListCloudNotice, "waiting")
   assert.equal(detached.entries.length, 0)
   assert.equal(detached.rebuiltTranscript, 1)
   assert.equal(detached.sessionChromeUpdates, 1)
@@ -220,7 +220,7 @@ function eventHarness(options: {
     previewSynced: 0,
     scrolledToBottom: 0,
     sessionChromeUpdates: 0,
-    waitingRoomCloudNotice: null as string | null,
+    roomListCloudNotice: null as string | null,
     rebuiltTranscript: 0,
     controller: null as ReturnType<typeof createTranscriptEventController> | null,
   }
@@ -289,8 +289,8 @@ function eventHarness(options: {
     updateSessionChrome: () => {
       harness.sessionChromeUpdates += 1
     },
-    setWaitingRoomCloudNotice: (text) => {
-      harness.waitingRoomCloudNotice = text
+    setRoomListCloudNotice: (text) => {
+      harness.roomListCloudNotice = text
     },
     rebuildTranscript: () => {
       harness.rebuiltTranscript += 1

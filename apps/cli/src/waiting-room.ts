@@ -1,9 +1,9 @@
 export {
-  MAX_VISIBLE_WAITING_ROOM_SESSIONS,
-  waitingRoomMenuMinWidth,
-  waitingRoomMenuTrailingPadding,
-  waitingRoomPreviewSessions,
-} from "./waiting-room-session-rows.js"
+  MAX_VISIBLE_ROOM_LIST_SESSIONS as MAX_VISIBLE_WAITING_ROOM_SESSIONS,
+  roomListMenuMinWidth,
+  roomListMenuTrailingPadding,
+  roomListPreviewSessions,
+} from "./room-list-session-rows.js"
 export { moveWaitingRoomFocus } from "./waiting-room-focus-targets.js"
 export {
   waitingRoomChoice,
@@ -18,20 +18,20 @@ export { cycleWaitingRoomValue } from "./waiting-room-value-cycling.js"
 export { charioxArtFrame } from "./room-list-art.js"
 export { waitingRoomRows } from "./waiting-room-rows.js"
 export {
-  waitingRoomRemoteKernelCanDelete,
-  waitingRoomRemoteKernelIsAttachable,
-  waitingRoomRemoteKernels,
-  waitingRoomRemoteMachineCanDelete,
-} from "./waiting-room-remote-rows.js"
+  roomListRemoteKernelCanDelete,
+  roomListRemoteKernelIsAttachable,
+  roomListRemoteKernels,
+  roomListRemoteMachineCanDelete,
+} from "./room-list-remote-rows.js"
 export type {
-  WaitingRoomFocus,
-  WaitingRoomKeyState,
-  WaitingRoomRemoteKernel,
-  WaitingRoomRemoteMachine,
-  WaitingRoomRemoteState,
-  WaitingRoomRow,
-  WaitingRoomState,
-  WaitingRoomTargetState,
-  WaitingRoomTerminal,
-  WaitingRoomTerminalType,
-} from "./waiting-room-types.js"
+  RoomListFocus,
+  RoomListKeyState,
+  RoomListRemoteKernel,
+  RoomListRemoteMachine,
+  RoomListRemoteState,
+  RoomListRow,
+  RoomListState,
+  RoomListTargetState,
+  RoomListTerminal,
+  RoomListTerminalType,
+} from "./room-list-types.js"

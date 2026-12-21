@@ -17,62 +17,62 @@ import {
 import {
   type SessionListEntry,
 } from "./sessions.js"
-import type { WaitingRoomRow, WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListRow, RoomListState } from "./room-list-types.js"
 
-export const MAX_VISIBLE_WAITING_ROOM_SESSIONS = DEFAULT_SESSION_BROWSER_PREVIEW_LIMIT
+export const MAX_VISIBLE_ROOM_LIST_SESSIONS = DEFAULT_SESSION_BROWSER_PREVIEW_LIMIT
 
-const WAITING_ROOM_ROW_TITLE_MIN_WIDTH = 24
-const WAITING_ROOM_STATUS_MIN_WIDTH = "Status".length
-const WAITING_ROOM_HOME_MIN_WIDTH = "Home".length
-const WAITING_ROOM_SYNC_MIN_WIDTH = "Sync".length
-const WAITING_ROOM_WORK_MIN_WIDTH = "Work".length
-const WAITING_ROOM_NEXT_MIN_WIDTH = "Next".length
-const WAITING_ROOM_TIMESTAMP_MIN_WIDTH = "0000-00-00 00:00 UTC".length
-const WAITING_ROOM_MENU_TRAILING_PADDING = 2
+const ROOM_LIST_ROW_TITLE_MIN_WIDTH = 24
+const ROOM_LIST_STATUS_MIN_WIDTH = "Status".length
+const ROOM_LIST_HOME_MIN_WIDTH = "Home".length
+const ROOM_LIST_SYNC_MIN_WIDTH = "Sync".length
+const ROOM_LIST_WORK_MIN_WIDTH = "Work".length
+const ROOM_LIST_NEXT_MIN_WIDTH = "Next".length
+const ROOM_LIST_TIMESTAMP_MIN_WIDTH = "0000-00-00 00:00 UTC".length
+const ROOM_LIST_MENU_TRAILING_PADDING = 2
 
-export function waitingRoomSessionRows(
-  state: Pick<WaitingRoomState, "focus" | "sessionIndex">,
+export function roomListSessionRows(
+  state: Pick<RoomListState, "focus" | "sessionIndex">,
   sessions: SessionListEntry[],
   options: {
     inventoryLoading: boolean
     loadingText: string
     titleWidth: number
   },
-): WaitingRoomRow[] {
-  const visibleSessions = waitingRoomSessions(sessions)
-  const previewSessions = waitingRoomPreviewSessions(sessions)
+): RoomListRow[] {
+  const visibleSessions = roomListSessions(sessions)
+  const previewSessions = roomListPreviewSessions(sessions)
   const sessionWindow = { start: 0, count: previewSessions.length }
-  const sessionScrollbar = renderWaitingRoomScrollbar(sessionWindow.count, previewSessions.length, sessionWindow.start)
+  const sessionScrollbar = renderRoomListScrollbar(sessionWindow.count, previewSessions.length, sessionWindow.start)
   const statusWidth = Math.max(
-    WAITING_ROOM_STATUS_MIN_WIDTH,
-    ...visibleSessions.map((session) => formatWaitingRoomSessionStatus(session).length),
+    ROOM_LIST_STATUS_MIN_WIDTH,
+    ...visibleSessions.map((session) => formatRoomListSessionStatus(session).length),
   )
   const homeWidth = Math.max(
-    WAITING_ROOM_HOME_MIN_WIDTH,
+    ROOM_LIST_HOME_MIN_WIDTH,
     ...visibleSessions.map((session) => formatSessionHomeKernelLabel(session).length),
   )
   const syncWidth = Math.max(
-    WAITING_ROOM_SYNC_MIN_WIDTH,
+    ROOM_LIST_SYNC_MIN_WIDTH,
     ...visibleSessions.map((session) =>
       formatWorkspaceLiveSyncModeCompactLabel(session.workspace_live_sync_mode).length
     ),
   )
   const workWidth = Math.max(
-    WAITING_ROOM_WORK_MIN_WIDTH,
-    ...visibleSessions.map((session) => formatWaitingRoomSessionWork(session).length),
+    ROOM_LIST_WORK_MIN_WIDTH,
+    ...visibleSessions.map((session) => formatRoomListSessionWork(session).length),
   )
   const nextWidth = Math.max(
-    WAITING_ROOM_NEXT_MIN_WIDTH,
-    ...visibleSessions.map((session) => formatWaitingRoomSessionNext(session).length),
+    ROOM_LIST_NEXT_MIN_WIDTH,
+    ...visibleSessions.map((session) => formatRoomListSessionNext(session).length),
   )
   const lastUsedWidth = Math.max(
     "Last used".length,
-    WAITING_ROOM_TIMESTAMP_MIN_WIDTH,
+    ROOM_LIST_TIMESTAMP_MIN_WIDTH,
     ...visibleSessions.map((session) => formatSessionTimestamp(session.last_used_at_ms ?? null).length),
   )
   const createdAtWidth = Math.max(
     "Created at".length,
-    WAITING_ROOM_TIMESTAMP_MIN_WIDTH,
+    ROOM_LIST_TIMESTAMP_MIN_WIDTH,
     ...visibleSessions.map((session) => formatSessionTimestamp(session.created_at_ms ?? null).length),
   )
 
@@ -101,19 +101,19 @@ export function waitingRoomSessionRows(
     }]
   }
 
-  const rows: WaitingRoomRow[] = [{
+  const rows: RoomListRow[] = [{
     id: "session-header",
     title: "Session",
     value: "",
     titleWidth: options.titleWidth,
     columns: [
-      formatWaitingRoomColumnHeader("Status", statusWidth),
-      formatWaitingRoomColumnHeader("Home", homeWidth),
+      formatRoomListColumnHeader("Status", statusWidth),
+      formatRoomListColumnHeader("Home", homeWidth),
 
-      formatWaitingRoomColumnHeader("Work", workWidth),
-      formatWaitingRoomColumnHeader("Next", nextWidth),
-      formatWaitingRoomColumnHeader("Last used", lastUsedWidth),
-      formatWaitingRoomColumnHeader("Created at", createdAtWidth),
+      formatRoomListColumnHeader("Work", workWidth),
+      formatRoomListColumnHeader("Next", nextWidth),
+      formatRoomListColumnHeader("Last used", lastUsedWidth),
+      formatRoomListColumnHeader("Created at", createdAtWidth),
     ],
     indent: 1,
     focused: false,
@@ -125,17 +125,17 @@ export function waitingRoomSessionRows(
     const sessionIndex = visibleSessions.findIndex((candidate) => candidate.id === session.id)
     rows.push({
       id: `session:${session.id}`,
-      title: formatWaitingRoomSessionTitle(session),
-      value: formatWaitingRoomSessionStatus(session),
+      title: formatRoomListSessionTitle(session),
+      value: formatRoomListSessionStatus(session),
       titleWidth: options.titleWidth,
       columns: [
-        formatWaitingRoomColumn(formatWaitingRoomSessionStatus(session), statusWidth),
-        formatWaitingRoomColumn(formatSessionHomeKernelLabel(session), homeWidth),
+        formatRoomListColumn(formatRoomListSessionStatus(session), statusWidth),
+        formatRoomListColumn(formatSessionHomeKernelLabel(session), homeWidth),
 
-        formatWaitingRoomColumn(formatWaitingRoomSessionWork(session), workWidth),
-        formatWaitingRoomColumn(formatWaitingRoomSessionNext(session), nextWidth),
-        formatWaitingRoomColumn(formatSessionTimestamp(session.last_used_at_ms ?? null), lastUsedWidth),
-        formatWaitingRoomColumn(formatSessionTimestamp(session.created_at_ms ?? null), createdAtWidth),
+        formatRoomListColumn(formatRoomListSessionWork(session), workWidth),
+        formatRoomListColumn(formatRoomListSessionNext(session), nextWidth),
+        formatRoomListColumn(formatSessionTimestamp(session.last_used_at_ms ?? null), lastUsedWidth),
+        formatRoomListColumn(formatSessionTimestamp(session.created_at_ms ?? null), createdAtWidth),
       ],
       indent: 1,
       focused: state.focus === "session" && state.sessionIndex === sessionIndex,
@@ -146,82 +146,82 @@ export function waitingRoomSessionRows(
   return rows
 }
 
-export function waitingRoomSessionTitleWidth(sessions: SessionListEntry[]) {
-  const visibleSessions = waitingRoomSessions(sessions)
+export function roomListSessionTitleWidth(sessions: SessionListEntry[]) {
+  const visibleSessions = roomListSessions(sessions)
   return Math.max(
-    WAITING_ROOM_ROW_TITLE_MIN_WIDTH,
-    ...visibleSessions.map((session) => Math.max(0, formatWaitingRoomSessionTitle(session).length)),
+    ROOM_LIST_ROW_TITLE_MIN_WIDTH,
+    ...visibleSessions.map((session) => Math.max(0, formatRoomListSessionTitle(session).length)),
   )
 }
 
-export function waitingRoomMenuMinWidth(sessions: SessionListEntry[]) {
-  const visibleSessions = waitingRoomSessions(sessions)
+export function roomListMenuMinWidth(sessions: SessionListEntry[]) {
+  const visibleSessions = roomListSessions(sessions)
 
   const statusWidth = Math.max(
-    WAITING_ROOM_STATUS_MIN_WIDTH,
-    ...visibleSessions.map((session) => formatWaitingRoomSessionStatus(session).length),
+    ROOM_LIST_STATUS_MIN_WIDTH,
+    ...visibleSessions.map((session) => formatRoomListSessionStatus(session).length),
   )
   const homeWidth = Math.max(
-    WAITING_ROOM_HOME_MIN_WIDTH,
+    ROOM_LIST_HOME_MIN_WIDTH,
     ...visibleSessions.map((session) => formatSessionHomeKernelLabel(session).length),
   )
   const syncWidth = Math.max(
-    WAITING_ROOM_SYNC_MIN_WIDTH,
+    ROOM_LIST_SYNC_MIN_WIDTH,
     ...visibleSessions.map((session) =>
       formatWorkspaceLiveSyncModeCompactLabel(session.workspace_live_sync_mode).length
     ),
   )
   const workWidth = Math.max(
-    WAITING_ROOM_WORK_MIN_WIDTH,
-    ...visibleSessions.map((session) => formatWaitingRoomSessionWork(session).length),
+    ROOM_LIST_WORK_MIN_WIDTH,
+    ...visibleSessions.map((session) => formatRoomListSessionWork(session).length),
   )
   const nextWidth = Math.max(
-    WAITING_ROOM_NEXT_MIN_WIDTH,
-    ...visibleSessions.map((session) => formatWaitingRoomSessionNext(session).length),
+    ROOM_LIST_NEXT_MIN_WIDTH,
+    ...visibleSessions.map((session) => formatRoomListSessionNext(session).length),
   )
   const lastUsedWidth = Math.max(
     "Last used".length,
-    WAITING_ROOM_TIMESTAMP_MIN_WIDTH,
+    ROOM_LIST_TIMESTAMP_MIN_WIDTH,
     ...visibleSessions.map((session) => formatSessionTimestamp(session.last_used_at_ms ?? null).length),
   )
   const createdAtWidth = Math.max(
     "Created at".length,
-    WAITING_ROOM_TIMESTAMP_MIN_WIDTH,
+    ROOM_LIST_TIMESTAMP_MIN_WIDTH,
     ...visibleSessions.map((session) => formatSessionTimestamp(session.created_at_ms ?? null).length),
   )
-  const titleWidth = waitingRoomSessionTitleWidth(sessions)
+  const titleWidth = roomListSessionTitleWidth(sessions)
 
   const titleWidthSpace = Math.max(0, titleWidth - 1)
   const rowColumns = [
-    formatWaitingRoomColumnHeader("Status", statusWidth),
-    formatWaitingRoomColumnHeader("Home", homeWidth),
-    formatWaitingRoomColumnHeader("Sync", syncWidth),
-    formatWaitingRoomColumnHeader("Work", workWidth),
-    formatWaitingRoomColumnHeader("Next", nextWidth),
-    formatWaitingRoomColumnHeader("Last used", lastUsedWidth),
-    formatWaitingRoomColumnHeader("Created at", createdAtWidth),
+    formatRoomListColumnHeader("Status", statusWidth),
+    formatRoomListColumnHeader("Home", homeWidth),
+    formatRoomListColumnHeader("Sync", syncWidth),
+    formatRoomListColumnHeader("Work", workWidth),
+    formatRoomListColumnHeader("Next", nextWidth),
+    formatRoomListColumnHeader("Last used", lastUsedWidth),
+    formatRoomListColumnHeader("Created at", createdAtWidth),
   ]
-  const row = ` ${"  ".repeat(1)}${"Session".padEnd(titleWidthSpace, " ")} ${rowColumns.join("  ")}${" ".repeat(WAITING_ROOM_MENU_TRAILING_PADDING)}`
+  const row = ` ${"  ".repeat(1)}${"Session".padEnd(titleWidthSpace, " ")} ${rowColumns.join("  ")}${" ".repeat(ROOM_LIST_MENU_TRAILING_PADDING)}`
   return row.length
 }
 
-export function waitingRoomMenuTrailingPadding() {
-  return WAITING_ROOM_MENU_TRAILING_PADDING
+export function roomListMenuTrailingPadding() {
+  return ROOM_LIST_MENU_TRAILING_PADDING
 }
 
-export function waitingRoomSessions(sessions: SessionListEntry[]) {
+export function roomListSessions(sessions: SessionListEntry[]) {
   return sessionBrowserVisibleSessions(sessions)
 }
 
-export function waitingRoomPreviewSessions(sessions: SessionListEntry[]) {
-  return sessionBrowserPreviewSessions(sessions, MAX_VISIBLE_WAITING_ROOM_SESSIONS)
+export function roomListPreviewSessions(sessions: SessionListEntry[]) {
+  return sessionBrowserPreviewSessions(sessions, MAX_VISIBLE_ROOM_LIST_SESSIONS)
 }
 
 export function sessionLastActiveMs(session: SessionListEntry) {
   return roomListSessionRecencyMs(session)
 }
 
-function renderWaitingRoomScrollbar(visibleCount: number, totalCount: number, start: number) {
+function renderRoomListScrollbar(visibleCount: number, totalCount: number, start: number) {
   if (visibleCount === 0 || totalCount <= visibleCount) {
     return []
   }
@@ -235,20 +235,20 @@ function renderWaitingRoomScrollbar(visibleCount: number, totalCount: number, st
   ))
 }
 
-function formatWaitingRoomSessionTitle(session: SessionListEntry) {
+function formatRoomListSessionTitle(session: SessionListEntry) {
   const label = session.alias ? `${session.id} (${session.alias})` : session.id
   return sessionHasActiveWork(session) ? `* ${label}` : label
 }
 
-function formatWaitingRoomSessionStatus(session: SessionListEntry) {
+function formatRoomListSessionStatus(session: SessionListEntry) {
   return roomListSessionStatusLabel(session)
 }
 
-function formatWaitingRoomSessionNext(session: SessionListEntry) {
+function formatRoomListSessionNext(session: SessionListEntry) {
   return roomListSessionActivityNextAction(session) ?? "-"
 }
 
-function formatWaitingRoomSessionWork(session: SessionListEntry) {
+function formatRoomListSessionWork(session: SessionListEntry) {
   return roomListSessionActivityWorkLabel(session.activity)
 }
 
@@ -260,10 +260,10 @@ function formatSessionTimestamp(value: number | null) {
   return roomListTimestampLabel(value, { missingLabel: "—" })
 }
 
-function formatWaitingRoomColumnHeader(label: string, width: number) {
+function formatRoomListColumnHeader(label: string, width: number) {
   return label.padEnd(width, " ")
 }
 
-function formatWaitingRoomColumn(value: string, width: number) {
+function formatRoomListColumn(value: string, width: number) {
   return value.padEnd(width, " ")
 }

@@ -1,24 +1,24 @@
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 
-export function createWaitingRoomLaunchOwnershipTracker(initialState: WaitingRoomState) {
-  let signature = waitingRoomLaunchIntentSignature(initialState)
+export function createRoomListLaunchOwnershipTracker(initialState: RoomListState) {
+  let signature = roomListLaunchIntentSignature(initialState)
   let revision = 0
   return {
-    update(state: WaitingRoomState): void {
-      const nextSignature = waitingRoomLaunchIntentSignature(state)
+    update(state: RoomListState): void {
+      const nextSignature = roomListLaunchIntentSignature(state)
       if (nextSignature !== signature) {
         signature = nextSignature
         revision += 1
       }
     },
-    synchronize(state: WaitingRoomState): void {
-      signature = waitingRoomLaunchIntentSignature(state)
+    synchronize(state: RoomListState): void {
+      signature = roomListLaunchIntentSignature(state)
     },
     revision: () => revision,
   }
 }
 
-function waitingRoomLaunchIntentSignature(state: WaitingRoomState): string {
+function roomListLaunchIntentSignature(state: RoomListState): string {
   return JSON.stringify([
     state.selectedMachineRef,
     state.providerId,

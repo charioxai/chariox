@@ -64,7 +64,7 @@ import { createCliRuntimeProjectionComposition } from "./cli-runtime-projection-
 import { createCliSessionLifecycleComposition } from "./cli-session-lifecycle-composition.js"
 import { createCliTranscriptRuntimeComposition } from "./cli-transcript-runtime-composition.js"
 import { createCliWaitingRoomComposition } from "./cli-waiting-room-composition.js"
-import { waitingRoomAllocationRemoteState } from "./waiting-room-machine-allocation.js"
+import { roomListAllocationRemoteState } from "./room-list-machine-allocation.js"
 import { createCliClosingStateController } from "./cli-closing-state-controller.js"
 import {
   COMMAND_CENTER_OVERLAY_FOOTPRINT,
@@ -212,7 +212,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     setRemoteKernelsState, providerAccountCopyOffersState, setProviderAccountCopyOffersState, providerAccountsState, setProviderAccountsState, slicesState, setSlicesState, terminalsState,
     setTerminalsState, externalProviderSessionsState, setExternalProviderSessionsState, externalProviderSessionsPageState,
     setExternalProviderSessionsPageState, waitingRoomInventoryStatus, setWaitingRoomInventoryStatus, waitingRoomHiddenKernelController,
-    waitingRoomCloudNotice, setWaitingRoomCloudNotice, terminalPairingOpen, setTerminalPairingOpen,
+    waitingRoomCloudNotice, setRoomListCloudNotice, terminalPairingOpen, setTerminalPairingOpen,
     terminalPairingState, setTerminalPairingState, terminalPairingQrLines, setTerminalPairingQrLines,
     sessionBrowserOpen, setSessionBrowserOpen, managedMachineDialogOpen, setManagedMachineDialogOpen,
     agentLocationLabel, sessionBrowserIndex,
@@ -621,7 +621,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
       const targets = waitingRoomTargets()
       return {
         ...targets,
-        ...waitingRoomAllocationRemoteState(targets.machineAllocationCapability),
+        ...roomListAllocationRemoteState(targets.machineAllocationCapability),
         relay: relayStatusState(),
         machines: remoteMachinesState(),
         kernels: remoteKernelsState(),
@@ -681,7 +681,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
       reconcileMountedTranscript(currentEntries, nextEntries)
     },
     retainPromptFocus, transcriptScrollboxRefController, historyScrollRestoreController, primaryTranscriptRuntimeStore,
-    clearAgentBusy, markAgentBusy, setWaitingRoomCloudNotice,
+    clearAgentBusy, markAgentBusy, setRoomListCloudNotice,
     renderSessionChromeBoundary: () => renderSessionChromeBoundary(),
     syncVisibleTranscriptPreview: () => syncVisibleTranscriptPreview(),
     updateSessionChrome: () => updateSessionChrome(),

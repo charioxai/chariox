@@ -6,14 +6,14 @@ import {
   sessionsForProject,
   type RoomListProjectSummary,
 } from "./room-list-projects.js"
-import type { WaitingRoomRow, WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListRow, RoomListState } from "./room-list-types.js"
 
-export function waitingRoomProjectRows(
-  state: Pick<WaitingRoomState, "focus" | "projectIndex" | "showArchivedProjects">,
+export function roomListProjectRows(
+  state: Pick<RoomListState, "focus" | "projectIndex" | "showArchivedProjects">,
   projects: readonly RoomListProjectSummary[] | undefined,
   sessions: readonly SessionListEntry[],
   options: { inventoryLoading: boolean; loadingText: string; titleWidth: number; kernelLabel?: string },
-): WaitingRoomRow[] {
+): RoomListRow[] {
   const active = activeRoomListProjects(projects)
   const archived = archivedRoomListProjects(projects)
   if (active.length === 0 && archived.length === 0) {
@@ -29,7 +29,7 @@ export function waitingRoomProjectRows(
     }]
   }
   const all = [...active, ...(state.showArchivedProjects ? archived : [])]
-  const rows: WaitingRoomRow[] = [{
+  const rows: RoomListRow[] = [{
     id: "project-header",
     title: "Projects",
     value: "Enter browses sessions • P pins/unpins • V Environment • E renames • A/D confirm • R restores archived",
@@ -59,7 +59,7 @@ export function waitingRoomProjectRows(
     rows.push({
       id: `project-entry:${project.id}`,
       title: project.name,
-      value: `${roomListTimestampLabel(project.last_session_activity_at_ms ?? project.updated_at_ms)} · ${formatWaitingRoomProjectSummary(project, projectSessions)}`,
+      value: `${roomListTimestampLabel(project.last_session_activity_at_ms ?? project.updated_at_ms)} · ${formatRoomListProjectSummary(project, projectSessions)}`,
       titleWidth: options.titleWidth,
       indent: 1,
       focused: state.focus === "project-entry" && (state.projectIndex ?? 0) === projectIndex,
@@ -81,7 +81,7 @@ export function waitingRoomProjectRows(
   return rows
 }
 
-export function waitingRoomProjectsForNavigation(
+export function roomListProjectsForNavigation(
   projects: readonly RoomListProjectSummary[] | undefined,
   includeArchived = true,
 ): RoomListProjectSummary[] {
@@ -91,7 +91,7 @@ export function waitingRoomProjectsForNavigation(
   ]
 }
 
-export function formatWaitingRoomProjectSummary(
+export function formatRoomListProjectSummary(
   project: RoomListProjectSummary,
   sessions: readonly SessionListEntry[],
 ): string {

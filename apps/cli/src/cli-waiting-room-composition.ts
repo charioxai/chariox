@@ -1,12 +1,12 @@
 import { acquireMachineAllocation, getMachineAllocation, machineAllocationCapability, type MachineAllocationCapability } from "./machine-allocation-api.js"
 import { RoomListMachineAllocationController } from "./room-list-machine-allocation-controller.js"
-import { waitingRoomAllocationRemoteState } from "./waiting-room-machine-allocation.js"
+import { roomListAllocationRemoteState } from "./room-list-machine-allocation.js"
 import type { LocalIpcClient } from "./ipc.js"
 import { normalizeProviderAccountProfileId } from "./room-list-provider-accounts.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 import { createWaitingRoomWorkspaceController, createWaitingRoomWorkspacePlacementController, waitingRoomWorkspaceSelection } from "./waiting-room-workspace-controller.js"
 import type { CloudClient } from "./cloud-client.js"
-import { createCloudWaitingRoomController } from "./cloud-waiting-room-controller.js"
+import { createCloudRoomListController } from "./cloud-room-list-controller.js"
 import { randomUUID } from "node:crypto"
 import { mergeExternalProviderSessionsSorted } from "@chariox/kernel-client/external-provider-sessions"
 import { updateAgentConfig, updateAgentProfile } from "./agent-api.js"
@@ -51,7 +51,7 @@ import { cliWaitingRoomSliceApiOptions } from "./waiting-room-slice-api-options.
 import type { WaitingRoomLaunchConfig } from "./waiting-room-controller.js"
 import { getKernelInventory } from "./kernel-inventory-api.js"
 import type { KernelInventory } from "./kernel-inventory-api.js"
-import { createWaitingRoomInventoryRefreshController } from "./waiting-room-inventory-refresh-controller.js"
+import { createRoomListInventoryRefreshController } from "./room-list-inventory-refresh-controller.js"
 import {
   createRoomListInventoryCache,
   roomListInventoryCacheScopeKey,
@@ -177,7 +177,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     ...(sourceLaunchTarget
       ? { workspaceId: sourceLaunchTarget.workspaceId, worktreeId: sourceLaunchTarget.worktreeId }
       : {}),
-    ...waitingRoomAllocationRemoteState(allocationCapability),
+    ...roomListAllocationRemoteState(allocationCapability),
   })
   let workspacePlacementController: ReturnType<typeof createWaitingRoomWorkspacePlacementController> | undefined
   const kernelConnectionController = createRoomListKernelConnectionController({
@@ -296,12 +296,12 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     }
   })
 
-  const waitingRoomInventoryRefreshController = createWaitingRoomInventoryRefreshController({
+  const waitingRoomInventoryRefreshController = createRoomListInventoryRefreshController({
     isKernelConnected: deps.kernelConnected,
     getSessionPage: (cursor, inventoryVersion) => listRoomListSessionsPage(deps.client.currentClient(), cursor, inventoryVersion),
     getInventoryStatus: deps.waitingRoomInventoryStatus,
     setInventoryStatus: deps.setWaitingRoomInventoryStatus,
-    getWaitingRoomState: deps.startState,
+    getRoomListState: deps.startState,
     getInventory: async () => {
       const inventory = await waitingRoomWorkspaceController.readInventory(() => getInventoryForClient(deps.client.currentClient()))
       if (!homeKernelId) {
@@ -347,7 +347,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     setSlices: deps.setSlicesState,
     setExternalProviderSessions: deps.setExternalProviderSessionsState,
     setExternalProviderSessionsPage: deps.setExternalProviderSessionsPageState,
-    reconcileWaitingRoom: reconcileProjection,
+    reconcileRoomList: reconcileProjection,
     warn: (message, fields) => deps.appLogger?.warn(message, fields),
     formatError: deps.formatError,
     cachedInventories: cachedWaitingRoomInventories,
@@ -357,7 +357,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     persistInventory: waitingRoomInventoryCache.persist,
     getLocalKernelPresences: loadLocalKernelPresences,
   })
-  const refreshCloudDirectory = createCloudWaitingRoomController({
+  const refreshCloudDirectory = createCloudRoomListController({
     client: deps.cloudClient, isKernelConnected: deps.kernelConnected,
     setMachines: deps.setRemoteMachinesState, setKernels: deps.setRemoteKernelsState,
     setStatus: deps.setWaitingRoomInventoryStatus,
@@ -684,7 +684,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
   const providerPromptProjectionController = createProviderPromptProjectionController({
     getProviderRun: deps.focusedProviderRun,
     getFocusedAgent: deps.focusedAgent,
-    getWaitingRoomState: deps.startState,
+    getRoomListState: deps.startState,
     getDefaults: () => ({
       provider: deps.options.provider ?? "",
       accountProfile: deps.options.accountProfile ?? "default",
@@ -752,7 +752,7 @@ export function createCliWaitingRoomComposition(deps: CliWaitingRoomCompositionD
     worktreePath: deps.pendingWorktreeTarget(),
     workspaceId: sourceLaunchTarget?.workspaceId,
     worktreeId: sourceLaunchTarget?.worktreeId,
-    ...waitingRoomAllocationRemoteState(allocationCapability),
+    ...roomListAllocationRemoteState(allocationCapability),
   })
 
   return {

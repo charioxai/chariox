@@ -8,7 +8,7 @@ import { cloudClientRequest, CloudClientAuthError, cloudErrorCode, endsCloudLogi
 import { LocalIpcClient, type RelayClientIdentity } from "./ipc.js"
 import { publicRelayCloudProfile, type RelayCloudProfile } from "./preferences.js"
 import { requireRelayTokenKeyBinding } from "./relay-api.js"
-import type { WaitingRoomRemoteState } from "./waiting-room-types.js"
+import type { RoomListRemoteState } from "./room-list-types.js"
 
 export type CloudKernelTarget = {
   daemonId?: string; machineId?: string; name?: string
@@ -196,7 +196,7 @@ export class CloudClient {
   }
 }
 
-export function cloudDirectoryProjection(targets: CloudKernelTarget[]): Required<Pick<WaitingRoomRemoteState, "machines" | "kernels">> {
+export function cloudDirectoryProjection(targets: CloudKernelTarget[]): Required<Pick<RoomListRemoteState, "machines" | "kernels">> {
   const machineIds = [...new Set(targets.flatMap(target => target.machineId ? [target.machineId] : []))]
   return {
     machines: machineIds.map(machineId => {

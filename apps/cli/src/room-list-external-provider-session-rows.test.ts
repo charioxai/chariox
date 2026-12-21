@@ -3,13 +3,13 @@ import test from "node:test"
 
 import type { ExternalProviderSessionRecord } from "./cli-types.js"
 import {
-  waitingRoomExternalProviderSessionRows,
-  waitingRoomExternalProviderSessions,
-} from "./waiting-room-external-provider-session-rows.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+  roomListExternalProviderSessionRows,
+  roomListExternalProviderSessions,
+} from "./room-list-external-provider-session-rows.js"
+import type { RoomListState } from "./room-list-types.js"
 
-test("unattached agents render as selectable waiting-room rows with load older action", () => {
-  const rows = waitingRoomExternalProviderSessionRows(
+test("unattached agents render as selectable room-list rows with load older action", () => {
+  const rows = roomListExternalProviderSessionRows(
     startState({ focus: "external-session", externalSessionIndex: 0 }),
     {
       externalProviderSessions: [
@@ -44,7 +44,7 @@ test("unattached agents render as selectable waiting-room rows with load older a
 })
 
 test("unattached agents show a loading row while inventory is pending", () => {
-  const rows = waitingRoomExternalProviderSessionRows(
+  const rows = roomListExternalProviderSessionRows(
     startState(),
     {},
     {
@@ -67,7 +67,7 @@ test("unattached agents show a loading row while inventory is pending", () => {
 })
 
 test("unattached agents are projected newest first with normalized title fallback", () => {
-  const sessions = waitingRoomExternalProviderSessions({
+  const sessions = roomListExternalProviderSessions({
     externalProviderSessions: [
       externalSession({
         external_session_id: "codex:older",
@@ -106,7 +106,7 @@ test("unattached agents are projected newest first with normalized title fallbac
     "opencode:zeta",
   ])
 
-  const rows = waitingRoomExternalProviderSessionRows(
+  const rows = roomListExternalProviderSessionRows(
     startState({ focus: "external-session", externalSessionIndex: 1 }),
     { externalProviderSessions: sessions },
     { inventoryLoading: false, loadingText: "loading", titleWidth: 28 },
@@ -119,7 +119,7 @@ test("unattached agents are projected newest first with normalized title fallbac
 })
 
 test("unattached agent rows focus the shared clamped selection", () => {
-  const rows = waitingRoomExternalProviderSessionRows(
+  const rows = roomListExternalProviderSessionRows(
     startState({ focus: "external-session", externalSessionIndex: 99 }),
     {
       externalProviderSessions: [
@@ -145,7 +145,7 @@ test("unattached agent rows focus the shared clamped selection", () => {
   assert.equal(rows[2]?.focused, true)
 })
 
-function startState(overrides: Partial<WaitingRoomState> = {}): WaitingRoomState {
+function startState(overrides: Partial<RoomListState> = {}): RoomListState {
   return {
     focus: "new",
     sessionIndex: 0,

@@ -85,7 +85,7 @@ test("MP-08 / MP-10 OWNER-24 a failed detach keeps the previous attachment reach
   assert.equal(h.attachment()?.id, "att-a")
 })
 
-test("MP-08 / MP-10 OWNER-24 a failed restore detaches the retained attachment and shows the waiting room", async () => {
+test("MP-08 / MP-10 OWNER-24 a failed restore detaches the retained attachment and shows the room list", async () => {
   const h = selectionHarness(
     { getSessionState: async () => { throw new Error("session gone") } },
     { resolveSession: async () => { throw new Error("unknown session") } },
@@ -214,7 +214,7 @@ const generationOutcomes: Array<{
     },
   },
   {
-    name: "a current failed restore still detaches and shows the waiting room",
+    name: "a current failed restore still detaches and shows the room list",
     run: async () => {
       const h = selectionHarness(
         { getSessionState: async () => { throw new Error("session gone") } },
@@ -285,7 +285,7 @@ generationOutcomes.push(
       assert.deepEqual(h.starts, [])
       lookup.release()
       await assert.rejects(newer, /attach refused/)
-      assert.equal(h.attachment(), null, "the older switch already detached att-a, so the waiting room shows")
+      assert.equal(h.attachment(), null, "the older switch already detached att-a, so the room list shows")
       assert.equal(h.lifecycle.isSessionSelecting(), false)
     },
   },
@@ -295,7 +295,7 @@ for (const outcome of generationOutcomes) {
   test(`MP-08 / MP-10 OWNER-24 generation rule: ${outcome.name}`, outcome.run)
 }
 
-test("MP-08 / MP-10 OWNER-24 leaving for the waiting room during a lookup drops the retained binding", async () => {
+test("MP-08 / MP-10 OWNER-24 leaving for the room list during a lookup drops the retained binding", async () => {
   let release!: () => void
   const slowLookup = new Promise<void>(resolve => { release = resolve })
   const attaches: string[] = []

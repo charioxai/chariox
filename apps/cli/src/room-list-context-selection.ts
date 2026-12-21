@@ -1,15 +1,15 @@
 import type { ContextDevelopmentSetup } from "@chariox/kernel-client/context-transfer-types"
 import type { RoomListProjectSummary } from "./room-list-projects.js"
 import { projectSelectionFromId } from "./room-list-projects.js"
-import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListRemoteState, RoomListState } from "./room-list-types.js"
 
-export function normalizeWaitingRoomManagedDraft(state: WaitingRoomState, remote: WaitingRoomRemoteState): WaitingRoomState {
-  const options = waitingRoomProjectRepositoryOptions(state, remote)
+export function normalizeRoomListManagedDraft(state: RoomListState, remote: RoomListRemoteState): RoomListState {
+  const options = roomListProjectRepositoryOptions(state, remote)
   const project = selectedManagedProject(state, remote)
   const primary = options[0]?.workspaceId
   const supporting = options.slice(1).map(option => option.workspaceId)
   const existing = state.managedRepositorySelection
-  const normalized: WaitingRoomState = {
+  const normalized: RoomListState = {
     ...state, managedDevelopmentMode: state.managedDevelopmentMode ?? "empty",
     managedRepositoryIndex: supporting.length ? modulo(state.managedRepositoryIndex ?? 0, supporting.length) : 0,
   }
@@ -22,7 +22,7 @@ export function normalizeWaitingRoomManagedDraft(state: WaitingRoomState, remote
   return normalized
 }
 
-export function cycleManagedDevelopment(state: WaitingRoomState): WaitingRoomState {
+export function cycleManagedDevelopment(state: RoomListState): RoomListState {
   return {
     ...state,
     managedDevelopmentMode: state.managedDevelopmentMode === "empty" ? "current_project" : "empty",
@@ -30,18 +30,18 @@ export function cycleManagedDevelopment(state: WaitingRoomState): WaitingRoomSta
 }
 
 export function toggleManagedRepositorySelection(
-  state: WaitingRoomState,
-  remote: WaitingRoomRemoteState,
-): WaitingRoomState {
-  const normalized = normalizeWaitingRoomManagedDraft(state, remote)
+  state: RoomListState,
+  remote: RoomListRemoteState,
+): RoomListState {
+  const normalized = normalizeRoomListManagedDraft(state, remote)
   const selection = normalized.managedRepositorySelection
-  const option = waitingRoomProjectRepositoryOptions(normalized, remote)
+  const option = roomListProjectRepositoryOptions(normalized, remote)
     .slice(1)[normalized.managedRepositoryIndex ?? 0]
   if (!selection || !option) return normalized
   const selected = new Set(selection.supportingWorkspaceIds)
   if (selected.has(option.workspaceId)) selected.delete(option.workspaceId)
   else selected.add(option.workspaceId)
-  const supportingWorkspaceIds = waitingRoomProjectRepositoryOptions(normalized, remote)
+  const supportingWorkspaceIds = roomListProjectRepositoryOptions(normalized, remote)
     .slice(1)
     .map((candidate) => candidate.workspaceId)
     .filter((workspaceId) => selected.has(workspaceId))
@@ -51,20 +51,20 @@ export function toggleManagedRepositorySelection(
   }
 }
 
-export function waitingRoomProjectDevelopmentSetup(
-  state: Pick<WaitingRoomState,
+export function roomListProjectDevelopmentSetup(
+  state: Pick<RoomListState,
     | "projectSelectionId"
     | "managedDevelopmentMode"
     | "managedRepositorySelection"
   >,
-  remote: WaitingRoomRemoteState,
+  remote: RoomListRemoteState,
 ): ContextDevelopmentSetup | null {
   if (state.managedDevelopmentMode === "empty") return { kind: "empty" }
   if (state.managedDevelopmentMode !== "current_project") return null
   if (!remote.workspaceId) return null
   const project = selectedManagedProject(state, remote)
   if (!project) return null
-  const options = waitingRoomProjectRepositoryOptions(state, remote)
+  const options = roomListProjectRepositoryOptions(state, remote)
   const primaryWorkspaceId = options[0]?.workspaceId ?? ""
   const selection = state.managedRepositorySelection
   const selectedSupporting = selection
@@ -82,9 +82,9 @@ export function waitingRoomProjectDevelopmentSetup(
   return { kind: "source_projects", projects: [{ projectId: project.id, repositories }] }
 }
 
-export function waitingRoomProjectRepositoryOptions(
-  state: Pick<WaitingRoomState, "projectSelectionId">,
-  remote: WaitingRoomRemoteState,
+export function roomListProjectRepositoryOptions(
+  state: Pick<RoomListState, "projectSelectionId">,
+  remote: RoomListRemoteState,
 ): Array<{ workspaceId: string; primary: boolean }> {
   const project = selectedManagedProject(state, remote)
   if (!project) return []
@@ -96,8 +96,8 @@ export function waitingRoomProjectRepositoryOptions(
 }
 
 function selectedManagedProject(
-  state: Pick<WaitingRoomState, "projectSelectionId">,
-  remote: WaitingRoomRemoteState,
+  state: Pick<RoomListState, "projectSelectionId">,
+  remote: RoomListRemoteState,
 ): RoomListProjectSummary | null {
   const selection = projectSelectionFromId(state.projectSelectionId ?? "default")
   if (selection.kind === "existing") {

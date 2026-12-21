@@ -3,7 +3,7 @@ import type {
   AttachedCliTransitionState,
   DetachedCliTransitionState,
 } from "./session-state.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 
 const cliOptions: CliOptions = {
   clientId: "cli-1",
@@ -15,7 +15,7 @@ const cliOptions: CliOptions = {
   worktree: "/tmp/workspace",
 }
 
-const startState: WaitingRoomState = {
+const startState: RoomListState = {
   focus: "new",
   sessionIndex: 0,
   machineIndex: 0,

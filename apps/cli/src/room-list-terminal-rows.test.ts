@@ -2,14 +2,14 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import {
-  formatWaitingRoomTerminalTitle,
-  formatWaitingRoomTerminalType,
-  waitingRoomTerminalRows,
-  waitingRoomTerminals,
-} from "./waiting-room-terminal-rows.js"
+  formatRoomListTerminalTitle,
+  formatRoomListTerminalType,
+  roomListTerminalRows,
+  roomListTerminals,
+} from "./room-list-terminal-rows.js"
 
-test("waiting room terminal rows render terminal metadata and focus", () => {
-  const rows = waitingRoomTerminalRows(
+test("room list terminal rows render terminal metadata and focus", () => {
+  const rows = roomListTerminalRows(
     { focus: "terminal", terminalIndex: 1 },
     {
       terminals: [
@@ -42,13 +42,13 @@ test("waiting room terminal rows render terminal metadata and focus", () => {
   assert.equal(rows[4]?.id, "add-terminal")
 })
 
-test("waiting room terminal helpers normalize empty state and labels", () => {
-  assert.deepEqual(waitingRoomTerminals({}), [])
-  assert.equal(formatWaitingRoomTerminalTitle({
+test("room list terminal helpers normalize empty state and labels", () => {
+  assert.deepEqual(roomListTerminals({}), [])
+  assert.equal(formatRoomListTerminalTitle({
     terminal_id: "terminal-ios",
     terminal_type: "ios",
     paired_at_ms: 1,
     revoked: false,
   }), "terminal-ios")
-  assert.equal(formatWaitingRoomTerminalType("android"), "Android terminal")
+  assert.equal(formatRoomListTerminalType("android"), "Android terminal")
 })

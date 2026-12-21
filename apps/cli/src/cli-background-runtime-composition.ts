@@ -48,7 +48,7 @@ import type {
   WorkflowRun,
 } from "./cli-types.js"
 import { normalizeRuntimeSessionWithAgentActivity } from "./cli-types.js"
-import { createWaitingRoomIntroAnimationController } from "./waiting-room-intro-animation-controller.js"
+import { createRoomListIntroAnimationController } from "./room-list-intro-animation-controller.js"
 import { createRoomListRefreshIntervalController } from "./room-list-refresh-interval-controller.js"
 import { createWorkingAnimationController } from "./working-animation-controller.js"
 import { workflowsWithDesignOp } from "./workflow-design-op-state.js"
@@ -192,7 +192,7 @@ export function createCliBackgroundRuntimeComposition(deps: CliBackgroundRuntime
     isAttached: deps.isAttached,
     sessionId: () => deps.sessionState().id,
     resizeSession: deps.resizeSession,
-    rebuildWaitingRoom: () => deps.rebuildTranscript(),
+    rebuildRoomList: () => deps.rebuildTranscript(),
   })
   const onResize = terminalResizeController.handleResize
 
@@ -283,12 +283,12 @@ export function createCliBackgroundRuntimeComposition(deps: CliBackgroundRuntime
       void deps.recoverAttachedSessionAfterKernelRestart()
     },
     isAttached: deps.isAttached,
-    restartWaitingRoomEventStream: () => {
+    restartRoomListEventStream: () => {
       void deps.client.restartKernelEventStream().catch((error: unknown) => {
         deps.appLogger?.warn("waiting-room event rebind failed", {error: deps.formatError(error)})
       })
     },
-    onWaitingRoomTransportClosed: deps.applyWaitingRoomTransportClosed,
+    onRoomListTransportClosed: deps.applyWaitingRoomTransportClosed,
     recordDaemonActivity,
     recordTurnActivity: deps.recordTurnActivity,
     resolveTerminalRecordAgentId: deps.resolveTerminalRecordAgentId,
@@ -778,13 +778,13 @@ export function createCliBackgroundRuntimeComposition(deps: CliBackgroundRuntime
     workingAnimationController.stop()
   })
 
-  const waitingRoomIntroAnimationController = createWaitingRoomIntroAnimationController({
+  const waitingRoomIntroAnimationController = createRoomListIntroAnimationController({
     intervalMs: 90,
     scheduleInterval: deps.scheduleInterval,
     clearInterval: deps.clearInterval,
     isAttached: deps.isAttached,
-    getWaitingRoomState: deps.startState,
-    setWaitingRoomState: deps.setWaitingRoomState,
+    getRoomListState: deps.startState,
+    setRoomListState: deps.setWaitingRoomState,
     rebuildTranscript: deps.rebuildTranscript,
   })
   waitingRoomIntroAnimationController.start()

@@ -1,34 +1,34 @@
 import { nextRoomListIntroStep } from "./background-effects.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 
-export type WaitingRoomIntroAnimationControllerDeps<TimerHandle> = {
+export type RoomListIntroAnimationControllerDeps<TimerHandle> = {
   intervalMs: number
   scheduleInterval: (callback: () => void, intervalMs: number) => TimerHandle
   clearInterval: (handle: TimerHandle) => void
   isAttached: () => boolean
-  getWaitingRoomState: () => WaitingRoomState
-  setWaitingRoomState: (state: WaitingRoomState) => void
+  getRoomListState: () => RoomListState
+  setRoomListState: (state: RoomListState) => void
   rebuildTranscript: () => void
 }
 
-export type WaitingRoomIntroAnimationController = {
+export type RoomListIntroAnimationController = {
   start(): void
   stop(): void
   tick(): void
 }
 
-export function createWaitingRoomIntroAnimationController<TimerHandle>(
-  deps: WaitingRoomIntroAnimationControllerDeps<TimerHandle>,
-): WaitingRoomIntroAnimationController {
+export function createRoomListIntroAnimationController<TimerHandle>(
+  deps: RoomListIntroAnimationControllerDeps<TimerHandle>,
+): RoomListIntroAnimationController {
   let timer: TimerHandle | null = null
 
   const tick = () => {
-    const state = deps.getWaitingRoomState()
+    const state = deps.getRoomListState()
     const nextIntroStep = nextRoomListIntroStep(deps.isAttached(), state.introStep)
     if (nextIntroStep === null) {
       return
     }
-    deps.setWaitingRoomState({
+    deps.setRoomListState({
       ...state,
       introStep: nextIntroStep,
     })

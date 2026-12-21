@@ -18,7 +18,7 @@ import {
 } from "@chariox/kernel-client/session-lifecycle-state"
 import { settleAttachProviderRun } from "./attach-provider-run.js"
 import type { MultiAgentResponseLayout } from "./preferences.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 import type { SessionListEntry } from "./sessions.js"
 
 type ProviderCatalog = Record<string, unknown>
@@ -34,12 +34,12 @@ type ProviderSelectionState = {
 type SessionLifecycleDeps = {
   cliOptions: CliOptions
   connectedStatus: string
-  startState: () => WaitingRoomState
+  startState: () => RoomListState
   attachmentState: () => RuntimeAttachment | null
   sessionState: () => RuntimeSession
   deriveDetachedCliTransitionState: (options: {
     cliOptions: CliOptions
-    startState: WaitingRoomState
+    startState: RoomListState
     message: string
   }) => DetachedCliTransitionState
   deriveAttachedCliTransitionState: (options: {
@@ -57,7 +57,7 @@ type SessionLifecycleDeps = {
   resetWorkspaceScreen: () => void
   resetStopRequestInFlight: () => void
   bumpHistoryLoadGeneration: () => void
-  reconcileWaitingRoom: (state: WaitingRoomState) => void
+  reconcileWaitingRoom: (state: RoomListState) => void
   refreshWaitingRoomData: () => Promise<void>
   requestRender: () => void
   clearPromptInput: () => void

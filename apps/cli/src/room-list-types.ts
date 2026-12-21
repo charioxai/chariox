@@ -5,7 +5,7 @@ import type { ProviderAccountProfile, ProviderAccountSummary } from "@chariox/ke
 import type { ThemeName } from "./theme-registry.js"
 import type { RoomListProjectSummary } from "./room-list-projects.js"
 
-export type WaitingRoomFocus =
+export type RoomListFocus =
   | "new"
   | "launch-machine"
   | "launch-kernel"
@@ -37,21 +37,21 @@ export type WaitingRoomFocus =
   | "terminal"
   | "add-terminal"
 
-export type WaitingRoomKeyState = {
+export type RoomListKeyState = {
   up: boolean
   down: boolean
   left: boolean
   right: boolean
 }
 
-export type WaitingRoomManagedRepositorySelection = {
+export type RoomListManagedRepositorySelection = {
   projectId: string
   primaryWorkspaceId: string
   supportingWorkspaceIds: string[]
 }
 
-export type WaitingRoomState = {
-  focus: WaitingRoomFocus
+export type RoomListState = {
+  focus: RoomListFocus
   sessionIndex: number
   projectIndex?: number
   externalSessionIndex?: number
@@ -64,7 +64,7 @@ export type WaitingRoomState = {
   selectedMachineRef?: string
   selectedKernelRef?: string
   managedDevelopmentMode?: "empty" | "current_project"
-  managedRepositorySelection?: WaitingRoomManagedRepositorySelection
+  managedRepositorySelection?: RoomListManagedRepositorySelection
   managedRepositoryIndex?: number
   projectNameDraft?: string
   projectSelectionId?: string
@@ -79,10 +79,10 @@ export type WaitingRoomState = {
   permissionLevel?: "required" | "yolo"
   themeId: ThemeName
   introStep: number
-  keyState: WaitingRoomKeyState
+  keyState: RoomListKeyState
 }
 
-export type WaitingRoomRemoteMachine = {
+export type RoomListRemoteMachine = {
   displayFreshness?: "cached/refreshing" | "reconnecting"
   machine_id: string
   machine_alias?: string | null
@@ -95,7 +95,7 @@ export type WaitingRoomRemoteMachine = {
   pending?: boolean
 }
 
-export type WaitingRoomRemoteKernel = {
+export type RoomListRemoteKernel = {
   displayFreshness?: "cached/refreshing" | "reconnecting"
   kernel_id: string
   machine_id: string
@@ -109,7 +109,7 @@ export type WaitingRoomRemoteKernel = {
   local_session_count?: number
 }
 
-export type WaitingRoomRemoteState = {
+export type RoomListRemoteState = {
   machineAllocationOffered?: boolean
   machineAllocationCapability?: MachineAllocationCapability | null
   workspaceId?: string
@@ -126,9 +126,9 @@ export type WaitingRoomRemoteState = {
     machine_id?: string | null
     machine_alias?: string | null
   } | null
-  machines?: WaitingRoomRemoteMachine[]
-  kernels?: WaitingRoomRemoteKernel[]
-  terminals?: WaitingRoomTerminal[]
+  machines?: RoomListRemoteMachine[]
+  kernels?: RoomListRemoteKernel[]
+  terminals?: RoomListTerminal[]
   slices?: SliceRecord[]
   externalProviderSessions?: ExternalProviderSessionRecord[]
   externalProviderSessionsHasMore?: boolean
@@ -138,17 +138,17 @@ export type WaitingRoomRemoteState = {
   gitCredentials?: import("@chariox/kernel-client").RoomListGitCredentialSummary[]
 }
 
-export type WaitingRoomTerminalType = "cli" | "web" | "ios" | "android"
+export type RoomListTerminalType = "cli" | "web" | "ios" | "android"
 
-export type WaitingRoomTerminal = {
+export type RoomListTerminal = {
   terminal_id: string
-  terminal_type: WaitingRoomTerminalType
+  terminal_type: RoomListTerminalType
   alias?: string | null
   paired_at_ms: number
   revoked: boolean
 }
 
-export type WaitingRoomTargetState = {
+export type RoomListTargetState = {
   workspacePath: string
   worktreePath: string
   workspaceId?: string
@@ -156,7 +156,7 @@ export type WaitingRoomTargetState = {
   machineAllocationCapability?: MachineAllocationCapability | null
 }
 
-export type WaitingRoomRow = {
+export type RoomListRow = {
   id: string
   title: string
   value: string

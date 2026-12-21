@@ -1,11 +1,11 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { formatWaitingRoomMenuRow } from "./waiting-room-menu-row.js"
-import type { WaitingRoomRow } from "./waiting-room-types.js"
+import { formatRoomListMenuRow } from "./room-list-menu-row.js"
+import type { RoomListRow } from "./room-list-types.js"
 
-test("formatWaitingRoomMenuRow bounds long waiting room rows at 80 columns", () => {
-  const row = waitingRoomRow({
+test("formatRoomListMenuRow bounds long room list rows at 80 columns", () => {
+  const row = roomListRow({
     title: "* session-working (frontend)",
     columns: [
       "Working",
@@ -18,15 +18,15 @@ test("formatWaitingRoomMenuRow bounds long waiting room rows at 80 columns", () 
     ],
   })
 
-  const rendered = formatWaitingRoomMenuRow(row, 80)
+  const rendered = formatRoomListMenuRow(row, 80)
 
   assert.equal(rendered.length, 80)
   assert.equal(rendered.endsWith("..."), true)
   assert.match(rendered, /^>   \* session-working/)
 })
 
-test("formatWaitingRoomMenuRow preserves wider waiting room rows", () => {
-  const row = waitingRoomRow({
+test("formatRoomListMenuRow preserves wider room list rows", () => {
+  const row = roomListRow({
     title: "session-done",
     columns: [
       "Done",
@@ -39,14 +39,14 @@ test("formatWaitingRoomMenuRow preserves wider waiting room rows", () => {
     ],
   })
 
-  const rendered = formatWaitingRoomMenuRow(row, 220)
+  const rendered = formatRoomListMenuRow(row, 220)
 
   assert.equal(rendered.includes("open session"), true)
   assert.equal(rendered.endsWith("..."), false)
   assert.equal(rendered.length < 220, true)
 })
 
-function waitingRoomRow(overrides: Partial<WaitingRoomRow> = {}): WaitingRoomRow {
+function roomListRow(overrides: Partial<RoomListRow> = {}): RoomListRow {
   return {
     id: "session:session-1",
     title: "session-1",
@@ -63,12 +63,12 @@ function waitingRoomRow(overrides: Partial<WaitingRoomRow> = {}): WaitingRoomRow
 test("MP-08/MP-10 long terminal identifiers cannot push cold loading or ready values off screen", () => {
   for (const width of [80, 140]) {
     for (const value of ["loading...", "wrflash ready"]) {
-      const rendered = formatWaitingRoomMenuRow(waitingRoomRow({
+      const rendered = formatRoomListMenuRow(roomListRow({
         title: "Kernel", titleWidth: 180, value,
       }), width)
       assert.match(rendered, new RegExp(value.replaceAll(".", "\\.")))
     }
-    const terminal = formatWaitingRoomMenuRow(waitingRoomRow({
+    const terminal = formatRoomListMenuRow(roomListRow({
       title: "kernel-client:" + "a".repeat(128), titleWidth: 180, value: "CLI",
     }), width)
     assert.match(terminal, /\.\.\. +CLI/)

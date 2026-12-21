@@ -1,4 +1,4 @@
-import { createWaitingRoomBootstrapDefaultsController } from "./waiting-room-bootstrap-defaults.js"
+import { createRoomListBootstrapDefaultsController } from "./room-list-bootstrap-defaults.js"
 import type { TranscriptEntry } from "./cli-types.js"
 import { onMount } from "solid-js"
 
@@ -24,7 +24,7 @@ import {
 } from "./workspace-renderables.js"
 
 import { relayCloudProfile } from "./preferences.js"
-import { waitingRoomAllocationRemoteState } from "./waiting-room-machine-allocation.js"
+import { roomListAllocationRemoteState } from "./room-list-machine-allocation.js"
 
 type AnyFn = (...args: any[]) => any
 
@@ -146,7 +146,7 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
     return {
       ...(targets.workspaceId ? { workspaceId: targets.workspaceId } : {}),
       ...(targets.worktreeId ? { worktreeId: targets.worktreeId } : {}),
-      ...waitingRoomAllocationRemoteState(machineAllocationCapability),
+      ...roomListAllocationRemoteState(machineAllocationCapability),
     }
   }
   const primaryTranscriptRenderController = createPrimaryTranscriptRenderController({
@@ -361,7 +361,7 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
   })
   const primeAttachedSessionBinding = attachedSessionPrimeController.prime
 
-  const bootstrapDefaultsController = createWaitingRoomBootstrapDefaultsController({
+  const bootstrapDefaultsController = createRoomListBootstrapDefaultsController({
     state: deps.startState,
     ownershipRevision: deps.waitingRoomLaunchOwnershipRevision ?? (() => 0),
     isAttached: deps.isAttached,
@@ -372,7 +372,7 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
   })
   const deferredBootstrapController = createDeferredBootstrapController({
     getDeferred: () => deps.bootstrap.deferred,
-    applyWaitingRoomDefaults: bootstrapDefaultsController.apply,
+    applyRoomListDefaults: bootstrapDefaultsController.apply,
     reconcileLaunchState: () => {
       if (!deps.isAttached()) deps.reconcileLaunchState?.()
     },

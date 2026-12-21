@@ -9,21 +9,21 @@ import type { RelayStatusView, TerminalView } from "./relay-api.js"
 import type { SessionListEntry } from "./sessions.js"
 import type { ExternalProviderSessionRecord, ProviderAccountProfile, SliceRecord, RoomListSessionSummary } from "./cli-types.js"
 import type { LocalKernelPresence } from "./local-kernel-presence.js"
-import { waitingRoomRemoteKernelCanDelete } from "./waiting-room-remote-rows.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import { roomListRemoteKernelCanDelete } from "./room-list-remote-rows.js"
+import type { RoomListState } from "./room-list-types.js"
 import type {
   RemoteKernelView,
   RemoteMachineView,
   KernelInventory,
 } from "./kernel-inventory-api.js"
 import type { RoomListProjectSummary } from "./room-list-projects.js"
-import { waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
+import { roomListProjectsForNavigation } from "./room-list-project-rows.js"
 import { LocalIpcError, type LocalIpcClient } from "./ipc.js"
 
-type WaitingRoomInventoryStatus = "loading" | "ready" | "error"
+type RoomListInventoryStatus = "loading" | "ready" | "error"
 const maximumTrackedKernelInventories = 64
 
-type WaitingRoomRowsChangedPatch = {
+type RoomListRowsChangedPatch = {
   inventoryVersion: string
   structuralVersion: string
   activityRevision: string
@@ -35,12 +35,12 @@ type WaitingRoomRowsChangedPatch = {
   removedProjectIds?: string[]
 }
 
-type WaitingRoomInventoryRefreshControllerOptions = {
+type RoomListInventoryRefreshControllerOptions = {
   nowMs?: () => number
   isKernelConnected: () => boolean
-  getInventoryStatus: () => WaitingRoomInventoryStatus
-  setInventoryStatus: (status: WaitingRoomInventoryStatus) => void
-  getWaitingRoomState: () => WaitingRoomState
+  getInventoryStatus: () => RoomListInventoryStatus
+  setInventoryStatus: (status: RoomListInventoryStatus) => void
+  getRoomListState: () => RoomListState
   getInventory: () => Promise<KernelInventory>
   getSessionPage?: (cursor: string | null, inventoryVersion: string) => Promise<{ sessions: RoomListSessionSummary[]; next_cursor: string | null }>
   isKernelHidden: (kernelId: string) => boolean
@@ -62,7 +62,7 @@ type WaitingRoomInventoryRefreshControllerOptions = {
   setLaunchTarget?: (target: KernelInventory["launchTarget"]) => void
   setExternalProviderSessions?: (sessions: ExternalProviderSessionRecord[]) => void
   setExternalProviderSessionsPage?: (page: { hasMore: boolean; nextCursor: string | null }) => void
-  reconcileWaitingRoom: (state: WaitingRoomState) => void
+  reconcileRoomList: (state: RoomListState) => void
   warn?: (message: string, fields: Record<string, unknown>) => void
   formatError?: (error: unknown) => string
   cachedInventories?: readonly KernelInventory[]
@@ -74,10 +74,10 @@ type WaitingRoomInventoryRefreshControllerOptions = {
   getLocalKernelPresences?: () => readonly LocalKernelPresence[]
 }
 
-export type WaitingRoomInventoryRefreshController = {
+export type RoomListInventoryRefreshController = {
   applyWorkspacePreview(inventory: KernelInventory, client: LocalIpcClient): Promise<void>
   applyTransportClosed(): void
-  applyRowsChanged(patch: WaitingRoomRowsChangedPatch): void
+  applyRowsChanged(patch: RoomListRowsChangedPatch): void
   applyRelayStatusChanged(status: RelayStatusView): void
   applyRemoteMachinesChanged(machines: RemoteMachineView[]): void
   loadSessionHistory(): Promise<void>
@@ -86,9 +86,9 @@ export type WaitingRoomInventoryRefreshController = {
   invalidate(): void
 }
 
-export function createWaitingRoomInventoryRefreshController(
-  options: WaitingRoomInventoryRefreshControllerOptions,
-): WaitingRoomInventoryRefreshController {
+export function createRoomListInventoryRefreshController(
+  options: RoomListInventoryRefreshControllerOptions,
+): RoomListInventoryRefreshController {
   const formatError = options.formatError ?? ((error: unknown) => error instanceof Error ? error.message : String(error))
   let inventoryVersion: string | null = null
   let activeKernelId: string | null = null
@@ -108,14 +108,14 @@ export function createWaitingRoomInventoryRefreshController(
   const retainedMachines = createRoomListRetainedRows<RemoteMachineView>(row => row.machine_id, options.nowMs ?? Date.now)
   const retainedKernels = createRoomListRetainedRows<RemoteKernelView>(row => row.kernel_id, options.nowMs ?? Date.now)
   const setProjects = (projects: RoomListProjectSummary[]) => {
-    const state = options.getWaitingRoomState()
+    const state = options.getRoomListState()
     const focused = state.focus === "project-entry"
-      ? waitingRoomProjectsForNavigation(options.getProjects?.(), Boolean(state.showArchivedProjects))[state.projectIndex ?? 0]?.id
+      ? roomListProjectsForNavigation(options.getProjects?.(), Boolean(state.showArchivedProjects))[state.projectIndex ?? 0]?.id
       : undefined
     options.setProjects?.(projects)
     if (!focused) return
-    const index = waitingRoomProjectsForNavigation(projects, Boolean(state.showArchivedProjects)).findIndex(project => project.id === focused)
-    if (index >= 0 && index !== (state.projectIndex ?? 0)) options.reconcileWaitingRoom({ ...state, projectIndex: index })
+    const index = roomListProjectsForNavigation(projects, Boolean(state.showArchivedProjects)).findIndex(project => project.id === focused)
+    if (index >= 0 && index !== (state.projectIndex ?? 0)) options.reconcileRoomList({ ...state, projectIndex: index })
   }
 
   const restoreCachedInventory = () => {
@@ -185,10 +185,10 @@ export function createWaitingRoomInventoryRefreshController(
           options.setInventoryStatus("loading")
           continue
         }
-        options.warn?.("waiting room inventory refresh failed", { error: formatError(error) })
+        options.warn?.("room list inventory refresh failed", { error: formatError(error) })
         options.setInventoryStatus("error")
         retainDisconnectedRows()
-        options.reconcileWaitingRoom(options.getWaitingRoomState())
+        options.reconcileRoomList(options.getRoomListState())
         return
       }
       if (requestedTransportGeneration !== transportGeneration) return
@@ -226,7 +226,7 @@ export function createWaitingRoomInventoryRefreshController(
       inventoryInvalidated = false
       if (snapshot.inventoryVersion === inventoryVersion) {
         applySupplementalInventory(snapshot)
-        options.reconcileWaitingRoom(options.getWaitingRoomState())
+        options.reconcileRoomList(options.getRoomListState())
         return
       }
 
@@ -235,11 +235,11 @@ export function createWaitingRoomInventoryRefreshController(
       options.persistInventory?.(snapshot)
       options.setAvailableSessions(visibleSessions(inventoriesByKernel, directTargetKernelId))
       applySupplementalInventory(snapshot)
-      options.reconcileWaitingRoom(options.getWaitingRoomState())
+      options.reconcileRoomList(options.getRoomListState())
       return
     }
     options.setInventoryStatus("error")
-    options.warn?.("waiting room inventory scope changed repeatedly during refresh", {
+    options.warn?.("room list inventory scope changed repeatedly during refresh", {
       cache_scope_changed: true,
     })
   }
@@ -257,7 +257,7 @@ export function createWaitingRoomInventoryRefreshController(
     options.setRemoteKernels(retainedKernels.reconcile(localPresence.kernels).map(row => row.displayFreshness ? { ...row, accepting_remote_leases: false } : row).filter((kernel) => (
       !options.isKernelHidden(kernel.kernel_id)
       || Boolean(kernel.displayFreshness)
-      || !waitingRoomRemoteKernelCanDelete(kernel)
+      || !roomListRemoteKernelCanDelete(kernel)
     )))
     options.setTerminals(snapshot.terminals)
     options.setSlices(snapshot.slices)
@@ -347,7 +347,7 @@ export function createWaitingRoomInventoryRefreshController(
           if (baseline.sessionsTotal !== undefined && sessions.size !== baseline.sessionsTotal) throw new Error("The kernel returned an incomplete session list. Reopen the session list.")
           rememberInventory({ ...baseline, sessions: [...sessions.values()] })
           options.setAvailableSessions(visibleSessions(inventoriesByKernel, directTargetKernelId))
-          options.reconcileWaitingRoom(options.getWaitingRoomState())
+          options.reconcileRoomList(options.getRoomListState())
           return
         } catch (error) {
           if (!(error instanceof LocalIpcError) || error.code !== "room_list_changed" || attempt === 2) throw error
@@ -362,7 +362,7 @@ export function createWaitingRoomInventoryRefreshController(
       inventoryInvalidated = true
       options.setInventoryStatus("loading")
       retainDisconnectedRows()
-      options.reconcileWaitingRoom(options.getWaitingRoomState())
+      options.reconcileRoomList(options.getRoomListState())
     },
     async applyWorkspacePreview(inventory, client) {
       rememberInventory(inventory)
@@ -371,7 +371,7 @@ export function createWaitingRoomInventoryRefreshController(
       options.setLaunchTarget?.(inventory.launchTarget)
       setProjects(inventory.projects ?? [])
       await options.applyWorkspaceInventory?.(inventory, client)
-      options.reconcileWaitingRoom(options.getWaitingRoomState())
+      options.reconcileRoomList(options.getRoomListState())
     },
     applyRowsChanged(patch) {
       if (!options.isKernelConnected()) {
@@ -383,7 +383,7 @@ export function createWaitingRoomInventoryRefreshController(
       // sessions would also mistake them for cached display before cold load.
       if (!activeInventory) return
       if (!rowsBaselinePending && patch.inventoryVersion === inventoryVersion) {
-        options.reconcileWaitingRoom(options.getWaitingRoomState())
+        options.reconcileRoomList(options.getRoomListState())
         return
       }
       const currentInventoryVersion = rowsBaselinePending ? null : inventoryVersion
@@ -403,7 +403,7 @@ export function createWaitingRoomInventoryRefreshController(
         ? activeInventory.sessions.filter(row => recentIds.has(row.id))
         : activeInventory.sessions
       const removedSessionIds = historyInvalid ? patch.removedSessionIds : []
-      const sessions = mergeWaitingRoomSessionRows(
+      const sessions = mergeRoomListSessionRows(
         currentInventoryVersion === null ? [] : previousSessions,
         patch.sessions.map((session) => ({
           ...session,
@@ -424,7 +424,7 @@ export function createWaitingRoomInventoryRefreshController(
         ...(patch.sessionsNextCursor !== undefined ? { sessionsNextCursor: patch.sessionsNextCursor } : {}),
         sessions,
         projects: patch.projects
-          ? mergeWaitingRoomProjectRows(
+          ? mergeRoomListProjectRows(
               currentInventoryVersion === null ? [] : activeInventory.projects ?? [],
               patch.projects,
               patch.removedProjectIds ?? [],
@@ -437,7 +437,7 @@ export function createWaitingRoomInventoryRefreshController(
       if (options.shouldApplyWorkspaceInventory?.(nextInventory) !== false) {
         setProjects(nextInventory.projects)
       }
-      options.reconcileWaitingRoom(options.getWaitingRoomState())
+      options.reconcileRoomList(options.getRoomListState())
     },
     applyRelayStatusChanged(status) {
       if (!options.isKernelConnected()) {
@@ -445,7 +445,7 @@ export function createWaitingRoomInventoryRefreshController(
       }
       refreshProjectionScope()
       options.setRelayStatus(status)
-      options.reconcileWaitingRoom(options.getWaitingRoomState())
+      options.reconcileRoomList(options.getRoomListState())
     },
     applyRemoteMachinesChanged(machines) {
       if (!options.isKernelConnected()) {
@@ -461,7 +461,7 @@ export function createWaitingRoomInventoryRefreshController(
         inventoriesByKernel,
       )
       options.setRemoteMachines(retainedMachines.reconcile(localPresence.machines).map(row => row.displayFreshness ? { ...row, online: false } : row))
-      options.reconcileWaitingRoom(options.getWaitingRoomState())
+      options.reconcileRoomList(options.getRoomListState())
     },
     refreshNow,
     refresh() {
@@ -481,7 +481,7 @@ export function createWaitingRoomInventoryRefreshController(
   }
 }
 
-function mergeWaitingRoomProjectRows(
+function mergeRoomListProjectRows(
   current: readonly RoomListProjectSummary[],
   changed: readonly RoomListProjectSummary[],
   removedIds: readonly string[],
@@ -520,7 +520,7 @@ function visibleSessions(
 
 function currentDirectTargetKernelId(
   options: Pick<
-    WaitingRoomInventoryRefreshControllerOptions,
+    RoomListInventoryRefreshControllerOptions,
     "directTargetKernelId" | "getDirectTargetKernelId"
   >,
 ): string | null {
@@ -575,7 +575,7 @@ function mergeLocalKernelPresence(
   return { machines: [...machinesById.values()], kernels: [...kernelsById.values()] }
 }
 
-function mergeWaitingRoomSessionRows<T extends SessionListEntry>(
+function mergeRoomListSessionRows<T extends SessionListEntry>(
   current: T[],
   changed: T[],
   removedIds: string[],

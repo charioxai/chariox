@@ -18,7 +18,7 @@ import {
 } from "./provider-catalog.js"
 import { providerRunUsesNativeTui } from "./provider-api.js"
 import type { ThemeRegistry } from "./theme-registry.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 import {
   deriveWaitingRoomModelSelectionDecision,
   deriveWaitingRoomVariantSelectionDecision,
@@ -47,7 +47,7 @@ type ProviderSelectionDefaults = {
 
 type ProviderSelectionControllerDeps = {
   currentProviderSelection: () => CurrentProviderSelection
-  startState: () => WaitingRoomState
+  startState: () => RoomListState
   availableSessions: () => SessionListEntry[]
   providerCatalog: () => ProviderCatalog
   providerAccounts?: () => readonly ProviderAccountProfile[]
@@ -57,7 +57,7 @@ type ProviderSelectionControllerDeps = {
   preferences: () => CharioxPreferences
   defaults: () => ProviderSelectionDefaults
   setDefaults: (selection: ProviderSelectionDefaults) => void
-  reconcileWaitingRoom: (next: WaitingRoomState) => void
+  reconcileWaitingRoom: (next: RoomListState) => void
   isAttached: () => boolean
   focusedAgentId: () => string | null | undefined
   providerRunState: () => RuntimeProviderRun | null

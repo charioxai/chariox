@@ -5,10 +5,10 @@ import {
   formatSliceRelayLabel,
   sliceProviderAuthCoverage,
 } from "@chariox/kernel-client/slice-format"
-import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListRemoteState, RoomListState } from "./room-list-types.js"
 import type { ContextDevelopmentSetup } from "@chariox/kernel-client/context-transfer-types"
 import { selectedWaitingRoomWorktreePath } from "./waiting-room-worktrees.js"
-import { waitingRoomProjectDevelopmentSetup } from "./waiting-room-context-selection.js"
+import { roomListProjectDevelopmentSetup } from "./room-list-context-selection.js"
 
 export type WaitingRoomSliceScope = {
   workspacePath?: string | null | undefined
@@ -17,19 +17,19 @@ export type WaitingRoomSliceScope = {
   selectedMachineRef?: string | null | undefined
   selectedKernelRef?: string | null | undefined
   projectSelectionId?: string | null | undefined
-  developmentMode?: WaitingRoomState["managedDevelopmentMode"]
-  repositorySelection?: WaitingRoomState["managedRepositorySelection"]
+  developmentMode?: RoomListState["managedDevelopmentMode"]
+  repositorySelection?: RoomListState["managedRepositorySelection"]
 }
 
 export function waitingRoomSlices(
-  remote: WaitingRoomRemoteState = {},
+  remote: RoomListRemoteState = {},
   scope: WaitingRoomSliceScope = {},
 ) {
   const worktreePath = selectedWaitingRoomWorktreePath(scope.worktreeSelectionId, scope.worktreePath)
   const workspaceId = scope.workspacePath || remote.workspaceId
   const worktreeId = worktreePath || remote.worktreeId
   const expectedDevelopment = scope.developmentMode
-    ? waitingRoomProjectDevelopmentSetup({
+    ? roomListProjectDevelopmentSetup({
         managedDevelopmentMode: scope.developmentMode,
         ...(scope.projectSelectionId ? { projectSelectionId: scope.projectSelectionId } : {}),
         ...(scope.repositorySelection ? { managedRepositorySelection: scope.repositorySelection } : {}),
@@ -76,9 +76,9 @@ export function normalizeWaitingRoomSliceSelectionId(selectionId: string | null 
 
 export function normalizeWaitingRoomSliceSelection(
   selectionId: string | null | undefined,
-  displayMode: WaitingRoomState["sliceDisplayMode"],
+  displayMode: RoomListState["sliceDisplayMode"],
   slices: SliceRecord[],
-): Pick<WaitingRoomState, "sliceSelectionId" | "sliceDisplayMode"> {
+): Pick<RoomListState, "sliceSelectionId" | "sliceDisplayMode"> {
   const normalized = selectionId?.trim() || "none"
   if (normalized === "new:headed" || normalized === "new:headless") {
     return {
@@ -202,10 +202,10 @@ export function cycleWaitingRoomSliceSelectionId(
 }
 
 export function cycleWaitingRoomSliceSelection(
-  state: WaitingRoomState,
+  state: RoomListState,
   slices: SliceRecord[],
   delta: number,
-): WaitingRoomState {
+): RoomListState {
   const currentId = state.sliceSelectionId === "new"
     ? state.sliceDisplayMode === "headed" ? "new:headed" : "new:headless"
     : state.sliceSelectionId ?? "none"

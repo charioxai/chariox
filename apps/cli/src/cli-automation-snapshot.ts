@@ -26,15 +26,15 @@ import type {
   RemoteMachineView,
 } from "./kernel-inventory-api.js"
 import { waitingRoomRows } from "./waiting-room-rows.js"
-import type { WaitingRoomState, WaitingRoomTargetState } from "./waiting-room-types.js"
+import type { RoomListState, RoomListTargetState } from "./room-list-types.js"
 import {
   renderWorkspaceShellTranscript,
   type WorkspaceShellEntry,
 } from "./workspace-shell.js"
 import type { WorkspaceScreenMode } from "./workspace-screen.js"
 import type { RoomListProjectSummary } from "./room-list-projects.js"
-import { waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
-import { waitingRoomAllocationRemoteState } from "./waiting-room-machine-allocation.js"
+import { roomListProjectsForNavigation } from "./room-list-project-rows.js"
+import { roomListAllocationRemoteState } from "./room-list-machine-allocation.js"
 
 export type CliAutomationSnapshotDeps = {
   attachmentId?: () => string | null
@@ -48,7 +48,7 @@ export type CliAutomationSnapshotDeps = {
   streamingAgentId: () => string | null
   agentBusyLatch: (agentId: string) => boolean
   isAttached: () => boolean
-  startState: () => WaitingRoomState
+  startState: () => RoomListState
   availableSessions: () => SessionListEntry[]
   waitingRoomProjects?: () => RoomListProjectSummary[]
   providerCatalogState: () => ProviderCatalog
@@ -62,7 +62,7 @@ export type CliAutomationSnapshotDeps = {
   externalProviderSessionsPageState: () => { hasMore: boolean; nextCursor: string | null }
   slicesState: () => SliceRecord[]
   providerAccountsState: () => ProviderAccountProfile[] | undefined
-  waitingRoomTargets: () => WaitingRoomTargetState
+  waitingRoomTargets: () => RoomListTargetState
   themeRegistryState: () => ThemeRegistry
   selectedWorkflowId: () => string | null
   selectedWorkflowNodeId: () => string | null
@@ -88,7 +88,7 @@ export function buildCliAutomationSnapshot(deps: CliAutomationSnapshotDeps): Cli
   const providerAccounts = deps.providerAccountsState()
   const shellEntries = deps.workspaceShellEntries()
   const agentRuntimeDisplayStates = sessionAgentRuntimeDisplayStateByAgent(session)
-  const waitingRoomProjects = waitingRoomProjectsForNavigation(deps.waitingRoomProjects?.() ?? [])
+  const waitingRoomProjects = roomListProjectsForNavigation(deps.waitingRoomProjects?.() ?? [])
   return {
     attachmentId: deps.attachmentId?.() ?? null,
     screen: deps.workspaceScreenMode(),
@@ -193,7 +193,7 @@ export function buildCliAutomationSnapshot(deps: CliAutomationSnapshotDeps): Cli
           slices: deps.slicesState(),
           ...(providerAccounts === undefined ? {} : { providerAccounts }),
           projects: deps.waitingRoomProjects?.() ?? [],
-          ...waitingRoomAllocationRemoteState(machineAllocationCapability),
+          ...roomListAllocationRemoteState(machineAllocationCapability),
         }, waitingRoomTargets, deps.themeRegistryState()).map((row) => ({
           id: row.id,
           externalSessionId: row.id.startsWith("external-session:") ? row.id.slice("external-session:".length) : null,

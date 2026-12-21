@@ -13,7 +13,7 @@ import { formatTranscriptPreview } from "@chariox/kernel-client/session-history-
 import { reindexTranscriptEntries } from "@chariox/kernel-client/transcript-entry-state"
 
 export type DeferredBootstrapControllerDeps = {
-  applyWaitingRoomDefaults?: (defaults: { provider?: string; model?: string; effort?: string }) => void
+  applyRoomListDefaults?: (defaults: { provider?: string; model?: string; effort?: string }) => void
   reconcileLaunchState?: () => void
   getDeferred: () => BootstrapDeferredState | undefined
   currentAttachmentSessionId: () => string | null
@@ -108,8 +108,8 @@ export function createDeferredBootstrapController(deps: DeferredBootstrapControl
       warn("failed to hydrate provider catalog after bootstrap", error)
     })
 
-    void deferred.waitingRoomDefaults?.then(defaults => deps.applyWaitingRoomDefaults?.(defaults)).catch(error => {
-      warn("failed to hydrate waiting-room defaults", error)
+    void deferred.roomListDefaults?.then(defaults => deps.applyRoomListDefaults?.(defaults)).catch(error => {
+      warn("failed to hydrate room-list defaults", error)
     })
 
     void deferred.providerCommandCatalogs?.then((catalogs) => {

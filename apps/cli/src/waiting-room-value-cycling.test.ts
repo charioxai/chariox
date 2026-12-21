@@ -9,20 +9,20 @@ import {
   createWaitingRoomState,
   normalizeWaitingRoomState,
 } from "./waiting-room-state.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 
 registerKernelProviders()
 
 test("waiting room focused value cycling normalizes provider and model changes", () => {
   const catalog = testProviderCatalog()
-  const normalizeState = (state: WaitingRoomState) => normalizeWaitingRoomState(
+  const normalizeState = (state: RoomListState) => normalizeWaitingRoomState(
     state,
     [],
     catalog,
     DEFAULT_THEME_REGISTRY,
   )
-  let state: WaitingRoomState = {
+  let state: RoomListState = {
     ...createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high"),
     focus: "provider" as const,
   }

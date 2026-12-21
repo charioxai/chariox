@@ -6,23 +6,23 @@ import {
   externalProviderSessionSelectionIndex,
   externalProviderSessionTitle,
 } from "@chariox/kernel-client/external-provider-sessions"
-import type { WaitingRoomRemoteState, WaitingRoomRow, WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListRemoteState, RoomListRow, RoomListState } from "./room-list-types.js"
 
 const TITLE_MIN_WIDTH = "Saved provider conversations".length
 const PROVIDER_MIN_WIDTH = "Provider".length
 const MODE_MIN_WIDTH = "Mode".length
 const MODIFIED_MIN_WIDTH = "0000-00-00 00:00 UTC".length
 
-export function waitingRoomExternalProviderSessionRows(
-  state: Pick<WaitingRoomState, "focus" | "externalSessionIndex">,
-  remote: WaitingRoomRemoteState = {},
+export function roomListExternalProviderSessionRows(
+  state: Pick<RoomListState, "focus" | "externalSessionIndex">,
+  remote: RoomListRemoteState = {},
   options: {
     inventoryLoading: boolean
     loadingText: string
     titleWidth: number
   },
-): WaitingRoomRow[] {
-  const sessions = waitingRoomExternalProviderSessions(remote)
+): RoomListRow[] {
+  const sessions = roomListExternalProviderSessions(remote)
   const selectedIndex = externalProviderSessionSelectionIndex(sessions, {
     selectedExternalProviderSessionIndex: state.externalSessionIndex ?? null,
   })
@@ -49,7 +49,7 @@ export function waitingRoomExternalProviderSessionRows(
     MODIFIED_MIN_WIDTH,
     ...sessions.map((session) => externalProviderSessionModifiedLabel(session).length),
   )
-  const rows: WaitingRoomRow[] = [{
+  const rows: RoomListRow[] = [{
     id: "external-provider-session-header",
     title: "Saved provider conversation",
     value: "",
@@ -96,14 +96,14 @@ export function waitingRoomExternalProviderSessionRows(
   return rows
 }
 
-export function waitingRoomExternalProviderSessionTitleWidth(remote: WaitingRoomRemoteState = {}) {
+export function roomListExternalProviderSessionTitleWidth(remote: RoomListRemoteState = {}) {
   return Math.max(
     TITLE_MIN_WIDTH,
-    ...waitingRoomExternalProviderSessions(remote).map((session) => externalProviderSessionTitle(session).length),
+    ...roomListExternalProviderSessions(remote).map((session) => externalProviderSessionTitle(session).length),
   )
 }
 
-export function waitingRoomExternalProviderSessions(remote: WaitingRoomRemoteState = {}) {
+export function roomListExternalProviderSessions(remote: RoomListRemoteState = {}) {
   return externalProviderSessionPageSessions(remote)
 }
 
