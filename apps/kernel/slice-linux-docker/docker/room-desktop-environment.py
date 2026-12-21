@@ -10,13 +10,24 @@ import time
 def desktop_environment():
     private = os.environ.get('CHARIOX_SLICE_PRIVATE_ROOT')
     runtime = Path(private) / 'runtime' if private else Path(os.environ.get('CHARIOX_SLICE_ROOT', '/opt/chariox-slice')) / 'private'
+    if not runtime.is_absolute():
+        raise ValueError('private desktop binding required')
+    dir_meta = runtime.lstat()
+    if not stat.S_ISDIR(dir_meta.st_mode) or dir_meta.st_uid != os.getuid() or dir_meta.st_mode & 0o022:
+        raise ValueError('private desktop binding required')
     fd = os.open(runtime / 'desktop-session-address', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         metadata = os.fstat(fd)
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077 or metadata.st_size > 512:
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_nlink != 1 or metadata.st_mode & 0o077 or metadata.st_size > 512:
             raise ValueError('private desktop binding required')
-        address = os.read(fd, 513).decode('utf-8')
-        if not re.fullmatch(r'unix:(?:path|abstract)=[^\x00-\x20]{1,480}', address):
+        raw = os.read(fd, 513)
+        if len(raw) > 512:
+            raise ValueError('invalid desktop binding')
+        try:
+            address = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            raise ValueError('invalid desktop binding') from None
+        if not re.fullmatch(r'unix:(?:path|abstract)=[^\x00-\x20\x7f,;]{1,480}', address):
             raise ValueError('invalid desktop binding')
     finally:
         os.close(fd)
