@@ -173,7 +173,7 @@ export const phoneFilesStyles = `
   .terminal-os .files-toolbar .files-toolbar-action:disabled { opacity: 1; color: var(--glass-secondary); }
   .terminal-os .files-toolbar .files-toolbar-action:disabled .icon { opacity: .65; }
   .terminal-os .phone-file-row small { margin-left: auto; color: var(--glass-secondary); text-align: right; white-space: nowrap; }
-  .terminal-os .phone-file-row { display: flex; border-bottom: var(--rule); }
+  .terminal-os .phone-file-row { display: flex; border-bottom: var(--rule); content-visibility: auto; contain-intrinsic-size: auto var(--touch-target); contain: layout style; }
   .terminal-os .phone-file-row button { display: flex; align-items: center; gap: var(--density-gap); min-height: var(--touch-target); min-width: var(--touch-target); padding: var(--density-radius); background: transparent; color: var(--ink); border: 0; }
   .terminal-os .phone-file-row button:first-child { flex: 1; min-width: 0; text-align: start; overflow-wrap: anywhere; }
   .terminal-os .shell > .phone-bar-host[data-has-window-menu="true"] ~ .desktop .files-window[data-cached-window=files] .files-toolbar [data-phone-service-menu] { display: none; }

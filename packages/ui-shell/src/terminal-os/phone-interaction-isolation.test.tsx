@@ -27,7 +27,10 @@ import { terminalOsStyles } from "./styles.js"
 import { paneStripStyles } from "./pane-strip-styles.js"
 import { phoneMaterial } from "./phone-material.js"
 import { phoneTerminalStyles } from "./phone-terminal-styles.js"
-import { filesStyles } from "./programs/files/files-styles.js"
+import { filesStyles, phoneFilesStyles } from "./programs/files/files-styles.js"
+import { contactsProgramStyles } from "./programs/contacts/contacts-styles.js"
+import { messagesProgramStyles } from "./programs/messages/messages-styles.js"
+import { WindowView } from "./window-view.js"
 import { vaultStyles } from "./programs/vault-styles.js"
 import { CallDock } from "./programs/phone/call-layer.js"
 import { incomingCallStyles } from "./programs/phone/incoming-call-surface.js"
@@ -590,5 +593,43 @@ test("1365 Wave 11: phone chrome transitions stay at or under 0.18x --desk-slide
     for (const mult of multipliers) {
       assert.ok(mult <= 0.18, `${name} transition multiplier ${mult} exceeds 0.18`)
     }
+  }
+})
+
+test("1365 Wave 12: minimized phone windows preserve layout via content-visibility:hidden and phone list rows use content-visibility:auto", async () => {
+  assert.match(phoneShellStyles, /\.window-frame\[hidden\]:not\(\[data-has-app-view\]\)\s*\{[^}]*content-visibility\s*:\s*hidden[^}]*visibility\s*:\s*hidden/)
+  assert.doesNotMatch(phoneShellStyles, /\.window-frame\[hidden\]:not\(\[data-has-app-view\]\)[^{]*\{\s*display\s*:\s*none/)
+  assert.match(phoneFilesStyles, /\.phone-file-row\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
+  assert.match(contactsProgramStyles, /\.contacts-row\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
+  assert.match(messagesProgramStyles, /\.messages-thread-row\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  const frame = { id: "w-1", tabs: [{ id: "t-1", kind: "program" as const, program: "files" as const, title: "Files" }], activeTabId: "t-1", minimized: true }
+  const placed = { id: "w-1", rect: { x: 0, y: 0, w: 1, h: 1 }, z: 3 }
+  const actions = {
+    popOutWindow() {}, setFloatRect() {}, focusWindow() {}, selectTab() {}, closeTab() {},
+    closeWindow() {}, maximizeWindow() {}, minimizeWindow() {}, arrangeTabs() {},
+  }
+  const tabDrag = { view: null, begin() {}, consumeClick: () => false }
+  const props = {
+    hidden: true, frame, placed, deskActive: true, focused: false, actions, tabDrag,
+    beginSwap() {}, renderTab: () => <div data-body />, tabStatus: () => null, tabLabel: () => "Files",
+  }
+  try {
+    await act(async () => { root.render(<WindowView phone {...props} />) })
+    const phoneSection = host.querySelector<HTMLElement>(".window-frame")!
+    assert.equal(phoneSection.hidden, true)
+    assert.equal(phoneSection.hasAttribute("inert"), true)
+    assert.equal(phoneSection.style.display, "", "minimized phone window omits inline display:none so content-visibility:hidden preserves layout")
+    assert.equal(phoneSection.style.zIndex, "-1")
+
+    await act(async () => { root.render(<WindowView phone={false} {...props} />) })
+    const desktopSection = host.querySelector<HTMLElement>(".window-frame")!
+    assert.equal(desktopSection.style.display, "none", "hidden desktop window keeps display:none")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
   }
 })

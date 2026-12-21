@@ -751,6 +751,9 @@ ${contactAvatarStyles}
   }
   .terminal-os .contacts-row {
     min-height: calc(var(--px) * 60);
+    content-visibility: auto;
+    contain-intrinsic-size: auto calc(var(--px) * 60);
+    contain: layout style;
   }
   .terminal-os .contacts-window {
     box-sizing: border-box;

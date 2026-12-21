@@ -70,5 +70,6 @@ export const messagesProgramStyles = `
 @media (max-width: 700px) {
   .terminal-os .messages-composer { padding-bottom: calc(var(--density-gap) + var(--phone-prompt-reserve, var(--prompt-h))); }
   .terminal-os :is(.messages-panel,.messages-sidebar) { padding-bottom: calc(var(--density-gap) * 2 + var(--phone-prompt-reserve, var(--prompt-h))); }
+  .terminal-os .messages-thread-row { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 56); contain: layout style; }
 }
 ` + communicationMaterial
