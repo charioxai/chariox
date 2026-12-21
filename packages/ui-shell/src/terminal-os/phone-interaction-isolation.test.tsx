@@ -10705,3 +10705,91 @@ test("1394 Wave 105: remove :has() selectors from prototype favorite tiles, phon
     host.remove()
   }
 })
+
+test("1394 Wave 106: PromptBarInner narrows kernels, rooms, and agents store subscriptions to ignore heartbeats and unrelated room/agent churn", async () => {
+  const { promptKernelsSignature, promptRoomsSignature, promptAgentsSignature } = await import("./prompt-bar.js")
+  const { readFileSync } = await import("node:fs")
+
+  const k1 = id("k1")
+  const baseEntry = {
+    id: k1,
+    name: "Phone",
+    machineName: "oneplus6",
+    machinePresence: "online" as const,
+    connectivity: { state: "connected" as const, protocol: 1041 },
+    heartbeatAt: 1000,
+    lastSeenAt: 1000,
+    link: { state: "connected" as const, protocol: 1041 },
+    status: "online" as const,
+  }
+  const kernelsA = { order: [k1], byId: { [k1]: baseEntry } } as unknown as Parameters<typeof promptKernelsSignature>[0]
+  const kernelsHeartbeat = { order: [k1], byId: { [k1]: { ...baseEntry, heartbeatAt: 2000, lastSeenAt: 2000 } } } as unknown as Parameters<typeof promptKernelsSignature>[0]
+  const kernelsRenamed = { order: [k1], byId: { [k1]: { ...baseEntry, name: "Renamed" } } } as unknown as Parameters<typeof promptKernelsSignature>[0]
+  const kernelsOffline = { order: [k1], byId: { [k1]: { ...baseEntry, connectivity: { state: "unreachable" as const, protocol: 1041 }, link: { state: "disconnected" as const, protocol: 1041 } } } } as unknown as Parameters<typeof promptKernelsSignature>[0]
+
+  assert.equal(promptKernelsSignature(kernelsA), promptKernelsSignature(kernelsHeartbeat))
+  assert.notEqual(promptKernelsSignature(kernelsA), promptKernelsSignature(kernelsRenamed))
+  assert.notEqual(promptKernelsSignature(kernelsA), promptKernelsSignature(kernelsOffline))
+
+  const watched = [{ kernelId: k1, sessionId: "r1" }]
+  const roomsA = {
+    [k1]: {
+      phase: { state: "ready" },
+      rooms: [
+        { id: "r1", title: "Room 1", projectId: "p1", updatedAt: 100 },
+        { id: "r2", title: "Other", projectId: null, updatedAt: 100 },
+      ],
+    },
+  } as unknown as Parameters<typeof promptRoomsSignature>[0]
+  const roomsOtherChanged = {
+    [k1]: {
+      phase: { state: "ready" },
+      rooms: [
+        { id: "r1", title: "Room 1", projectId: "p1", updatedAt: 100 },
+        { id: "r2", title: "Other Renamed", projectId: "p2", updatedAt: 999 },
+        { id: "r3", title: "Brand New", projectId: null, updatedAt: 1000 },
+      ],
+    },
+  } as unknown as Parameters<typeof promptRoomsSignature>[0]
+  const roomsTargetRenamed = {
+    [k1]: {
+      phase: { state: "ready" },
+      rooms: [{ id: "r1", title: "Room 1 Renamed", projectId: "p1", updatedAt: 101 }],
+    },
+  } as unknown as Parameters<typeof promptRoomsSignature>[0]
+  const roomsTargetDeleted = {
+    [k1]: {
+      phase: { state: "ready" },
+      rooms: [{ id: "r2", title: "Other", projectId: null, updatedAt: 100 }],
+    },
+  } as unknown as Parameters<typeof promptRoomsSignature>[0]
+
+  assert.equal(promptRoomsSignature(roomsA, watched), promptRoomsSignature(roomsOtherChanged, watched))
+  assert.equal(promptRoomsSignature(roomsA, []), promptRoomsSignature(roomsTargetDeleted, []))
+  assert.notEqual(promptRoomsSignature(roomsA, watched), promptRoomsSignature(roomsTargetRenamed, watched))
+  assert.notEqual(promptRoomsSignature(roomsA, watched), promptRoomsSignature(roomsTargetDeleted, watched))
+
+  const agentBase = {
+    id: "a1",
+    name: "Agent 1",
+    provider: "codex",
+    hidden: false,
+    working: false,
+    location: { kind: "branch" as const, label: "main" },
+    unread: false,
+  }
+  const agentsA = { [k1]: { r1: [agentBase], r2: [{ ...agentBase, id: "a2", working: false }] } } as unknown as Parameters<typeof promptAgentsSignature>[0]
+  const agentsOtherChanged = { [k1]: { r1: [{ ...agentBase, unread: true }], r2: [{ ...agentBase, id: "a2", working: true }] } } as unknown as Parameters<typeof promptAgentsSignature>[0]
+  const agentsWorkingChanged = { [k1]: { r1: [{ ...agentBase, working: true }] } } as unknown as Parameters<typeof promptAgentsSignature>[0]
+  const agentsLocationChanged = { [k1]: { r1: [{ ...agentBase, location: { kind: "branch" as const, label: "feat" } }] } } as unknown as Parameters<typeof promptAgentsSignature>[0]
+
+  assert.equal(promptAgentsSignature(agentsA, watched), promptAgentsSignature(agentsOtherChanged, watched))
+  assert.notEqual(promptAgentsSignature(agentsA, watched), promptAgentsSignature(agentsWorkingChanged, watched))
+  assert.notEqual(promptAgentsSignature(agentsA, watched), promptAgentsSignature(agentsLocationChanged, watched))
+
+  const promptSource = readFileSync(new URL("../../src/terminal-os/prompt-bar.tsx", import.meta.url), "utf8")
+  assert.doesNotMatch(promptSource, /\buseStore\(/, "PromptBarInner should not subscribe directly to raw stores via useStore()")
+  assert.match(promptSource, /promptKernelsSignature\(navigator\.kernels\.get\(\)\)/)
+  assert.match(promptSource, /promptRoomsSignature\(navigator\.rooms\.get\(\), watchedRooms\)/)
+  assert.match(promptSource, /promptAgentsSignature\(navigator\.agents\.get\(\), watchedRooms\)/)
+})

@@ -75,7 +75,6 @@ function PhonePromptLayoutSlot(props: import("./phone-field-dictation.js").Phone
 }
 import { useStopTurn } from "./use-stop-turn.js"
 import { useStopConfirmation } from "./stop-confirmation.js"
-import { useStore } from "./use-store.js"
 import { REMOVED_ASSISTANT_LINE, noRecipient, recipientLabel, recipientView, stepRecipient, type RecipientFocus, type RecipientLive, type RecipientState } from "./composer-recipient.js"
 import { useKeyPlatform } from "./key-platform.js"
 import { useSelectedMachine } from "./selected-machine.js"
@@ -252,8 +251,69 @@ export function PromptBar(props: PromptBarProps) {
   )
 }
 
+export interface PromptWatchedRoom {
+  readonly kernelId: KernelId
+  readonly sessionId: string
+}
+
+/** Narrow signature of kernel metadata/connectivity consumed by `PromptBarInner`, ignoring heartbeat ticks. */
+export function promptKernelsSignature(kernels: ReturnType<Navigator["kernels"]["get"]>): string {
+  const parts: string[] = [
+    listedKernelIds(kernels).join("\x1f"),
+    shownKernelIds(kernels).join("\x1f"),
+    defaultKernel(kernels) ?? "",
+  ]
+  for (const id of Object.keys(kernels.byId).sort()) {
+    const entry = kernels.byId[id as KernelId]
+    if (!entry) continue
+    const conn = kernelConnectivity(entry)
+    parts.push(
+      `${id}\x1f${entry.name}\x1f${kernelIsListed(entry) ? 1 : 0}\x1f${conn.state}\x1f${kernelEntrySupportsServiceTier(entry) ? 1 : 0}\x1f${kernelEntrySupportsUsageAlert(entry) ? 1 : 0}`,
+    )
+  }
+  return parts.join("\x1e")
+}
+
+/** Narrow signature of only the rooms watched by `PromptBarInner` (phase, existence, title, projectId). */
+export function promptRoomsSignature(rooms: ReturnType<Navigator["rooms"]["get"]>, watched: readonly PromptWatchedRoom[]): string {
+  if (watched.length === 0) return ""
+  const parts: string[] = []
+  for (let i = 0; i < watched.length; i++) {
+    const scope = watched[i]!
+    const listed = roomsOf(rooms, scope.kernelId)
+    const match = listed.rooms.find(candidate => candidate.id === scope.sessionId)
+    parts.push(
+      match
+        ? `${scope.kernelId}\x1f${scope.sessionId}\x1f${listed.phase.state}\x1f1\x1f${match.title}\x1f${match.projectId ?? ""}`
+        : `${scope.kernelId}\x1f${scope.sessionId}\x1f${listed.phase.state}\x1f0`,
+    )
+  }
+  return parts.join("\x1e")
+}
+
+/** Narrow signature of only the room agent slices watched by `PromptBarInner`. */
+export function promptAgentsSignature(agents: ReturnType<Navigator["agents"]["get"]>, watched: readonly PromptWatchedRoom[]): string {
+  if (watched.length === 0) return ""
+  const parts: string[] = []
+  for (let i = 0; i < watched.length; i++) {
+    const scope = watched[i]!
+    const list = agents[scope.kernelId]?.[scope.sessionId]
+    if (!list) {
+      parts.push(`${scope.kernelId}\x1f${scope.sessionId}\x1f-`)
+      continue
+    }
+    const items: string[] = []
+    for (let j = 0; j < list.length; j++) {
+      const a = list[j]!
+      const loc = a.location ? `${a.location.kind}:${a.location.label}` : ""
+      items.push(`${a.id}\x1d${a.hidden ? 1 : 0}\x1d${a.working ? 1 : 0}\x1d${a.name}\x1d${a.provider ?? ""}\x1d${loc}`)
+    }
+    parts.push(`${scope.kernelId}\x1f${scope.sessionId}\x1f${items.join("\x1c")}`)
+  }
+  return parts.join("\x1e")
+}
+
 const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, openDictationSettings, openAccounts }: PromptBarInnerProps) {
-  const agents = useStore(navigator.agents), rooms = useStore(navigator.rooms), kernels = useStore(navigator.kernels), directory = useStore(navigator.directoryPhase)
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
   // The Room just created and its first agent are known before the Navigator lists them.
   const [opening, setOpening] = useState<(AgentRef & { readonly title: string }) | null>(null)
@@ -268,6 +328,11 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const drafts = useRef(new Map<string, PromptDraft>())
   const loading = useRef(new Set<string>())
   const dictationActiveRef = useRef(false)
+  const recipientState = useRef<RecipientState>({ ...noRecipient, fixed: false })
+  const directoryState = useSyncExternalStore(navigator.directoryPhase.subscribe, () => navigator.directoryPhase.get().state)
+  const directory = useMemo(() => ({ state: directoryState }), [directoryState])
+  const kernelsSig = useSyncExternalStore(navigator.kernels.subscribe, () => promptKernelsSignature(navigator.kernels.get()))
+  const kernels = useMemo(() => { void kernelsSig; return navigator.kernels.get() }, [navigator, kernelsSig])
   const supportsInitialAssistant = (canEnsureDefaultAssistant ?? (onEnsureDefaultAssistant !== undefined)) && onEnsureDefaultAssistant !== undefined
   const deskMachine = selectedMachine ?? listedKernelIds(kernels)[0] ?? null
   // The desk proposes the default assistant of its machine, never another machine's.
@@ -277,7 +342,32 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   // behind it, so ignore stale remembered Room focus when this machine has or can ensure an Assistant. A phone's home has no carried agent either.
   const phoneHome = compact && !desk.windows.some(frame => frame.id === desk.focusedWindowId && !frame.minimized)
   const phoneBrowserUsesAssistant = compact && pending === null && (recipientLive.defaultOn(deskMachine) !== null || supportsInitialAssistant)
-  const resolvedTarget = resolvePromptTarget({ ...shellPromptContext(state, phoneBrowserUsesAssistant ? null : rememberedFocus), carried: !phoneHome && carry?.carried?.focused ? carry.carried.target : null }, roomAgentsOf)
+  const shellContext = shellPromptContext(state, phoneBrowserUsesAssistant ? null : rememberedFocus)
+  const carriedTarget = !phoneHome && carry?.carried?.focused ? carry.carried.target : null
+  const watchedRooms: PromptWatchedRoom[] = []
+  const addWatchedRoom = (kernelId: KernelId | null | undefined, sessionId: string | null | undefined) => {
+    if (!kernelId || !sessionId) return
+    if (!watchedRooms.some(item => item.kernelId === kernelId && item.sessionId === sessionId)) watchedRooms.push({ kernelId, sessionId })
+  }
+  if (shellContext.window?.kind === "room" || shellContext.window?.kind === "workflow") addWatchedRoom(shellContext.window.room.kernelId, shellContext.window.room.sessionId)
+  if (shellContext.remembered) addWatchedRoom(shellContext.remembered.kernelId, shellContext.remembered.sessionId)
+  if (carriedTarget) addWatchedRoom(carriedTarget.kernelId, carriedTarget.sessionId)
+  if (opening) addWatchedRoom(opening.kernelId, opening.sessionId)
+  const priorRecipient = recipientState.current.recipient
+  if (priorRecipient.kind === "shell" && priorRecipient.pin && (priorRecipient.pin.kind === "agent" || priorRecipient.pin.kind === "roomDefault")) {
+    addWatchedRoom(priorRecipient.pin.agent.kernelId, priorRecipient.pin.agent.sessionId)
+  } else if (priorRecipient.kind === "assistant") {
+    const priorRow = assistants.find(candidate => assistantKey(candidate) === priorRecipient.key)
+    addWatchedRoom(priorRow?.kernel_id, priorRow?.session_id)
+  }
+  if (assistantFocus?.row) addWatchedRoom(assistantFocus.row.kernel_id, assistantFocus.row.session_id)
+  const deskDefaultAssistant = recipientLive.defaultOn(deskMachine)
+  if (deskDefaultAssistant) addWatchedRoom(deskDefaultAssistant.kernel_id, deskDefaultAssistant.session_id)
+  const roomsSig = useSyncExternalStore(navigator.rooms.subscribe, () => promptRoomsSignature(navigator.rooms.get(), watchedRooms))
+  const rooms = useMemo(() => { void roomsSig; return navigator.rooms.get() }, [navigator, roomsSig])
+  const agentsSig = useSyncExternalStore(navigator.agents.subscribe, () => promptAgentsSignature(navigator.agents.get(), watchedRooms))
+  const agents = useMemo(() => { void agentsSig; return navigator.agents.get() }, [navigator, agentsSig])
+  const resolvedTarget = resolvePromptTarget({ ...shellContext, carried: carriedTarget }, roomAgentsOf)
   function roomAgentsOf(room: { readonly kernelId: KernelId; readonly sessionId: string }) {
     const listed = agents[room.kernelId]?.[room.sessionId]?.filter(agent => !agent.hidden).map(agent => agent.id)
     if (listed) return listed
@@ -308,7 +398,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     return seenRooms.current.has(key) && listed.phase.state === "ready"
   }
   const inFront = `${recipientFocus.kind === "assistant" ? recipientFocus.key : recipientFocus.unfocusedDesk ? `desk:${deskMachine}` : promptDraftId(resolvedTarget)}/${pending?.id}`
-  const recipientState = useRef<RecipientState>({ ...noRecipient, fixed: false })
   const lastInFront = useRef<string | null>(null), holding = useRef(false), seenPicks = useRef(0), seenCreating = useRef(new Set<string>())
   if (!newRoomPanel) {
     const { recipient: before, fixed } = recipientState.current, last = lastInFront.current, person = shellPerson.current
