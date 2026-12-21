@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto"
 import os from "node:os"
 import path from "node:path"
 import { mkdir, readFile, writeFile, rename, chmod } from "node:fs/promises"
@@ -240,16 +241,23 @@ function normalizePromptDraftEntry(entry: unknown) {
 }
 
 export function publicRelayCloudProfile(profile: RelayCloudProfile | null | undefined): RelayCloudProfile | null {
-  if (!profile) return null
+  if (!profile || typeof profile !== "object" || Array.isArray(profile)) return null
   const keys = ["apiUrl", "email", "accountId", "userId", "accountSlug", "realmId", "relayUrl", "issuerId", "clientId", "clientAlias", "machineId", "kernelId", "kernelEnrolled", "tokenExpiresAtMs"] as const
   return Object.fromEntries(keys.filter(key => profile[key] !== undefined).map(key => [key, profile[key]])) as RelayCloudProfile
 }
-function sanitizePreferences(current: CharioxPreferences): CharioxPreferences {
-  return current.relay ? { ...current, relay: { ...current.relay, cloud: publicRelayCloudProfile(current.relay.cloud) } } : current
+function sanitizePreferences(current: unknown): CharioxPreferences {
+  if (!current || typeof current !== "object" || Array.isArray(current)) return {}
+  const record = current as CharioxPreferences
+  if (record.relay === undefined) return record
+  if (!record.relay || typeof record.relay !== "object" || Array.isArray(record.relay)) {
+    const { relay: _ignored, ...rest } = record
+    return rest
+  }
+  return { ...record, relay: { ...record.relay, cloud: publicRelayCloudProfile(record.relay.cloud) } }
 }
 async function writePreferences(filePath: string, preferences: CharioxPreferences) {
   await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 })
-  const temporary = `${filePath}.${process.pid}.${Date.now()}.tmp`
+  const temporary = `${filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`
   try {
     await writeFile(temporary, JSON.stringify(preferences, null, 2), { mode: 0o600, flag: "wx" })
     await rename(temporary, filePath)

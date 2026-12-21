@@ -1,7 +1,7 @@
 // MP-07 / MP-08 / MP-11: CLI projects a setup offer; the generic installer owns installation.
 import { spawn } from "node:child_process"
-import { readdirSync } from "node:fs"
-import { access, lstat, readFile, realpath } from "node:fs/promises"
+import { constants, readdirSync } from "node:fs"
+import { access, open, realpath } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { createInterface } from "node:readline/promises"
@@ -22,7 +22,7 @@ export async function hasLocalKernel(): Promise<boolean> {
     }
   } catch { /* no isolated installs */ }
   if (registries.some(directory => loadLocalKernelPresences(directory).length)) return true
-  const port = Number(process.env.CHARIOX_KERNEL_PORT ?? "43118")
+  const port = Number(process.env.CHARIOX_KERNEL_PORT?.trim() || "43118")
   return Number.isInteger(port) && port > 0 && port <= 65535
     ? isKernelEndpointReachable(`ws://127.0.0.1:${port}/kernel`) : false
 }
@@ -36,16 +36,48 @@ async function setupCommand(profile: RelayCloudProfile): Promise<{ executable: s
   if (!/^[a-z][a-z0-9-]{0,47}$/.test(installId)) throw new Error("Invoking CLI has an invalid Chariox install ID")
   const root = join(installs, installId), markerPath = join(root, "install.json")
   let selection: { installId: string; port: number } | undefined
-  const metadata = await lstat(markerPath).catch(error => {
-    if (error.code === "ENOENT" && !marked) return null
-    throw new Error("Invoking Chariox install marker is missing")
-  })
-  if (metadata) {
-    if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.uid !== process.getuid?.() || (metadata.mode & 0o022) || metadata.size > 65536) throw new Error("Chariox install marker must be a bounded user-owned regular file")
-    const marker = JSON.parse(await readFile(markerPath, "utf8"))
-    const service = process.platform === "darwin" ? `com.chariox.kernel.${installId}.plist` : `chariox-machine-${installId}.service`
-    if (marker.format !== "chariox.machine-install.v1" || marker.installId !== installId || marker.service !== service || !Number.isInteger(marker.port) || marker.port < 1024 || marker.port > 65534 || [43117, 43118, 43119, 43120].includes(marker.port) || !/^sha256:[a-f0-9]{64}$/.test(marker.releaseDigest ?? "")) throw new Error("Chariox install marker has an invalid identity or port")
-    selection = { installId, port: marker.port }
+  let markerHandle
+  try {
+    markerHandle = await open(markerPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === "ENOENT" && !marked) markerHandle = null
+    else if (code === "ELOOP") throw new Error("Chariox install marker must be a bounded user-owned regular file")
+    else throw new Error("Invoking Chariox install marker is missing")
+  }
+  if (markerHandle) {
+    try {
+      const metadata = await markerHandle.stat()
+      if (!metadata.isFile() || metadata.uid !== process.getuid?.() || (metadata.mode & 0o022) || metadata.size > 65536) {
+        throw new Error("Chariox install marker must be a bounded user-owned regular file")
+      }
+      const raw = await markerHandle.readFile("utf8")
+      if (Buffer.byteLength(raw, "utf8") > 65536) {
+        throw new Error("Chariox install marker must be a bounded user-owned regular file")
+      }
+      let parsed: unknown
+      try { parsed = JSON.parse(raw) } catch { throw new Error("Chariox install marker has an invalid identity or port") }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Chariox install marker has an invalid identity or port")
+      }
+      const marker = parsed as { format?: unknown; installId?: unknown; service?: unknown; port?: unknown; releaseDigest?: unknown }
+      const service = process.platform === "darwin" ? `com.chariox.kernel.${installId}.plist` : `chariox-machine-${installId}.service`
+      if (
+        marker.format !== "chariox.machine-install.v1"
+        || marker.installId !== installId
+        || marker.service !== service
+        || typeof marker.port !== "number"
+        || !Number.isInteger(marker.port)
+        || marker.port < 1024
+        || marker.port > 65534
+        || [43117, 43118, 43119, 43120].includes(marker.port)
+        || typeof marker.releaseDigest !== "string"
+        || !/^sha256:[a-f0-9]{64}$/.test(marker.releaseDigest)
+      ) throw new Error("Chariox install marker has an invalid identity or port")
+      selection = { installId, port: marker.port }
+    } finally {
+      await markerHandle.close()
+    }
   }
   const candidates = marked
     ? [join(root, "current/bin/chariox-setup")]
