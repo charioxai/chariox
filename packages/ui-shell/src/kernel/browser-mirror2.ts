@@ -63,6 +63,28 @@ const BULK_ACK_BYTES = 24 * 1024 // conservative threshold below the kernel's 32
 const IMAGE_HOLD_MS = 3000 // resource-quiet time after which a missing visible image stops holding the handover
 const FONT_HOLD_MS = 6000 // the same for fonts: a face that never materializes must not keep the native preview forever (MIRROR-ROBUST-ADOPT)
 const FONT_CHECK_MS = 3000 // one readiness check never waits longer than this on a face that is loading
+function mirror2ElementInViewport(frame: HTMLIFrameElement, doc: Document, element: Element, allowUnsizedImg: boolean): boolean {
+  if (typeof element.getBoundingClientRect !== 'function') return true
+  let current: Element | null = element, depth = 0
+  while (current && depth++ < 16) {
+    if (current.isConnected === false) return false
+    if (typeof current.checkVisibility === 'function' && !current.checkVisibility({ contentVisibilityAuto: true })) return false
+    const box = current.getBoundingClientRect()
+    const owner: Document | null = current.ownerDocument
+    const nestedFrame: Element | null = owner && owner !== doc ? owner.defaultView?.frameElement ?? null : null
+    if (owner && owner !== doc && owner.nodeType === 9 && !nestedFrame) return false
+    const viewWidth = nestedFrame ? (owner!.defaultView?.innerWidth || owner!.documentElement?.clientWidth || nestedFrame.clientWidth) : frame.clientWidth
+    const viewHeight = nestedFrame ? (owner!.defaultView?.innerHeight || owner!.documentElement?.clientHeight || nestedFrame.clientHeight) : frame.clientHeight
+    const sized = box.width > 0 && box.height > 0 && box.right > 0 && box.bottom > 0
+    // The pending image of an unsized <img> has no size yet: its bytes will give it one, so a rendered one holds too.
+    const unsized = allowUnsizedImg && current === element && !sized && element.localName === 'img'
+      && (typeof element.getClientRects !== 'function' || element.getClientRects().length > 0)
+      && box.right >= 0 && box.bottom >= 0
+    if (!((sized || unsized) && box.left < viewWidth && box.top < viewHeight)) return false
+    current = nestedFrame
+  }
+  return current === null
+}
 const TEXT_LIMIT = 16384 // UTF-8 bytes per text action, matching the Rust boundary
 const DELETIONS: Record<string, string[]> = {
   deleteContentBackward: ['Backspace'], deleteContentForward: ['Delete'], deleteWordBackward: ['Ctrl+Backspace'], deleteWordForward: ['Ctrl+Delete'],
@@ -3023,11 +3045,7 @@ export class BrowserMirror2Renderer {
     if (imageHold) for (const [id, record] of this.records) {
       if (!record.res || this.resources.has(record.res)) continue
       const element = this.dom.get(id) as Element | undefined
-      const box = element?.nodeType === 1 ? element.getBoundingClientRect() : null
-      // The pending image of an unsized <img> has no size yet: its bytes will give it one, so a rendered one holds too.
-      const sized = !!box && box.width > 0 && box.height > 0 && box.right > 0 && box.bottom > 0
-      const unsized = !!box && !sized && element!.localName === 'img' && element!.getClientRects().length > 0 && box.right >= 0 && box.bottom >= 0
-      if (box && (sized || unsized) && box.left < this.frame.clientWidth && box.top < this.frame.clientHeight) { this.handoverDiagnostic('wait_image'); return false }
+      if (element?.nodeType === 1 && mirror2ElementInViewport(this.frame, doc, element, true)) { this.handoverDiagnostic('wait_image'); return false }
     }
     // Fonts and visible CSS imagery must not pop into place after the switch.
     const nativeFailures = this.nativeFontFailures, fontVersion = this.fontRequirementsVersion, legacyChecks = new Set<Document>()
@@ -3042,17 +3060,38 @@ export class BrowserMirror2Renderer {
       if (fonts.checkRendered) legacyChecks.add(document)
     }
     if (this.disposed || this.doc !== doc || this.documentId !== documentId || this.sequence !== proofSequence || nativeFailures !== this.nativeFontFailures || fontVersion !== this.fontRequirementsVersion) return false
-    for (const node of this.dom.values()) if (node.nodeType === 1) {
-      const element = node as Element, box = element.getBoundingClientRect()
-      if (box.width <= 0 || box.height <= 0 || box.right <= 0 || box.bottom <= 0 || box.left >= this.frame.clientWidth || box.top >= this.frame.clientHeight) continue
-      const style = element.ownerDocument.defaultView?.getComputedStyle(element)
-      if (legacyChecks.has(element.ownerDocument) && style && !mirror2RenderedFontReady(element, style)) { this.handoverDiagnostic('wait_fonts'); return false }
-      if (imageHold && style?.visibility === 'visible' && [style.backgroundImage, style.maskImage, style.borderImageSource, style.listStyleImage].some(value=>[...value.matchAll(/blob:[^")\s]+/g)].some(url=>[...this.placeholders.values()].includes(url[0])))) { this.handoverDiagnostic('wait_css_image'); return false }
+    const placeholderUrls = imageHold && this.placeholders?.size ? new Set(this.placeholders.values()) : null
+    if (legacyChecks.size || placeholderUrls) {
+      for (const node of this.dom.values()) if (node.nodeType === 1) {
+        const element = node as Element
+        if (!mirror2ElementInViewport(this.frame, doc, element, false)) continue
+        const style = element.ownerDocument.defaultView?.getComputedStyle(element)
+        if (legacyChecks.has(element.ownerDocument) && style && !mirror2RenderedFontReady(element, style)) { this.handoverDiagnostic('wait_fonts'); return false }
+        if (placeholderUrls && style?.visibility === 'visible' && [style.backgroundImage, style.maskImage, style.borderImageSource, style.listStyleImage].some(value => [...value.matchAll(/blob:[^")\s]+/g)].some(url => placeholderUrls.has(url[0])))) { this.handoverDiagnostic('wait_css_image'); return false }
+      }
     }
-    if (!overdue && [...doc.images].some(image=>(image.hasAttribute('src')||image.hasAttribute('srcset'))&&!image.complete)) this.handoverDiagnostic('wait_decode')
+    const imagesToDecode: HTMLImageElement[] = []
+    if (!overdue) {
+      const seen = new Set<HTMLImageElement>()
+      const consider = (image: HTMLImageElement) => {
+        if (seen.has(image)) return
+        seen.add(image)
+        if (!(image.hasAttribute('src') || image.hasAttribute('srcset'))) return
+        if (!mirror2ElementInViewport(this.frame, doc, image, true)) return
+        imagesToDecode.push(image)
+      }
+      for (const image of doc.images ?? []) consider(image)
+      for (const node of this.dom.values()) {
+        if (node.nodeType !== 1) continue
+        const element = node as Element
+        if (element.localName !== 'img' || element.isConnected === false || typeof (element as HTMLImageElement).decode !== 'function') continue
+        consider(element as HTMLImageElement)
+      }
+    }
+    if (!overdue && imagesToDecode.some(image => !image.complete)) this.handoverDiagnostic('wait_decode')
     // An image that never loads must not pin the readiness check either: it holds only while resources still arrive.
     let decodeTimer: ReturnType<typeof setTimeout> | undefined
-    const decoded = overdue || await Promise.race([Promise.all([...doc.images].filter(image=>image.hasAttribute('src')||image.hasAttribute('srcset')).map(image=>image.decode().catch(()=>{}))).then(() => true), new Promise<boolean>(resolve => { decodeTimer = setTimeout(() => resolve(false), FONT_CHECK_MS) })])
+    const decoded = overdue || !imagesToDecode.length || await Promise.race([Promise.all(imagesToDecode.map(image => image.decode().catch(() => {}))).then(() => true), new Promise<boolean>(resolve => { decodeTimer = setTimeout(() => resolve(false), FONT_CHECK_MS) })])
     clearTimeout(decodeTimer)
     if (!decoded && imageHold) { this.handoverDiagnostic('wait_decode'); return false }
     const ready = !this.disposed && this.doc === doc && this.documentId === documentId && this.sequence === proofSequence && fontVersion === this.fontRequirementsVersion && (overdue || !this.slices.size)
