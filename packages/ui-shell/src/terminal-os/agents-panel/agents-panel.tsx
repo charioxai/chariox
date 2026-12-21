@@ -23,6 +23,7 @@ import { RoomAgentMenu } from "../room-agent-menu.js"
 import { RoomSettingsMenu } from "../room-settings.js"
 import { inventoryTableStyles } from "../table-styles.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
+import { useHalfMinuteNow } from "../minute-tick.js"
 import { useStore } from "../use-store.js"
 import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, groupLabel, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle, type RowPlace } from "./agents-panel-parts.js"
 import type { RevealHit } from "../prepared-rooms.js"
@@ -147,14 +148,8 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
   // A delete leaves at once and offers Undo until the kernel is asked (the product's pending deletes, as in the Room panel).
   const deletes = useStore(navigator.prompts.pendingDeletes)
   const [rowMenu, setRowMenu] = useState<{ readonly row: PersonAgentRow; readonly anchor: HTMLElement } | null>(null)
-  const [now, setNow] = useState(() => Date.now())
   const hasWaitingTimer = agents.rows.some(row => !row.unreachable && row.status === "waiting" && Boolean(row.waiting_on))
-  useEffect(() => {
-    if (!hasWaitingTimer) return
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 30_000)
-    return () => clearInterval(timer)
-  }, [hasWaitingTimer])
+  const now = useHalfMinuteNow(hasWaitingTimer)
   const waitClock = hasWaitingTimer ? now : Date.now()
   // An agent that leaves the list (deleted, or its Room archived) takes its menu with it.
   useEffect(() => { if (rowMenu && !agents.rows.some(row => personAgentKey(row) === personAgentKey(rowMenu.row))) setRowMenu(null) }, [rowMenu, agents.rows])

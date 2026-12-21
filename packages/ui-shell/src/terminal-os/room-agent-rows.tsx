@@ -7,6 +7,7 @@ import { RoomAgentMenu } from "./lazy-surfaces.js"
 import { Icon } from "./icon.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { RoomRoute } from "./room-machine.js"
+import { useHalfMinuteNow } from "./minute-tick.js"
 
 type Menu = { readonly agentId: string; readonly anchor: HTMLElement }
 
@@ -78,14 +79,8 @@ export function RoomAgentRows({ navigator, kernelId, roomId, agents, listed, rem
   readonly hide?: (agent: RoomAgent) => void
 }) {
   const [menu, setMenu] = useState<Menu | null>(null)
-  const [waitNow, setWaitNow] = useState(() => Date.now())
-  const hasWaiting = !collapsed && agents.some(row => row.status === "waiting" && (row.liveness?.waitingOn ?? listed.get(row.id)?.waitingOn ?? null) !== null)
-  useEffect(() => {
-    if (!hasWaiting) return
-    setWaitNow(Date.now())
-    const timer = setInterval(() => setWaitNow(Date.now()), 30_000)
-    return () => clearInterval(timer)
-  }, [hasWaiting])
+  const hasWaiting = deskActive && !collapsed && agents.some(row => row.status === "waiting" && (row.liveness?.waitingOn ?? listed.get(row.id)?.waitingOn ?? null) !== null)
+  const waitNow = useHalfMinuteNow(hasWaiting)
   const waitClock = hasWaiting ? waitNow : Date.now()
   const close = useCallback(() => setMenu(null), [])
   const revealRef = useRef(reveal)

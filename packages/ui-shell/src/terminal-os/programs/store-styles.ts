@@ -70,7 +70,7 @@ const STORE_CSS = `
   min-width: 0;
   justify-content: space-between;
 }
-.store-window[data-compact="true"] .store-header:has(.store-header-left) .store-controls {
+.store-window[data-compact="true"] .store-header[data-has-left="true"] .store-controls {
   width: auto;
   justify-content: flex-end;
 }

@@ -76,7 +76,7 @@ export function StoreWindow({
 
   return (
     <div className="store-window" data-store-window data-compact={compact ? "true" : "false"}>
-      <header className="store-header">
+      <header className="store-header" data-has-left={!compact || selectedAppId ? "true" : undefined}>
         {!compact || selectedAppId ? (
           <div className="store-header-left">
             {selectedAppId ? (

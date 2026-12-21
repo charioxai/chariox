@@ -150,6 +150,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-action { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-header { height: auto; min-height: var(--touch-target); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-toggle { min-height: var(--touch-target); padding-inline-end: var(--density-gap); }
+  .terminal-os .agents-panel[data-phone-start-panel] .agents-item { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 60); }
   .terminal-os .shell > .provider-menu { z-index: calc(var(--z-toast) * 4); }
   .terminal-os .phone-room-menu-list { min-height: 0; overflow: auto; overscroll-behavior: contain; }
   .terminal-os .phone-room-menu .nav-row { width: 100%; min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }

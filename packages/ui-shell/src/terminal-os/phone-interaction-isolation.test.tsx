@@ -16,7 +16,7 @@ import { PhoneKeypad } from "./programs/phone/phone-keypad.js"
 import { CallerAvatar } from "./programs/phone/caller-heading.js"
 import { CallTranscript } from "./programs/phone/call-transcript.js"
 import { usePaneNow } from "./pane-tick.js"
-import { useMinuteNow } from "./minute-tick.js"
+import { useMinuteNow, useHalfMinuteNow } from "./minute-tick.js"
 import { freeformMarkdownStyles } from "../styles/freeform/markdown.js"
 import { freeformStylesPart002 } from "../styles/freeform/part-002.js"
 import { phonePromptStyles } from "./phone-prompt-styles.js"
@@ -760,6 +760,58 @@ test("1365 Wave 14: useProcessSamples pauses intervals and exec_list polling whe
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
+    globalThis.setInterval = prevSetInterval
+    globalThis.clearInterval = prevClearInterval
+  }
+})
+
+test("1365 Wave 15: useHalfMinuteNow pauses while hidden, compact Store avoids :has(), and phone Start rows use content-visibility:auto", async () => {
+  assert.doesNotMatch(storeStyles, /\.store-header:has\(/)
+  assert.match(storeStyles, /\.store-window\[data-compact="true"\]\s*\.store-header\[data-has-left="true"\]\s*\.store-controls/)
+  assert.match(phoneShellStyles, /\.agents-panel\[data-phone-start-panel\]\s*\.agents-item\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
+
+  const prevSetInterval = globalThis.setInterval
+  const prevClearInterval = globalThis.clearInterval
+  const prevHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden")
+  let hidden = false
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden })
+  const handles = new Set<number>()
+  let nextHandle = 1
+  globalThis.setInterval = ((() => {
+    const h = nextHandle++
+    handles.add(h)
+    return h as unknown as ReturnType<typeof setInterval>
+  }) as unknown as typeof setInterval)
+  globalThis.clearInterval = ((h: unknown) => {
+    handles.delete(h as number)
+  }) as typeof clearInterval
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  function Harness({ ticking }: { ticking: boolean }) {
+    useHalfMinuteNow(ticking)
+    return null
+  }
+  try {
+    await act(async () => { root.render(<Harness ticking={true} />) })
+    assert.equal(handles.size, 1, "visible subscriber starts one 30s ticker interval")
+
+    hidden = true
+    await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
+    assert.equal(handles.size, 0, "hidden document clears the 30s ticker interval")
+
+    hidden = false
+    await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
+    assert.equal(handles.size, 1, "returning visible restores the 30s ticker interval")
+
+    await act(async () => { root.render(<Harness ticking={false} />) })
+    assert.equal(handles.size, 0, "dropping active subscribers clears the 30s ticker interval")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    if (prevHiddenDesc) Object.defineProperty(document, "hidden", prevHiddenDesc)
+    else delete (document as unknown as Record<string, unknown>).hidden
     globalThis.setInterval = prevSetInterval
     globalThis.clearInterval = prevClearInterval
   }

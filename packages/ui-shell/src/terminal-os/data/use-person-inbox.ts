@@ -20,6 +20,7 @@ import {
 import type { ActionFailureNotifier } from "./data-context.js"
 import { useOptimisticMultiResourceAction } from "./use-action.js"
 import { useOptionalHolders } from "./use-resource.js"
+import { useMinuteNow } from "../minute-tick.js"
 
 /** How long a dropped machine's cards stay, under Reconnecting with their actions off (section 4.5). */
 export const reconnectingKeepMs = 10 * 60_000
@@ -95,20 +96,16 @@ export function usePersonInboxWithLoaded(navigator: Navigator, kernels: readonly
     return map
   }, [appHolders])
   const loadedKernels = useMemo<ReadonlySet<KernelId>>(() => new Set(byKernel.keys()), [byKernel])
-  const [now, setNow] = useState(() => Date.now())
+  const [snoozeNow, setSnoozeNow] = useState(() => Date.now())
   const reconnecting = kernels.some(kernel => kernel.connectivity.state === "reconnecting")
-  useEffect(() => {
-    // Only a dropped machine's cards expire on the clock; a minute is fine-grained enough for a ten-minute window.
-    if (!reconnecting) return
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 60_000)
-    return () => clearInterval(timer)
-  }, [reconnecting])
+  // Only a dropped machine's cards expire on the clock; a minute is fine-grained enough for a ten-minute window, and pauses while hidden.
+  const minuteNow = useMinuteNow(reconnecting)
+  const now = reconnecting ? Math.max(snoozeNow, minuteNow) : snoozeNow
   // A snoozed card returns when its snooze ends; the kernel sends nothing then, so the clock brings it back.
   const snoozeEnd = Math.min(...[...byKernel.values()].flatMap(inbox => inbox.cards.flatMap(card => card.snoozedUntilMs !== null && card.snoozedUntilMs > now ? [card.snoozedUntilMs] : [])))
   useEffect(() => {
     if (!Number.isFinite(snoozeEnd)) return
-    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, snoozeEnd - Date.now()) + 50)
+    const timer = setTimeout(() => setSnoozeNow(Date.now()), Math.max(0, snoozeEnd - Date.now()) + 50)
     return () => clearTimeout(timer)
   }, [snoozeEnd])
   const kernelIds = kernels.map(kernel => kernel.id).join("\n")

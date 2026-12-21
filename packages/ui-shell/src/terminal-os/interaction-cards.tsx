@@ -10,6 +10,7 @@ import { reportUiError } from "./ui-error.js"
 import { copyWording, customReplyProblem, isBlockedWorkDecision, isStoppedWork, sudoCardContent, vaultUnlockDurationKey, type RoomInteraction, type RoomInteractionChoice, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
 import { resolveAccessCardCopy, splitAccessRequester } from "./access-card-copy.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
+import { useMinuteNow } from "./minute-tick.js"
 import type { InteractionActions } from "./interaction-stripes.js"
 import { cancelPhoneField } from "./phone-sheet.js"
 import { Overlay } from "./overlay.js"
@@ -136,10 +137,9 @@ export function InteractionCards({ roomId, interactions: allInteractions, action
   const listed = interactions.map(interaction => `${interaction.id}\t${requestSignature(interaction)}`).join("\n")
   useEffect(() => { setAnswered(rows => { const now = new Set(listed.split("\n")); const kept = [...rows].filter(([id, signature]) => now.has(`${id}\t${signature}`)); return kept.length === rows.size ? rows : new Map(kept) }) }, [listed])
   // A request's age reads in minutes at the finest, so a minute's tick is enough to keep it true.
-  const [now, setNow] = useState(Date.now)
   const shown = interactions.filter(interaction => answered.get(interaction.id) !== requestSignature(interaction))
   const waiting = interactions.length > 0
-  useEffect(() => { if (!waiting) return; const timer = setInterval(() => setNow(Date.now()), 60_000); return () => clearInterval(timer) }, [waiting])
+  const now = useMinuteNow(waiting)
   const detail = shown.find(interaction => interaction.id === reading?.id && (interaction.kind === "choice" && !interaction.payment && !interaction.appConfirmation ? interaction.requestedAtMs === reading.requestedAtMs : requestSignature(interaction) === reading.signature))
   useEffect(() => { if (!detail) setReading(null) }, [detail])
   if (shown.length === 0) return null

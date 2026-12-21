@@ -7,6 +7,7 @@ import { useMenuKeys } from "./use-choice-menu.js"
 import { providerRank, usageAge } from "@chariox/terminal-domain"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useProviderUsage } from "./use-usage-reference.js"
+import { useHalfMinuteNow } from "./minute-tick.js"
 
 // The prototype's System bar has three provider buttons; until the kernel or an earlier visit says which ones, their room is kept.
 const placeholders = ["first", "second", "third"]
@@ -23,8 +24,7 @@ function KnownProviderUsage({ compact, navigator, storage, principal }: { readon
   useProviderRegistry()
   const { reading: { providers, stale, pending }, setMenuOpen } = useProviderUsage(navigator, storage, principal)
   const [open, setOpen] = useState<string | null>(null)
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => { if (open === null) return; setNow(Date.now()); const tick = setInterval(() => setNow(Date.now()), 30_000); return () => clearInterval(tick) }, [open])
+  const now = useHalfMinuteNow(open !== null)
   useEffect(() => { setMenuOpen(open !== null); return () => setMenuOpen(false) }, [open, setMenuOpen])
   const root = useRef<HTMLDivElement>(null)
   useMenuKeys(open ? root.current?.querySelector<HTMLElement>(`[data-provider-usage='${open}']`) ?? null : null, root, () => setOpen(null), false)
