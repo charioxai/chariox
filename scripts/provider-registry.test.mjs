@@ -3,7 +3,20 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import {
+  buildProcessAdmissionSpawnChoice,
+  initializeProcessAdmissionProviders,
+  planProcessAdmissionProviders,
+} from './drills/process-admission-providers.mjs'
 import { providerNetwork } from './e2e-stack/context-switch/provider-proxy.mjs'
+import {
+  enrollResourceRegisterProviders,
+  resolveResourceRegisterProviders,
+} from './e2e-stack/resource-register/provider-setup.mjs'
+import {
+  enrollLoginSubmitProvider,
+  resolveLoginSubmitProviderConfig,
+} from './e2e-stack/vault-autonomy/login-submit-config.mjs'
 import {
   PROVIDERS,
   PROVIDER_BACKEND_IDS,
@@ -98,4 +111,147 @@ test('providerNetwork accepts any registered provider dynamically and rejects un
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('login-submit provider config wires opencode and antigravity to their own profiles, binaries, and models', async () => {
+  const openCode = resolveLoginSubmitProviderConfig({
+    LSUB_PROVIDER: 'opencode',
+    LSUB_PROFILE_HOME: '/tmp/opencode-profile',
+    CHARIOX_OPENCODE_BIN: '/usr/local/bin/opencode',
+  })
+  assert.equal(openCode.provider, 'opencode')
+  assert.equal(openCode.executable, '/usr/local/bin/opencode')
+  assert.equal(openCode.model, 'opencode-go/deepseek-v4.1-flash')
+  assert.deepEqual(openCode.enrollment, {
+    mode: 'link_profile',
+    provider: 'opencode',
+    profilePath: '/tmp/opencode-profile',
+  })
+
+  const sent = []
+  const fixture = {
+    async send(message) {
+      sent.push(message)
+      if (message.LinkProviderAccountProfile) {
+        return { ProviderAccountProfile: { profile: { profile_id: 'oc-prof-1' } } }
+      }
+      if (message.RefreshProviderAccountProfile) {
+        return { ProviderAccountProfile: { profile: { profile_id: 'oc-prof-1', auth_state: 'Authenticated' } } }
+      }
+      throw new Error(`unexpected RPC ${JSON.stringify(message)}`)
+    },
+  }
+  const enrolled = await enrollLoginSubmitProvider(fixture, openCode, {
+    readTokenFile: () => { throw new Error('must not read Claude token file for opencode') },
+  })
+  assert.equal(enrolled.profile.profile_id, 'oc-prof-1')
+  assert.equal(enrolled.afterVaultUnlock, null)
+  assert.equal(sent[0].LinkProviderAccountProfile.provider, 'opencode')
+  assert.equal(sent[1].RefreshProviderAccountProfile.provider, 'opencode')
+
+  assert.throws(
+    () => resolveLoginSubmitProviderConfig({ LSUB_PROVIDER: 'antigravity', LSUB_PROFILE_HOME: '/tmp/agy-profile' }),
+    /Set LSUB_MODEL for provider antigravity/,
+  )
+  const agy = resolveLoginSubmitProviderConfig({
+    LSUB_PROVIDER: 'antigravity',
+    LSUB_PROFILE_HOME: '/tmp/agy-profile',
+    LSUB_MODEL: 'gemini-3-pro',
+    LSUB_PROVIDER_BIN: '/opt/antigravity/bin/agy',
+  })
+  assert.equal(agy.executable, '/opt/antigravity/bin/agy')
+  assert.equal(agy.model, 'gemini-3-pro')
+  assert.equal(agy.kernelEnvironment.CHARIOX_ANTIGRAVITY_BIN, '/opt/antigravity/bin/agy')
+  assert.equal(agy.kernelEnvironment.IS_SANDBOX, undefined)
+})
+
+test('resource-register provider setup enrolls and models non-Claude/Codex registry providers independently', async () => {
+  const configs = resolveResourceRegisterProviders(new Map([
+    ['--providers', 'opencode,antigravity'],
+    ['--opencode-scope', '/tmp/oc-scope'],
+    ['--antigravity-scope', '/tmp/agy-scope'],
+    ['--antigravity-model', 'gemini-3-pro'],
+  ]))
+  assert.deepEqual(
+    configs.map((entry) => ({ provider: entry.provider, family: entry.family, model: entry.model })),
+    [
+      { provider: 'opencode', family: 'opencode', model: 'opencode-go/deepseek-v4.1-flash' },
+      { provider: 'antigravity', family: 'antigravity', model: 'gemini-3-pro' },
+    ],
+  )
+  const calls = []
+  const client = {
+    async send(message) {
+      calls.push(message)
+      if (message.LinkProviderAccountProfile) {
+        const provider = message.LinkProviderAccountProfile.provider
+        return { ProviderAccountProfile: { profile: { profile_id: `${provider}-prof` } } }
+      }
+      if (message.RefreshProviderAccountProfile) {
+        return { ProviderAccountProfile: { profile: { auth_state: 'Authenticated' } } }
+      }
+      throw new Error(`unexpected RPC ${JSON.stringify(message)}`)
+    },
+  }
+  const byFamily = await enrollResourceRegisterProviders(client, configs, {
+    readSetupToken: async () => { throw new Error('must not read Claude stdin token for opencode/antigravity') },
+  })
+  assert.equal(byFamily.get('opencode'), 'opencode-prof')
+  assert.equal(byFamily.get('antigravity'), 'antigravity-prof')
+  assert.equal(calls.filter((call) => call.LinkProviderAccountProfile).length, 2)
+
+  assert.throws(
+    () => resolveResourceRegisterProviders(new Map([['--providers', 'opencode']])),
+    /set --opencode-scope for opencode/,
+  )
+  assert.throws(
+    () => resolveResourceRegisterProviders(new Map([['--providers', 'antigravity'], ['--antigravity-scope', '/tmp/agy']])),
+    /set --antigravity-model for antigravity/,
+  )
+})
+
+test('process-admission provider planner initializes non-Claude default provider account and model', async () => {
+  const plan = planProcessAdmissionProviders(new Map([
+    ['--agents', '2'],
+    ['--default-provider', 'codex'],
+    ['--codex-profile-dir', '/tmp/codex-dir'],
+    ['--opencode-agents', '2'],
+    ['--opencode-profile-dir', '/tmp/opencode-dir'],
+  ]))
+  assert.equal(plan.providerSpecs.has('claude'), false)
+  assert.equal(plan.providerSpecs.get('codex')?.model, 'gpt-6-luna')
+  assert.equal(plan.providerSpecs.get('opencode')?.model, 'opencode-go/deepseek-v4.1-flash')
+
+  const calls = []
+  const profiles = await initializeProcessAdmissionProviders(plan, {
+    rpc: async (message) => {
+      calls.push(message)
+      if (message.LinkProviderAccountProfile) {
+        const provider = message.LinkProviderAccountProfile.provider
+        return { ProviderAccountProfile: { profile: { profile_id: `${provider}-id` } } }
+      }
+      if (message.RefreshProviderAccountProfile) return {}
+      if (message.ListProviderAccountProfiles) {
+        return {
+          ProviderAccountProfilesListed: {
+            profiles: [{ label: 'drill-opencode', profile_id: 'opencode-resolved-id' }],
+          },
+        }
+      }
+      throw new Error(`unexpected RPC ${JSON.stringify(message)}`)
+    },
+    readLoginToken: () => { throw new Error('must not read Claude login file when default provider is codex') },
+  })
+
+  assert.equal(calls.some((call) => call.SetProviderAccountCredential), false)
+  const agent1 = buildProcessAdmissionSpawnChoice(plan, profiles, 1)
+  assert.deepEqual(agent1, {
+    provider: 'codex',
+    choice: { account_profile: 'drill-codex', model: 'gpt-6-luna', effort: 'low' },
+  })
+  const agent2 = buildProcessAdmissionSpawnChoice(plan, profiles, 2)
+  assert.deepEqual(agent2, {
+    provider: 'opencode',
+    choice: { account_profile: 'opencode-resolved-id', model: 'opencode-go/deepseek-v4.1-flash' },
+  })
 })

@@ -24,7 +24,11 @@ import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { LocalIpcClient } from "../../packages/kernel-client/dist/ipc.js"
 import { runDiskCells } from "./process-admission-disk-cells.mjs"
-import { PROVIDER_IDS, providerDescriptor } from "../lib/provider-registry.mjs"
+import {
+  buildProcessAdmissionSpawnChoice,
+  initializeProcessAdmissionProviders,
+  planProcessAdmissionProviders,
+} from "./process-admission-providers.mjs"
 
 const flags = new Map()
 for (let i = 2; i < process.argv.length; i++) flags.set(process.argv[i], process.argv[++i])
@@ -32,7 +36,7 @@ const need = key => { assert.equal(typeof flags.get(key), "string", `${key} is r
 const scenario = need("--scenario")
 assert(["memory", "disk", "temp", "room-isolation", "trim", "trim-live", "disk-volumes", "disk-waits", "disk-replay", "stop-cycles", "runaway", "ui"].includes(scenario), "unknown scenario")
 const kernelBinary = resolve(need("--kernel-binary")), stateRoot = resolve(need("--state-root")), evidence = resolve(need("--evidence-dir"))
-const loginFile = resolve(need("--login-file"))
+const providerPlan = planProcessAdmissionProviders(flags)
 const builds = Number(flags.get("--builds") ?? 5), memoryLimit = flags.get("--mem") ?? "7G"
 const boundrun = flags.get("--boundrun") ?? "/root/.chariox/dev/lanes-miguel-r28/agents/boundrun.sh"
 assert(stateRoot.startsWith("/root/.chariox/dev/"), "state belongs under /root/.chariox/dev")
@@ -315,45 +319,15 @@ try {
   })
   // An attachment that stays quiet is reaped: keep it alive.
   pump = setInterval(() => { rpc({ PumpTerminalOutput: { session_id: sessionId, attachment_id: att.attachment.id } }).catch(() => {}) }, 2000)
-  const claudeProfile = (await rpc({ SetProviderAccountCredential: { provider: "claude", account_profile: "default", value: readFileSync(loginFile, "utf8").trim(), overwrite: true } })).ProviderAccountCredentialStored.account_profile
-  note("login-stored")
-  const agentCount = Number(flags.get("--agents") ?? 1)
-  // --<provider>-agents 5,4: assign specific agent numbers to any registered provider
-  // (linked via --<provider>-profile-dir, optional --<provider>-model / --<provider>-effort).
-  const defaultProvider = flags.get("--default-provider") ?? "claude"
-  const assignedProvider = new Map()
-  const linkedProfiles = new Map()
-  for (const providerId of PROVIDER_IDS) {
-    if (providerId === defaultProvider) continue
-    const numbers = (flags.get(`--${providerId}-agents`) ?? "").split(",").filter(Boolean).map(Number)
-    if (!numbers.length) continue
-    const label = `drill-${providerId}`
-    const linked = (await rpc({ LinkProviderAccountProfile: { provider: providerId, label, path: resolve(need(`--${providerId}-profile-dir`)) } })).ProviderAccountProfile.profile
-    if (providerDescriptor(providerId)?.hosts_third_party_models) {
-      await rpc({ RefreshProviderAccountProfile: { provider: providerId, account_profile: linked.profile_id } })
-      const listed = (await rpc({ ListProviderAccountProfiles: { provider: providerId } })).ProviderAccountProfilesListed.profiles.find(p => p.label === label)
-      linkedProfiles.set(providerId, listed?.profile_id ?? linked.profile_id)
-      note(`${providerId}-linked`, { profile: linked.profile_id })
-    } else {
-      linkedProfiles.set(providerId, label)
-      note(`${providerId}-linked`)
-    }
-    for (const n of numbers) assignedProvider.set(n, providerId)
-  }
+  const providerProfiles = await initializeProcessAdmissionProviders(providerPlan, {
+    rpc,
+    readLoginToken: file => readFileSync(file, "utf8").trim(),
+    note,
+  })
+  const providerOf = n => providerPlan.assignedProvider.get(n) ?? providerPlan.defaultProvider
   const agents = []
-  for (let n = 1; n <= agentCount; n++) {
-    const provider = assignedProvider.get(n) ?? defaultProvider
-    const thirdPartyHost = Boolean(providerDescriptor(provider)?.hosts_third_party_models)
-    const defaultModel = provider === defaultProvider
-      ? (flags.get(`--${provider}-model`) ?? "claude-haiku-5-5")
-      : thirdPartyHost
-        ? (flags.get(`--${provider}-model`) ?? "opencode-go/deepseek-v4.1-flash")
-        : (flags.get(`--${provider}-model`) ?? "gpt-6-luna")
-    const choice = provider === defaultProvider
-      ? { account_profile: claudeProfile, model: defaultModel }
-      : thirdPartyHost
-        ? { account_profile: linkedProfiles.get(provider), model: defaultModel }
-        : { account_profile: linkedProfiles.get(provider), model: defaultModel, effort: flags.get(`--${provider}-effort`) ?? "low" }
+  for (let n = 1; n <= providerPlan.agentCount; n++) {
+    const { provider, choice } = buildProcessAdmissionSpawnChoice(providerPlan, providerProfiles, n)
     const spawned = (await rpc({ SpawnAgent: { session_id: sessionId, provider, ...choice, permission_level: "yolo", alias: `builder${n}` } })).AgentSpawned.agent
     note("agent", { n, provider, id: spawned.id, model: choice.model })
     agents.push(spawned)
@@ -491,9 +465,9 @@ done
     const [file, marker] = spec.split(":")
     const started = Date.now()
     // A Codex agent gets <name>-codex.txt and ends by writing answer-bN.txt (its transcripts are not read).
-    const templateFor = n => readFileSync(resolve(codexNumbers.includes(n) ? file.replace(/\.txt$/, "-codex.txt") : file), "utf8")
+    const templateFor = n => readFileSync(resolve(providerOf(n) === "codex" ? file.replace(/\.txt$/, "-codex.txt") : file), "utf8")
     await Promise.all(agents.map((target, i) => ask(templateFor(i + 1).replaceAll("{N}", String(i + 1)), target)))
-    await Promise.all(agents.map((_, i) => until(() => codexNumbers.includes(i + 1) ? existsSync(join(work, `answer-b${i + 1}.txt`)) : transcripts().includes(`${marker}_b${i + 1}`), `agent ${i + 1} answer ${marker}`, Number(flags.get("--wait-s") ?? 900) * 1000)
+    await Promise.all(agents.map((_, i) => until(() => providerOf(i + 1) === "codex" ? existsSync(join(work, `answer-b${i + 1}.txt`)) : transcripts().includes(`${marker}_b${i + 1}`), `agent ${i + 1} answer ${marker}`, Number(flags.get("--wait-s") ?? 900) * 1000)
       .then(() => note("answered", { agent: i + 1, marker, seconds: ((Date.now() - started) / 1000).toFixed(1) }))))
     report[`round_${marker}_s`] = (Date.now() - started) / 1000
   }
