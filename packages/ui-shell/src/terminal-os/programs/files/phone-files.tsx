@@ -5,6 +5,7 @@ import { localDay } from "../../local-time.js"
 import { Icon } from "../../icon.js"
 import { useLayoutEffect, useRef, type ReactNode } from "react"
 import { LoadingMark } from "../../loading-mark.js"
+import { ActionControl } from "../../action-control.js"
 import { useServiceHistory } from "../use-service-history.js"
 import type { EntryContext } from "./files-entry.js"
 import { EntryGlyph } from "./files-entry.js"
@@ -33,15 +34,15 @@ export function PhoneFiles({ folder, active, read, context, viewer, restore }: P
   }, [folder, active, read.listing])
   return <div data-phone-files>
     <span hidden data-phone-service-subtitle>{active ?? folder}</span>
-    <button hidden type="button" data-phone-service-back disabled={!back} onClick={back}>Back</button>
-    <button hidden type="button" data-phone-service-forward disabled={!forward} onClick={forward}>Forward</button>
+    <ActionControl action="files.navigate"><button hidden type="button" data-phone-service-back disabled={!back} onClick={back}>Back</button></ActionControl>
+    <ActionControl action="files.navigate"><button hidden type="button" data-phone-service-forward disabled={!forward} onClick={forward}>Forward</button></ActionControl>
     <div hidden={!!active} className="phone-files-list" ref={list} onScroll={e => { if (!active) positions.current.set(folder, e.currentTarget.scrollTop) }}>
       {read.listing?.entries.map(entry => <div key={entry.path} className="phone-file-row">
-        <button type="button" data-files-entry={entry.path} data-files-kind={entry.kind} aria-pressed={context.selected.has(entry.path)} aria-selected={context.selected.has(entry.path)} data-files-dimmed={context.cut.has(entry.path) ? "" : undefined} onClick={() => context.open(entry)}><EntryGlyph entry={entry} />
+        <ActionControl action="files.entry"><button type="button" data-files-entry={entry.path} data-files-kind={entry.kind} aria-pressed={context.selected.has(entry.path)} aria-selected={context.selected.has(entry.path)} data-files-dimmed={context.cut.has(entry.path) ? "" : undefined} onClick={() => context.open(entry)}><EntryGlyph entry={entry} />
           <span>{entry.name}</span>
           {entry.kind === "file" ? <small>{byteLabel(entry.size)}</small> : entry.modifiedMs !== null && <small>{localDay(entry.modifiedMs)}</small>}
-        </button>
-        <button type="button" aria-label={`Actions for ${entry.name}`} onClick={e => context.menu(entry, e.clientX, e.clientY)}><Icon name="more-vertical" /></button>
+        </button></ActionControl>
+        <ActionControl action="files.entry"><button type="button" aria-label={`Actions for ${entry.name}`} onClick={e => context.menu(entry, e.clientX, e.clientY)}><Icon name="more-vertical" /></button></ActionControl>
       </div>)}
       {folderLoading(read) && <LoadingMark />}
       {!read.listing && read.refusal && <p role="alert">{read.refusal}</p>}

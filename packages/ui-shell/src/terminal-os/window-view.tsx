@@ -8,6 +8,7 @@ import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as R
 
 import { minimumFloatSize, activeTabForFrame, arrangementColumn, displayedTabArrangement, isTabPutAway, tabArrangementOf, tabsForFrame, visibleTabsForFrame, type Arrangement, type PlacedWindow, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 
+import { ActionControl } from "./action-control.js"
 import { usePanelResize } from "./use-panel-resize.js"
 import { Icon } from "./icon.js"
 import { TabArrangementPopover } from "./lazy-surfaces.js"
@@ -132,15 +133,17 @@ export function WindowView({ phone, hidden, putAway = false, activeMachineId = n
                 const audio = tabAudio?.(entry) ?? null
                 return (
                   <div key={entry.id} className={`window-tab${entry.id === active.id ? " active" : ""}${split?.slots.includes(entry.id) ? " split-visible" : ""}${hidden ? " tab-source-hidden" : ""}${audio?.playing ? " playing-audio" : ""}`} data-tab-shell={entry.id} data-tab-audio={audio?.playing ? "playing" : undefined}>
-                    <button type="button" className="window-tab-main" data-action="select-tab" data-tab-id={entry.id} aria-current={entry.id === active.id ? "true" : undefined} aria-label={tabLabel(entry)} data-tooltip={tabLabel(entry)} data-tooltip-overflow=".window-tab-label"
-                      onPointerDown={event => tabDrag.begin(frame.id, entry.id, event)}
-                      onClick={() => { if (!tabDrag.consumeClick(entry.id)) actions.selectTab(frame.id, entry.id) }}>
-                      <span className="window-tab-icon"><Icon name={windowIcon(entry)} /></span>
-                      <span className="window-tab-label">{title}</span>
-                      {entry.id !== active.id && status ? <AgentDot status={status} role="img" aria-hidden={false} aria-label={status === "waiting" ? "Waiting" : "Unread reply"} data-tab-unread={status === "unread" ? "" : undefined} data-tab-waiting={status === "waiting" ? "" : undefined} /> : null}
-                    </button>
+                    <ActionControl action="tab.select">
+                      <button type="button" className="window-tab-main" data-action="select-tab" data-tab-id={entry.id} aria-current={entry.id === active.id ? "true" : undefined} aria-label={tabLabel(entry)} data-tooltip={tabLabel(entry)} data-tooltip-overflow=".window-tab-label"
+                        onPointerDown={event => tabDrag.begin(frame.id, entry.id, event)}
+                        onClick={() => { if (!tabDrag.consumeClick(entry.id)) actions.selectTab(frame.id, entry.id) }}>
+                        <span className="window-tab-icon"><Icon name={windowIcon(entry)} /></span>
+                        <span className="window-tab-label">{title}</span>
+                        {entry.id !== active.id && status ? <AgentDot status={status} role="img" aria-hidden={false} aria-label={status === "waiting" ? "Waiting" : "Unread reply"} data-tab-unread={status === "unread" ? "" : undefined} data-tab-waiting={status === "waiting" ? "" : undefined} /> : null}
+                      </button>
+                    </ActionControl>
                     {audio?.playing ? <button type="button" className="window-tab-action window-tab-audio" data-action="mute-window-audio" aria-label={`Mute audio in ${tabLabel(entry)}`} data-tooltip="Mute audio" onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); audio.mute() }}><Icon name="speaker" /></button> : null}
-                    <button type="button" className="window-tab-action window-tab-close" data-action="close-tab" data-tooltip-shortcut="closeWindowTab" aria-label={`Close ${tabLabel(entry)} tab`} data-tooltip={`Close ${tabLabel(entry)}`} onClick={() => actions.closeTab(frame.id, entry.id)}><Icon name="close" /></button>
+                    <ActionControl action="tab.close"><button type="button" className="window-tab-action window-tab-close" data-action="close-tab" data-tooltip-shortcut="closeWindowTab" aria-label={`Close ${tabLabel(entry)} tab`} data-tooltip={`Close ${tabLabel(entry)}`} onClick={() => actions.closeTab(frame.id, entry.id)}><Icon name="close" /></button></ActionControl>
                   </div>
                 )
               })())}
@@ -159,14 +162,14 @@ export function WindowView({ phone, hidden, putAway = false, activeMachineId = n
           {actions.returnWindow ? <button type="button" className="window-action window-return-action" data-tooltip="Return to Chariox" aria-label="Return window to Chariox" onClick={actions.returnWindow}><Icon name="return" /></button> : <>
           {arrangeable ? (
             <span ref={arrangeSlot} className="window-tab-arrangement-slot">
-              <button type="button" className={`window-action${tabArrangementOf(frame) ? " active" : ""}`} data-window-tab-arrangement={frame.id} data-tooltip-shortcut="arrangeWindowTabs" data-tooltip={arranging ? undefined : "Arrange tabs"} aria-label="Arrange tabs in window" aria-expanded={arranging} onClick={() => setArranging(open => !open)}><Icon name="grid" /></button>
+              <ActionControl action="window.arrange_tabs"><button type="button" className={`window-action${tabArrangementOf(frame) ? " active" : ""}`} data-window-tab-arrangement={frame.id} data-tooltip-shortcut="arrangeWindowTabs" data-tooltip={arranging ? undefined : "Arrange tabs"} aria-label="Arrange tabs in window" aria-expanded={arranging} onClick={() => setArranging(open => !open)}><Icon name="grid" /></button></ActionControl>
               {arranging ? createPortal(<TabArrangementPopover anchor={arrangeSlot.current} frame={frame} onClose={() => setArranging(false)} onApply={draft => { actions.arrangeTabs(frame.id, draft); setArranging(false) }} />, arrangeSlot.current?.closest(".shell") ?? document.body) : null}
             </span>
           ) : null}
-          <button type="button" className="window-action" data-action="popout-window" data-window-popout={frame.id} data-tooltip-shortcut="popOutWindow" data-tooltip="Open window in a browser tab" aria-label="Open window in another browser tab" onClick={() => actions.popOutWindow(frame.id)}><Icon name="popout" /></button>
-          <button type="button" className="window-action" data-action="minimize-window" data-tooltip="Minimize window" data-tooltip-shortcut="minimizeWindow" aria-label="Minimize window" onClick={() => actions.minimizeWindow(frame.id)}><Icon name="minus" /></button>
-          <button type="button" className="window-action" data-action="maximize-window" data-tooltip-shortcut="maximizeWindow" data-tooltip={frame.maximized ? "Restore window" : "Maximize window"} aria-label={frame.maximized ? "Restore window" : "Maximize window"} onClick={() => actions.maximizeWindow(frame.id)}><Icon name={frame.maximized ? "fullscreen-exit" : "maximize"} /></button>
-          <button type="button" className="window-action" data-action="close-window" data-tooltip="Close window" data-tooltip-shortcut="closeWindow" aria-label="Close window" onClick={() => actions.closeWindow(frame.id)}><Icon name="close" /></button>
+          <ActionControl action="window.popout"><button type="button" className="window-action" data-action="popout-window" data-window-popout={frame.id} data-tooltip-shortcut="popOutWindow" data-tooltip="Open window in a browser tab" aria-label="Open window in another browser tab" onClick={() => actions.popOutWindow(frame.id)}><Icon name="popout" /></button></ActionControl>
+          <ActionControl action="window.minimize"><button type="button" className="window-action" data-action="minimize-window" data-tooltip="Minimize window" data-tooltip-shortcut="minimizeWindow" aria-label="Minimize window" onClick={() => actions.minimizeWindow(frame.id)}><Icon name="minus" /></button></ActionControl>
+          <ActionControl action="window.maximize"><button type="button" className="window-action" data-action="maximize-window" data-tooltip-shortcut="maximizeWindow" data-tooltip={frame.maximized ? "Restore window" : "Maximize window"} aria-label={frame.maximized ? "Restore window" : "Maximize window"} onClick={() => actions.maximizeWindow(frame.id)}><Icon name={frame.maximized ? "fullscreen-exit" : "maximize"} /></button></ActionControl>
+          <ActionControl action="window.close"><button type="button" className="window-action" data-action="close-window" data-tooltip="Close window" data-tooltip-shortcut="closeWindow" aria-label="Close window" onClick={() => actions.closeWindow(frame.id)}><Icon name="close" /></button></ActionControl>
           </>}
         </span>
       </header>}

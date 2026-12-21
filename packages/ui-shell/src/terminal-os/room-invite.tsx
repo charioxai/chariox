@@ -3,6 +3,7 @@
 // the Collaborators panel's Invite dialog: the access level and expiry the person picks, then the link to copy.
 import { useContext, useState } from "react"
 import type { CollaborationLevel, KernelId, Navigator } from "@chariox/terminal-domain"
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { KernelStatus } from "./kernel-status.js"
 import { Overlay } from "./overlay.js"
@@ -35,7 +36,7 @@ export function RoomInvite({ navigator, kernelId, roomId, title, close }: { read
         <fieldset disabled={busy} style={{ margin: 0, padding: 0, border: 0, minWidth: 0 }}>
           <div className="room-setup-list">
             <div className="room-setup-row room-invite-access"><Icon name="people" /><span className="room-setup-label">Access</span>
-              <div className="agent-option-choices" role="radiogroup" aria-label="Access">{levels.map(item => <button key={item.level} type="button" role="radio" aria-checked={item.level === level} className={`agent-option-choice${item.level === level ? " selected" : ""}`} onClick={() => choose(setLevel)(item.level)}><span>{item.name}</span><span>{item.line}</span></button>)}</div>
+              <div className="agent-option-choices" role="radiogroup" aria-label="Access">{levels.map(item => <ActionControl key={item.level} action="room.invite"><button type="button" role="radio" aria-checked={item.level === level} className={`agent-option-choice${item.level === level ? " selected" : ""}`} onClick={() => choose(setLevel)(item.level)}><span>{item.name}</span><span>{item.line}</span></button></ActionControl>)}</div>
             </div>
             <label className="room-setup-row settings-accounts-kernel"><Icon name="history" /><span className="room-setup-label">Expires in</span>
               <select aria-label="Expires in" value={expiresInMs} onChange={event => choose(setExpiresInMs)(Number(event.target.value))}>{expiries.map(item => <option key={item.ms} value={item.ms}>{item.label}</option>)}</select><Icon name="chevron" /></label>
@@ -43,7 +44,7 @@ export function RoomInvite({ navigator, kernelId, roomId, title, close }: { read
         </fieldset>
         {link !== null && <div className="room-setup-row"><Icon name="paperclip" /><span className="room-setup-label">Link</span>
           <input className="ui-input" readOnly aria-label="Invite link" data-invite-link value={link} onFocus={event => event.currentTarget.select()} /></div>}
-        <div className="dialog-actions">{link !== null && clipboard ? <button type="button" className="button-secondary" data-action="copy-invite-link" onClick={() => { void clipboard.writeText(link).then(() => setCopied(true), error => reportUiError("room-invite.copy", error)) }}><Icon name="copy" />{copied ? "Copied" : "Copy"}</button> : null}<button type="submit" className="button-inverted" disabled={busy} aria-busy={busy}>{busy && <KernelStatus connectivity={{ state: "connecting" }} busy />}{link === null ? "Create link" : "Done"}</button></div>
+        <div className="dialog-actions">{link !== null && clipboard ? <ActionControl action="room.invite"><button type="button" className="button-secondary" data-action="copy-invite-link" onClick={() => { void clipboard.writeText(link).then(() => setCopied(true), error => reportUiError("room-invite.copy", error)) }}><Icon name="copy" />{copied ? "Copied" : "Copy"}</button></ActionControl> : null}<ActionControl action="room.invite"><button type="submit" className="button-inverted" disabled={busy} aria-busy={busy}>{busy && <KernelStatus connectivity={{ state: "connecting" }} busy />}{link === null ? "Create link" : "Done"}</button></ActionControl></div>
       </form>
     </div>
   </Overlay>

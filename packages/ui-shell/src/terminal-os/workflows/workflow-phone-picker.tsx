@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Edge } from "@xyflow/react"
+import { ActionControl } from "../action-control.js"
 import { Overlay } from "../overlay.js"
 import type { GraphNode } from "./workflow-graph.js"
 import type { Inspector } from "./workflow-flow.js"
@@ -31,9 +32,9 @@ export default function WorkflowPhonePicker({nodes, edges, choose, close}: {
     })
   }
   return <Overlay className="phone-workflow-picker short-sheet" label="Select by name" onClose={close}>
-    {targets.map(target => <button key={`${target.type}\u0000${target.id}`} type="button" className="nav-row" data-phone-graph-target={target.id} onClick={event => {
+    {targets.map(target => <ActionControl key={`${target.type}\u0000${target.id}`} action="workflow.inspect"><button type="button" className="nav-row" data-phone-graph-target={target.id} onClick={event => {
       event.currentTarget.focus({preventScroll: true})
       choose(target)
-    }}>{target.label}</button>)}
+    }}>{target.label}</button></ActionControl>)}
   </Overlay>
 }

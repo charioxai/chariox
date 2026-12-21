@@ -4,6 +4,7 @@
 // last-change row with its Undo. Only React: Customize's chunk imports this without reaching the rest of the shell.
 import { useSyncExternalStore } from "react"
 
+import { ActionControl } from "../action-control.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { lastChangeOf, type LastChange } from "./appearance-last.js"
 
@@ -27,6 +28,6 @@ export function LastChangeRow({ last, look }: { readonly last: LastChange | null
   if (!last) return null
   const undo = () => void import("./appearance-resets.js").then(resets => resets.undoLast(look, last.undo))
   return <div className="settings-kernel-inventory" data-appearance-last>
-    <AppearanceRow name={last.title} sub={`${last.what} · ${last.at}`} trail={<button type="button" className="workflow-settings-button" data-action="undo-appearance" onClick={undo}>Undo</button>} />
+    <AppearanceRow name={last.title} sub={`${last.what} · ${last.at}`} trail={<ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-action="undo-appearance" onClick={undo}>Undo</button></ActionControl>} />
   </div>
 }

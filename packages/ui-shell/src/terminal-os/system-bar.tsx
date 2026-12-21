@@ -18,6 +18,7 @@ import { ProviderUsage } from "./provider-usage.js"
 import { MachineChip } from "./machine-chip.js"
 
 import { Icon } from "./icon.js"
+import { ActionControl } from "./action-control.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 
 type OpenRoomActivities = Readonly<Record<string, string | null>>
@@ -144,7 +145,7 @@ export function SystemBar({ clock, status, isPoppedOut = () => false, navigator,
   const visibleWindows = desk ? visibleDeskWindows(desk) : []
   return (
     <header className="system-bar" aria-label="System bar" {...cachedViewMarks("system-bar", true)}>
-      <span className="system-dock-slot"><button type="button" className="bar-button" data-action="toggle-dock" data-tooltip-shortcut="toggleDock" data-tooltip={dockAction} data-tooltip-placement="bottom" aria-label={dockAction} aria-expanded={!dockHidden} onClick={onToggleDock}><Icon name="panel" /></button></span>
+      <span className="system-dock-slot"><ActionControl action="dock.hide"><button type="button" className="bar-button" data-action="toggle-dock" data-tooltip-shortcut="toggleDock" data-tooltip={dockAction} data-tooltip-placement="bottom" aria-label={dockAction} aria-expanded={!dockHidden} onClick={onToggleDock}><Icon name="panel" /></button></ActionControl></span>
       <div ref={area} className={`system-window-area${collapsed ? " collapsed" : ""}${menuOpen ? " open" : ""}`}>
         <nav ref={strip} className="system-window-strip" aria-label="Open windows">
           {visibleWindows.map(frame => {
@@ -156,19 +157,19 @@ export function SystemBar({ clock, status, isPoppedOut = () => false, navigator,
             const audio = windowAudio?.(frame.id) ?? null
             return (
               <div key={frame.id} className={`system-window-reference${focused ? " active" : ""}${poppedOut ? " popped-out" : frame.minimized ? " minimized" : ""}${audio?.playing ? " playing-audio" : ""}`} data-window-audio={audio?.playing ? "playing" : undefined}>
-                <button type="button" className="system-window-reveal" data-action="reveal-window" data-reveal-window={frame.id} data-tooltip={poppedOut ? `${title}, open in browser tab` : title} data-tooltip-overflow="span" data-tooltip-icon-only data-tooltip-placement="bottom"
+                <ActionControl action="window.focus"><button type="button" className="system-window-reveal" data-action="reveal-window" data-reveal-window={frame.id} data-tooltip={poppedOut ? `${title}, open in browser tab` : title} data-tooltip-overflow="span" data-tooltip-icon-only data-tooltip-placement="bottom"
                   aria-label={`${poppedOut ? `${title}, open in browser tab` : frame.minimized ? `${title}, minimized` : title}${activity && activity !== "idle" ? `, ${activity.replace("-", " ")}` : ""}${audio?.playing ? ", playing audio" : ""}`} aria-current={focused ? "true" : undefined} onClick={() => reveal(frame)}>
                   <Icon name={windowIcon(tab)} />
                   <span className="system-window-label">{title}</span>
                   {poppedOut ? <Icon name="popout" className="window-reference-popout" /> : null}
-                </button>
+                </button></ActionControl>
                 {audio?.playing ? <button type="button" className="system-window-audio" data-action="mute-system-window-audio" aria-label={`Mute audio in ${title}`} data-tooltip="Mute audio" data-tooltip-placement="bottom" onClick={() => audio.mute()}><Icon name="speaker" /></button> : null}
-                <button type="button" className="system-window-close" data-action="close-system-window" data-close-window={frame.id} aria-label={`Close ${title} window`} data-tooltip={`Close ${title}`} data-tooltip-placement="bottom" onClick={() => close(frame)}><Icon name="close" /></button>
+                <ActionControl action="window.close"><button type="button" className="system-window-close" data-action="close-system-window" data-close-window={frame.id} aria-label={`Close ${title} window`} data-tooltip={`Close ${title}`} data-tooltip-placement="bottom" onClick={() => close(frame)}><Icon name="close" /></button></ActionControl>
               </div>
             )
           })}
         </nav>
-        <button type="button" ref={menuTrigger} className={`bar-button window-overflow-button${menuOpen ? " active" : ""}`} data-action="window-switcher" aria-label="Open windows" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen(open => !open)}><Icon name="cascade" /></button>
+        <ActionControl action="window.focus"><button type="button" ref={menuTrigger} className={`bar-button window-overflow-button${menuOpen ? " active" : ""}`} data-action="window-switcher" aria-label="Open windows" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen(open => !open)}><Icon name="cascade" /></button></ActionControl>
         {menuOpen && desk ? createPortal(
           <div ref={menu} className="provider-menu window-reference-menu" role="menu" aria-label="Open windows">
             <div className="provider-account-list">
@@ -180,11 +181,11 @@ export function SystemBar({ clock, status, isPoppedOut = () => false, navigator,
                 const activity = activities[frame.id] ?? null
                 return (
                   <div key={frame.id} className={`provider-account window-menu-reference${focused ? " active" : ""}`}>
-                    <button type="button" role="menuitem" className="window-menu-reveal" data-reveal-window={frame.id} aria-label={`${poppedOut ? `${title}, open in browser tab` : frame.minimized ? `${title}, minimized` : title}${activity && activity !== "idle" ? `, ${activity.replace("-", " ")}` : ""}`} onClick={() => reveal(frame)}>
+                    <ActionControl action="window.focus"><button type="button" role="menuitem" className="window-menu-reveal" data-reveal-window={frame.id} aria-label={`${poppedOut ? `${title}, open in browser tab` : frame.minimized ? `${title}, minimized` : title}${activity && activity !== "idle" ? `, ${activity.replace("-", " ")}` : ""}`} onClick={() => reveal(frame)}>
                       <span className="provider-account-copy window-menu-copy"><Icon name={windowIcon(tab)} /><span className="provider-account-name">{title}</span></span>
                       <span className="provider-account-usage">{poppedOut ? "Browser tab" : focused ? "Focused" : frame.minimized ? "Minimized" : "Open"}</span>
-                    </button>
-                    <button type="button" role="menuitem" className="system-window-close" data-action="close-system-window" data-close-window={frame.id} aria-label={`Close ${title} window`} onClick={() => close(frame)}><Icon name="close" /></button>
+                    </button></ActionControl>
+                    <ActionControl action="window.close"><button type="button" role="menuitem" className="system-window-close" data-action="close-system-window" data-close-window={frame.id} aria-label={`Close ${title} window`} onClick={() => close(frame)}><Icon name="close" /></button></ActionControl>
                   </div>
                 )
               })}
@@ -194,15 +195,15 @@ export function SystemBar({ clock, status, isPoppedOut = () => false, navigator,
       </div>
       {status}
       <MachineChip navigator={navigator} kernels={outline} desk={desk} {...(updateBadge ? { updateBadge } : {})} />
-      <button type="button" className={`bar-button desks-button${deskOverviewOpen ? " active" : ""}${hiddenDeskAudio ? " has-audio" : ""}`} data-action="desk-overview" data-hidden-desk-audio={hiddenDeskAudio ? "true" : undefined} data-tooltip-shortcut="deskOverview" data-tooltip-placement="bottom" data-tooltip={hiddenDeskAudio ? "Desks · Audio playing on another desk" : "Desks"} aria-label={hiddenDeskAudio ? "Desks, audio playing on another desk" : "Desks"} aria-pressed={deskOverviewOpen} onClick={onDesks}><Icon name="desks" />{hiddenDeskAudio ? <span className="desks-audio-dot" aria-hidden="true" /> : null}</button>
+      <ActionControl action="desk.overview"><button type="button" className={`bar-button desks-button${deskOverviewOpen ? " active" : ""}${hiddenDeskAudio ? " has-audio" : ""}`} data-action="desk-overview" data-hidden-desk-audio={hiddenDeskAudio ? "true" : undefined} data-tooltip-shortcut="deskOverview" data-tooltip-placement="bottom" data-tooltip={hiddenDeskAudio ? "Desks · Audio playing on another desk" : "Desks"} aria-label={hiddenDeskAudio ? "Desks, audio playing on another desk" : "Desks"} aria-pressed={deskOverviewOpen} onClick={onDesks}><Icon name="desks" />{hiddenDeskAudio ? <span className="desks-audio-dot" aria-hidden="true" /> : null}</button></ActionControl>
       <span className="system-divider provider-divider" aria-hidden="true" />
       <div className="system-accounts">
         <ProviderUsage navigator={navigator} storage={storage} principal={principal} />
         <span className="system-divider" aria-hidden="true" />
-        <button type="button" className={`bar-button topbar-pin${topBarAutoHide ? "" : " active pinned"}`} data-action="toggle-topbar" data-tooltip-shortcut="toggleTopBar" data-tooltip-placement="bottom" data-tooltip={topBarAction} aria-label={topBarAction} aria-pressed={!topBarAutoHide} onClick={onToggleTopBar}><Icon name="pin" /></button>
-        <button type="button" className={`bar-button${headersHidden ? " active" : ""}`} data-action="toggle-headers" data-tooltip-shortcut="toggleHeaders" data-tooltip-placement="bottom" data-tooltip={headersAction} aria-label={headersAction} aria-pressed={headersHidden} onClick={onToggleHeaders}><Icon name={headersHidden ? "eye" : "eye-closed"} /></button>
-        <button type="button" className="bar-button" data-action="shortcut-help" data-tooltip-shortcut="shortcutHelp" data-tooltip-placement="bottom" data-tooltip="Shortcuts" aria-label="Shortcuts" onClick={onShortcuts}><Icon name="keyboard" /></button>
-        <button type="button" className={`bar-button${fullscreen ? " active" : ""}`} data-action="toggle-fullscreen" data-tooltip-shortcut="toggleFullscreen" data-tooltip-placement="bottom" data-tooltip={fullscreenAction} aria-label={fullscreenAction} aria-pressed={fullscreen} onClick={onToggleFullscreen}><Icon name={fullscreen ? "fullscreen-exit" : "maximize"} /></button>
+        <ActionControl action="bar.fixed"><button type="button" className={`bar-button topbar-pin${topBarAutoHide ? "" : " active pinned"}`} data-action="toggle-topbar" data-tooltip-shortcut="toggleTopBar" data-tooltip-placement="bottom" data-tooltip={topBarAction} aria-label={topBarAction} aria-pressed={!topBarAutoHide} onClick={onToggleTopBar}><Icon name="pin" /></button></ActionControl>
+        <ActionControl action="headers.show"><button type="button" className={`bar-button${headersHidden ? " active" : ""}`} data-action="toggle-headers" data-tooltip-shortcut="toggleHeaders" data-tooltip-placement="bottom" data-tooltip={headersAction} aria-label={headersAction} aria-pressed={headersHidden} onClick={onToggleHeaders}><Icon name={headersHidden ? "eye" : "eye-closed"} /></button></ActionControl>
+        <ActionControl action="shortcuts.open"><button type="button" className="bar-button" data-action="shortcut-help" data-tooltip-shortcut="shortcutHelp" data-tooltip-placement="bottom" data-tooltip="Shortcuts" aria-label="Shortcuts" onClick={onShortcuts}><Icon name="keyboard" /></button></ActionControl>
+        <ActionControl action="shell.fullscreen"><button type="button" className={`bar-button${fullscreen ? " active" : ""}`} data-action="toggle-fullscreen" data-tooltip-shortcut="toggleFullscreen" data-tooltip-placement="bottom" data-tooltip={fullscreenAction} aria-label={fullscreenAction} aria-pressed={fullscreen} onClick={onToggleFullscreen}><Icon name={fullscreen ? "fullscreen-exit" : "maximize"} /></button></ActionControl>
         {clock}
         {topBarRight && topBarRight.length > 0 && topBarSlotContext ? (
           <>

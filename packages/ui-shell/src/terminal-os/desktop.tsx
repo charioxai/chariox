@@ -8,6 +8,7 @@ import { createPortal } from "react-dom"
 
 import { activeTabForFrame, desktopLayout, displayedTabArrangement, frameMachineOwner, isFramePutAway, tabsForFrame, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 
+import { ActionControl } from "./action-control.js"
 import type { MachineAppEntry } from "./machine-apps.js"
 import type { FavoriteEntries } from "./favorite-entries.js"
 import type { ShellOpeners } from "./shell-openers.js"
@@ -114,9 +115,11 @@ export function Desktop({ favorites, favoriteActions, apps, openApp, builtins, d
           {apps.map(app => <DesktopInstalledTile key={app.key} app={app} onOpen={openApp} onMenu={builtins.menu} />)}
           {tiles.map(tile => <div key={tile.key} className={`desktop-tile desktop-favorite-tile desktop-${tile.kind}-tile`} data-desktop-tile-key={tile.key} data-desktop-room={tile.kind === "room" ? tile.id : undefined} data-desktop-project={tile.kind === "project" ? tile.id : undefined}>
             <span className={`desktop-icon-bubble desktop-${tile.kind}-icon`}><Icon name={tile.icon} /></span>
-            <span className="desktop-tile-caption"><strong>{tile.title}</strong><button type="button" className="desktop-tile-star" aria-label={`Remove from favorites: ${tile.title}`} onClick={tile.unpin}><Icon name="star" /></button></span>
+            <span className="desktop-tile-caption"><strong>{tile.title}</strong>{tile.kind === "project"
+              ? <ActionControl action="project.pin"><button type="button" className="desktop-tile-star" aria-label={`Remove from favorites: ${tile.title}`} onClick={tile.unpin}><Icon name="star" /></button></ActionControl>
+              : <ActionControl action="room.star"><button type="button" className="desktop-tile-star" aria-label={`Remove from favorites: ${tile.title}`} onClick={tile.unpin}><Icon name="star" /></button></ActionControl>}</span>
             {/* The tile's open action and its star are two buttons side by side, never one inside the other. */}
-            <button type="button" className="desktop-tile-open" data-action="open-favorite"
+            <ActionControl action={tile.kind === "project" ? "project.open" : "room.open"}><button type="button" className="desktop-tile-open" data-action="open-favorite"
               onContextMenu={phone ? event => {
                 event.preventDefault()
                 revealUnpin(event.currentTarget)
@@ -132,7 +135,7 @@ export function Desktop({ favorites, favoriteActions, apps, openApp, builtins, d
                 cancelWarm()
                 if (phone && event.detail && event.timeStamp - pressedAt.current >= 500) revealUnpin(event.currentTarget)
                 else tile.open()
-              }} />
+              }} /></ActionControl>
           </div>)}
         </div>
       </div>

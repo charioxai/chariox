@@ -4,6 +4,7 @@
 import { useState } from "react"
 import type { RepositoryListing, SkillCatalogAction, SkillCatalogView, SkillCollisionAction, SkillInstallSource, SkillProjection, SkillScope, SkillSelection } from "@chariox/terminal-domain"
 
+import { ActionControl } from "../action-control.js"
 import { packageNameFor, updateSource } from "./skills-text.js"
 
 type Stage = (scope: SkillScope, actions: SkillCatalogAction[]) => void
@@ -49,7 +50,7 @@ export function InstallForm({ catalog, scope, disabled, preset, stage }: { reado
         <option value="">Ungrouped</option>{packages.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
       </select>
     </> : null}
-    <span className="skills-form-actions"><button type="submit" className="button-inverted" disabled={disabled}>{preset.kind === "update" ? "Review update" : "Review install"}</button></span>
+    <span className="skills-form-actions"><ActionControl action="skills.manage"><button type="submit" className="button-inverted" disabled={disabled}>{preset.kind === "update" ? "Review update" : "Review install"}</button></ActionControl></span>
   </form>
 }
 
@@ -79,8 +80,8 @@ export function RepositoryImport({ listing, disabled, find, clear, stage, scope 
       {listing.skipped.map(skip => <div key={skip.path} className="skills-note">Skipped {skip.path || "the repository root"}: {skip.reason}</div>)}
     </> : null}
     <span className="skills-form-actions">
-      <button type="submit" className="button-inverted" disabled={disabled || (listing !== null && chosen.length === 0)}>{listing ? "Review install" : "Find skills"}</button>
-      {listing ? <button type="button" className="button-secondary" onClick={clear}>Choose another repository</button> : null}
+      <ActionControl action="skills.manage"><button type="submit" className="button-inverted" disabled={disabled || (listing !== null && chosen.length === 0)}>{listing ? "Review install" : "Find skills"}</button></ActionControl>
+      {listing ? <ActionControl action="skills.manage"><button type="button" className="button-secondary" onClick={clear}>Choose another repository</button></ActionControl> : null}
     </span>
   </form>
 }
@@ -99,8 +100,8 @@ export function NativeImport({ selection, catalog, projectId, disabled, stage, d
     <select className="ui-select" aria-label="If the name is taken" value={collision} onChange={event => setCollision(event.target.value)}><option value="reject">Refuse a name that is taken</option><option value="rename">Install under another name</option><option value="replace">Replace the installed skill</option></select>
     {collision !== "reject" ? <input className="ui-input" aria-label={collision === "rename" ? "New name" : "Installed skill to replace"} required value={name} onChange={event => setName(event.target.value)} /> : null}
     <span className="skills-form-actions">
-      <button type="submit" className="button-inverted" disabled={disabled || !current}>Review import</button>
-      <button type="button" className="button-secondary" onClick={done}>Cancel</button>
+      <ActionControl action="skills.manage"><button type="submit" className="button-inverted" disabled={disabled || !current}>Review import</button></ActionControl>
+      <ActionControl action="skills.manage"><button type="button" className="button-secondary" onClick={done}>Cancel</button></ActionControl>
     </span>
   </form>
 }
@@ -109,6 +110,6 @@ export function PackageForm({ scope, disabled, stage }: { readonly scope: SkillS
   const [name, setName] = useState("")
   return <form className="skills-form skills-inline" aria-label="Create a package" onSubmit={event => { event.preventDefault(); stage(scope, [{ action: "create_package", package_id: crypto.randomUUID(), name }]) }}>
     <input className="ui-input" aria-label="Package name" required value={name} placeholder="New package" onChange={event => setName(event.target.value)} />
-    <button type="submit" className="button-inverted" disabled={disabled}>Create package</button>
+    <ActionControl action="skills.manage"><button type="submit" className="button-inverted" disabled={disabled}>Create package</button></ActionControl>
   </form>
 }

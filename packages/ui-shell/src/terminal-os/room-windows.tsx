@@ -7,11 +7,16 @@ import { useRef } from "react"
 import type { Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { deskName, tabsForFrame, type ShellState } from "@chariox/terminal-os-model"
 
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
 import type { RoomLaunch } from "./prepared-rooms.js"
+import { overviewStyles } from "./overview-styles.js"
+import { installOverviewStyles } from "./shell-sheets.js"
 import { useStore } from "./use-store.js"
 import { useWindowPreviews } from "./use-window-previews.js"
+
+installOverviewStyles(overviewStyles)
 
 export function roomWindows(state: ShellState) {
   const out: { readonly desk: ShellState["desks"][number]; readonly frame: ShellState["desks"][number]["windows"][number]; readonly tab: ReturnType<typeof tabsForFrame>[number] }[] = []
@@ -65,7 +70,7 @@ export function RoomWindows({ state, navigator, outline, choose, openRoom, newRo
           <small>{subtitle}</small>
         </div>
       })}
-      <button type="button" className="window-card new-window-card" data-action="open-new-room" onClick={newRoom}><Icon name="plus" /><strong>New Room</strong></button>
+      <ActionControl action="room.new"><button type="button" className="window-card new-window-card" data-action="open-new-room" onClick={newRoom}><Icon name="plus" /><strong>New Room</strong></button></ActionControl>
     </div>
   </Overlay>
 }

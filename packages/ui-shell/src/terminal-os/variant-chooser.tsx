@@ -5,6 +5,7 @@ import { useMemo, useRef } from "react"
 import { createPortal } from "react-dom"
 import { formatServiceTierLabel, serviceTierChoices, type KernelLaunch, type ProfileChoice, type ProviderModelServiceTier } from "@chariox/terminal-domain"
 
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { submenuParents, useChoiceMenu } from "./use-choice-menu.js"
 
@@ -92,8 +93,7 @@ export function VariantChooser({
             {variants.map(choice => {
               const selected = choice.value === selectedVariant || choice.label === selectedVariant
               return (
-                <button
-                  key={choice.value}
+                <ActionControl key={choice.value} action="agent.setting"><button
                   data-value={choice.value}
                   type="button"
                   role="menuitemradio"
@@ -105,7 +105,7 @@ export function VariantChooser({
                   onClick={() => { onChooseVariant(choice.value); anchor.focus() }}
                 >
                   <span>{choice.label}</span>
-                </button>
+                </button></ActionControl>
               )
             })}
           </div>
@@ -114,7 +114,7 @@ export function VariantChooser({
           <div className={`variant-chooser-section${hasVariants ? " variant-chooser-section-divided" : ""}`} role="group" aria-label="Speed">
             <div className="choice-section-label">Speed</div>
             {showProviderDefault ? (
-              <button
+              <ActionControl action="agent.setting"><button
                 type="button"
                 role="menuitemradio"
                 aria-checked={providerDefaultSelected}
@@ -125,9 +125,9 @@ export function VariantChooser({
                 onClick={() => { onChooseServiceTier(""); anchor.focus() }}
               >
                 <span>Provider default</span>
-              </button>
+              </button></ActionControl>
             ) : null}
-            <button
+            <ActionControl action="agent.setting"><button
               type="button"
               role="menuitemradio"
               aria-checked={standardSelected}
@@ -138,12 +138,11 @@ export function VariantChooser({
               onClick={() => { onChooseServiceTier("standard"); anchor.focus() }}
             >
               <span>Standard</span>
-            </button>
+            </button></ActionControl>
             {serviceTiers.map(tier => {
               const selected = selectedServiceTier === tier.id
               return (
-                <button
-                  key={tier.id}
+                <ActionControl key={tier.id} action="agent.setting"><button
                   type="button"
                   role="menuitemradio"
                   aria-checked={selected}
@@ -157,7 +156,7 @@ export function VariantChooser({
                 >
                   <Icon name="bolt" />
                   <span>{tier.name}</span>
-                </button>
+                </button></ActionControl>
               )
             })}
           </div>

@@ -8,6 +8,7 @@ import { personDocResource, type PersonDocRecord, type PersonDocDevice } from "@
 import { agentsPanelOf, defaultThemeId, formatShortcut, lookKit, themeColour, themes, type ThemeDocument } from "@chariox/terminal-os-model"
 import { tokenValueFits } from "@chariox/terminal-os-model/dist/tokens/token-value.js"
 
+import { ActionControl } from "../action-control.js"
 import { useResource } from "../data/use-resource.js"
 import { shownDock } from "../dock-apps.js"
 import { Icon } from "../icon.js"
@@ -165,10 +166,10 @@ export function AppearancePage({ services, onCustomize, phone = false, PhoneBack
           )
           if (!isOwn) {
             return (
-              <button key={theme.id} type="button" className={`theme-card${active === theme.id ? " selected" : ""}`} role="radio" aria-checked={active === theme.id} data-theme-card={theme.id} onClick={() => chooseTheme(theme.id)}>
+              <ActionControl key={theme.id} action="settings.theme"><button type="button" className={`theme-card${active === theme.id ? " selected" : ""}`} role="radio" aria-checked={active === theme.id} data-theme-card={theme.id} onClick={() => chooseTheme(theme.id)}>
                 {preview}
                 <span className="theme-card-name" data-owner-view-row>{theme.name}</span>
-              </button>
+              </button></ActionControl>
             )
           }
           return (
@@ -177,33 +178,33 @@ export function AppearancePage({ services, onCustomize, phone = false, PhoneBack
               <span className="theme-card-foot">
                 <span className="theme-card-name" data-owner-view-row>{theme.name}</span>
                 <small className="theme-card-badge">Own</small>
-                <button type="button" className="theme-card-menu" data-theme-menu={theme.id} aria-haspopup="menu" aria-expanded={ownMenu?.id === theme.id} aria-label={`Theme actions for ${theme.name}`} onClick={event => { event.stopPropagation(); openOwnMenu(theme.id, theme.name, event.currentTarget) }}>⋯</button>
+                <ActionControl action="settings.theme"><button type="button" className="theme-card-menu" data-theme-menu={theme.id} aria-haspopup="menu" aria-expanded={ownMenu?.id === theme.id} aria-label={`Theme actions for ${theme.name}`} onClick={event => { event.stopPropagation(); openOwnMenu(theme.id, theme.name, event.currentTarget) }}>⋯</button></ActionControl>
               </span>
             </div>
           )
         })}
         {creating
           ? <InlineThemeCard initial="" placeholder="New theme name" inputAttr="data-new-theme-name" cancelAttr="cancel-new-theme" saveAttr="save-new-theme" onCancel={() => setCreating(false)} onSave={createOwn} />
-          : <button type="button" className="theme-card theme-card-new" data-action="new-theme" disabled={!record} onClick={() => { setRenaming(null); setCreating(true) }}>
+          : <ActionControl action="settings.theme"><button type="button" className="theme-card theme-card-new" data-action="new-theme" disabled={!record} onClick={() => { setRenaming(null); setCreating(true) }}>
             <span className="theme-card-new-preview" aria-hidden="true">+</span>
             <span className="theme-card-name">New theme</span>
-          </button>}
+          </button></ActionControl>}
       </div>
       {ownMenu ? <ownMenu.module.OwnThemeMenu anchor={ownMenu.anchor} themeName={ownMenu.name} phone={phone} PhoneBack={PhoneBack} onClose={() => setOwnMenu(null)} onAction={action => runOwnAction(ownMenu.id, ownMenu.name, action)} /> : null}
       <LastChangeRow last={last} look={look} />
       <hr className="settings-window-rule" />
-      <button type="button" className="nav-row nav-row-primary" data-action="customize" disabled={!record} onClick={onCustomize}><AppearanceIcon name="sliders" /><span data-owner-view-row>Customize</span>{changes > 0 ? <small className="nav-row-count">{changes}</small> : null}<Icon name="chevron" /></button>
-      <button type="button" className="nav-row nav-row-primary" data-action="export-theme" disabled={!record} data-tooltip={`Export ${cards.find(theme => theme.id === active)?.name ?? "the theme"} with your changes: colours, type, sizes and fonts`} onClick={exportTheme}><Icon name="upload" /><span data-owner-view-row>Export</span><small className="nav-row-count">{exported ? `Exported ${exported.name} · ${exported.at}` : file}</small></button>
-      <button type="button" className="nav-row nav-row-primary" data-action="import-theme" aria-haspopup="menu" aria-expanded={importing !== null} data-tooltip="Import a theme" onClick={event => openImport(event.currentTarget)}><Icon name="download" /><span data-owner-view-row>Import</span><Icon name="chevron" /></button>
+      <ActionControl action="settings.theme"><button type="button" className="nav-row nav-row-primary" data-action="customize" disabled={!record} onClick={onCustomize}><AppearanceIcon name="sliders" /><span data-owner-view-row>Customize</span>{changes > 0 ? <small className="nav-row-count">{changes}</small> : null}<Icon name="chevron" /></button></ActionControl>
+      <ActionControl action="settings.theme"><button type="button" className="nav-row nav-row-primary" data-action="export-theme" disabled={!record} data-tooltip={`Export ${cards.find(theme => theme.id === active)?.name ?? "the theme"} with your changes: colours, type, sizes and fonts`} onClick={exportTheme}><Icon name="upload" /><span data-owner-view-row>Export</span><small className="nav-row-count">{exported ? `Exported ${exported.name} · ${exported.at}` : file}</small></button></ActionControl>
+      <ActionControl action="settings.theme"><button type="button" className="nav-row nav-row-primary" data-action="import-theme" aria-haspopup="menu" aria-expanded={importing !== null} data-tooltip="Import a theme" onClick={event => openImport(event.currentTarget)}><Icon name="download" /><span data-owner-view-row>Import</span><Icon name="chevron" /></button></ActionControl>
       {importing ? <importing.module.ImportMenu anchor={importing.anchor} look={look} phone={phone} PhoneBack={PhoneBack} onClose={() => setImporting(null)} onOutcome={outcome => setRefused(outcome.taken ? null : outcome)} /> : null}
       {refused ? <>
         <div className="settings-kernel-inventory" data-import-refused>
-          <AppearanceRow name={refused.source} sub={`Not imported · ${refused.problems.length} ${refused.problems.length === 1 ? "problem" : "problems"}`} trail={<button type="button" className="workflow-settings-button" data-action="dismiss-import" onClick={() => setRefused(null)}>Dismiss</button>} />
+          <AppearanceRow name={refused.source} sub={`Not imported · ${refused.problems.length} ${refused.problems.length === 1 ? "problem" : "problems"}`} trail={<ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-action="dismiss-import" onClick={() => setRefused(null)}>Dismiss</button></ActionControl>} />
         </div>
         <div>{refused.problems.map(problem => <p key={problem} className="workflow-settings-notice error">{problem}</p>)}</div>
       </> : null}
-      <button type="button" className="nav-row nav-row-primary" data-action="reset-look" disabled={!record} data-tooltip={`Reset the look to ${defaultLightThemeName}`} onClick={event => resetLook(event.currentTarget)}><AppearanceIcon name="reset" /><span data-owner-view-row>Reset</span><small className="nav-row-count">{keys}</small></button>
-      <button type="button" className="nav-row nav-row-primary" data-action="shortcuts" onClick={services.onShortcuts}><Icon name="keyboard" /><span data-owner-view-row>Keyboard shortcuts</span><Icon name="chevron" /></button>
+      <ActionControl action="settings.theme"><button type="button" className="nav-row nav-row-primary" data-action="reset-look" disabled={!record} data-tooltip={`Reset the look to ${defaultLightThemeName}`} onClick={event => resetLook(event.currentTarget)}><AppearanceIcon name="reset" /><span data-owner-view-row>Reset</span><small className="nav-row-count">{keys}</small></button></ActionControl>
+      <ActionControl action="shortcuts.open"><button type="button" className="nav-row nav-row-primary" data-action="shortcuts" onClick={services.onShortcuts}><Icon name="keyboard" /><span data-owner-view-row>Keyboard shortcuts</span><Icon name="chevron" /></button></ActionControl>
       <hr className="settings-window-rule" />
       <LayoutRows record={record} device={device} look={look} />
     </div>
@@ -293,9 +294,10 @@ function LayoutRows({ record, device, look }: { readonly record: PersonDocRecord
         const path = `layout.${device}.${row.field}`
         const here = deviceOnlySet.has(path)
         const chosen = row.choices.find(choice => choice.value === current[row.field]) ?? row.choices[0]!
+        const layoutAction = row.field === "dockHidden" ? "dock.hide" : row.field === "panelWidth" ? "panel.width" : "panel.pin"
         return <AppearanceRow key={row.field} data-layout-field={row.field} name={row.label} sub={here ? "This device only" : "All devices"}
-          value={<button type="button" className="workflow-settings-button" data-layout-value aria-haspopup="menu" aria-expanded={open?.field === row.field} disabled={!record} onClick={event => setOpen(open?.field === row.field ? null : { field: row.field, anchor: event.currentTarget })}><span>{chosen.label}</span><Icon name="down" /></button>}
-          trail={deviceOnlyToggle(path, here)} />
+          value={<ActionControl action={layoutAction}><button type="button" className="workflow-settings-button" data-layout-value aria-haspopup="menu" aria-expanded={open?.field === row.field} disabled={!record} onClick={event => setOpen(open?.field === row.field ? null : { field: row.field, anchor: event.currentTarget })}><span>{chosen.label}</span><Icon name="down" /></button></ActionControl>}
+          trail={<ActionControl action={layoutAction}>{deviceOnlyToggle(path, here)}</ActionControl>} />
       })}
     </div>
     {open && openRow ? <OptionChooser anchor={open.anchor} label={openRow.label} choices={openRow.choices} selected={current[open.field]} onClose={() => setOpen(null)} onChoose={value => choose(open.field, value)} /> : null}

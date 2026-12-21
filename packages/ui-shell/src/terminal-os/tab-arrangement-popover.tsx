@@ -9,11 +9,15 @@ import {
   type Arrangement, type ArrangementGlyph, type WindowFrame, type WindowTab,
 } from "@chariox/terminal-os-model"
 
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
-import { ensureTabArrangementStyles } from "./tab-arrangement-styles.js"
+import { installTabArrangementStyles } from "./shell-sheets.js"
+import { tabArrangementStyles } from "./tab-arrangement-styles.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { trackPointerDrag } from "./tab-drag.js"
 import { windowIcon } from "./window-title.js"
+
+installTabArrangementStyles(tabArrangementStyles)
 
 const dragStartDistance = 4
 const dropTargets = "[data-tab-arrangement-slot], [data-tab-arrangement-tray]"
@@ -24,7 +28,7 @@ function GlyphView({ glyph }: { readonly glyph: ArrangementGlyph }) {
   if (glyph.kind === "custom") return <span className="arrangement-glyph custom" aria-hidden="true"><i /><i /><i /><i className="arrangement-glyph-add" /></span>
   return (
     <span className={`arrangement-glyph${glyph.columns.length < 2 ? " single-column" : ""}`} aria-hidden="true">
-      {glyph.columns.map((rows, column) => <span key={column} style={{ "--rows": rows } as React.CSSProperties}>{Array.from({ length: rows }, (_, row) => <i key={row} />)}</span>)}
+      {glyph.columns.map((rows, column) => <span key={column} style={{ gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))` }}>{Array.from({ length: rows }, (_, row) => <i key={row} />)}</span>)}
     </span>
   )
 }
@@ -32,7 +36,6 @@ function GlyphView({ glyph }: { readonly glyph: ArrangementGlyph }) {
 type Over = number | "tray" | null
 
 export function TabArrangementPopover({ anchor, frame, onApply, onClose }: { readonly anchor: HTMLElement | null; readonly frame: WindowFrame; readonly onApply: (draft: Arrangement) => void; readonly onClose: () => void }) {
-  ensureTabArrangementStyles()
   // Placed and focused from its own element once it is there (its code loads on the first open).
   const panel = useRef<HTMLElement>(null)
   useChoiceMenu(anchor, panel, onClose)
@@ -101,7 +104,7 @@ export function TabArrangementPopover({ anchor, frame, onApply, onClose }: { rea
     </article>
   )
   const column = (side: "left" | "right", rows: number, start: number) => (
-    <div className="arrangement-column" style={{ "--rows": rows } as React.CSSProperties} aria-label={`${side} column`}>
+    <div className="arrangement-column" style={{ gridTemplateRows: `repeat(${rows}, minmax(calc(var(--density-gap) * 6), 1fr))` }} aria-label={`${side} column`}>
       {Array.from({ length: rows }, (_, row) => {
         const index = start + row
         const slotId = draft.slots[index]
@@ -119,10 +122,12 @@ export function TabArrangementPopover({ anchor, frame, onApply, onClose }: { rea
           const single = preset.id === "freeform"
           const name = single ? "Single tab" : preset.label
           return (
-            <button key={preset.id} type="button" className={`arrangement-preset${draft.preset === preset.id ? " selected" : ""}`} data-tab-arrangement-preset={preset.id} role="radio" aria-label={name} aria-checked={draft.preset === preset.id} title={name}
-              onClick={() => setDraft(current => selectArrangement(current, preset.id, tabIds))}>
-              <GlyphView glyph={single ? arrangementGlyph(1, 0, "single") : arrangementGlyph(preset.left, preset.right, preset.id)} />
-            </button>
+            <ActionControl key={preset.id} action="window.arrange_tabs">
+              <button type="button" className={`arrangement-preset${draft.preset === preset.id ? " selected" : ""}`} data-tab-arrangement-preset={preset.id} role="radio" aria-label={name} aria-checked={draft.preset === preset.id} title={name}
+                onClick={() => setDraft(current => selectArrangement(current, preset.id, tabIds))}>
+                <GlyphView glyph={single ? arrangementGlyph(1, 0, "single") : arrangementGlyph(preset.left, preset.right, preset.id)} />
+              </button>
+            </ActionControl>
           )
         })}
       </div>
@@ -132,9 +137,9 @@ export function TabArrangementPopover({ anchor, frame, onApply, onClose }: { rea
             <span key={side} style={{ display: "contents" }}>
               <span className="custom-grid-label">{side}</span>
               <span className="custom-grid-stepper">
-                <button type="button" aria-label={`One fewer row on the ${side}`} onClick={() => setDraft(current => resizeCustomArrangement(current, side, current[side] - 1, tabIds))}><Icon name="minus" /></button>
+                <ActionControl action="window.arrange_tabs"><button type="button" aria-label={`One fewer row on the ${side}`} onClick={() => setDraft(current => resizeCustomArrangement(current, side, current[side] - 1, tabIds))}><Icon name="minus" /></button></ActionControl>
                 <output>{draft[side]}</output>
-                <button type="button" aria-label={`One more row on the ${side}`} onClick={() => setDraft(current => resizeCustomArrangement(current, side, current[side] + 1, tabIds))}><Icon name="plus" /></button>
+                <ActionControl action="window.arrange_tabs"><button type="button" aria-label={`One more row on the ${side}`} onClick={() => setDraft(current => resizeCustomArrangement(current, side, current[side] + 1, tabIds))}><Icon name="plus" /></button></ActionControl>
               </span>
             </span>
           ))}
@@ -148,8 +153,8 @@ export function TabArrangementPopover({ anchor, frame, onApply, onClose }: { rea
         <div>{tray.length ? tray.map(tab => item(tab, null)) : <span className="arrangement-tray-empty">All tabs are placed</span>}</div>
       </div>
       <footer className="arrangement-footer">
-        <button type="button" className="button-secondary" data-action="close-tab-arrangement" onClick={onClose}>Cancel</button>
-        <button type="button" className="button-inverted" data-action="apply-tab-arrangement" disabled={draft.preset === null} onClick={() => onApply(draft)}>Apply</button>
+        <ActionControl action="window.arrange_tabs"><button type="button" className="button-secondary" data-action="close-tab-arrangement" onClick={onClose}>Cancel</button></ActionControl>
+        <ActionControl action="window.arrange_tabs"><button type="button" className="button-inverted" data-action="apply-tab-arrangement" disabled={draft.preset === null} onClick={() => onApply(draft)}>Apply</button></ActionControl>
       </footer>
     </section>
   )

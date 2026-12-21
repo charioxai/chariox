@@ -11,6 +11,7 @@ import { lookKit, type ServiceId, type ThemeDocument, type Token } from "@chario
 import { checkThemeDocumentWith } from "@chariox/terminal-os-model/dist/tokens/theme-check.js"
 
 import { readThemeAddress, themeFileLimit } from "@chariox/ui-web-platform/theme-address"
+import { ActionControl } from "../action-control.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { Icon } from "../icon.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
@@ -112,11 +113,11 @@ export function ImportMenu({ anchor, look, phone = false, PhoneBack, onClose, on
     {phone ? <div className="appearance-phone-scrim" data-appearance-scrim onClick={event => { event.preventDefault(); event.stopPropagation(); onClose() }} /> : null}
     <div ref={panel} className={`provider-menu agent-option-submenu${address === null ? "" : " workflow-settings"}`} role="menu" tabIndex={-1} aria-label="Import a theme" data-import-menu>
       <div className="agent-option-choices">
-        <button type="button" className="agent-option-choice" role="menuitem" data-import-from="file" onClick={() => file.current?.click()}><Icon name="paperclip" /><span>File…</span></button>
+        <ActionControl action="settings.theme"><button type="button" className="agent-option-choice" role="menuitem" data-import-from="file" onClick={() => file.current?.click()}><Icon name="paperclip" /><span>File…</span></button></ActionControl>
         {address === null
-          ? <button type="button" className="agent-option-choice" role="menuitem" data-import-from="address" onClick={() => setAddress("")}><Icon name="browser" /><span>Web address</span></button>
+          ? <ActionControl action="settings.theme"><button type="button" className="agent-option-choice" role="menuitem" data-import-from="address" onClick={() => setAddress("")}><Icon name="browser" /><span>Web address</span></button></ActionControl>
           : phone
-            ? <div className="appearance-import-address"><input autoFocus aria-label="Web address" placeholder="https://" data-import-address value={address} onChange={event => setAddress(event.target.value)} onKeyDown={keys} /><button type="button" className="workflow-settings-button" data-action="import-address-save" disabled={!address.trim()} onClick={() => { if (address.trim()) readAddress(address.trim()) }}>Save</button></div>
+            ? <div className="appearance-import-address"><input autoFocus aria-label="Web address" placeholder="https://" data-import-address value={address} onChange={event => setAddress(event.target.value)} onKeyDown={keys} /><ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-action="import-address-save" disabled={!address.trim()} onClick={() => { if (address.trim()) readAddress(address.trim()) }}>Save</button></ActionControl></div>
             : <input autoFocus aria-label="Web address" placeholder="https://" data-import-address value={address} onChange={event => setAddress(event.target.value)} onKeyDown={keys} />}
       </div>
       <input ref={file} type="file" accept=".chariox-theme,application/json" hidden data-import-file onChange={event => readFile(event.target.files?.[0])} />

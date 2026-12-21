@@ -253,19 +253,21 @@ export function useWindowPopouts(session: ShellSession, href: string, content?: 
     const entry = owned.current.get(frameId)
     return entry ? !entry.popup.closed : Date.now() - startedAt.current < popoutReattachMs
   }
-  const open = (deskId: string, frameId: string) => {
+  const open = (deskId: string, frameId: string): { readonly opened: true } | { readonly opened: false; readonly reason: string } => {
+    const blocked = (scope: string, reason: string) => { reportUiError(scope, reason); return { opened: false as const, reason } }
     const ready = current.current.session
-    if (!ready) return
+    if (!ready) return { opened: false, reason: "The shell is still loading." }
     const existing = owned.current.get(frameId)
-    if (existing && !existing.popup.closed) { existing.popup.focus(); return }
-    if (!channel.current || !source) { reportUiError("popout.open", "This browser has no BroadcastChannel"); return }
+    if (existing && !existing.popup.closed) { existing.popup.focus(); return { opened: true } }
+    if (!channel.current || !source) return blocked("popout.open", "This browser has no BroadcastChannel")
     const url = new URL(href)
     url.searchParams.set("popout", frameId); url.searchParams.set("desk", deskId); url.searchParams.set("source", source)
     const popup = view.open(url.toString(), `chariox-popout-${source}-${deskId}-${frameId}`)
-    if (!popup) { reportUiError("popout.open", "The browser blocked the pop-up"); return }
+    if (!popup) return blocked("popout.open", "The browser blocked the pop-up")
     if (storageUnavailable.current) reportUiError("popout.storage", "Browser tab storage is unavailable")
     owned.current.set(frameId, { deskId, popup })
     ready.change(state => markPoppedOut(state, deskId, frameId))
+    return { opened: true }
   }
   const close = (frameId: string) => {
     const entry = owned.current.get(frameId)

@@ -6,6 +6,7 @@ import { useRef, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import type { ProfileChoice } from "@chariox/terminal-domain"
 
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { submenuParents, useChoiceMenu } from "./use-choice-menu.js"
 
@@ -18,7 +19,7 @@ export function OptionChooser({ anchor, label, choices, selected, busy = false, 
   return createPortal(<div ref={panel} data-carried-options={carried ? true : undefined} className="provider-menu agent-option-submenu" role="menu" tabIndex={-1} aria-label={label} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave && (event => onPointerLeave(event.relatedTarget))}>
     <PhoneSheet back={onClose} opener={anchor} />
     <div className="agent-option-choices">
-      {choices?.length === 0 ? <span>No options available</span> : choices === null ? <span role="status">Loading…</span> : choices.map(choice => <button key={choice.value} data-value={choice.value} type="button" role="menuitemradio" aria-checked={choice === current} data-tooltip={choice.unavailable ?? choice.label} data-tooltip-overflow="span" className={`agent-option-choice${choice === current ? " selected" : ""}`} disabled={busy || choice.unavailable !== undefined} onClick={() => { onChoose(choice.value); anchor.focus() }}>{choice.value === "yolo" && choice.label === "Full access" ? <Icon name="unlock" /> : null}<span>{renderLabel ? renderLabel(choice) : choice.label}</span></button>)}
+      {choices?.length === 0 ? <span>No options available</span> : choices === null ? <span role="status">Loading…</span> : choices.map(choice => <ActionControl key={choice.value} action="agent.setting"><button data-value={choice.value} type="button" role="menuitemradio" aria-checked={choice === current} data-tooltip={choice.unavailable ?? choice.label} data-tooltip-overflow="span" className={`agent-option-choice${choice === current ? " selected" : ""}`} disabled={busy || choice.unavailable !== undefined} onClick={() => { onChoose(choice.value); anchor.focus() }}>{choice.value === "yolo" && choice.label === "Full access" ? <Icon name="unlock" /> : null}<span>{renderLabel ? renderLabel(choice) : choice.label}</span></button></ActionControl>)}
     </div>
   </div>, host)
 }

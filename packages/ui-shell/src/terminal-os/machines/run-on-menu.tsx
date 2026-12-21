@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelId } from "@chariox/terminal-domain"
+import { ActionControl } from "../action-control.js"
 import type { JobDestination, MachineNode } from "./process-tree.js"
 import { MachineRowMenu } from "./row-menu.js"
 
@@ -22,15 +23,15 @@ export function RunOnMenu({node, machines, available, disabled, onPlace}: {reado
   if (!available) return null
   if (node.launch && onPlace) {
     return <MachineRowMenu placement label={`Run ${node.launch.command_line} on another machine`}>{close => (node.launch?.placeable_on ?? []).map(kernel =>
-      <button key={kernel} type="button" role="menuitem" className="agent-option-choice" disabled={disabled} onClick={() => { close(); onPlace(kernel) }}>{kernel}</button>
+      <ActionControl key={kernel} action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" disabled={disabled} onClick={() => { close(); onPlace(kernel) }}>{kernel}</button></ActionControl>
     )}</MachineRowMenu>
   }
   return <MachineRowMenu placement label={`Run process ${node.process!.pid} on another machine`}>{() => <>
     {machines.map(machine => {
       const load = machineLoad(machine.rows)
-      return <button key={machine.id} type="button" role="menuitem" className="agent-option-choice" disabled><span>{machine.label}</span><small>{load}</small><small>Process placement is not available yet</small></button>
+      return <ActionControl key={machine.id} action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" disabled><span>{machine.label}</span><small>{load}</small><small>Process placement is not available yet</small></button></ActionControl>
     })}
-    <hr/><button type="button" role="menuitem" className="agent-option-choice" data-disposable-vm disabled>Disposable VM<small>Process placement is not available yet</small></button>
+    <hr/><ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-disposable-vm disabled>Disposable VM<small>Process placement is not available yet</small></button></ActionControl>
   </>}</MachineRowMenu>
 }
 
@@ -39,8 +40,8 @@ export function RunOnJobMenu({destinations, busy, run}: { readonly destinations:
   return <MachineRowMenu placement label="Run this command on another machine">{close => <>
     {destinations.map(({kernel, label, rows}) => {
       const load = machineLoad(rows)
-      return <button key={kernel} type="button" role="menuitem" className="agent-option-choice" disabled={busy} onClick={() => { void run(kernel).then(placed => { if (placed) close() }) }}><span>{label}</span><small>{load}</small></button>
+      return <ActionControl key={kernel} action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" disabled={busy} onClick={() => { void run(kernel).then(placed => { if (placed) close() }) }}><span>{label}</span><small>{load}</small></button></ActionControl>
     })}
-    <hr/><button type="button" role="menuitem" className="agent-option-choice" data-disposable-vm disabled>Disposable VM<small>Process placement is not available yet</small></button>
+    <hr/><ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-disposable-vm disabled>Disposable VM<small>Process placement is not available yet</small></button></ActionControl>
   </>}</MachineRowMenu>
 }

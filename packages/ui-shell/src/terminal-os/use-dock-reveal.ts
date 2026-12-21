@@ -17,6 +17,7 @@ export function useDockReveal(hidden: boolean, held: boolean, dock: () => HTMLEl
   useEffect(() => { clearTimeout(timer.current); setRevealed(false) }, [hidden])
   useEffect(() => { if (held) clearTimeout(timer.current) }, [held])
   const leave = () => { if (hidden && !held) later(() => setRevealed(false), leaveDelayMs) }
+  const show = (visible: boolean) => { clearTimeout(timer.current); setRevealed(hidden && visible) }
   // The pointer may leave without crossing the dock (it was revealed under a still pointer, or a menu held it): the first move
   // away from it lets it go.
   useEffect(() => {
@@ -41,6 +42,7 @@ export function useDockReveal(hidden: boolean, held: boolean, dock: () => HTMLEl
   }, [hidden, revealed, held])
   return {
     revealed: hidden && revealed,
+    show,
     edge: {
       onPointerEnter: () => later(() => setRevealed(true), revealDelayMs),
       onPointerLeave: () => { if (!revealed) clearTimeout(timer.current) },

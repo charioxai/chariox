@@ -5,6 +5,7 @@ import { createPortal } from "react-dom"
 
 import type { RoomChange } from "@chariox/terminal-domain"
 
+import { ActionControl } from "./action-control.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { Icon } from "./icon.js"
 import { RemoteJobPolicyOption } from "./remote-job-policy.js"
@@ -54,11 +55,11 @@ export function RoomSettingsMenuBody({ title, trigger, change, onClose, initialA
         </form>
       ) : (
         <>
-          {favorite ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-room-settings-action="favorite" aria-pressed={favorite.on} onClick={() => { onClose(); favorite.toggle() }}><Icon name="star" /><span>{favorite.on ? "Remove from favorites" : "Add to favorites"}</span></button> : null}
-          <button type="button" className="nav-row nav-row-primary" role="menuitem" data-room-settings-action="edit" onClick={() => setEditing(true)}><Icon name="edit" /><span>Edit name</span></button>
+          {favorite ? <ActionControl action="room.star"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-room-settings-action="favorite" aria-pressed={favorite.on} onClick={() => { onClose(); favorite.toggle() }}><Icon name="star" /><span>{favorite.on ? "Remove from favorites" : "Add to favorites"}</span></button></ActionControl> : null}
+          <ActionControl action="room.rename"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-room-settings-action="edit" onClick={() => setEditing(true)}><Icon name="edit" /><span>Edit name</span></button></ActionControl>
           {remoteJobs ? <div className="room-settings-section"><RemoteJobPolicyOption navigator={remoteJobs.navigator} kernelId={remoteJobs.kernelId} scope={{ sessionId: remoteJobs.sessionId }} /></div> : null}
-          <button type="button" className="nav-row nav-row-primary" role="menuitem" data-room-settings-action="archive" disabled={busy || subject === "Workflow"} data-tooltip={subject === "Workflow" ? "This machine does not support archiving workflows." : undefined} onClick={() => confirmed("archive")}><Icon name="archive" /><span>{armed === "archive" ? "Confirm archive" : "Archive"}</span></button>
-          <button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-room-settings-action="delete" disabled={busy} onClick={() => confirmed("delete")}><Icon name="trash" /><span>{armed === "delete" ? "Confirm delete" : "Delete"}</span></button>
+          <ActionControl action="room.archive"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-room-settings-action="archive" disabled={busy || subject === "Workflow"} data-tooltip={subject === "Workflow" ? "This machine does not support archiving workflows." : undefined} onClick={() => confirmed("archive")}><Icon name="archive" /><span>{armed === "archive" ? "Confirm archive" : "Archive"}</span></button></ActionControl>
+          <ActionControl action="room.delete"><button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-room-settings-action="delete" disabled={busy} onClick={() => confirmed("delete")}><Icon name="trash" /><span>{armed === "delete" ? "Confirm delete" : "Delete"}</span></button></ActionControl>
         </>
       )}
     </div>,

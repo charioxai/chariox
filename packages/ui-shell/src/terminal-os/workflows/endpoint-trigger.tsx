@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react"
 import { createWorkflowPublicationRequest, defaultPublicationName, parsePublicationAdvanced, publicationOptions, createWorkflowScheduleRequest, previewWorkflowScheduleRequest, removeWorkflowScheduleRequest, setWorkflowScheduleEnabledRequest, workflowScheduleTriggerFromBuilder, parseOptionalPositiveInteger, workflowSchedulesForSession, readRecordField, type HttpTriggerChoice, type NotificationSource, type WorkflowScheduleBuilderMode, type WorkflowScheduleIntervalUnit, type WorkflowScheduleOverlapPolicy, type WorkflowScheduleTrigger } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowEndpointSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
+import { ActionControl } from "../action-control.js"
 import { EndpointMenu } from "./endpoint-menu.js"
 import { EndpointNotifications } from "./endpoint-notifications.js"
 import { PublicationCard } from "./publication-controls.js"
@@ -55,7 +56,7 @@ function EndpointScheduleTrigger({ session, workflow, endpoint, queueRef, contro
   const schedules = workflowSchedulesForSession(session).filter(schedule => schedule.workflow_id === workflow.id && schedule.endpoint_id === endpoint.id)
   const label = (schedule: typeof schedules[number]) => schedule.trigger?.kind === "interval" ? `Every ${schedule.trigger.every_seconds}s` : schedule.trigger?.kind === "cron" ? `${schedule.trigger.expression} · ${schedule.trigger.timezone}` : schedule.id
   return <ScheduleTriggerFields run={run} disabled={!queueRef} preview={value => controller.request(value)}
-    records={schedules.map(schedule => <article key={schedule.id} className="workflow-endpoint-record"><span>{label(schedule)}</span><p className="workflow-settings-muted">{schedule.enabled ? "Enabled" : "Disabled"}</p><div className="workflow-node-field-actions"><button type="button" className="button-secondary button-compact" onClick={() => run(() => controller.request(setWorkflowScheduleEnabledRequest(session.id, schedule.id, !schedule.enabled)))}>{schedule.enabled ? "Disable" : "Enable"}</button><button type="button" className="button-danger button-compact" onClick={() => run(() => controller.request(removeWorkflowScheduleRequest(session.id, schedule.id)))}>Delete</button></div></article>)}
+    records={schedules.map(schedule => <article key={schedule.id} className="workflow-endpoint-record"><span>{label(schedule)}</span><p className="workflow-settings-muted">{schedule.enabled ? "Enabled" : "Disabled"}</p><div className="workflow-node-field-actions"><ActionControl action="workflow.schedule"><button type="button" className="button-secondary button-compact" onClick={() => run(() => controller.request(setWorkflowScheduleEnabledRequest(session.id, schedule.id, !schedule.enabled)))}>{schedule.enabled ? "Disable" : "Enable"}</button></ActionControl><ActionControl action="workflow.schedule"><button type="button" className="button-danger button-compact" onClick={() => run(() => controller.request(removeWorkflowScheduleRequest(session.id, schedule.id)))}>Delete</button></ActionControl></div></article>)}
     add={(trigger, prompt, overlap, maxRuns) => controller.request(createWorkflowScheduleRequest(session.id, workflow.id, endpoint.id, trigger, prompt, overlap, maxRuns, queueRef))} />
 }
 
@@ -83,11 +84,11 @@ export function HttpTriggerFields({ records, publication, add, disabled = false,
       {text("Input schema", inputSchema, setInputSchema)}{publication ? text("Trace exposure", traceExposure, setTraceExposure) : null}
       <div className="workflow-endpoint-inline">{field("Timeout ms", timeout, setTimeoutValue)}{field("Poll ms", poll, setPoll)}</div>
     </details>
-    <div className="workflow-node-field-actions"><button type="button" className="button-inverted" disabled={disabled || (publication !== undefined && !name.trim()) || !route.trim()} onClick={() => run(async () => {
+    <div className="workflow-node-field-actions"><ActionControl action="workflow.publication"><button type="button" className="button-inverted" disabled={disabled || (publication !== undefined && !name.trim()) || !route.trim()} onClick={() => run(async () => {
       const parsed = parsePublicationAdvanced({ inputSchemaText: inputSchema, traceExposureText: publication ? traceExposure : "", syncTimeoutMs: timeout, pollMs: poll })
       if (!parsed.ok) throw new Error(parsed.message)
       await add({ route: route.trim(), method, parser, mode, inputSchema: parsed.inputSchema, syncTimeoutMs: parsed.syncTimeoutMs, pollMs: parsed.pollMs }, publication ? { name: name.trim(), traceExposure: parsed.traceExposure } : null)
-    })}>Add HTTP trigger</button></div>
+    })}>Add HTTP trigger</button></ActionControl></div>
   </>
 }
 
@@ -124,7 +125,7 @@ export function ScheduleTriggerFields({ label = "Workflow schedule", records, pr
     <EndpointMenu label="Run" value={mode} options={modes} choose={value => { setMode(value as WorkflowScheduleBuilderMode); setPreview("") }} />
     {mode === "custom-interval" ? <div className="workflow-endpoint-inline">{field("Every", intervalValue, setIntervalValue, "number")}<EndpointMenu label="Unit" value={intervalUnit} options={intervalUnits} choose={value => { setIntervalUnit(value as WorkflowScheduleIntervalUnit); setPreview("") }} /></div> : null}
     {["daily", "weekdays", "weekly", "monthly"].includes(mode) ? field("Time", time, setTime, "time") : null}
-    {mode === "weekly" ? <div className="workflow-endpoint-weekdays" aria-label="Days of week">{days.map(([id, name]) => <button key={id} type="button" className="button-secondary button-compact" aria-pressed={weekdays.includes(id)} onClick={() => { setWeekdays(weekdays.includes(id) ? weekdays.filter(day => day !== id) : [...weekdays, id]); setPreview("") }}>{name}</button>)}</div> : null}
+    {mode === "weekly" ? <div className="workflow-endpoint-weekdays" aria-label="Days of week">{days.map(([id, name]) => <ActionControl key={id} action="workflow.schedule"><button type="button" className="button-secondary button-compact" aria-pressed={weekdays.includes(id)} onClick={() => { setWeekdays(weekdays.includes(id) ? weekdays.filter(day => day !== id) : [...weekdays, id]); setPreview("") }}>{name}</button></ActionControl>)}</div> : null}
     {mode === "monthly" ? <EndpointMenu label="Day" value={monthDay} options={monthDays} choose={value => { setMonthDay(value); setPreview("") }} /> : null}
     {mode === "advanced-cron" ? field("Cron", cron, setCron, "text", "0 */5 * * * *") : null}
     <EndpointMenu label="Timezone" value={timezone} options={timezoneOptions} choose={value => { setTimezone(value); setPreview("") }} />
@@ -133,8 +134,8 @@ export function ScheduleTriggerFields({ label = "Workflow schedule", records, pr
     <label className="workflow-inspector-text"><span>Scheduled prompt</span><textarea className="ui-textarea" rows={3} value={prompt} placeholder="Prompt passed when this schedule fires" onChange={event => setPrompt(event.target.value)} /></label>
     {preview ? <p className="workflow-settings-muted" data-endpoint-schedule-preview>{preview}</p> : null}
     <div className="workflow-node-field-actions">
-      <button type="button" className="button-secondary" onClick={() => run(async () => { const response = await previewRuns(previewWorkflowScheduleRequest(trigger(), null, 3)); const data = readRecordField(readRecordField(response, "WorkflowSchedulePreviewed"), "preview"); if (!Array.isArray(data?.next_run_at_ms)) throw new Error("The machine did not return a schedule preview."); setPreview(data.next_run_at_ms.map(formatEndpointDateTime).join(" · ")) })}>Preview</button>
-      <button type="button" className="button-inverted" disabled={disabled} onClick={() => run(async () => { const limit = parseOptionalPositiveInteger(maxRuns); if (maxRuns.trim() && limit === undefined) throw new Error("Max runs must be a positive integer or null."); await add(trigger(), prompt.trim(), overlap, limit) })}>Add schedule</button>
+      <ActionControl action="workflow.schedule"><button type="button" className="button-secondary" onClick={() => run(async () => { const response = await previewRuns(previewWorkflowScheduleRequest(trigger(), null, 3)); const data = readRecordField(readRecordField(response, "WorkflowSchedulePreviewed"), "preview"); if (!Array.isArray(data?.next_run_at_ms)) throw new Error("The machine did not return a schedule preview."); setPreview(data.next_run_at_ms.map(formatEndpointDateTime).join(" · ")) })}>Preview</button></ActionControl>
+      <ActionControl action="workflow.schedule"><button type="button" className="button-inverted" disabled={disabled} onClick={() => run(async () => { const limit = parseOptionalPositiveInteger(maxRuns); if (maxRuns.trim() && limit === undefined) throw new Error("Max runs must be a positive integer or null."); await add(trigger(), prompt.trim(), overlap, limit) })}>Add schedule</button></ActionControl>
     </div>
   </section>
 }

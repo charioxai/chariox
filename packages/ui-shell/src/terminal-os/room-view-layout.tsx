@@ -6,6 +6,7 @@
 import { useEffect, useLayoutEffect, useRef, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react"
 import { maximumViewRatio, minimumViewRatio, roomLayoutOf, roomViewDropIntent, roomViewSize, type DropOptions, type RoomWindow, type WindowTab } from "@chariox/terminal-os-model"
 
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { canStartTabDrag, trackPointerDrag } from "./tab-drag.js"
 
@@ -193,9 +194,9 @@ export function RoomViewLayout({ tab, views, content, heading, tiles }: {
           const memberLabel = memberTitle.name ?? item?.label ?? member
           return (
             <div key={member} className={`window-tab${member === id ? " active" : ""}`} data-view-tab-shell={member} role="presentation">
-              <button type="button" className="window-tab-main" role="tab" aria-selected={member === id} data-view-tab={member} data-window={tab.id} data-tooltip={memberLabel} data-tooltip-placement="bottom" data-tooltip-overflow="span" onClick={event => { event.stopPropagation(); tiles.select(member) }}>
+              <ActionControl action="room.view_select"><button type="button" className="window-tab-main" role="tab" aria-selected={member === id} data-view-tab={member} data-window={tab.id} data-tooltip={memberLabel} data-tooltip-placement="bottom" data-tooltip-overflow="span" onClick={event => { event.stopPropagation(); tiles.select(member) }}>
                 <Icon name={memberTitle.icon ?? item?.icon ?? "grid"} /><span>{memberLabel}</span>
-              </button>
+              </button></ActionControl>
               {memberTitle.action}
             </div>
           )
@@ -213,11 +214,11 @@ export function RoomViewLayout({ tab, views, content, heading, tiles }: {
             <span className="room-view-header-actions">
               {index === 0 ? (
                 <>
-                  <button type="button" className="pane-action" data-room-arrange={tab.id} aria-label="Arrange views" data-tooltip-shortcut="arrangeViews" data-tooltip="Arrange views" data-tooltip-placement="bottom" disabled={total < 2} onClick={event => { event.stopPropagation(); tiles.arrange() }}><Icon name="grid" /></button>
-                  <button type="button" className={`pane-action${layout.fullScreen ? " active" : ""}`} data-room-secondary-fullscreen={tab.id} aria-label={fullScreenLabel} aria-pressed={layout.fullScreen} data-tooltip-shortcut="toggleViewsFullscreen" data-tooltip={fullScreenLabel} data-tooltip-placement="bottom" onClick={event => { event.stopPropagation(); tiles.fullScreen() }}><Icon name="maximize" /></button>
+                  <ActionControl action="room.views_arrange"><button type="button" className="pane-action" data-room-arrange={tab.id} aria-label="Arrange views" data-tooltip-shortcut="arrangeViews" data-tooltip="Arrange views" data-tooltip-placement="bottom" disabled={total < 2} onClick={event => { event.stopPropagation(); tiles.arrange() }}><Icon name="grid" /></button></ActionControl>
+                  <ActionControl action="room.views_fullscreen"><button type="button" className={`pane-action${layout.fullScreen ? " active" : ""}`} data-room-secondary-fullscreen={tab.id} aria-label={fullScreenLabel} aria-pressed={layout.fullScreen} data-tooltip-shortcut="toggleViewsFullscreen" data-tooltip={fullScreenLabel} data-tooltip-placement="bottom" onClick={event => { event.stopPropagation(); tiles.fullScreen() }}><Icon name="maximize" /></button></ActionControl>
                 </>
               ) : null}
-              <button type="button" className="pane-action" data-close-window-view={id} data-window={tab.id} aria-label={`Close ${info?.label ?? label} view`} data-tooltip-shortcut="closeView" data-tooltip="Close view" data-tooltip-placement="bottom" onClick={event => { event.stopPropagation(); tiles.close(id) }}><Icon name="close" /></button>
+              <ActionControl action="room.view_close"><button type="button" className="pane-action" data-close-window-view={id} data-window={tab.id} aria-label={`Close ${info?.label ?? label} view`} data-tooltip-shortcut="closeView" data-tooltip="Close view" data-tooltip-placement="bottom" onClick={event => { event.stopPropagation(); tiles.close(id) }}><Icon name="close" /></button></ActionControl>
             </span>
           </header>
         ) : null}

@@ -5,6 +5,7 @@ import { useEffect, useState } from "react"
 import { readRecordField, readRecordArrayField, type NotificationRequest } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary } from "@chariox/kernel-transport/runtime-types"
 import { reportBackgroundReadError } from "../ui-error.js"
+import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 
 export function ExitNotifications({ session, kernelId, workflowId, nodeId, request, query, run, listenerLocation }: { readonly session: RuntimeSessionSummary; readonly kernelId: string; readonly workflowId: string; readonly nodeId: string; readonly listenerLocation?: (row: Record<string, unknown>) => string; readonly request: NotificationRequest; readonly query: NotificationRequest; readonly run: (action: () => Promise<unknown>) => void }) {
@@ -33,7 +34,7 @@ export function ExitNotifications({ session, kernelId, workflowId, nodeId, reque
   // An outside agent's follow carries no workflow and no agent, only its grant id.
   const name = (row: Record<string, unknown>) => row.target_kind === "outside_agent" ? "Outside agent" : row.target_kind === "agent" ? session.agents?.find(agent => agent.id === row.agent_id)?.alias || String(row.agent_id) : session.workflows?.find(workflow => workflow.id === row.workflow_id)?.alias || String(row.workflow_id)
   return <>
-    <div className="notification-exit-switch"><label><input type="checkbox" role="switch" checked={pending ?? Boolean(source)} disabled={source === undefined || pending !== null} aria-busy={source === undefined || pending !== null} onChange={toggle} /><span>Generate a notification when the workflow finishes</span></label><button type="button" className="button-ghost button-compact" aria-label="About workflow notifications" data-tooltip-placement="bottom" data-tooltip-align="end" data-tooltip="Other workflows and agents can subscribe to the event when this workflow emits it"><Icon name="info" /></button></div>
+    <div className="notification-exit-switch"><label><input type="checkbox" role="switch" checked={pending ?? Boolean(source)} disabled={source === undefined || pending !== null} aria-busy={source === undefined || pending !== null} onChange={toggle} /><span>Generate a notification when the workflow finishes</span></label><ActionControl action="workflow.notification"><button type="button" className="button-ghost button-compact" aria-label="About workflow notifications" data-tooltip-placement="bottom" data-tooltip-align="end" data-tooltip="Other workflows and agents can subscribe to the event when this workflow emits it"><Icon name="info" /></button></ActionControl></div>
     {source ? <section className="workflow-settings-section" aria-label="Listeners"><header>Listeners</header><div className="notification-list">{listeners.map(row => <div key={String(row.subscription_id)} className="notification-list-row"><span className="notification-list-name">{name(row)}</span><span className="notification-source-location">{listenerLocation ? listenerLocation(row) : row.session_id === session.id ? "This room" : [row.session_id, row.target_kernel_id].join(" · ")}</span></div>)}</div></section> : null}
   </>
 }

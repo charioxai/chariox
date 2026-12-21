@@ -3,6 +3,7 @@
 import { useLayoutEffect, useRef, useState } from "react"
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
 import { activeTabForFrame, visibleDeskWindows, type Desk, type WindowTab } from "@chariox/terminal-os-model"
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
 import { StartButton } from "./start-button.js"
@@ -133,7 +134,7 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
   }
   return <Overlay label="All windows" className="phone-switcher" layer="phone-switcher-layer" onClose={dismiss}>
     <div className="phone-switcher-surface" ref={surface} onClick={onSurfaceClick}>
-      <button type="button" className="phone-switch-desk" onClick={onDesk}><Icon name="desktop" />{name}</button>
+      <ActionControl action="app.open"><button type="button" className="phone-switch-desk" onClick={onDesk}><Icon name="desktop" />{name}</button></ActionControl>
       <div className="phone-cards" ref={track} onScroll={() => { const id = centered()?.card.dataset.phoneCard; if (id) setSelected(prev => prev === id ? prev : id) }}
         onPointerDown={e => {
           if (e.pointerType === "touch" || !e.isPrimary || e.button !== 0) return
@@ -177,9 +178,9 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
             </header>
             <div className="phone-card-screen">
               <div className="phone-card-preview" inert aria-hidden="true"><Icon name={windowIcon(tab)} /><div data-preview-window={win.id} /></div>
-              <button type="button" className="phone-card-open" data-autofocus={win.id === desk.focusedWindowId || undefined} data-reveal-window={win.id} aria-label={detail ? `${title}, ${detail}` : title} aria-current={win.id === selected || undefined}
+              <ActionControl action="window.focus"><button type="button" className="phone-card-open" data-autofocus={win.id === desk.focusedWindowId || undefined} data-reveal-window={win.id} aria-label={detail ? `${title}, ${detail}` : title} aria-current={win.id === selected || undefined}
                 onClick={() => onChoose(win.id, tab.id)}
-                onKeyDown={event => { if (event.key === "Delete" || event.key === "Backspace") { event.preventDefault(); closeWindow(win.id) } }} />
+                onKeyDown={event => { if (event.key === "Delete" || event.key === "Backspace") { event.preventDefault(); closeWindow(win.id) } }} /></ActionControl>
             </div>
           </article>
         })}

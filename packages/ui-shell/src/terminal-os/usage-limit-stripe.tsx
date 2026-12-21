@@ -4,6 +4,7 @@
 // decision by updating the agent, so every client of the Room shows the same stripe and nothing here is remembered.
 import type { AgentRef, Navigator, RoomAgent, RoomSession, RoomUsageLimit, UsageLimitAction } from "@chariox/terminal-domain"
 import { usageLimitWording } from "@chariox/terminal-domain"
+import { ActionControl } from "./action-control.js"
 import { useUsageLimitAlternatives, useUsageLimitDecision } from "./data/use-usage-limit.js"
 
 /** `askedBy` names a sub-agent whose stop shows in its room agent's pane. */
@@ -11,7 +12,7 @@ export function UsageLimitStripe({ navigator, session, agent, model, limit, aske
   const decision = useUsageLimitDecision(navigator, agent, session)
   const alternatives = useUsageLimitAlternatives(navigator, agent, model, limit)
   const button = (action: UsageLimitAction, label: string, primary = false) => (
-    <button key={action.action === "continue_on" ? `continue_on:${action.account_profile}` : action.action} type="button" className={primary ? "button-inverted button-compact" : "button-secondary button-compact"} data-usage-limit-action={action.action} data-usage-limit-account={action.action === "continue_on" ? action.account_profile : undefined} disabled={decision.busy} onClick={() => { void decision.run(action) }}>{label}</button>
+    <ActionControl key={action.action === "continue_on" ? `continue_on:${action.account_profile}` : action.action} action="agent.usage_limit"><button type="button" className={primary ? "button-inverted button-compact" : "button-secondary button-compact"} data-usage-limit-action={action.action} data-usage-limit-account={action.action === "continue_on" ? action.account_profile : undefined} disabled={decision.busy} onClick={() => { void decision.run(action) }}>{label}</button></ActionControl>
   )
   const text = askedBy ? `${askedBy}: ${usageLimitWording(limit)}` : usageLimitWording(limit)
   return (

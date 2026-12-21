@@ -17,6 +17,7 @@ import { offlineRows, type OfflineRow } from "./offline-machines.js"
 import { machineTree, TreeOrder, type MachineNode } from "./process-tree.js"
 import { RemovedKernels } from "./removed-kernels.js"
 import { useProcessSamples } from "./use-process-samples.js"
+import { ActionControl } from "../action-control.js"
 
 type Confirmation =
   | { readonly kind: "own"; readonly row: OfflineRow }
@@ -85,7 +86,7 @@ export function MachinesWindow({ navigator, outline, notify, focus = null }: {
       <style>{machinesStyles}</style>
       <div className="view-tabs machines-tabs">
         <div className="machines-tablist" role="tablist" aria-label="Machines">
-          <button type="button" className="view-tab" role="tab" data-machines-tab="machines" aria-selected="true">Machines</button>
+          <ActionControl action="machine.view"><button type="button" className="view-tab" role="tab" data-machines-tab="machines" aria-selected="true">Machines</button></ActionControl>
         </div>
       </div>
       <div className="inventory-table-scroll" role="tabpanel">
@@ -112,8 +113,8 @@ export function MachinesWindow({ navigator, outline, notify, focus = null }: {
           <div className="app-popup-body">
             {confirm.kind === "kernels" ? <KernelsQuestion confirm={confirm} /> : <p>{`Remove ${confirm.row.name}?`}</p>}
             <div className="dialog-actions">
-              <button type="button" className="button-secondary" data-autofocus onClick={() => setConfirm(null)}>Cancel</button>
-              <button type="button" className="button-danger" data-solid="true" data-action="confirm-action" onClick={() => void (confirm.kind === "own" ? removeOffline(confirm.row) : forgetKernels(confirm.kernels, confirm.key))}>Remove</button>
+              <ActionControl action="machine.action"><button type="button" className="button-secondary" data-autofocus onClick={() => setConfirm(null)}>Cancel</button></ActionControl>
+              <ActionControl action="machine.action"><button type="button" className="button-danger" data-solid="true" data-action="confirm-action" onClick={() => void (confirm.kind === "own" ? removeOffline(confirm.row) : forgetKernels(confirm.kernels, confirm.key))}>Remove</button></ActionControl>
             </div>
           </div>
         </Overlay>

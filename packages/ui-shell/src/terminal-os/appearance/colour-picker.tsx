@@ -8,6 +8,7 @@ import { createPortal } from "react-dom"
 import { lookKit, type ThemeDocument } from "@chariox/terminal-os-model"
 import { tokenValueFits } from "@chariox/terminal-os-model/dist/tokens/token-value.js"
 
+import { ActionControl } from "../action-control.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
 
 type Hsv = { readonly h: number; readonly s: number; readonly v: number }
@@ -78,10 +79,10 @@ export function ColourPicker({ anchor, theme, value, phone = false, PhoneBack, o
           <span className="customize-knob" style={{ left: `${(hsv.h / 360) * 100}%` }} />
         </div>
         {phone
-          ? <div className="customize-colour-input"><input aria-label="Colour value" aria-invalid={wrong || undefined} value={draft} onChange={event => { setDraft(event.target.value); setWrong(false) }} onKeyDown={keys} /><button type="button" className="workflow-settings-button" data-action="save-colour" onClick={submitDraft}>Save</button></div>
+          ? <div className="customize-colour-input"><input aria-label="Colour value" aria-invalid={wrong || undefined} value={draft} onChange={event => { setDraft(event.target.value); setWrong(false) }} onKeyDown={keys} /><ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-action="save-colour" onClick={submitDraft}>Save</button></ActionControl></div>
           : <input aria-label="Colour value" aria-invalid={wrong || undefined} value={draft} onChange={event => { setDraft(event.target.value); setWrong(false) }} onKeyDown={keys} />}
         <div className="customize-swatches">
-          {swatches.map(name => { const colour = lookKit.resolvedTokenValue(theme, name); return <button key={name} type="button" className="customize-swatch" data-swatch={name} aria-label={colour} data-tooltip={colour} style={{ background: colour }} onClick={() => take(colour)} /> })}
+          {swatches.map(name => { const colour = lookKit.resolvedTokenValue(theme, name); return <ActionControl key={name} action="settings.theme"><button type="button" className="customize-swatch" data-swatch={name} aria-label={colour} data-tooltip={colour} style={{ background: colour }} onClick={() => take(colour)} /></ActionControl> })}
         </div>
       </div>
     </div>

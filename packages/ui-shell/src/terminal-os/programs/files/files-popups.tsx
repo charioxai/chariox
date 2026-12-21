@@ -8,6 +8,7 @@ import type { FileConflict } from "@chariox/terminal-domain"
 import { PhoneSheet } from "../../phone-sheet.js"
 import { useCompact } from "../../use-compact.js"
 import { usePhoneScreenBack } from "../../use-phone-screen-back.js"
+import { ActionControl } from "../../action-control.js"
 import { useChoiceMenu } from "../../use-choice-menu.js"
 
 const hostOf = (anchor: HTMLElement) => anchor.closest(".shell") ?? anchor.ownerDocument.body
@@ -22,7 +23,7 @@ export function FilesContextMenu({ host, at, label, items, close }: { readonly h
   useChoiceMenu(anchor, panel, close)
   return createPortal(<>
     <span ref={setAnchor} className="files-menu-anchor" style={{ left: at.x, top: at.y }} />
-    {anchor ? <div ref={panel} className="provider-menu files-menu" role="menu" aria-label={label}><PhoneSheet back={close} opener={opener.current} /><div className="agent-option-choices">{items.map(item => <button key={item.id} type="button" role="menuitem" className="agent-option-choice" data-files-menu={item.id} disabled={item.disabled} onClick={() => { close(); item.run() }}>{item.label}</button>)}</div></div> : null}
+    {anchor ? <div ref={panel} className="provider-menu files-menu" role="menu" aria-label={label}><PhoneSheet back={close} opener={opener.current} /><div className="agent-option-choices">{items.map(item => <ActionControl key={item.id} action="files.entry"><button type="button" role="menuitem" className="agent-option-choice" data-files-menu={item.id} disabled={item.disabled} onClick={() => { close(); item.run() }}>{item.label}</button></ActionControl>)}</div></div> : null}
   </>, hostOf(host))
 }
 
@@ -36,8 +37,8 @@ export function FilesConflictPopup({ anchor, name, several, choose, close }: { r
   return createPortal(<div ref={panel} className="provider-menu files-menu" role="menu" aria-label={name}>
     <PhoneSheet back={close} opener={anchor} /><span className="files-phone-conflict-name">{name}</span>
     <div className="agent-option-choices">
-      {conflictChoices.map(choice => <button key={choice.id} type="button" role="menuitem" className="agent-option-choice" data-files-conflict={choice.id} onClick={() => choose(choice.id, all)}>{choice.label}</button>)}
-      {several ? <button type="button" role="menuitemcheckbox" aria-checked={all} className={`agent-option-choice${all ? " selected" : ""}`} data-files-conflict-all onClick={() => setAll(value => !value)}>Apply to all</button> : null}
+      {conflictChoices.map(choice => <ActionControl key={choice.id} action="files.conflict"><button type="button" role="menuitem" className="agent-option-choice" data-files-conflict={choice.id} onClick={() => choose(choice.id, all)}>{choice.label}</button></ActionControl>)}
+      {several ? <ActionControl action="files.conflict"><button type="button" role="menuitemcheckbox" aria-checked={all} className={`agent-option-choice${all ? " selected" : ""}`} data-files-conflict-all onClick={() => setAll(value => !value)}>Apply to all</button></ActionControl> : null}
     </div>
   </div>, hostOf(anchor))
 }

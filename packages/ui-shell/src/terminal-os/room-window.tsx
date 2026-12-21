@@ -18,10 +18,13 @@ import { agentsOfRoom, kernelConnectivity, kernelSpeaksRoomBrowserDownloads, pla
 import { filesSplitOf, widthFromDrag, shouldCollapseInnerPanel, stripPanes, subAgentsView, rememberedSubAgents, sameRememberedSubAgents, creatingRoomOf, roomCatalogViews, roomLayoutOf, roomOpenViews, loadRoomPaneFocus, saveRoomPaneFocus, type DropOptions, type RoomBrowserPage, type RoomCatalogView, type RememberedSubAgent, type WindowTab } from "@chariox/terminal-os-model"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { useCompletionAnnouncement } from "./completion-announcement.js"
+import { ActionControl } from "./action-control.js"
 import { AgentDot, AgentPane } from "./agent-pane.js"
+import { useCarryAgent } from "./carry-state.js"
 import { Icon } from "./icon.js"
-import { LinkDeveloperTool, useLinkCarriers } from "./link-developer-panel.js"
+import { useLinkCarriers } from "./link-carriers-context.js"
 import { isLinkDeveloperToolKey } from "./link-developer-tool.js"
+import { LinkDeveloperTool } from "./link-developer-panel.js"
 import { FilesRoomView, RoomExtensions } from "./lazy-surfaces.js"
 import { RoomHidden } from "./room-hidden.js"
 import { useRoomApps } from "./room-apps.js"
@@ -545,6 +548,7 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
   }, [subAgentsVisible])
   const activeStrip = inSubAgentsView ? subAgentStrip : strip
   const fullScreen = () => { activeStrip.toggleFullScreen(); if (!inSubAgentsView && shown !== "agents") views.select("agents") }
+  const carry = useCarryAgent()
   useRoomPaneCommands(roomShell, command => {
     switch (command) {
       case "focusLeft": activeStrip.focusBeside(-1); break
@@ -560,6 +564,12 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
       case "newPane": void addAgent(); break
       case "overview": activeStrip.toggleOverview(); break
       case "fullScreen": fullScreen(); break
+      case "togglePanel": setPanelChoice(panelCollapsed ? "expanded" : "collapsed"); break
+      case "collapsePanel": setPanelChoice("collapsed"); break
+      case "expandPanel": setPanelChoice("expanded"); break
+      case "carrySelected": { const agent = shownAgents.find(candidate => candidate.id === selected); if (agent && carry) carry.start({ kernelId, sessionId: roomId, agentId: agent.id }, tab, session, interactionBrowser); break }
+      case "retrySetup": void session.retrySetup().catch(error => reportUiError("room-setup.retry", error)); break
+      case "dismissSetup": void session.dismissSetup().catch(error => reportUiError("room-setup.dismiss", error)); break
     }
   })
   // Escape leaves the Overview, then full screen, unless it is meant for a field or a menu.
@@ -605,8 +615,8 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
   }
   // A related view carries its title and a way to open it in a window of its own, as in the prototype.
   const viewHeading = (id: string): ViewHeading => {
-    if (tab.kind === "room" && id === "workflows" && shownWorkflow) return { name: shownWorkflow.title, icon: "workflow", action: <button type="button" className="window-tab-action" data-open-related-workflow={shownWorkflow.title} aria-label={`Open ${shownWorkflow.title} in a new window`} data-tooltip="Open in new window" data-tooltip-placement="bottom" onClick={() => views.openWorkflow(shownWorkflow.id, shownWorkflow.title)}><Icon name="popout" /></button> }
-    if (tab.kind === "workflow" && id === "agents") return { name: state.title, icon: "room", action: <button type="button" className="window-tab-action" data-open-related-room={roomId} aria-label={`Open ${state.title} in a new window`} data-tooltip="Open in new window" data-tooltip-placement="bottom" onClick={() => views.openRoom(state.title)}><Icon name="popout" /></button> }
+    if (tab.kind === "room" && id === "workflows" && shownWorkflow) return { name: shownWorkflow.title, icon: "workflow", action: <ActionControl action="workflow.open"><button type="button" className="window-tab-action" data-open-related-workflow={shownWorkflow.title} aria-label={`Open ${shownWorkflow.title} in a new window`} data-tooltip="Open in new window" data-tooltip-placement="bottom" onClick={() => views.openWorkflow(shownWorkflow.id, shownWorkflow.title)}><Icon name="popout" /></button></ActionControl> }
+    if (tab.kind === "workflow" && id === "agents") return { name: state.title, icon: "room", action: <ActionControl action="room.open"><button type="button" className="window-tab-action" data-open-related-room={roomId} aria-label={`Open ${state.title} in a new window`} data-tooltip="Open in new window" data-tooltip-placement="bottom" onClick={() => views.openRoom(state.title)}><Icon name="popout" /></button></ActionControl> }
     return {}
   }
   const viewContent = (id: string) => {
@@ -705,8 +715,8 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
   }
   const agentsRow = (
     <div className="nav-row-action">
-            <button type="button" className={rowClass("agents")} data-room-panel="agents" aria-current={shown === "agents" ? "true" : undefined} onClick={() => views.select("agents")}><Icon name="agent" /><span>Agents</span><small className="nav-row-count">{state.phase === "loading" && roomAgents.length === 0 && pendingAgents.length === 0 ? null : roomAgents.length + pendingAgents.length}</small></button>
-            <button type="button" className="nav-row-trailing-action" data-room-action="create-agent" data-action="create-room-agent" aria-label="Create Agent" data-tooltip="Create Agent" disabled={addingAgent || !live || !reachable} onClick={() => { void addAgent() }}><Icon name="plus" /></button>
+            <ActionControl action="room.view_select"><button type="button" className={rowClass("agents")} data-room-panel="agents" aria-current={shown === "agents" ? "true" : undefined} onClick={() => views.select("agents")}><Icon name="agent" /><span>Agents</span><small className="nav-row-count">{state.phase === "loading" && roomAgents.length === 0 && pendingAgents.length === 0 ? null : roomAgents.length + pendingAgents.length}</small></button></ActionControl>
+            <ActionControl action="room.agent_new"><button type="button" className="nav-row-trailing-action" data-room-action="create-agent" data-action="create-room-agent" aria-label="Create Agent" data-tooltip="Create Agent" disabled={addingAgent || !live || !reachable} onClick={() => { void addAgent() }}><Icon name="plus" /></button></ActionControl>
           </div>
   )
   const workflowRow = (
@@ -716,24 +726,24 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
     <section ref={roomShell} className={`room-shell${panelCollapsed ? " inner-panel-collapsed" : ""}`} style={{ gridTemplateColumns: `${panelCollapsed ? "42px" : `min(${panelWidth}px, calc(100% - 120px))`} minmax(0, 1fr)`, "--inner-panel-width": `${panelWidth}px` } as CSSProperties} data-room-window={roomId} data-room-kernel-id={kernelId} data-room-phase={state.phase}>
       <div className="inner-panel-width-splitter" role="separator" tabIndex={0} aria-label="Resize Room panel width" aria-orientation="vertical" aria-valuemin={120} aria-valuenow={Math.round(panelWidth)} onPointerDown={event => { const startPointer = event.clientX, maximum = roomShell.current!.getBoundingClientRect().width - 180; resizePanel(event, moved => setPanelWidth(widthFromDrag({ startWidth: panelWidth, startPointer, currentPointer: moved.clientX, minimum: 120, maximum }))) }} onKeyDown={event => setPanelWidth(panelResizeKey(event, panelWidth, 120, Math.max(120, roomShell.current!.getBoundingClientRect().width - 180), 10))} />
       <div className="inner-panel room-panel">
-        <div className="inner-panel-head"><strong>{tab.kind === "workflow" ? "Workflow" : "Room"}</strong><span className="inner-panel-head-actions"><button type="button" data-action="toggle-room-panel" data-tooltip-shortcut="toggleRoomPanel" aria-label={panelCollapsed ? "Expand panel" : "Collapse panel"} data-tooltip={panelCollapsed ? "Expand panel" : "Collapse panel"} onClick={event => {
+        <div className="inner-panel-head"><strong>{tab.kind === "workflow" ? "Workflow" : "Room"}</strong><span className="inner-panel-head-actions"><ActionControl action="room.panel"><button type="button" data-action="toggle-room-panel" data-tooltip-shortcut="toggleRoomPanel" aria-label={panelCollapsed ? "Expand panel" : "Collapse panel"} data-tooltip={panelCollapsed ? "Expand panel" : "Collapse panel"} onClick={event => {
           const menu = event.currentTarget.closest(".shell")?.querySelector<HTMLButtonElement>("[data-phone-window-menu]")
           if (menu) menu.click()
           else setPanelChoice(panelCollapsed ? "expanded" : "collapsed")
-        }}><Icon name="panel" /></button></span></div>
+        }}><Icon name="panel" /></button></ActionControl></span></div>
         <nav className="inner-panel-tabs" aria-label={`${settingsTitle || "Room"} views`}>
           {tab.kind === "workflow" ? <>{workflowRow}{agentsRow}</> : <>{agentsRow}{workflowRow}</>}
-          <div className="nav-row-action"><button type="button" className={rowClass("collaborators")} data-room-panel="collaborators" aria-current={shown === "collaborators" ? "true" : undefined} onClick={() => views.select("collaborators")}><Icon name="people" /><span>Collaborators</span><small className="nav-row-count">{state.collaborators?.length ?? null}</small></button></div>
-          {subAgentsShown ? <div className="nav-row-action"><button type="button" className={rowClass(subAgentsView)} data-room-panel={subAgentsView} aria-current={shown === subAgentsView ? "true" : undefined} onClick={() => views.select(subAgentsView)}><Icon name="agent" /><span>Sub-agents</span><small className="nav-row-count">{subAgentList.length}</small></button></div> : null}
+          <div className="nav-row-action"><ActionControl action="room.view_select"><button type="button" className={rowClass("collaborators")} data-room-panel="collaborators" aria-current={shown === "collaborators" ? "true" : undefined} onClick={() => views.select("collaborators")}><Icon name="people" /><span>Collaborators</span><small className="nav-row-count">{state.collaborators?.length ?? null}</small></button></ActionControl></div>
+          {subAgentsShown ? <div className="nav-row-action"><ActionControl action="room.view_select"><button type="button" className={rowClass(subAgentsView)} data-room-panel={subAgentsView} aria-current={shown === subAgentsView ? "true" : undefined} onClick={() => views.select(subAgentsView)}><Icon name="agent" /><span>Sub-agents</span><small className="nav-row-count">{subAgentList.length}</small></button></ActionControl></div> : null}
           {open.map(view => (
             <div key={view} className="nav-row-action room-view-closable">
-              <button type="button" className={rowClass(view)} data-room-panel={view} aria-current={shown === view ? "true" : undefined} onClick={() => views.select(view)}><Icon name={catalogLabels[view].icon} /><span>{catalogLabels[view].label}</span></button>
-              <button type="button" className="nav-row-trailing-action" data-action="close-room-view" aria-label={`Close ${catalogLabels[view].label}`} data-tooltip={`Close ${catalogLabels[view].label}`} onClick={() => { if (view === "browser") setShowTab(null); views.remove(view) }}><Icon name="close" /></button>
+              <ActionControl action="room.view_select"><button type="button" className={rowClass(view)} data-room-panel={view} aria-current={shown === view ? "true" : undefined} onClick={() => views.select(view)}><Icon name={catalogLabels[view].icon} /><span>{catalogLabels[view].label}</span></button></ActionControl>
+              <ActionControl action="room.view_remove"><button type="button" className="nav-row-trailing-action" data-action="close-room-view" aria-label={`Close ${catalogLabels[view].label}`} data-tooltip={`Close ${catalogLabels[view].label}`} onClick={() => { if (view === "browser") setShowTab(null); views.remove(view) }}><Icon name="close" /></button></ActionControl>
             </div>
           ))}
           <div className="room-open-menu-anchor">
-            <button type="button" ref={openTrigger} className="nav-row nav-row-primary room-open-view" data-room-action="open-view" data-action="open-room-view" aria-label="Open a view" data-tooltip-shortcut="openRoomView" data-tooltip="Open a view" aria-haspopup="menu" aria-expanded={menu} onClick={() => { void loadRoomBrowser(); void loadRoomTerminal(); setMenu(value => !value) }}><Icon name="plus" /><span className="room-open-label">Open</span></button>
-            {menu ? createPortal(<div ref={openMenu} className="provider-menu room-view-open-menu" role="menu" aria-label="Open a view"><PhoneSheet back={() => setMenu(false)} opener={openTrigger.current} />{roomCatalogViews.filter(view => (view !== "terminal" || terminalAllowed) && (view !== "browser" || viewerOwnsRoom) && (view !== "files" || viewerOwnsRoom) && (view !== "extensions" || viewerOwnsRoom)).map(view => <button key={view} type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-view={view} onClick={() => { setMenu(false); views.open(view) }}><Icon name={catalogLabels[view].icon} /><span>{catalogLabels[view].label}</span>{open.includes(view) ? <small>Open</small> : null}</button>)}{apps.map(app => <button key={app.installationId} type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-app={app.installationId} data-tooltip={app.name} data-tooltip-overflow="span" onClick={() => { setMenu(false); views.openApp(app.installationId, app.name, app.windowMode) }}><Icon name="grid" /><span>{app.name}</span></button>)}</div>, openTrigger.current!.closest(".shell")!) : null}
+            <ActionControl action="room.view_open"><button type="button" ref={openTrigger} className="nav-row nav-row-primary room-open-view" data-room-action="open-view" data-action="open-room-view" aria-label="Open a view" data-tooltip-shortcut="openRoomView" data-tooltip="Open a view" aria-haspopup="menu" aria-expanded={menu} onClick={() => { void loadRoomBrowser(); void loadRoomTerminal(); setMenu(value => !value) }}><Icon name="plus" /><span className="room-open-label">Open</span></button></ActionControl>
+            {menu ? createPortal(<div ref={openMenu} className="provider-menu room-view-open-menu" role="menu" aria-label="Open a view"><PhoneSheet back={() => setMenu(false)} opener={openTrigger.current} />{roomCatalogViews.filter(view => (view !== "terminal" || terminalAllowed) && (view !== "browser" || viewerOwnsRoom) && (view !== "files" || viewerOwnsRoom) && (view !== "extensions" || viewerOwnsRoom)).map(view => <ActionControl key={view} action="room.view_open"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-view={view} onClick={() => { setMenu(false); views.open(view) }}><Icon name={catalogLabels[view].icon} /><span>{catalogLabels[view].label}</span>{open.includes(view) ? <small>Open</small> : null}</button></ActionControl>)}{apps.map(app => <ActionControl key={app.installationId} action="room.app_open"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-app={app.installationId} data-tooltip={app.name} data-tooltip-overflow="span" onClick={() => { setMenu(false); views.openApp(app.installationId, app.name, app.windowMode) }}><Icon name="grid" /><span>{app.name}</span></button></ActionControl>)}</div>, openTrigger.current!.closest(".shell")!) : null}
           </div>
         </nav>
         <div className="room-panel-regions">
@@ -748,7 +758,7 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
         {deletes.filter(row => !row.sent && row.agent.kernelId === kernelId && row.agent.sessionId === roomId).map(row => (
           <div key={row.agent.agentId} className="toast" role="status" data-undo-delete={row.agent.agentId}>
             <span>{`${state.agents.find(agent => agent.id === row.agent.agentId)?.name ?? "Agent"} deleted`}</span>
-            <button type="button" className="window-tab-action" data-action="undo-delete" onClick={() => navigator.prompts.undoDelete(row.agent)}>Undo</button>
+            <ActionControl action="agent.undo_delete"><button type="button" className="window-tab-action" data-action="undo-delete" onClick={() => navigator.prompts.undoDelete(row.agent)}>Undo</button></ActionControl>
           </div>
         ))}
       </div>

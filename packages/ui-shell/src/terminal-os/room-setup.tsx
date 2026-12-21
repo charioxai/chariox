@@ -3,6 +3,7 @@
 // The steps the kernel runs to set a new Room up (a worktree, a repository, a publication), shown at the top of the Room's first agent's pane
 // in every client. They leave when the kernel clears them; a failure says what to do and offers the way on.
 import type { RoomSetupStep } from "@chariox/terminal-domain"
+import { ActionControl } from "./action-control.js"
 
 const words: Readonly<Record<RoomSetupStep["id"], { readonly working: string; readonly done: string }>> = {
   git_init: { working: "Initializing Git…", done: "Git initialized" },
@@ -24,7 +25,7 @@ export function RoomSetupRows({ steps, retry, dismiss }: { readonly steps: reado
     {steps.map(step => step.state === "failed"
       ? <div key={step.id} className="ap-error-final" role="alert" data-setup-step={step.id} data-state="failed">
         <p>{capitalized(step.message ?? "This step did not finish.")}</p>
-        <div className="ap-actions"><button type="button" className="ap-btn" data-setup-action={way[step.id].action} onClick={way[step.id].action === "retry" ? retry : dismiss}>{way[step.id].label}</button></div>
+        <div className="ap-actions"><ActionControl action="room.setup_step"><button type="button" className="ap-btn" data-setup-action={way[step.id].action} onClick={way[step.id].action === "retry" ? retry : dismiss}>{way[step.id].label}</button></ActionControl></div>
       </div>
       : <p key={step.id} className="pane-transcript-progress" role="status" data-setup-step={step.id} data-state={step.state}>{step.state === "done" ? words[step.id].done : words[step.id].working}</p>)}
   </div>

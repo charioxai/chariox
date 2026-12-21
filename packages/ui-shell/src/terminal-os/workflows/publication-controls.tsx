@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useState } from "react"
+import { ActionControl } from "../action-control.js"
 import { reportUiError } from "../ui-error.js"
 import { disableWorkflowPublicationRequest, publicationOpenUrl, publicationRuntimeError, publicationStatus } from "@chariox/terminal-domain"
 import type { RuntimeWorkflowPublicationSummary } from "@chariox/kernel-transport/runtime-types"
@@ -29,8 +30,8 @@ function PublicationControls({ publication, roomId, controller, run }: Props) {
   return <div className="workflow-trigger-row" data-publication-controls={publication.id}>
     <span><strong>{status.label}</strong><small>{address ?? (disabled ? "Disabled" : appEvents ? "Delivers App events" : "No address yet. Start the trigger to get one.")}</small></span>
     <span>
-      {disabled || appEvents ? null : <button type="button" className={running ? "button-secondary button-compact" : "button-inverted button-compact"} disabled={controlling} onClick={() => control(running ? "stop" : "start")}>{running ? "Stop" : "Start"}</button>}
-      {disabled ? null : <button type="button" className="button-secondary button-compact" onClick={() => run(() => controller.request(disableWorkflowPublicationRequest(roomId, publication.id)))}>Disable</button>}
+      {disabled || appEvents ? null : <ActionControl action="workflow.publication"><button type="button" className={running ? "button-secondary button-compact" : "button-inverted button-compact"} disabled={controlling} onClick={() => control(running ? "stop" : "start")}>{running ? "Stop" : "Start"}</button></ActionControl>}
+      {disabled ? null : <ActionControl action="workflow.publication"><button type="button" className="button-secondary button-compact" onClick={() => run(() => controller.request(disableWorkflowPublicationRequest(roomId, publication.id)))}>Disable</button></ActionControl>}
     </span>
   </div>
 }

@@ -1,18 +1,24 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The shortcut list: what each key does, and the person's own bindings.
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { reportUiError } from "./ui-error.js"
 
 import { formatShortcut, shortcutFromKey, shortcutLabels, type ShortcutAction } from "@chariox/terminal-os-model"
 
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
+import { overviewStyles } from "./overview-styles.js"
+import { installOverviewStyles } from "./shell-sheets.js"
 import { useKeyPlatform } from "./key-platform.js"
 import type { Rebind, Shortcuts } from "./use-shortcuts.js"
 
-export function ShortcutHelp({ shortcuts, onCapture, onClose }: {
+installOverviewStyles(overviewStyles)
+
+export function ShortcutHelp({ shortcuts, initialQuery, onCapture, onClose }: {
   readonly shortcuts: Shortcuts
+  readonly initialQuery?: string
   /** While a new binding is being captured the shell's own shortcuts are off. */
   readonly onCapture: (capturing: boolean) => void
   readonly onClose: () => void
@@ -20,7 +26,8 @@ export function ShortcutHelp({ shortcuts, onCapture, onClose }: {
   const platform = useKeyPlatform()
   const bindingLabel = (binding: string) => formatShortcut(binding, platform)
   const [capturing, setCapturing] = useState<ShortcutAction | null>(null)
-  const [query, setQuery] = useState("")
+  const [query, setQuery] = useState(initialQuery ?? "")
+  useEffect(() => { if (initialQuery !== undefined) setQuery(initialQuery) }, [initialQuery])
   const stop = (result?: Rebind) => {
     setCapturing(null)
     onCapture(false)
@@ -33,19 +40,21 @@ export function ShortcutHelp({ shortcuts, onCapture, onClose }: {
         {(Object.entries(shortcutLabels) as [ShortcutAction, string][]).filter(([action, label]) => `${label} ${bindingLabel(shortcuts.bindings[action])}`.toLowerCase().includes(query.trim().toLowerCase())).map(([action, label]) => (
           <div key={action} className="shortcut-row" data-action-name={action}>
             <span>{label}</span>
-            <button type="button" className="key-binding" data-action="change-shortcut" aria-label={`Change ${label}`} data-tooltip="Click, then press a new shortcut"
-              onClick={() => { setCapturing(action); onCapture(true) }}
-              onKeyDown={event => {
-                if (capturing !== action) return
-                event.preventDefault()
-                event.stopPropagation()
-                if (event.key === "Escape") { stop(); return }
-                const binding = shortcutFromKey(event.nativeEvent)
-                if (binding !== null) stop(shortcuts.rebind(action, binding))
-              }}
-              onBlur={() => { if (capturing === action) stop() }}>
-              {capturing === action ? "Press the new keys…" : bindingLabel(shortcuts.bindings[action])}
-            </button>
+            <ActionControl action="shortcuts.rebind">
+              <button type="button" className="key-binding" data-action="change-shortcut" aria-label={`Change ${label}`} data-tooltip="Click, then press a new shortcut"
+                onClick={() => { setCapturing(action); onCapture(true) }}
+                onKeyDown={event => {
+                  if (capturing !== action) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  if (event.key === "Escape") { stop(); return }
+                  const binding = shortcutFromKey(event.nativeEvent)
+                  if (binding !== null) stop(shortcuts.rebind(action, binding))
+                }}
+                onBlur={() => { if (capturing === action) stop() }}>
+                {capturing === action ? "Press the new keys…" : bindingLabel(shortcuts.bindings[action])}
+              </button>
+            </ActionControl>
           </div>
         ))}
       </div>

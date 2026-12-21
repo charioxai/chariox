@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from "react"
 
 import type { KernelId, Navigator, RoomChange } from "@chariox/terminal-domain"
 
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { DismissWhileLoading, openedSurface } from "./lazy-surfaces.js"
 
@@ -26,7 +27,7 @@ export function RoomSettings({ title, change, deskActive, favorite, remoteJobs, 
   useEffect(() => { if (!deskActive) setOpen(false) }, [deskActive])
   return (
     <>
-      <button ref={trigger} type="button" className="pane-action room-footer-settings" data-action="room-settings" data-tooltip={`${subject} settings`} aria-label={`${subject} settings`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><Icon name="settings" /></button>
+      <ActionControl action="room.rename"><button ref={trigger} type="button" className="pane-action room-footer-settings" data-action="room-settings" data-tooltip={`${subject} settings`} aria-label={`${subject} settings`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><Icon name="settings" /></button></ActionControl>
       {open && deskActive && trigger.current ? <RoomSettingsMenu subject={subject} title={title} trigger={trigger.current} change={change} {...(favorite ? { favorite } : {})} {...(remoteJobs ? { remoteJobs } : {})} onClose={() => setOpen(false)} /> : null}
     </>
   )

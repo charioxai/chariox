@@ -4,6 +4,7 @@
 // or Ctrl+L, a field in the same place for a typed or pasted path.
 import { useLayoutEffect, useRef, useState } from "react"
 
+import { ActionControl } from "../../action-control.js"
 import { pathChain, nameOf } from "./files-paths.js"
 import type { EntryDrag } from "./use-files-drag.js"
 
@@ -24,7 +25,7 @@ export function FilesPathBar({ folder, go, drag, typing, setTyping, goTo, refocu
   const chain = pathChain(folder)
   return <nav className="files-path" data-files-path aria-label="Folder" onClick={event => { if (!typing && !(event.target as Element).closest("button")) setTyping(true) }}>
     {typing ? <PathField key={folder} folder={folder} goTo={goTo} cancel={refocusing => { setTyping(false); if (refocusing) refocus() }} />
-      : chain.map((path, index) => <span key={path}>{index > 1 ? "/" : null}<button type="button" className="files-path-segment" aria-current={index === chain.length - 1 ? "location" : undefined} data-files-drop-target={drag.over === path && index < chain.length - 1 ? "" : undefined} onClick={() => go(path)} {...(index < chain.length - 1 ? drag.target(path) : {})}>{index === 0 ? "/" : nameOf(path)}</button></span>)}
+      : chain.map((path, index) => <span key={path}>{index > 1 ? "/" : null}<ActionControl action="files.navigate"><button type="button" className="files-path-segment" aria-current={index === chain.length - 1 ? "location" : undefined} data-files-drop-target={drag.over === path && index < chain.length - 1 ? "" : undefined} onClick={() => go(path)} {...(index < chain.length - 1 ? drag.target(path) : {})}>{index === 0 ? "/" : nameOf(path)}</button></ActionControl></span>)}
   </nav>
 }
 

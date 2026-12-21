@@ -10,6 +10,7 @@ import type { ThemeDocument, Token } from "@chariox/terminal-os-model"
 import { tokenDescriptions } from "@chariox/terminal-os-model/dist/tokens/descriptions.js"
 import { tokenValueFits } from "@chariox/terminal-os-model/dist/tokens/token-value.js"
 
+import { ActionControl } from "../action-control.js"
 import { useResource } from "../data/use-resource.js"
 import { Icon } from "../icon.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
@@ -49,11 +50,11 @@ export function CustomizeTree({ node, onNode, onBack, phone = false }: { readonl
   const record = usePersonDoc()
   return <nav className="inner-panel-tabs" aria-label="Appearance" data-customize-tree>
     <style>{customizeStyles}</style>
-    {phone ? null : <div className="nav-row-action"><button type="button" className="nav-row nav-row-primary" data-action="appearance-back" onClick={onBack}><AppearanceIcon name="back" /><span>Appearance</span></button></div>}
+    {phone ? null : <div className="nav-row-action"><ActionControl action="settings.open"><button type="button" className="nav-row nav-row-primary" data-action="appearance-back" onClick={onBack}><AppearanceIcon name="back" /><span>Appearance</span></button></ActionControl></div>}
     {customizeNodes.map(each => {
       const count = record ? changedIn(record, each).length : 0
       return <div key={each.id} className="nav-row-action">
-        <button type="button" className={`nav-row nav-row-primary${node === each.id ? " active" : ""}`} data-customize-node={each.id} aria-current={node === each.id ? "true" : undefined} onClick={() => onNode(each.id)}><NodeIcon node={each} /><span>{each.label}</span>{count > 0 ? <small className="nav-row-count">{count}</small> : null}{phone ? <Icon name="chevron" /> : null}</button>
+        <ActionControl action="settings.theme"><button type="button" className={`nav-row nav-row-primary${node === each.id ? " active" : ""}`} data-customize-node={each.id} aria-current={node === each.id ? "true" : undefined} onClick={() => onNode(each.id)}><NodeIcon node={each} /><span>{each.label}</span>{count > 0 ? <small className="nav-row-count">{count}</small> : null}{phone ? <Icon name="chevron" /> : null}</button></ActionControl>
       </div>
     })}
   </nav>
@@ -108,8 +109,8 @@ export function CustomizePage({ look, node, onNode, Chooser, phone = false, Phon
       {phone ? <span hidden data-phone-service-subtitle>{shownNode.label}</span> : null}
       <div className="settings-kernel settings-kernel-management-row appearance-row customize-title" data-customize-title>
         <h3 className="settings-window-section kernel-choice-name">{shownNode.label}</h3>
-        <span className="appearance-value"><button type="button" className="button-secondary customize-pick-button" data-action="pick-from-screen" aria-pressed={picking} onClick={() => setPicking(!picking)}>Pick from screen</button></span>
-        <span className="appearance-trail"><button type="button" className="button-secondary" data-action="reset-node" disabled={(shownNode.id === "everything" ? Object.keys(overridesOf(record)).length : changed.length) === 0} data-tooltip={shownNode.id === "everything" ? "Reset everything" : `Reset ${shownNode.label}`} onClick={resetNode}>Reset</button></span>
+        <span className="appearance-value"><ActionControl action="settings.theme"><button type="button" className="button-secondary customize-pick-button" data-action="pick-from-screen" aria-pressed={picking} onClick={() => setPicking(!picking)}>Pick from screen</button></ActionControl></span>
+        <span className="appearance-trail"><ActionControl action="settings.theme"><button type="button" className="button-secondary" data-action="reset-node" disabled={(shownNode.id === "everything" ? Object.keys(overridesOf(record)).length : changed.length) === 0} data-tooltip={shownNode.id === "everything" ? "Reset everything" : `Reset ${shownNode.label}`} onClick={resetNode}>Reset</button></ActionControl></span>
       </div>
       {isBuiltIn ? <SaveAsNewBar look={look} themeName={painted.name} /> : null}
       <LastChangeRow last={last} look={look} />
@@ -130,15 +131,15 @@ function TokenRow({ Chooser, look, record, painted, token, label, shown, open, o
   const text = shown.follows.length > 0 ? <small>{shown.follows.join(" + ")}</small> : <span>{token.type === "font" ? firstFamily(shown.value) : shown.value}</span>
   const value = open?.kind === "field"
     ? <TokenField token={token} label={label} initial={shown.value} submitRef={submitRef} onDone={value => value === null ? onOpen(null) : write(value)} />
-    : <button type="button" className="workflow-settings-button" data-token-value aria-haspopup={token.type === "colour" ? "dialog" : token.type === "font" ? "menu" : undefined} aria-expanded={token.type === "colour" || token.type === "font" ? open !== null : undefined}
+    : <ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-token-value aria-haspopup={token.type === "colour" ? "dialog" : token.type === "font" ? "menu" : undefined} aria-expanded={token.type === "colour" || token.type === "font" ? open !== null : undefined}
       onClick={event => onOpen(open ? null : token.type === "colour" || token.type === "font" ? { name: token.name, kind: token.type, anchor: event.currentTarget } : { name: token.name, kind: "field" })}>
       {token.type === "colour" ? <span className="customize-swatch" style={{ background: shown.resolved }} /> : null}
       {token.type === "font" ? <span className="customize-font" style={{ "--ui-font": shown.value } as React.CSSProperties}>{text}</span> : text}
       {token.type === "font" ? <Icon name="down" /> : null}
-    </button>
+    </button></ActionControl>
   const trail = phone && open?.kind === "field"
-    ? <button type="button" className="workflow-settings-button" data-action="save-token" onPointerDown={event => event.preventDefault()} onMouseDown={event => event.preventDefault()} onClick={() => submitRef.current?.()}>Save</button>
-    : shown.overridden ? <button type="button" className="workflow-settings-button" data-action="reset-token" onClick={() => resetTokens(look, record, [token.name], `Reset ${label}`)}>Reset</button> : null
+    ? <ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-action="save-token" onPointerDown={event => event.preventDefault()} onMouseDown={event => event.preventDefault()} onClick={() => submitRef.current?.()}>Save</button></ActionControl>
+    : shown.overridden ? <ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-action="reset-token" onClick={() => resetTokens(look, record, [token.name], `Reset ${label}`)}>Reset</button></ActionControl> : null
   return <>
     <AppearanceRow data-token={token.name} name={label} sub={token.name} tooltip={tokenDescriptions[token.name]} value={value} trail={trail} />
     {open?.kind === "colour" ? <ColourPicker anchor={open.anchor} theme={painted} value={shown.resolved} phone={phone} PhoneBack={PhoneBack} onPick={value => void writeOverrides(look, { [token.name]: value })} onClose={() => onOpen(null)} /> : null}

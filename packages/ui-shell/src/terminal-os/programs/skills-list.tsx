@@ -4,6 +4,7 @@
 import { useMemo } from "react"
 import { skillGroups, providerLabel, type NativeSkillEntry, type SkillCatalogAction, type SkillCatalogView, type SkillProjection, type SkillScope, type SkillSelection, type SkillState } from "@chariox/terminal-domain"
 
+import { ActionControl } from "../action-control.js"
 import { ActionMenu, type MenuItem } from "./skills-menu.js"
 import { stateLabel } from "./skills-text.js"
 import { useProviderRegistry } from "../use-provider-registry.js"
@@ -52,10 +53,10 @@ function SkillRow({ projection, scope, other, actions }: { readonly projection: 
     { label: "Remove", danger: true, choose: () => change([{ action: "remove", skill_id: skill.id }]) },
   ] : []
   return <li className="skills-row" data-skill-id={skill.id} data-skill-state={projection.effective_state}>
-    <button type="button" className="skills-row-main" onClick={event => {event.currentTarget.focus(); actions.inspect(skill.id)}}>
+    <ActionControl action="skills.view"><button type="button" className="skills-row-main" onClick={event => {event.currentTarget.focus(); actions.inspect(skill.id)}}>
       <strong>${skill.name}</strong>
       <span className="skills-note">{skill.short_description ?? skill.description}</span>
-    </button>
+    </button></ActionControl>
     {editable ? <StateSelect label={`State of ${skill.name}`} value={shown} inherited={own === null} disabled={actions.disabled}
       set={state => change([{ action: "set_state", skill_id: skill.id, state }])} /> : <span />}
     <ActionMenu label={`Actions for ${skill.name}`} disabled={actions.disabled} groups={[[{ label: "Details", choose: () => actions.inspect(skill.id) }, ...ownItems]]} />
@@ -144,7 +145,7 @@ export function ProviderList({ entries, inspect, importEntry }: { readonly entri
 
 function NativeRow({ entry, selection, inspect, importEntry }: { readonly entry: NativeSkillEntry; readonly selection: Extract<SkillSelection, { source: "native" }>; readonly inspect: (selection: SkillSelection) => void; readonly importEntry: (selection: Extract<SkillSelection, { source: "native" }>) => void }) {
   return <li className="skills-row" data-native-skill={selection.entry_id}>
-    <button type="button" className="skills-row-main" onClick={event => {event.currentTarget.focus(); inspect(selection)}}><strong>${selection.name}</strong><span className="skills-note">{entry.description}</span></button>
+    <ActionControl action="skills.view"><button type="button" className="skills-row-main" onClick={event => {event.currentTarget.focus(); inspect(selection)}}><strong>${selection.name}</strong><span className="skills-note">{entry.description}</span></button></ActionControl>
     <span className="skills-state-text">{exposureText[entry.exposure]}</span>
     <ActionMenu label={`Actions for ${selection.name}`} groups={[[{ label: "Details", choose: () => inspect(selection) }, { label: "Import to Chariox", choose: () => importEntry(selection) }]]} />
   </li>

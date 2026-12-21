@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react"
 import type { AgentRef, ClientStorage, RoomStopTarget, StopScope } from "@chariox/terminal-domain"
 import { loadStopWithoutAsking, saveStopWithoutAsking } from "@chariox/terminal-os-model"
+import { ActionControl } from "./action-control.js"
 import { Overlay } from "./overlay.js"
 
 /** The kernel's labels already name each thing ("sub-agent reviewer"), so the list is them as they are. */
@@ -50,8 +51,8 @@ export function useStopConfirmation(storage: ClientStorage, agent: AgentRef | nu
         <p>{stopConfirmationText(asking.name, asking.scope.ends)}</p>
         <label className="machines-launch-check"><input type="checkbox" data-action="stop-without-asking" checked={dontAsk} onChange={event => setDontAsk(event.target.checked)} /> Don't ask again</label>
         <div className="work-editor-actions">
-          <button type="button" data-autofocus data-action="cancel-stop" onClick={cancel}>Cancel</button>
-          <button type="button" className="work-editor-save" data-action="confirm-stop" onClick={() => confirm(asking)}>Stop</button>
+          <ActionControl action="agent.wait_cancel"><button type="button" data-autofocus data-action="cancel-stop" onClick={cancel}>Cancel</button></ActionControl>
+          <ActionControl action="agent.wait_cancel"><button type="button" className="work-editor-save" data-action="confirm-stop" onClick={() => confirm(asking)}>Stop</button></ActionControl>
         </div>
       </div>
     </Overlay>

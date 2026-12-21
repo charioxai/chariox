@@ -3,6 +3,7 @@
 // The two panels that ask nothing of the catalog: what a staged change will do (confirmed here), and one skill's content.
 import { providerLabel, type SkillCatalogView, type SkillLoadRecord } from "@chariox/terminal-domain"
 
+import { ActionControl } from "../action-control.js"
 import type { SkillDetailView, SkillReview } from "../data/use-skills.js"
 import { useProviderRegistry } from "../use-provider-registry.js"
 import { deliveryText, describeAction, loadedText } from "./skills-text.js"
@@ -17,8 +18,8 @@ export function ReviewPanel({ review, busy, confirm, cancel }: { readonly review
     {preview.review_receipt.sources.map(source => <div key={`${source.action_index}:${source.skill_id}`} className="skills-note">Source {source.source_revision ? `commit ${source.source_revision.slice(0, 12)}` : "as read now"} · digest {source.digest.slice(0, 12)}</div>)}
     <div className="skills-note">Confirm before {expiry(preview.review_receipt.expires_at_ms)}; after that the machine asks for a new review.</div>
     <span className="skills-form-actions">
-      <button type="button" className="button-inverted" disabled={busy} onClick={confirm}>Confirm</button>
-      <button type="button" className="button-secondary" onClick={cancel}>Cancel</button>
+      <ActionControl action="skills.review"><button type="button" className="button-inverted" disabled={busy} onClick={confirm}>Confirm</button></ActionControl>
+      <ActionControl action="skills.review"><button type="button" className="button-secondary" onClick={cancel}>Cancel</button></ActionControl>
     </span>
   </section>
 }
@@ -37,8 +38,8 @@ export function DetailPanel({ detail, catalog, loads, close, importNative }: { r
       {details.body !== null ? <pre className="skills-body">{details.body}</pre> : null}
       <ul className="skills-files" aria-label="Files">{details.files.map(file => <li key={file.path}>{file.path}<small>{file.bytes} B</small></li>)}</ul>
       <span className="skills-form-actions">
-        <button type="button" className="button-inverted" disabled={details.body === null || !catalog} onClick={importNative}>Import into Chariox</button>
-        <button type="button" className="button-secondary" onClick={close}>Close</button>
+        <ActionControl action="skills.manage"><button type="button" className="button-inverted" disabled={details.body === null || !catalog} onClick={importNative}>Import into Chariox</button></ActionControl>
+        <ActionControl action="skills.view"><button type="button" className="button-secondary" onClick={close}>Close</button></ActionControl>
       </span>
     </section>
   }
@@ -50,6 +51,6 @@ export function DetailPanel({ detail, catalog, loads, close, importNative }: { r
     {skill.compatibility_notes.map(note => <div key={note} className="skills-note">{note}</div>)}
     <pre className="skills-body">{detail.body}</pre>
     <ul className="skills-files" aria-label="Files">{skill.files.map(file => <li key={file.path}>{file.path}<small>{file.bytes} B</small></li>)}</ul>
-    <span className="skills-form-actions"><button type="button" className="button-secondary" onClick={close}>Close</button></span>
+    <span className="skills-form-actions"><ActionControl action="skills.view"><button type="button" className="button-secondary" onClick={close}>Close</button></ActionControl></span>
   </section>
 }

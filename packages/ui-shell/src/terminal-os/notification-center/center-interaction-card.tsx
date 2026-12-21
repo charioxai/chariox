@@ -3,6 +3,7 @@
 import type { ReactNode } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { isStoppedWork, sudoCardContent, type RoomInteraction } from "@chariox/terminal-domain"
+import { ActionControl } from "../action-control.js"
 import type { InteractionActions } from "../interaction-stripes.js"
 import { AppConfirmationPreviewRows, appConfirmationTitle, hasInlineAppConfirmationPreview, isAppConfirmationCancelChoice } from "../app-confirmation-card.js"
 import { cardText, ChooseFilesButton, InlineReply, type InteractionCardRenderContext } from "../interaction-cards.js"
@@ -74,8 +75,8 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       id: "show-page",
       label: "Show page",
       primary: false,
-      renderRow: () => <button key="show-page" type="button" className="work-icon-action work-choice" data-action="show-page" disabled={disabled} onClick={runShowPage}>Show page</button>,
-      renderMenu: close => <button key="show-page" type="button" role="menuitem" className="agent-option-choice" data-action="show-page" disabled={disabled} onClick={() => { close(); runShowPage() }}>Show page</button>,
+      renderRow: () => <ActionControl key="show-page" action="browser.tab_show"><button type="button" className="work-icon-action work-choice" data-action="show-page" disabled={disabled} onClick={runShowPage}>Show page</button></ActionControl>,
+      renderMenu: close => <ActionControl key="show-page" action="browser.tab_show"><button type="button" role="menuitem" className="agent-option-choice" data-action="show-page" disabled={disabled} onClick={() => { close(); runShowPage() }}>Show page</button></ActionControl>,
     })
   }
   if (confirming && !inlineConfirm) {
@@ -83,8 +84,8 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       id: "review-interaction",
       label: "Review",
       primary: false,
-      renderRow: () => <button key="review-interaction" type="button" className="work-icon-action work-choice" data-action="review-interaction" onClick={ctx.onRead}>Review</button>,
-      renderMenu: close => <button key="review-interaction" type="button" role="menuitem" className="agent-option-choice" data-action="review-interaction" onClick={() => { close(); ctx.onRead() }}>Review</button>,
+      renderRow: () => <ActionControl key="review-interaction" action="interaction.answer"><button type="button" className="work-icon-action work-choice" data-action="review-interaction" onClick={ctx.onRead}>Review</button></ActionControl>,
+      renderMenu: close => <ActionControl key="review-interaction" action="interaction.answer"><button type="button" role="menuitem" className="agent-option-choice" data-action="review-interaction" onClick={() => { close(); ctx.onRead() }}>Review</button></ActionControl>,
     })
   }
   for (const choice of visibleChoices) {
@@ -99,8 +100,8 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       primary: isPrimary,
       refusal: choice.style === "danger" || isAppConfirmationCancelChoice(choice),
       renderRow: () => (
-        <button
-          key={choice.id}
+        <ActionControl key={choice.id} action="interaction.answer"><button
+         
           type="button"
           className={isDanger ? "button-danger" : isSuccess ? "button-success" : `work-icon-action work-choice${isPrimary ? " primary" : ""}`}
           data-solid={isDanger || isSuccess ? "true" : undefined}
@@ -112,9 +113,9 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
           onClick={() => ctx.onSend(choice)}
         >
           {displayLabel}
-        </button>
+        </button></ActionControl>
       ),
-      renderMenu: close => <button key={`choice:${choice.id}`} type="button" role="menuitem" className="agent-option-choice" data-choice-id={choice.id} disabled={disabled} onClick={() => { close(); ctx.onSend(choice) }}>{choice.label}</button>,
+      renderMenu: close => <ActionControl key={`choice:${choice.id}`} action="interaction.answer"><button type="button" role="menuitem" className="agent-option-choice" data-choice-id={choice.id} disabled={disabled} onClick={() => { close(); ctx.onSend(choice) }}>{choice.label}</button></ActionControl>,
     })
   }
   if (!unlock && !confirming && visibleChoices.length === 0) {
@@ -136,8 +137,8 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       id: "reply-interaction",
       label: text,
       primary: isPrimary,
-      renderRow: () => <button key="reply-interaction" type="button" className={`work-icon-action work-choice${isPrimary ? " primary" : ""}`} data-action="reply-interaction" title={interaction.customChoice!.description && interaction.customChoice!.description !== text ? interaction.customChoice!.description : undefined} aria-description={interaction.customChoice!.description} disabled={disabled} onClick={ctx.onRead}>{text}</button>,
-      renderMenu: close => <button key="reply-interaction" type="button" role="menuitem" className="agent-option-choice" data-action="reply-interaction" disabled={disabled} onClick={() => { close(); ctx.onRead() }}>{text}</button>,
+      renderRow: () => <ActionControl key="reply-interaction" action="interaction.answer"><button type="button" className={`work-icon-action work-choice${isPrimary ? " primary" : ""}`} data-action="reply-interaction" title={interaction.customChoice!.description && interaction.customChoice!.description !== text ? interaction.customChoice!.description : undefined} aria-description={interaction.customChoice!.description} disabled={disabled} onClick={ctx.onRead}>{text}</button></ActionControl>,
+      renderMenu: close => <ActionControl key="reply-interaction" action="interaction.answer"><button type="button" role="menuitem" className="agent-option-choice" data-action="reply-interaction" disabled={disabled} onClick={() => { close(); ctx.onRead() }}>{text}</button></ActionControl>,
     })
   }
   const { row, overflow } = splitCardActions(buttons)
@@ -160,9 +161,9 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
           {sudo && sudoLabels.length > 0 ? <div className="center-card-labels" data-sudo-labels>{sudoLabels.map(value => <small key={value} className="center-card-label">{value}</small>)}</div> : null}
         </div>
         {sudo ? <>
-          <button type="button" className="center-card-body center-card-title center-card-sudo-body" data-action="read-interaction" aria-label={`${sudo.title}${sudo.request ? `. ${sudo.request}` : ""}. Read it`} onClick={ctx.onRead}>
+          <ActionControl action="interaction.answer"><button type="button" className="center-card-body center-card-title center-card-sudo-body" data-action="read-interaction" aria-label={`${sudo.title}${sudo.request ? `. ${sudo.request}` : ""}. Read it`} onClick={ctx.onRead}>
             {failed ? <span role="alert">{failed}</span> : <strong className="center-card-sudo-title" data-sudo-title>{sudo.title}</strong>}
-          </button>
+          </button></ActionControl>
           <ScrollableMessage contentKey={`${sudo.request ?? ""}|${sudo.policy ?? ""}|${sudo.fullTask ?? ""}`}>
             {!failed && sudo.request ? <span className="center-card-sudo-request" data-sudo-request>{sudo.request}</span> : null}
             {sudo.policy || sudo.fullTask ? (
@@ -174,9 +175,9 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
             ) : null}
           </ScrollableMessage>
         </> : <>
-          <button type="button" className="center-card-body center-card-title" data-action="read-interaction" aria-label={`${words ?? joined(interaction.title, interaction.message)}. Read it`} onClick={ctx.onRead}>
+          <ActionControl action="interaction.answer"><button type="button" className="center-card-body center-card-title" data-action="read-interaction" aria-label={`${words ?? joined(interaction.title, interaction.message)}. Read it`} onClick={ctx.onRead}>
             {failed ? <span role="alert">{failed}</span> : <span>{words ?? <>{interaction.title} <code className="inline">{requestedCommand(interaction.message)}</code></>}</span>}
-          </button>
+          </button></ActionControl>
           <ScrollableMessage contentKey={inlineConfirm ? interaction.id : null}>
             {inlineConfirm ? <AppConfirmationPreviewRows preview={confirming!.preview!} className="center-card-preview" /> : null}
           </ScrollableMessage>

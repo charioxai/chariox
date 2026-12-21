@@ -5,6 +5,7 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { detectFormat, filePathRefusal, filesFileResource, type FileFormat, type FileInfo, type KernelFiles, type OpenedFile, type TextPage } from "@chariox/terminal-domain/files"
 
+import { ActionControl } from "../../action-control.js"
 import { useResource } from "../../data/use-resource.js"
 import { OpenContactsContext } from "../../pane-turn-info.js"
 import { DelayedLoadingMark } from "./delayed-loading-mark.js"
@@ -54,7 +55,7 @@ function FileCard({ info, name, type, download, onState }: { readonly info: File
   useReportState(onState, "ready")
   return <PlaceholderView className="files-viewer-card" icon="paperclip" title={name} line="">
     <dl><div><dt>Size</dt><dd>{byteLabel(info.size)}</dd></div><div><dt>Type</dt><dd>{type}</dd></div><div><dt>Modified</dt><dd>{dateLabel(info.modifiedMs)}</dd></div></dl>
-    <button type="button" className="button-inverted" data-files-viewer-download disabled={!download} onClick={() => download?.({ path: info.path, name, size: info.size })}>Download</button>
+    <ActionControl action="files.entry"><button type="button" className="button-inverted" data-files-viewer-download disabled={!download} onClick={() => download?.({ path: info.path, name, size: info.size })}>Download</button></ActionControl>
   </PlaceholderView>
 }
 

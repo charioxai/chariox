@@ -6,12 +6,17 @@ import { memo, useEffect, useRef, useState } from "react"
 
 import { activeTabForFrame, deskName, desktopLayout, visibleDeskWindows, type Desk, type ShellState } from "@chariox/terminal-os-model"
 
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import type { LocatedAudibleSource } from "./browser-audio.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 import { Overlay } from "./overlay.js"
+import { overviewStyles } from "./overview-styles.js"
+import { installOverviewStyles } from "./shell-sheets.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 import { useMenuKeys } from "./use-choice-menu.js"
+
+installOverviewStyles(overviewStyles)
 
 export function DeskOverview({ state, audioSources = [], onMuteDesk, onSwitch, onAdd, onRemove, onClose }: {
   readonly state: ShellState
@@ -45,10 +50,10 @@ export function DeskOverview({ state, audioSources = [], onMuteDesk, onSwitch, o
           const hasAudio = deskAudio.length > 0
           return (
             <div key={desk.id} className={`window-card desk-card${current ? " focused" : ""}${hasAudio ? " playing-audio" : ""}${confirming === desk.id ? " confirming-delete" : ""}`} data-desk-id={desk.id} data-desk-audio={hasAudio ? "playing" : undefined}>
-              <button type="button" className="desk-card-preview" data-action="overview-desk" data-desk-id={desk.id} data-active={current} {...(current ? { "data-autofocus": "" } : {})}
+              <ActionControl action="desk.switch"><button type="button" className="desk-card-preview" data-action="overview-desk" data-desk-id={desk.id} data-active={current} {...(current ? { "data-autofocus": "" } : {})}
                 aria-label={`${label}, ${visibleCount === 1 ? "1 window" : `${visibleCount} windows`}${current ? ", current" : ""}${hasAudio ? ", playing audio" : ""}`} onClick={event => { event.currentTarget.blur(); onSwitch(desk.id) }}>
                 <DeskPicture desk={desk} />
-              </button>
+              </button></ActionControl>
               <span className="desk-card-footer">
                 <strong>{label}</strong>
                 <span className="desk-card-actions">
@@ -66,20 +71,20 @@ export function DeskOverview({ state, audioSources = [], onMuteDesk, onSwitch, o
                       <span>Mute</span>
                     </button>
                   ) : null}
-                  <button type="button" className="desk-delete-button" data-action="overview-remove-desk" title={canDelete ? `Delete ${label}` : "At least one Desk is required"} aria-label={`Delete ${label}`} aria-expanded={confirming === desk.id} disabled={!canDelete} onClick={() => setConfirming(desk.id)}><Icon name="trash" /></button>
+                  <ActionControl action="desk.remove"><button type="button" className="desk-delete-button" data-action="overview-remove-desk" title={canDelete ? `Delete ${label}` : "At least one Desk is required"} aria-label={`Delete ${label}`} aria-expanded={confirming === desk.id} disabled={!canDelete} onClick={() => setConfirming(desk.id)}><Icon name="trash" /></button></ActionControl>
                 </span>
               </span>
               <div ref={confirming === desk.id ? confirmation : undefined} className="desk-delete-confirmation" role="alertdialog" aria-label={`Confirm deletion of ${label}`} hidden={confirming !== desk.id}>
                 <span><strong>Delete {label}?</strong><small>{desk.windows.length ? `${desk.windows.length} open ${desk.windows.length === 1 ? "window" : "windows"} will also close.` : "This cannot be undone."}</small></span>
                 <span className="dialog-actions">
-                  <button type="button" className="button-secondary" onClick={() => setConfirming(null)}>Cancel</button>
-                  <button type="button" className="button-danger" data-solid="true" data-action="overview-confirm-remove-desk" onClick={() => { setConfirming(null); onRemove(desk.id) }}>Delete</button>
+                  <ActionControl action="desk.remove"><button type="button" className="button-secondary" onClick={() => setConfirming(null)}>Cancel</button></ActionControl>
+                  <ActionControl action="desk.remove"><button type="button" className="button-danger" data-solid="true" data-action="overview-confirm-remove-desk" onClick={() => { setConfirming(null); onRemove(desk.id) }}>Delete</button></ActionControl>
                 </span>
               </div>
             </div>
           )
         })}
-        <button type="button" className="window-card new-window-card desk-new-card" data-action="overview-add-desk" onClick={onAdd}><Icon name="plus" /><strong>New desk</strong></button>
+        <ActionControl action="desk.add"><button type="button" className="window-card new-window-card desk-new-card" data-action="overview-add-desk" onClick={onAdd}><Icon name="plus" /><strong>New desk</strong></button></ActionControl>
       </div>
     </Overlay>
   )
