@@ -6506,3 +6506,106 @@ test("1394 Wave 70: useRoomNarrow starts collapsed on phone viewports without fr
   })
   assert.deepEqual(seen, [true, false], "ResizeObserver widening past collapse threshold must update narrow to false")
 })
+
+test("1394 Wave 71: Room/pane/floating assistant components are memoized and PhoneAssistantWindow SwitchMenu fast-taps on phone with scroll cancellation", async t => {
+  const { default: PhoneAssistantHost } = await import("./phone-assistant-host.js")
+  const { default: PhoneAssistantWindow } = await import("./phone-assistant-window.js")
+  const { default: PhoneFloatingWindow } = await import("./phone-floating-window.js")
+  const { RoomAgentRows } = await import("./room-agent-rows.js")
+  const { AgentPane } = await import("./agent-pane.js")
+  const { RoomTranscript } = await import("./room-transcript.js")
+  const { AgentConfig, SubAgentConfig } = await import("./agent-config.js")
+  const { RoomSettings } = await import("./room-settings.js")
+
+  for (const [label, comp] of [
+    ["PhoneAssistantHost", PhoneAssistantHost],
+    ["PhoneAssistantWindow", PhoneAssistantWindow],
+    ["PhoneFloatingWindow", PhoneFloatingWindow],
+    ["RoomAgentRows", RoomAgentRows],
+    ["AgentPane", AgentPane],
+    ["RoomTranscript", RoomTranscript],
+    ["AgentConfig", AgentConfig],
+    ["SubAgentConfig", SubAgentConfig],
+    ["RoomSettings", RoomSettings],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${label} must be memoized`)
+  }
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const shellHost = document.createElement("div")
+  shellHost.className = "terminal-os"
+  shellHost.innerHTML = `<div class="shell"></div>`
+  document.body.appendChild(shellHost)
+  const mountNode = document.createElement("div")
+  shellHost.querySelector(".shell")!.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    shellHost.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  const storage = { read: () => undefined, write: () => ({ saved: true as const }) } as unknown as Parameters<typeof PhoneAssistantWindow>[0]["storage"]
+  const selected: string[] = []
+  await act(async () => root.render(
+    <PhoneAssistantWindow
+      assistants={[
+        { id: "a1", name: "Default", machine: "Phone", status: "idle" },
+        { id: "a2", name: "Research", machine: "Phone", status: "working" },
+      ]}
+      selectedId="a1"
+      storage={storage}
+      openSequence={1}
+      onSelect={id => selected.push(id)}
+      onClose={() => {}}
+    >
+      {() => <div />}
+    </PhoneAssistantWindow>,
+  ))
+
+  const switchBtn = shellHost.querySelector<HTMLButtonElement>(".assistant-switch")!
+  assert.ok(switchBtn)
+  await act(async () => { switchBtn.click() })
+  const menu = shellHost.querySelector<HTMLElement>(".phone-assistant-menu")!
+  const items = menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')
+  assert.equal(items.length, 2)
+
+  // Scrolling the assistant switcher menu cancels fast touch tap.
+  let scrollTop = 0
+  Object.defineProperty(menu, "scrollTop", { configurable: true, get: () => scrollTop, set: v => { scrollTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(items[1]!, "touchstart", 120, 200, 231)
+    scrollTop = 24
+    prevented = fireTouch(items[1]!, "touchend", 120, 200, 231)
+  })
+  assert.equal(prevented, false, "scrolling SwitchMenu must cancel fast touch tap")
+  assert.deepEqual(selected, [])
+
+  // Clean tap on assistant option fires synchronously on touchend.
+  await act(async () => {
+    fireTouch(items[1]!, "touchstart", 120, 200, 232)
+    prevented = fireTouch(items[1]!, "touchend", 120, 200, 232)
+  })
+  assert.equal(prevented, true, "SwitchMenu option must fast-tap on clean touchend")
+  assert.deepEqual(selected, ["a2"])
+})

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react"
+import { memo, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react"
 import { clientStorageChoiceKey, type ClientStorage } from "@chariox/terminal-domain"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
@@ -63,7 +63,7 @@ function Back({ dismiss }: { dismiss: () => void }) {
 }
 
 /** One floating phone window over everything: mini, full screen, or a tab on any edge (rows 1136, voice pill). */
-export default function PhoneFloatingWindow({ name, storage, className, label, openSequence, parkSequence = 0, onClose, labels, title, aside, dismissInner, innerOpen = false, contentClassName, contentKey, children }: Props) {
+const PhoneFloatingWindow = memo(function PhoneFloatingWindow({ name, storage, className, label, openSequence, parkSequence = 0, onClose, labels, title, aside, dismissInner, innerOpen = false, contentClassName, contentKey, children }: Props) {
   const [dock, setDockState] = useState<FloatingDock>(() => storage.read(dockKey(name)) ?? "bottom")
   const [mode, setMode] = useState<FloatingMode>("mini")
   const tab = mode !== "mini" && mode !== "full"
@@ -207,4 +207,6 @@ export default function PhoneFloatingWindow({ name, storage, className, label, o
     </section>
     {aside?.(controls)}
   </>
-}
+})
+
+export default PhoneFloatingWindow

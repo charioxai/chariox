@@ -2,7 +2,7 @@
 // The gear at the end of a Room window's footer: Add to (or Remove from) favorites, then Edit name, Archive and Delete, as the
 // prototype's footer menu lists them.
 // The kernel does the work; archiving and deleting ask twice, as the classic terminal does, so one stray press changes nothing.
-import { useEffect, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useRef, useState } from "react"
 
 import type { KernelId, Navigator, RoomChange } from "@chariox/terminal-domain"
 
@@ -19,14 +19,15 @@ type RoomSettingsMenuProps = { readonly favorite?: RoomFavorite; readonly remote
 const roomSettingsMenuSurface = openedSurface("room-settings-menu.load", () => import("./room-settings-menu.js"), (module, props: RoomSettingsMenuProps) => <module.RoomSettingsMenuBody {...props} />, () => null, props => <DismissWhileLoading anchor={props.trigger} onClose={props.onClose} />)
 export const RoomSettingsMenu = roomSettingsMenuSurface.Surface
 
-export function RoomSettings({ title, change, deskActive, favorite, remoteJobs, subject = "Room" }: { readonly favorite?: RoomFavorite; readonly remoteJobs?: RoomRemoteJobs; readonly deskActive: boolean; readonly title: string; readonly change: (change: RoomChange) => Promise<boolean>; readonly subject?: "Room" | "Workflow" }) {
+export const RoomSettings = memo(function RoomSettings({ title, change, deskActive, favorite, remoteJobs, subject = "Room" }: { readonly favorite?: RoomFavorite; readonly remoteJobs?: RoomRemoteJobs; readonly deskActive: boolean; readonly title: string; readonly change: (change: RoomChange) => Promise<boolean>; readonly subject?: "Room" | "Workflow" }) {
   const trigger = useRef<HTMLButtonElement | null>(null)
   const [open, setOpen] = useState(false)
+  const close = useCallback(() => setOpen(false), [])
   useEffect(() => { if (!deskActive) setOpen(false) }, [deskActive])
   return (
     <>
       <button ref={trigger} type="button" className="pane-action room-footer-settings" data-action="room-settings" data-tooltip={`${subject} settings`} aria-label={`${subject} settings`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><Icon name="settings" /></button>
-      {open && deskActive && trigger.current ? <RoomSettingsMenu subject={subject} title={title} trigger={trigger.current} change={change} {...(favorite ? { favorite } : {})} {...(remoteJobs ? { remoteJobs } : {})} onClose={() => setOpen(false)} /> : null}
+      {open && deskActive && trigger.current ? <RoomSettingsMenu subject={subject} title={title} trigger={trigger.current} change={change} {...(favorite ? { favorite } : {})} {...(remoteJobs ? { remoteJobs } : {})} onClose={close} /> : null}
     </>
   )
-}
+})

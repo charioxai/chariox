@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { memo, useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import type { AgentStatus, ClientStorage } from "@chariox/terminal-domain"
 import { AgentDot } from "./agent-pane.js"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
@@ -7,6 +7,8 @@ import { Icon } from "./icon.js"
 import { phoneAssistantStyles } from "./phone-assistant-styles.js"
 import PhoneFloatingWindow, { type FloatingControls } from "./phone-floating-window.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
 warmHeadStyle("phone-assistant", phoneAssistantStyles)
 
@@ -33,7 +35,7 @@ function AssistantName({ assistant, showIdle = false }: { readonly assistant: Pr
   </span>
 }
 
-function SwitchMenu({ anchor, hide, opensUp, assistants, selectedId, onSelect }: {
+const SwitchMenu = memo(function SwitchMenu({ anchor, hide, opensUp, assistants, selectedId, onSelect }: {
   readonly anchor: HTMLButtonElement
   readonly hide: () => void
   readonly opensUp: boolean
@@ -41,22 +43,24 @@ function SwitchMenu({ anchor, hide, opensUp, assistants, selectedId, onSelect }:
   readonly selectedId: string
   readonly onSelect: (id: string) => void
 }) {
+  const compact = useCompact()
   const menu = useRef<HTMLDivElement>(null)
   useChoiceMenu(anchor, menu, hide, assistants, opensUp ? "above" : "auto")
+  useFastTouchTap(menu, compact, '[role="menuitemradio"]', ".phone-assistant-menu")
   return <div role="menu" aria-label="Assistants" ref={menu} className="phone-assistant-menu">
     {assistants.map(row => <button key={row.id} type="button" role="menuitemradio" aria-checked={row.id === selectedId} aria-description={stateLabel[row.status]}
       onClick={() => { anchor.focus(); hide(); onSelect(row.id) }}>
       <AssistantName assistant={row} showIdle />
     </button>)}
   </div>
-}
+})
 
 /** The phone's one floating window, showing the focused assistant. Position belongs to the
  * window; selection and thread state belong to the shared view. */
-export default function PhoneAssistantWindow({ assistants, selectedId, storage, openSequence, parkSequence = 0, onSelect, onClose, children }: Props) {
+const PhoneAssistantWindow = memo(function PhoneAssistantWindow({ assistants, selectedId, storage, openSequence, parkSequence = 0, onSelect, onClose, children }: Props) {
   const assistant = assistants.find(row => row.id === selectedId)
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null)
-  const hideMenu = () => setAnchor(null)
+  const hideMenu = useCallback(() => setAnchor(null), [])
   useLayoutEffect(() => { setAnchor(null) }, [openSequence, parkSequence])
 
   const present = !!assistant
@@ -104,4 +108,6 @@ export default function PhoneAssistantWindow({ assistants, selectedId, storage, 
       {children}
     </PhoneFloatingWindow>
   )
-}
+})
+
+export default PhoneAssistantWindow

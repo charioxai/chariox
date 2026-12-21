@@ -3,7 +3,7 @@ import { KioskLinkContext } from "./shell-link.js"
 import { useAction } from "./data/use-action.js"
 import { OperationStatusLines } from "./operation-status-lines.js"
 // The same live agent pane renders on a Room canvas and in the carried portal.
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEventHandler, type ReactNode } from "react"
+import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEventHandler, type ReactNode } from "react"
 import { reportUiError } from "./ui-error.js"
 import { type KernelId, type Navigator, type PendingUserPrompt, type RoomAgent, type RoomBanner, type RoomDecision, type RoomInteraction, type RoomLiveness, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, decisionAsRequest } from "@chariox/terminal-domain"
 import type { WindowTab } from "@chariox/terminal-os-model"
@@ -94,7 +94,7 @@ export { AgentDot }
 /** A sub-agent's pane is read: its transcript and header, with the path down from the Room agent. The person steers it through its parent, so nothing here sends to it. */
 export interface SubAgentView { readonly path: readonly AgentPathStep[]; readonly open: (agentId: string) => void; readonly settings: ReportedSettings; /** What the child waits on, from its node of the kernel's tree. */ readonly liveness?: RoomLiveness | undefined; /** Public failure reason from the agent tree when the sub-agent failed before or without a failed turn in its transcript. */ readonly reason?: string | undefined }
 
-export function AgentPane({ subAgent, interactionBrowser, creation, floating, tab, navigator, kernelId, roomId, agent, mentions = [agent], onMention, decisions = [], subAgents, showPage, transcript, session, audit, active, focused, refreshing, ready, deskActive = true, initialTranscriptParts, onHide, holdDone = false, onFocus }: { readonly openWorkflowRun?: (workflowId: string, runId: string) => void; readonly subAgent?: SubAgentView; readonly deskActive?: boolean; readonly initialTranscriptParts?: number | undefined; readonly onHide?: () => void; readonly holdDone?: boolean; readonly creation?: import("@chariox/terminal-os-model").CreatingRoom | null; readonly mentions?: readonly RoomAgent[]; readonly onMention?: (id: string) => void; readonly decisions?: readonly RoomDecision[]; readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void }; readonly showPage?: InteractionActions["showPage"]; readonly interactionBrowser?: InteractionActions["browser"]; readonly floating?: CarriedPaneView; readonly tab: WindowTab;
+export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser, creation, floating, tab, navigator, kernelId, roomId, agent, mentions = [agent], onMention, decisions = [], subAgents, showPage, transcript, session, audit, active, focused, refreshing, ready, deskActive = true, initialTranscriptParts, onHide, holdDone = false, onFocus }: { readonly openWorkflowRun?: (workflowId: string, runId: string) => void; readonly subAgent?: SubAgentView; readonly deskActive?: boolean; readonly initialTranscriptParts?: number | undefined; readonly onHide?: () => void; readonly holdDone?: boolean; readonly creation?: import("@chariox/terminal-os-model").CreatingRoom | null; readonly mentions?: readonly RoomAgent[]; readonly onMention?: (id: string) => void; readonly decisions?: readonly RoomDecision[]; readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void }; readonly showPage?: InteractionActions["showPage"]; readonly interactionBrowser?: InteractionActions["browser"]; readonly floating?: CarriedPaneView; readonly tab: WindowTab;
   readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agent: RoomAgent; readonly transcript: Transcript | undefined
   readonly session: RoomSession; readonly audit: readonly RoomBanner[]; readonly active: boolean; readonly focused: boolean; readonly refreshing: boolean; readonly ready: boolean; readonly onFocus?: () => void
 }) {
@@ -358,7 +358,7 @@ export function AgentPane({ subAgent, interactionBrowser, creation, floating, ta
       {floating?.handles}
     </Frame>
   )
-}
+})
 
 /** A turn's prompt as the person wrote it. */
 function shownPromptText(turn: SessionHistoryOutlineTurn): string {

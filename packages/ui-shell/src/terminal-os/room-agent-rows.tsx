@@ -62,7 +62,7 @@ const RoomAgentRow = memo(function RoomAgentRow({
   )
 })
 
-export function RoomAgentRows({ navigator, kernelId, roomId, agents, listed, remote, transcripts, selected, deskActive, collapsed, reveal, hide }: {
+export const RoomAgentRows = memo(function RoomAgentRows({ navigator, kernelId, roomId, agents, listed, remote, transcripts, selected, deskActive, collapsed, reveal, hide }: {
   readonly navigator: Navigator
   readonly kernelId: KernelId
   readonly roomId: string
@@ -127,4 +127,4 @@ export function RoomAgentRows({ navigator, kernelId, roomId, agents, listed, rem
     })}
     {deskActive && menu && agent && agent.name !== "" ? <RoomAgentMenu key={`${kernelId}/${roomId}/${agent.id}`} navigator={navigator} target={{ kernelId, sessionId: roomId, agentId: agent.id }} agent={agent} transcripts={transcripts} anchor={menu.anchor} hide={hide ? () => hide(agent) : undefined} onClose={close} /> : null}
   </>
-}
+})
