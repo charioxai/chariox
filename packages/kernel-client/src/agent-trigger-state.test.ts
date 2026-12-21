@@ -69,3 +69,30 @@ test("a cron trigger shows its expression and timezone, and a schedule at its ma
     ["t-done", "every 1m", null, true],
   ])
 })
+
+test("agent trigger helpers guard zero/non-finite intervals, non-finite next_run_at_ms, and invalid HTTP ports", () => {
+  const items = agentTriggersForAgent({
+    agent_triggers: [
+      trigger({
+        id: "t-zero",
+        agent_id: "agent-1",
+        source: { kind: "schedule", trigger: { kind: "interval", every_seconds: 0 }, repeat: "once", overlap_policy: "skip", next_run_at_ms: Number.NaN },
+      }),
+      trigger({
+        id: "t-http-bad-port",
+        agent_id: "agent-1",
+        source: { kind: "http", ingress_id: "ok", port: 0, route: "/h", methods: ["POST"], parser: { kind: "json" }, mode: "async" },
+      }),
+      trigger({
+        id: "t-http-blank-id",
+        agent_id: "agent-1",
+        source: { kind: "http", ingress_id: " ", port: 32123, route: "/h", methods: ["POST"], parser: { kind: "json" }, mode: "async" },
+      }),
+    ],
+  }, "agent-1")
+  const zero = items.find((item) => item.id === "t-zero")
+  assert.equal(zero?.label, "in 0s")
+  assert.equal(zero?.nextRunAtMs, null)
+  assert.equal(items.find((item) => item.id === "t-http-bad-port")?.localUrl, undefined)
+  assert.equal(items.find((item) => item.id === "t-http-blank-id")?.localUrl, undefined)
+})
