@@ -45,7 +45,7 @@ export async function runAppDeveloperCommand(
   if (Buffer.byteLength(response.stdout) > maxOutputBytes) throw new Error("App package tool exceeded its output limit")
   let value: unknown
   try { value = JSON.parse(response.stdout) } catch { throw new Error("App package tool returned an invalid response") }
-  if (!value || typeof value !== "object" || !("ok" in value) || typeof value.ok !== "boolean") {
+  if (!value || typeof value !== "object" || Array.isArray(value) || !("ok" in value) || typeof value.ok !== "boolean") {
     throw new Error("App package tool returned an invalid response")
   }
   if (response.status !== 0 || !value.ok) {
@@ -75,8 +75,16 @@ export async function packAppPackage(
     [options.key ? "pack" : "dev-pack", "--bundle", options.bundle, "--manifest", options.manifest, ...(options.key ? ["--key", options.key] : []), "--output", options.output],
     { ...deps, write: (text) => { printed += text } },
   )
-  const result = JSON.parse(printed) as { manifest?: { appId?: unknown, version?: unknown }, packageDigest?: unknown }
-  const { appId, version } = result.manifest ?? {}
+  let parsed: unknown
+  try { parsed = JSON.parse(printed) } catch { throw new Error("App package tool returned an invalid pack result") }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("App package tool returned an invalid pack result")
+  }
+  const result = parsed as { manifest?: unknown, packageDigest?: unknown }
+  const manifest = result.manifest && typeof result.manifest === "object" && !Array.isArray(result.manifest)
+    ? result.manifest as { appId?: unknown, version?: unknown }
+    : undefined
+  const { appId, version } = manifest ?? {}
   if (typeof appId !== "string" || typeof version !== "string" || typeof result.packageDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(result.packageDigest)) {
     throw new Error("App package tool returned an invalid pack result")
   }

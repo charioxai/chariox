@@ -43,9 +43,12 @@ export async function inferWorkspaceTargetsFromLaunchDirectory(cwd: string): Pro
 }
 
 export function defaultKernelEndpoint(kernelPort?: string): string {
-  if (process.env.CHARIOX_KERNEL_URL) return process.env.CHARIOX_KERNEL_URL
-  const host = process.env.CHARIOX_KERNEL_HOST ?? "127.0.0.1"
-  const port = kernelPort ?? process.env.CHARIOX_KERNEL_PORT ?? "43119"
+  const configuredUrl = process.env.CHARIOX_KERNEL_URL?.trim()
+  if (configuredUrl) return configuredUrl
+  const rawHost = process.env.CHARIOX_KERNEL_HOST?.trim() || "127.0.0.1"
+  const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost
+  const rawPort = kernelPort?.trim() ?? process.env.CHARIOX_KERNEL_PORT?.trim() ?? "43119"
+  const port = parseKernelPort(rawPort || "43119", kernelPort !== undefined ? "--kernel-port" : "CHARIOX_KERNEL_PORT")
   return `ws://${host}:${port}/kernel`
 }
 

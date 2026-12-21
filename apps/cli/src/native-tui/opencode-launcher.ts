@@ -5,13 +5,15 @@ import { setTimeout as sleep } from "node:timers/promises"
 export type OpenCodeServerProcess = ChildProcess
 
 export async function startOpenCodeServer(baseUrl: string, workingDirectory: string): Promise<OpenCodeServerProcess> {
-  assertLocalStructuredEndpoint(baseUrl)
+  const url = assertLocalStructuredEndpoint(baseUrl)
   const executable = process.env.CHARIOX_OPENCODE_BIN?.trim() || "opencode"
-  const url = new URL(baseUrl)
+  const hostname = url.hostname.startsWith("[") && url.hostname.endsWith("]")
+    ? url.hostname.slice(1, -1)
+    : url.hostname
   const child = spawn(executable, [
     "serve",
     "--hostname",
-    url.hostname,
+    hostname,
     "--port",
     url.port,
   ], {
@@ -19,18 +21,33 @@ export async function startOpenCodeServer(baseUrl: string, workingDirectory: str
     stdio: ["ignore", "ignore", "inherit"],
     env: openCodeEnvironment(),
   })
+  let spawnFailure: Error | undefined
   child.once("error", (error) => {
-    throw error
+    spawnFailure = error
   })
-  const deadline = Date.now() + 15_000
-  while (Date.now() < deadline) {
-    if (await openCodeHealthIsReady(baseUrl)) return child
-    if (child.exitCode !== null) {
-      throw new Error(`opencode serve exited before becoming ready with ${child.exitCode}`)
+  const checkSpawnFailure = () => {
+    if (spawnFailure) {
+      throw new Error(`opencode serve failed to start: ${spawnFailure.message}`)
     }
-    await sleep(100)
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`opencode serve exited before becoming ready with ${child.signalCode ?? child.exitCode}`)
+    }
   }
-  throw new Error(`timed out waiting for opencode serve at ${baseUrl}`)
+  const deadline = Date.now() + 15_000
+  try {
+    while (Date.now() < deadline) {
+      checkSpawnFailure()
+      if (await openCodeHealthIsReady(baseUrl)) return child
+      checkSpawnFailure()
+      await sleep(100)
+    }
+    throw new Error(`timed out waiting for opencode serve at ${baseUrl}`)
+  } catch (error) {
+    if (child.exitCode === null && child.signalCode === null && typeof child.pid === "number" && child.pid > 0) {
+      child.kill("SIGTERM")
+    }
+    throw error
+  }
 }
 
 export async function runOpenCodeAttach(options: {
@@ -68,16 +85,29 @@ function openCodeEnvironment(): NodeJS.ProcessEnv {
   return { ...process.env, OPENCODE_DISABLE_AUTOUPDATE: "true" }
 }
 
-function assertLocalStructuredEndpoint(endpoint: string) {
+function assertLocalStructuredEndpoint(endpoint: string): URL {
   const url = new URL(endpoint)
-  if (url.hostname !== "127.0.0.1" && url.hostname !== "localhost") {
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error(`native OpenCode endpoint must use http or https; got ${endpoint}`)
+  }
+  const hostname = url.hostname.startsWith("[") && url.hostname.endsWith("]")
+    ? url.hostname.slice(1, -1)
+    : url.hostname
+  if (hostname !== "127.0.0.1" && hostname !== "localhost" && hostname !== "::1") {
     throw new Error(`native OpenCode TUI mode only supports local provider endpoints for now; got ${endpoint}`)
   }
+  const port = Number(url.port)
+  if (!url.port || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`native OpenCode endpoint must include a TCP port; got ${endpoint}`)
+  }
+  return url
 }
 
 async function openCodeHealthIsReady(baseUrl: string): Promise<boolean> {
   try {
-    const response = await fetch(new URL("/global/health", baseUrl))
+    const response = await fetch(new URL("/global/health", baseUrl), {
+      signal: AbortSignal.timeout(1_000),
+    })
     return response.ok
   } catch {
     return false
