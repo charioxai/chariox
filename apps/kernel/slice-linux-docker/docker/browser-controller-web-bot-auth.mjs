@@ -269,13 +269,14 @@ export class BrowserWebBotAuth {
 
   async attachTab(tabId, sessionId) {
     const previousSession = this.sessionByTab.get(tabId);
+    this.sessionByTab.set(tabId, sessionId);
     if (previousSession && previousSession !== sessionId) {
       this.unsignedSessions.add(previousSession);
       this.bySession.delete(previousSession);
       const disabled = await this.connectionProvider()?.send("Fetch.disable", {}, previousSession).then(() => true).catch(() => false);
       if (disabled) this.unsignedSessions.delete(previousSession);
     }
-    this.sessionByTab.set(tabId, sessionId);
+    if (this.sessionByTab.get(tabId) !== sessionId) return;
     if (this.byTab.has(tabId)) await this.activate(tabId, sessionId);
   }
 
@@ -362,8 +363,21 @@ export class BrowserWebBotAuth {
     await connection.send("Fetch.enable", {
       patterns: [{ urlPattern: "*", requestStage: "Request" }],
     }, sessionId);
+    if (this.sessionByTab.get(tabId) !== sessionId) {
+      this.unsignedSessions.add(sessionId);
+      this.bySession.delete(sessionId);
+      const disabled = await this.connectionProvider()?.send("Fetch.disable", {}, sessionId).then(() => true).catch(() => false);
+      if (disabled) this.unsignedSessions.delete(sessionId);
+      return;
+    }
+    const current = this.byTab.get(tabId);
+    if (!current?.active) {
+      this.bySession.delete(sessionId);
+      this.unsignedSessions.add(sessionId);
+      return;
+    }
     this.unsignedSessions.delete(sessionId);
-    this.bySession.set(sessionId, signer);
+    this.bySession.set(sessionId, current);
   }
 
   observe(message) {
