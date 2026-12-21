@@ -16,15 +16,22 @@ pub(crate) fn normalize_cloud_api_url(api_url: &str) -> Result<String, DaemonErr
     Ok(normalized)
 }
 
-/// A relay token request must end before the callers' 5 s refresh deadline,
-/// so the blocking call never outlives the refresh that started it.
+/// A relay token request must end before the callers' 15 s refresh deadline,
+/// so the blocking call never outlives the refresh that started it while giving
+/// lossy mobile links enough budget for TCP+TLS handshakes and one retry.
 pub(crate) const CLOUD_RELAY_TOKEN_REQUEST_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(4);
+    std::time::Duration::from_secs(12);
 
-/// A presence heartbeat opens a fresh TCP+TLS connection and may try an
-/// unreachable address family first, so it needs more than a warm request.
+/// A presence heartbeat may open a fresh TCP+TLS connection or recover from a
+/// NAT-blackholed keep-alive socket on mobile LTE, so it needs budget for one retry.
 pub(crate) const CLOUD_PRESENCE_REQUEST_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(5);
+    std::time::Duration::from_secs(12);
+
+/// Connect budget for Cloud JSON calls (allowing 1-2 TCP SYN retransmits on LTE).
+const CLOUD_HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+const CLOUD_JSON_RETRY_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(8);
+const CLOUD_JSON_RETRY_MIN_REMAINING: std::time::Duration = std::time::Duration::from_secs(2);
+const CLOUD_JSON_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
 pub(crate) async fn post_cloud_json<T>(
     api_url: String,
@@ -161,7 +168,33 @@ fn post_cloud_acknowledged_blocking_with_timeout(
 /// Native Cloud calls must not follow browser login redirects.
 fn cloud_json_agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| crate::outbound_dial::agent_builder().redirects(0).build())
+    AGENT.get_or_init(|| {
+        crate::outbound_dial::agent_builder()
+            .timeout_connect(CLOUD_HTTP_CONNECT_TIMEOUT)
+            .redirects(0)
+            .build()
+    })
+}
+
+fn is_retryable_cloud_transport_error(error: &ureq::Error) -> bool {
+    let ureq::Error::Transport(transport) = error else {
+        return false;
+    };
+    let kind = transport.kind();
+    if matches!(
+        kind,
+        ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Io
+    ) {
+        return true;
+    }
+    let message = transport.to_string().to_ascii_lowercase();
+    message.contains("timed out")
+        || message.contains("resource temporarily unavailable")
+        || message.contains("wouldblock")
+        || message.contains("tls connection init failed")
+        || message.contains("unexpected eof")
+        || message.contains("connection reset")
+        || message.contains("broken pipe")
 }
 
 fn post_cloud_json_blocking_with_timeout<T>(
@@ -174,12 +207,42 @@ where
     T: serde::de::DeserializeOwned,
 {
     let url = format!("{api_url}{path}");
-    let response = cloud_json_agent()
+    let serialized = body.to_string();
+    let started = std::time::Instant::now();
+    let retry_allowed = timeout >= CLOUD_JSON_RETRY_THRESHOLD;
+    let first_timeout = if retry_allowed { timeout / 2 } else { timeout };
+    let first = cloud_json_agent()
         .post(&url)
-        .timeout(timeout)
+        .timeout(first_timeout)
         .set("content-type", "application/json")
-        .send_string(&body.to_string())
-        .map_err(cloud_transport_error)?;
+        .send_string(&serialized);
+    let response = match first {
+        Ok(response) => response,
+        Err(error) if retry_allowed && is_retryable_cloud_transport_error(&error) => {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining < CLOUD_JSON_RETRY_MIN_REMAINING {
+                return Err(cloud_transport_error(error));
+            }
+            std::thread::sleep(CLOUD_JSON_RETRY_DELAY);
+            let retry_budget = timeout.saturating_sub(started.elapsed());
+            if retry_budget < CLOUD_JSON_RETRY_MIN_REMAINING {
+                return Err(cloud_transport_error(error));
+            }
+            // Use a fresh unpooled agent so a NAT-blackholed keep-alive socket or transient
+            // TLS EAGAIN is replaced immediately on retry.
+            let fresh_agent = crate::outbound_dial::agent_builder()
+                .timeout_connect(retry_budget.min(CLOUD_HTTP_CONNECT_TIMEOUT))
+                .redirects(0)
+                .build();
+            fresh_agent
+                .post(&url)
+                .timeout(retry_budget)
+                .set("content-type", "application/json")
+                .send_string(&serialized)
+                .map_err(cloud_transport_error)?
+        }
+        Err(error) => return Err(cloud_transport_error(error)),
+    };
     let status = response.status();
     if !(200..300).contains(&status) {
         return Err(DaemonError::LocalTransport {
@@ -959,5 +1022,45 @@ mod tests {
         let issued = result.expect("JSON 201 remains the runtime token contract");
         assert_eq!(issued.token, "synthetic-runtime-token");
         assert_eq!(issued.expires_at, "2026-10-12T20:20:00.000Z");
+    }
+
+    #[tokio::test]
+    async fn cloud_json_post_retries_once_on_fresh_connection_after_transient_transport_drop() {
+        use std::io::Write;
+
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind transient drop fixture");
+        let address = listener.local_addr().expect("transient drop address");
+        let fixture = std::thread::spawn(move || {
+            // Attempt 1: accept and drop immediately without writing a status line (models
+            // a NAT-blackholed keep-alive socket or transient TLS/socket drop on LTE).
+            let (mut first, _) = listener.accept().expect("accept first attempt");
+            read_fixture_request(&mut first);
+            drop(first);
+
+            // Attempt 2: fresh connection succeeds cleanly.
+            let (mut second, _) = listener.accept().expect("accept retry attempt");
+            read_fixture_request(&mut second);
+            let body = r#"{"token":"synthetic-retried-token","tokenId":"synthetic-id","expiresAt":"2026-10-12T20:20:00.000Z"}"#;
+            write!(
+                second,
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("send retried runtime token");
+        });
+
+        let result = post_cloud_json_with_timeout::<
+            crate::runtime::cloud_api_client::CloudRuntimeTokenResponse,
+        >(
+            format!("http://{address}"),
+            "/relay/token",
+            serde_json::json!({"kernelCredential": "synthetic-kernel-credential"}),
+            CLOUD_RELAY_TOKEN_REQUEST_TIMEOUT,
+        )
+        .await;
+        fixture.join().expect("transient drop fixture");
+        let issued = result.expect("transient transport drop must recover on fresh retry");
+        assert_eq!(issued.token, "synthetic-retried-token");
     }
 }

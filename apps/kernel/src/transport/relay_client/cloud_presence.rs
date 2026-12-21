@@ -27,6 +27,7 @@ const CLOUD_PRESENCE_SHUTDOWN_TIMEOUT: Duration =
 
 const CLOUD_PRESENCE_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const CLOUD_PRESENCE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+const CLOUD_PRESENCE_OFFLINE_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PresenceIntent {
@@ -34,6 +35,7 @@ struct PresenceIntent {
     screens: usize,
     route: Option<DirectScreenRoute>,
     reason: String,
+    delay: Duration,
 }
 
 pub(super) struct CloudPresencePublisher {
@@ -53,6 +55,7 @@ impl DirectPresence {
             intent.send_modify(|state| {
                 state.route = route;
                 state.reason = "direct screen endpoint changed".into();
+                state.delay = Duration::ZERO;
             });
         }
     }
@@ -63,6 +66,7 @@ impl DirectPresence {
                 state.screens += 1;
                 if !state.online && state.screens == 1 {
                     state.reason = "direct screen connected".into();
+                state.delay = Duration::ZERO;
                     return true;
                 }
                 false
@@ -79,6 +83,7 @@ impl Drop for ActiveScreen {
                 state.screens -= 1;
                 if !state.online && state.screens == 0 {
                     state.reason = "last direct screen disconnected".into();
+                state.delay = Duration::ZERO;
                     return true;
                 }
                 false
@@ -143,6 +148,15 @@ impl CloudPresencePublisher {
         self.intent.send_modify(|intent| {
             intent.online = online;
             intent.reason = reason.into();
+            intent.delay = Duration::ZERO;
+        });
+    }
+
+    pub(super) fn publish_transient_offline(&self, reason: impl Into<String>) {
+        self.intent.send_modify(|intent| {
+            intent.online = false;
+            intent.reason = reason.into();
+            intent.delay = CLOUD_PRESENCE_OFFLINE_GRACE;
         });
     }
 
@@ -194,6 +208,16 @@ where
         if refresh_direct {
             intent.online = true;
             intent.reason = "direct screen available".into();
+            intent.delay = Duration::ZERO;
+        }
+        if !intent.delay.is_zero() {
+            let replaced = tokio::select! {
+                changed = intents.changed() => {
+                    if changed.is_ok() { intents.mark_changed(); true } else { false }
+                }
+                _ = tokio::time::sleep(intent.delay) => false,
+            };
+            if replaced { continue; }
         }
         let mut attempt = 0_u32;
         while publish_once(&publish, &intent, attempt).await.is_err() {
