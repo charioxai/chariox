@@ -10,9 +10,10 @@ use crate::calls::{
 };
 use std::time::Duration;
 
+/// Fields drop in order: the servers stop before their socket directory goes.
 struct Pack {
-    _dir: tempfile::TempDir,
     running: RunningFakePack,
+    _dir: tempfile::TempDir,
 }
 
 impl Pack {
@@ -21,7 +22,7 @@ impl Pack {
         let running = FakePack::serving(services)
             .listen(dir.path())
             .expect("fake pack listens");
-        Self { _dir: dir, running }
+        Self { running, _dir: dir }
     }
 
     fn all() -> Self {
@@ -297,10 +298,8 @@ fn a_call_service_on_a_pack_answers_bridges_and_hangs_up() {
     run_bounded(
         "a_call_service_on_a_pack_answers_bridges_and_hangs_up",
         async {
-            eprintln!("device_interface test: listening");
             let pack = Pack::all();
             let dir = tempfile::tempdir().unwrap();
-            eprintln!("device_interface test: building the call service");
             let service = CallService::with_parts(
                 dir.path().to_path_buf(),
                 std::sync::Arc::new(SocketModemBackend::new(pack.client(Service::Telephony))),
@@ -313,7 +312,6 @@ fn a_call_service_on_a_pack_answers_bridges_and_hangs_up() {
                     ..CallPolicy::default()
                 })
                 .unwrap();
-            eprintln!("device_interface test: ringing");
             let incoming = pack.fake().ring_in("+14155550101");
             let outcome = step(
                 "handle the incoming call",
@@ -343,7 +341,6 @@ fn a_call_service_on_a_pack_answers_bridges_and_hangs_up() {
                 [format!("start {incoming}"), format!("stop {incoming}")]
             );
             drop(state);
-            eprintln!("device_interface test: body done, dropping");
         },
     );
 }

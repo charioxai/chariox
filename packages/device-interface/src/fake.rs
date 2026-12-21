@@ -611,4 +611,15 @@ mod tests {
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn stopping_after_the_socket_directory_is_gone_returns() {
+        let dir =
+            std::env::temp_dir().join(format!("chariox-fake-pack-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let running = FakePack::serving(&[Service::Lock]).listen(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Nothing can wake the accept loop through a deleted socket file; the drop must still return.
+        drop(running);
+    }
 }

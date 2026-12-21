@@ -49,10 +49,13 @@ impl Running {
 
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // Wake the accept loop so it sees the flag.
-        let _ = UnixStream::connect(&self.path);
+        // Wake the accept loop so it sees the flag. When the socket file is already gone (its directory was
+        // removed) nothing can reach the listener any more: the accept thread is left blocked rather than joined.
+        let woke = UnixStream::connect(&self.path).is_ok();
         if let Some(accept) = self.accept.take() {
-            let _ = accept.join();
+            if woke {
+                let _ = accept.join();
+            }
         }
         let _ = std::fs::remove_file(&self.path);
     }
