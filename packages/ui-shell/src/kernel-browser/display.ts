@@ -34,7 +34,7 @@ async function attachLegacyBrowserDisplay(client: UserAppKernelClient, binding: 
   let releaseRelay: (() => Promise<void>) | undefined
   try {releaseRelay = await client.registerBrowserDisplay?.(subscription_id,binding.generation)}
   catch(error){await browserRequest(client,{op:"unsubscribe",subscription_id,generation:binding.generation}).catch(()=>{});throw error}
-  let sequence = 0, document_id = "", closed = false, busy = false
+  let sequence = 0, document_id = "", closed = false, busy = false, closing: Promise<void> | undefined
   const received: {frame:Record<string,any>|undefined}={frame:undefined}
   const remove=client.onKernelEvent(event=>{if(!closed&&busy&&event.event==="kernel_browser_frame"&&event.subscription_id===subscription_id)received.frame=event.frame as Record<string,any>})
   const context = canvas.getContext("2d")!
@@ -90,12 +90,14 @@ async function attachLegacyBrowserDisplay(client: UserAppKernelClient, binding: 
       if (closed || !document_id) return Promise.reject(new Error("Browser display has no observed document"))
       return browserRequest(client,{op:"display_input",tab_id:binding.tab_id,generation:binding.generation,document_id,input})
     },
-    async close(options?: { preserveFrame?: boolean; suspend?: boolean; skipRemote?: boolean }) {
-      if (closed) return
-      closed=true
-      remove();received.frame=undefined
-      if (!options?.skipRemote) await browserRequest(client,{op:"unsubscribe",subscription_id,generation:binding.generation}).catch(() => {})
-      await releaseRelay?.()
+    close(options?: { preserveFrame?: boolean; suspend?: boolean; skipRemote?: boolean }) {
+      return closing ??= (async () => {
+        closed=true
+        remove();received.frame=undefined
+        if (!options?.skipRemote) await browserRequest(client,{op:"unsubscribe",subscription_id,generation:binding.generation}).catch(() => {})
+        const release = releaseRelay; releaseRelay = undefined
+        await release?.()
+      })()
     },
   }
 }
@@ -135,7 +137,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
  const module=loadPresenter?await loadPresenter():await loadModule<PresenterModule>(new URL(__CHARIOX_BROWSER_DISPLAY_PRESENTER_URL__,canvas.ownerDocument.location.href).href)
  const document=canvas.ownerDocument,abort=new AbortController()
  let documentId: string | undefined
- let closed=false,skipRemoteClose=false,paint=0,acknowledged=0,viewport: BrowserViewport | null = null
+ let closed=false,skipRemoteClose=false,paint=0,acknowledged=0,viewport: BrowserViewport | null = null,closing: Promise<void> | undefined
  // A paint wakes a waiting next() at once; the short poll only notices errors and the deadline.
  let painted:(()=>void)|undefined
  const visible=async()=>{
@@ -208,7 +210,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
    const op=request.KernelBrowser?.command?.op
    if(closed&&skipRemoteClose&&(op==="unsubscribe"||op==="display_suspend"))return {KernelBrowser:{result:{}}}
    if(closed&&op!=="unsubscribe"&&op!=="display_suspend")throw Error("Browser display closed")
-   const lifecycle=op==="display_subscribe"||op==="display_resume"||op==="unsubscribe"
+   const lifecycle=op==="display_subscribe"||op==="display_resume"||op==="display_suspend"||op==="display_park"||op==="unsubscribe"
    const response=await client.send(request,{timeoutMs:30_000,retryOnTimeout:false,...(lifecycle?{expectedFailure:isRetiredBrowserLifecycleFailure}:{})})
    // A pushed frame can arrive while registerBrowserDisplay is still awaiting
    // its relay binding. Keep the admitted subscribe reply before that await.
@@ -231,8 +233,16 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   }),
   // PERF_AUDIT 4.2.3 (540): the relay display registration holds frames pushed before its response.
   initialPush:typeof client.registerBrowserDisplay==="function",
-  subscribeDisplay:async(value:{subscription_id:string;generation:number})=>{const role: "chrome" | "page" = binding.target?.kind === "browser_chrome" || binding.target?.kind === "browser_auxiliary" ? "chrome" : "page"; releaseRelay=await client.registerBrowserDisplay?.(value.subscription_id,value.generation,{role})},
-  unsubscribeDisplay:async()=>{await releaseRelay?.();releaseRelay=undefined},
+  subscribeDisplay:async(value:{subscription_id:string;generation:number})=>{
+   const role: "chrome" | "page" = binding.target?.kind === "browser_chrome" || binding.target?.kind === "browser_auxiliary" ? "chrome" : "page"
+   const nextRelease=await client.registerBrowserDisplay?.(value.subscription_id,value.generation,{role})
+   if(!nextRelease)return
+   if(closed){await nextRelease();return}
+   const prior=releaseRelay
+   releaseRelay=nextRelease
+   if(prior)await prior()
+  },
+  unsubscribeDisplay:async()=>{const release=releaseRelay;releaseRelay=undefined;await release?.()},
  },{tab_id:binding.tab_id,generation:binding.generation},presenterOptions)
  displayRef=display
  negotiatedBinding=display.binding??negotiatedBinding
@@ -246,7 +256,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   generation:(display as unknown as {binding?:{generation?:number}}).binding?.generation,
   async next(){
    const deadline=performance.now()+1000
-   while(!closed&&paint===acknowledged&&!display.error&&performance.now()<deadline)await new Promise<void>(resolve=>{const timer=setTimeout(resolve,10);painted=()=>{clearTimeout(timer);resolve()}})
+   while(!closed&&paint===acknowledged&&!display.error&&performance.now()<deadline)await new Promise<void>(resolve=>{const done=()=>{clearTimeout(timer);if(painted===done)painted=undefined;resolve()};const timer=setTimeout(done,10);painted=done})
    if(display.error)throw display.error
    const changed=paint!==acknowledged;acknowledged=paint;return changed
   },
@@ -255,12 +265,14 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   tabDisplay:(display.binding as {tab_display?:unknown}|undefined)?.tab_display===true&&typeof display.park==='function',
   park:(parked:boolean)=>display.park?display.park(parked):Promise.reject(Error('Browser display cannot park')),
   blank:()=>{const sink=display.presenter?.videoSink;return !!sink&&canvasIsBlank(canvas,context=>sink.snapshot(context))},
-  async close(options?:{preserveFrame?:boolean;suspend?:boolean;skipRemote?:boolean}){
-   if(closed)return;closed=true;skipRemoteClose=options?.skipRemote===true;abort.abort();unregisterComposed()
-   if(!options?.preserveFrame&&negotiatedId&&canvas.dataset.displaySubId===negotiatedId)delete canvas.dataset.displaySubId
-   // The presenter suspends whenever it can report a hint; a normal close retires the producer.
-   if(!options?.suspend)delete presenterOptions.onResumeHint
-   await display.close(options)
+  close(options?:{preserveFrame?:boolean;suspend?:boolean;skipRemote?:boolean}){
+   return closing ??= (async()=>{
+    closed=true;skipRemoteClose=options?.skipRemote===true;abort.abort();painted?.();unregisterComposed()
+    if(!options?.preserveFrame&&negotiatedId&&canvas.dataset.displaySubId===negotiatedId)delete canvas.dataset.displaySubId
+    // The presenter suspends whenever it can report a hint; a normal close retires the producer.
+    if(!options?.suspend)delete presenterOptions.onResumeHint
+    await display.close(options)
+   })()
   },
  }
 }
