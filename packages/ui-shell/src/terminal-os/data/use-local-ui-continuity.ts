@@ -170,28 +170,40 @@ export function useLocalUiContinuity({
   const lastObservedDeskSigRef = useRef<string | null>(null)
   const lastSyncedJsonRef = useRef<string | null>(null)
   const hydratedDeskSigRef = useRef<string | null>(null)
+  const sessionScopeRef = useRef<string | null>(null)
   const trackedDraftIdsRef = useRef(new Set<string>())
+  const clearedDraftIdsRef = useRef(new Set<string>())
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const scheduleFlushRef = useRef<(immediate?: boolean) => void>(() => {})
 
   useEffect(() => {
     if (!kernelId || !principal || typeof navigator.requestKernel !== "function") {
+      sessionScopeRef.current = null
       hydratedRef.current = false
+      dirtyBeforeHydrateRef.current = false
+      trackedDraftIdsRef.current = new Set()
+      clearedDraftIdsRef.current = new Set()
       scheduleFlushRef.current = () => {}
       return
     }
     let active = true
     const capturedGeneration = identity.generation?.() ?? 0
+    const sessionScope = `${kernelId}\0${principal}\0${capturedGeneration}`
+    const sameSession = sessionScopeRef.current === sessionScope
+    sessionScopeRef.current = sessionScope
     hydratedRef.current = false
-    revisionRef.current = 0
     inFlightRef.current = false
     pendingFlushRef.current = false
-    dirtyBeforeHydrateRef.current = false
-    userEditedDesksRef.current = false
     lastObservedDeskSigRef.current = stateRef.current ? desksSignature(stateRef.current) : null
-    lastSyncedJsonRef.current = null
     hydratedDeskSigRef.current = null
-    trackedDraftIdsRef.current = new Set()
+    if (!sameSession) {
+      revisionRef.current = 0
+      dirtyBeforeHydrateRef.current = false
+      userEditedDesksRef.current = false
+      lastSyncedJsonRef.current = null
+      trackedDraftIdsRef.current = new Set()
+      clearedDraftIdsRef.current = new Set()
+    }
 
     const validSession = () => active && (identity.generation?.() ?? 0) === capturedGeneration
 
@@ -199,6 +211,17 @@ export function useLocalUiContinuity({
       if (debounceTimerRef.current !== null) {
         clearTimeout(debounceTimerRef.current)
         debounceTimerRef.current = null
+      }
+    }
+
+    const pruneSyncedClears = (syncedPayload: LocalUiStatePayload, snapshot: ReadonlySet<string>) => {
+      for (const clearedId of snapshot) {
+        if (
+          !syncedPayload.drafts.some(draft => draft.draft_id === clearedId)
+          && isEmptyDraft(readPromptDraft(storage, principal, clearedId))
+        ) {
+          clearedDraftIdsRef.current.delete(clearedId)
+        }
       }
     }
 
@@ -213,7 +236,10 @@ export function useLocalUiContinuity({
       }
       const payload = buildPayload(currentState, storage, principal, kernelId, trackedDraftIdsRef.current)
       const encoded = JSON.stringify(payload)
-      if (encoded === lastSyncedJsonRef.current) return
+      if (encoded === lastSyncedJsonRef.current) {
+        pruneSyncedClears(payload, new Set(clearedDraftIdsRef.current))
+        return
+      }
 
       inFlightRef.current = true
       pendingFlushRef.current = false
@@ -226,6 +252,7 @@ export function useLocalUiContinuity({
           const nextPayload = buildPayload(latestState, storage, principal, kernelId, trackedDraftIdsRef.current)
           const nextEncoded = JSON.stringify(nextPayload)
           if (nextEncoded === lastSyncedJsonRef.current) break
+          const clearedSnapshot = new Set(clearedDraftIdsRef.current)
           try {
             const response = await navigator.requestKernel(
               kernelId,
@@ -236,6 +263,7 @@ export function useLocalUiContinuity({
             if (saved) {
               revisionRef.current = saved.revision
               lastSyncedJsonRef.current = nextEncoded
+              pruneSyncedClears(nextPayload, clearedSnapshot)
             }
             break
           } catch (error) {
@@ -283,8 +311,14 @@ export function useLocalUiContinuity({
     const onDraftChanged: DraftChangeListener = (changedPrincipal, draftId, draft) => {
       if (!validSession() || changedPrincipal !== principal) return
       if (!draftIdBelongsToKernel(draftId, kernelId)) return
-      if (!isEmptyDraft(draft)) trackedDraftIdsRef.current.add(draftId)
-      scheduleFlush(false)
+      const empty = isEmptyDraft(draft)
+      if (empty) {
+        clearedDraftIdsRef.current.add(draftId)
+      } else {
+        clearedDraftIdsRef.current.delete(draftId)
+        trackedDraftIdsRef.current.add(draftId)
+      }
+      scheduleFlush(empty)
     }
     draftChangeListeners.add(onDraftChanged)
 
@@ -316,6 +350,10 @@ export function useLocalUiContinuity({
           for (const draft of snapshot.state.drafts) {
             if (!draftIdBelongsToKernel(draft.draft_id, kernelId)) continue
             trackedDraftIdsRef.current.add(draft.draft_id)
+            if (clearedDraftIdsRef.current.has(draft.draft_id)) {
+              dirtyBeforeHydrateRef.current = true
+              continue
+            }
             const localDraft = readPromptDraft(storage, principal, draft.draft_id)
             if (isEmptyDraft(localDraft)) {
               const saved = savePromptDraft(storage, principal, draft.draft_id, {
