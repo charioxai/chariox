@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import {
   buildProcessAdmissionSpawnChoice,
@@ -15,6 +16,8 @@ import {
 } from './e2e-stack/resource-register/provider-setup.mjs'
 import {
   enrollLoginSubmitProvider,
+  extractTranscriptPastes,
+  readLoginSubmitNativeHistory,
   resolveLoginSubmitProviderConfig,
 } from './e2e-stack/vault-autonomy/login-submit-config.mjs'
 import {
@@ -254,4 +257,104 @@ test('process-admission provider planner initializes non-Claude default provider
     provider: 'opencode',
     choice: { account_profile: 'opencode-resolved-id', model: 'opencode-go/deepseek-v4.1-flash' },
   })
+})
+
+test('login-submit native history reads OpenCode opencode.db SQLite and exported tool parts while preserving paste and leak checks', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'chariox-opencode-history-test-'))
+  try {
+    const profileDir = join(root, 'opencode-profile')
+    const dataDir = join(profileDir, 'data', 'opencode')
+    await mkdir(dataDir, { recursive: true })
+    const dbPath = join(dataDir, 'opencode.db')
+    const marker = 'LSUBGITEAOPENCODE_12345_DPR1'
+
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`
+        create table session (id text primary key, title text, directory text, time_created integer, time_updated integer);
+        create table message (id text primary key, session_id text, time_created integer, time_updated integer, data text);
+        create table part (id text primary key, message_id text, session_id text, time_created integer, time_updated integer, data text);
+      `)
+      db.prepare('insert into session values (?, ?, ?, ?, ?)').run('ses_1', 'Login submit', '/tmp/work', 1000, 2000)
+      db.prepare('insert into message values (?, ?, ?, ?, ?)').run('msg_user', 'ses_1', 1001, 1001, JSON.stringify({ role: 'user' }))
+      db.prepare('insert into part values (?, ?, ?, ?, ?, ?)').run(
+        'prt_user', 'msg_user', 'ses_1', 1002, 1002,
+        JSON.stringify({ type: 'text', text: `Sign in and report ${marker}` }),
+      )
+      db.prepare('insert into message values (?, ?, ?, ?, ?)').run('msg_asst', 'ses_1', 1003, 1005, JSON.stringify({ role: 'assistant' }))
+      db.prepare('insert into part values (?, ?, ?, ?, ?, ?)').run(
+        'prt_tool', 'msg_asst', 'ses_1', 1004, 1005,
+        JSON.stringify({
+          type: 'tool',
+          callID: 'call_oc_1',
+          tool: 'chariox_kernel_browser_paste_secret',
+          state: {
+            status: 'completed',
+            output: '{"submitted":true,"navigated":true,"url":"http://127.0.0.1:3000/"}',
+          },
+        }),
+      )
+    } finally {
+      db.close()
+    }
+
+    const config = resolveLoginSubmitProviderConfig({
+      LSUB_PROVIDER: 'opencode',
+      LSUB_PROFILE_HOME: profileDir,
+    })
+    const history = await readLoginSubmitNativeHistory(config, {
+      scratchDir: join(root, 'scratch'),
+      marker,
+    })
+    assert.equal(history.matchedSources.length, 1)
+    assert.equal(history.calls.length, 1)
+    assert.match(history.calls[0].output, /submitted/)
+    assert.match(history.calls[0].output, /navigated/)
+    assert.ok(history.rawBuffers.some((buf) => buf.includes(Buffer.from(marker))))
+
+    const exportedCalls = extractTranscriptPastes([
+      {
+        messages: [
+          {
+            role: 'assistant',
+            parts: [
+              {
+                type: 'tool',
+                id: 'prt_export_1',
+                tool: 'chariox.kernel_browser_paste_secret',
+                state: { status: 'error', error: 'browser_controller_internal: timed out' },
+              },
+            ],
+          },
+        ],
+      },
+    ])
+    assert.equal(exportedCalls.length, 1)
+    assert.match(exportedCalls[0].output, /isError/)
+    assert.match(exportedCalls[0].output, /browser_controller_internal/)
+
+    const codexDir = join(root, 'codex-profile')
+    await mkdir(join(codexDir, 'sessions'), { recursive: true })
+    await writeFile(
+      join(codexDir, 'sessions', 'rollout.jsonl'),
+      [
+        JSON.stringify({ payload: { type: 'message', content: [{ type: 'text', text: marker }] } }),
+        JSON.stringify({ payload: { type: 'function_call', call_id: 'c1', name: 'chariox_kernel_browser_paste_secret' } }),
+        JSON.stringify({ payload: { type: 'function_call_output', call_id: 'c1', output: '{"submitted":true,"navigated":true}' } }),
+      ].join('\n') + '\n',
+    )
+    const codexConfig = resolveLoginSubmitProviderConfig({
+      LSUB_PROVIDER: 'codex',
+      LSUB_PROFILE_HOME: codexDir,
+    })
+    const codexHistory = await readLoginSubmitNativeHistory(codexConfig, {
+      scratchDir: join(root, 'scratch'),
+      marker,
+    })
+    assert.equal(codexHistory.matchedSources.length, 1)
+    assert.equal(codexHistory.calls.length, 1)
+    assert.match(codexHistory.calls[0].output, /submitted/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })

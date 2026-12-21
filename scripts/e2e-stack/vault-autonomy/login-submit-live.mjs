@@ -12,7 +12,7 @@ import {spawn} from 'node:child_process'
 import {pathToFileURL} from 'node:url'
 import {startGitea} from './gitea-service.mjs'
 import {signInIfRequired} from '/w/valenv/scripts/sign-in.mjs'
-import {enrollLoginSubmitProvider,resolveLoginSubmitProviderConfig} from './login-submit-config.mjs'
+import {enrollLoginSubmitProvider,readLoginSubmitNativeHistory,resolveLoginSubmitProviderConfig} from './login-submit-config.mjs'
 
 const cloudRepo=process.env.LSUB_CLOUD_REPO, giteaBinary=process.env.LSUB_GITEA
 const site=process.env.LSUB_SITE??'gitea'
@@ -133,28 +133,6 @@ async function navigate(url) {
 
 const publicSite={origin:'https://the-internet.herokuapp.com',user:'tomsmith',password:'SuperSecretPassword!',loginPath:'/login'}
 const pastes=[]
-// Every paste_secret call of the run, with its outcome, from the official provider transcript.
-async function transcriptPastes(files) {
- const calls=new Map(),scripts=new Map()
- for(const filename of files) {
-  for(const line of (await readFile(filename,'utf8')).split('\n').filter(Boolean)) {
-   let entry;try{entry=JSON.parse(line)}catch{continue}
-   const payload=entry.payload??entry.message??entry
-   // Codex: function_call / function_call_output pairs. Claude: tool_use / tool_result content blocks.
-   const blocks=[payload,...(Array.isArray(payload.content)?payload.content:[])]
-   for(const block of blocks) {
-    const id=block.call_id??block.id??block.tool_use_id
-    if(!id)continue
-    if(['function_call','tool_use'].includes(block.type)&&/kernel_browser_paste_secret/.test(block.name??''))calls.set(id,{id,output:null})
-    // Codex code mode: one exec script may call the tool several times; they share the script's output.
-    if(block.type==='custom_tool_call'){const count=(String(block.input??'').match(/kernel_browser_paste_secret\(/g)??[]).length;if(count)scripts.set(id,count)}
-    if(['function_call_output','tool_result'].includes(block.type)&&calls.has(id))calls.get(id).output=safe(JSON.stringify(block.output??block.content)).slice(0,600)
-    if(block.type==='custom_tool_call_output'&&scripts.has(id))for(let index=0;index<scripts.get(id);index++)calls.set(id+'#'+index,{id,output:safe(JSON.stringify(block.output)).slice(0,600)})
-   }
-  }
- }
- return [...calls.values()]
-}
 try {
  fixture=await startKernelFixture(binaryDir,providerConfig.executable,{kernelEnvironment:{DISPLAY:process.env.DISPLAY,CHARIOX_ROOM_AGENT_TOOLS:'1',CHARIOX_KERNEL_BROWSER_PORT:'0',CHARIOX_KERNEL_BROWSER_EXECUTABLE:process.env.LSUB_CHROME ?? '/opt/google/chrome/chrome',...providerConfig.kernelEnvironment}})
  privateValues.push(fixture.passkey,fixture.bootstrap.relayToken)
@@ -236,18 +214,14 @@ try {
  await vaultWindow('vault-window-after-login')
  check('no browser page errors',errors.length===0)
  // The official provider's own transcript: how many pastes the agent made and what each returned.
- const transcriptRoot=providerName==='codex'?path.join(providerConfig.enrollment.profilePath,'sessions'):providerConfig.enrollment.mode==='link_profile'?providerConfig.enrollment.profilePath:path.join(fixture.scratch,'home','state','provider-accounts','local',providerName)
- const files=[]
- const walk=async directory=>{for(const item of await readdir(directory,{withFileTypes:true}).catch(()=>[])){const filename=path.join(directory,item.name);if(item.isDirectory())await walk(filename);else if(item.name.endsWith('.jsonl'))files.push(filename)}}
- await walk(transcriptRoot)
- const own=[];for(const filename of files){if((await readFile(filename,'utf8')).includes(marker))own.push(filename)}
- check('official native provider history found',own.length>0)
- const calls=await transcriptPastes(own);pastes.push(...calls)
+ const history=await readLoginSubmitNativeHistory(providerConfig,{scratchDir:fixture.scratch,marker,safe})
+ check('official native provider history found',history.matchedSources.length>0)
+ const calls=history.calls;pastes.push(...calls)
  checks.push({name:'paste_secret calls in the provider transcript',count:calls.length,outputs:calls.map(call=>call.output)})
  check('agent pasted exactly once',calls.length===1)
  check('the paste result reports the submit',calls.length>=1&&/submitted/.test(calls[0].output??'')&&/navigated/.test(calls[0].output??''))
  check('no host-browser error in any paste result',calls.every(call=>!/isError\W+true|MD-2|operation failed|browser_controller_internal|tool call error/i.test(call.output??'')))
- for(const filename of own){const bytes=await readFile(filename);check('no Vault value in own official provider transcript',leaks(bytes).length===0&&!serviceSecrets.some(value=>value&&bytes.includes(Buffer.from(value))&&site==='gitea'))}
+ for(const bytes of history.rawBuffers){check('no Vault value in own official provider transcript',leaks(bytes).length===0&&!serviceSecrets.some(value=>value&&bytes.includes(Buffer.from(value))&&site==='gitea'))}
  const scanned=await scanArtifacts(fixture.scratch)
  checks.push({name:'artifact scan',files:scanned})
  await writeFile(path.join(evidence,'result.json'),JSON.stringify({MP:'MP-08 / MP-09 / MP-10 / MP-11',dpr,provider:providerName,site,checks},null,2)+'\n')
