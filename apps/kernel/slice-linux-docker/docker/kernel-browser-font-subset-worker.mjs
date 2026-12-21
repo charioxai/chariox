@@ -18,14 +18,31 @@ memory = instance.exports.memory;
 initialize();
 
 parentPort.on('message', ({ id, bytes, codePoints, quality }) => {
+  if (!bytes?.length || !codePoints?.length) {
+    parentPort.postMessage({ id, bytes: null });
+    return;
+  }
   const input = alloc(bytes.length), wanted = alloc(codePoints.length * 4), length = alloc(4);
   let reply = null;
   try {
-    new Uint8Array(memory.buffer, input, bytes.length).set(bytes);
-    new Uint32Array(memory.buffer, wanted, codePoints.length).set(codePoints);
-    const out = subset(input, bytes.length, wanted, codePoints.length, quality, length);
-    if (out) { reply = new Uint8Array(memory.buffer, out, new DataView(memory.buffer).getUint32(length, true)).slice(); free(out); }
-  } finally { free(input); free(wanted); free(length); }
+    if (input && wanted && length) {
+      new Uint8Array(memory.buffer, input, bytes.length).set(bytes);
+      new Uint32Array(memory.buffer, wanted, codePoints.length).set(codePoints);
+      const out = subset(input, bytes.length, wanted, codePoints.length, quality, length);
+      if (out) {
+        try {
+          const outLength = new DataView(memory.buffer).getUint32(length, true);
+          if (outLength > 0 && out + outLength <= memory.buffer.byteLength) {
+            reply = new Uint8Array(memory.buffer, out, outLength).slice();
+          }
+        } finally { free(out); }
+      }
+    }
+  } finally {
+    if (input) free(input);
+    if (wanted) free(wanted);
+    if (length) free(length);
+  }
   parentPort.postMessage({ id, bytes: reply }, reply ? [reply.buffer] : []);
 });
 parentPort.postMessage({ ready: true });

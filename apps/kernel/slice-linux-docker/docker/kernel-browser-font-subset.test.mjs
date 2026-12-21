@@ -85,3 +85,31 @@ test('MIRROR-P2-FONTS-SUBSET: a face sent as a subset is cut again once the docu
   stream.fontsCheckedAt = 0; mirror.register(stream, { ops: [{ op: 'text' }] });
   assert.equal(await mirror.refreshFonts(stream, world), false, 'a document that shows nothing new sends nothing');
 });
+
+test('row 1449: font subset worker rejects empty/invalid inputs cleanly without crashing or corrupting subsequent subsets', async () => {
+  const { Worker } = await import('node:worker_threads');
+  const worker = new Worker(new URL('./kernel-browser-font-subset-worker.mjs', import.meta.url));
+  const nextMessage = () => new Promise((resolve, reject) => {
+    const onMsg = msg => { worker.off('error', onErr); resolve(msg); };
+    const onErr = err => { worker.off('message', onMsg); reject(err); };
+    worker.once('message', onMsg);
+    worker.once('error', onErr);
+  });
+  try {
+    assert.deepEqual(await nextMessage(), { ready: true });
+    worker.postMessage({ id: 1, bytes: null, codePoints: new Uint32Array([65]), quality: 9 });
+    assert.deepEqual(await nextMessage(), { id: 1, bytes: null });
+    worker.postMessage({ id: 2, bytes: new Uint8Array(0), codePoints: new Uint32Array([65]), quality: 9 });
+    assert.deepEqual(await nextMessage(), { id: 2, bytes: null });
+    worker.postMessage({ id: 3, bytes: new Uint8Array(liberation), codePoints: new Uint32Array(0), quality: 9 });
+    assert.deepEqual(await nextMessage(), { id: 3, bytes: null });
+    // Worker must still be healthy and subset a real WOFF2 face after rejecting malformed jobs.
+    const copy = new Uint8Array(liberation);
+    worker.postMessage({ id: 4, bytes: copy, codePoints: subsetCodePoints(text('Hello')), quality: 9 }, [copy.buffer]);
+    const ok = await nextMessage();
+    assert.equal(ok.id, 4);
+    assert(ok.bytes instanceof Uint8Array && ok.bytes.length > 0 && ok.bytes.length < liberation.length);
+  } finally {
+    await worker.terminate();
+  }
+});
