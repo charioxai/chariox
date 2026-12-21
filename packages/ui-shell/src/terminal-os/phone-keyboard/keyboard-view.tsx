@@ -24,6 +24,7 @@ import {
   resolveAutocorrect,
   suggestWords,
   type AutocorrectUndoState,
+  type TapEvidence,
 } from "./autocorrect.js"
 import {
   closestModalDialog,
@@ -41,7 +42,7 @@ import {
   triggerEnterKey,
   type EditableField,
 } from "./field-bridge.js"
-import { resolveKeyHit, type KeyboardGridRect } from "./hit-resolver.js"
+import { resolveKeyHit, type HitResolution, type KeyboardGridRect } from "./hit-resolver.js"
 import { phoneKeyboardStyles } from "./keyboard-styles.js"
 import { getLayoutRows, type KeyboardLang, type KeyboardMode, type KeySpec, type ShiftState } from "./layouts.js"
 
@@ -61,6 +62,8 @@ const SPACE_DRAG_STEP_PX = 14
 const keyIconLabels = { shift: "Shift", "caps-lock": "Caps Lock", backspace: "Backspace" }
 
 const WORD_BOUNDARY_RE = /^[\s.,?!:;]$/
+// Characters extractWordBeforeCaret treats as part of a word.
+const WORD_CHAR_RE = /^[A-Za-zÀ-ÖØ-öø-ÿñÑ0-9_'\-/]$/
 
 interface AccentPopupState {
   readonly baseKey: KeySpec
@@ -161,10 +164,15 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
   const activeTargetRef = useRef<ActiveTarget | null>(null)
   const suppressedFieldsRef = useRef<Set<EditableField>>(new Set())
   const rejectedWordsRef = useRef<Set<string>>(new Set())
+  // Where each character of the word being typed was tapped, so autocorrect keeps exact taps.
+  const wordTapsRef = useRef<TapEvidence[]>([])
+  // Alternatives of the tap whose key is being executed right now (null: not a grid tap).
+  const pendingTapAlternativesRef = useRef<readonly string[] | null>(null)
   const pressedKeyElRef = useRef<HTMLElement | null>(null)
   const activePointerRef = useRef<{
     readonly pointerId: number
     readonly key: KeySpec
+    readonly alternatives: readonly string[]
     readonly startX: number
     readonly startY: number
     spaceDragOriginX: number | null
@@ -239,6 +247,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     setShift(ctx && shouldAutoCapitalizeContext(ctx) ? "once" : "off")
     setEnterLabel(ctx?.enterLabel ?? "↵")
     setUndoState(null)
+    wordTapsRef.current = []
     setAccentPopup(null)
     setVisible(true)
     refreshSuggestions(target, langRef.current)
@@ -258,6 +267,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     setModalHost(null)
     setAccentPopup(null)
     setUndoState(null)
+    wordTapsRef.current = []
     setSuggestions([])
     applyShellInset(insetContainer(), null)
     if (blurTarget && target && isTargetConnected(target)) {
@@ -530,11 +540,18 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     const smartDisabled = !ctx || ctx.smartTextDisabled
     const isUpper = !fromDirectAccent && mode === "alpha" && shift !== "off" && /^[a-zñáéíóúü]$/.test(rawChar)
     const ch = isUpper ? rawChar.toUpperCase() : rawChar
+    const wordTaps = wordTapsRef.current
+    if (WORD_CHAR_RE.test(ch)) {
+      // Accent-popup picks are deliberate; other taps carry their hit-resolver alternatives.
+      wordTapsRef.current = [...wordTaps, { char: ch, alternatives: fromDirectAccent ? [] : pendingTapAlternativesRef.current }]
+    } else {
+      wordTapsRef.current = []
+    }
 
     // Easy-undo last-word autocorrect on word boundary (Space or punctuation).
     if (!smartDisabled && ctx && WORD_BOUNDARY_RE.test(ch) && ctx.caret === ctx.selectionEnd) {
       const { word, start, end } = extractWordBeforeCaret(ctx.value, ctx.caret)
-      const replacement = resolveAutocorrect(word, lang, rejectedWordsRef.current)
+      const replacement = resolveAutocorrect(word, lang, rejectedWordsRef.current, wordTaps)
       if (replacement && replacement !== word) {
         const nextCaret = start + replacement.length + ch.length
         if (target.kind === "field") {
@@ -606,6 +623,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
             sendBrowserReplace(target.target, undoState.replacement.length + undoState.delimiter.length, undoState.original)
           }
           setUndoState(null)
+          wordTapsRef.current = []
           refreshSuggestions(target, lang)
           return
         }
@@ -613,6 +631,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     }
 
     setUndoState(null)
+    wordTapsRef.current = byWord ? [] : wordTapsRef.current.slice(0, -1)
     if (target.kind === "field") {
       deleteBeforeCaret(target.field, byWord)
     } else {
@@ -640,6 +659,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
       sendBrowserReplace(target.target, undoState.replacement.length + undoState.delimiter.length, undoState.original + undoState.delimiter)
     }
     setUndoState(null)
+    wordTapsRef.current = []
     refreshSuggestions(target, lang)
   }, [undoState, lang, refreshSuggestions])
 
@@ -657,6 +677,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
       sendBrowserReplace(target.target, currentWord.length, word + " ")
     }
     setUndoState(null)
+    wordTapsRef.current = []
     setSuggestions([])
     if (shift === "once") setShift("off")
   }, [shift])
@@ -712,7 +733,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
         // Run last-word autocorrect before Enter submit; keep multiline newline insertion non-destructive.
         if (submitsOnEnter && ctx && !ctx.smartTextDisabled && ctx.caret === ctx.selectionEnd) {
           const { word, start, end } = extractWordBeforeCaret(ctx.value, ctx.caret)
-          const fix = resolveAutocorrect(word, lang, rejectedWordsRef.current)
+          const fix = resolveAutocorrect(word, lang, rejectedWordsRef.current, wordTapsRef.current)
           if (fix && fix !== word) {
             if (target.kind === "field") {
               setFieldValueSync(target.field, target.field.value.slice(0, start) + fix + target.field.value.slice(end), start + fix.length, "insertReplacementText", fix)
@@ -722,6 +743,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
           }
         }
         setUndoState(null)
+        wordTapsRef.current = []
         setSuggestions([])
         if (target.kind === "field") triggerEnterKey(target.field)
         else target.target.sendKey("Enter")
@@ -770,7 +792,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     return { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
   }, [])
 
-  const resolveCurrentTap = useCallback((clientX: number, clientY: number): KeySpec | null => {
+  const resolveCurrentTap = useCallback((clientX: number, clientY: number): HitResolution | null => {
     const gridRect = readGridRect()
     if (!gridRect) return null
     const ctx = readTargetContext(activeTargetRef.current)
@@ -781,8 +803,18 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
       prefix,
       disableLanguageModel: !ctx || ctx.smartTextDisabled,
     })
-    return hit?.key ?? null
+    return hit
   }, [readGridRect, mode, lang])
+
+  /** Runs a grid tap's key with its tap evidence available to commitCharacter. */
+  const executeTappedKey = useCallback((key: KeySpec, alternatives: readonly string[]) => {
+    pendingTapAlternativesRef.current = alternatives
+    try {
+      executeKeyAction(key)
+    } finally {
+      pendingTapAlternativesRef.current = null
+    }
+  }, [executeKeyAction])
 
   const onGridPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault()
@@ -793,13 +825,14 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
       activePointerRef.current = null
       clearPressedVisual()
       if (!prev.accentShown && !prev.didSpaceDrag && !prev.didRepeatBackspace) {
-        executeKeyAction(prev.key)
+        executeTappedKey(prev.key, prev.alternatives)
       } else {
         setAccentPopup(null)
       }
     }
-    const key = resolveCurrentTap(event.clientX, event.clientY)
-    if (!key) return
+    const hit = resolveCurrentTap(event.clientX, event.clientY)
+    if (!hit) return
+    const key = hit.key
 
     try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* jsdom */ }
     setPressedVisual(key.id)
@@ -808,6 +841,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     const state = {
       pointerId: event.pointerId,
       key,
+      alternatives: hit.alternatives,
       startX: event.clientX,
       startY: event.clientY,
       spaceDragOriginX: key.action === "space" ? event.clientX : null,
@@ -868,6 +902,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
         }
         p.spaceDragOriginX += steps * SPACE_DRAG_STEP_PX
         p.didSpaceDrag = true
+        wordTapsRef.current = []
       }
       return
     }
@@ -902,8 +937,9 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     if (p.didSpaceDrag || p.didRepeatBackspace) return
 
     // Resolve at release coordinates (matches where the thumb settled, with offset + probability hit zones).
-    const resolved = resolveCurrentTap(event.clientX, event.clientY) ?? p.key
-    executeKeyAction(resolved)
+    const resolved = resolveCurrentTap(event.clientX, event.clientY)
+    if (resolved) executeTappedKey(resolved.key, resolved.alternatives)
+    else executeTappedKey(p.key, p.alternatives)
   }
 
   const onGridPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
