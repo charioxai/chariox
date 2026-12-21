@@ -70,6 +70,8 @@ export class Mirror2RegionSlots {
   private observer: IntersectionObserver
   private hasPacket = false
   private canvasLayoutDirty = true
+  private compositedDirty = new Set<string>()
+  private lastPacketMeta: { document_id: string; sequence: number; device_scale_factor: 1 | 2 } | null = null
   constructor(private subscription: string, private context: {
     owner: Document; record(id: string): Mirror2Record | undefined; node(id: string): Node | undefined
     id(node: Node): string | undefined; bind(doc: Document, canvas: HTMLElement, id: string): () => void
@@ -97,7 +99,7 @@ export class Mirror2RegionSlots {
   remove(id: string): void {
     if (!this.ids.has(id)) return
     const node = this.context.node(id); if (node) this.observer.unobserve(node as Element)
-    this.ids.delete(id); this.visible.delete(id); this.empty.delete(id); this.slots.delete(id); this.scrollSuspended.delete(id)
+    this.ids.delete(id); this.visible.delete(id); this.empty.delete(id); this.slots.delete(id); this.scrollSuspended.delete(id); this.compositedDirty.delete(id)
     if (node) { this.restoreCanvas(node as HTMLElement); releasePatch(node as Element) }
   }
   suspendForScroll(target: Node, settleMs = SCROLL_SETTLE_MS): void {
@@ -131,11 +133,11 @@ export class Mirror2RegionSlots {
     this.publish()
   }
   retire(): void {
-    clearTimeout(this.scrollSettleTimer); this.scrollSettleTimer = undefined; this.scrollSettleDue = false; this.scrollSuspended.clear()
+    clearTimeout(this.scrollSettleTimer); this.scrollSettleTimer = undefined; this.scrollSettleDue = false; this.scrollSuspended.clear(); this.compositedDirty.clear()
     this.slots.clear(); this.changed([])
   }
   reset(): void {
-    this.retire(); this.hasPacket = false; this.canvasLayoutDirty = true; this.observer.disconnect(); this.ids.clear(); this.visible.clear(); this.empty.clear(); clearTimeout(this.recheck); this.recheck = undefined
+    this.retire(); this.hasPacket = false; this.canvasLayoutDirty = true; this.lastPacketMeta = null; this.observer.disconnect(); this.ids.clear(); this.visible.clear(); this.empty.clear(); clearTimeout(this.recheck); this.recheck = undefined
     this.restoreLayout()
   }
   private restoreCanvas(element: HTMLElement): void {
@@ -169,8 +171,36 @@ export class Mirror2RegionSlots {
     this.canvasLayoutDirty = true
     for (const element of this.canvasLayouts.keys()) this.restoreCanvas(element)
   }
+  private syncSlot(id: string, element: HTMLElement, layout: [number, number], meta: { document_id: string; sequence: number; device_scale_factor: 1 | 2 }, measureComposited: boolean): void {
+    const old = this.slots.get(id)
+    let composited: [number, number] | null
+    if (measureComposited) {
+      composited = typeof element.getBoundingClientRect === 'function' && element.ownerDocument?.defaultView
+        ? (compositedSize(element, layout, this.context.owner) ?? null)
+        : null
+      this.compositedDirty.delete(id)
+    } else {
+      composited = old?.composited ? [...old.composited] as [number, number] : null
+    }
+    if (old && old.device_scale_factor === meta.device_scale_factor && old.layout[0] === layout[0] && old.layout[1] === layout[1] && samePatch(old.composited, composited)) {
+      old.sequence = meta.sequence
+      return
+    }
+    const slot: LayoutSlot = { layout, composited, mirror_subscription_id: this.subscription, region_id: id, document_id: meta.document_id, sequence: meta.sequence, size: composited ?? layout, device_scale_factor: meta.device_scale_factor,
+      // Decided when the surface opens (the kernel retires a lease when the region's compositing changes): a
+      // composited region is a patch at its on-screen box, sized to it.
+      open: signal => {
+        const patch = compositedSize(element, layout, this.context.owner)
+        slot.size = patch ?? layout
+        return openMirror2RegionSurface(element, slot.size, this.context.owner, (doc, canvas) => this.context.bind(doc, canvas, id), signal, !!patch)
+      },
+    }
+    this.slots.set(id, slot)
+  }
   apply(packet: Mirror2Packet): void {
     this.hasPacket = true
+    const meta = { document_id: packet.document_id, sequence: packet.sequence, device_scale_factor: packet.device_scale_factor }
+    this.lastPacketMeta = meta
     const checkCanvasLayout = this.canvasLayoutDirty || packet.reset === true
     // An indexed scan (no Array.prototype.some): apply runs on every packet.
     let mayAffectStyle = packet.reset === true
@@ -189,24 +219,12 @@ export class Mirror2RegionSlots {
         this.canvasLayouts.set(element,{value:element.style.getPropertyValue('display'),priority:element.style.getPropertyPriority('display')})
         element.style.setProperty('display','inline-block','important')
       }
-      const old = this.slots.get(id)
       const layout = [...record.size] as [number, number]
-      const composited: [number, number] | null = old && !mayAffectStyle
-        ? (old.composited ? [...old.composited] as [number, number] : null)
-        : (typeof element.getBoundingClientRect === 'function' && element.ownerDocument?.defaultView
-          ? (compositedSize(element, layout, this.context.owner) ?? null)
-          : null)
-      if (old && old.device_scale_factor === packet.device_scale_factor && old.layout[0] === layout[0] && old.layout[1] === layout[1] && samePatch(old.composited, composited)) { old.sequence = packet.sequence; continue }
-      const slot: LayoutSlot = { layout, composited, mirror_subscription_id: this.subscription, region_id: id, document_id: packet.document_id, sequence: packet.sequence, size: composited ?? layout, device_scale_factor: packet.device_scale_factor,
-        // Decided when the surface opens (the kernel retires a lease when the region's compositing changes): a
-        // composited region is a patch at its on-screen box, sized to it.
-        open: signal => {
-          const patch = compositedSize(element, layout, this.context.owner)
-          slot.size = patch ?? layout
-          return openMirror2RegionSurface(element, slot.size, this.context.owner, (doc, canvas) => this.context.bind(doc, canvas, id), signal, !!patch)
-        },
-      }
-      this.slots.set(id, slot)
+      if (mayAffectStyle || !this.slots.has(id)) this.compositedDirty.add(id)
+      // Defer synchronous compositedSize() layout reads for off-screen and scroll-suspended
+      // regions until they become visible and active in publish().
+      const active = this.visible.has(id) && !this.scrollSuspended.has(id)
+      this.syncSlot(id, element, layout, meta, active && this.compositedDirty.has(id))
     }
     this.canvasLayoutDirty = false
     this.publish()
@@ -222,7 +240,15 @@ export class Mirror2RegionSlots {
         if (node) hidden.push(node)
         continue
       }
-      visibleSlots.push(slot)
+      let current = slot
+      if (this.compositedDirty.has(id) && this.lastPacketMeta) {
+        const record = this.context.record(id)
+        if (record?.size) {
+          this.syncSlot(id, node as HTMLElement, [...record.size] as [number, number], this.lastPacketMeta, true)
+          current = this.slots.get(id) ?? slot
+        }
+      }
+      visibleSlots.push(current)
     }
     if (visibleSlots.length > 1) {
       visibleSlots.sort((a, b) => (this.visible.get(b.region_id) ?? 0) - (this.visible.get(a.region_id) ?? 0))
