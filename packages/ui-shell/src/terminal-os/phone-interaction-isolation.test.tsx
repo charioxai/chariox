@@ -7740,3 +7740,245 @@ test("1394 Wave 81: AssistantsWindow, NewRoom, PromptBar, AgentPane, and RoomWin
   })
   assert.ok(newRoomCommits > beforeTargetLaunchOnly, "NewRoom must commit when target k1 launch state updates")
 })
+
+test("1394 Wave 82: PromptFailures, SettingRefusal, ProjectWindow, ResponsibleSection, and NodeSettings ignore unrelated store churn via React.Profiler", async t => {
+  const { Profiler } = await import("react")
+  const lazyMod = await import("./lazy-surfaces.js")
+  const settingsMod = await import("./agent-settings.js")
+  const projectMod = await import("./project-window.js")
+  const responsibleMod = await import("./workflows/responsible-section.js")
+  const nodeSettingsMod = await import("./workflows/node-settings.js")
+  const { readFileSync } = await import("node:fs")
+
+  assert.equal((lazyMod.PromptFailures as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PromptFailures must be memoized")
+  assert.equal((settingsMod.SettingRefusal as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "SettingRefusal must be memoized")
+  assert.equal((projectMod.ProjectWindow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "ProjectWindow must be memoized")
+  assert.equal((responsibleMod.ResponsibleSection as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "ResponsibleSection must be memoized")
+  assert.equal((nodeSettingsMod.NodeSettings as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "NodeSettings must be memoized")
+
+  // Verify useAgentSettings subscribes selectively to configurationChanges rather than via useStore.
+  const agentSettingsSrc = readFileSync(new URL("../../src/terminal-os/agent-settings.tsx", import.meta.url), "utf8")
+  assert.doesNotMatch(agentSettingsSrc, /useStore\(navigator\.prompts\.configurationChanges\)/)
+  assert.match(agentSettingsSrc, /navigator\.prompts\.configurationChanges\.subscribe/)
+
+  const kernelListeners = new Set<() => void>()
+  const roomListeners = new Set<() => void>()
+  const agentListeners = new Set<() => void>()
+  const failureListeners = new Set<() => void>()
+  const refusalListeners = new Set<() => void>()
+
+  const k1Entry = { id: "k1", name: "Phone", link: { state: "ready", protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" } }
+  let kState = {
+    byId: {
+      k1: k1Entry,
+      k2: { id: "k2", name: "Cloud", link: { state: "ready", protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" } },
+    } as Record<string, typeof k1Entry>,
+    order: ["k1", "k2"] as readonly string[],
+  }
+  const k1RoomsInit = {
+    state: "ready" as const,
+    projects: [{ id: "p1", name: "Proj 1" }],
+    rooms: [{ id: "r1", title: "Room 1", projectId: "p1", unreadAgentCount: 0, workflows: [], createdAtMs: 1 }],
+  }
+  let roomsState: Record<string, typeof k1RoomsInit> = {
+    k1: k1RoomsInit,
+    k2: { state: "ready" as const, projects: [{ id: "p2", name: "Proj 2" }], rooms: [{ id: "r2", title: "Room 2", projectId: "p2", unreadAgentCount: 0, workflows: [], createdAtMs: 1 }] },
+  }
+  const k1AgentsInit: Record<string, { state: "ready"; agents: readonly unknown[] }> = { r1: { state: "ready", agents: [] } }
+  let agentsState: Record<string, typeof k1AgentsInit> = {
+    k1: k1AgentsInit,
+    k2: { r2: { state: "ready", agents: [] } },
+  }
+  let failures: readonly { readonly id: string; readonly agent: { readonly kernelId: string; readonly sessionId: string; readonly agentId: string }; readonly action: string; readonly kernelName: string; readonly cause: { readonly kind: "offline" } }[] = []
+  let refusals: readonly { readonly id: string; readonly agent: { readonly kernelId: string; readonly sessionId: string; readonly agentId: string }; readonly field: string; readonly stays: string }[] = []
+
+  const emptyArr: readonly unknown[] = []
+  const emptySubArr = { get: () => emptyArr, subscribe: () => () => {} }
+  const emptyLaunch = { byKernel: {} }
+  const fakeNav = {
+    kernels: {
+      get: () => kState,
+      subscribe: (fn: () => void) => { kernelListeners.add(fn); return () => { kernelListeners.delete(fn) } },
+    },
+    launch: {
+      get: () => emptyLaunch,
+      subscribe: () => () => {},
+    },
+    rooms: {
+      get: () => roomsState,
+      subscribe: (fn: () => void) => { roomListeners.add(fn); return () => { roomListeners.delete(fn) } },
+    },
+    agents: {
+      get: () => agentsState,
+      subscribe: (fn: () => void) => { agentListeners.add(fn); return () => { agentListeners.delete(fn) } },
+    },
+    stops: { turns: emptySubArr, ends: emptySubArr, stop: async () => {} },
+    prompts: {
+      failures: {
+        get: () => failures,
+        subscribe: (fn: () => void) => { failureListeners.add(fn); return () => { failureListeners.delete(fn) } },
+      },
+      settingRefusals: {
+        get: () => refusals,
+        subscribe: (fn: () => void) => { refusalListeners.add(fn); return () => { refusalListeners.delete(fn) } },
+      },
+      configuration: async () => null,
+    },
+    workflows: { setResponsible: async () => {} },
+  } as unknown as Parameters<typeof projectMod.ProjectWindow>[0]["navigator"]
+
+  const wfStateVal = { providerRuns: new Map() }
+  const fakeController = {
+    state: { get: () => wfStateVal, subscribe: () => () => {} },
+    refresh: async () => {},
+    design: async () => {},
+  } as unknown as Parameters<typeof responsibleMod.ResponsibleSection>[0]["controller"]
+  const roomStateVal = { agents: [], transcripts: {} }
+  const fakeRoom = {
+    state: { get: () => roomStateVal, subscribe: () => () => {} },
+  } as unknown as Parameters<typeof nodeSettingsMod.NodeSettings>[0]["room"]
+
+  const targetAgent = { kernelId: "k1" as never, sessionId: "r1", agentId: "a1" }
+  const workflowPerson = { id: "wf-1", alias: "Flow", responsible: { kind: "person" }, endpoints: [] } as unknown as Parameters<typeof responsibleMod.ResponsibleSection>[0]["workflow"]
+  const workflowNode = { id: "n1", agent_id: "a1", public_label: "Worker", instructions: "", max_turns: null } as unknown as Parameters<typeof nodeSettingsMod.NodeSettings>[0]["node"]
+
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+  })
+
+  let failureCommits = 0
+  let refusalCommits = 0
+  let projectCommits = 0
+  let responsibleCommits = 0
+  let nodeSettingsCommits = 0
+  const noop = () => {}
+
+  await act(async () => root.render(
+    <>
+      <Profiler id="prompt-failures" onRender={() => { failureCommits += 1 }}>
+        <lazyMod.PromptFailures prompts={fakeNav.prompts} agent={targetAgent} />
+      </Profiler>
+      <Profiler id="setting-refusal" onRender={() => { refusalCommits += 1 }}>
+        <settingsMod.SettingRefusal navigator={fakeNav} agent={targetAgent} />
+      </Profiler>
+      <Profiler id="project-window" onRender={() => { projectCommits += 1 }}>
+        <projectMod.ProjectWindow
+          navigator={fakeNav}
+          kernel={"k1" as never}
+          projectId="p1"
+          deskActive={true}
+          openRoom={noop}
+          openWorkflow={noop}
+          openEnvironment={noop}
+        />
+      </Profiler>
+      <Profiler id="responsible-section" onRender={() => { responsibleCommits += 1 }}>
+        <responsibleMod.ResponsibleSection
+          navigator={fakeNav}
+          controller={fakeController}
+          workflow={workflowPerson}
+          kernelId={"k1" as never}
+          roomId="r1"
+        />
+      </Profiler>
+      <Profiler id="node-settings" onRender={() => { nodeSettingsCommits += 1 }}>
+        <nodeSettingsMod.NodeSettings
+          node={workflowNode}
+          workflow={workflowPerson}
+          agent={undefined}
+          controller={fakeController}
+          room={fakeRoom}
+          navigator={fakeNav}
+          kernelId={"k1" as never}
+          roomId="r1"
+        />
+      </Profiler>
+    </>,
+  ))
+
+  const baseFailure = failureCommits
+  const baseRefusal = refusalCommits
+  const baseProject = projectCommits
+  const baseResponsible = responsibleCommits
+  const baseNodeSettings = nodeSettingsCommits
+
+  // 1) Unrelated k2 heartbeats, rooms, agents, prompt failures, and setting refusals must produce ZERO commits across all 5 components.
+  await act(async () => {
+    kState = {
+      byId: {
+        k1: k1Entry,
+        k2: { ...kState.byId.k2!, name: "Cloud-Updated", connectivity: { state: "offline" } },
+      },
+      order: ["k1", "k2"],
+    }
+    for (const fn of kernelListeners) fn()
+
+    roomsState = {
+      k1: k1RoomsInit,
+      k2: { state: "ready", projects: [{ id: "p2", name: "Proj 2" }], rooms: [{ id: "r2", title: "Room 2 Renamed", projectId: "p2", unreadAgentCount: 0, workflows: [], createdAtMs: 2 }] },
+    }
+    for (const fn of roomListeners) fn()
+
+    agentsState = {
+      k1: k1AgentsInit,
+      k2: { r2: { state: "ready", agents: [{ id: "a2" }] } },
+    }
+    for (const fn of agentListeners) fn()
+
+    failures = [{ id: "f-other", agent: { kernelId: "k2", sessionId: "r2", agentId: "a2" }, action: "stop", kernelName: "Cloud", cause: { kind: "offline" } }]
+    for (const fn of failureListeners) fn()
+
+    refusals = [{ id: "ref-other", agent: { kernelId: "k2", sessionId: "r2", agentId: "a2" }, field: "model", stays: "gpt-5" }]
+    for (const fn of refusalListeners) fn()
+  })
+
+  assert.equal(failureCommits, baseFailure, "PromptFailures must not commit on unrelated agent failure")
+  assert.equal(refusalCommits, baseRefusal, "SettingRefusal must not commit on unrelated agent refusal")
+  assert.equal(projectCommits, baseProject, "ProjectWindow must not commit on unrelated k2 kernel/room/agent churn")
+  assert.equal(responsibleCommits, baseResponsible, "ResponsibleSection must not commit on unrelated k2/room churn when responsible is person")
+  assert.equal(nodeSettingsCommits, baseNodeSettings, "NodeSettings must not commit on unrelated agent stop failure")
+
+  // 2) Target updates commit each respective component.
+  await act(async () => {
+    failures = [...failures, { id: "f-target", agent: { kernelId: "k1", sessionId: "r1", agentId: "a1" }, action: "send", kernelName: "Phone", cause: { kind: "offline" } }]
+    for (const fn of failureListeners) fn()
+  })
+  assert.ok(failureCommits > baseFailure, "PromptFailures must commit when target agent failure arrives")
+  assert.equal(nodeSettingsCommits, baseNodeSettings, "NodeSettings must ignore non-stop failures even for target agent")
+
+  await act(async () => {
+    refusals = [...refusals, { id: "ref-target", agent: { kernelId: "k1", sessionId: "r1", agentId: "a1" }, field: "model", stays: "gpt-5" }]
+    for (const fn of refusalListeners) fn()
+  })
+  assert.ok(refusalCommits > baseRefusal, "SettingRefusal must commit when target agent refusal arrives")
+
+  await act(async () => {
+    roomsState = {
+      ...roomsState,
+      k1: { state: "ready", projects: k1RoomsInit.projects, rooms: [...k1RoomsInit.rooms, { id: "r1b", title: "Room 1B", projectId: "p1", unreadAgentCount: 0, workflows: [], createdAtMs: 3 }] },
+    }
+    for (const fn of roomListeners) fn()
+  })
+  assert.ok(projectCommits > baseProject, "ProjectWindow must commit when target k1 rooms change")
+  assert.match(mountNode.textContent ?? "", /Room 1B/)
+  assert.equal(responsibleCommits, baseResponsible, "ResponsibleSection with responsible=person must still ignore k1 room churn")
+
+  await act(async () => {
+    kState = {
+      ...kState,
+      byId: { ...kState.byId, k1: { ...k1Entry, name: "Phone-Renamed" } },
+    }
+    for (const fn of kernelListeners) fn()
+  })
+  assert.ok(responsibleCommits > baseResponsible, "ResponsibleSection must commit when home kernel name changes")
+
+  await act(async () => {
+    failures = [...failures, { id: "f-stop", agent: { kernelId: "k1", sessionId: "r1", agentId: "a1" }, action: "stop", kernelName: "Phone", cause: { kind: "offline" } }]
+    for (const fn of failureListeners) fn()
+  })
+  assert.ok(nodeSettingsCommits > baseNodeSettings, "NodeSettings must commit when target agent stop failure arrives")
+})

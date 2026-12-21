@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's Node inspector. Drafts stay local; Save sends an acknowledged kernel design op.
-import { useEffect, useRef, useState, type CSSProperties } from "react"
+import { memo, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from "react"
 import { reportUiError } from "../ui-error.js"
 import type {
   KernelId,
@@ -23,7 +23,7 @@ import { terminalContextMeterState } from "../../terminal-context-usage.js"
 import { readPromptFiles } from "../prompt-attachments.js"
 import { SchemaControl } from "./schema-control.js"
 
-export function NodeSettings({ node, workflow, agent, controller, room, navigator, kernelId, roomId }: {
+export const NodeSettings = memo(function NodeSettings({ node, workflow, agent, controller, room, navigator, kernelId, roomId }: {
   readonly node: RuntimeWorkflowNodeSummary; readonly workflow: RuntimeWorkflowSummary; readonly agent: RuntimeAgentSummary | undefined
   readonly controller: WorkflowSession; readonly room: RoomSession; readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string
 }) {
@@ -64,8 +64,12 @@ export function NodeSettings({ node, workflow, agent, controller, room, navigato
   const working = roomAgent?.status === "working"
   const nodeAgent = node.agent_id ? { kernelId, sessionId: roomId, agentId: node.agent_id } : null
   const stopTurn = useStopTurn(navigator, nodeAgent)
-  const failures = useStore(navigator.prompts.failures)
-  const stopFailure = failures.find(failure => failure.action === "stop" && failure.agent.kernelId === kernelId && failure.agent.sessionId === roomId && failure.agent.agentId === node.agent_id)
+  const stopFailure = useSyncExternalStore(
+    navigator.prompts.failures.subscribe,
+    () => (node.agent_id
+      ? navigator.prompts.failures.get().find(failure => failure.action === "stop" && failure.agent.kernelId === kernelId && failure.agent.sessionId === roomId && failure.agent.agentId === node.agent_id)
+      : undefined),
+  )
   // The Stop belongs to the Navigator, so its progress and refusal show here whichever pane is visible. It is a line of
   // its own: the inspector's notice and the Stop's outcome each last until their own next event, so neither hides the other.
   const stopOutcome = stopTurn.stopping ? "Stopping…" : null
@@ -107,7 +111,7 @@ export function NodeSettings({ node, workflow, agent, controller, room, navigato
     <NoticeLine line={notice} />
     <NoticeLine line={stopOutcome} stop />
   </div>
-}
+})
 
 function NoticeLine({ line, stop }: { readonly line: string | null; readonly stop?: boolean }) {
   return <p className="workflow-settings-notice" role="status" hidden={!line} data-stop-outcome={stop || undefined}>{line}</p>

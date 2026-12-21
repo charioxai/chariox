@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's agent settings and their choosers, shared by the pane and Prompt bar; their menu rows load with the menus (agent-setting-rows.tsx).
-import { useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, AgentLeftRoom, createWorktreeValue, formatBackendProviderLabel, formatServiceTierLabel, isKernelAwayMessage, kernelEntrySupportsServiceTier, launchCatalogScopeKey, launchOf, modelDisplayName, normalizeBackendProviderId, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration } from "@chariox/terminal-domain"
 import { ModelChooser, OptionChooser, SettingRefusalNotice, VariantChooser } from "./lazy-surfaces.js"
 import type { SettingRefusalEntry } from "./setting-refusal.js"
@@ -70,9 +70,14 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
   useStore(navigator.prompts.pendingSettings)
   useStore(navigator.prompts.afterTurn)
   const config = reported && !given ? navigator.prompts.withPendingSettings(agent, reported) : reported
-  const changed = useStore(navigator.prompts.configurationChanges)
+  const revision = useSyncExternalStore(
+    navigator.prompts.configurationChanges.subscribe,
+    () => {
+      const current = navigator.prompts.configurationChanges.get()
+      return current?.kernelId === agent.kernelId && current.sessionId === agent.sessionId && (!current.agentId || current.agentId === agent.agentId) ? current : null
+    },
+  )
   useEffect(() => { if (enabled) navigator.warmLaunch(agent.kernelId) }, [navigator, agent.kernelId, enabled])
-  const revision = changed?.kernelId === agent.kernelId && changed.sessionId === agent.sessionId && (!changed.agentId || changed.agentId === agent.agentId) ? changed : null
   const [open, setOpen] = useState<{ readonly field: AgentMenuField; readonly anchor: HTMLElement; readonly focus: boolean; readonly unifiedModel?: boolean } | null>(null)
   const reads = useRef(0)
   const leaving = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -225,16 +230,18 @@ export function AgentChoices({ settings, hover = false }: { readonly settings: A
 
 /** A setting the kernel did not take, said in the agent's pane in product words: the field is back on what the agent has. The kernel's sentence is in the log.
  * The words' code loads with the agent's first refusal. */
-export function SettingRefusal({ navigator, agent }: { readonly navigator: Navigator; readonly agent: AgentRef }) {
-  const refusals = useStore(navigator.prompts.settingRefusals)
-  let refusal: SettingRefusalEntry | undefined
-  for (let i = 0; i < refusals.length; i++) {
-    const row = refusals[i]!
-    if (row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId) {
-      refusal = row
-      break
-    }
-  }
+export const SettingRefusal = memo(function SettingRefusal({ navigator, agent }: { readonly navigator: Navigator; readonly agent: AgentRef }) {
+  const refusal = useSyncExternalStore(
+    navigator.prompts.settingRefusals.subscribe,
+    () => {
+      const refusals = navigator.prompts.settingRefusals.get()
+      for (let i = 0; i < refusals.length; i++) {
+        const row = refusals[i]!
+        if (row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId) return row
+      }
+      return undefined
+    },
+  )
   if (!refusal) return null
   return <SettingRefusalNotice navigator={navigator} agent={agent} refusal={refusal} />
-}
+})

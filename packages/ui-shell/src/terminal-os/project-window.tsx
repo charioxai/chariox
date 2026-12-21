@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useEffect, useRef, useState } from "react"
-import { navigatorOutline, type AgentSummary, type KernelId, type Navigator, type OutlineRoom } from "@chariox/terminal-domain"
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { navigatorOutline, roomsOf, type AgentSummary, type AgentsState, type KernelId, type Navigator, type OutlineRoom } from "@chariox/terminal-domain"
 import { ConfirmAgentSummaryDelete } from "./delete-agent-confirm.js"
 import { RoomContentsFlyout } from "./lazy-surfaces.js"
 import { Icon } from "./icon.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
-import { useStore } from "./use-store.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
+
+const emptyKernelAgents: AgentsState[KernelId] = {}
 
 /** Project content follows the prototype's Room tiles; the kernel owns membership. */
 export const ProjectWindow = memo(function ProjectWindow({ navigator, kernel, projectId, deskActive, openRoom, warmRoom, openWorkflow, openEnvironment }: {
@@ -20,8 +21,19 @@ export const ProjectWindow = memo(function ProjectWindow({ navigator, kernel, pr
   readonly openWorkflow: (room: OutlineRoom, id: string, title: string) => void
   readonly openEnvironment: (project: { readonly id: string; readonly name: string }) => void
 }) {
-  const kernels = useStore(navigator.kernels), rooms = useStore(navigator.rooms), agents = useStore(navigator.agents)
-  const outline = navigatorOutline(kernels, rooms, agents).find(entry => entry.id === kernel)
+  const kernelItem = useSyncExternalStore(navigator.kernels.subscribe, () => navigator.kernels.get().byId[kernel])
+  const kernelRooms = useSyncExternalStore(navigator.rooms.subscribe, () => roomsOf(navigator.rooms.get(), kernel))
+  const kernelAgents = useSyncExternalStore(navigator.agents.subscribe, () => navigator.agents.get()[kernel] ?? emptyKernelAgents)
+  const outline = useMemo(
+    () => (kernelItem
+      ? navigatorOutline(
+          { byId: { [kernel]: kernelItem }, order: [kernel] },
+          { [kernel]: kernelRooms },
+          { [kernel]: kernelAgents },
+        )[0]
+      : undefined),
+    [kernel, kernelItem, kernelRooms, kernelAgents],
+  )
   const project = outline?.projects.find(entry => entry.id === projectId)
   const [flyout, setFlyout] = useState<{ readonly roomId: string; readonly anchor: HTMLElement; readonly keyboard?: boolean } | null>(null)
   const [deletingAgent, setDeletingAgent] = useState<{ readonly agent: AgentSummary; readonly host: HTMLElement } | null>(null)

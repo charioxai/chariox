@@ -3,7 +3,7 @@
 // window's tab arrangement, the Rooms overview, the shortcut help, the carried agent's pane, the `$` skill list, the Prompt bar's collapsed
 // configuration menu, an agent's refused-setting and failed-request notices load on demand, so their code is not in the initial bundle.
 import type { AgentRef, PromptService } from "@chariox/terminal-domain"
-import { memo, useEffect, type ComponentProps, type ReactNode } from "react"
+import { memo, useEffect, useSyncExternalStore, type ComponentProps, type ReactNode } from "react"
 import { loadCarriedPane } from "./carry-layer.js"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
@@ -14,7 +14,6 @@ import { loadFilesBrowser } from "./programs/files/files-browser-view.js"
 import { loadNewRoomDialog } from "./new-room-dialog.js"
 import { Overlay } from "./overlay.js"
 import { loadPhoneModelSheet } from "./phone-model-sheet-lazy.js"
-import { useStore } from "./use-store.js"
 
 /**
  * A surface the person opens (an overview, a popover) whose code loads on its first open: nothing while it loads; when the download
@@ -189,10 +188,23 @@ type PromptFailuresProps = { readonly prompts: PromptService; readonly agent: Ag
 const sameAgent = (a: AgentRef, b: AgentRef) => a.kernelId === b.kernelId && a.sessionId === b.sessionId && a.agentId === b.agentId
 
 /** An agent's failed requests, said in its pane and logged: their code loads with this agent's first failure, and nothing is drawn until it is in. */
-export function PromptFailures(props: PromptFailuresProps) {
-  const failures = useStore(props.prompts.failures).filter(failure => sameAgent(failure.agent, props.agent))
-  return failures.length ? <LoadedPromptFailures {...props} sending={failures.some(failure => failure.action === "send")} /> : null
-}
+export const PromptFailures = memo(function PromptFailures(props: PromptFailuresProps) {
+  const mode = useSyncExternalStore(
+    props.prompts.failures.subscribe,
+    () => {
+      const failures = props.prompts.failures.get()
+      let found: "none" | "other" | "send" = "none"
+      for (let i = 0; i < failures.length; i++) {
+        const failure = failures[i]!
+        if (!sameAgent(failure.agent, props.agent)) continue
+        if (failure.action === "send") return "send"
+        found = "other"
+      }
+      return found
+    },
+  )
+  return mode === "none" ? null : <LoadedPromptFailures {...props} sending={mode === "send"} />
+})
 
 function LoadedPromptFailures({ sending, ...props }: PromptFailuresProps & { readonly sending: boolean }) {
   const state = useDeferredChunk(promptFailures)
