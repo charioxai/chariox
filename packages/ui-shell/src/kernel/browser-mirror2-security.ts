@@ -30,14 +30,63 @@ function finite(values: readonly unknown[]): boolean {
 }
 
 const layoutSize = (value: unknown, min: number, max: number): boolean => Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= max
+const CSS_URL_ALL = /url\s*\(/gi
+const CSS_URL_ALLOWED = /url\("(?:mr:r[0-9]{1,9}|#[\w-]*)"\)/g
+const CSS_FORBIDDEN = /@import|expression\s*\(|javascript:|-moz-binding|(?:^|[;{\s])behavior\s*:/i
+// A CSS-escaped function name (`u\72l(`) would still fetch: none may remain.
+// Scan linearly from each backslash instead of using a backtracking regex so large stylesheets
+// with Tailwind escapes or long identifier runs stay O(N).
+function hasCssEscapedCall(css: string): boolean {
+  let i = css.indexOf('\\')
+  let seen: Set<number> | null = null
+  while (i !== -1) {
+    let j = i, retry = -1
+    while (j < css.length) {
+      if (seen?.has(j)) break
+      const code = css.charCodeAt(j)
+      if (code === 92 /* \ */) {
+        if (j + 1 >= css.length) { j++; break }
+        const next = css.charCodeAt(j + 1)
+        if (next === 10 /* \n */) break
+        if (seen) seen.add(j)
+        if ((next >= 48 && next <= 57) || (next >= 65 && next <= 70) || (next >= 97 && next <= 102)) {
+          j += 2
+          let hex = 1
+          while (hex < 6 && j < css.length) {
+            const h = css.charCodeAt(j)
+            if ((h >= 48 && h <= 57) || (h >= 65 && h <= 70) || (h >= 97 && h <= 102)) { j++; hex++ }
+            else break
+          }
+          if (j < css.length && /\s/.test(css[j]!)) j++
+        } else {
+          if (next === 92 && retry === -1) {
+            seen ??= new Set()
+            seen.add(j)
+            if (!seen.has(j + 1)) retry = j + 1
+          }
+          j += 2
+        }
+        continue
+      }
+      if ((code >= 97 && code <= 122) || (code >= 65 && code <= 90) || code === 95 || code === 45) { j++; continue }
+      break
+    }
+    if (j > i && j < css.length && css.charCodeAt(j) === 40 /* ( */) return true
+    i = retry !== -1 ? retry : css.indexOf('\\', Math.max(j, i + 1))
+  }
+  return false
+}
 // Every url() must be a kernel resource key or a same-document fragment.
 export function validateMirror2Css(text: unknown): void {
   if (typeof text !== 'string' || text.length > 16 * 1024 * 1024) fail('CSS')
   const css = text as string
-  const all = css.match(/url\s*\(/gi)?.length ?? 0, allowed = css.match(/url\("(?:mr:r[0-9]{1,9}|#[\w-]*)"\)/g)?.length ?? 0
-  if (all !== allowed || /@import|expression\s*\(|javascript:|-moz-binding|(?:^|[;{\s])behavior\s*:/i.test(css)) fail('CSS')
-  // A CSS-escaped function name (`u\\72l(`) would still fetch: none may remain.
-  if (/(?:[a-zA-Z_-]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n0-9a-fA-F])*\\(?:[0-9a-fA-F]{1,6}\s?|[^\n0-9a-fA-F])(?:[a-zA-Z_-]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n0-9a-fA-F])*\(/.test(css)) fail('CSS')
+  const hasParen = css.indexOf('(') !== -1
+  if (hasParen) {
+    const all = css.match(CSS_URL_ALL)?.length ?? 0
+    if (all !== 0 && all !== (css.match(CSS_URL_ALLOWED)?.length ?? 0)) fail('CSS')
+  }
+  if (CSS_FORBIDDEN.test(css)) fail('CSS')
+  if (hasParen && css.indexOf('\\') !== -1 && hasCssEscapedCall(css)) fail('CSS')
 }
 // `visited`: protocol 629 subscriptions that negotiated `visited_links` also accept an empty link href (drawn :visited).
 function validateAttrs(record: Mirror2Record, visited = false): void {
