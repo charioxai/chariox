@@ -546,7 +546,7 @@ export async function getAppViewOperation(
 
 /** `admit` may refuse the kernel's tier before any App byte is read (an untrusted App outside Chariox Desktop). */
 export async function openNativeAppView(
-  link: Pick<KernelLink, "send"> & Partial<Pick<KernelLink, "status" | "onStatus">>,
+  link: Pick<KernelLink, "send"> & Partial<Pick<KernelLink, "status" | "onStatus" | "onEvent">>,
   kernelId: KernelId,
   installationId: string,
   admit: (tier: AppViewTier) => void = () => {},
@@ -594,7 +594,7 @@ export async function openNativeAppView(
     }
     const leaseMs = grantedLeaseMs(await renew())
     if (leaseMs === null) throw new Error("The machine did not grant the view a lease")
-    let lastRenewedAt = Date.now(), renewInFlight = false
+    let lastRenewedAt = Date.now(), renewInFlight = false, beatAgain = false
     let markEnded = () => {}
     const endedSignal = new Promise<void>(resolve => { markEnded = resolve })
     // A closed or crashed tab never closes its view; the kernel ends it once nothing renews it, so renew well inside the lease.
@@ -603,15 +603,18 @@ export async function openNativeAppView(
       stopRenewing()
       markEnded()
     }
+    const stale = () => Date.now() - lastRenewedAt >= leaseMs / 4
     const beat = async () => {
-      if (ended || renewInFlight) return
-      const status = link.status?.()
-      if (status && status.state !== "ready") return
+      if (ended) return
+      // A wake while a beat is in flight (say a lease the reconnect drops unanswered) runs once more when it settles.
+      if (renewInFlight) { beatAgain = true; return }
       renewInFlight = true
       try {
-        // After a phone sleep, background throttle, or network outage >= leaseMs, check
-        // ListUserAppViews (which never refuses) before sending a doomed chariox.lease call.
-        if (Date.now() - lastRenewedAt >= leaseMs) {
+        // The transport carries requests again before the link's own reconnect backoff reports "ready", so a link that is
+        // not ready still beats. After a missed beat (phone sleep, background throttle, an outage) or while the link is not
+        // ready, the kernel may have reaped the view: ask ListUserAppViews (which never refuses) before a lease it would refuse.
+        const status = link.status?.()
+        if ((status && status.state !== "ready") || Date.now() - lastRenewedAt >= leaseMs / 2) {
           let stillHeld: boolean
           try { stillHeld = await held() } catch (error) {
             if (refusedByKernel(error)) end()
@@ -629,24 +632,27 @@ export async function openNativeAppView(
         if (refusedByKernel(error)) end()
       } finally {
         renewInFlight = false
+        if (beatAgain) {
+          beatAgain = false
+          if (!ended && stale()) void beat()
+        }
       }
     }
     const timer = setInterval(() => { void beat() }, leaseMs / 4)
+    // Coming back (the tab shown again, the link ready, the transport resumed) checks the view at once, not at the next beat.
+    const wake = () => { if (!ended && stale()) void beat() }
     const doc = typeof document !== "undefined" ? document : undefined
-    const onVisibilityChange = () => {
-      if (!ended && doc && !doc.hidden && Date.now() - lastRenewedAt >= leaseMs / 4) {
-        void beat()
-      }
-    }
-    const stopStatus = link.onStatus?.(status => {
-      if (!ended && status.state === "ready" && Date.now() - lastRenewedAt >= leaseMs / 4) {
-        void beat()
-      }
+    const onVisibilityChange = () => { if (doc && !doc.hidden) wake() }
+    const stopStatus = link.onStatus?.(status => { if (status.state === "ready") wake() }) ?? (() => {})
+    const stopEvents = link.onEvent?.(record => {
+      const event = (record as { readonly event?: unknown }).event
+      if (event === "transport_resumed" || event === "transport_reconnect_completed") wake()
     }) ?? (() => {})
     doc?.addEventListener?.("visibilitychange", onVisibilityChange)
     stopRenewing = () => {
       clearInterval(timer)
       stopStatus()
+      stopEvents()
       doc?.removeEventListener?.("visibilitychange", onVisibilityChange)
     }
     return {

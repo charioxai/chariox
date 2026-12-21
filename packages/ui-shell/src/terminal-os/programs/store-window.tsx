@@ -16,23 +16,21 @@ const RING_RADIUS = 13
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
 const INDETERMINATE_OFFSET = RING_CIRCUMFERENCE * 0.72
 
+/**
+ * The install ring in place of Get/Install: always indeterminate (spinning) while the kernel works. The kernel's Store
+ * install contract reports a lifecycle phase but no measured progress, so the ring shows no fraction or percentage; the
+ * phase wording is its accessible label.
+ */
 function StoreInstallRing({ busy }: { readonly busy: StoreInstallTracker }) {
-  const determinate = busy.progress !== null
-  const clamped = determinate ? Math.max(0, Math.min(1, busy.progress!)) : null
-  const dashOffset = clamped !== null ? RING_CIRCUMFERENCE * (1 - clamped) : INDETERMINATE_OFFSET
   return (
     <span
       className="store-install-progress"
       role="progressbar"
       aria-label={busy.label}
-      aria-valuemin={0}
-      aria-valuemax={100}
-      {...(clamped !== null ? { "aria-valuenow": Math.round(clamped * 100) } : {})}
-      data-store-install-progress={determinate ? "determinate" : "indeterminate"}
-      data-store-progress-value={clamped !== null ? clamped.toFixed(3) : undefined}
+      data-store-install-progress="indeterminate"
       onClick={event => event.stopPropagation()}
     >
-      <svg className="store-progress-ring" viewBox="0 0 36 36" aria-hidden="true" data-indeterminate={determinate ? undefined : "true"}>
+      <svg className="store-progress-ring" viewBox="0 0 36 36" aria-hidden="true" data-indeterminate="true">
         <circle className="store-progress-track" cx="18" cy="18" r={RING_RADIUS} />
         <circle
           className="store-progress-fill"
@@ -40,7 +38,7 @@ function StoreInstallRing({ busy }: { readonly busy: StoreInstallTracker }) {
           cy="18"
           r={RING_RADIUS}
           strokeDasharray={RING_CIRCUMFERENCE}
-          strokeDashoffset={dashOffset}
+          strokeDashoffset={INDETERMINATE_OFFSET}
         />
       </svg>
     </span>
