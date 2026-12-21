@@ -45,6 +45,14 @@ impl Pack {
     }
 }
 
+/// One step of an async test, bounded: a hang fails the test and names the step.
+async fn step<T>(name: &str, work: impl std::future::Future<Output = T>) -> T {
+    eprintln!("device_interface test step: {name}");
+    tokio::time::timeout(Duration::from_secs(30), work)
+        .await
+        .unwrap_or_else(|_| panic!("step `{name}` did not finish within 30 s"))
+}
+
 fn write(dir: &std::path::Path, name: &str, body: &str) {
     std::fs::write(dir.join(name), body).expect("write manifest");
 }
@@ -211,7 +219,7 @@ fn a_missing_pack_is_unreachable_and_an_unserved_method_is_unsupported() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn telephony_over_the_socket_places_answers_and_ends_calls() {
     let pack = Pack::all();
     let backend = SocketModemBackend::new(pack.client(Service::Telephony));
@@ -257,7 +265,7 @@ fn telephony_events_reach_the_kernel() {
     assert_eq!(event, wire::services::telephony::EVENT_CALLS);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_service_on_a_pack_answers_bridges_and_hangs_up() {
     let pack = Pack::all();
     let dir = tempfile::tempdir().unwrap();
@@ -274,10 +282,12 @@ async fn a_call_service_on_a_pack_answers_bridges_and_hangs_up() {
         })
         .unwrap();
     let incoming = pack.fake().ring_in("+14155550101");
-    let outcome = service
-        .handle_incoming_call("0", &incoming, 10 * 60)
-        .await
-        .unwrap();
+    let outcome = step(
+        "handle the incoming call",
+        service.handle_incoming_call("0", &incoming, 10 * 60),
+    )
+    .await
+    .unwrap();
     let IncomingCallOutcome::Answered { call, bridge } = outcome else {
         panic!("expected an answered call, got {outcome:?}");
     };
@@ -287,8 +297,12 @@ async fn a_call_service_on_a_pack_answers_bridges_and_hangs_up() {
         bridge.call_audio_mode,
         crate::calls::CallAudioModeState::Call
     );
-    service.send_dtmf("0", &incoming, "5").await.unwrap();
-    service.hangup_call("0", &incoming).await.unwrap();
+    step("keypad tones", service.send_dtmf("0", &incoming, "5"))
+        .await
+        .unwrap();
+    step("hang up", service.hangup_call("0", &incoming))
+        .await
+        .unwrap();
     let state = pack.fake().state();
     assert!(state.calls.is_empty());
     assert_eq!(
@@ -337,7 +351,7 @@ fn call_audio_over_the_socket_routes_hands_over_and_plays_feedback() {
     assert_eq!(state.feedback[0].event, "phone-incoming-call");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sms_over_the_socket_sends_lists_deletes_and_delivers_new_texts() {
     let pack = Pack::all();
     let backend = crate::messages::sms_backend::sms_backend_for(&pack.registry());

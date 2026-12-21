@@ -592,6 +592,7 @@ fn flash_on_fires_the_torch_during_the_capture_and_puts_it_out_after() {
             Some(tools),
             Duration::from_secs(10),
         )
+        .with_quirks(reference_pack_quirks())
         .with_flash_leds(vec![led.clone()]);
 
         let cameras = backend.discover_cameras().unwrap();
@@ -663,6 +664,7 @@ fn discovery_keeps_the_last_camera_list_and_never_reads_libcamera_sensors_as_raw
             Some(bin.clone().into_os_string()),
             Duration::from_secs(10),
         )
+        .with_quirks(reference_pack_quirks())
         .with_flash_leds(Vec::new())
     };
     let busy = |result: Result<Vec<crate::local::CameraDevice>, DaemonError>| match result {
@@ -795,6 +797,7 @@ fn the_camera_list_is_read_once_and_reused_for_every_viewfinder_picture() {
         Some(bin.into_os_string()),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new());
 
     for _ in 0..5 {
@@ -849,6 +852,7 @@ fn with_libcamerasrc_installed_the_capture_runs_libcamera_in_its_own_process() {
             Some(tools),
             Duration::from_secs(10),
         )
+        .with_quirks(reference_pack_quirks())
         .with_flash_leds(Vec::new());
         let camera = backend
             .discover_cameras()
@@ -943,6 +947,7 @@ fn only_a_plain_libcamera_name_goes_into_the_pipeline_description() {
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new());
     let camera = backend
         .discover_cameras()
@@ -1003,6 +1008,7 @@ fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new())
     .with_viewfinder_idle(Duration::from_millis(1000));
     let camera = backend
@@ -1132,6 +1138,7 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new());
     let cameras = backend.discover_cameras().unwrap();
     let back = cameras
@@ -1244,6 +1251,7 @@ fn a_viewfinder_stream_that_stops_writing_frames_reports_stalled_and_stops() {
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new())
     .with_viewfinder_idle(Duration::from_secs(10))
     .with_preview_timeout(Duration::from_millis(350));
@@ -1322,6 +1330,7 @@ fn viewfinder_teardown_finishes_before_photo_and_switching_to_pipewire_stops_str
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new())
     .with_viewfinder_idle(Duration::from_secs(10));
     let cameras = backend.discover_cameras().unwrap();
@@ -1456,8 +1465,8 @@ fn without_a_device_pack_no_sensor_is_left_out() {
     assert_eq!(
         camera_names(&nodes),
         [
-            "Back Camera (imx376)",
             "Back Camera 2 (imx519)",
+            "Back Camera (imx376)",
             "Front Camera (imx371)"
         ]
     );
@@ -1517,6 +1526,7 @@ fn expire_node_list_does_not_rejuvenate_stale_cache_past_fallback_deadline() {
         Some(tools.clone()),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new());
 
     // Populate the cache with a successful pw-dump.
@@ -1809,6 +1819,7 @@ fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new())
     .with_viewfinder_idle(Duration::from_secs(10));
     let cameras = backend.discover_cameras().unwrap();
@@ -2043,6 +2054,7 @@ fn viewfinder_fast_path_skips_pw_dump_while_streaming_and_delivers_ready_frame()
         Some(bin.into_os_string()),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new())
     .with_viewfinder_idle(Duration::from_secs(10));
 
@@ -2151,6 +2163,7 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
             Some(tools),
             Duration::from_secs(10),
         )
+        .with_quirks(reference_pack_quirks())
         .with_flash_leds(Vec::new())
         .with_viewfinder_idle(Duration::from_secs(10)),
     );
@@ -2348,6 +2361,7 @@ fn warm_discovery_and_five_minute_node_list_ttl_avoid_cold_open_pw_dump() {
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new());
 
     // Boot warm-up populates both gst-inspect-1.0 and pw-dump once.
@@ -2561,6 +2575,7 @@ fn non_libcamerasrc_oversized_preview_is_bounded_under_app_call_limit() {
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new());
     let back = backend
         .discover_cameras()
@@ -2683,6 +2698,7 @@ fn dual_stream_viewfinder_delivers_compact_preview_without_transcode_while_keepi
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new())
     .with_viewfinder_idle(Duration::from_secs(10));
     let back = backend
