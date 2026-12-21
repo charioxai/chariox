@@ -4612,4 +4612,114 @@ for line in sys.stdin:
             Some("ag-r1389-fg-sess-1")
         );
     }
+
+    // Row 1021: an Antigravity closing summary emitted after tool calls must have a distinct
+    // merge_key from earlier pre-tool text so the agent pane does not fold the closing summary
+    // back above the tool calls, while usage_update mid-reply keeps the closing summary whole.
+    #[test]
+    fn row1021_antigravity_closing_summary_after_tools_keeps_separate_merge_key() {
+        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1021-summary");
+        let script = dir.path().join("mock-acp-r1021.py");
+        let body = r#"#!/usr/bin/env python3
+import json, sys
+
+session_id = "ag-r1021-sess-1"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Planning step."}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Checking files first."}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_r1021_1", "name": "run_command", "status": "in_progress", "args": {"CommandLine": "echo ok"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_r1021_1", "status": "completed", "content": {"type": "text", "text": "ok"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Summarizing result."}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Closing summary: "}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "usage_update", "used": 250, "size": 200000}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "all checks passed."}}}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#;
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let run = mock_run(&script, "", None);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let turn = PromptEnvelope::new(
+            "run check and summarize",
+            "",
+            Vec::new(),
+            Default::default(),
+        );
+        submit_antigravity_prompt(&run, &mut binding.state, &turn).expect("submit");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut chunks = Vec::new();
+        let mut completed = false;
+        while Instant::now() < deadline && !completed {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            chunks.extend(batch.chunks);
+            if batch.prompt_completed {
+                completed = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(completed, "turn should complete");
+
+        let outputs: Vec<(String, String)> = chunks
+            .iter()
+            .filter(|chunk| chunk.kind == TerminalOutputKind::ProviderOutput)
+            .map(|chunk| {
+                (
+                    chunk.merge_key.clone().unwrap_or_default(),
+                    String::from_utf8_lossy(&chunk.bytes).to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            outputs.len(),
+            3,
+            "expected pre-tool + 2 closing chunks: {outputs:?}"
+        );
+        assert_ne!(
+            outputs[0].0, outputs[1].0,
+            "closing summary after tool call must not share merge_key with pre-tool commentary: {outputs:?}"
+        );
+        assert_eq!(
+            outputs[1].0, outputs[2].0,
+            "consecutive closing summary chunks across usage_update must keep one merge_key: {outputs:?}"
+        );
+
+        let thoughts: Vec<String> = chunks
+            .iter()
+            .filter(|chunk| chunk.kind == TerminalOutputKind::ProviderReasoning)
+            .map(|chunk| chunk.merge_key.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(thoughts.len(), 2, "expected 2 thought blocks: {thoughts:?}");
+        assert_ne!(
+            thoughts[0], thoughts[1],
+            "reasoning after tool calls must not merge into pre-tool reasoning: {thoughts:?}"
+        );
+
+        assert_eq!(
+            chunks.last().map(|chunk| &chunk.kind),
+            Some(&TerminalOutputKind::ProviderOutput),
+            "closing summary must be the final chunk of the turn"
+        );
+    }
 }
