@@ -21,6 +21,8 @@ import { freeformMarkdownStyles } from "../styles/freeform/markdown.js"
 import { freeformStylesPart002 } from "../styles/freeform/part-002.js"
 import { phonePromptStyles } from "./phone-prompt-styles.js"
 import { phoneShellStyles } from "./phone-shell-styles.js"
+import { phoneFloatingStyles } from "./phone-floating-styles.js"
+import PhoneSheetControls from "./phone-sheet-controls.js"
 import { phoneTypeStyles } from "./phone-type-styles.js"
 import { promptBarStyles } from "./prompt-bar-styles.js"
 import { terminalOsStyles } from "./styles.js"
@@ -814,5 +816,34 @@ test("1365 Wave 15: useHalfMinuteNow pauses while hidden, compact Store avoids :
     else delete (document as unknown as Record<string, unknown>).hidden
     globalThis.setInterval = prevSetInterval
     globalThis.clearInterval = prevClearInterval
+  }
+})
+
+test("1365 Wave 16: phone overlay, status bar, and Files toolbar replace hot :has() selectors with explicit attributes", async () => {
+  assert.doesNotMatch(phoneFloatingStyles, /\.shell-overlay[^{]*:has\(/)
+  assert.match(phoneFloatingStyles, /\.shell-overlay:not\(\.phone-switcher-layer\):not\(\[data-has-phone-sheet="true"\]\)/)
+  assert.doesNotMatch(phoneShellStyles, /\.phone-status-left:has\(/)
+  assert.match(phoneShellStyles, /\.phone-status-left\[data-has-sim-badge="true"\]/)
+  assert.doesNotMatch(phoneFilesStyles, /\.files-toolbar-action:has\(/)
+  assert.match(phoneFilesStyles, /\.files-toolbar-action\[data-labeled="true"\]/)
+
+  const overlay = document.createElement("div")
+  overlay.className = "shell-overlay"
+  const dialog = document.createElement("div")
+  dialog.setAttribute("role", "dialog")
+  dialog.setAttribute("aria-modal", "true")
+  overlay.appendChild(dialog)
+  document.body.appendChild(overlay)
+  const root = createRoot(dialog)
+  try {
+    await act(async () => { root.render(<PhoneSheetControls back={() => {}} />) })
+    assert.equal(dialog.hasAttribute("data-phone-sheet"), true, "PhoneSheetControls marks dialog with data-phone-sheet")
+    assert.equal(overlay.getAttribute("data-has-phone-sheet"), "true", "PhoneSheetControls marks enclosing .shell-overlay with data-has-phone-sheet")
+
+    await act(async () => { root.unmount() })
+    assert.equal(dialog.hasAttribute("data-phone-sheet"), false, "unmount clears data-phone-sheet")
+    assert.equal(overlay.hasAttribute("data-has-phone-sheet"), false, "unmount clears data-has-phone-sheet on .shell-overlay")
+  } finally {
+    overlay.remove()
   }
 })

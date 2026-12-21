@@ -71,7 +71,8 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
     if (!sheet) return
     const doc = sheet.ownerDocument
     ensureHeadStyle(doc, "phone-work-sheet", phoneWorkSheetStyles)
-    const layer = sheet.matches("[aria-modal=true]") && sheet.parentElement?.matches(".shell-overlay") ? sheet.parentElement : sheet
+    const overlay = sheet.parentElement?.matches(".shell-overlay") ? sheet.parentElement : null
+    const layer = sheet.matches("[aria-modal=true]") && overlay ? overlay : sheet
     const viewport = doc.defaultView?.visualViewport
     // Rely on CSS fallback (calc(100dvh - var(--phone-status-height, 0px))) on Frame 1; sync visualViewport on rAF and resize/scroll
     // so opening a phone sheet never forces a synchronous UpdateLayoutTree + Layout flush before first paint.
@@ -97,6 +98,7 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
     sheets.push(sheet)
     coverBackground()
     sheet.dataset.phoneSheet = ""
+    if (overlay) overlay.dataset.hasPhoneSheet = "true"
     // A nested picker may be a sibling portal. Its layer belongs above its caller's overlay.
     const level = sheets.length
     layer.style.setProperty("--phone-sheet-level", String(level))
@@ -146,6 +148,7 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
       sheets.splice(sheets.indexOf(sheet), 1)
       coverBackground()
       delete sheet.dataset.phoneSheet
+      if (overlay) delete overlay.dataset.hasPhoneSheet
       layer.style.removeProperty("--phone-sheet-level")
       viewport?.removeEventListener("resize", resize)
       viewport?.removeEventListener("scroll", resize)

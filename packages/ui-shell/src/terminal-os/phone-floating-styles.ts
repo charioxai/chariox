@@ -32,7 +32,7 @@ export const phoneFloatingStyles = `
   .terminal-os .shell > .phone-model-sheet-scrim {
     z-index: calc(var(--z-toast) * 6 + var(--z-modal) + 3);
   }
-  .terminal-os .shell > .shell-overlay:not(.phone-switcher-layer):not(:has(> [data-phone-sheet])) {
+  .terminal-os .shell > .shell-overlay:not(.phone-switcher-layer):not([data-has-phone-sheet="true"]) {
     z-index: calc(var(--z-toast) * 7 + var(--z-sidebar));
   }
 }

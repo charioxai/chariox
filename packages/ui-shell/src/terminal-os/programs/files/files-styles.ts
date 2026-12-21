@@ -169,7 +169,7 @@ export const phoneFilesStyles = `
   .terminal-os .phone-files-list { overflow: auto; flex: 1; }
   .terminal-os .files-toolbar .files-toolbar-action, .terminal-os .phone-file-row button:last-child { flex: 0 0 auto; justify-content: center; }
   .terminal-os .files-toolbar .files-toolbar-action .icon, .terminal-os .phone-file-row button:last-child .icon { width: var(--nav-icon-size); height: var(--nav-icon-size); flex: none; }
-  .terminal-os .files-toolbar .files-toolbar-action:has(small) { flex: 1 0 auto; width: auto; height: auto; flex-direction: column; padding: var(--density-pad-block); gap: 0; }
+  .terminal-os .files-toolbar .files-toolbar-action[data-labeled="true"] { flex: 1 0 auto; width: auto; height: auto; flex-direction: column; padding: var(--density-pad-block); gap: 0; }
   .terminal-os .files-toolbar .files-toolbar-action:disabled { opacity: 1; color: var(--glass-secondary); }
   .terminal-os .files-toolbar .files-toolbar-action:disabled .icon { opacity: .65; }
   .terminal-os .phone-file-row small { margin-left: auto; color: var(--glass-secondary); text-align: right; white-space: nowrap; }

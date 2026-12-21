@@ -243,7 +243,14 @@ export default function PhoneStatusBar({ navigator, kernel, height, locked = fal
       }}
     >
       {statusBlanked ? null : (<>
-      <span className="phone-status-left">
+      <span
+        className="phone-status-left"
+        data-has-sim-badge={
+          mobile?.sim.state === "missing" || mobile?.sim.state === "pin_required" || mobile?.sim.state === "puk_required" || mobile?.sim.state === "carrier_locked"
+            ? "true"
+            : undefined
+        }
+      >
         {locked ? (
           mobile?.sim.state === "ready" && carrierDisplayName(mobile.operator) ? (
             <span className="phone-carrier-name" data-lock-carrier>{carrierDisplayName(mobile.operator)}</span>
