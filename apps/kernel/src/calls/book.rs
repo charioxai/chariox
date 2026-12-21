@@ -766,7 +766,9 @@ impl CallService {
         // Keep the phone bridge's recorded route in sync even on remote-audio mute-only changes so
         // handing back to the phone never uses a stale mute flag (and speaker toggles always switch
         // the phone's physical loudspeaker/earpiece).
+        let previous_muted = tracked.snapshot.audio.muted;
         let remote_audio = self.set_remote_audio_muted(call_id, muted);
+        self.set_agent_audio_muted(call_id, muted);
         let bridge = std::sync::Arc::clone(&self.bridge);
         let modem_call_id = tracked.modem_call_id.clone();
         let routed = tokio::task::spawn_blocking(move || {
@@ -805,6 +807,8 @@ impl CallService {
                         snapshot.audio = audio;
                         snapshot
                     });
+                let rollback_muted = actual.as_ref().map_or(previous_muted, |s| s.audio.muted);
+                self.set_agent_audio_muted(call_id, rollback_muted);
                 self.finish_action(call_id, actual);
                 refused(&error);
                 match error {

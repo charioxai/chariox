@@ -1605,6 +1605,19 @@ impl KernelRuntimeState {
                 "MP-08/MP-10/MP-11 A02: stopped task resources kept for the ledger sweep");
         }
     }
+    pub(super) fn spawn_stopped_task_settlement(
+        &self,
+        settlement: (AgentTaskExecution, bool),
+        prompt: crate::session::PromptQueueItem,
+        guard: Option<super::agent_task_completion::TaskSettlementGuard>,
+    ) {
+        let guard = guard.or_else(|| self.hold_task_settlement(&settlement.0.task_id));
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            state.finish_stopped_agent_task(settlement, &prompt).await;
+        });
+    }
     /// Settles a turn's task for a caller that holds run lanes (an output pump, a
     /// workflow cancel). The owned work of a cancelled task takes every run lane in
     /// the Room, so a cancelled task finishes on the stopped-task path instead.
@@ -1613,15 +1626,25 @@ impl KernelRuntimeState {
         settlement: Option<(AgentTaskExecution, bool)>,
         source: &crate::session::PromptQueueItem,
     ) -> Result<(), DaemonError> {
+        self.finish_agent_task_settlement_outside_lanes_with_guard(settlement, source, None)
+            .await
+    }
+    pub(super) async fn finish_agent_task_settlement_outside_lanes_with_guard(
+        &self,
+        settlement: Option<(AgentTaskExecution, bool)>,
+        source: &crate::session::PromptQueueItem,
+        guard: Option<super::agent_task_completion::TaskSettlementGuard>,
+    ) -> Result<(), DaemonError> {
         match settlement {
             Some(settlement) if settlement.0.state == ExecutionState::Cancelled => {
-                self.spawn_workflow_prompt_dispatches(WorkflowPromptDispatches {
-                    stopped_task_settlements: vec![(settlement, source.clone())],
-                    ..Default::default()
-                });
+                self.spawn_stopped_task_settlement(settlement, source.clone(), guard);
                 Ok(())
             }
-            settlement => self.finish_agent_task_settlement(settlement, source).await,
+            settlement => {
+                let result = self.finish_agent_task_settlement(settlement, source).await;
+                drop(guard);
+                result
+            }
         }
     }
     /// Settles a task held for background calls, now that they ended, the notification turn
@@ -1776,6 +1799,7 @@ impl KernelRuntimeState {
         let Some((task, correction)) = settlement else {
             return Ok(());
         };
+        let _settlement_guard = self.hold_task_settlement(&task.task_id);
         if task.state != ExecutionState::Working {
             self.owned.agent_wakes.task_settled(&task.task_id);
             Box::pin(self.settle_prompts_steered_into(&task)).await?;
@@ -1851,8 +1875,12 @@ impl KernelRuntimeState {
         }
         let public_answer = self.owned.public_agent_task_answer_after(&task, failure)?;
         if task.state == ExecutionState::Cancelled {
-            Box::pin(self.cancel_agent_task_resources_answering(&task, public_answer.clone()))
-                .await?;
+            Box::pin(self.cancel_agent_task_resources_answering(
+                &task,
+                public_answer.clone(),
+                failure,
+            ))
+            .await?;
         }
         let resources_unsettled = self.owned.agent_task_resources_unsettled(&task)?;
         let publishes_own = !correction

@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::dsp_bridge::{CALLER_CAPTURE_PCM, CALL_PLAYBACK_PCM, MIC_MUX};
+use super::dsp_bridge::{CALLER_CAPTURE_PCM, CALL_PLAYBACK_PCM, MIC_MUX, PLAYBACK_MIXER};
 use super::mixer::{parse_amixer_contents, MixerValues};
 use super::*;
 use crate::error::DaemonError;
@@ -1230,4 +1230,55 @@ async fn call_hangup_switches_default_hifi_mic2_top_to_mic1_bottom_and_preserves
         "must not override external default source: {:?}",
         bt_phone.log("pactl.log")
     );
+}
+
+#[tokio::test]
+async fn agent_call_mute_silences_playback_mixer_and_pre_arms_handset_mute_for_take_over() {
+    let phone = Phone::new("calls-dsp-agent-mute", PATCHED_CARD, "b true\n");
+    let before = phone.mixer();
+    let mut bridge =
+        DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
+    bridge.voice_socket = phone.socket.clone();
+
+    bridge
+        .start_bridge("9", CallAudioUse::KernelVoice)
+        .expect("start kernel voice bridge");
+    assert_eq!(phone.mixer()[PLAYBACK_MIXER], "on");
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+
+    // Muting an active agent call silences MultiMedia4 uplink playback and keeps handset mic cut.
+    bridge
+        .set_audio_route("9", true, false)
+        .expect("mute agent call");
+    assert_eq!(
+        phone.mixer()[PLAYBACK_MIXER],
+        "off",
+        "muting an active agent call must cut agent uplink playback at the DSP"
+    );
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+
+    // Unmuting restores agent uplink playback while keeping handset mic cut.
+    bridge
+        .set_audio_route("9", false, false)
+        .expect("unmute agent call");
+    assert_eq!(
+        phone.mixer()[PLAYBACK_MIXER],
+        "on",
+        "unmuting an active agent call must restore agent uplink playback"
+    );
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+
+    // Muting again and taking over keeps the handset mic cut (pre-armed mute).
+    bridge
+        .set_audio_route("9", true, false)
+        .expect("re-mute before take over");
+    assert_eq!(phone.mixer()[PLAYBACK_MIXER], "off");
+    bridge.hand_to_person("9").expect("take over while muted");
+    assert_eq!(
+        phone.mixer()[MIC_MUX],
+        "ZERO",
+        "take over after muting an agent call must keep the handset mic muted"
+    );
+    bridge.stop_bridge("9").expect("stop bridge");
+    assert_eq!(phone.mixer(), before);
 }

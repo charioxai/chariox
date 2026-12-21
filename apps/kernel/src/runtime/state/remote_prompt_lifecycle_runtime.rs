@@ -681,6 +681,24 @@ impl KernelRuntimeState {
         target_agent_id: &str,
         attachment_id: &str,
     ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
+        let settlement_guard = self
+            .owned
+            .session_store
+            .get_session(session_id)
+            .ok()
+            .and_then(|session| {
+                self.owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, target_agent_id)
+                    .map(|prompt| prompt.id().to_string())
+            })
+            .and_then(|prompt_id| {
+                self.owned
+                    .remote_prompt_task(session_id, target_agent_id, &prompt_id)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|task| self.hold_task_settlement(&task.task_id));
         let cancellation = self
             .owned
             .finalize_remote_prompt_cancellation_after_worker_settled(
@@ -694,12 +712,8 @@ impl KernelRuntimeState {
                 .remote_prompt_task(session_id, target_agent_id, prompt.id())?
         {
             self.owned.agent_wakes.task_settled(&task.task_id);
-            self.spawn_workflow_prompt_dispatches(WorkflowPromptDispatches {
-                stopped_task_settlements: vec![((task, false), prompt.clone())],
-                ..Default::default()
-            });
+            self.spawn_stopped_task_settlement((task, false), prompt.clone(), settlement_guard);
         }
-        self.owned.durable_state_store.reread_finished_tasks();
         Ok(cancellation)
     }
 

@@ -327,9 +327,16 @@ impl KernelRuntimeState {
             crate::session::PromptQueueItem,
             u64,
         )> = None;
+        let mut settlement_guard = None;
         let task_settlement = if !failure.is_error() {
             // A stop the person made (from Health) ends the task as a Stop does.
             owned.clear_unresponsive_turn_retries(&agent_id);
+            settlement_guard = owned
+                .durable_state_store
+                .agent_turn_task(session_id, &agent_id, active_prompt.id())
+                .ok()
+                .flatten()
+                .and_then(|task| self.hold_task_settlement(&task.task_id));
             owned.settle_stopped_agent_task(session_id, &agent_id, &active_prompt, provider_run_id)
         } else if owned.config_projection.snapshot().room_agent_tools {
             let mut settle = || -> Result<Option<(crate::durable_state::agent_lifecycle::AgentTaskExecution, bool)>, DaemonError> {
@@ -428,6 +435,7 @@ impl KernelRuntimeState {
                 }
                 owned.clear_goal_continuation_retries(&task.task_id);
                 owned.clear_unresponsive_turn_retries(&agent_id);
+                settlement_guard = self.hold_task_settlement(&task.task_id);
                 crate::durable_state::agent_lifecycle::end_failed_turn(
                     &owned.durable_state_store,
                     &task,
@@ -489,6 +497,7 @@ impl KernelRuntimeState {
             Some(&failure),
         ))
         .await?;
+        drop(settlement_guard);
         if let Some((retrying, source_attachment_id, delay_ms)) = goal_retry_to_spawn {
             self.publish_task_change(session_id);
             self.spawn_goal_continuation_retry(retrying, source_attachment_id, delay_ms);

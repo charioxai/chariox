@@ -293,3 +293,100 @@ async fn row777_cancelled_child_publishes_immediately_via_finished_task_publishe
         "publishing the settled cancelled task clears any prior sweep backoff"
     );
 }
+
+#[tokio::test]
+async fn row777_cancelled_child_waits_for_settlement_guard_before_publisher_notifies_parent() {
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+    let (session, parent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(crate::session::CreateSessionRequest::new(
+            "row777-wait-settlement",
+            std::env::current_dir()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ))
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, session.id(), parent.id());
+    let child = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                .with_parent_agent_id(parent.id()),
+        )
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let store = &runtime.owned.durable_state_store;
+    let Outcome::Task(child_task) = store
+        .agent_lifecycle(Operation::Begin {
+            owner: session.owner_user_id().into(),
+            room: session.id().into(),
+            agent: child.id().into(),
+            prompt: "child-failed-turn".into(),
+            run: None,
+            now: 1,
+        })
+        .unwrap()
+    else {
+        panic!("child task");
+    };
+
+    // Hold the settlement guard before committing Cancelled, mirroring provider_prompt_failure_runtime.
+    let guard = runtime
+        .hold_task_settlement(&child_task.task_id)
+        .expect("settlement guard acquired");
+    let Outcome::Task(cancelled_task) = store
+        .agent_lifecycle(Operation::CancelTask {
+            task: child_task.task_id.clone(),
+            owner: session.owner_user_id().into(),
+            revision: child_task.revision,
+        })
+        .unwrap()
+    else {
+        panic!("cancelled child task");
+    };
+
+    // While settlement is in flight, the finished-task publisher must NOT race ahead and tell the parent.
+    runtime.publish_due_finished_tasks();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let child_finished = || {
+        store
+            .agent_inbox(session.id(), parent.id(), 0)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "child_finished")
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        child_finished().is_empty(),
+        "publisher must not notify parent before settlement finishes"
+    );
+
+    // Settlement completes with the real failure outcome and drops the guard.
+    let failure = crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::ProviderCrashed,
+        true,
+        "Provider CLI exited with status 137.",
+    );
+    let source = crate::session::PromptQueueItem::new(
+        "child-failed-turn",
+        "kernel-supervisor",
+        child.id(),
+        "work",
+        crate::session::PromptStatus::Completed,
+    );
+    runtime
+        .finish_failed_agent_task_settlement(Some((cancelled_task, false)), &source, Some(&failure))
+        .await
+        .unwrap();
+    drop(guard);
+
+    let events = child_finished();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].payload["outcome"]["kind"], "provider_crashed");
+    assert_eq!(
+        events[0].payload["outcome"]["reason"],
+        "Provider CLI exited with status 137."
+    );
+}

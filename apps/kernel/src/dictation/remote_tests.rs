@@ -42,6 +42,7 @@ fn service(name: &str, url: String) -> (PathBuf, Arc<DictationService>, UserCred
         spec_for("unused".into(), MODEL_BYTES),
         Arc::new(ScriptedEngine {
             heard: Mutex::default(),
+            choices: Mutex::default(),
             text: "must not use whisper".into(),
             fail: true,
             released: AtomicUsize::new(0),
@@ -380,6 +381,7 @@ fn service_with_local(
     let spec = spec_for("unused".into(), MODEL_BYTES);
     let engine = Arc::new(ScriptedEngine {
         heard: Mutex::default(),
+        choices: Mutex::default(),
         text: local_text.into(),
         fail: false,
         released: AtomicUsize::new(0),
@@ -771,6 +773,7 @@ async fn row1360_fallback_local_failure_releases_model_and_logs_local_provider_w
     let spec = spec_for("unused".into(), MODEL_BYTES);
     let engine = Arc::new(ScriptedEngine {
         heard: Mutex::default(),
+        choices: Mutex::default(),
         text: "unused".into(),
         fail: true,
         released: AtomicUsize::new(0),

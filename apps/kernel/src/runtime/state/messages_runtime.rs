@@ -163,16 +163,20 @@ impl KernelRuntimeState {
         let session_id = Some(session.id().to_string());
         match &command {
             MessagesCommand::Send { to, body } => {
-                // Every agent text waits for the person's Send unless they granted standing send
+                // Every agent text waits for the person's Send unless the turn is inside a live
+                // owner-authorized /sudo window or the person granted standing send (auto_reply)
                 // for that contact. An Ask me prompt keeps the owner's choice at its delivery.
                 let ask_me = self
                     .owned
                     .prompt_state_owner
                     .active_prompt_for_agent(session, agent.id())
                     .is_some_and(|prompt| prompt.id().starts_with(SMS_ASK_PROMPT_PREFIX));
+                let sudo_authorized = self
+                    .sudo_task_authorizes_agent(session.id(), agent.id())
+                    .await;
                 let service = self.messages_service();
                 let target = service.outbound_target(owner, to)?;
-                if ask_me || !service.has_standing_send(owner, &target)? {
+                if !sudo_authorized && (ask_me || !service.has_standing_send(owner, &target)?) {
                     return self
                         .request_sms_send_preview(owner, target, body, agent_id, session_id)
                         .await;

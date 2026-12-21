@@ -58,26 +58,19 @@ pub struct LocalCallTranscriber {
     // The per-call runtime ends at hangup. The shared model's idle timer must outlive it.
     kernel: tokio::runtime::Handle,
     service: Arc<DictationService>,
-    languages: std::sync::OnceLock<RecognitionLanguages>,
+    languages: RecognitionLanguages,
 }
 
 impl LocalCallTranscriber {
     pub fn for_phone_call(service: Arc<DictationService>, owner: &str) -> Self {
         // Parakeet decodes its 25 languages jointly with no hint; filter remote-saved
-        // unsupported codes so a call never fails on turn 1. On Whisper, pin the main
-        // configured language or learn it from the first auto-detected turn.
+        // unsupported codes so a call never fails on turn 1. On Whisper, pass the person's
+        // configured choice on every turn so calls detect among the chosen languages per turn,
+        // the same as dictation.
         let languages = if service.uses_parakeet() {
-            std::sync::OnceLock::from(parakeet_call_languages(
-                service.recognition_languages(owner),
-            ))
+            parakeet_call_languages(service.recognition_languages(owner))
         } else {
-            match service.recognition_languages(owner) {
-                RecognitionLanguages::Only(mut codes) => {
-                    codes.truncate(1);
-                    std::sync::OnceLock::from(RecognitionLanguages::Only(codes))
-                }
-                RecognitionLanguages::Auto => std::sync::OnceLock::new(),
-            }
+            service.recognition_languages(owner)
         };
         Self {
             kernel: tokio::runtime::Handle::current(),
@@ -109,19 +102,10 @@ impl CallTranscriber for LocalCallTranscriber {
                 return Ok(String::new());
             }
             let speech = prepare_local_samples(pcm, !self.service.uses_parakeet());
-            let choice = self
-                .languages
-                .get()
-                .cloned()
-                .unwrap_or(RecognitionLanguages::Auto);
             let heard = self
                 .service
-                .recognize_caller(&self.kernel, speech, choice)
+                .recognize_caller(&self.kernel, speech, self.languages.clone())
                 .await?;
-            if self.languages.get().is_none() && !heard.language.is_empty() {
-                self.languages
-                    .get_or_init(|| RecognitionLanguages::Only(vec![heard.language]));
-            }
             Ok(heard.text)
         })
     }
