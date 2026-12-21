@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::*;
 use crate::{app::DaemonApp, config::DaemonConfig};
 
@@ -150,7 +152,7 @@ fn leased_projection_compacts_cumulative_tool_snapshots_across_restart() {
         .unwrap();
 }
 
-fn worker_lease() -> (DaemonApp, LeasedAgent) {
+pub(super) fn worker_lease() -> (DaemonApp, LeasedAgent) {
     let mut config = DaemonConfig::for_tests();
     config.accept_remote_leases = true;
     let mut app = DaemonApp::bootstrap(config).unwrap();
