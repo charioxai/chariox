@@ -140,11 +140,18 @@ export function installHumanHttpRoutes(app: HumanHttpApp, publication: WorkflowP
 }
 
 function isPublicationControlRequest(request: HumanHttpRequest): boolean {
-  const pathname = new URL(request.url, "http://publication.local").pathname
+  const queryIdx = request.url.indexOf("?")
+  const pathname = queryIdx === -1 ? request.url : request.url.slice(0, queryIdx)
   return pathname === "/health"
     || pathname === "/.well-known/chariox/publication/status"
     || pathname === "/.well-known/chariox/agent-app/status"
     || pathname === "/.well-known/chariox/agent-app/audit-log"
+}
+
+function normalizePollMs(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
+    ? Math.min(value, 60_000)
+    : 500
 }
 
 export function shouldReturnHumanHtml(
@@ -197,7 +204,7 @@ async function streamInvocationEvents(
       caller,
     })
     if (!workflowRun) {
-      writeSse(reply, "timeout", { invocation_id: requestId })
+      if (!reply.raw.destroyed) writeSse(reply, "timeout", { invocation_id: requestId })
       return
     }
     const runtimePublication = publicationForAgentAppInvocation(publication, requestId)
@@ -215,8 +222,8 @@ async function streamInvocationEvents(
   } catch (error) {
     writeSse(reply, "error", { error: error instanceof Error ? error.message : String(error) })
   } finally {
-    await client.close().catch(() => {})
-    reply.raw.end()
+    await client.close().catch(() => { /* Teardown after stream completion. */ })
+    if (!reply.raw.destroyed) reply.raw.end()
   }
 }
 
@@ -241,8 +248,8 @@ async function streamWorkflowRunEvents(
   } catch (error) {
     writeSse(reply, "error", { error: error instanceof Error ? error.message : String(error) })
   } finally {
-    await client.close().catch(() => {})
-    reply.raw.end()
+    await client.close().catch(() => { /* Teardown after stream completion. */ })
+    if (!reply.raw.destroyed) reply.raw.end()
   }
 }
 
@@ -256,7 +263,7 @@ async function streamWorkflowRunEventsWithClient(
   invocationRequestId?: string | null,
 ) {
   const timeoutMs = publicationWaitTimeoutMs(publication)
-  const pollMs = publication.poll_ms ?? 500
+  const pollMs = normalizePollMs(publication.poll_ms)
   const deadline = Date.now() + timeoutMs
   let lastStatus: string | null = null
   while (Date.now() < deadline && !reply.raw.destroyed) {
@@ -286,7 +293,7 @@ async function streamWorkflowRunEventsWithClient(
     }
     await sleep(pollMs)
   }
-  writeSse(reply, "timeout", { workflow_run_id: workflowRunId })
+  if (!reply.raw.destroyed) writeSse(reply, "timeout", { workflow_run_id: workflowRunId })
 }
 
 function emitTraceOutputs(
@@ -319,6 +326,7 @@ function emitPartialOutputs(
 }
 
 function writeSse(reply: HumanHttpReply, event: string, payload: unknown) {
+  if (reply.raw.destroyed) return
   reply.raw.write(`event: ${event}\n`)
   reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`)
 }
@@ -334,7 +342,7 @@ async function waitForAgentAppWorkflowRunByInvocationRequestId(
   options: { timeoutMs?: number; pollMs?: number; shouldContinue?: () => boolean; caller?: VerifiedPublicationCallerClaims | null } = {},
 ): Promise<WorkflowRun | null> {
   const timeoutMs = options.timeoutMs ?? publicationWaitTimeoutMs(publication)
-  const pollMs = options.pollMs ?? publication.poll_ms ?? 500
+  const pollMs = normalizePollMs(options.pollMs ?? publication.poll_ms)
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline && (options.shouldContinue?.() ?? true)) {
     const workflowRun = await findWorkflowRunByInvocationRequestId(
