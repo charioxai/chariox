@@ -47,7 +47,7 @@ export const DeskOverview = memo(function DeskOverview({ state, audioSources = [
   )
   const canDelete = state.desks.length > 1
   return (
-    <Overlay label="Desks" className="overview-sheet desk-overview-sheet" layer="desk-overview-overlay window-list-overlay" deferFocus={compact} onClose={onClose}>
+    <Overlay label="Desks" className="overview-sheet desk-overview-sheet" layer="desk-overview-overlay window-list-overlay" deferFocus={compact ? "after-transition" : false} onClose={onClose}>
       <div ref={grid} className="overview-grid desk-overview-grid">
         {state.desks.map(desk => {
           const label = deskName(state, desk)

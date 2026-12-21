@@ -6,7 +6,7 @@
 
 import { desktopTilesReconciled, placeDetachedTile, reconcileDesktopTiles, resizeDesktopSplit, swapDesktopTiles, tileLeaves, tileSplits, type TileRect, type TileSplit } from "./desktop-tiling.js"
 import { excludedFromTiles, isFrameVisibleOnDesk, visibleDeskWindows } from "./machine-windows.js"
-import { activeDesk, clearUnfocusedMaximized, closeWindow, focusDeskWindow, focusDeskWindowImmutably, focusWindow, openWindow, selectWindowTab, switchDesk, updateActiveDeskTab, updatedActiveDesk, type Desk, type ShellState } from "./shell-state.js"
+import { activeDesk, clearUnfocusedMaximized, closeWindow, focusDeskWindowImmutably, focusWindow, openWindow, selectWindowTab, switchDesk, updateActiveDeskTab, type Desk, type ShellState } from "./shell-state.js"
 import { adjacentOrderedId } from "./spatial-navigation.js"
 import { showRoomAgent } from "./room-view-state.js"
 import { activeTabForFrame, detachTab, moveTab, tabsForFrame, type UnitRect, type WindowFrame, type WindowTab } from "./window-tabs.js"
@@ -37,7 +37,8 @@ function reconcile(desk: Desk): void {
 function reconcileAndFocus(desk: Desk, windowId: string, tabId: string): void {
   reconcile(desk)
   const survivor = desk.windows.find(frame => frame.id === windowId) ?? desk.windows.find(frame => tabsForFrame(frame).some(tab => tab.id === tabId))
-  if (survivor) focusDeskWindow(desk, survivor.id)
+  if (survivor) focusDeskWindowImmutably(desk, survivor.id)
+  clearUnfocusedMaximized(desk)
 }
 
 /** The windows that show, in the order keyboard focus walks them: tiles first, then floating windows. */
@@ -319,13 +320,27 @@ export function moveWindowTab(state: ShellState, sourceWindowId: string, tabId: 
     const place = at < 0 ? rest.length : at
     if (!order.includes(tabId) || [...rest.slice(0, place), tabId, ...rest.slice(place)].join() === order.join()) return state
   }
-  return updatedActiveDesk(state, desk => {
-    const moved = moveTab(desk.windows, sourceWindowId, tabId, targetWindowId, beforeTabId)
-    if (!moved) return
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
+  const windows = current.windows.map(frame =>
+    frame.id === sourceWindowId || frame.id === targetWindowId
+      ? { ...frame, ...(frame.tabs ? { tabs: [...frame.tabs] } : {}) }
+      : frame,
+  )
+  const moved = moveTab(windows, sourceWindowId, tabId, targetWindowId, beforeTabId)
+  const desk: Desk = { ...current }
+  if (!moved) {
+    clearUnfocusedMaximized(desk)
+    if (desk.windows === current.windows) return state
+  } else {
     desk.windows = moved.windows
     delete moved.target.minimized
     reconcileAndFocus(desk, targetWindowId, tabId)
-  })
+  }
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = desk
+  return { ...state, desks }
 }
 
 /** The keyboard way to move the focused window's active tab: into the next or previous window. */
@@ -347,21 +362,37 @@ export function detachWindowTab(state: ShellState, windowId: string, tabId: stri
   const frame = activeDeskFrame(state, windowId)
   if (!frame || !tabsForFrame(frame).some(tab => tab.id === tabId)) return state
   if (besideWindowId === windowId || (besideWindowId !== null && !activeDeskFrame(state, besideWindowId))) return state
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
   if (!frame.tabs || frame.tabs.length < 2) {
     if (besideWindowId === null) return state
-    return updatedActiveDesk(state, desk => {
-      reconcile(desk)
-      placeDetachedTile(desk, windowId, besideWindowId)
-      reconcileAndFocus(desk, windowId, tabId)
-    })
+    const desk: Desk = { ...current }
+    reconcile(desk)
+    placeDetachedTile(desk, windowId, besideWindowId)
+    reconcileAndFocus(desk, windowId, tabId)
+    const desks = [...state.desks] as [Desk, ...Desk[]]
+    desks[index] = desk
+    return { ...state, desks }
   }
-  return updatedActiveDesk(state, desk => {
-    const detached = detachTab(desk.windows, windowId, tabId, {})
-    if (!detached) return
+  const windows = current.windows.map(candidate =>
+    candidate.id === windowId && candidate.tabs
+      ? { ...candidate, tabs: candidate.tabs.map(tab => tab.id === tabId ? { ...tab } : tab) }
+      : candidate,
+  )
+  const detached = detachTab(windows, windowId, tabId, {})
+  const desk: Desk = { ...current }
+  if (!detached) {
+    clearUnfocusedMaximized(desk)
+    if (desk.windows === current.windows) return state
+  } else {
     desk.windows = detached.windows
     if (besideWindowId !== null) placeDetachedTile(desk, detached.detached.id, besideWindowId)
     reconcileAndFocus(desk, detached.detached.id, tabId)
-  })
+  }
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = desk
+  return { ...state, desks }
 }
 
 export function resizeSplit(state: ShellState, splitPath: string, ratio: number): ShellState {

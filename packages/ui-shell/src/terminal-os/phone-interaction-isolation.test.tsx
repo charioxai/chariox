@@ -12439,3 +12439,155 @@ test("1394 Wave 134: PhoneFiles skips synchronous scrollTop=0 layout writes on i
     host.remove()
   }
 })
+
+test("1394 Wave 135: useWindowPreviews defers cloning inside [data-phone-sheet] past settle timer and overview sheets defer unmount focus to rAF", async () => {
+  const { RoomWindows } = await import("./room-windows.js")
+  const { DeskOverview } = await import("./desk-overview.js")
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  const prevRic = (window as { requestIdleCallback?: unknown }).requestIdleCallback
+  const prevCic = (window as { cancelIdleCallback?: unknown }).cancelIdleCallback
+  const prevSetTimeout = globalThis.setTimeout
+  const prevClearTimeout = globalThis.clearTimeout
+
+  let nextFrame = 1
+  const frames = new Map<number, FrameRequestCallback>()
+  let nextTimer = 1
+  const timers = new Map<number, { fn: () => void; ms: number }>()
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px") || query.includes("prefers-reduced-motion: no-preference"),
+    media: query,
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  window.requestAnimationFrame = (cb => { const id = nextFrame++; frames.set(id, cb); return id }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = (id => { frames.delete(id) }) as typeof window.cancelAnimationFrame
+  ;(window as { requestIdleCallback?: unknown }).requestIdleCallback = undefined
+  ;(window as { cancelIdleCallback?: unknown }).cancelIdleCallback = undefined
+  globalThis.setTimeout = ((fn: () => void, ms = 0) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id as unknown as ReturnType<typeof setTimeout> }) as typeof setTimeout
+  globalThis.clearTimeout = ((id: unknown) => { timers.delete(Number(id)) }) as typeof clearTimeout
+
+  const flushRaf = () => {
+    const batch = [...frames.entries()]
+    frames.clear()
+    for (const [, cb] of batch) cb(performance.now())
+  }
+  const flushTimers = (minMs = 0) => {
+    const batch = [...timers.entries()].filter(([, t]) => t.ms >= minMs)
+    for (const [id] of batch) timers.delete(id)
+    for (const [, t] of batch) t.fn()
+  }
+
+  const osHost = document.createElement("div")
+  osHost.className = "terminal-os"
+  const shellHost = document.createElement("div")
+  shellHost.className = "shell"
+  const desktop = document.createElement("div")
+  desktop.className = "desktop"
+  const srcWin = document.createElement("div")
+  srcWin.dataset.windowId = "w-room"
+  const srcBody = document.createElement("div")
+  srcBody.className = "window-body"
+  srcBody.textContent = "Live Room Content"
+  srcWin.appendChild(srcBody)
+  desktop.appendChild(srcWin)
+  const opener = document.createElement("button")
+  opener.type = "button"
+  opener.textContent = "Rooms"
+  shellHost.appendChild(desktop)
+  shellHost.appendChild(opener)
+  osHost.appendChild(shellHost)
+  document.body.appendChild(osHost)
+
+  const mount = document.createElement("div")
+  shellHost.appendChild(mount)
+  const root = createRoot(mount)
+
+  const deskState = {
+    activeDeskId: "d1",
+    desks: [{
+      id: "d1",
+      name: "Desk 1",
+      focusedWindowId: "w-room",
+      windows: [{
+        id: "w-room",
+        activeTabId: "t-room",
+        minimized: false,
+        maximized: false,
+        tabs: [{ id: "t-room", kind: "room", title: "Build Room", kernel: "k1", roomId: "r1" }],
+      }],
+    }],
+  } as unknown as Parameters<typeof RoomWindows>[0]["state"]
+  const kernelSnapshot = { order: ["k1"], byId: { k1: { id: "k1", name: "Phone" } } }
+  const navigator = {
+    kernels: { get: () => kernelSnapshot, subscribe: () => () => {} },
+    data: { subscribe: () => () => {}, view: () => undefined, invalidate() {} },
+    observeResource: () => () => {},
+  } as unknown as Parameters<typeof RoomWindows>[0]["navigator"]
+
+  try {
+    // 1) useWindowPreviews inside [data-phone-sheet] must wait past rAF #1 and rAF #2 until the 140ms settle timer fires.
+    function SheetPreviewHarness() {
+      const grid = useRef<HTMLDivElement | null>(null)
+      useWindowPreviews(grid, "w135", { defer: true })
+      return (
+        <div className="overview-sheet" data-phone-sheet="">
+          <div ref={grid} className="overview-grid">
+            <div className="window-card">
+              <div className="window-preview-surface" data-preview-window="w-room" />
+            </div>
+          </div>
+        </div>
+      )
+    }
+    await act(async () => { root.render(<SheetPreviewHarness />) })
+    flushRaf()
+    flushRaf()
+    const previewSurface = mount.querySelector<HTMLElement>('[data-preview-window="w-room"]')!
+    assert.equal(previewSurface.childNodes.length, 0, "phone-sheet useWindowPreviews must not clone .window-body on rAF #1/#2 before settle timer")
+    assert.ok([...timers.values()].some(t => t.ms === 140), "phone-sheet useWindowPreviews must schedule 140ms settle timer")
+    flushTimers(140)
+    flushRaf()
+    flushRaf()
+    assert.ok(previewSurface.childNodes.length > 0, "phone-sheet useWindowPreviews must hydrate after settle timer + rAF")
+
+    // 2) RoomWindows and DeskOverview pass deferFocus="after-transition" on compact phone so unmount restores opener focus in rAF, not synchronously.
+    opener.focus()
+    assert.equal(document.activeElement, opener)
+    await act(async () => {
+      root.render(<RoomWindows state={deskState} navigator={navigator} outline={[]} choose={() => {}} openRoom={() => {}} newRoom={() => {}} close={() => {}} />)
+    })
+    const roomDialog = shellHost.querySelector<HTMLElement>(".service-overview-sheet")!
+    roomDialog.focus()
+    assert.equal(document.activeElement, roomDialog)
+    await act(async () => { root.render(null) })
+    assert.notEqual(document.activeElement, opener, "RoomWindows unmount on phone must defer opener focus to rAF")
+    flushRaf()
+    assert.equal(document.activeElement, opener, "RoomWindows unmount rAF must restore opener focus")
+
+    await act(async () => {
+      root.render(<DeskOverview state={deskState} onSwitch={() => {}} onAdd={() => {}} onRemove={() => {}} onClose={() => {}} />)
+    })
+    const deskDialog = shellHost.querySelector<HTMLElement>(".desk-overview-sheet")!
+    deskDialog.focus()
+    await act(async () => { root.render(null) })
+    assert.notEqual(document.activeElement, opener, "DeskOverview unmount on phone must defer opener focus to rAF")
+    flushRaf()
+    assert.equal(document.activeElement, opener, "DeskOverview unmount rAF must restore opener focus")
+  } finally {
+    await act(async () => { root.unmount() })
+    osHost.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+    ;(window as { requestIdleCallback?: unknown }).requestIdleCallback = prevRic
+    ;(window as { cancelIdleCallback?: unknown }).cancelIdleCallback = prevCic
+    globalThis.setTimeout = prevSetTimeout
+    globalThis.clearTimeout = prevClearTimeout
+  }
+})

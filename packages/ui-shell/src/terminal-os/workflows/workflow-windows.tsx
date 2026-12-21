@@ -50,7 +50,7 @@ export const WorkflowWindows = memo(function WorkflowWindows({ state, navigator,
   useFastTouchTap(grid, compact, ".window-card", ".overview-sheet")
   const entries = useMemo(() => workflowWindows(state), [state])
   const kernelNames = useWorkflowKernelNames(navigator, entries)
-  return <Overlay label="Workflows" className="overview-sheet service-overview-sheet" layer="window-list-overlay service-window-overview" deferFocus={compact} onClose={close}>
+  return <Overlay label="Workflows" className="overview-sheet service-overview-sheet" layer="window-list-overlay service-window-overview" deferFocus={compact ? "after-transition" : false} onClose={close}>
     <div ref={grid} className="overview-grid">
       {entries.length ? entries.map(({ desk, frame, tab }) => {
         const focused = desk.id === state.activeDeskId && desk.focusedWindowId === frame.id && (frame.activeTabId ?? frame.id) === tab.id

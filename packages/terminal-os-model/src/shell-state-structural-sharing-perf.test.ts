@@ -8,7 +8,7 @@ import { retitleWindowTab, selectWindowPromptTarget } from "./prompt-context.js"
 import { openRoomView, removeRoomView, requestRoomBrowserPage, selectRoomSubAgent, selectRoomView, selectRoomWorkflow, setRoomSubAgents, setWorkflowSurface, showWorkflowRun, takeRoomBrowserPage } from "./room-view-state.js"
 import { activateWindowTab, addDesk, addWindowTab, closeWindow, focusWindow, initialShellState, openWindow, selectWindowTab, switchDesk, updatedActiveDesk } from "./shell-state.js"
 import { arrangeWindowTabs } from "./tab-arrangement.js"
-import { bringTabForward, closeWindowTab, floatWindow, focusAdjacentWindow, minimizeWindow, resizeSplit, revealWindow, selectAdjacentWindowTab, setFloatRect, swapWindows, tileWindow, toggleWindowMaximized } from "./window-arrangement.js"
+import { bringTabForward, closeWindowTab, detachWindowTab, floatWindow, focusAdjacentWindow, minimizeWindow, moveWindowTab, resizeSplit, revealWindow, selectAdjacentWindowTab, setFloatRect, swapWindows, tileWindow, toggleWindowMaximized } from "./window-arrangement.js"
 
 test("updatedActiveDesk preserves exact object references for inactive Desks", () => {
   let state = initialShellState()
@@ -345,6 +345,57 @@ test("1394 Wave 131: floatWindow, setFloatRect, tileWindow, and resizeSplit pres
     assert.equal(moved.desks[0]!.windows[0]!.float?.x, 0.2)
     assert.equal(tiled.desks[0]!.windows[0]!.float, undefined)
     assert.equal(winFiles, tiled.desks[0]!.windows[1]!.id)
+  } finally {
+    globalThis.structuredClone = realClone
+  }
+})
+
+test("moveWindowTab and detachWindowTab avoid Desk structuredClone and preserve untouched frames/desks", () => {
+  let state = initialShellState()
+  state = openWindow(state, { id: "t-a", kind: "room", kernel: "k-1", roomId: "room-a", title: "Room A" })
+  const winA = state.desks[0]!.windows[0]!.id
+  state = addWindowTab(state, winA, { id: "t-a2", kind: "room", kernel: "k-1", roomId: "room-a2", title: "Room A2" })
+  state = openWindow(state, { id: "t-b", kind: "files", kernel: "k-1", title: "Files" })
+  const winB = state.desks[0]!.windows[1]!.id
+  state = openWindow(state, { id: "t-c", kind: "settings", kernel: "k-1", title: "Settings" })
+  const winC = state.desks[0]!.windows[2]!.id
+  state = addDesk(state)
+  state = openWindow(state, { id: "t-d", kind: "room", kernel: "k-1", roomId: "room-d", title: "Room D" })
+  state = switchDesk(state, state.desks[0]!.id)
+
+  const desk1Before = state.desks[1]!
+  const winABefore = state.desks[0]!.windows[0]!
+  const winBBefore = state.desks[0]!.windows[1]!
+  const winCBefore = state.desks[0]!.windows[2]!
+  const tabA1Id = winABefore.tabs![0]!.id
+  const tabA2Before = winABefore.tabs![1]!
+  const tabA2Id = tabA2Before.id
+
+  const realClone = globalThis.structuredClone
+  let clones = 0
+  globalThis.structuredClone = ((...args: Parameters<typeof structuredClone>) => {
+    clones += 1
+    return realClone(...args)
+  }) as typeof structuredClone
+
+  try {
+    const moved = moveWindowTab(state, winA, tabA2Id, winB)
+    assert.equal(clones, 0, `moveWindowTab must run 0 structuredClone calls, got ${clones}`)
+    assert.equal(moved.desks[1] === desk1Before, true, "moveWindowTab must preserve inactive Desk reference")
+    assert.equal(moved.desks[0]!.windows.find(w => w.id === winC) === winCBefore, true, "moveWindowTab must preserve untouched sibling WindowFrame")
+    assert.equal(winABefore.tabs?.length, 2, "moveWindowTab must not mutate prior source tabs")
+    assert.equal(winBBefore.tabs, undefined, "moveWindowTab must not mutate prior target frame")
+    assert.equal(moved.desks[0]!.windows.find(w => w.id === winB)!.tabs?.length, 2, "moveWindowTab must move tab into target frame")
+
+    const detached = detachWindowTab(moved, winB, tabA2Id, winC)
+    assert.equal(clones, 0, `detachWindowTab must run 0 structuredClone calls, got ${clones}`)
+    assert.equal(detached.desks[1] === desk1Before, true, "detachWindowTab must preserve inactive Desk reference")
+    assert.equal(detached.desks[0]!.windows.find(w => w.id === winC) === winCBefore, true, "detachWindowTab must preserve untouched sibling WindowFrame")
+    assert.equal(moved.desks[0]!.windows.find(w => w.id === winB)!.tabs?.length, 2, "detachWindowTab must not mutate prior frame tabs")
+    assert.equal(tabA2Before.id, tabA2Id)
+    const reordered = detachWindowTab(detached, winA, tabA1Id, winC)
+    assert.equal(clones, 0, `single-tab detachWindowTab beside must run 0 structuredClone calls, got ${clones}`)
+    assert.equal(reordered.desks[1] === desk1Before, true)
   } finally {
     globalThis.structuredClone = realClone
   }

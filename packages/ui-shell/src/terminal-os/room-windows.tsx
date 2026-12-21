@@ -76,7 +76,7 @@ export const RoomWindows = memo(function RoomWindows({ state, navigator, outline
       .filter(entry => !openKeys.has(`${kernel.id}\n${entry.room.id}`))
       .map(entry => ({ kernel, project, room: entry.room }))))
   }, [open, outline])
-  return <Overlay label="Rooms" className="overview-sheet service-overview-sheet" layer="window-list-overlay service-window-overview" deferFocus={compact} onClose={close}>
+  return <Overlay label="Rooms" className="overview-sheet service-overview-sheet" layer="window-list-overlay service-window-overview" deferFocus={compact ? "after-transition" : false} onClose={close}>
     <div ref={grid} className="overview-grid">
       {open.map(({ desk, frame, tab }) => {
         const focused = desk.id === state.activeDeskId && desk.focusedWindowId === frame.id && (frame.activeTabId ?? frame.id) === tab.id

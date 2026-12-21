@@ -218,6 +218,13 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
             target.removeEventListener("transitionend", onTransEnd)
             if (transitionTimer !== null) { clearTimeout(transitionTimer); transitionTimer = null }
           }
+        } else if (!reducedMotion && root.closest("[data-phone-sheet]")) {
+          // Phone overview sheets (Rooms/Desks) have no .phone-switcher-layer; wait past initial sheet paint settle before cloning live .window-body DOM (Row 1394).
+          transitionTimer = setTimeout(() => {
+            transitionTimer = null
+            if (cancelled) return
+            buildFrame = view.requestAnimationFrame(beginHydration)
+          }, 140)
         } else {
           buildFrame = view.requestAnimationFrame(beginHydration)
         }
