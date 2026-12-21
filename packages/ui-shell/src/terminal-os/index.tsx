@@ -1076,6 +1076,9 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     resolve: (creatingId: string, agent: import("@chariox/terminal-domain").AgentRef & { readonly title: string }) => popouts.changeWindows({ kind: "resolve", creatingId, room: { kernelId: agent.kernelId, roomId: agent.sessionId, agentId: agent.agentId, title: agent.title } }),
     drop: (creatingId: string) => popouts.changeWindows({ kind: "drop", creatingId }),
   }), [popouts.changeWindows])
+  const onSelectPhoneAssistant = useCallback((key: string) => setPhoneAssistant(current => current && { ...current, key, focused: true }), [])
+  const onClosePhoneAssistant = useCallback(() => setPhoneAssistant(null), [])
+  const machineNameOf = useCallback((id: string) => outline.find(kernel => kernel.id === id)?.name, [outline])
   useLayoutEffect(() => {
     if (!hasPhoneWindow) return
     host.dataset.phoneWindow = "true"
@@ -1117,8 +1120,8 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
           selectedId={phoneAssistant.key} openSequence={phoneAssistant.sequence} parkSequence={phoneAssistant.parkSequence} focused={phoneAssistant.focused}
           roomBrowser={roomBrowser}
           onOpenBrowserTab={openAssistantBrowserTab}
-          onSelect={key => setPhoneAssistant(current => current && { ...current, key, focused: true })}
-          onClose={() => setPhoneAssistant(null)} />}
+          onSelect={onSelectPhoneAssistant}
+          onClose={onClosePhoneAssistant} />}
       {ownerViewTab && <Suspense fallback={null}><LazyOwnerViewIndicator tabIdentity={ownerViewTab} navigator={navigator} kernelIds={outline.filter(kernel => kernel.availability.listed).map(kernel => kernel.id).join("\n")} principal={session.status === "ready" ? session.principal : null} host={host} /></Suspense>}
       {compact && !popouts.child ? <PhoneBarSlot key={desk?.id} desk={desk} frame={phoneFrame} name={shown && desk ? deskName(shown, desk) : "Desk"} totals={totals}
         cameraIndicator={phoneCameraIndicator}
@@ -1172,7 +1175,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
       {windowClose.confirmation}
       {uiSurface}
       <AgentPresenceLayer presence={uiPresence} />
-      <ShellPasskeyPopup machineName={id => outline.find(kernel => kernel.id === id)?.name} />
+      <ShellPasskeyPopup machineName={machineNameOf} />
       {!screenLocked ? incomingCallSurface : null}
       {banners ? (
         <banners.Host
@@ -1249,11 +1252,11 @@ const LazyDeviceLockScreen = lazy(() => import("./lock-screen.js"))
 const UninstallAppConfirm = lazy(() => import("./uninstall-app-confirm.js"))
 const phoneAssistantHost = deferredChunk("phone-assistant-host", () => import("./phone-assistant-host.js"))
 export const loadPhoneAssistantHost = phoneAssistantHost.load
-function PhoneAssistantHostSlot(props: Omit<ComponentProps<typeof import("./phone-assistant-host.js")["default"]>, "waitingSessions">) {
+const PhoneAssistantHostSlot = memo(function PhoneAssistantHostSlot(props: Omit<ComponentProps<typeof import("./phone-assistant-host.js")["default"]>, "waitingSessions">) {
   const chunk = useDeferredChunk(phoneAssistantHost)
   const waitingSessions = useWaitingAssistantSessions()
   return chunk === "loading" || chunk === "failed" ? null : <chunk.default {...props} waitingSessions={waitingSessions} />
-}
+})
 const phoneWarmup = [loadPhoneSheetControls, loadPhoneModelSheet, loadPhoneAssistantHost, loadAgentsPanelChunk, loadSettingsWindow, loadNotificationCenter]
 
 function closeAppViewTabs(state: ShellState, kernelId: KernelId, installationId: string): ShellState {
@@ -1460,8 +1463,10 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     if (!forgotten.saved) reportUiError("pane-place.forget", forgotten.reason)
   }), [navigator, closeRoom, panePlaces])
   useLayoutEffect(onPrepared, [onPrepared])
-  const actions: DesktopActions = {
-    popOutWindow: windowId => popOutWindow(state.activeDeskId, windowId),
+  const activeDeskIdRef = useRef(state.activeDeskId)
+  activeDeskIdRef.current = state.activeDeskId
+  const actions: DesktopActions = useMemo(() => ({
+    popOutWindow: windowId => popOutWindow(activeDeskIdRef.current, windowId),
     returnWindow,
     setFloatRect: (windowId, rect) => change(current => setFloatRect(current, windowId, rect)),
     focusWindow: windowId => { if (!focusPopout(windowId)) change(current => focusWindow(current, windowId)) },
@@ -1475,7 +1480,26 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     resizeSplit: (path, ratio) => change(current => resizeSplit(current, path, ratio)),
     moveTab: (sourceWindowId, tabId, targetWindowId, beforeTabId) => change(current => moveWindowTab(current, sourceWindowId, tabId, targetWindowId, beforeTabId)),
     detachTab: (windowId, tabId, besideWindowId) => change(current => detachWindowTab(current, windowId, tabId, besideWindowId)),
-  }
+  }), [popOutWindow, returnWindow, change, focusPopout, onCloseWindow])
+  const openDesktopApp = useCallback(
+    (app: MachineAppEntry) => openAppView(app.kernelId, app.installationId, app.name, app.windowMode),
+    [openAppView],
+  )
+  const desktopTabLabel = useCallback(
+    (tab: WindowTab) => tab.kind === "room" && typeof tab.roomId === "string"
+      ? roomContextLabel(outline.find(kernel => kernel.id === tab.kernel), tab.roomId, String(tab.title ?? tab.id))
+      : String(tab.title ?? tab.id),
+    [outline],
+  )
+  const desktopTabStatus = useCallback(
+    (tab: WindowTab) => {
+      const status = tab.kind === "room"
+        ? outline.find(kernel => kernel.id === tab.kernel)?.projects.flatMap(project => project.rooms).find(entry => entry.room.id === tab.roomId)?.room.status
+        : null
+      return status === "waiting" || status === "unread" ? status : null
+    },
+    [outline],
+  )
   // A listed Room offers its star in the gear menu; the Desktop's favourite tiles show what it sets.
   const roomFavorite = (tab: WindowTab): { favorite?: RoomFavorite } => {
     const kernel = outline.find(candidate => candidate.id === tab.kernel)
@@ -1538,7 +1562,7 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
   return <OpenAppContext.Provider value={openAppForNotification}><PaneAppLinkContext.Provider value={appLinkContext}>
     {prepared.desks.map(desk => {
       const deskActive = desk.id === state.activeDeskId
-      return <Desktop favorites={favorites} favoriteActions={favoriteActions} builtins={builtins} apps={desktopApps} openApp={app => openAppView(app.kernelId, app.installationId, app.name, app.windowMode)} key={desk.id} desk={desk} active={deskActive} compact={compact} actions={actions} tabLabel={tab => tab.kind === "room" && typeof tab.roomId === "string" ? roomContextLabel(outline.find(kernel => kernel.id === tab.kernel), tab.roomId, String(tab.title ?? tab.id)) : String(tab.title ?? tab.id)} tabStatus={tab => { const status = tab.kind === "room" ? outline.find(kernel => kernel.id === tab.kernel)?.projects.flatMap(project => project.rooms).find(entry => entry.room.id === tab.roomId)?.room.status : null; return status === "waiting" || status === "unread" ? status : null }} tabAudio={tabAudio} renderTab={(tab, windowId, focused, tabActive = true) => renderTab(tab, windowId, focused, deskActive && tabActive && !isTabPutAway(tab, desk.activeMachineId) && (!compact || desk.focusedWindowId === windowId))} />
+      return <Desktop favorites={favorites} favoriteActions={favoriteActions} builtins={builtins} apps={desktopApps} openApp={openDesktopApp} key={desk.id} desk={desk} active={deskActive} compact={compact} actions={actions} tabLabel={desktopTabLabel} tabStatus={desktopTabStatus} tabAudio={tabAudio} renderTab={(tab, windowId, focused, tabActive = true) => renderTab(tab, windowId, focused, deskActive && tabActive && !isTabPutAway(tab, desk.activeMachineId) && (!compact || desk.focusedWindowId === windowId))} />
     })}
   </PaneAppLinkContext.Provider></OpenAppContext.Provider>
 })

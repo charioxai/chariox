@@ -10489,3 +10489,16 @@ test("1394 Wave 101: Desktop memoizes with stable beginSwap, tabDrag, and placem
   ))
   assert.equal(desktopRenderTabCalls, baseDeskCalls, "Desktop must keep stable placed/tabDrag/beginSwap so unchanged visible WindowView skips re-render")
 })
+
+test("1394 Wave 102: ReadyDesktop memoizes DesktopActions and callbacks and root shell memoizes PhoneAssistantHostSlot and ShellPasskeyPopup machineName", async () => {
+  const { readFileSync } = await import("node:fs")
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /const PhoneAssistantHostSlot = memo\(function PhoneAssistantHostSlot/)
+  assert.match(indexSource, /const machineNameOf = useCallback\(\(id: string\) =>/)
+  assert.match(indexSource, /<ShellPasskeyPopup machineName=\{machineNameOf\} \/>/)
+  assert.match(indexSource, /const actions: DesktopActions = useMemo\(\(\) => \(\{/)
+  assert.match(indexSource, /const openDesktopApp = useCallback\(/)
+  assert.match(indexSource, /const desktopTabLabel = useCallback\(/)
+  assert.match(indexSource, /const desktopTabStatus = useCallback\(/)
+  assert.match(indexSource, /openApp=\{openDesktopApp\}[\s\S]*tabLabel=\{desktopTabLabel\} tabStatus=\{desktopTabStatus\}/)
+})
