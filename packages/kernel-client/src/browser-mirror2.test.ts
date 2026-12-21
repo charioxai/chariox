@@ -839,3 +839,36 @@ test('MP-08/MP-10/MP-11 native font requirements are bounded and target a known 
  validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],absent:['-apple-system','segoe ui']}]}),new Map())
  for(const absent of ['x',[1],['a"b'],['a\\b'],['a{b'],[''],['x'.repeat(129)],['a','a'],Array.from({length:65},(_,i)=>`f${i}`)])assert.throws(()=>validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],absent}]}as any),new Map()),/unsafe mirror fonts/)
 })
+
+test('Row 1449: BrowserMirror2Renderer binds, replaces, and clears src on <input type="image"> without touching other input types', () => {
+  const mkEl = (localName: string, type?: string) => {
+    const attributes = new Map<string, string>()
+    return { nodeType: 1, localName, type, attributes, setAttribute: (name: string, value: string) => attributes.set(name, value), removeAttribute: (name: string) => attributes.delete(name), addEventListener: () => {}, style: {} }
+  }
+  const iframe = mkEl('iframe'), container = { ownerDocument: { createElement: () => iframe }, append: () => {} }
+  const renderer = paintedRenderer(container as unknown as HTMLElement, async () => {}) as unknown as {
+    dom: Map<string, unknown>
+    records: Map<string, Mirror2Record>
+    resources: Map<string, string>
+    op(op: unknown, scrolls: unknown[]): void
+  }
+  const btn = mkEl('input', 'image'), txt = mkEl('input', 'text')
+  renderer.dom.set('n5', btn); renderer.records.set('n5', { id: 'n5', parent: 'n2', kind: 'element', tag: 'input', attrs: { type: 'image' } })
+  renderer.dom.set('n6', txt); renderer.records.set('n6', { id: 'n6', parent: 'n2', kind: 'element', tag: 'input', attrs: { type: 'text' } })
+  renderer.resources.set('r1', 'data:image/svg+xml;base64,AAA')
+  renderer.resources.set('r2', 'data:image/svg+xml;base64,BBB')
+
+  renderer.op({ op: 'res', id: 'n5', res: 'r1' }, [])
+  renderer.op({ op: 'res', id: 'n6', res: 'r1' }, [])
+  assert.equal(btn.attributes.get('src'), 'data:image/svg+xml;base64,AAA')
+  assert.equal(renderer.records.get('n5')?.res, 'r1')
+  assert.equal(txt.attributes.has('src'), false)
+
+  renderer.op({ op: 'res', id: 'n5', res: 'r2' }, [])
+  assert.equal(btn.attributes.get('src'), 'data:image/svg+xml;base64,BBB')
+  assert.equal(renderer.records.get('n5')?.res, 'r2')
+
+  renderer.op({ op: 'res', id: 'n5', res: null }, [])
+  assert.equal(btn.attributes.has('src'), false)
+  assert.equal(renderer.records.get('n5')?.res, undefined)
+})
