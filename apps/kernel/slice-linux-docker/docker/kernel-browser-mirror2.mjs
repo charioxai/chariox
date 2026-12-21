@@ -378,34 +378,52 @@ export class Mirror2 {
   }
   async world(tab, stream, patience) {
     const targetAt = timestamp();
-    const cached = this.host.browser.currentPageFrame?.(tab.target_id);
-    const { connection, sessionId } = cached ?? await this.host.browser.resolvePageTarget(tab.target_id);
+    const browser = this.host.browser;
+    const cached = browser.currentPageFrame?.(tab.target_id);
+    const { connection, sessionId } = cached ?? await browser.resolvePageTarget(tab.target_id);
     const frameTree = cached ? { frame: cached.frame } : (await connection.send('Page.getFrameTree', {}, sessionId, { timeoutMs: patience?.() })).frameTree;
-    if (frameTree?.frame?.loaderId !== tab.document_id) throw new Error('MP-11: stale mirror document');
+    if (frameTree?.frame?.loaderId !== tab.document_id) throw new BrowserActionError('stale_document_reference', 'MP-11: stale mirror document');
     this.host.timing?.('mirror2_world_target', targetAt);
+    const assertLive = () => {
+      const live = browser.documentIdsByTarget?.get(tab.target_id) ?? browser.currentPageFrame?.(tab.target_id)?.frame?.loaderId;
+      if (this.host.browser !== browser || connection.isOpen?.() === false ||
+          'connection' in browser && browser.connection !== connection ||
+          browser.sessionsByTarget && browser.sessionsByTarget.get(tab.target_id) !== sessionId ||
+          live && live !== tab.document_id)
+        throw new BrowserActionError('stale_document_reference', 'browser mirror document retired');
+    };
     const installAt = timestamp();
-    const world = await this.host.browser.ensureFocusWorld(connection, sessionId, tab.target_id, frameTree.frame, { timeoutMs: patience?.() });
-    if (!Number.isSafeInteger(world.contextId) || world.contextId <= 0) throw new Error('MP-11: mirror isolated world unavailable');
-    let precheckedLarge;
-    if (!world.mirror2Installed) {
-      // focusWorldSource pre-installs __charioxMirror2 on new documents; probe with a tiny expression and combine
-      // watchCss's size check to avoid re-sending and re-parsing the observer source on every navigation.
-      const probed = await connection.send('Runtime.evaluate', { expression: `({ ok: typeof globalThis.__charioxMirror2?.get === "function", large: document.readyState !== 'complete' || document.getElementsByTagName('*').length > 10000 })`, ...worldContext(world), returnByValue: true }, sessionId, { timeoutMs: patience?.() });
-      const value = !probed.exceptionDetails && probed.result?.value && typeof probed.result.value === 'object' ? probed.result.value : null;
-      if (value?.ok === true) {
-        world.mirror2Installed = true;
-        precheckedLarge = Boolean(value.large);
-      } else {
-        const installed = await connection.send('Runtime.evaluate', { expression: `typeof globalThis.__charioxMirror2?.get === "function" || ${mirror2ObserverExpression()}`, ...worldContext(world), returnByValue: true }, sessionId, { timeoutMs: patience?.() });
-        if (installed.exceptionDetails || installed.result?.value !== true) throw new Error('MP-11: mirror observer unavailable');
-        world.mirror2Installed = true;
+    let out;
+    try {
+      const world = await browser.ensureFocusWorld(connection, sessionId, tab.target_id, frameTree.frame, { timeoutMs: patience?.() });
+      if (!Number.isSafeInteger(world.contextId) || world.contextId <= 0) throw new Error('MP-11: mirror isolated world unavailable');
+      let precheckedLarge;
+      if (!world.mirror2Installed) {
+        // focusWorldSource pre-installs __charioxMirror2 on new documents; probe with a tiny expression and combine
+        // watchCss's size check to avoid re-sending and re-parsing the observer source on every navigation.
+        const probed = await connection.send('Runtime.evaluate', { expression: `({ ok: typeof globalThis.__charioxMirror2?.get === "function", large: document.readyState !== 'complete' || document.getElementsByTagName('*').length > 10000 })`, ...worldContext(world), returnByValue: true }, sessionId, { timeoutMs: patience?.() });
+        const value = !probed.exceptionDetails && probed.result?.value && typeof probed.result.value === 'object' ? probed.result.value : null;
+        if (value?.ok === true) {
+          world.mirror2Installed = true;
+          precheckedLarge = Boolean(value.large);
+        } else {
+          const installed = await connection.send('Runtime.evaluate', { expression: `typeof globalThis.__charioxMirror2?.get === "function" || ${mirror2ObserverExpression()}`, ...worldContext(world), returnByValue: true }, sessionId, { timeoutMs: patience?.() });
+          if (installed.exceptionDetails || installed.result?.value !== true) throw new Error('MP-11: mirror observer unavailable');
+          world.mirror2Installed = true;
+        }
       }
+      this.host.timing?.('mirror2_world_install', installAt);
+      out = { connection, sessionId, contextId: world.contextId, uniqueContextId: world.uniqueContextId, navigatedAt: cached?.navigatedAt, frame: frameTree.frame, ref: observerRef(stream) };
+      const cssAt = timestamp();
+      await this.watchCss(out, frameTree.frame.id, stream.id, patience, precheckedLarge);
+      this.host.timing?.('mirror2_world_css', cssAt);
+    } catch (error) {
+      assertLive();
+      if (error?.code === 'browser_cdp_timeout') throw error;
+      try { await assertCurrentDocument(connection, sessionId, tab.target_id, tab.document_id); }
+      catch (checkError) { if (checkError?.code === 'stale_document_reference') throw checkError; assertLive(); }
+      throw error;
     }
-    this.host.timing?.('mirror2_world_install', installAt);
-    const out = { connection, sessionId, contextId: world.contextId, uniqueContextId: world.uniqueContextId, navigatedAt: cached?.navigatedAt, frame: frameTree.frame, ref: observerRef(stream) };
-    const cssAt = timestamp();
-    await this.watchCss(out, frameTree.frame.id, stream.id, patience, precheckedLarge);
-    this.host.timing?.('mirror2_world_css', cssAt);
     return out;
   }
   // F5: the faces the page made by script (browser-page-fonts.mjs) reach the world before its snapshot or next drain,

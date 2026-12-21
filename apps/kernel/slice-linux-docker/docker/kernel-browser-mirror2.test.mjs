@@ -5075,3 +5075,157 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('MP-08/MP-10 Row 1449: navigation during Mirror2.world() setup maps to stale_document_reference and retries on the new document', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const { BrowserActionError } = await import('./browser-controller-actions.mjs');
+  // 1. Ordered navigation event already arrived during world() Runtime.evaluate probe -> zero Page.getFrameTree query, mirror.next() retries on D2.
+  {
+    let frameTreeQueries = 0;
+    const docs = new Map([['T', 'D1']]);
+    let currentFrame = { connection: null, sessionId: 's1', frame: { id: 'F1', loaderId: 'D1', url: 'https://a.test/redir' } };
+    const connection = {
+      isOpen: () => true,
+      send: async (method, params) => {
+        if (method === 'Page.getFrameTree') { frameTreeQueries++; return { frameTree: { frame: currentFrame.frame } }; }
+        if (method === 'Runtime.evaluate' && params.uniqueContextId === 'u-d1') {
+          docs.set('T', 'D2');
+          currentFrame = { connection, sessionId: 's1', frame: { id: 'F1', loaderId: 'D2', url: 'https://a.test/dest' } };
+          throw Object.assign(new Error('Runtime.evaluate: uniqueContextId not found'), { code: 'browser_cdp_command_failed' });
+        }
+        if (method === 'Runtime.evaluate' && params.uniqueContextId === 'u-d2') {
+          return { result: { value: { ok: true, large: false } } };
+        }
+        return {};
+      },
+    };
+    currentFrame.connection = connection;
+    const browser = {
+      connection,
+      documentIdsByTarget: docs,
+      sessionsByTarget: new Map([['T', 's1']]),
+      currentPageFrame: () => currentFrame,
+      ensureFocusWorld: async (_c, _s, _t, frame) => ({
+        contextId: frame.loaderId === 'D1' ? 2 : 3,
+        uniqueContextId: frame.loaderId === 'D1' ? 'u-d1' : 'u-d2',
+      }),
+    };
+    const host = {
+      generation: 1,
+      protection: { unknown: false, values: [], targets: [] },
+      tabs: new Map([['tab-1', { tab_id: 'tab-1', target_id: 'T', document_id: 'D1', url: 'https://a.test/redir' }]]),
+      scales: new Map([['tab-1', 2]]),
+      pageSize: () => ({ width: 768, height: 842 }),
+      layoutRevision: () => 0,
+      mirrorTarget: async () => ({ tab_id: 'tab-1', target_id: 'T', document_id: currentFrame.frame.loaderId, url: currentFrame.frame.url }),
+      browser,
+    };
+    const service = new MirrorService(host);
+    const stream = service.v2.stream({
+      id: 'sub-world-retry', version: 2, tab_id: 'tab-1', scope: 'owner',
+      expires: Date.now() + 60000, policy: null, releaseRender: async () => {}, initialDocument: 'D0', density: 2,
+    });
+    service.streams.set(stream.id, stream);
+    service.v2.css = { watch: async () => {}, release() {} };
+    service.v2.syncScriptFonts = async () => {};
+    service.v2.protectTargets = async () => {};
+    service.v2.prefetchSheets = () => {};
+    service.v2.markClosedHosts = async () => false;
+    service.v2.sheetOps = async () => [];
+    service.v2.askWheel = async () => false;
+    service.v2.tiles = async () => [];
+    service.v2.frames = {
+      attach: async () => ({ records: [], ops: [], opaque: [], sheetOps: [], resources: [] }),
+      drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [] }),
+      project: (_s, src) => src,
+      hasPendingSheets: () => false,
+    };
+    service.v2.snapshotOnce = async (world) => ({
+      root: 'n1', title: 'Dest', snapshot_complete: true, scroll: [0, 0],
+      focused: null, focus_visible: false, selection: null, fragment: null,
+      page_wheel: false, media_playing: false, font_failures: [], loaded: 0,
+      nodes: [{ id: 'n1', parent: null, kind: 'element', tag: 'html', attrs: [] }], ops: [], sheets: [], resources: [],
+      changed: [], full_pending: 0, doc: world.frame.loaderId,
+    });
+    try {
+      const pkt = await service.v2.next(stream, { subscription_id: stream.id, generation: 1, after_sequence: 0, wait_ms: 500 }, 'owner');
+      assert.equal(pkt.document_id, 'D2', 'credit must retry on D2 instead of rejecting with uniqueContextId not found');
+      assert.equal(pkt.reset, true);
+      assert.equal(pkt.fallback ?? null, null);
+      assert.equal(frameTreeQueries, 0, 'ordered navigation event already proved retirement; no Page.getFrameTree query needed');
+    } finally {
+      service.clear();
+      clearInterval(service.expiry);
+    }
+  }
+
+  // 2. Navigation committed in Chrome ahead of ordered event -> assertCurrentDocument sees D2 and throws stale_document_reference.
+  {
+    const connection = {
+      isOpen: () => true,
+      send: async (method) => {
+        if (method === 'Runtime.evaluate') throw Object.assign(new Error('Runtime.evaluate: uniqueContextId not found'), { code: 'browser_cdp_command_failed' });
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'F1', loaderId: 'D2' } } };
+        return {};
+      },
+    };
+    const host = {
+      browser: {
+        connection,
+        currentPageFrame: () => ({ connection, sessionId: 's1', frame: { id: 'F1', loaderId: 'D1' } }),
+        ensureFocusWorld: async () => ({ contextId: 2, uniqueContextId: 'u-d1' }),
+      },
+    };
+    const mirror = new Mirror2({ host });
+    await assert.rejects(
+      mirror.world({ target_id: 'T', document_id: 'D1' }, { id: 's' }),
+      error => error instanceof BrowserActionError && error.code === 'stale_document_reference',
+    );
+  }
+
+  // 3. Stale cached loaderId at world() entry throws stale_document_reference (with MP-11 message preserved).
+  {
+    const connection = { isOpen: () => true, send: async () => ({}) };
+    const host = {
+      browser: {
+        connection,
+        currentPageFrame: () => ({ connection, sessionId: 's1', frame: { id: 'F1', loaderId: 'D2' } }),
+      },
+    };
+    const mirror = new Mirror2({ host });
+    await assert.rejects(
+      mirror.world({ target_id: 'T', document_id: 'D1' }, { id: 's' }),
+      error => error instanceof BrowserActionError && error.code === 'stale_document_reference' && /MP-11: stale mirror document/.test(error.message),
+    );
+  }
+
+  // 4. Busy timeout on same document propagates browser_cdp_timeout without querying Page.getFrameTree, and real non-nav error propagates unchanged.
+  for (const kind of ['timeout', 'other']) {
+    let frameTreeQueries = 0;
+    const connection = {
+      isOpen: () => true,
+      send: async (method) => {
+        if (method === 'Page.getFrameTree') { frameTreeQueries++; return { frameTree: { frame: { id: 'F1', loaderId: 'D1' } } }; }
+        if (method === 'Runtime.evaluate') {
+          throw Object.assign(new Error(kind === 'timeout' ? 'timed out' : 'internal failure'), { code: kind === 'timeout' ? 'browser_cdp_timeout' : 'browser_cdp_command_failed' });
+        }
+        return {};
+      },
+    };
+    const host = {
+      browser: {
+        connection,
+        documentIdsByTarget: new Map([['T', 'D1']]),
+        sessionsByTarget: new Map([['T', 's1']]),
+        currentPageFrame: () => ({ connection, sessionId: 's1', frame: { id: 'F1', loaderId: 'D1' } }),
+        ensureFocusWorld: async () => ({ contextId: 2, uniqueContextId: 'u-d1' }),
+      },
+    };
+    const mirror = new Mirror2({ host });
+    await assert.rejects(
+      mirror.world({ target_id: 'T', document_id: 'D1' }, { id: 's' }),
+      error => !(error instanceof BrowserActionError) && error.code === (kind === 'timeout' ? 'browser_cdp_timeout' : 'browser_cdp_command_failed'),
+    );
+    assert.equal(frameTreeQueries, kind === 'timeout' ? 0 : 1);
+  }
+});

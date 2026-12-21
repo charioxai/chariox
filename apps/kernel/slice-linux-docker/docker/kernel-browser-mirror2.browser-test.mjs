@@ -4359,3 +4359,40 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10 Row 1449: navigation committing mid-Mirror2.world() retries on the destination document instead of failing with uniqueContextId not found', () => mirrored(
+  '<title>Start</title><p>start</p>',
+  async ({ host, next, evaluate, tab_id, generation }) => {
+    const first = await next();
+    assert.equal(first.reset, true);
+    const origin = await evaluate('location.origin');
+    await host.request({ op: 'navigate', tab_id, generation, url: `${origin}/bounce` });
+    const bounceDoc = host.tabs.get(tab_id).document_id;
+    const origEnsure = host.browser.ensureFocusWorld.bind(host.browser);
+    let hookFired = false;
+    host.browser.ensureFocusWorld = async (connection, sessionId, targetId, frame, opts) => {
+      const world = await origEnsure(connection, sessionId, targetId, frame, opts);
+      if (!hookFired && frame?.loaderId === bounceDoc) {
+        hookFired = true;
+        delete world.mirror2Installed;
+        const moved = host.browser.whenDocumentMoves(targetId, bounceDoc);
+        await connection.send('Page.navigate', { url: `${origin}/final` }, sessionId);
+        await moved.promise;
+      }
+      return world;
+    };
+    try {
+      const pkt = await next(1000);
+      assert.equal(hookFired, true, 'fixture must trigger real Chrome navigation mid-world()');
+      assert.equal(pkt.reset, true);
+      assert.equal(pkt.fallback ?? null, null);
+      assert.ok(JSON.stringify(pkt.nodes).includes('arrived-final'), 'same mirror_next credit must deliver destination document');
+    } finally {
+      host.browser.ensureFocusWorld = origEnsure;
+    }
+  },
+  {
+    '/bounce': { type: 'text/html', body: '<!doctype html><title>Bounce</title><p>bounce</p>' },
+    '/final': { type: 'text/html', body: '<!doctype html><title>Final</title><main id="dest">arrived-final</main>' },
+  },
+));
