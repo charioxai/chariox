@@ -9,8 +9,8 @@ import { STRIP_HEIGHT, type UnplacedClick } from "./band-gestures.js"
  * before the band's first frame waits the same way and is placed at that frame's size. */
 export class BandKeyOutbox {
   private held: { input: KernelBrowserInput | UnplacedClick; at: number; aim?: string }[] = []
-  /** A click was evicted (count bound or age): keys typed after it were meant for its focus and must not reach the previous one. */
-  private lost = false
+  /** Timestamp of an evicted click whose dependent keys must not reach the previous focus (bounded by maxAgeMs and cleared on drain). */
+  private lostAt: number | undefined
   /** When and where each input was first taken: a refused delivery that comes back keeps its original deadline. */
   private readonly origins = new WeakMap<KernelBrowserInput, { at: number; aim?: string }>()
 
@@ -20,40 +20,39 @@ export class BandKeyOutbox {
    * (an entry past the age bound stops counting, so a refusal that never clears cannot hold the band forever). */
   get pending(): boolean {
     this.prune()
-    return this.held.length > 0 || this.lost
+    return this.held.length > 0 || this.lostAt !== undefined
   }
 
-  clear(): void { this.held = []; this.lost = false }
+  clear(): void { this.held = []; this.lostAt = undefined }
 
   private evict(count: number): void {
     if (count <= 0) return
     const limit = Math.min(count, this.held.length)
     for (let i = 0; i < limit; i += 1) {
-      if (this.held[i]!.aim !== undefined) {
-        this.lost = true
-        break
-      }
+      if (this.held[i]!.aim !== undefined) this.lostAt = this.held[i]!.at
     }
     this.held.splice(0, limit)
-    if (!this.lost) return
+    if (this.lostAt === undefined) return
     const next = this.held.findIndex(entry => entry.aim !== undefined)
     this.held.splice(0, next < 0 ? this.held.length : next)
-    if (next >= 0) this.lost = false
+    if (next >= 0) this.lostAt = undefined
   }
 
   private prune(): void {
-    if (this.held.length === 0) return
     const oldest = this.options.now() - this.options.maxAgeMs
+    if (this.lostAt !== undefined && this.lostAt < oldest) this.lostAt = undefined
+    if (this.held.length === 0) return
     const keep = this.held.findIndex(entry => entry.at >= oldest)
     this.evict(keep < 0 ? this.held.length : keep)
+    if (this.lostAt !== undefined && this.lostAt < oldest) this.lostAt = undefined
   }
 
   push(input: KernelBrowserInput, aim?: string): boolean {
     const click = input.kind === "click" && !input.button && aim !== undefined
     if (input.kind !== "text" && input.kind !== "key" && !click) return false
     this.prune()
-    if (click) this.lost = false
-    else if (this.lost) return true // meant for a click that is gone
+    if (click) this.lostAt = undefined
+    else if (this.lostAt !== undefined) return true // meant for a click that is gone
     const origin = this.origins.get(input) ?? { at: this.options.now(), aim: click ? aim : undefined }
     this.origins.set(input, origin)
     this.held.push({ input, ...origin })
@@ -64,7 +63,7 @@ export class BandKeyOutbox {
   /** A primary click with no band size yet (`aim` ""): the keys typed after it wait behind it. */
   place(click: UnplacedClick): void {
     this.prune()
-    this.lost = false
+    this.lostAt = undefined
     this.held.push({ input: click, at: this.options.now(), aim: "" })
     if (this.held.length > this.options.max) this.evict(this.held.length - this.options.max)
   }
@@ -72,15 +71,16 @@ export class BandKeyOutbox {
   drain(aim?: string): KernelBrowserInput[] {
     this.prune()
     const now = this.options.now(), out: KernelBrowserInput[] = []
-    let aimed = true
+    let aimed = this.lostAt === undefined
     for (const { input, at, aim: was } of this.held) {
       const target = typeof input === "function" ? placed(input, aim) : was === undefined ? input : reaim(input, was, aim)
-      if (was !== undefined) { aimed = !!target && now - at <= (this.options.pointerMaxAgeMs ?? 2000); this.lost = !aimed }
+      if (was !== undefined) aimed = !!target && now - at <= (this.options.pointerMaxAgeMs ?? 2000)
       // A re-aimed click is a new object: if the band refuses it again it keeps the first click's deadline.
       if (target && target !== input) this.origins.set(target, { at, aim })
-      if (aimed && now - at <= this.options.maxAgeMs) out.push(target!)
+      if (aimed && target && now - at <= this.options.maxAgeMs) out.push(target)
     }
     this.held = []
+    this.lostAt = undefined
     return out
   }
 }
