@@ -43,7 +43,7 @@ def test_local_ui_preferred_when_bundle_present():
             '    if [ "$1" = "--top-inset" ]; then inset="&top_inset=$2"; shift; fi\n'
             "    shift\n"
             "  done\n"
-            '  printf "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1%s&machine=kernel-phone#local_ui_ticket=tok123\\n" "$inset"\n'
+            '  printf "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1%s&machine=kernel-phone\\n" "$inset"\n'
             "  exit 0\n"
             "fi\n"
             "exit 1\n"
@@ -57,12 +57,12 @@ def test_local_ui_preferred_when_bundle_present():
             "CHARIOX_KIOSK_URL": "https://staging.chariox.com/terminal?kiosk=1&top_inset=32",
         }
         url = extract_app_url(env)
-        assert url == "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32&machine=kernel-phone#local_ui_ticket=tok123", url
+        assert url == "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32&machine=kernel-phone", url
 
         # AT-SPI mode preserves local_wifi=1 before #fragment.
         env["CHARIOX_KIOSK_AT_SPI"] = "1"
         url_atspi = extract_app_url(env)
-        assert url_atspi == "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32&machine=kernel-phone&local_wifi=1#local_ui_ticket=tok123", url_atspi
+        assert url_atspi == "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32&machine=kernel-phone&local_wifi=1", url_atspi
 
         # Without local UI bundle, falls back cleanly to CHARIOX_KIOSK_URL.
         env["CHARIOX_KERNEL_UI_DIR"] = str(tmp_path / "missing-ui")
@@ -88,7 +88,7 @@ def test_kiosk_start_loopback_probe_policy():
             and p.password is None
         )
 
-    assert is_loopback_http("http://127.0.0.1:44123/terminal?local_ui=1#local_ui_ticket=abc")
+    assert is_loopback_http("http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1")
     assert not is_loopback_http("http://localhost:44123/terminal?local_ui=1")
     assert not is_loopback_http("http://127.0.0.1/terminal?local_ui=1")
     assert not is_loopback_http("http://user:pass@127.0.0.1:44123/terminal")
@@ -96,7 +96,7 @@ def test_kiosk_start_loopback_probe_policy():
     assert not is_loopback_http("https://staging.chariox.com/terminal")
 
 
-def test_kiosk_start_ticket_refresh_and_backoff():
+def test_kiosk_start_launch_refresh_and_backoff():
     """Execute the real _refresh_local_ui_url and _retry_delay_secs helpers from kiosk-start."""
     import ast
     from urllib.parse import parse_qs
@@ -131,15 +131,15 @@ def test_kiosk_start_ticket_refresh_and_backoff():
             '  if [ "$1" = "--top-inset" ]; then inset="&top_inset=$2"; shift; fi\n'
             "  shift\n"
             "done\n"
-            'printf "http://127.0.0.1:$((45000 + n))/terminal?local_ui=1&kiosk=1%s&machine=kernel-phone#local_ui_ticket=fresh-$n\\n" "$inset"\n'
+            'printf "http://127.0.0.1:$((45000 + n))/terminal?local_ui=1&kiosk=1%s&machine=kernel-phone-$n\\n" "$inset"\n'
         )
         fake_kernel.chmod(0o755)
 
-        stale = "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32&local_wifi=1&machine=kernel-phone#local_ui_ticket=old-1"
+        stale = "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32&local_wifi=1&machine=kernel-phone"
         fresh1 = refresh(stale, home=str(home))
-        assert fresh1 == "http://127.0.0.1:45001/terminal?local_ui=1&kiosk=1&top_inset=32&machine=kernel-phone&local_wifi=1#local_ui_ticket=fresh-1", fresh1
+        assert fresh1 == "http://127.0.0.1:45001/terminal?local_ui=1&kiosk=1&top_inset=32&machine=kernel-phone-1&local_wifi=1", fresh1
         fresh2 = refresh(fresh1, home=str(home))
-        assert fresh2 == "http://127.0.0.1:45002/terminal?local_ui=1&kiosk=1&top_inset=32&machine=kernel-phone&local_wifi=1#local_ui_ticket=fresh-2", fresh2
+        assert fresh2 == "http://127.0.0.1:45002/terminal?local_ui=1&kiosk=1&top_inset=32&machine=kernel-phone-2&local_wifi=1", fresh2
         assert fresh2 != fresh1
 
         # Non-loopback URLs are untouched and never invoke chariox-kernel.
@@ -185,7 +185,7 @@ def test_kiosk_start_follows_restarted_kernel():
         assert identity(str(ep)) == first
         assert not replaced(first, identity(str(ep))), "the same run must never relaunch the browser"
         ep.unlink()
-        assert not replaced(first, identity(str(ep))), "a stopped kernel cannot mint a ticket: keep waiting"
+        assert not replaced(first, identity(str(ep))), "a stopped kernel cannot arm a launch: keep waiting"
         publish(43120)
         assert replaced(first, identity(str(ep))), "a new kernel run must relaunch the browser"
         assert not replaced(None, identity(str(ep))), "without a recorded run there is nothing to compare"
@@ -205,7 +205,7 @@ def test_lockdown_url_allowlist_has_no_invalid_port_wildcard():
 if __name__ == "__main__":
     test_local_ui_preferred_when_bundle_present()
     test_kiosk_start_loopback_probe_policy()
-    test_kiosk_start_ticket_refresh_and_backoff()
+    test_kiosk_start_launch_refresh_and_backoff()
     test_kiosk_start_follows_restarted_kernel()
     test_lockdown_url_allowlist_has_no_invalid_port_wildcard()
     print("PASS local-ui-launch-test.py (5/5)")

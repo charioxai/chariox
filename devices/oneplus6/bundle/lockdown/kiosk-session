@@ -20,7 +20,8 @@ restart_phoc() {
 
 # Prefer the phone's locally served UI bundle on 127.0.0.1 (unified local_browser Mode A:
 # zero Cloud dependency offline, direct /v1/browser to the phone's own kernel).
-# Falls back to CHARIOX_KIOSK_URL when no local UI bundle is installed.
+# Falls back to CHARIOX_KIOSK_URL when no local UI bundle is installed. `--url` arms one single-use launch that the
+# page claims as this OS user; the URL holds no secret. Never put one in it: every process reads Chromium's command line.
 kiosk_top_inset() {
 	query=${CHARIOX_KIOSK_URL#*\?}
 	[ "$query" != "$CHARIOX_KIOSK_URL" ] || return 0

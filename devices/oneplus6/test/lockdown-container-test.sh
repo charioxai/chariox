@@ -5,6 +5,8 @@
 # (greetd initial session, an existing encrypted keyring moved aside once); and shellcheck.
 # The image has a GRUB stand-in: /etc/default/grub, and an update-grub that writes /boot/grub/grub.cfg from it.
 #   devices/oneplus6/test/lockdown-container-test.sh        (needs docker; about 5 minutes the first time)
+# With KIOSK_KERNEL=<linux chariox-kernel> and KIOSK_WEB_UI=<local UI bundle dir> it also signs the real kiosk in to
+# that kernel and checks that no command line carries a secret (kiosk-local-ui-argv-in-container.sh).
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 image=chariox-lockdown-test:trixie
@@ -26,3 +28,7 @@ docker run --rm -v "$here:/src:ro" "$image" bash /src/test/autologin-in-containe
 docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-startup-in-container.sh
 docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-kernel-restart-in-container.sh
 docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-osk-gate-in-container.sh
+if [ -n "${KIOSK_KERNEL:-}" ] && [ -n "${KIOSK_WEB_UI:-}" ]; then
+  docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" -v "$KIOSK_KERNEL:/kernel/chariox-kernel:ro" \
+    -v "$KIOSK_WEB_UI:/web-ui:ro" "$image" bash /src/test/kiosk-local-ui-argv-in-container.sh
+fi

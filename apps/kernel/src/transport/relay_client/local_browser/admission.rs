@@ -200,7 +200,7 @@ async fn handle_http_request(
         return handle_websocket_upgrade(direct, endpoint, sessions, peer, req);
     }
     if let Some(local_ui_state) = direct.local_ui_state() {
-        return local_ui::handle_http(&direct, &local_ui_state, req).await;
+        return local_ui::handle_http(&direct, &local_ui_state, peer, req).await;
     }
     refuse(peer, "local browser path is not admitted");
     local_ui::plain_response(StatusCode::FORBIDDEN, "Forbidden")
