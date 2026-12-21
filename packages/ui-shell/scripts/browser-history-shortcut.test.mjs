@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url"
 const here = path.dirname(fileURLToPath(import.meta.url))
 const root = path.resolve(here, "../../..")
 const require = createRequire(import.meta.url)
-const esbuild = require(process.env.ESBUILD_MODULE || path.join(root, "node_modules/esbuild"))
+const esbuild = require(process.env.ESBUILD_MODULE || "esbuild")
 
 async function loadHistoryShortcutModule() {
   const built = await esbuild.build({
