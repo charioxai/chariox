@@ -911,6 +911,32 @@ test('Row 342 F3: prefetched stylesheet reads serve only their own document, and
  assert.equal(await mirror.crossOriginSheet(late,'https://cdn.example/c.css'),'.late{color:blue}');
 });
 
+test('Row 1449: BrowserResponseBodies ignores 4xx/5xx/204/206 and HEAD responses while keeping 200/304 entries',async()=>{
+ const bodies=new BrowserResponseBodies(),ev=(method,params)=>bodies.observe({sessionId:'S',method,params});
+ const url='https://cdn.example/hero.png';
+ ev('Network.requestWillBeSent',{requestId:'ok1',frameId:'F',loaderId:'D1',type:'Image',request:{url,method:'GET'}});
+ ev('Network.responseReceived',{requestId:'ok1',frameId:'F',loaderId:'D1',type:'Image',response:{url,status:200}});
+ ev('Network.loadingFinished',{requestId:'ok1'});
+ for(const [reqId,status,method] of [['err503',503,'GET'],['err404',404,'GET'],['empty204',204,'GET'],['partial206',206,'GET'],['head200',200,'HEAD'],['opt200',200,'OPTIONS']]){
+  ev('Network.requestWillBeSent',{requestId:reqId,frameId:'F',loaderId:'D1',type:'Image',request:{url,method}});
+  ev('Network.responseReceived',{requestId:reqId,frameId:'F',loaderId:'D1',type:'Image',response:{url,status}});
+  ev('Network.loadingFinished',{requestId:reqId});
+ }
+ const cachedUrl='https://cdn.example/revalidated.png';
+ ev('Network.requestWillBeSent',{requestId:'ok304',frameId:'F',loaderId:'D1',type:'Image',request:{url:cachedUrl,method:'GET'}});
+ ev('Network.responseReceived',{requestId:'ok304',frameId:'F',loaderId:'D1',type:'Image',response:{url:cachedUrl,status:304}});
+ ev('Network.loadingFinished',{requestId:'ok304'});
+ const badCss='https://cdn.example/missing.css';
+ ev('Network.requestWillBeSent',{requestId:'badcss',frameId:'F',loaderId:'D1',type:'Stylesheet',request:{url:badCss,method:'GET'}});
+ ev('Network.responseReceived',{requestId:'badcss',frameId:'F',loaderId:'D1',type:'Stylesheet',response:{url:badCss,status:404}});
+ ev('Network.loadingFinished',{requestId:'badcss'});
+ const world={sessionId:'S',frame:{id:'F',loaderId:'D1'},connection:{async send(method,params){if(method==='Network.getResponseBody')return {body:`body:${params.requestId}`,base64Encoded:false};throw Error(method);}}};
+ assert.equal((await bodies.read(world,url))?.toString('utf8'),'body:ok1');
+ assert.equal((await bodies.read(world,cachedUrl))?.toString('utf8'),'body:ok304');
+ assert.equal(await bodies.read(world,badCss),null);
+ assert.deepEqual(bodies.stylesheets(world),[]);
+});
+
 // Row 487: a layout reset (the person resized the window) snapshots the same document again; its sheets' bytes are the
 // same, so they are read once per document (github.com: 8 sheet reads of ~85 ms per resize), never from another document.
 // Row 487 on #1678's sheet path (union14): the page answers its compatibility mode, parses the sheets the kernel's

@@ -29,12 +29,13 @@ async function mirrored(html, run, routes = {}, initialOptions = {}, environment
   const root = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "mirror2-")), requested = [];
   const server = createServer((request, response) => {
     requested.push(request.url);
-    const port = String(server.address().port), own = routes[request.url];
+    const port = String(server.address().port), spec = routes[request.url];
+    const own = typeof spec === "function" ? spec(request) : spec;
     // A route with `cookie` answers `denied` to a request without that cookie (an image behind the page's sign-in);
     // one with `referer` answers `denied` to a request whose Referer is not that path (an image only its own page may load).
     const refused = own?.cookie && !(request.headers.cookie ?? "").split(/;\s*/).includes(own.cookie) || own?.referer && new URL(request.headers.referer ?? "http://none/").pathname !== own.referer;
     const route = refused ? own.denied : own;
-    if (route) { response.setHeader("Content-Type", route.type); for (const [name, value] of Object.entries(route.headers ?? {})) response.setHeader(name, value); const send = () => response.end(route.binary ?? route.body.replaceAll("PORT", port)); if (route.delay_ms) setTimeout(send, route.delay_ms); else send(); return; }
+    if (route) { if (route.status) response.statusCode = route.status; response.setHeader("Content-Type", route.type); for (const [name, value] of Object.entries(route.headers ?? {})) response.setHeader(name, value); const send = () => response.end(route.binary ?? route.body.replaceAll("PORT", port)); if (route.delay_ms) setTimeout(send, route.delay_ms); else send(); return; }
     response.setHeader("Content-Type", "text/html"); response.end(`<!doctype html>${html.replaceAll("PORT", port)}`);
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -4358,4 +4359,43 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
     assert.equal(await haloLease.isCurrent(), false, 'behind-video backdrop canvas lease must retire');
   },
   {},
+));
+
+test('Row 1449: a later 503 response for an image URL never overwrites the valid 200 body in BrowserResponseBodies', () => mirrored(
+  `<div id="slot"></div>`,
+  async ({ next, evaluate }) => {
+    await next();
+    // Load the image off-DOM (200 no-store), then hit the same URL with a 503 no-store error,
+    // and only then append the decoded <img> so materializeWorld reads from BrowserResponseBodies.
+    const status = await evaluate(`(async () => {
+      const img = new Image();
+      img.width = 24; img.height = 24;
+      await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; img.src = '/hero.svg'; });
+      const res = await fetch('/hero.svg', { cache: 'no-store' });
+      await res.text();
+      const errStatus = res.status;
+      document.getElementById('slot').appendChild(img);
+      return errStatus;
+    })()`);
+    assert.equal(status, 503);
+    const delivered = [];
+    for (let i = 0; i < 12; i++) {
+      const p = await next(400).catch(() => null);
+      if (!p) continue;
+      delivered.push(...(p.resources ?? []));
+      if (delivered.some(r => Buffer.from(r.data_base64, 'base64').toString('utf8').includes('#112233'))) break;
+    }
+    assert(
+      delivered.some(r => Buffer.from(r.data_base64, 'base64').toString('utf8').includes('#112233')),
+      `valid 200 SVG body must still be delivered after later 503 response (got ${delivered.length} resources)`,
+    );
+  },
+  (() => {
+    let hits = 0;
+    return {
+      '/hero.svg': () => (++hits === 1
+        ? { status: 200, type: 'image/svg+xml', headers: { 'Cache-Control': 'no-store' }, body: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#112233"/></svg>' }
+        : { status: 503, type: 'text/html', headers: { 'Cache-Control': 'no-store' }, body: '<html>503 rate limited</html>' }),
+    };
+  })(),
 ));
