@@ -1,12 +1,33 @@
 import { isSshTerminal } from "./clipboard.js"
 import { openExternalUrl } from "./external-url.js"
 
+function hasUnsafeUrlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (
+      code <= 0x20
+      || code === 0x5c
+      || code === 0x7f
+      || (code >= 0x80 && code <= 0x9f)
+      || /\s/.test(value[i]!)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 /** Only complete web URLs, never terminal controls or alternate URL schemes. */
 export function providerLoginUrl(value: string): string | null {
-  if (/[\s\u0000-\u001f\u007f\\]/u.test(value)) return null
+  if (typeof value !== "string" || value.length === 0 || hasUnsafeUrlChar(value)) return null
   try {
     const url = new URL(value)
-    return ["https:", "http:"].includes(url.protocol) && !url.username && !url.password ? value : null
+    return ["https:", "http:"].includes(url.protocol)
+      && url.hostname.length > 0
+      && !url.username
+      && !url.password
+      ? value
+      : null
   } catch { return null }
 }
 
@@ -32,10 +53,24 @@ export function createProviderLoginLinkOpener(deps = {
   openUrl: openExternalUrl,
 }) {
   const opened = new Set<string>()
+  const inFlight = new Set<string>()
   return async (url: string, options: ProviderLoginLinkOptions = {}): Promise<boolean> => {
-    if (!providerLoginUrl(url) || !options.autoOpen || !deps.localDesktop() || opened.has(url)) return false
-    const success = await deps.openUrl(url)
-    if (success) opened.add(url)
-    return success
+    if (
+      !providerLoginUrl(url)
+      || !options.autoOpen
+      || !deps.localDesktop()
+      || opened.has(url)
+      || inFlight.has(url)
+    ) {
+      return false
+    }
+    inFlight.add(url)
+    try {
+      const success = await deps.openUrl(url)
+      if (success) opened.add(url)
+      return success
+    } finally {
+      inFlight.delete(url)
+    }
   }
 }

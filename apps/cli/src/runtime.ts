@@ -34,7 +34,12 @@ const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
 }
 
 function formatProviderDisplayName(raw: string): string {
-  return PROVIDER_DISPLAY_NAMES[raw.toLowerCase()] ?? (raw[0]!.toUpperCase() + raw.slice(1).toLowerCase())
+  if (!raw) return ""
+  const key = raw.toLowerCase()
+  if (Object.prototype.hasOwnProperty.call(PROVIDER_DISPLAY_NAMES, key)) {
+    return PROVIDER_DISPLAY_NAMES[key]!
+  }
+  return raw[0]!.toUpperCase() + raw.slice(1).toLowerCase()
 }
 
 // An unauthenticated provider refusal carries account/transport detail for the log; the person reads one plain state and the Sign in action.
@@ -76,7 +81,11 @@ export function getPollRecoveryDecision(
     }
   }
 
-  if (consecutiveFailures >= MAX_TRANSIENT_POLL_FAILURES) {
+  const attempts = Number.isFinite(consecutiveFailures)
+    ? Math.max(1, Math.floor(consecutiveFailures))
+    : 1
+
+  if (attempts >= MAX_TRANSIENT_POLL_FAILURES) {
     return {
       retry: false,
       delayMs: 0,
@@ -86,8 +95,8 @@ export function getPollRecoveryDecision(
 
   return {
     retry: true,
-    delayMs: Math.min(POLL_RETRY_BASE_MS * 2 ** (consecutiveFailures - 1), POLL_RETRY_MAX_MS),
-    message: `Lost connection while ${operation}; retrying (${consecutiveFailures}/${MAX_TRANSIENT_POLL_FAILURES - 1}).`,
+    delayMs: Math.min(POLL_RETRY_BASE_MS * 2 ** (attempts - 1), POLL_RETRY_MAX_MS),
+    message: `Lost connection while ${operation}; retrying (${attempts}/${MAX_TRANSIENT_POLL_FAILURES - 1}).`,
   }
 }
 
