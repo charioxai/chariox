@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1436: an open App view whose kernel lease lapsed during a connection outage is checked again the moment the
 // transport carries requests, without waiting for the next lease beat and without a chariox.lease call the kernel refuses.
 import assert from "node:assert/strict"
