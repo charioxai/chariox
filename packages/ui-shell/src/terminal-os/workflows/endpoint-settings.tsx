@@ -16,17 +16,19 @@ import type { WorkflowSession } from "./workflow-session.js"
 
 type Action = (action: () => Promise<unknown>) => void
 
-export function EndpointSettings({ workflow, endpoint, session, roomId, controller, run, sourceLocation }: { readonly workflow: RuntimeWorkflowSummary; readonly endpoint: RuntimeWorkflowEndpointSummary; readonly session: RuntimeSessionSummary; readonly roomId: string; readonly controller: WorkflowSession; readonly run: Action; readonly sourceLocation?: (source: NotificationSource) => string }) {
+export function EndpointSettings({ workflow, endpoint, session, roomId, controller, run, sourceLocation, initialQueue, onQueueSelected }: { readonly initialQueue?: string | undefined; readonly onQueueSelected?: ((queueId: string | null) => void) | undefined;  readonly workflow: RuntimeWorkflowSummary; readonly endpoint: RuntimeWorkflowEndpointSummary; readonly session: RuntimeSessionSummary; readonly roomId: string; readonly controller: WorkflowSession; readonly run: Action; readonly sourceLocation?: (source: NotificationSource) => string }) {
   const hostRef = useRef<HTMLDivElement>(null)
   const [alias, setAlias] = useState(endpoint.alias || endpoint.id)
   const [prompt, setPrompt] = useState("")
-  const [queue, setQueue] = useState<string | null>(null)
+  const [queue, setQueue] = useState<string | null>(initialQueue ?? null)
   const [confirming, setConfirming] = useState(false)
   useEffect(() => { setAlias(endpoint.alias || endpoint.id) }, [endpoint.alias, endpoint.id])
   const queues = session.workflow_prompt_queues?.filter(queue => queue.workflow_id === workflow.id) ?? []
   const selectedQueue = queue === null ? queues[0]?.id ?? null : queues.find(item => item.id === queue)?.id ?? null
   const queued = session.workflow_queued_prompts?.filter(item => item.workflow_id === workflow.id && item.endpoint_id === endpoint.id) ?? []
   const node = workflow.nodes?.find(node => node.id === endpoint.entry_node_id)
+  // A select_queue that opened this inspector waits until the queue it asked for is the one shown.
+  useEffect(() => { if (initialQueue !== undefined) onQueueSelected?.(selectedQueue) }, [])
   useWorkflowCommands(hostRef, envelope => {
     const cmd = envelope.command
     if (cmd.kind !== "endpoint" || cmd.action !== "select_queue") return

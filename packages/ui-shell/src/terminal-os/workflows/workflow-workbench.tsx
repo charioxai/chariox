@@ -54,7 +54,7 @@ import { projectWorkflowGraph } from "./workflow-graph.js"
 import { WorkflowMemberPicker } from "./workflow-member-picker.js"
 import { WorkflowFlow, type Inspector } from "./workflow-flow.js"
 import { WorkflowConfiguration } from "./workflow-configuration.js"
-import { WorkflowSurface } from "./workflow-surfaces.js"
+import { downloadWorkflowCode, WorkflowSurface } from "./workflow-surfaces.js"
 import { workflowLogs } from "./workflow-logs.js"
 import { NodeSettings } from "./node-settings.js"
 import { EdgeSettings } from "./edge-settings.js"
@@ -103,6 +103,8 @@ export default function WorkflowWorkbench({ controller, navigator, kernelId, roo
   const workbenchRef = useRef<HTMLDivElement>(null)
   const [picking, setPicking] = useState(false)
   const [inspector, setInspector] = useState<Inspector>(null)
+  // A select_queue for an entry point whose inspector was not showing: the inspector it opens starts on that queue and answers it.
+  const [queueRequest, setQueueRequest] = useState<{ readonly endpoint: string; readonly queue: string; readonly done: (shown: string | null) => void } | null>(null)
   const [inspectorOpen, setInspectorOpen] = useState(false)
   const [requestedTab, setRequestedTab] = useState<{ readonly id: number; readonly tab: WorkflowInspectorTab } | null>(null)
   const tabCounter = useRef(0)
@@ -360,13 +362,29 @@ export default function WorkflowWorkbench({ controller, navigator, kernelId, roo
       }
       case "endpoint": {
         if (cmd.action === "select_queue") {
-          if (inspector?.type === "endpoint") return // Handled by mounted EndpointSettings
-          const ep = findEndpoint(cmd.endpoint ?? "")
+          const shown = inspector?.type === "endpoint" ? inspector.id.slice("endpoint:".length) : null
+          const ep = cmd.endpoint ? findEndpoint(cmd.endpoint) : undefined
+          if (shown && (!cmd.endpoint || ep?.id === shown)) return // The mounted EndpointSettings of that entry point selects it
           if (!ep) return failCommand("endpoint_not_found", `No entry point "${cmd.endpoint ?? ""}" in this workflow.`)
           const queue = findQueue(cmd.queue ?? "")
           if (!queue) return failCommand("queue_not_found", `No queue "${cmd.queue ?? ""}" on this workflow.`)
-          envelope.handled = true; select(null); inspect({ type: "endpoint", id: `endpoint:${ep.id}` })
-          envelope.detail = { workflow: workflow.id, endpoint: ep.id, queue: queue.id }
+          envelope.handled = true
+          envelope.pending = new Promise<void>(resolve => {
+            const timer = setTimeout(() => {
+              setQueueRequest(null)
+              envelope.code = "queue_not_selected"
+              envelope.message = `The entry point "${ep.alias || ep.id}" did not open on queue "${queue.alias || queue.id}".`
+              resolve()
+            }, 5_000)
+            setQueueRequest({ endpoint: ep.id, queue: queue.id, done: shownQueue => {
+              clearTimeout(timer)
+              setQueueRequest(null)
+              if (shownQueue === queue.id) envelope.detail = { workflow: workflow.id, endpoint: ep.id, queue: queue.id }
+              else { envelope.code = "queue_not_selected"; envelope.message = `The entry point "${ep.alias || ep.id}" did not open on queue "${queue.alias || queue.id}".` }
+              resolve()
+            } })
+          })
+          select(null); inspect({ type: "endpoint", id: `endpoint:${ep.id}` })
           return
         }
         if (cmd.action === "add") {
@@ -666,7 +684,7 @@ export default function WorkflowWorkbench({ controller, navigator, kernelId, roo
             await globalThis.navigator?.clipboard?.writeText?.(source)
             return { workflow: workflow.id, action: "copy", bytes: source.length }
           }
-          const filename = `${workflow.alias || workflow.id}.js`
+          const filename = downloadWorkflowCode(workflow, source)
           return { workflow: workflow.id, action: "download", filename, bytes: source.length, source }
         })
       }
@@ -732,7 +750,7 @@ export default function WorkflowWorkbench({ controller, navigator, kernelId, roo
           {inspector.type === "node_extensions" && node?.agent_id ? <RoomExtensions key={node.agent_id} navigator={navigator} kernelId={kernelId} roomId={roomId} agentId={node.agent_id} fixedAgent onChanged={() => { void controller.refresh() }} /> : null}
           {inspector.type === "workflow" ? <WorkflowConfiguration key={workflow.id} controller={controller} navigator={navigator} kernelId={kernelId} roomId={roomId} workflow={workflow} run={run} requestedTab={requestedTab} /> : null}
           {inspector.type === "edge" ? workflow.edges?.filter(edge => edge.id === inspector.id).map(edge => <EdgeSettings key={edge.id} workflow={workflow} edge={edge} session={session} controller={controller} run={run} />) : null}
-          {inspector.type === "endpoint" ? workflow.endpoints?.filter(endpoint => endpoint.id === inspector.id.slice("endpoint:".length)).map(endpoint => <EndpointSettings key={endpoint.id} workflow={workflow} endpoint={endpoint} session={session} roomId={roomId} controller={controller} run={run} sourceLocation={source => notificationSourcePlace(navigator, kernelId, source)} />) : null}
+          {inspector.type === "endpoint" ? workflow.endpoints?.filter(endpoint => endpoint.id === inspector.id.slice("endpoint:".length)).map(endpoint => <EndpointSettings key={endpoint.id} workflow={workflow} endpoint={endpoint} session={session} roomId={roomId} controller={controller} run={run} initialQueue={queueRequest?.endpoint === endpoint.id ? queueRequest.queue : undefined} onQueueSelected={queueRequest?.endpoint === endpoint.id ? queueRequest.done : undefined} sourceLocation={source => notificationSourcePlace(navigator, kernelId, source)} />) : null}
           {inspector.type === "exit" ? workflow.nodes?.filter(node => node.id === inspector.id.slice("exit:".length)).map(node => <ExitSettings kernelId={kernelId} key={node.id} workflow={workflow} node={node} session={session} controller={controller} run={run} listenerLocation={row => notificationSourcePlace(navigator, kernelId, { group: "Workflows", kernelId: String(row.target_kernel_id), roomId: String(row.session_id) })} />) : null}
         </div>
       </ServiceInspector> : null}</div> : null}
