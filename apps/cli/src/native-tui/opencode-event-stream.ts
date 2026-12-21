@@ -21,12 +21,15 @@ type OpenCodeEventProxyState = {
 
 type OpenCodeProxyDebug = (label: string, payload: unknown) => void
 
+const DEFAULT_NATIVE_REFRESH_TIMEOUT_MS = 5_000
+
 export async function proxyOpenCodeEventsForNativeTui(
   request: IncomingMessage,
   response: ServerResponse,
   upstreamBaseUrl: string,
   state: OpenCodeEventProxyState,
   debug: OpenCodeProxyDebug,
+  refreshTimeoutMs = DEFAULT_NATIVE_REFRESH_TIMEOUT_MS,
 ): Promise<void> {
   const target = resolveEventTarget(request.url ?? "/", upstreamBaseUrl)
   if (!target) {
@@ -67,6 +70,7 @@ export async function proxyOpenCodeEventsForNativeTui(
         directory: target.searchParams.get("directory"),
         counter: refreshCounter,
         debug,
+        timeoutMs: refreshTimeoutMs,
       })
     } finally {
       refreshInFlight = false
@@ -102,6 +106,7 @@ export async function proxyOpenCodeEventsForNativeTui(
             directory: target.searchParams.get("directory"),
             counter: refreshCounter,
             debug,
+            timeoutMs: refreshTimeoutMs,
           })
         }
         carry = carry.slice(separator.index + separator.length)
@@ -238,21 +243,42 @@ async function emitNativeTranscriptRefresh(options: {
   directory: string | null
   counter: number
   debug: OpenCodeProxyDebug
+  timeoutMs?: number
 }): Promise<number> {
   const url = new URL(`/session/${encodeURIComponent(options.sessionId)}/message`, options.upstreamBaseUrl)
   url.searchParams.set("limit", "100")
   if (options.directory) {
     url.searchParams.set("directory", options.directory)
   }
-  const refresh = await fetch(url, { signal: AbortSignal.timeout(5_000) })
-  if (!refresh.ok) {
-    options.debug("native_refresh_failed", {
+  const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : DEFAULT_NATIVE_REFRESH_TIMEOUT_MS
+  const controller = new AbortController()
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"))
+  }, timeoutMs)
+  timer.unref?.()
+  let rawText: string
+  try {
+    const refresh = await fetch(url, { signal: controller.signal })
+    if (!refresh.ok) {
+      options.debug("native_refresh_failed", {
+        sessionId: options.sessionId,
+        status: refresh.status,
+      })
+      return options.counter
+    }
+    rawText = await refresh.text()
+  } catch (error) {
+    options.debug("native_refresh_request_failed", {
       sessionId: options.sessionId,
-      status: refresh.status,
+      error: formatError(error),
     })
     return options.counter
+  } finally {
+    clearTimeout(timer)
   }
-  const text = redactHiddenInstructions(await refresh.text())
+  const text = redactHiddenInstructions(rawText)
   let messages: unknown
   try {
     messages = JSON.parse(text)

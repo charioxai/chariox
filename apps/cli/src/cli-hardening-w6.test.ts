@@ -95,6 +95,91 @@ test("opencode-event-stream preserves split multi-byte UTF-8 across chunks and b
   }
 })
 
+test("opencode-event-stream keeps delivering SSE events when a transcript refresh times out", async () => {
+  const originalFetch = globalThis.fetch
+  const debugEvents: Array<{ label: string; payload: unknown }> = []
+  let headerRefreshAborted = false
+  let bodyRefreshAborted = false
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes("/event")) {
+      const encoder = new TextEncoder()
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('data: {"type":"session.idle","properties":{"sessionID":"sess-1"}}\n\n'))
+          controller.enqueue(encoder.encode('data: {"type":"session.idle","properties":{"sessionID":"sess-2"}}\n\n'))
+          controller.enqueue(encoder.encode('data: {"type":"message.delta","properties":{"text":"after-slow-refresh"}}\n\n'))
+          controller.close()
+        },
+      })
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    if (url.includes("/session/sess-1/message")) {
+      return await new Promise<Response>((_resolve, reject) => {
+        const fallback = setTimeout(() => {
+          reject(new DOMException("The operation was aborted due to timeout", "TimeoutError"))
+        }, 120)
+        init?.signal?.addEventListener("abort", () => {
+          headerRefreshAborted = true
+          clearTimeout(fallback)
+          reject(init.signal?.reason ?? new DOMException("The operation was aborted due to timeout", "TimeoutError"))
+        }, { once: true })
+      })
+    }
+    if (url.includes("/session/sess-2/message")) {
+      const slowBody = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const fallback = setTimeout(() => {
+            controller.error(new DOMException("The operation was aborted due to timeout", "TimeoutError"))
+          }, 120)
+          init?.signal?.addEventListener("abort", () => {
+            bodyRefreshAborted = true
+            clearTimeout(fallback)
+            controller.error(init.signal?.reason ?? new DOMException("The operation was aborted due to timeout", "TimeoutError"))
+          }, { once: true })
+        },
+      })
+      return new Response(slowBody, { status: 200, headers: { "content-type": "application/json" } })
+    }
+    throw new Error(`unexpected fetch url: ${url}`)
+  }) as typeof fetch
+
+  const written: string[] = []
+  let ended = false
+  const fakeResponse = Object.assign(new PassThrough(), {
+    statusCode: 0,
+    writeHead() { return this },
+    setHeader() {},
+    write(chunk: unknown) { written.push(String(chunk)); return true },
+    end(chunk?: unknown) { if (chunk) written.push(String(chunk)); ended = true; return this },
+  })
+  try {
+    await proxyOpenCodeEventsForNativeTui(
+      { url: "/event", method: "GET", headers: {} } as never,
+      fakeResponse as never,
+      "http://127.0.0.1:43993",
+      { providerSessionId: null },
+      (label, payload) => { debugEvents.push({ label, payload }) },
+      30,
+    )
+    const streamOutput = written.join("")
+    assert.equal(ended, true)
+    assert.equal(headerRefreshAborted, true, "slow refresh headers must be aborted by bounded timeout")
+    assert.equal(bodyRefreshAborted, true, "slow refresh body read must be aborted by bounded timeout")
+    assert.match(streamOutput, /"sessionID":"sess-1"/)
+    assert.match(streamOutput, /"sessionID":"sess-2"/)
+    assert.match(streamOutput, /"text":"after-slow-refresh"/, "stream must stay alive and deliver subsequent events after refresh timeout")
+    assert.equal(
+      debugEvents.filter((entry) => entry.label === "native_refresh_request_failed").length,
+      2,
+      "both timed-out refreshes must be logged via debug",
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
 test("deployed-workflow-setup-api rejects blank setupId and non-JSON 200 responses cleanly", async () => {
   const profile = {
     apiUrl: "https://api.chariox.test",
