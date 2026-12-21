@@ -5,6 +5,7 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
 import { createPortal } from "react-dom"
 import { agentsOfRoom, type AgentRef, type AgentSummary, type Navigator } from "@chariox/terminal-domain"
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { PhoneSheet } from "./phone-sheet.js"
 import type { SubAgentIconState, SubAgentRow } from "./sub-agent-list.js"
@@ -147,16 +148,16 @@ function SubAgentList({
         return (
           <li key={row.id} className="project-tree-item" data-sub-agent-id={row.id}>
             <div className="project-tree-row nav-row" data-sub-agent-word={rowUnreachable ? "unreachable" : row.word} data-sub-agent-status={status} data-dimmed={row.dimmed ? "" : undefined}>
-              <button type="button" className="project-tree-open" data-action="open-sub-agent" aria-label={`Open ${row.name}, ${status}`} onClick={() => open(row.id)}>
+              <ActionControl action="agent.sub_agents"><button type="button" className="project-tree-open" data-action="open-sub-agent" aria-label={`Open ${row.name}, ${status}`} onClick={() => open(row.id)}>
                 <span className="tree-name">{row.name}{row.startedBy ? ` · Started by ${row.startedBy}` : ""}{row.roomId ? ` · ${row.roomName ?? row.roomId}` : ""}</span>
-              </button>
+              </button></ActionControl>
               <span className="project-tree-actions">
                 <span className="project-session-count">
                   <span className={`agent-dot ${iconState}`} role="img" aria-label={status} data-tooltip={status !== "running" && status !== "done" && status !== "waiting" ? status : undefined}>{iconState === "error" ? "E" : ""}</span>
                 </span>
-                {!row.roomId ? <button type="button" className="project-disclosure" data-action="move-sub-agent" data-tooltip="Move under another agent" aria-label={`Move ${row.name} under another agent`} aria-haspopup="menu" aria-expanded={moving?.id === row.id} onClick={event => setMoving(moving?.id === row.id ? null : { id: row.id, anchor: event.currentTarget })}><Icon name="branch" /></button> : null}
+                {!row.roomId ? <ActionControl action="agent.reparent"><button type="button" className="project-disclosure" data-action="move-sub-agent" data-tooltip="Move under another agent" aria-label={`Move ${row.name} under another agent`} aria-haspopup="menu" aria-expanded={moving?.id === row.id} onClick={event => setMoving(moving?.id === row.id ? null : { id: row.id, anchor: event.currentTarget })}><Icon name="branch" /></button></ActionControl> : null}
                 {children.length > 0
-                  ? <button type="button" className={`project-disclosure${expanded ? " expanded" : ""}`} data-action="toggle-sub-agents" aria-expanded={expanded} aria-label={`${expanded ? "Collapse" : "Expand"} ${row.name} sub-agents, ${children.length}`} onClick={() => fold(row.id)}><span>{children.length}</span><Icon name="chevron" /></button>
+                  ? <ActionControl action="agent.sub_agents"><button type="button" className={`project-disclosure${expanded ? " expanded" : ""}`} data-action="toggle-sub-agents" aria-expanded={expanded} aria-label={`${expanded ? "Collapse" : "Expand"} ${row.name} sub-agents, ${children.length}`} onClick={() => fold(row.id)}><span>{children.length}</span><Icon name="chevron" /></button></ActionControl>
                   : <span className="project-disclosure" aria-hidden="true" />}
               </span>
             </div>
@@ -241,7 +242,7 @@ function SubAgentMoveChoices({
     <div ref={panel} className="provider-menu agent-option-submenu" role="menu" aria-label={`Move ${row.name} under`} tabIndex={-1} data-sub-agent-move={row.id}>
       <PhoneSheet back={done} opener={anchor} />
       <div className="agent-option-choices">
-        {choices.map(choice => <button key={choice.id ?? "room-agent"} type="button" role="menuitem" className="agent-option-choice" data-action="move-sub-agent-to" data-move-to={choice.id ?? "none"} disabled={busy} onClick={() => { void move(choice.id) }}><span>{choice.name}</span></button>)}
+        {choices.map(choice => <ActionControl key={choice.id ?? "room-agent"} action="agent.reparent"><button type="button" role="menuitem" className="agent-option-choice" data-action="move-sub-agent-to" data-move-to={choice.id ?? "none"} disabled={busy} onClick={() => { void move(choice.id) }}><span>{choice.name}</span></button></ActionControl>)}
       </div>
       {refused ? <p className="ap-error-final" role="alert" data-move-refused>Couldn’t move this agent; it stays where it is.</p> : null}
     </div>,
@@ -300,7 +301,7 @@ export function RoomSubAgentTree({
             return (
               <li key={root.id} className="sub-agent-tree-item sub-agent-tree-root">
                 <div className="sub-agent-tree-row">
-                  <button
+                  <ActionControl action="room.agent_select"><button
                     type="button"
                     className="sub-agent-tree-open"
                     data-sub-agent-tree-root={root.id}
@@ -315,9 +316,9 @@ export function RoomSubAgentTree({
                     <span className="sub-agent-tree-state">
                       <span className={`agent-dot ${root.icon}`} role="img" aria-label={root.label}>{root.icon === "error" ? "E" : ""}</span>
                     </span>
-                  </button>
+                  </button></ActionControl>
                   {root.rows.length > 0 ? (
-                    <button
+                    <ActionControl action="agent.sub_agents"><button
                       type="button"
                       className={`sub-agent-tree-toggle${expanded ? " expanded" : ""}`}
                       data-action="toggle-sub-agent-tree"
@@ -326,7 +327,7 @@ export function RoomSubAgentTree({
                       onClick={() => toggle(root.id)}
                     >
                       <Icon name="chevron" />
-                    </button>
+                    </button></ActionControl>
                   ) : null}
                 </div>
                 {root.rows.length > 0 && expanded ? (
@@ -352,7 +353,7 @@ export function RoomSubAgentTree({
             return (
               <li key={row.id} className="sub-agent-tree-item">
                 <div className="sub-agent-tree-row">
-                  <button
+                  <ActionControl action="agent.sub_agents"><button
                     type="button"
                     className={`sub-agent-tree-open${active ? " active" : ""}`}
                     data-sub-agent-tree-node={row.id}
@@ -368,7 +369,7 @@ export function RoomSubAgentTree({
                     <span className="sub-agent-tree-state">
                       <span className={`agent-dot ${row.icon}`} role="img" aria-label={row.label}>{row.icon === "error" ? "E" : ""}</span>
                     </span>
-                  </button>
+                  </button></ActionControl>
                 </div>
               </li>
             )
@@ -408,7 +409,7 @@ function SubAgentTreeBranch({
         return (
           <li key={row.id} className="sub-agent-tree-item">
             <div className="sub-agent-tree-row">
-              <button
+              <ActionControl action="agent.sub_agents"><button
                 type="button"
                 className={`sub-agent-tree-open${active ? " active" : ""}`}
                 data-sub-agent-tree-node={row.id}
@@ -424,9 +425,9 @@ function SubAgentTreeBranch({
                 <span className="sub-agent-tree-state">
                   <span className={`agent-dot ${iconState}`} role="img" aria-label={label}>{iconState === "error" ? "E" : ""}</span>
                 </span>
-              </button>
+              </button></ActionControl>
               {row.children.length > 0 ? (
-                <button
+                <ActionControl action="agent.sub_agents"><button
                   type="button"
                   className={`sub-agent-tree-toggle${expanded ? " expanded" : ""}`}
                   data-action="toggle-sub-agent-tree"
@@ -435,7 +436,7 @@ function SubAgentTreeBranch({
                   onClick={() => toggle(row.id)}
                 >
                   <Icon name="chevron" />
-                </button>
+                </button></ActionControl>
               ) : null}
             </div>
             {row.children.length > 0 && expanded ? (

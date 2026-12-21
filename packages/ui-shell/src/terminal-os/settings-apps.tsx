@@ -9,10 +9,12 @@ import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host
 import { useResource } from "./data/use-resource.js"
 import { DictationMenu } from "./dictation-menu.js"
 import { InstalledAppIcon } from "./dock.js"
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useBrowserRestart } from "./data/use-browser-restart.js"
 import { useBrowserSignedInSites } from "./data/use-browser-signed-in-sites.js"
+import { useSettingsCommands } from "./ui-actions/settings-commands.js"
 import type { UninstallAppTarget } from "./uninstall-app-confirm.js"
 
 export type UninstallAppRequest = UninstallAppTarget
@@ -116,14 +118,24 @@ export function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp
   readonly onUninstallApp?: (app: UninstallAppRequest) => void
 }) {
   const { progress, restart } = useBrowserRestart(host)
+  const root = useRef<HTMLDivElement>(null)
   const selected = useSelectedMachine().kernel
   const selectedKernels = kernels.filter(kernel => kernel.id === selected?.id && !kernel.shared)
-  const restartable = host ? selectedKernels.filter(kernel => kernelSupportsBrowserRestart(kernel)) : []
+  const allRestartable = host ? kernels.filter(kernel => !kernel.shared && kernelSupportsBrowserRestart(kernel)) : []
+  const restartable = allRestartable.filter(kernel => kernel.id === selected?.id)
   const siteKernels = restartable.filter(kernelSupportsBrowserSignedInSites)
   const { byKernel, signingOut, refresh, signOut } = useBrowserSignedInSites(host, siteKernels.map(kernel => kernel.id))
-
+  useSettingsCommands(root, envelope => {
+    if (envelope.command.kind !== "restartBrowser") return
+    const kernelId = envelope.command.kernelId
+    const target = allRestartable.find(kernel => kernel.id === kernelId)
+    if (!target || !host) return
+    envelope.handled = true
+    envelope.detail = { machine: target.name, restarted: true }
+    envelope.pending = restart(target.id).then(() => undefined)
+  })
   return (
-    <div className="settings-window">
+    <div ref={root} className="settings-window" data-settings-apps>
       <h3 className="settings-window-section">Apps</h3>
       <div className="settings-kernels" data-settings-installed-apps aria-label="Apps on your machines">
         {selectedKernels.map(kernel => (
@@ -143,7 +155,7 @@ export function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp
                     <span className="settings-kernel-name">Browser</span>
                   </span>
                   <small className="nav-row-count" data-settings-app-state>{browserStateLabel(state)}</small>
-                  <button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={state === "restarting"} aria-label="Restart the browser" onClick={() => { void restart(kernel.id).then(() => { if (supportsSites) void refresh(kernel.id) }, () => {}) }}>Restart</button>
+                  <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={state === "restarting"} aria-label="Restart the browser" onClick={() => { void restart(kernel.id).then(() => { if (supportsSites) void refresh(kernel.id) }, () => {}) }}>Restart</button></ActionControl>
                 </div>
                 {supportsSites ? (
                   <div className="settings-kernels" data-settings-browser-sites={kernel.id} aria-label="Signed-in sites">
@@ -152,7 +164,7 @@ export function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp
                       : sitesState.status === "error" ? (
                         <div className="status-row settings-kernel settings-kernel-management-row">
                           <small className="nav-row-count" data-signed-in-sites-error>Could not load signed-in sites.</small>
-                          <button type="button" className="button-secondary settings-app-action" data-action="refresh-signed-in-sites" onClick={() => { void refresh(kernel.id) }}>Retry</button>
+                          <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="refresh-signed-in-sites" onClick={() => { void refresh(kernel.id) }}>Retry</button></ActionControl>
                         </div>
                       ) : sitesState.sites.length === 0 ? <small className="nav-row-count" data-signed-in-sites-empty>No signed-in sites.</small>
                       : sitesState.sites.map(entry => {
@@ -160,7 +172,7 @@ export function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp
                         return (
                           <div key={entry.site} className="status-row settings-kernel settings-kernel-management-row" data-signed-in-site={entry.site}>
                             <span className="settings-kernel-name">{entry.site}</span>
-                            <button type="button" className="button-secondary settings-app-action" data-action="sign-out-site" disabled={busy} aria-label={`Sign out of ${entry.site}`} onClick={() => { void signOut(kernel.id, entry.site) }}>{busy ? "Signing out…" : "Sign out"}</button>
+                            <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="sign-out-site" disabled={busy} aria-label={`Sign out of ${entry.site}`} onClick={() => { void signOut(kernel.id, entry.site) }}>{busy ? "Signing out…" : "Sign out"}</button></ActionControl>
                           </div>
                         )
                       })}

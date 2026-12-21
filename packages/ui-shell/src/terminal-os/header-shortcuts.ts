@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The shortcuts for what the window, pane and view headers offer. Each one presses the same control the header shows,
 // so a shortcut and a click always do the same thing, and a hidden header still works.
+import { sendAgentPaneCommand, type AgentPaneCommand } from "./agent-pane-commands.js"
 import { sendRoomPaneCommand, type RoomPaneCommand } from "./strip-commands.js"
+import { sendRoomTerminalCommand, type RoomTerminalCommand } from "./room-terminal-commands.js"
 import { tabsForFrame, type ShellState } from "@chariox/terminal-os-model"
 
 function findActiveDesk(state: ShellState): ShellState["desks"][number] {
@@ -34,6 +36,13 @@ function findWindowElement(focusedId: string | null): HTMLElement | null {
 
 function focusedWindow(state: ShellState): HTMLElement | null {
   return findWindowElement(findActiveDesk(state).focusedWindowId)
+}
+
+/** A window by id, or the sub-window of its tab `tabId` when the window shows several tabs side by side. */
+export function windowScope(windowId: string, tabId: string): HTMLElement | null {
+  const window = [...document.querySelectorAll<HTMLElement>("[data-window-id]")].find(candidate => candidate.dataset.windowId === windowId)
+  if (!window) return null
+  return [...window.querySelectorAll<HTMLElement>("[data-tab-subwindow]")].find(candidate => candidate.dataset.tabSubwindow === tabId) ?? window
 }
 
 /** The focused window, or the sub-window of its selected tab when the window shows several tabs side by side. */
@@ -72,3 +81,11 @@ export const paneControl = (state: ShellState, selector: string, carriedFocused:
   press(carriedFocused ? document.querySelector(".carry-panel") : focusedScope(state), carriedFocused ? selector : `.pane-active ${selector}`)
 /** Runs a command on the focused Room's pane strip. */
 export const roomPaneCommand = (state: ShellState, command: RoomPaneCommand) => sendRoomPaneCommand(focusedScope(state), command)
+/** The window an agent's call names and the tab it shows there. */
+export interface WindowTarget { readonly windowId: string; readonly tabId: string }
+/** Runs a command on the named Room window's pane strip. */
+export const roomPaneCommandIn = (command: RoomPaneCommand, target: WindowTarget) => sendRoomPaneCommand(windowScope(target.windowId, target.tabId), command)
+/** Runs a command on the named Room window's Terminal view. */
+export const roomTerminalCommandIn = (command: RoomTerminalCommand, target: WindowTarget) => sendRoomTerminalCommand(windowScope(target.windowId, target.tabId), command)
+/** Runs a command on the active agent pane of the named Room window. */
+export const agentPaneCommandIn = (command: AgentPaneCommand, target: WindowTarget) => sendAgentPaneCommand(windowScope(target.windowId, target.tabId), command)

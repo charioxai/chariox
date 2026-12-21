@@ -3,6 +3,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react"
 import type { ClientStorage, Navigator } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
+import { ActionControl } from "./action-control.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { useMenuKeys } from "./use-choice-menu.js"
 import { providerRank, usageAge } from "@chariox/terminal-domain"
@@ -33,11 +34,27 @@ function KnownProviderUsage({ compact, navigator, storage, principal }: { readon
     const groups = compact && providers.length ? [{ provider: "all", label: "Provider", accounts: providers.flatMap(group => group.accounts.map(account => ({ ...account, name: group.label + " · " + account.name }))) }] : providers
     return [...groups].sort((a, b) => providerRank(a.provider) - providerRank(b.provider))
   }, [providers, compact])
+  useEffect(() => {
+    const el = root.current
+    if (!el) return
+    const on = (event: Event) => {
+      const env = (event as CustomEvent<{ readonly command?: { readonly kind?: string; readonly provider?: string; readonly open?: boolean }; handled?: boolean; code?: string; message?: string; detail?: Record<string, unknown> }>).detail
+      if (env?.command?.kind !== "providerUsage") return
+      env.handled = true
+      const want = env.command.provider
+      const next = env.command.open === false ? null : want ? (providers.some(g => g.provider === want) ? want : undefined) : (open ? null : providers[0]?.provider ?? null)
+      if (next === undefined) { env.code = "provider_not_found"; env.message = `No provider usage for "${want}".`; return }
+      setOpen(next)
+      env.detail = { provider: next, open: next !== null }
+    }
+    el.addEventListener("chariox-settings-command", on)
+    return () => el.removeEventListener("chariox-settings-command", on)
+  })
   if (pending) return compact ? null : <PendingSlots />
   return <div ref={root} className={`system-providers${stale ? " stale" : ""}`}>{orderedGroups.map(group => {
     const { provider, label } = group
     return <span className={`provider-slot${open === provider ? " open" : ""}`} key={provider}>
-      <button type="button" className={`bar-button provider-button${open === provider ? " open" : ""}`} data-provider-usage={provider} aria-label={`${label} usage`} data-tooltip={`${label} usage`} data-tooltip-placement="bottom" aria-haspopup="true" aria-expanded={open === provider} onClick={() => setOpen(open === provider ? null : provider)}>{compact ? <Icon name="bolt" /> : <ProviderIcon provider={provider} />}</button>
+      <ActionControl action="provider.usage"><button type="button" className={`bar-button provider-button${open === provider ? " open" : ""}`} data-provider-usage={provider} aria-label={`${label} usage`} data-tooltip={`${label} usage`} data-tooltip-placement="bottom" aria-haspopup="true" aria-expanded={open === provider} onClick={() => setOpen(open === provider ? null : provider)}>{compact ? <Icon name="bolt" /> : <ProviderIcon provider={provider} />}</button></ActionControl>
       {open === provider ? <div className="provider-menu provider-usage-menu" role="menu" aria-label={`${label} accounts`}>
         <div className="provider-account-list">{group.accounts.map(account => {
           const meters = account.meters

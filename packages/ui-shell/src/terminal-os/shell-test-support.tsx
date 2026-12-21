@@ -330,6 +330,9 @@ export class FakeKernel implements KernelLink {
   parentRefusal: string | null = null
   /** What `ListAppAccounts` answers: the destinations the installed release declares and the accounts bound to the installation. */
   installedAccounts: { credentials: readonly Record<string, unknown>[]; accounts: readonly Record<string, unknown>[] } = { credentials: [], accounts: [] }
+  /** The `archived_rooms` feed's Rooms (local 1030); `RestoreSession` takes one out, or is refused with `restoreRefusal`. */
+  archivedRooms: readonly { readonly id: string; readonly alias: string; readonly project_id: string | null; readonly archived_at_ms: number | null }[] = []
+  restoreRefusal: string | null = null
   /** How many `ListNotificationSubscriptions` reads the kernel still refuses before it answers. */
   refuseSubscriptionLists = 0
   /** The kernel's copy of the person document and the person's files; a kernel without one does not know SyncPersonDoc. */
@@ -351,7 +354,7 @@ export class FakeKernel implements KernelLink {
     if (("SyncPersonDoc" in request || "ReadPersonAsset" in request || "WritePersonAsset" in request) && this.personDoc) { this.requests.push(request); return this.personDoc.handle(request) as T }
     const answered = await this.respond<T>(request)
     // The kernel signals its resource feed after a request that changes a watched resource.
-    if (/^(OwnerVault|CreateCredentialVault|UnlockCredentialVault|LockCredentialVault|UpsertCredential|RemoveCredential|SetDefaultProviderAccountProfile|RenameProviderAccountProfile|RemoveProviderAccountProfile|CopyProviderAccountFromKernel|UninstallApp)$/.test(Object.keys(request)[0] ?? "")) queueMicrotask(() => { void this.pushResources() })
+    if (/^(OwnerVault|CreateCredentialVault|UnlockCredentialVault|LockCredentialVault|UpsertCredential|RemoveCredential|SetDefaultProviderAccountProfile|RenameProviderAccountProfile|RemoveProviderAccountProfile|CopyProviderAccountFromKernel|UninstallApp|RestoreSession)$/.test(Object.keys(request)[0] ?? "")) queueMicrotask(() => { void this.pushResources() })
     return answered
   }
   private async respond<T>(request: KernelRequest): Promise<T> {
@@ -673,6 +676,13 @@ export class FakeKernel implements KernelLink {
       if (roomId === "room-1") this.ended = true
       return { SessionEnded: { session: { id: roomId, status: "Ended", alias: roomId === "room-1" ? this.renamedTo ?? "Release" : this.lateRoom?.alias ?? roomId } } } as T
     }
+    if ("RestoreSession" in request) {
+      const roomId = (request.RestoreSession as { session_id: string }).session_id
+      if (this.restoreRefusal) throw new KernelRefusal(this.restoreRefusal)
+      const room = this.archivedRooms.find(each => each.id === roomId)
+      this.archivedRooms = this.archivedRooms.filter(each => each.id !== roomId)
+      return { SessionRestored: { session: { id: roomId, status: "Parked", alias: room?.alias ?? roomId } } } as T
+    }
     if ("AcknowledgeAgentOutputSeen" in request) { this.unread = false; return {} as T }
     if ("Assistants" in request) return this.answerAssistants(request.Assistants as Record<string, unknown>) as T
     if ("RegisterUiSurface" in request) return { UiSurfaceRegistered: { surface_id: "uis-1" } } as T
@@ -904,6 +914,11 @@ export class FakeKernel implements KernelLink {
       if (watch.resource === "person_doc" && this.personDoc) {
         const data = this.personDocData
         this.emit({ event: "kernel_resource_changed", resource: "person_doc", params: {}, revision: JSON.stringify(data), body: { snapshot: { data } } } as unknown as KernelEventRecord)
+        continue
+      }
+      if (watch.resource === "archived_rooms") {
+        const data = { rooms: this.archivedRooms }
+        this.emit({ event: "kernel_resource_changed", resource: watch.resource, params: watch.params, revision: JSON.stringify(data), body: { snapshot: { data } } } as unknown as KernelEventRecord)
         continue
       }
       const read = reads[watch.resource]

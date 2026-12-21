@@ -24,6 +24,8 @@ interface Watched {
   revision: string | null
   data: { readonly value: unknown } | null
   needsSnapshot: boolean
+  /** The kernel has answered this watch: `revision` is its word, not only the revision a view remembered. */
+  answered: boolean
 }
 
 export interface KernelResourceFeed {
@@ -118,13 +120,17 @@ export function startKernelResourceFeed(options: {
       entry.revision = change.revision
       entry.data = { value: change.body.snapshot.data }
       entry.needsSnapshot = false
+      entry.answered = true
       if (entry.watchers.size === 1) {
         for (const watcher of entry.watchers) { watcher.snapshot(change.body.snapshot.data, change.revision); break }
       } else {
         for (const watcher of [...entry.watchers]) watcher.snapshot(change.body.snapshot.data, change.revision)
       }
     } else {
-      if (!entry.needsSnapshot) entry.revision = change.revision
+      if (!entry.needsSnapshot) {
+        entry.revision = change.revision
+        entry.answered = true
+      }
       if (entry.watchers.size === 1) {
         for (const watcher of entry.watchers) { watcher.unchanged?.(change.revision); break }
       } else {
@@ -138,7 +144,7 @@ export function startKernelResourceFeed(options: {
       const key = feedKey(resource, params)
       let entry = watched.get(key)
       if (!entry) {
-        entry = { resource, params, watchers: new Set(), revision: knownRevision, data: null, needsSnapshot: knownRevision === null }
+        entry = { resource, params, watchers: new Set(), revision: knownRevision, data: null, needsSnapshot: knownRevision === null, answered: false }
         watched.set(key, entry)
         resend()
       } else if (entry.data && watcher.requireFresh) {
@@ -151,7 +157,11 @@ export function startKernelResourceFeed(options: {
       } else if (!entry.needsSnapshot && knownRevision !== entry.revision) {
         entry.revision = null
         entry.needsSnapshot = true
+        entry.answered = false
         resend()
+      } else if (entry.answered && entry.revision) {
+        // The kernel confirmed the copy the first view remembered and sent no data: a view that joins later hears that same answer.
+        watcher.unchanged?.(entry.revision)
       }
       entry.watchers.add(watcher)
       const held = entry

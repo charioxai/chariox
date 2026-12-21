@@ -45,12 +45,13 @@ interface Found { readonly ranges: readonly Range[]; readonly current: number; r
 const emptyFound: Found = { ranges: [], current: -1, reveal: false }
 
 /** Find in thread: the field in the pane's header; Enter and Shift+Enter step through the matches, Esc closes it. */
-export function PaneFind({ scroll, request, close }: { readonly scroll: RefObject<HTMLElement | null>; readonly request: number; readonly close: () => void }) {
+export function PaneFind({ scroll, request, initialQuery, querySeq, stepRequest, close }: { readonly scroll: RefObject<HTMLElement | null>; readonly request: number; readonly initialQuery?: string; readonly querySeq?: number; readonly stepRequest?: { readonly seq: number; readonly by: 1 | -1 } | null; readonly close: () => void }) {
   const input = useRef<HTMLInputElement>(null)
   const owner = useRef({})
-  const [words, setWords] = useState("")
+  const [words, setWords] = useState(initialQuery ?? "")
   const [found, setFound] = useState<Found>(emptyFound)
   useLayoutEffect(() => { input.current?.focus(); input.current?.select() }, [request])
+  useEffect(() => { if (querySeq && initialQuery !== undefined) setWords(initialQuery) }, [querySeq, initialQuery])
   useEffect(() => {
     const root = scroll.current
     if (!root) return
@@ -102,6 +103,7 @@ export function PaneFind({ scroll, request, close }: { readonly scroll: RefObjec
   }, [scroll, found])
   useEffect(() => () => { const view = scroll.current?.ownerDocument.defaultView; if (view) paint(view, owner.current, null) }, [scroll])
   const step = (by: number) => setFound(previous => previous.ranges.length ? { ...previous, current: (previous.current + by + previous.ranges.length) % previous.ranges.length, reveal: true } : previous)
+  useEffect(() => { if (stepRequest?.seq) step(stepRequest.by) }, [stepRequest])
   return <label className="command-search pane-find">
     <Icon name="search" />
     <input ref={input} data-pane-find aria-label="Find in thread" placeholder="Find in thread" value={words} onChange={event => setWords(event.target.value)} onKeyDown={event => {

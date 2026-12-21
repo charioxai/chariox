@@ -21,6 +21,7 @@ import { usePersonInboxAppRules, useUnconfirmedInboxes } from "../data/use-notif
 import { subscriptionLink, usePersonSubscriptions, type SubscriptionEntry } from "../data/use-person-subscriptions.js"
 import { useCompact } from "../use-compact.js"
 import { DictationMenu } from "../dictation-menu.js"
+import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { resolveAccessCardCopy } from "../access-card-copy.js"
@@ -33,6 +34,7 @@ import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenMessages
 import { PlaceholderView } from "../programs/program-window.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 import type { MachineContributions } from "../machine-contributions.js"
+import { useSettingsCommands } from "../ui-actions/settings-commands.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { notificationCenterStyles } from "./notification-center-styles.js"
 import { renderCenterInteractionCard } from "./center-interaction-card.js"
@@ -242,15 +244,15 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
   }
 
   const card = (entry: InboxEntry) => {
-    const item = (action: string, label: string, run: () => void) => (close: () => void) => <button key={action} type="button" role="menuitem" className="agent-option-choice" data-action={action} disabled={!entry.answerable} onClick={() => { close(); run() }}>{label}</button>
+    const item = (action: string, label: string, run: () => void) => (close: () => void) => <ActionControl key={action} action="notifications.card"><button type="button" role="menuitem" className="agent-option-choice" data-action={action} disabled={!entry.answerable} onClick={() => { close(); run() }}>{label}</button></ActionControl>
     const snooze = [
       item("snooze-hour", "Snooze for 1 hour", () => void change.run([entry], { snoozeUntilMs: Date.now() + 3_600_000 })),
       item("snooze-tomorrow", "Snooze until tomorrow", () => void change.run([entry], { snoozeUntilMs: tomorrowMorning(Date.now()) })),
     ]
     const isAssistantCard = entry.card.origin.kind === "assistant" || entry.card.origin.itemTarget?.kind === "open_assistant"
     const openOrigin = (close: () => void) => isAssistantCard && openAssistant
-      ? <button key="open-assistant" type="button" role="menuitem" className="agent-option-choice" data-action="open-assistant" onClick={() => { close(); openTargetAndMarkRead(entry) }}>Open Assistant</button>
-      : <button key="open-in-room" type="button" role="menuitem" className="agent-option-choice" data-action="open-in-room" onClick={() => { close(); openRoom(entry) }}>Open in Room</button>
+      ? <ActionControl key="open-assistant" action="notifications.card"><button type="button" role="menuitem" className="agent-option-choice" data-action="open-assistant" onClick={() => { close(); openTargetAndMarkRead(entry) }}>Open Assistant</button></ActionControl>
+      : <ActionControl key="open-in-room" action="notifications.card"><button type="button" role="menuitem" className="agent-option-choice" data-action="open-in-room" onClick={() => { close(); openRoom(entry) }}>Open in Room</button></ActionControl>
     const rowMenu = (items: readonly ((close: () => void) => ReactNode)[]) => <MachineRowMenu label="More for this card">{close => items.map(render => render(close))}</MachineRowMenu>
     const originBadge = <OriginBadge origin={entry.card.origin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={entry.appIcon} showMachine={!grouped} />
     if (entry.card.kind === "notice") {
@@ -340,9 +342,9 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
       return <div key={key} role="group" aria-label={key} className="center-group-section">
         <div className="center-group-header">
           {phone
-            ? <button className="nav-row" aria-expanded={!folded.has(key)} onClick={() => setFolded(before => {
+            ? <ActionControl action="notifications.view"><button className="nav-row" aria-expanded={!folded.has(key)} onClick={() => setFolded(before => {
                 const after = new Set(before); if (after.has(key)) after.delete(key); else after.add(key); return after
-              })}>{key}</button>
+              })}>{key}</button></ActionControl>
             : <p className="center-group">{key}</p>}
           {clearable.length > 0 ? <button type="button" className="button-secondary" data-action="clear-group" onClick={() => void change.run(clearable, { dismiss: true })}>Clear</button> : null}
         </div>
@@ -364,15 +366,69 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
 
   const hasActiveFilter = effectiveMachineFilter !== "all" || originFilter !== "all"
 
+  useSettingsCommands(rootRef, envelope => {
+    const cmd = envelope.command
+    if (cmd.kind === "notificationsView") {
+      envelope.handled = true
+      if (cmd.tab) { setOpenFilter(null); setTab(cmd.tab); if (cmd.tab === "sources") setSources({ kind: "list" }) }
+      if (cmd.grouped !== undefined) setGrouped(cmd.grouped)
+      envelope.detail = { tab: cmd.tab ?? tab, grouped: cmd.grouped ?? grouped }
+    } else if (cmd.kind === "notificationsSource") {
+      if (cmd.action === "new") {
+        envelope.handled = true
+        setTab("sources")
+        setSources({ kind: "prompt" })
+        envelope.detail = { tab: "sources", view: "prompt" }
+      } else if (cmd.action === "cancel") {
+        envelope.handled = true
+        setSources({ kind: "list" })
+        envelope.detail = { view: "list" }
+      }
+    } else if (cmd.kind === "notificationsCard") {
+      if (cmd.action === "mark_all_read") {
+        envelope.handled = true
+        envelope.detail = { marked: unread.length }
+        if (unread.length > 0) envelope.pending = change.run(unread, { read: true }).then(() => undefined)
+        return
+      }
+      if (!cmd.cardId) return
+      const target = entries.find(entry => entry.card.cardId === cmd.cardId && (!cmd.kernelId || entry.kernel.id === cmd.kernelId))
+      if (!target) return
+      if (cmd.action === "open_in_room") {
+        envelope.handled = true
+        openRoom(target)
+        envelope.detail = { card_id: cmd.cardId, opened: true }
+        return
+      }
+      if (!target.answerable) { envelope.handled = true; envelope.code = "card_unanswerable"; envelope.message = "This card's machine is currently reconnecting."; return }
+      if (cmd.action === "mark_read" || cmd.action === "mark_unread") {
+        envelope.handled = true
+        envelope.detail = { card_id: cmd.cardId, read: cmd.action === "mark_read" }
+        envelope.pending = change.run([target], { read: cmd.action === "mark_read" }).then(() => undefined)
+      } else if (cmd.action === "snooze_hour" || cmd.action === "snooze_tomorrow") {
+        const until = cmd.action === "snooze_hour" ? Date.now() + 3_600_000 : tomorrowMorning(Date.now())
+        envelope.handled = true
+        envelope.detail = { card_id: cmd.cardId, snoozeUntilMs: until }
+        envelope.pending = change.run([target], { snoozeUntilMs: until }).then(() => undefined)
+      } else if (cmd.action === "mute" || cmd.action === "unmute") {
+        if (target.card.kind !== "notice" || target.card.notice.origin !== "agent") {
+          envelope.handled = true; envelope.code = "not_mutable"; envelope.message = "Only agent notices can be muted."; return
+        }
+        envelope.handled = true
+        envelope.detail = { card_id: cmd.cardId, muted: cmd.action === "mute" }
+        envelope.pending = mute.run(target, cmd.action === "mute").then(() => undefined)
+      }
+    }
+  })
   return <div ref={rootRef} className="machines-view workflow-settings center-view" data-notification-center {...cachedViewMarks("notifications", inboxReady)}>
     {Inbox ? <Inbox kernels={kernels} onChange={setExtraCards} /> : null}
     <style>{machinesStyles + notificationCenterStyles + sourcesStyles}</style>
     <div className="view-tabs machines-tabs"><div className="machines-tablist" role="tablist" aria-label="Notification center">
-      <button type="button" className="view-tab" role="tab" data-center-tab="inbox" aria-selected={tab === "inbox"} onClick={() => { setOpenFilter(null); setTab("inbox") }}><span>Inbox</span>{waitingCount(visibleEntries) ? <small className="nav-row-count">{waitingCount(visibleEntries)}</small> : null}</button>
-      <button type="button" className="view-tab" role="tab" data-center-tab="subscriptions" aria-selected={tab === "subscriptions"} onClick={() => { setOpenFilter(null); setTab("subscriptions") }}><span>Subscriptions</span></button>
-      <button type="button" className="view-tab" role="tab" data-center-tab="sources" aria-selected={tab === "sources"} onClick={() => { setOpenFilter(null); setTab("sources"); setSources({ kind: "list" }) }}><span>Sources</span></button></div>
-      {tab === "sources" ? <button type="button" className="window-action machines-action" aria-label="New source" data-tooltip="New source" data-phone-section="new-source" data-action="new-source" aria-pressed={sources.kind !== "list"} onClick={() => setSources(sources.kind === "list" ? { kind: "prompt" } : { kind: "list" })}><Icon name="plus" /></button> : null}
-      {tab === "inbox" && !phone ? <button type="button" className="window-action machines-action" data-phone-section="group-inbox" data-action="group" aria-pressed={grouped} aria-label="Group by machine and Room" data-tooltip={grouped ? "Newest first" : "Group by machine and Room"} onClick={() => setGrouped(value => !value)}><Icon name="overview" /></button> : null}
+      <ActionControl action="notifications.view"><button type="button" className="view-tab" role="tab" data-center-tab="inbox" aria-selected={tab === "inbox"} onClick={() => { setOpenFilter(null); setTab("inbox") }}><span>Inbox</span>{waitingCount(visibleEntries) ? <small className="nav-row-count">{waitingCount(visibleEntries)}</small> : null}</button></ActionControl>
+      <ActionControl action="notifications.view"><button type="button" className="view-tab" role="tab" data-center-tab="subscriptions" aria-selected={tab === "subscriptions"} onClick={() => { setOpenFilter(null); setTab("subscriptions") }}><span>Subscriptions</span></button></ActionControl>
+      <ActionControl action="notifications.view"><button type="button" className="view-tab" role="tab" data-center-tab="sources" aria-selected={tab === "sources"} onClick={() => { setOpenFilter(null); setTab("sources"); setSources({ kind: "list" }) }}><span>Sources</span></button></ActionControl></div>
+      {tab === "sources" ? <ActionControl action="notifications.source"><button type="button" className="window-action machines-action" aria-label="New source" data-tooltip="New source" data-phone-section="new-source" data-action="new-source" aria-pressed={sources.kind !== "list"} onClick={() => setSources(sources.kind === "list" ? { kind: "prompt" } : { kind: "list" })}><Icon name="plus" /></button></ActionControl> : null}
+      {tab === "inbox" && !phone ? <ActionControl action="notifications.view"><button type="button" className="window-action machines-action" data-phone-section="group-inbox" data-action="group" aria-pressed={grouped} aria-label="Group by machine and Room" data-tooltip={grouped ? "Newest first" : "Group by machine and Room"} onClick={() => setGrouped(value => !value)}><Icon name="overview" /></button></ActionControl> : null}
     </div>
     {tab === "sources" ? <SourcesPane navigator={navigator} outline={kernels} notify={notify} view={sources} show={setSources} />
       : tab === "subscriptions" ? <SubscriptionsView navigator={navigator} entries={subscriptions} kernels={kernels} actions={subscriptionActions} selected={selected} select={setSelected} openTurn={openTurn} />
@@ -408,7 +464,7 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
             <span className="center-filter-menu-label">{selectedOriginOption.label}</span>
             <Icon name="chevron" className="center-filter-chevron" />
           </button>
-          {phone ? <button type="button" className="window-action center-group-toggle" data-action="group" aria-pressed={grouped} aria-label="Group by machine and Room" data-tooltip={grouped ? "Newest first" : "Group by machine and Room"} onClick={() => setGrouped(value => !value)}><Icon name="overview" /></button> : null}
+          {phone ? <ActionControl action="notifications.view"><button type="button" className="window-action center-group-toggle" data-action="group" aria-pressed={grouped} aria-label="Group by machine and Room" data-tooltip={grouped ? "Newest first" : "Group by machine and Room"} onClick={() => setGrouped(value => !value)}><Icon name="overview" /></button></ActionControl> : null}
           {openFilter === "machine" && machineTriggerRef.current ? (
             <DictationMenu trigger={machineTriggerRef.current} label="Filter by machine" below align="left" className="center-filter-menu" close={() => setOpenFilter(null)}>
               <button
@@ -467,7 +523,7 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
             {needsYou.length ? <section className="workflow-settings-section" aria-label="Needs you"><header><span>Needs you</span></header>{list(needsYou, false)}</section>
               : unconfirmed.length ? <p className="workflow-settings-muted" data-inbox-unconfirmed>{waitingFor(unconfirmed)}</p> : <p className="workflow-settings-muted">Nothing needs you.</p>}
             {appCards.length ? <section className="workflow-settings-section" aria-label="Apps"><header><span>Apps</span><div className="center-section-actions"><button type="button" className="button-secondary" data-action="clear-apps" disabled={clearableEntries(appCards).length === 0} onClick={() => void change.run(clearableEntries(appCards), { dismiss: true })}>Clear</button></div></header>{list(appCards, true)}</section> : null}
-            {information.length ? <section className="workflow-settings-section" aria-label="For your information"><header><span>For your information</span><div className="center-section-actions"><button type="button" className="button-secondary" data-action="read-all" disabled={unread.length === 0} onClick={() => void change.run(unread, { read: true })}>Mark all read</button><button type="button" className="button-secondary" data-action="clear-notices" disabled={clearableEntries(information).length === 0} onClick={() => void change.run(clearableEntries(information), { dismiss: true })}>Clear</button></div></header>{list(information, true)}</section> : null}
+            {information.length ? <section className="workflow-settings-section" aria-label="For your information"><header><span>For your information</span><div className="center-section-actions"><ActionControl action="notifications.card"><button type="button" className="button-secondary" data-action="read-all" disabled={unread.length === 0} onClick={() => void change.run(unread, { read: true })}>Mark all read</button></ActionControl><button type="button" className="button-secondary" data-action="clear-notices" disabled={clearableEntries(information).length === 0} onClick={() => void change.run(clearableEntries(information), { dismiss: true })}>Clear</button></div></header>{list(information, true)}</section> : null}
             {reconnecting.length ? <section className="workflow-settings-section" aria-label="Reconnecting"><header><span>Reconnecting</span></header>{list(reconnecting, false)}</section> : null}
             {!hasActiveFilter ? extraCards : null}
           </>}

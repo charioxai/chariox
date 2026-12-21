@@ -18,6 +18,7 @@ import { PaneCode, PaneMarkdown, PaneMentionContext, PaneStreamingContext } from
 import { useMarkdownLibrary } from "./markdown-library-chunk.js"
 import { PaneOpenFileContext } from "./pane-references.js"
 import { PaneTool, toolRow, toolHasContent, toolHasDetails, ToolBody, type BackgroundCall, type ToolTiming } from "./pane-tool.js"
+import { ActionControl } from "./action-control.js"
 import { ActivityRow, CallRow, CallRun, PaneOpenRowsContext, PaneWaitContext, WaitLine } from "./pane-activity.js"
 import { observeRunTime, type RunTime } from "./pane-tick.js"
 import { stepTense } from "./step-tense.js"
@@ -283,7 +284,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
     {/* A running line shows its own time; the turn's clock stands in only while no line runs, or to say what it waits on. */}
     {turn.lifecycle === "open" && !compacting && !hideClock && (status !== undefined || !lastPart || lastPart.kind === "single" && lastPart.item.source === null) ? <TurnClock turn={turn} step={step} sinceMs={status !== undefined ? statusSinceMs : undefined} liveness={liveness} /> : null}
     {outcome && failed ? <TurnFailure outcome={outcome} kernelId={session.kernelId} /> : null}
-    {outcome && failed && outcome.retryable && onContinue ? <button type="button" className="ap-btn" disabled={continuing} onClick={() => { if (continuePending.current) return; continuePending.current = true; setContinuing(true); void onContinue().catch(error => reportUiError("turn.continue", error)).finally(() => { continuePending.current = false; setContinuing(false) }) }}>Continue</button> : null}
+    {outcome && failed && outcome.retryable && onContinue ? <ActionControl action="agent.continue"><button type="button" className="ap-btn" disabled={continuing} onClick={() => { if (continuePending.current) return; continuePending.current = true; setContinuing(true); void onContinue().catch(error => reportUiError("turn.continue", error)).finally(() => { continuePending.current = false; setContinuing(false) }) }}>Continue</button></ActionControl> : null}
   </article>
 }, roomTurnPropsEqual)
 
@@ -292,7 +293,7 @@ function TurnFailure({ outcome, kernelId }: { readonly outcome: TurnOutcome; rea
   const { headline, reason } = turnOutcomeExplanation(outcome)
   const openAccounts = useContext(OpenAccountsContext)
   return <div className="ap-error-final" role="alert"><p>{headline}</p>{reason ? <p className="ap-why">{reason}</p> : null}
-    {outcome.kind === "sign_in_required" && openAccounts ? <div className="ap-actions"><button type="button" className="ap-btn primary" onClick={() => openAccounts(kernelId)}>Sign in</button></div> : null}
+    {outcome.kind === "sign_in_required" && openAccounts ? <div className="ap-actions"><ActionControl action="settings.open"><button type="button" className="ap-btn primary" onClick={() => openAccounts(kernelId)}>Sign in</button></ActionControl></div> : null}
   </div>
 }
 

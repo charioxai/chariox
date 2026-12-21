@@ -5,6 +5,7 @@ import { createPortal } from "react-dom"
 import type { AgentRef, Navigator, RoomAgent, RoomTranscript } from "@chariox/terminal-domain"
 import { AgentSettingRows, ReadOnlySettingRows } from "./agent-setting-rows.js"
 import { AgentChoices, useAgentSettings, type AgentSettings, type ReportedSettings } from "./agent-settings.js"
+import { ActionControl } from "./action-control.js"
 import { DeleteAgentConfirm, useRunningAgentsForDelete } from "./delete-agent-confirm.js"
 import { Icon } from "./icon.js"
 import { RemoteJobPolicyOption } from "./remote-job-policy.js"
@@ -69,8 +70,8 @@ export function AgentOptions({ controls, navigator, target, onDelete, onDone, ch
       <div className="agent-option-list agent-details-option-list"><AgentSettingRows settings={controls} menu={menu} /><RemoteJobPolicyOption navigator={navigator} kernelId={target.kernelId} scope={{ sessionId: target.sessionId, agentId: target.agentId }} onOpen={controls.close} otherOpen={controls.open !== null} /></div>
       {children}
       <div className="agent-option-list agent-details-actions">
-        <button type="button" role={menu ? "menuitem" : undefined} className="agent-option-row agent-management-option" onPointerEnter={event => controls.closeOnHover(event.currentTarget)} onFocus={controls.close} data-action={confirm === "hide" ? "confirm-hide-agent" : "hide-agent"} onClick={() => manage("hide")}><span>{confirm === "hide" ? "Confirm hide" : "Hide"}</span><Icon name="eye-closed" /></button>
-        <button type="button" role={menu ? "menuitem" : undefined} className="agent-option-row agent-delete-option" onPointerEnter={event => controls.closeOnHover(event.currentTarget)} onFocus={controls.close} data-action="delete-agent" onClick={() => manage("delete")}><span>Delete agent</span><Icon name="trash" /></button>
+        <ActionControl action="room.agent_hide"><button type="button" role={menu ? "menuitem" : undefined} className="agent-option-row agent-management-option" onPointerEnter={event => controls.closeOnHover(event.currentTarget)} onFocus={controls.close} data-action={confirm === "hide" ? "confirm-hide-agent" : "hide-agent"} onClick={() => manage("hide")}><span>{confirm === "hide" ? "Confirm hide" : "Hide"}</span><Icon name="eye-closed" /></button></ActionControl>
+        <ActionControl action="room.agent_delete"><button type="button" role={menu ? "menuitem" : undefined} className="agent-option-row agent-delete-option" onPointerEnter={event => controls.closeOnHover(event.currentTarget)} onFocus={controls.close} data-action="delete-agent" onClick={() => manage("delete")}><span>Delete agent</span><Icon name="trash" /></button></ActionControl>
       </div>
       <AgentChoices settings={controls} hover />
     </>

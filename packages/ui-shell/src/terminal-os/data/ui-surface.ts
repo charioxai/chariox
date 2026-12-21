@@ -3,17 +3,25 @@
 // Registers this tab as a UI surface on every connected kernel new enough for it, keeps each kernel's copy of its state current, and
 // carries out the calls agents send it (UI plan part C, C0). A pop-out is part of its opener's screen and registers nothing.
 // The shell loads it as its own chunk at mount (ui-surface-chunk.tsx), not in its first paint.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import type { KernelId, Navigator, OutlineKernel, Store } from "@chariox/terminal-domain"
+import { activeDesk, activeTabForFrame, type ShellState } from "@chariox/terminal-os-model"
 // Imported from its own module, not the package index: only the UI surface's chunks load the hub.
 import { createUiSurfaceHub, uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
 
 import { reportBackgroundReadError } from "../ui-error.js"
+import { sendMachineCommand } from "../machines/machine-commands.js"
+import { getBrowserChromeState, subscribeBrowserChrome } from "../ui-actions/browser-commands.js"
+import { setAgentSetting } from "../ui-actions/agent-setting-action.js"
 import { agentPresence } from "../ui-actions/agent-presence-chunk.js"
+import type { CarryControls } from "../carry-state.js"
+import { sendSettingsCommand } from "../ui-actions/settings-commands.js"
 import type { ShellUiContext } from "../ui-actions/shell-ui-actions.js"
 import { createShellUiHost } from "../ui-actions/shell-ui-host.js"
-import { shellUiState, uiClientIdentity, type ShellUiStateInput } from "../ui-actions/shell-ui-state.js"
+import { shellUiState, uiClientIdentity, type PanelShows, type ShellUiStateInput } from "../ui-actions/shell-ui-state.js"
 import type { UiPresence } from "../ui-actions/ui-presence.js"
+import { useStore } from "../use-store.js"
+import { sendWorkflowCommand } from "../workflows/workflow-commands.js"
 
 /**
  * The kernels this tab registers with: the person's own connected kernels new enough for UI surfaces. A machine another account shared
@@ -24,7 +32,22 @@ export function uiSurfaceKernels(outline: readonly OutlineKernel[]): readonly Ke
     && (kernel.connectivity.protocol ?? 0) >= uiSurfaceMinimumProtocolVersion).map(kernel => kernel.id)
 }
 
-export type ShellUiSnapshot = Omit<ShellUiStateInput, "identity" | "focusedAtMs" | "viewport">
+export type ShellUiSnapshot = Omit<ShellUiStateInput, "identity" | "focusedAtMs" | "viewport" | "panel"> & { readonly panel: Omit<ShellUiStateInput["panel"], "shows"> }
+
+export type ShellUiBaseContext = Omit<ShellUiContext, "reload" | "rebindShortcut" | "carry" | "origin" | "agentSetting" | "workflowCommand" | "machineCommand" | "settingsCommand" | "filesEnv" | "browserCommand" | "browserRegionCommand" | "root"> & {
+  readonly rebindRef?: { readonly current: ShellUiContext["rebindShortcut"] | null }
+  readonly carryRef?: { readonly current: CarryControls | null }
+}
+
+function workflowScope(doc: Document, state: ShellState, windowId?: string): HTMLElement | null {
+  const id = windowId ?? activeDesk(state).focusedWindowId
+  if (!id) return null
+  const el = [...doc.querySelectorAll<HTMLElement>("[data-window-id]")].find(w => w.dataset.windowId === id) ?? null
+  if (!el) return null
+  const frame = state.desks.flatMap(desk => desk.windows).find(candidate => candidate.id === id)
+  const tab = frame ? activeTabForFrame(frame) : null
+  return (tab ? [...el.querySelectorAll<HTMLElement>("[data-tab-subwindow]")].find(child => child.dataset.tabSubwindow === tab.id) : null) ?? el
+}
 
 export interface UiSurfaceProps {
   readonly host: HTMLElement
@@ -32,19 +55,33 @@ export interface UiSurfaceProps {
   readonly outline: readonly OutlineKernel[]
   /** False in a pop-out and before the shell knows its person. */
   readonly enabled: boolean
-  readonly context: ShellUiContext | null
+  readonly context: ShellUiBaseContext | null
   readonly snapshot: ShellUiSnapshot | null
   /** Where the agents using this screen show; the shell draws its pill and pointer from it. */
   readonly presence: Store<UiPresence>
   /** Called after an agent opens or focuses an App, Browser, Room or window (Row 1372). */
   readonly onSurfaceOpened?: () => void
+  /** The agents panel's filters, grouping and search, kept apart so that the panel's keystrokes redraw only this component. */
+  readonly panelShows: Store<PanelShows | null>
 }
 
 /** Draws nothing: a component so that the shell can load it as its own chunk. */
-export function UiSurface({ host, navigator, outline, enabled, context, snapshot, presence, onSurfaceOpened }: UiSurfaceProps): null {
+export function UiSurface({ host, navigator, outline, enabled, context, snapshot, presence, onSurfaceOpened, panelShows }: UiSurfaceProps): null {
   const view = host.ownerDocument.defaultView!
-  const latest = useRef(context)
-  useLayoutEffect(() => { latest.current = context })
+  const latest = useRef<ShellUiContext | null>(null)
+  useLayoutEffect(() => {
+    latest.current = context ? {
+      ...context,
+      reload: () => { setTimeout(() => view.location.reload(), 50) },
+      rebindShortcut: (action, binding) => context.rebindRef?.current?.(action, binding) ?? { rebound: false, reason: "Shortcuts are not ready yet." },
+      carry: context.carryRef?.current ?? null,
+      origin: view.location.origin,
+      agentSetting: (agent, field, value) => setAgentSetting(navigator as Navigator, agent, field, value),
+      workflowCommand: (command, windowId) => sendWorkflowCommand(workflowScope(host.ownerDocument, context.state, windowId), command),
+      machineCommand: command => sendMachineCommand(host, command),
+      settingsCommand: (selector, command) => sendSettingsCommand(host.ownerDocument, selector, command),
+    } : null
+  })
   const latestSurfaceOpened = useRef(onSurfaceOpened)
   useLayoutEffect(() => { latestSurfaceOpened.current = onSurfaceOpened })
   const identity = useMemo(() => uiClientIdentity(view), [view])
@@ -126,7 +163,9 @@ export function UiSurface({ host, navigator, outline, enabled, context, snapshot
     return () => { view.removeEventListener("focus", focused); view.removeEventListener("resize", resized) }
   }, [view])
 
-  const uiState = useMemo(() => snapshot ? shellUiState({ ...snapshot, identity, focusedAtMs, viewport }) : null, [snapshot, identity, focusedAtMs, viewport])
+  const shows = useStore(panelShows)
+  const browserChrome = useSyncExternalStore(subscribeBrowserChrome, getBrowserChromeState, getBrowserChromeState)
+  const uiState = useMemo(() => snapshot ? shellUiState({ ...snapshot, panel: { ...snapshot.panel, shows }, browsers: browserChrome.browsers, browserRegions: browserChrome.regions, identity, focusedAtMs, viewport }) : null, [snapshot, shows, browserChrome, identity, focusedAtMs, viewport])
   const stateKey = useMemo(() => uiState ? JSON.stringify(uiState) : null, [uiState])
   const latestState = useRef(uiState)
   latestState.current = uiState

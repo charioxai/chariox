@@ -3,6 +3,7 @@
 import { useRef, useState, type ReactNode } from "react"
 import { PhoneSheet } from "../phone-sheet.js"
 import { createPortal } from "react-dom"
+import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
 
@@ -11,8 +12,20 @@ export function MachineRowMenu({label, children, placement = false}: {readonly p
   const trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false)
   useChoiceMenu(open ? trigger.current : null, panel, () => setOpen(false), null, "auto", true, !placement)
+  const buttonProps = {
+    ref: trigger,
+    type: "button" as const,
+    className: placement ? "button-inverted" : "window-action",
+    ...(placement ? { "data-run-on": "" } : { "data-row-actions": "" }),
+    "aria-label": label,
+    "aria-haspopup": "menu" as const,
+    "aria-expanded": open,
+    onClick: () => setOpen(value => !value),
+  }
   return <>
-    <button ref={trigger} type="button" className={placement ? "button-inverted" : "window-action"} data-run-on={placement ? "" : undefined} aria-label={label} data-row-actions={placement ? undefined : ""} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}>{placement ? "Run on…" : <Icon name="more-vertical"/>}</button>
+    {placement
+      ? <ActionControl action="machine.process"><button {...buttonProps}>Run on…</button></ActionControl>
+      : <ActionControl action="machine.action"><button {...buttonProps}><Icon name="more-vertical"/></button></ActionControl>}
     {open && trigger.current ? createPortal(<div ref={panel} className={`provider-menu machines-menu${placement ? " machines-placement" : ""}`} role="menu" aria-label={label} data-machine-picker={placement ? "" : undefined} data-machine-actions={placement ? undefined : ""}><PhoneSheet back={() => setOpen(false)} opener={trigger.current} /><div className="agent-option-choices">{children(() => setOpen(false))}</div></div>, trigger.current.closest(".shell") ?? trigger.current.ownerDocument.body) : null}
   </>
 }

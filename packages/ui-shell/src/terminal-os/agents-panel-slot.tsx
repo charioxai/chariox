@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 
 import { agentsPanelOf, type AgentsPanelPreferences, type AgentsPanelWidth } from "@chariox/terminal-os-model"
 
+import { ActionControl } from "./action-control.js"
 import type { PhoneStartState } from "./agents-panel/phone-start-state.js"
 import type { PersonLayout } from "./person-layout.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
@@ -91,7 +92,7 @@ export function AgentsPanelSlot({ panel, start, compact, children }: {
     <>
       {compact ? <div className="phone-agents-backdrop" aria-hidden="true" onClick={() => { controls.close(); start()?.focus() }} /> : null}
       <aside ref={slot} className={`agents-panel${controls.pinned ? " pinned" : ""}`} role={controls.phone ? "dialog" : undefined} aria-modal={controls.phone ? true : undefined} aria-label="Agents" data-agents-panel data-phone-start-panel={controls.phone ? true : undefined} data-width={controls.width} data-pinned={controls.pinned}>
-        {compact ? <PhoneAgentsBack onBack={controls.close} /> : null}
+        {compact ? <ActionControl action="panel.open"><PhoneAgentsBack onBack={controls.close} /></ActionControl> : null}
         {children(controls)}
       </aside>
     </>

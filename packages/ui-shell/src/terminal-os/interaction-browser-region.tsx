@@ -14,7 +14,9 @@ import { watchCardPopups, type CardPopup } from "../kernel-browser/card-popup-fo
 import { holdRoomBrowserLink } from "./room-browser-link.js"
 import { useCardForeground } from "./card-foreground.js"
 import { keepCardForeground } from "../kernel-browser/foreground-claim.js"
+import { ActionControl } from "./action-control.js"
 import { ensureInteractionBrowserRegionStyles } from "./interaction-browser-region-styles.js"
+import { setBrowserRegionSnapshot, useBrowserCommands } from "./ui-actions/browser-commands.js"
 import { reportUiError } from "./ui-error.js"
 
 export type InteractionBrowser = {
@@ -90,6 +92,8 @@ export function InteractionBrowserRegion({ region, roomBinding, browser, onOpenF
   const client=roomBinding?null:unscopedClient
   const roomAvailable=!roomBinding||browser.room?.roomId===roomBinding.session_id&&!!browser.host.openRoom
   const host = useRef<HTMLDivElement>(null)
+  const regionRoot = useRef<HTMLDivElement>(null)
+  const regionToken = useRef(Symbol("interaction-browser-region")).current
   // Page updates change what is inside the frame, never the frame under the pointer (see regionFrame).
   const [anchored, setAnchored] = useState(() => regionFrame(region, null))
   useEffect(()=>{if(roomBinding)setAnchored(regionFrame(region,null))},[roomBinding?.session_id,roomBinding?.environment_id])
@@ -312,8 +316,25 @@ export function InteractionBrowserRegion({ region, roomBinding, browser, onOpenF
     const [x, y] = cropScroll(frame, scale, element.clientWidth, element.clientHeight)
     element.scrollTo(x, y)
   }, [frame, scale, view, width, cropHeight])
-  return <div className="interaction-browser-region" data-browser-region={region.ref} data-region-frame={frame.wholePage ? "page" : "element"} onPointerDownCapture={claimCard} onKeyDownCapture={claimCard}>
-    <div className="interaction-browser-address"><span>{shownOrigin(region, popup)}</span><button type="button" disabled={!roomAvailable} onClick={() => { if(!roomBinding)keepCardForeground(); onOpenFullTab(shownTab.tab_id) }}>Open full tab</button></div>
+  const openFullTab = () => { if (!roomBinding) keepCardForeground(); onOpenFullTab(shownTab.tab_id) }
+  const originLabel = shownOrigin(region, popup)
+  useEffect(() => {
+    setBrowserRegionSnapshot(regionToken, { ref: region.ref, tabId: shownTab.tab_id, origin: originLabel, roomAvailable })
+    return () => setBrowserRegionSnapshot(regionToken, null)
+  }, [regionToken, region.ref, shownTab.tab_id, originLabel, roomAvailable])
+  useBrowserCommands(regionRoot, envelope => {
+    if (envelope.command.kind !== "tabShow") return
+    envelope.handled = true
+    if (!roomAvailable) {
+      envelope.code = "room_browser_unavailable"
+      envelope.message = "The Room Browser is not available for this interaction card."
+      return
+    }
+    openFullTab()
+    envelope.detail = { tab_id: shownTab.tab_id, region: region.ref, opened_full_tab: true }
+  })
+  return <div ref={regionRoot} className="interaction-browser-region" data-browser-region={region.ref} data-browser-tab-id={shownTab.tab_id} data-region-frame={frame.wholePage ? "page" : "element"} onPointerDownCapture={claimCard} onKeyDownCapture={claimCard}>
+    <div className="interaction-browser-address"><span>{originLabel}</span><ActionControl action="browser.tab_show"><button type="button" disabled={!roomAvailable} onClick={openFullTab}>Open full tab</button></ActionControl></div>
     <div ref={host} className="interaction-region-crop" style={{ height: cropHeight, maxHeight: cropMax }}>
       {!client && !roomBinding || mode !== "mirror" && mode !== "video" ? <p className="interaction-region-status" role="status">{!client && !roomBinding || mode === null ? "Connecting to page…" : "The page is reconnecting. You can continue in the full tab."}</p> : null}
       {(view || roomBinding && browser.room) && width > 0 ? <div className="interaction-region-scroll" style={{ width: viewport.width * scale, height: viewport.height * scale }}>

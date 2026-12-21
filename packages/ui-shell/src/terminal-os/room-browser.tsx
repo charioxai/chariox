@@ -21,30 +21,236 @@ import { LoadingMark } from "./loading-mark.js"
 import { PERSON_BROWSER_KEY, registerRoomBrowserAudio } from "./browser-audio.js"
 import { useScreenLocked } from "./screen-lock-context.js"
 import { useCompact } from "./use-compact.js"
+import { ActionControl } from "./action-control.js"
+import { browserWindowIdOf, setBrowserChromeSnapshot, useBrowserCommands, type BrowserChromeSnapshot, type BrowserCommandEnvelope } from "./ui-actions/browser-commands.js"
 
 // Stable, so the view reports a failure once, not on every render.
 const logFailure = (message: string) => reportUiError("room-browser", message)
 
 type Browser = { readonly controller: KernelBrowserController }
 
+function browserSnapshot(controller: KernelBrowserController | null, element: Element | null, kernelId: KernelId, roomId: string | null, hasCardPage: boolean): BrowserChromeSnapshot {
+  const visible = controller ? controller.tabs.filter(tab => !controller.closing.has(tab.tab_id)) : []
+  const current = controller?.current ?? null
+  return {
+    windowId: browserWindowIdOf(element),
+    kernelId,
+    roomId,
+    mode: "room",
+    hasCardPage,
+    activeTabId: current?.tab.tab_id ?? null,
+    url: current?.tab.url ?? null,
+    canGoBack: current?.tab.can_go_back ?? null,
+    canGoForward: current?.tab.can_go_forward ?? null,
+    tabs: visible.map(tab => ({
+      id: tab.tab_id,
+      url: tab.url,
+      title: tab.title,
+      active: current?.tab.tab_id === tab.tab_id,
+      readOnly: false,
+      canGoBack: tab.can_go_back ?? null,
+      canGoForward: tab.can_go_forward ?? null,
+      ...(tab.opened_by ? { openedBy: { id: tab.opened_by.actor_id, kind: tab.opened_by.kind, label: tab.opened_by.display_label } } : {}),
+    })),
+  }
+}
+
+function handleBrowserCommand(controller: KernelBrowserController | null, envelope: BrowserCommandEnvelope, hasCardPage: boolean, onSwitchView?: (mode: "room" | "card") => void): void {
+  const { command } = envelope
+  if (command.kind === "view") {
+    envelope.handled = true
+    if (command.mode === "card") {
+      if (!hasCardPage || !onSwitchView) {
+        envelope.code = "no_card_page"
+        envelope.message = "No interaction card page is attached to this Room Browser."
+        return
+      }
+      onSwitchView("card")
+      envelope.detail = { mode: "card" }
+      return
+    }
+    onSwitchView?.("room")
+    envelope.detail = { mode: "room" }
+    return
+  }
+  if (!controller) {
+    envelope.handled = true
+    envelope.code = "browser_connecting"
+    envelope.message = "The Browser is still connecting to the kernel; try again in a moment."
+    return
+  }
+  const visibleTabs = () => controller.tabs.filter(tab => !controller.closing.has(tab.tab_id))
+  const resolveTab = (tabId?: string, index?: number) => {
+    const visible = visibleTabs()
+    if (tabId !== undefined) return visible.find(tab => tab.tab_id === tabId)
+    if (index !== undefined) return visible[index]
+    return undefined
+  }
+  envelope.handled = true
+  // While a tab is opening or closing the controller ignores tab changes (the person's buttons are disabled), so an agent's call
+  // would be answered for a change that never happened, or land on another tab: refuse it with the reason instead.
+  if (controller.busy) {
+    envelope.code = "browser_busy"
+    envelope.message = "The Browser is still opening or closing a tab; try again in a moment."
+    return
+  }
+  /** Fails the call when the tab the command acted on is not the one shown now: the Browser changed tabs meanwhile. */
+  const stillOn = (tabId: string) => {
+    if (controller.current?.tab.tab_id === tabId) return true
+    envelope.code = "browser_busy"
+    envelope.message = "The Browser changed tabs while this ran; check browser state in ui_state and try again."
+    return false
+  }
+  switch (command.kind) {
+    case "tabOpen":
+      envelope.pending = (async () => {
+        const before = new Set(controller.tabs.map(tab => tab.tab_id))
+        controller.error = null
+        await controller.open(command.url)
+        if (controller.error) { envelope.code = "browser_action_failed"; envelope.message = controller.error; return }
+        const opened = controller.current?.tab
+        if (!opened || before.has(opened.tab_id)) { envelope.code = "browser_busy"; envelope.message = "The Browser did not open a new tab; try again in a moment."; return }
+        envelope.detail = { tab_id: opened.tab_id, url: opened.url ?? command.url ?? null }
+      })()
+      return
+    case "tabShow": {
+      const tabId = command.tabId
+      if (!tabId) { envelope.code = "invalid_input"; envelope.message = "tab_id is required to show a tab in the Browser."; return }
+      envelope.pending = (async () => {
+        if (!controller.tabs.some(tab => tab.tab_id === tabId)) await controller.refreshWindowAccess(true)
+        const tab = controller.tabs.find(candidate => candidate.tab_id === tabId)
+        if (!tab) { envelope.code = "tab_not_found"; envelope.message = `No Browser tab "${tabId}" is open on this kernel.`; return }
+        await controller.showTab(tabId)
+        envelope.detail = { tab_id: tabId, url: controller.current?.tab.url ?? tab.url, title: controller.current?.tab.title ?? tab.title }
+      })()
+      return
+    }
+    case "tabFocus": {
+      const target = resolveTab(command.tabId, command.index)
+      if (!target) {
+        envelope.code = "tab_not_found"
+        envelope.message = command.tabId !== undefined
+          ? `No Browser tab "${command.tabId}" is open.`
+          : `No Browser tab at index ${command.index}.`
+        return
+      }
+      controller.selectTab(target.tab_id)
+      if (!stillOn(target.tab_id)) return
+      envelope.detail = { tab_id: target.tab_id, url: target.url, title: target.title }
+      return
+    }
+    case "tabClose": {
+      const target = command.tabId !== undefined || command.index !== undefined
+        ? resolveTab(command.tabId, command.index)
+        : controller.current?.tab
+      if (!target) {
+        envelope.code = command.tabId !== undefined || command.index !== undefined ? "tab_not_found" : "no_active_tab"
+        envelope.message = command.tabId !== undefined
+          ? `No Browser tab "${command.tabId}" is open.`
+          : command.index !== undefined
+            ? `No Browser tab at index ${command.index}.`
+            : "No Browser tab is currently active."
+        return
+      }
+      envelope.pending = (async () => {
+        controller.error = null
+        await controller.close(target.tab_id)
+        if (controller.error) { envelope.code = "browser_close_refused"; envelope.message = controller.error; return }
+        if (controller.tabs.some(tab => tab.tab_id === target.tab_id)) { envelope.code = "browser_close_refused"; envelope.message = "The tab is still open; try again in a moment."; return }
+        envelope.detail = { closed: target.tab_id, active_tab_id: controller.current?.tab.tab_id ?? null }
+      })()
+      return
+    }
+    case "navigate": {
+      if (command.tabId !== undefined) {
+        const target = resolveTab(command.tabId)
+        if (!target) { envelope.code = "tab_not_found"; envelope.message = `No Browser tab "${command.tabId}" is open.`; return }
+        if (controller.current?.tab.tab_id !== target.tab_id) controller.selectTab(target.tab_id)
+        if (!stillOn(target.tab_id)) return
+      }
+      const navigated = controller.current?.tab.tab_id ?? null
+      envelope.pending = (async () => {
+        controller.error = null
+        await controller.navigate(command.url)
+        if (controller.error) { envelope.code = "browser_navigate_failed"; envelope.message = controller.error; return }
+        if (navigated !== null && !stillOn(navigated)) return
+        envelope.detail = { tab_id: controller.current?.tab.tab_id ?? null, url: controller.current?.tab.url ?? command.url }
+      })()
+      return
+    }
+    case "back":
+    case "forward": {
+      const view = controller.current
+      if (!view) { envelope.code = "no_active_tab"; envelope.message = "No Browser tab is currently active."; return }
+      if (command.kind === "back" && view.tab.can_go_back === false) { envelope.code = "cannot_go_back"; envelope.message = "The active Browser tab has no previous page in its history."; return }
+      if (command.kind === "forward" && view.tab.can_go_forward === false) { envelope.code = "cannot_go_forward"; envelope.message = "The active Browser tab has no next page in its history."; return }
+      envelope.pending = (async () => {
+        controller.error = null
+        await controller.history(command.kind)
+        if (controller.error) { envelope.code = "browser_history_failed"; envelope.message = controller.error; return }
+        if (!stillOn(view.tab.tab_id)) return
+        envelope.detail = { direction: command.kind, tab_id: controller.current?.tab.tab_id ?? view.tab.tab_id, url: controller.current?.tab.url ?? view.tab.url }
+      })()
+      return
+    }
+    case "reload": {
+      const view = controller.current
+      if (!view) { envelope.code = "no_active_tab"; envelope.message = "No Browser tab is currently active."; return }
+      envelope.pending = (async () => {
+        controller.error = null
+        await controller.reload()
+        if (controller.error) { envelope.code = "browser_reload_failed"; envelope.message = controller.error; return }
+        if (!stillOn(view.tab.tab_id)) return
+        envelope.detail = { tab_id: controller.current?.tab.tab_id ?? view.tab.tab_id, url: controller.current?.tab.url ?? view.tab.url }
+      })()
+      return
+    }
+  }
+}
+
 /** The Room's Browser view: the kernel's own browser, the one its agents use, filling the view. */
-export default function RoomBrowser(props: Parameters<typeof KernelRoomBrowser>[0] & {readonly context?:BoundRoomBrowserContext}) {
+export default function RoomBrowser(props: Omit<Parameters<typeof KernelRoomBrowser>[0], "hasCardPage" | "onSwitchView"> & {readonly context?:BoundRoomBrowserContext}) {
   const [selection,setSelection]=useState({request:props.selectedTab,card:true})
+  const pagesRef = useRef<HTMLDivElement>(null)
+  const cardToken = useRef(Symbol("room-browser-card")).current
   const selectedInteractionId=props.selectedTab?.interactionId
   const latest=useMemo(()=>selectedInteractionId ? props.interactions?.find(item=>item.id===selectedInteractionId) : undefined,[props.interactions,selectedInteractionId])
   const bound=latest?.browserRoom && latest.browserRegion ? {binding:latest.browserRoom,region:latest.browserRegion} : props.selectedTab?.roomBrowser
   const card=(selection.request!==props.selectedTab||selection.card)&&!props.showTab
-  if(bound) return <div data-room-browser-pages className="room-browser">
+  const switchView = useCallback((mode: "room" | "card") => setSelection({ request: props.selectedTab, card: mode === "card" }), [props.selectedTab])
+  useBrowserCommands(pagesRef, envelope => {
+    if (envelope.command.kind !== "view") return
+    switchView(envelope.command.mode)
+    envelope.handled = true
+    envelope.detail = { mode: envelope.command.mode }
+  })
+  useEffect(() => {
+    if (!bound || !card) { setBrowserChromeSnapshot(cardToken, null); return }
+    setBrowserChromeSnapshot(cardToken, {
+      windowId: browserWindowIdOf(pagesRef.current),
+      kernelId: props.kernelId,
+      roomId: props.roomId,
+      mode: "card",
+      hasCardPage: true,
+      activeTabId: bound.region.tab_id,
+      url: bound.region.origin,
+      canGoBack: null,
+      canGoForward: null,
+      tabs: [],
+    })
+    return () => setBrowserChromeSnapshot(cardToken, null)
+  }, [cardToken, bound, card, props.kernelId, props.roomId])
+  if(bound) return <div ref={pagesRef} data-room-browser-pages className="room-browser">
     <div className="view-tabs" role="tablist" aria-label="Browser pages">
-      <button type="button" className="view-tab" role="tab" aria-selected={!card} onClick={()=>setSelection({request:props.selectedTab,card:false})}>Room browser</button>
-      <button type="button" className="view-tab" role="tab" aria-selected={card} onClick={()=>setSelection({request:props.selectedTab,card:true})}>Card page</button>
+      <ActionControl action="browser.view"><button type="button" className="view-tab" role="tab" aria-selected={!card} onClick={()=>switchView("room")}>Room browser</button></ActionControl>
+      <ActionControl action="browser.view"><button type="button" className="view-tab" role="tab" aria-selected={card} onClick={()=>switchView("card")}>Card page</button></ActionControl>
     </div>
-    <div className="room-browser">{card ? props.context ? <RoomBoundBrowser key={JSON.stringify([bound.binding,bound.region.generation,bound.region.document_id])} host={props.host} kernelId={props.kernelId} binding={bound.binding} region={bound.region} focused={props.focused} context={props.context} /> : <LoadingMark /> : <KernelRoomBrowser {...props} selectedTab={null}/>}</div>
+    <div className="room-browser">{card ? props.context ? <RoomBoundBrowser key={JSON.stringify([bound.binding,bound.region.generation,bound.region.document_id])} host={props.host} kernelId={props.kernelId} binding={bound.binding} region={bound.region} focused={props.focused} context={props.context} /> : <LoadingMark /> : <KernelRoomBrowser {...props} selectedTab={null} hasCardPage onSwitchView={switchView} />}</div>
   </div>
-  return <KernelRoomBrowser {...props} />
+  return <KernelRoomBrowser {...props} hasCardPage={false} />
 }
 
-function KernelRoomBrowser({ chooseRoom, selectedTab, interactions = [], host, navigator, kernelId, roomId, ownerScope, agents, focused, visible = true, suspendWhenHidden, showTab, onShown }: { readonly chooseRoom?: (() => void) | undefined; readonly selectedTab?: RoomBrowserPage | null; readonly interactions?: readonly RoomInteraction[]; readonly showTab?: ShowRequest | null; readonly onShown?: (nonce: number) => void; readonly host: RoomBrowserHost; readonly navigator?: Pick<Navigator, "watchKernelFeed"> | undefined; readonly kernelId: KernelId; readonly roomId: string | null; readonly ownerScope?: "person"; readonly name: string; readonly agents: readonly Pick<RoomAgent, "id" | "name" | "status">[]; readonly focused: boolean; readonly visible?: boolean; readonly suspendWhenHidden?: boolean }) {
+function KernelRoomBrowser({ chooseRoom, selectedTab, interactions = [], host, navigator, kernelId, roomId, ownerScope, agents, focused, visible = true, suspendWhenHidden, showTab, onShown, hasCardPage = false, onSwitchView }: { readonly chooseRoom?: (() => void) | undefined; readonly selectedTab?: RoomBrowserPage | null; readonly interactions?: readonly RoomInteraction[]; readonly showTab?: ShowRequest | null; readonly onShown?: (nonce: number) => void; readonly host: RoomBrowserHost; readonly navigator?: Pick<Navigator, "watchKernelFeed"> | undefined; readonly kernelId: KernelId; readonly roomId: string | null; readonly ownerScope?: "person"; readonly name: string; readonly agents: readonly Pick<RoomAgent, "id" | "name" | "status">[]; readonly focused: boolean; readonly visible?: boolean; readonly suspendWhenHidden?: boolean; readonly hasCardPage?: boolean; readonly onSwitchView?: (mode: "room" | "card") => void }) {
   const compact = useCompact()
   const screenLocked = useScreenLocked()
   const [pageVisible, setPageVisible] = useState(() => typeof document === "undefined" ? true : document.visibilityState !== "hidden")
@@ -100,6 +306,14 @@ function KernelRoomBrowser({ chooseRoom, selectedTab, interactions = [], host, n
     const parked = peekParkedRoomBrowser<KernelBrowserController>(host, kernelId, parkKey)
     return parked ? { controller: parked.controller } : null
   })
+  const chromeToken = useRef(Symbol("room-browser")).current
+  useEffect(() => {
+    const publish = () => setBrowserChromeSnapshot(chromeToken, browserSnapshot(browser?.controller ?? null, section.current, kernelId, roomId, hasCardPage))
+    publish()
+    const stop = browser?.controller.subscribe(publish)
+    return () => { stop?.(); setBrowserChromeSnapshot(chromeToken, null) }
+  }, [chromeToken, browser, kernelId, roomId, hasCardPage])
+  useBrowserCommands(section, envelope => handleBrowserCommand(browser?.controller ?? null, envelope, hasCardPage, onSwitchView))
   const [failures, setFailures] = useState(0)
   const onShownRef = useRef(onShown)
   onShownRef.current = onShown

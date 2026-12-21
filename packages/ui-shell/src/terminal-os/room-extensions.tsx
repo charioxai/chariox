@@ -8,6 +8,7 @@ import { reportUiError } from "./ui-error.js"
 
 import { heldViewLink, type KernelId, type Navigator } from "@chariox/terminal-domain"
 
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { extensionGroups, extensionsChanged, startRoomExtensions, type RoomExtensionsSession } from "./room-extensions-session.js"
 import { useStore } from "./use-store.js"
@@ -77,7 +78,7 @@ function Panel({ session, fixedAgent }: { readonly session: RoomExtensionsSessio
         </div>
       ) : null}
       <div className="workflow-node-field-actions">
-        <button type="button" className="button-inverted" data-extension-apply disabled={state.phase !== "ready" || state.applying || !extensionsChanged(state)} onClick={() => { void session.apply() }}>{state.applying ? "Applying…" : "Apply"}</button>
+        <ActionControl action="room.extensions"><button type="button" className="button-inverted" data-extension-apply disabled={state.phase !== "ready" || state.applying || !extensionsChanged(state)} onClick={() => { void session.apply() }}>{state.applying ? "Applying…" : "Apply"}</button></ActionControl>
       </div>
       {state.notice?.phase === "ready" ? <p className="workflow-settings-notice" role="status">{state.notice.message}</p> : null}
     </div>

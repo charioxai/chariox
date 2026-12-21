@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useState } from "react"
 import type { RoomInteraction } from "@chariox/terminal-domain"
+import { ActionControl } from "./action-control.js"
 import type { InteractionActions } from "./interaction-stripes.js"
 
 /** The operation keeps its existing answer path; only its presentation moves out of cards. */
@@ -20,10 +21,10 @@ function OperationStatusLine({ status, actions, disabled }: { readonly status: R
   const custom = status.customChoice
   return <div className="pane-operation-status" role={status.level === "critical" ? "alert" : "status"} data-operation-status={status.id}>
     <span>{status.message}</span>{" "}
-    {status.choices.map(choice => <button key={choice.id} type="button" className={choice.style === "danger" ? "button-danger button-compact" : choice.style === "primary" ? "button-inverted button-compact" : "button-secondary button-compact"} disabled={disabled || sending} onClick={() => void answer(choice.id)}>{choice.label}</button>)}
+    {status.choices.map(choice => <ActionControl key={choice.id} action="interaction.answer"><button type="button" className={choice.style === "danger" ? "button-danger button-compact" : choice.style === "primary" ? "button-inverted button-compact" : "button-secondary button-compact"} disabled={disabled || sending} onClick={() => void answer(choice.id)}>{choice.label}</button></ActionControl>)}
     {custom && !custom.secret ? <form onSubmit={event => { event.preventDefault(); void answer(custom.id, reply) }}>
       <input className="ui-input ui-input-compact" aria-label={custom.label} placeholder={custom.placeholder} value={reply} onChange={event => setReply(event.target.value)} disabled={disabled || sending} minLength={custom.minLength} maxLength={custom.maxLength ?? undefined} />
-      <button type="submit" className="button-inverted button-compact" disabled={disabled || sending}>Send</button>
+      <ActionControl action="interaction.answer"><button type="submit" className="button-inverted button-compact" disabled={disabled || sending}>Send</button></ActionControl>
     </form> : null}
     {failed ? <span role="status">Could not send. Try again.</span> : null}
   </div>

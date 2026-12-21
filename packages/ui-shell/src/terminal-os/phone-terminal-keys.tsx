@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useLayoutEffect, useRef } from "react"
 import { Icon } from "./icon.js"
+import { ActionControl } from "./action-control.js"
 
 const keys = [
   { name: "Esc", label: "Esc", sequence: "\x1b" },
@@ -29,7 +30,7 @@ export function PhoneTerminalKeys({ ctrl, toggle, pressKey }: { ctrl: boolean; t
     return () => { viewport?.removeEventListener("resize", fit); viewport?.removeEventListener("scroll", fit); screen.style.removeProperty("--terminal-keyboard") }
   }, [])
   return <div ref={keysRow} role="toolbar" aria-label="Terminal keys" className="phone-terminal-keys" onPointerDown={event => event.preventDefault()}>
-    <button type="button" data-terminal-key="Ctrl" aria-pressed={ctrl} onClick={toggle}>Ctrl</button>
-    {keys.map(key => <button type="button" key={key.name} data-terminal-key={key.name} aria-label={key.name} onClick={() => pressKey(key.sequence)}>{"icon" in key ? <Icon name={key.icon} /> : key.label}</button>)}
+    <ActionControl action="room.terminal"><button type="button" data-terminal-key="Ctrl" aria-pressed={ctrl} onClick={toggle}>Ctrl</button></ActionControl>
+    {keys.map(key => <ActionControl key={key.name} action="room.terminal"><button type="button" data-terminal-key={key.name} aria-label={key.name} onClick={() => pressKey(key.sequence)}>{"icon" in key ? <Icon name={key.icon} /> : key.label}</button></ActionControl>)}
   </div>
 }

@@ -65,6 +65,9 @@ export const tokens: readonly Token[] = [
   global("text", "colour", "var(--ink)"),
   // Type: the two sizes of UI rule 7 and the UI font.
   global("ui-font", "font", "\"Instrument Sans\", \"Avenir Next\", sans-serif"),
+  // The prototype's serif headings (Overview, Shortcuts) and monospace key bindings.
+  global("serif-font", "font", "\"Newsreader\", Georgia, serif"),
+  global("mono-font", "font", "\"SFMono-Regular\", Consolas, monospace"),
   global("ui-text", "length", "14px"),
   global("ui-text-small", "length", "12px"),
   // Sizes and spacing of the shell's frame.

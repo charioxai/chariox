@@ -7,7 +7,7 @@ import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
 import { createStore, type KernelId, type KernelLink, type OutlineKernel } from "@chariox/terminal-domain"
 
-import { UiSurface } from "./ui-surface.js"
+import { UiSurface, uiSurfaceKernels } from "./ui-surface.js"
 import { noPresence, type UiPresence } from "../ui-actions/ui-presence.js"
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
@@ -62,7 +62,7 @@ test("Row 1466: UiSurface diffs retain/release per kernel so outline churn never
         send: async (req: Record<string, unknown>) => {
           if ("RegisterUiSurface" in req) {
             registers.set(kernelId, (registers.get(kernelId) ?? 0) + 1)
-            if (kernelId === "l20-old") {
+            if (kernelId === "l22-c0") {
               const err = Object.assign(new Error("ui_action_mismatch on app.open"), { code: "ui_action_mismatch" })
               throw err
             }
@@ -85,6 +85,7 @@ test("Row 1466: UiSurface diffs retain/release per kernel so outline churn never
     await act(async () => {
       root.render(
         <UiSurface
+          panelShows={createStore(null)}
           host={host}
           navigator={navigator}
           outline={outline}
@@ -98,36 +99,36 @@ test("Row 1466: UiSurface diffs retain/release per kernel so outline churn never
     await settle()
   }
 
-  // Initial outline: old L20 kernel (refuses RegisterUiSurface) + healthy L22 kernel A
+  // Initial outline: a 1042 kernel built before the C1 catalogue (refuses RegisterUiSurface) + healthy kernel A
   await renderWith([
-    makeOutlineKernel("l20-old", "connected", 1024),
+    makeOutlineKernel("l22-c0", "connected", 1042),
     makeOutlineKernel("l22-a", "connected", 1042),
   ])
-  assert.equal(registers.get("l20-old"), 1)
+  assert.equal(registers.get("l22-c0"), 1)
   assert.equal(registers.get("l22-a"), 1)
   assert.equal(unregisters.get("l22-a") ?? 0, 0)
 
   // Outline churn: kernel B connects, then disconnects, then outline reorders.
   await renderWith([
     makeOutlineKernel("l22-a", "connected", 1042),
-    makeOutlineKernel("l20-old", "connected", 1024),
+    makeOutlineKernel("l22-c0", "connected", 1042),
     makeOutlineKernel("l22-b", "connected", 1042),
   ])
   await renderWith([
-    makeOutlineKernel("l20-old", "connected", 1024),
+    makeOutlineKernel("l22-c0", "connected", 1042),
     makeOutlineKernel("l22-a", "connected", 1042),
   ])
-  // Even if l20-old briefly drops and reconnects at the same protocol 1024, it must not re-register or re-log!
+  // Even if l22-c0 briefly drops and reconnects at the same protocol, it must not re-register or re-log!
   await renderWith([
-    makeOutlineKernel("l20-old", "reconnecting", 1024),
+    makeOutlineKernel("l22-c0", "reconnecting", 1042),
     makeOutlineKernel("l22-a", "connected", 1042),
   ])
   await renderWith([
-    makeOutlineKernel("l20-old", "connected", 1024),
+    makeOutlineKernel("l22-c0", "connected", 1042),
     makeOutlineKernel("l22-a", "connected", 1042),
   ])
 
-  assert.equal(registers.get("l20-old"), 1, "refused L20 kernel must register only once across outline churn and reconnect at same protocol")
+  assert.equal(registers.get("l22-c0"), 1, "refused C0 kernel must register only once across outline churn and reconnect at same protocol")
   assert.equal(registers.get("l22-a"), 1, "unchanged healthy kernel A must never be torn down or re-registered when other kernels change")
   assert.equal(unregisters.get("l22-a") ?? 0, 0, "unchanged healthy kernel A must never be unregistered")
   assert.equal(registers.get("l22-b"), 1, "newly added kernel B registered once")
@@ -137,4 +138,10 @@ test("Row 1466: UiSurface diffs retain/release per kernel so outline churn never
     .map(c => c.arguments.map(String).join(" "))
     .filter(line => line.includes("ui_surface_register_failed"))
   assert.equal(registerFailLogs.length, 1, `expected exactly 1 ui_surface_register_failed log, got ${registerFailLogs.length}`)
+})
+
+const kernel = (id: string, protocol: number): OutlineKernel => ({ id: id as KernelId, connectivity: { state: "connected", protocol } }) as unknown as OutlineKernel
+
+test("a kernel before 1042 holds another shell catalogue (C0 or none), so the tab never registers with it", () => {
+  assert.deepEqual(uiSurfaceKernels([kernel("landing-17", 1023), kernel("l21", 1041), kernel("c1", 1042)]), ["c1"])
 })

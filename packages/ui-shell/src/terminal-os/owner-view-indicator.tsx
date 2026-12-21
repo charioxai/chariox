@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useContext } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
+import { ActionControl } from "./action-control.js"
 import { useOwnerView } from "./data/use-owner-view.js"
-import { LinkCarriersContext } from "./link-developer-panel.js"
+import { LinkCarriersContext } from "./link-carriers-context.js"
 
 export function OwnerViewIndicator({ navigator, kernelIds, principal, host, tabIdentity }: {
   readonly navigator: Navigator
@@ -22,7 +23,7 @@ export function OwnerViewIndicator({ navigator, kernelIds, principal, host, tabI
       {watching.map(watcher => (
         <div key={`${watcher.kernelId}:${watcher.agentId}`}>
           <span role="status">{watcher.name} is watching</span>
-          <button type="button" className="button-secondary button-compact" aria-label={`End view for ${watcher.name}`} onClick={() => { void end(watcher) }}>End view</button>
+          <ActionControl action="owner_view.end"><button type="button" className="button-secondary button-compact" aria-label={`End view for ${watcher.name}`} onClick={() => { void end(watcher) }}>End view</button></ActionControl>
         </div>
       ))}
     </aside>

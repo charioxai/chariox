@@ -10,12 +10,13 @@ import { PlaceholderView } from "./programs/program-window.js"
 import { MachineContributionsContext, type MachineContributions } from "./machine-contributions.js"
 import { useWindowPopouts, windowPopoutTarget } from "./use-window-popouts.js"
 import { roomContextLabel } from "./window-title.js"
-import { filesLocationOf, filesSplitOf, setFilesLocation, setFilesSplit, swapWindows, toggleWindowMaximized } from "@chariox/terminal-os-model"
+import { lookKit, filesLocationOf, filesSplitOf, setFilesLocation, setFilesSplit, swapWindows, toggleWindowMaximized } from "@chariox/terminal-os-model"
 import { multidomainEnabled } from "../platform/multidomain-feature.js"
 // The OS-shaped Web terminal.
 // It takes the signed-in person and client storage from the composition root,
 // so it runs the same over Chariox Cloud or without it.
 import { Fragment, lazy, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react"
+import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 
 import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
@@ -28,7 +29,7 @@ import { PasskeyContext } from "./passkey-context.js"
 import { CreatingMachineContext, type CancelCreatingMachine } from "./creating-machine-context.js"
 import { createDeferredPasskeyHub } from "./passkey-hub-chunk.js"
 import { ChunkedPasskeyPopup } from "./passkey-popup-chunk.js"
-import { CarryProvider, useCarryAgent } from "./carry-state.js"
+import { CarryProvider, useCarryAgent, type CarryControls } from "./carry-state.js"
 import { CarryLayer } from "./carry-layer.js"
 import { PanePlaceContext } from "./use-pane-place.js"
 import { PaneClipboardContext } from "./pane-clipboard.js"
@@ -62,8 +63,9 @@ import { withWindowDecoders } from "./data/window-decoders.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { hasContributedEnrollment, sortedByOrder, sortedTopBarRightItems, type ShellOverlayContext, type TerminalOsExtensions, type TopBarSlotContext } from "./extensions.js"
 import type { RoomFavorite } from "./room-settings.js"
+import { ActionControl } from "./action-control.js"
 import { Desktop, type DesktopActions, type DesktopBuiltins } from "./desktop.js"
-import { paneControl, roomControl, roomPaneCommand, windowControl } from "./header-shortcuts.js"
+import { agentPaneCommandIn, paneControl, roomControl, roomPaneCommand, roomPaneCommandIn, roomTerminalCommandIn, windowControl } from "./header-shortcuts.js"
 import { RoomViewRegistryContext } from "./room-view-registry-context.js"
 import { RoomViewRegistry } from "./room-view-registry.js"
 import { useRoomDeskViews } from "./use-room-desk-views.js"
@@ -98,6 +100,7 @@ import { AgentPresenceLayer, AgentPresencePill } from "./ui-actions/agent-presen
 import { CameraInUsePill } from "./camera-indicator.js"
 import { noPresence } from "./ui-actions/ui-presence.js"
 import type { PanelChoice } from "./ui-actions/shell-ui-actions.js"
+import type { PanelShows } from "./ui-actions/shell-ui-state.js"
 import { UiSurface } from "./data/ui-surface-chunk.js"
 import { Tooltip } from "./tooltip.js"
 import { Toast } from "./toast.js"
@@ -105,7 +108,7 @@ import { keepLinksInKiosk, useKioskPhone, kioskWindow, openKioskLink } from "./k
 import type { ShellNotice, ShellNoticeSource } from "./shell-notice.js"
 import { reportUiError } from "./ui-error.js"
 import type { LinkCarriers } from "./link-developer-tool.js"
-import { LinkCarriersContext } from "./link-developer-panel.js"
+import { LinkCarriersContext } from "./link-carriers-context.js"
 import { useWindowClose } from "./use-window-close.js"
 import { ProviderUsage } from "./provider-usage.js"
 import { useCompact, useOverlayPanel } from "./use-compact.js"
@@ -118,7 +121,7 @@ import { deviceKind, deviceKindKey, usePersonLayout } from "./person-layout.js"
 import { useFullscreen } from "./use-fullscreen.js"
 import { useShellState, type ShellSession } from "./use-shell-state.js"
 import { useLocalUiContinuity } from "./data/use-local-ui-continuity.js"
-import { useShortcuts } from "./use-shortcuts.js"
+import { useShortcuts, type Rebind } from "./use-shortcuts.js"
 import { KeyPlatformContext, browserKeyPlatform, useKeyPlatform } from "./key-platform.js"
 import { useOptionalProviderUsage } from "./use-usage-reference.js"
 import { useStore } from "./use-store.js"
@@ -379,7 +382,11 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   })
   const [creatingWorkflow, setCreatingWorkflow] = useState(false)
   const [panelChoice, setPanelChoice] = useState<PanelChoice | null>(null)
+  // What the agents panel shows goes to the screen's state only: a keystroke in its search redraws the UI surface, not the shell.
+  const [panelShows] = useState(() => createStore<PanelShows | null>(null))
+  const [showPanel] = useState(() => (shows: PanelShows) => panelShows.update(() => shows))
   const [overlay, setOverlay] = useState<Overlay | null>(null)
+  const [overlayQuery, setOverlayQuery] = useState<string | undefined>(undefined)
   const [promptRequest, setPromptRequest] = useState<{ kind: "newRoom"; sequence: number } | null>(null)
   const requestPrompt = (kind: "newRoom") => setPromptRequest(previous => ({ kind, sequence: (previous?.sequence ?? 0) + 1 }))
   const panelOverlay = useOverlayPanel()
@@ -412,6 +419,9 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     })
   }, [])
   const agentsPanel = useAgentsPanel(layout, compact, shellPrincipal, panelOverlay)
+  useEffect(() => {
+    if (!agentsPanel.open) panelShows.update(() => null)
+  }, [agentsPanel.open, panelShows])
   const totals = usePersonAgentTotals(navigator)
   const startButton = useCallback(() => host.querySelector<HTMLElement>(".shell[data-phone-window=true] [data-window-start], [data-dock-start]"), [host])
   const openRoom = (room: RoomLaunch) => {
@@ -430,6 +440,8 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     setSettingsRequest(pending => pending === handled ? null : pending)
   }, [])
   const openSettings = (request: SettingsRequest | null = null) => {
+    if (compact && agentsPanel.open) agentsPanel.setOpen(false)
+    setOverlay(null)
     setSettingsRequest(request)
     change?.(state => openProgram(state, { programId: "settings", kernelId: null }))
   }
@@ -559,9 +571,11 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     return next
   })
   const actions: ShellOpeners = {
-    openProject: (kernel, project) => { change?.(state => openProjectWindow(state, kernel.id, project)) },
-    openEnvironment: (kernel, project) => { change?.(state => openEnvironmentWindow(state, kernel.id, project)) },
+    openProject: (kernel, project) => { if (compact && agentsPanel.open) agentsPanel.setOpen(false); setOverlay(null); change?.(state => openProjectWindow(state, kernel.id, project)) },
+    openEnvironment: (kernel, project) => { if (compact && agentsPanel.open) agentsPanel.setOpen(false); setOverlay(null); change?.(state => openEnvironmentWindow(state, kernel.id, project)) },
     openApp: feature => {
+      if (compact && agentsPanel.open) agentsPanel.setOpen(false)
+      if (feature !== "apps") setOverlay(null)
       if (compact && feature === "desktop") { returnToDesk(); return }
       if (feature === "settings") { openSettings(); return }
       setPendingApp(null)
@@ -595,10 +609,12 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
       const result = await navigator.pinRoom(kernel.id, entry.room.id, !entry.room.pinned)
       if (!result.changed) { reportUiError("room.pin", result.reason); announce(formatRollbackReason("Couldn’t update favorite", result.reason)) }
     },
-    openWorkflow: (kernel, entry, id, title) => { change?.(state => openWorkflowWindow(state, { id: "", title, kernel: kernel.id, roomId: entry.room.id, workflowId: id })) },
-    openRoom: (kernel, entry, agentId) => {
+    openWorkflow: (kernel, entry, id, title) => { if (compact && agentsPanel.open) agentsPanel.setOpen(false); setOverlay(null); change?.(state => openWorkflowWindow(state, { id: "", title, kernel: kernel.id, roomId: entry.room.id, workflowId: id })) },
+    openRoom: (kernel, entry, agentId, at) => {
+      if (compact && agentsPanel.open) agentsPanel.setOpen(false)
+      setOverlay(null)
       focusOverlay(false)
-      if (agentId) { void openRoom({ kernelId: kernel.id, sessionId: entry.room.id, title: entry.room.title, agentId }).catch(error => reportUiError("room.open", error)); return }
+      if (agentId) { void openRoom({ kernelId: kernel.id, sessionId: entry.room.id, title: entry.room.title, agentId, ...(at ? { revealHit: at } : {}) }).catch(error => reportUiError("room.open", error)); return }
       if (session.status === "ready") {
         const existing = mostRecentlyFocused(session.state.desks.flatMap(desk => desk.windows).filter(frame => tabsForFrame(frame).some(tab => tab.kind === "room" && tab.kernel === kernel.id && tab.roomId === entry.room.id)))
         if (existing && popouts.focus(existing.id)) return
@@ -643,23 +659,67 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const parkPhoneAssistant = useCallback(() => {
     setPhoneAssistant(current => current ? { ...current, parkSequence: current.parkSequence + 1 } : current)
   }, [])
+  const rebindRef = useRef<((action: Parameters<typeof useShortcuts>[0]["handlers"] extends never ? never : import("@chariox/terminal-os-model").ShortcutAction, binding: string) => Rebind) | null>(null)
+  const carryRef = useRef<CarryControls | null>(null)
+  // A Room change the kernel refused is said here; a Room delete in its Undo time offers Undo here, since its window is gone.
+  const roomNotice = useStore(navigator.roomNotice), roomDeletes = useStore(navigator.pendingRoomDeletes)
+  const notice = announcement?.message ?? roomNotice ?? null
+  const shownNotice = download?.name ?? shellNotice?.message ?? notice
+  const dismissToast = download ? () => dismissDownload(download.key) : shellNotice ? () => setShellNoticeQueue(queue => queue.slice(1)) : announcement ? () => recordAnnouncement(null) : roomNotice ? () => navigator.roomNotice.update(() => null) : undefined
   const [uiPresence] = useState(() => createStore(noPresence))
   // The Apps an agent may open by name (`app.open_installed`): the machines' own lists, the ones the Apps launcher shows.
   const machineAppsForAgents = useMachineApps(navigator, outline)
-  const uiSurface = <UiSurface host={host} navigator={navigator} outline={outline} enabled={session.status === "ready" && !popouts.child} presence={uiPresence}
+  const uiSurface = <UiSurface host={host} navigator={navigator} outline={outline} enabled={session.status === "ready" && !popouts.child} presence={uiPresence} panelShows={panelShows}
     onSurfaceOpened={floating ? parkPhoneAssistant : undefined}
     context={session.status === "ready" && change ? {
-      state: session.state, change, outline, currentKernel: selectedMachine.kernel, openers: actions,
+      state: session.state, change: edit => flushSync(() => change(edit)), outline, currentKernel: selectedMachine.kernel, openers: actions,
       installedApps: machineAppsForAgents, openInstalledApp: app => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode),
       closeWindow: windowClose.requestClose,
+      forceCloseWindow: popouts.close,
+      popOutWindow: compact
+        ? () => ({ opened: false, reason: "Pop-out browser tabs are unavailable in phone layout; use window.focus to show the window." })
+        : popouts.open,
       focusWindow: windowId => { if (!popouts.focus(windowId)) change(current => focusWindow(current, windowId)) },
-      dock: { kept: dock.preferences.kept, hidden: dock.preferences.hidden, keep: dock.keep, remove: dock.remove, toggleHidden: dock.toggleHidden },
+      dock: { kept: dock.preferences.kept, hidden: dock.preferences.hidden, revealed: dock.reveal.revealed, keep: dock.keep, remove: dock.remove, toggleHidden: dock.toggleHidden, show: dock.reveal.show },
       panel: { open: agentsPanel.open, pinned: agentsPanel.controls.pinned, width: agentsPanel.controls.width, setOpen: agentsPanel.setOpen, setPinned: agentsPanel.controls.setPinned, setWidth: agentsPanel.controls.setWidth,
         choose: setPanelChoice },
+      // A command goes to the window the call named, rendered by then: its change above is flushed before the command looks for it.
+      roomPane: roomPaneCommandIn, roomTerminal: roomTerminalCommandIn, agentPane: agentPaneCommandIn,
+      openMachinesRow,
+      ...(remoteJobs ? { startRemoteJob: (agent, processId) => remoteJobs.start(agent, processId) } : {}),
+      openWorkflowRun: (kernelId, roomId, title, workflowId, runId) => {
+        popouts.changeWindows({ kind: "room", tab: { id: "", title, kind: "room", kernel: kernelId, roomId, roomViews: ["agents", "workflows"], activeRoomView: "workflows", workflowId, workflowRunId: runId } })
+      },
+      openAppView: (kernelId, installationId, name, windowMode) => {
+        if (compact && agentsPanel.open) agentsPanel.setOpen(false)
+        setOverlay(null)
+        popouts.changeWindows({ kind: "app-view", kernel: kernelId, installationId, name, ...(windowMode ? { windowMode } : {}) })
+      },
+      desktopApps: machineApps,
+      carryRef,
+      // The Room menu's own calls: a delete leaves at once with Undo, archive and rename answer once the kernel has.
+      changeRoom: async (kernel, entry, roomChange) => {
+        if (roomChange.kind === "delete") { navigator.deleteRoomWithUndo(kernel.id, entry.room.id); return { changed: true } }
+        return navigator.changeRoom(kernel.id, entry.room.id, roomChange)
+      },
+      navigator,
+      overlays: { desks: () => setOverlay("desks"), shortcuts: query => { setOverlayQuery(query); setOverlay("shortcuts") }, apps: query => { setOverlayQuery(query); setOverlay("apps") } },
+      topBar: { fixed: !topBarAutoHide, toggle: toggleTopBar },
+      headers: { hidden: headersHidden, toggle: toggleHeaders },
+      fullscreen,
+      notice: shownNotice ? { dismiss: dismissToast, download } : null,
+      rebindRef,
+      openSettings: (section, kernelId) => openSettings(section ? { section, kernelId: kernelId ?? null, sequence: ++settingsRequestSequence.current } : null),
+      setTheme: next => {
+        const id = lookKit.themes.find(theme => theme.id === next || theme.base === next)?.id ?? next
+        void look.document().then(doc => doc.set([{ path: "appearance.active", value: id }])).catch(error => reportUiError("appearance.theme", error))
+      },
+      ...(roomBrowser ? { roomBrowser } : {}),
+      ...(linkCarriers ? { linkCarriers } : {}),
+      newRoom: () => requestPrompt("newRoom"),
+      newWorkflow: newWorkflowWindow,
     } : null}
-    snapshot={session.status === "ready" ? { state: session.state, outline, dock: { kept: dock.preferences.kept, hidden: dock.preferences.hidden }, panel: { open: agentsPanel.open, pinned: agentsPanel.controls.pinned, width: agentsPanel.controls.width }, theme: look.current().theme, compact } : null} />
-  // A Room change the kernel refused is said here; a Room delete in its Undo time offers Undo here, since its window is gone.
-  const roomNotice = useStore(navigator.roomNotice), roomDeletes = useStore(navigator.pendingRoomDeletes)
+    snapshot={session.status === "ready" ? { state: session.state, outline, dock: { kept: dock.preferences.kept, hidden: dock.preferences.hidden, revealed: dock.reveal.revealed, badges }, panel: { open: agentsPanel.open, pinned: agentsPanel.controls.pinned, width: agentsPanel.controls.width }, theme: look.current().theme, compact, totals, topBarFixed: !topBarAutoHide, headersHidden, fullscreen: fullscreen.active, notice: shownNotice, desktopApps: machineApps } : null} />
   const focusPrompt = useCallback(() => {
     // On a phone the agents panel lies over the Prompt bar, as the Sidebar drawer did; it closes first.
     if (compact && agentsPanel.open) agentsPanel.setOpen(false)
@@ -698,7 +758,6 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   }, [enforcedLock?.kernel.id, passkeys])
   const cameraBuiltIn = dockApp("camera")
   const banners = useNotificationBanners(inbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, storage, noticePrincipal)
-  const notice = announcement?.message ?? roomNotice ?? null
   const cancelCreatingMachineRef = useRef<CancelCreatingMachine | null>(null)
   const cancelCreatingMachine = useCallback<CancelCreatingMachine>(creatingId => cancelCreatingMachineRef.current ? cancelCreatingMachineRef.current(creatingId) : Promise.resolve(true), [])
   const registerCancelMachine = useCallback((cancel: CancelCreatingMachine | null) => { cancelCreatingMachineRef.current = cancel }, [])
@@ -1032,7 +1091,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     <RemoteJobsContext.Provider value={remoteJobs ?? null}>
     <OpenAccountsContext.Provider value={openAccounts}><OpenAssistantContext.Provider value={openAssistantForInbox}><OpenPhoneContext.Provider value={openPhone}><OpenContactsContext.Provider value={openContacts}><OpenMessagesContext.Provider value={openMessages}><StoreAvailable.Provider value={stores.length > 0}><SmsKernels.Provider value={capable}><NonSmsKernels.Provider value={nonSms}><OpenMachinesRowContext.Provider value={openMachinesRow}>
     <DownloadAnnouncementContext.Provider value={downloadAnnouncements}>
-    <CarryProvider key={session.status === "ready" ? session.principal : identity.lastPrincipal() ?? "loading"} state={session.status === "ready" ? session.state : null} change={change ?? undefined} navigator={navigator}>
+    <CarryProvider key={session.status === "ready" ? session.principal : identity.lastPrincipal() ?? "loading"} state={session.status === "ready" ? session.state : null} change={change ?? undefined} navigator={navigator} controlsRef={carryRef}>
     {compact && topInset && !popouts.child ? <Suspense fallback={null}><PhoneStatusBar navigator={navigator} kernel={phoneKernel}
       calendar={calendarFor(phoneKernel)}
       openApp={app => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode)} height={topInset} locked={Boolean(enforcedLock)} onDesk={returnToDesk} onSettings={openSettingsSection} onSimNotice={announce} cards={cards} /></Suspense> : null}
@@ -1070,7 +1129,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         status={<><AgentPresencePill presence={uiPresence} /><CameraInUsePill navigator={navigator} kernelId={selectedUpdateKernel} />{audibleSources.length > 0 ? <Suspense fallback={null}><LazyBrowserAudioPill sources={audibleSources} onReveal={revealAudibleSource} onMuteAll={muteAllBrowserAudio} /></Suspense> : null}</>} isPoppedOut={popouts.isPoppedOut} navigator={navigator} storage={storage} principal={session.status === "ready" ? session.principal : null} kernels={outline} updateBadge={componentUpdates.countForKernel} desk={shown ? activeDesk(shown) : null} deskOverviewOpen={overlay === "desks"} windowAudio={windowAudioFor} hiddenDeskAudio={hiddenDeskAudio}
         topBarAutoHide={topBarAutoHide} onToggleTopBar={toggleTopBar} headersHidden={headersHidden} onToggleHeaders={toggleHeaders} fullscreen={fullscreen.active} onToggleFullscreen={fullscreen.toggle}
         onClose={windowClose.requestClose} onReveal={windowId => { if (!popouts.focus(windowId)) change?.(state => revealWindow(state, windowId)) }} onDesks={() => setOverlay("desks")} onShortcuts={() => setOverlay("shortcuts")} dockHidden={dock.preferences.hidden} onToggleDock={dock.toggleHidden} topBarRight={topBarRight} topBarSlotContext={topBarSlotContext} />}
-      {!compact && topBarAutoHide ? <button type="button" className="transient-chrome-reveal" aria-label="Show top bar"><span className="transient-chrome-pill" /></button> : null}
+      {!compact && topBarAutoHide ? <ActionControl action="bar.fixed"><button type="button" className="transient-chrome-reveal" aria-label="Show top bar"><span className="transient-chrome-pill" /></button></ActionControl> : null}
       <DockLayer dock={dock} host={host} open={openDockApps(shown)} badges={badges} audioApps={dockAudioApps} totals={totals} panelOpen={agentsPanel.open}
         installedApps={machineApps}
         openApp={app => compact && app.id === "desktop" ? returnToDesk() : actions.openApp(app.id)}
@@ -1078,7 +1137,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         deleteInstalledApp={requestAppUninstall}
         openSettings={() => openSettings()} toggleAgentsPanel={agentsPanel.toggle} />
       <AgentsPanelSlot compact={compact} panel={agentsPanel} start={startButton}>{controls => shellPrincipal
-        ? <AgentsPanelHost place={controls} focusedAgent={focusedAgentKey} choice={panelChoice} choiceApplied={applied => setPanelChoice(current => current === applied ? null : current)} navigator={navigator} layout={layout} openRoom={openRoomByPerson} startButton={startButton} usageSummaries={providerUsage.accountSummaries} onUsageVisible={setPanelUsageOpen}
+        ? <AgentsPanelHost place={controls} focusedAgent={focusedAgentKey} choice={panelChoice} shows={showPanel} choiceApplied={applied => setPanelChoice(current => current === applied ? null : current)} navigator={navigator} layout={layout} openRoom={openRoomByPerson} startButton={startButton} usageSummaries={providerUsage.accountSummaries} onUsageVisible={setPanelUsageOpen} openArchive={() => openSettingsSection("archived", null)}
           assistants={assistantRows} assistantMachines={assistantMachines} selectedAssistant={phoneAssistant?.key ?? assistantFocus?.key ?? null} onOpenAssistant={openAssistant} onCreateAssistant={createAssistant} onNewRoom={() => requestPrompt("newRoom")}
           favoriteRooms={roomFavorites} toggleFavorite={room => toggleRoomFavoriteAt(room.kernel_id, room.room_id)} pinnedProjects={pinnedProjects}
           openProject={project => atProject(project.kernel_id, project.project_id, actions.openProject)} toggleProjectPin={project => atProject(project.kernel_id, project.project_id, actions.toggleProjectPin)} />
@@ -1100,11 +1159,11 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
           resolve: (creatingId, agent) => popouts.changeWindows({ kind: "resolve", creatingId, room: { kernelId: agent.kernelId, roomId: agent.sessionId, agentId: agent.agentId, title: agent.title } }),
           drop: creatingId => popouts.changeWindows({ kind: "drop", creatingId }),
         }} openRoom={openRoom} /> : null}
-      {session.status === "ready" && !popouts.child && !screenLocked ? <ShellKeys onCloseWindow={windowClose.requestClose} closingWindow={windowClose.confirmation !== null || uninstallTarget !== null} session={session} storage={storage} overlay={overlay} setOverlay={setOverlay} requestPrompt={requestPrompt} focusPrompt={focusPrompt} toggleDock={dock.toggleHidden} toggleTopBar={toggleTopBar} toggleHeaders={toggleHeaders} toggleFullscreen={fullscreen.toggle} audioSources={audibleSources} onMuteDesk={muteDeskAudio} /> : null}
+      {session.status === "ready" && !popouts.child && !screenLocked ? <ShellKeys rebindRef={rebindRef} onCloseWindow={windowClose.requestClose} closingWindow={windowClose.confirmation !== null || uninstallTarget !== null} session={session} storage={storage} overlay={overlay} overlayQuery={overlayQuery} setOverlay={next => { if (next === null) setOverlayQuery(undefined); setOverlay(next) }} requestPrompt={requestPrompt} focusPrompt={focusPrompt} toggleDock={dock.toggleHidden} toggleTopBar={toggleTopBar} toggleHeaders={toggleHeaders} toggleFullscreen={fullscreen.toggle} audioSources={audibleSources} onMuteDesk={muteDeskAudio} /> : null}
       {session.status === "ready" && overlay === "workflows" ? <WorkflowWindows state={session.state} navigator={navigator} close={() => setOverlay(null)} newWorkflow={newWorkflowWindow} choose={chooseOverviewWindow} /> : null}
-      {session.status === "ready" && overlay === "apps" ? <AppsLauncher kernel={selectedMachine.kernel} kept={dock.preferences.kept} badges={badges} open={openDockApps(shown)} openApp={app => actions.openApp(app.id)} keep={dock.keep} remove={dock.remove}
+      {session.status === "ready" && overlay === "apps" ? <AppsLauncher kernel={selectedMachine.kernel} kept={dock.preferences.kept} badges={badges} open={openDockApps(shown)} initialQuery={overlayQuery} openApp={app => actions.openApp(app.id)} keep={dock.keep} remove={dock.remove}
         onDeleteApp={requestAppUninstall} modalOpen={uninstallTarget !== null}
-        onClose={opened => { setOverlay(null); if (opened) openShellAppView(opened.kernelId, opened.installationId, opened.name) }} /> : null}
+        onClose={opened => { setOverlayQuery(undefined); setOverlay(null); if (opened) openShellAppView(opened.kernelId, opened.installationId, opened.name) }} /> : null}
       {session.status === "ready" && overlay === "rooms" ? <RoomWindows state={session.state} navigator={navigator} outline={outline} close={() => setOverlay(null)} newRoom={() => { setOverlay(null); requestPrompt("newRoom") }} choose={chooseOverviewWindow} openRoom={room => { setOverlay(null); void openRoom(room).catch(error => reportUiError("room.open", error)) }} /> : null}
       {uninstallTarget ? <Suspense fallback={null}><UninstallAppConfirm navigator={navigator} target={uninstallTarget} host={host} onClose={() => setUninstallTarget(null)} onUninstalled={(target, watchReinstall) => {
         setUninstallTarget(null)
@@ -1149,13 +1208,13 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
           }}
         />
       ) : null}
-      <Toast key={download?.key ?? shellNotice?.id ?? (announcement ? `announcement-${announcement.sequence}` : notice)} message={download?.name ?? shellNotice?.message ?? notice}
+      <Toast key={download?.key ?? shellNotice?.id ?? (announcement ? `announcement-${announcement.sequence}` : notice)} message={shownNotice}
         download={download}
-        onDismiss={download ? () => dismissDownload(download.key) : shellNotice ? () => setShellNoticeQueue(queue => queue.slice(1)) : announcement ? () => recordAnnouncement(null) : roomNotice ? () => navigator.roomNotice.update(() => null) : undefined} />
+        onDismiss={dismissToast} />
       {roomDeletes.map(row => (
         <div key={`${row.kernelId}\n${row.roomId}`} className="toast" role="status" data-undo-room-delete={row.roomId}>
           <span>{`${row.title} deleted`}</span>
-          <button type="button" className="window-tab-action" data-action="undo-room-delete" onClick={() => navigator.undoRoomDelete(row.kernelId, row.roomId)}>Undo</button>
+          <ActionControl action="room.undo_delete"><button type="button" className="window-tab-action" data-action="undo-room-delete" onClick={() => navigator.undoRoomDelete(row.kernelId, row.roomId)}>Undo</button></ActionControl>
         </div>
       ))}
     </div>
@@ -1249,7 +1308,8 @@ type Overlay = "desks" | "shortcuts" | "workflows" | "rooms" | "apps"
 type ReadySession = Extract<ShellSession, { status: "ready" }>
 
 /** The shell's keyboard: runs the person's shortcuts and shows the overlays they open. */
-function ShellKeys({ onCloseWindow, closingWindow, session, storage, overlay, setOverlay, toggleDock, toggleTopBar, toggleHeaders, toggleFullscreen, requestPrompt, focusPrompt, audioSources, onMuteDesk }: {
+function ShellKeys({ rebindRef, onCloseWindow, closingWindow, session, storage, overlay, overlayQuery, setOverlay, toggleDock, toggleTopBar, toggleHeaders, toggleFullscreen, requestPrompt, focusPrompt, audioSources, onMuteDesk }: {
+  readonly rebindRef: { current: ((action: import("@chariox/terminal-os-model").ShortcutAction, binding: string) => Rebind) | null }
   readonly audioSources?: readonly LocatedAudibleSource[]
   readonly onMuteDesk?: (deskId: string) => void
   readonly onCloseWindow: (windowId: string) => void
@@ -1257,6 +1317,7 @@ function ShellKeys({ onCloseWindow, closingWindow, session, storage, overlay, se
   readonly session: ReadySession
   readonly storage: ClientStorage
   readonly overlay: Overlay | null
+  readonly overlayQuery?: string
   readonly setOverlay: (overlay: Overlay | null) => void
   readonly toggleDock: () => void
   readonly toggleTopBar: () => void
@@ -1282,7 +1343,7 @@ function ShellKeys({ onCloseWindow, closingWindow, session, storage, overlay, se
       },
       popOutWindow: () => windowControl(state, "[data-window-popout]"),
       arrangeWindowTabs: () => windowControl(state, "[data-window-tab-arrangement]"),
-      toggleRoomPanel: () => roomControl(state, '[data-action="toggle-room-panel"]'),
+      toggleRoomPanel: () => roomPaneCommand(state, "togglePanel"),
       openRoomView: () => roomControl(state, '[data-action="open-room-view"]'),
       agentSettings: () => paneControl(state, ".agent-config-menu-trigger", carriedKeyboard),
       toggleRoomOverview: () => roomPaneCommand(state, "overview"),
@@ -1309,13 +1370,14 @@ function ShellKeys({ onCloseWindow, closingWindow, session, storage, overlay, se
       focusPrompt,
     },
   })
+  rebindRef.current = shortcuts.rebind
   const close = () => { setCapturing(false); setOverlay(null) }
   let content: React.ReactNode = null
   if (overlay === "desks") {
     content = <DeskOverview state={state} audioSources={audioSources} onMuteDesk={onMuteDesk} onClose={close} onAdd={() => { change(addDesk); close() }} onRemove={deskId => change(current => removeDesk(current, deskId))}
       onSwitch={deskId => { change(current => switchDesk(current, deskId)); close() }} />
   }
-  if (overlay === "shortcuts") content = <ShortcutHelp shortcuts={shortcuts} onCapture={setCapturing} onClose={close} />
+  if (overlay === "shortcuts") content = <ShortcutHelp shortcuts={shortcuts} initialQuery={overlayQuery} onCapture={setCapturing} onClose={close} />
   return <><Tooltip bindings={shortcuts.bindings} platform={platform} />{carry?.carried ? <CarryLayer shortcut={shortcuts.bindings.carryAgent} /> : null}{content}</>
 }
 

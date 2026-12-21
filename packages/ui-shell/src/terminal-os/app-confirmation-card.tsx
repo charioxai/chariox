@@ -6,6 +6,7 @@
 import { useState } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { hasInlineAppConfirmationPreview, type AppConfirmation, type RoomInteraction, type RoomInteractionChoice } from "@chariox/terminal-domain"
+import { ActionControl } from "./action-control.js"
 
 const isTruncatedInput = (input: string) => /\n… \d+ more bytes$/.test(input)
 
@@ -72,9 +73,9 @@ export function AppConfirmationDetail({ confirmation, asker, title, onInspectFul
         : <pre className="app-confirm-input" data-app-input>{confirmation.input}</pre>}
       {truncated && onInspectFullInput && fullInput === null ? (
         <div className="work-editor-actions">
-          <button type="button" data-action="inspect-full-input" disabled={loading} onClick={() => { void inspect() }}>
+          <ActionControl action="interaction.answer"><button type="button" data-action="inspect-full-input" disabled={loading} onClick={() => { void inspect() }}>
             {runtimeCardCopy.app_view_confirmation.inspect_full_input}
-          </button>
+          </button></ActionControl>
         </div>
       ) : null}
       {inspectError ? <p role="alert">{inspectError}</p> : null}

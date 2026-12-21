@@ -11,6 +11,7 @@ import { createPortal } from "react-dom"
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
 
 import { installedAppDockId, isSystemAppId, type MachineAppEntry } from "./machine-apps.js"
+import { ActionControl } from "./action-control.js"
 import { dockApp, removableFromDock, settingsApp, type DockApp } from "./dock-apps.js"
 import { loadRoomTerminal } from "./room-terminal-chunk.js"
 import type { DockDrag } from "./use-dock-drag.js"
@@ -138,7 +139,7 @@ function InstalledDockTile({ dockId, app, open, gapBefore, onOpen, onMenu, trans
   return <>
     <li className={`dock-drop-gap${gapBefore ? " open" : ""}`} aria-hidden="true" />
     <li className={`dock-row${transient ? " transient" : ""}`}>
-      <button type="button" className="dock-tile" data-dock-item={dockId} data-dock-app={app.installationId} data-kept={!transient} data-open={open ? "true" : undefined} aria-label={app.name} data-tooltip={app.name} data-tooltip-placement="right"
+      <ActionControl action="app.open"><button type="button" className="dock-tile" data-dock-item={dockId} data-dock-app={app.installationId} data-kept={!transient} data-open={open ? "true" : undefined} aria-label={app.name} data-tooltip={app.name} data-tooltip-placement="right"
         onClick={() => { if (!press.consumeClick()) onOpen(app) }}
         onPointerDown={press.onPointerDown}
         onPointerMove={press.onPointerMove}
@@ -148,7 +149,7 @@ function InstalledDockTile({ dockId, app, open, gapBefore, onOpen, onMenu, trans
         onContextMenu={press.onContextMenu}>
         <InstalledAppIcon icon={app.icon} />
         {open ? <span className="dock-open-mark" aria-hidden="true" /> : null}
-      </button>
+      </button></ActionControl>
     </li>
   </>
 }
@@ -173,7 +174,7 @@ function DockTile({ app, badge, playingAudio = false, open, gapBefore, onOpen, o
   return <>
     <li className={`dock-drop-gap${gapBefore ? " open" : ""}`} aria-hidden="true" />
     <li className={`dock-row${transient ? " transient" : ""}`}>
-      <button type="button" className="dock-tile" data-dock-item={app.id} data-kept={!transient} data-open={open ? "true" : undefined} aria-label={tileLabel(app, badge, playingAudio)} data-tooltip={playingAudio ? `${app.label} · Playing audio` : app.label} data-tooltip-placement="right"
+      <ActionControl action="app.open"><button type="button" className="dock-tile" data-dock-item={app.id} data-kept={!transient} data-open={open ? "true" : undefined} aria-label={tileLabel(app, badge, playingAudio)} data-tooltip={playingAudio ? `${app.label} · Playing audio` : app.label} data-tooltip-placement="right"
         onPointerEnter={prefetch}
         onFocus={prefetch}
         onClick={() => { if (!held.current) onOpen(app); held.current = false }}
@@ -193,7 +194,7 @@ function DockTile({ app, badge, playingAudio = false, open, gapBefore, onOpen, o
         <TileBadge count={badge} />
         {playingAudio ? <span className="dock-audio-badge" data-dock-audio="playing" aria-hidden="true"><Icon name="speaker" /></span> : null}
         {open ? <span className="dock-open-mark" aria-hidden="true" /> : null}
-      </button>
+      </button></ActionControl>
     </li>
   </>
 }
@@ -238,11 +239,11 @@ export function TileMenu({ menu, host, kept, removable, open, onOpen, onKeep, on
   const choose = (action: () => void) => () => { onClose(); action() }
   return createPortal(<div ref={panel} className="provider-menu agent-options-menu agent-row-options-menu dock-tile-menu" role="menu" aria-label={`${label} options`} style={place}>
     <div className="agent-option-list">
-      <button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="tile-open" onClick={choose(onOpen)}><span>{open ? "Show" : "Open"}</span><Icon name="popout" /></button>
+      <ActionControl action="app.open"><button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="tile-open" onClick={choose(onOpen)}><span>{open ? "Show" : "Open"}</span><Icon name="popout" /></button></ActionControl>
       {kept
-        ? removable ? <button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="tile-remove" onClick={choose(onRemove)}><span>Remove from dock</span><Icon name="minus" /></button> : null
-        : <button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="tile-keep" onClick={choose(onKeep)}><span>Keep in dock</span><Icon name="pin" /></button>}
-      {compact && move && order && index >= 0 && [-1, 1].map(step => <button key={step} type="button" className="agent-option-row" role="menuitem" disabled={index + step < 0 || index + step >= order.length} onClick={choose(() => move(id, index + step))}>{step < 0 ? "Move earlier" : "Move later"}</button>)}
+        ? removable ? <ActionControl action="dock.remove"><button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="tile-remove" onClick={choose(onRemove)}><span>Remove from dock</span><Icon name="minus" /></button></ActionControl> : null
+        : <ActionControl action="dock.keep"><button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="tile-keep" onClick={choose(onKeep)}><span>Keep in dock</span><Icon name="pin" /></button></ActionControl>}
+      {compact && move && order && index >= 0 && [-1, 1].map(step => <ActionControl key={step} action="dock.reorder"><button type="button" className="agent-option-row" role="menuitem" disabled={index + step < 0 || index + step >= order.length} onClick={choose(() => move(id, index + step))}>{step < 0 ? "Move earlier" : "Move later"}</button></ActionControl>)}
       {canDelete ? <button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="tile-delete" onClick={choose(onDelete)}><span>Uninstall</span><Icon name="trash" /></button> : null}
     </div>
   </div>, host)

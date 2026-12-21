@@ -22,5 +22,9 @@ export const agentPresenceStyles = `
 .terminal-os .phone-agent-presence .ui-agent-pill { --pointer: var(--terminal-prompt); display: inline-flex; align-items: center; gap: calc(var(--px)*6); max-width: calc(100vw - calc(var(--px)*24)); min-height: calc(var(--px)*28); padding: 0 calc(var(--px)*10); border: var(--rule); border-radius: calc(var(--px)*999); background: color-mix(in srgb, var(--chrome) 92%, transparent); color: var(--ink); box-shadow: var(--window-shadow); backdrop-filter: blur(12px); }
 .terminal-os .phone-agent-presence .ui-agent-pill .system-window-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .ui-agent-pill .ui-agent-dot { width: calc(var(--px)*7); height: calc(var(--px)*7); border-radius: 50%; background: var(--pointer); flex: none; }
+.ui-agent-pill { --pointer: var(--terminal-prompt); }
+@media (max-width: 700px) {
+  .ui-agent-layer [data-below-header="true"] .kernel-browser-agent-pointer span { margin-top: calc(var(--density-row) + var(--density-gap)); }
+}
 ${Object.entries(actorTokens).map(([colour, token]) => `.ui-agent-ring[data-color="${colour}"], .ui-agent-pill[data-color="${colour}"] { --pointer: var(--${token}); }`).join("\n")}
 `

@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useRef } from "react"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
+import { ActionControl } from "./action-control.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { Icon } from "./icon.js"
 
@@ -160,6 +161,6 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
       onPointerUp={dragRef.current.onPointerUp}
       onPointerCancel={dragRef.current.onPointerCancel}
       onLostPointerCapture={dragRef.current.onLostPointerCapture}>
-      {back && <button type="button" aria-label="Back" data-sheet-back onClick={back}><Icon name="chevron" />Back</button>}
+      {back && <ActionControl action="window.focus_previous"><button type="button" aria-label="Back" data-sheet-back onClick={back}><Icon name="chevron" />Back</button></ActionControl>}
     </div>
 }

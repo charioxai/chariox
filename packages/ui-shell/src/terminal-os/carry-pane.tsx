@@ -7,6 +7,7 @@ import { reportUiError } from "./ui-error.js"
 import { createPortal } from "react-dom"
 import type { RoomAgent, RoomTranscript } from "@chariox/terminal-domain"
 import { clampCarryRect, resizeCarryRect, type CarryRect } from "@chariox/terminal-os-model"
+import { ActionControl } from "./action-control.js"
 import { AgentPane } from "./agent-pane.js"
 import { useCarryAgent, type CarriedAgent } from "./carry-state.js"
 import { Icon } from "./icon.js"
@@ -14,6 +15,10 @@ import { ProviderIcon } from "./provider-icon.js"
 import { formatShortcut } from "@chariox/terminal-os-model"
 import { useKeyPlatform } from "./key-platform.js"
 import { shownOnKernel, useKernelUnreachable } from "./kernel-unreachable.js"
+import { carryStyles } from "./carry-styles.js"
+import { installCarryStyles } from "./shell-sheets.js"
+
+installCarryStyles(carryStyles)
 
 const EMPTY_AUDIT: readonly never[] = []
 
@@ -85,13 +90,13 @@ export function CarriedPane({ carry, carried, shortcut }: { readonly carry: Cont
   return createPortal(<div className="carry-layer" aria-live="polite">
     {carried.mode === "token" ? <div ref={token} className={`carry-token${agent.status === "working" ? " working" : ""}`} style={followerPlace(carry.pointer.current.x, carry.pointer.current.y)} role="button" tabIndex={0} aria-label={`${agent.name} is travelling with you. Click or press ${label} to open.`} onClick={carry.toggle} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); carry.toggle() } }}>
       <ProviderIcon provider={agent.provider} /><span className="carry-token-tail">{label}</span>
-      <button type="button" className="carry-token-close" data-carry-action="close-token" aria-label="Stop carrying the agent" onClick={event => { event.stopPropagation(); carry.forget() }} onKeyDown={event => event.stopPropagation()}><Icon name="close" /></button>
+      <ActionControl action="agent.carry"><button type="button" className="carry-token-close" data-carry-action="close-token" aria-label="Stop carrying the agent" onClick={event => { event.stopPropagation(); carry.forget() }} onKeyDown={event => event.stopPropagation()}><Icon name="close" /></button></ActionControl>
     </div> : <AgentPane interactionBrowser={carried.interactionBrowser} navigator={carry.navigator} kernelId={carried.target.kernelId} roomId={carried.target.sessionId} agent={agent} tab={carried.tab} session={carried.session} transcript={transcript} audit={EMPTY_AUDIT} active={carried.focused} focused={carried.focused} refreshing={refreshing} ready={phase === "ready"} onFocus={carry.focus}
       floating={{ style: { left: carried.rect.x, top: carried.rect.y, width: carried.rect.width, height: carried.rect.height }, className: `carry-panel${entering ? " entering" : ""}${carried.restoreRect ? " maximized" : ""}${gesture ? ` ${gesture}` : ""}`, drag: event => begin(event, null),
         actions: <>
-          <button type="button" className="pane-action" data-carry-action="collapse" data-tooltip-shortcut="carryAgent" data-tooltip="Collapse to cursor" data-tooltip-placement="bottom" aria-label="Collapse to cursor" onClick={carry.collapse}><Icon name="minus" /></button>
-          <button type="button" className="pane-action" data-carry-action="maximize" data-tooltip-shortcut="maximizeWindow" data-tooltip={carried.restoreRect ? "Restore" : "Maximize"} data-tooltip-placement="bottom" aria-label={`${carried.restoreRect ? "Restore" : "Maximize"} carried agent`} onClick={carry.maximize}><Icon name="maximize" /></button>
-          <button type="button" className="pane-action" data-carry-action="return" data-tooltip-shortcut="returnCarried" data-tooltip="Return agent to pane" data-tooltip-placement="bottom" aria-label="Return agent to pane" onClick={carry.returnToPane}><Icon name="return" /></button>
+          <ActionControl action="agent.carry"><button type="button" className="pane-action" data-carry-action="collapse" data-tooltip-shortcut="carryAgent" data-tooltip="Collapse to cursor" data-tooltip-placement="bottom" aria-label="Collapse to cursor" onClick={carry.collapse}><Icon name="minus" /></button></ActionControl>
+          <ActionControl action="agent.carry"><button type="button" className="pane-action" data-carry-action="maximize" data-tooltip-shortcut="maximizeWindow" data-tooltip={carried.restoreRect ? "Restore" : "Maximize"} data-tooltip-placement="bottom" aria-label={`${carried.restoreRect ? "Restore" : "Maximize"} carried agent`} onClick={carry.maximize}><Icon name="maximize" /></button></ActionControl>
+          <ActionControl action="agent.carry"><button type="button" className="pane-action" data-carry-action="return" data-tooltip-shortcut="returnCarried" data-tooltip="Return agent to pane" data-tooltip-placement="bottom" aria-label="Return agent to pane" onClick={carry.returnToPane}><Icon name="return" /></button></ActionControl>
         </>,
         handles: carried.restoreRect ? null : ["n", "e", "s", "w", "ne", "se", "sw", "nw"].map(edge => <span key={edge} className={`window-resize-handle carry-resize-handle resize-${edge}`} data-carry-resize={edge} aria-hidden="true" onPointerDown={event => begin(event, edge)} />),
       }} />}

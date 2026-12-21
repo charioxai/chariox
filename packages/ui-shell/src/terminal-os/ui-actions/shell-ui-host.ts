@@ -6,6 +6,7 @@
 import type { Store, UiAgent, UiCall, UiSurfaceHost } from "@chariox/terminal-domain"
 // Imported from its own module, not the package index: only the UI surface's chunks load the hub.
 import { UiActionFailure } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
+import { activeDesk } from "@chariox/terminal-os-model"
 
 import type { ShellUiContext } from "./shell-ui-actions.js"
 import type { UiPresence, UiRect } from "./ui-presence.js"
@@ -39,14 +40,20 @@ const cancelled = () => new UiActionFailure("CANCELLED", "The agent was stopped"
 
 /** The catalogue and its handlers load with the first registration or call, not with the shell's first paint. */
 const shellActions = () => import("./shell-ui-actions.js")
+const declaredNames = async (): Promise<ReadonlySet<string>> => new Set((await import("./shell-ui-catalogue.js")).shellUiDeclarations.map(declaration => declaration.name))
 
 const rectOf = (element: Element): UiRect => {
   const box = element.getBoundingClientRect()
   return { left: box.left, top: box.top, width: box.width, height: box.height }
 }
 
-/** A window is pointed at by its header; anything else at its middle. */
-const tipOf = (control: string, rect: UiRect) => ({ x: rect.left + rect.width / 2, y: control.startsWith("window:") ? rect.top + Math.min(16, rect.height / 2) : rect.top + rect.height / 2 })
+/** A window is pointed at by its header; the phone switcher at its lower-right rim (off the title); anything else at its middle. */
+const tipOf = (control: string, rect: UiRect, element?: Element) => {
+  if (element?.matches?.('.phone-controls [data-action="window-switcher"]')) {
+    return { x: Math.max(rect.left, rect.left + rect.width - 4), y: Math.max(rect.top, rect.top + rect.height - 12) }
+  }
+  return { x: rect.left + rect.width / 2, y: control.startsWith("window:") ? rect.top + Math.min(16, rect.height / 2) : rect.top + rect.height / 2 }
+}
 
 export function createShellUiHost(deps: ShellUiHostDeps): UiSurfaceHost {
   const presence = deps.presence
@@ -83,7 +90,7 @@ export function createShellUiHost(deps: ShellUiHostDeps): UiSurfaceHost {
     const element = control ? controlElement(deps.root(), control) : null
     if (!element || !control) return false
     const rect = rectOf(element)
-    presence.update(current => ({ ...current, pointer: { agent, ...tipOf(control, rect) } }))
+    presence.update(current => ({ ...current, pointer: { agent, ...tipOf(control, rect, element) } }))
     await pause(presenceTiming.glideMs, signal)
     presence.update(current => ({ ...current, ring: { agent, rect: rectOf(element) } }))
     await pause(ringMs, signal)
@@ -120,9 +127,12 @@ export function createShellUiHost(deps: ShellUiHostDeps): UiSurfaceHost {
       if (!await show(call.agent, control, signal, presenceTiming.highlightMs)) throw new UiActionFailure("unknown_control", `"${control}" is not on screen`)
       return { highlighted: control }
     }
+    // A person-only control keeps its label so an agent can point at it, but only a declared action runs for an agent.
+    if (!(await declaredNames()).has(call.action)) throw new UiActionFailure("unknown_action", `"${call.action}" is not an action agents may run on this screen`)
     const { controlElement, runShellUiAction, shellUiControl } = await shellActions()
     if (signal.aborted) throw cancelled()
-    const targetControl = shellUiControl(call.action, call.input)
+    const shown = deps.context()?.state
+    const targetControl = shellUiControl(call.action, call.input, shown ? activeDesk(shown).focusedWindowId : null)
     if (surfaceOpeningActions.has(call.action)) {
       // Capture the control rect before opening: on phones the dock tile unmounts once the App window opens.
       const element = targetControl ? controlElement(deps.root(), targetControl) : null
@@ -138,7 +148,7 @@ export function createShellUiHost(deps: ShellUiHostDeps): UiSurfaceHost {
     if (signal.aborted) throw cancelled()
     const context = deps.context()
     if (!context) throw new UiActionFailure("shell_not_ready", "The shell is still loading; try again in a moment")
-    return runShellUiAction(context, call.action, call.input)
+    return runShellUiAction({ ...context, root: context.root ?? deps.root }, call.action, call.input)
   }
 
   return {

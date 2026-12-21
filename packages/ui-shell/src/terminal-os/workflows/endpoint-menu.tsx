@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionControl } from "../action-control.js"
 import { DetailsMenu } from "../details-menu.js"
 import { Icon } from "../icon.js"
 
@@ -7,6 +8,6 @@ import { Icon } from "../icon.js"
 export function EndpointMenu({ label, value, options, choose }: { readonly label: string; readonly value: string; readonly options: readonly (readonly [string, string])[]; readonly choose: (value: string) => void }) {
   return <div className="workflow-endpoint-field"><span>{label}</span><DetailsMenu className="workflow-node-schema-picker" data-endpoint-menu={label}>
     <summary className="workflow-settings-button"><span>{options.find(([id]) => id === value)?.[1] || "None"}</span><Icon name="chevron" /></summary>
-    <div className="agent-option-choices">{options.map(([id, text]) => <button key={id} type="button" className="agent-option-choice" aria-pressed={id === value} onClick={event => { choose(id); event.currentTarget.closest("details")!.open = false }}><span>{text}</span></button>)}</div>
+    <div className="agent-option-choices">{options.map(([id, text]) => <ActionControl key={id} action="workflow.endpoint"><button type="button" className="agent-option-choice" aria-pressed={id === value} onClick={event => { choose(id); event.currentTarget.closest("details")!.open = false }}><span>{text}</span></button></ActionControl>)}</div>
   </DetailsMenu></div>
 }

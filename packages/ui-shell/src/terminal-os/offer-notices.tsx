@@ -4,6 +4,7 @@ import { ShellLink, KioskLinkContext } from "./shell-link.js"
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 // What an App's offer left behind when the browser could not carry it out: the payload with a control that works on a fresh click.
 import { useContext, useEffect, useMemo } from "react"
+import { ActionControl } from "./action-control.js"
 import type { OfferNotice } from "./app-offers.js"
 
 function FileLink({ notice }: { readonly notice: Extract<OfferNotice, { kind: "file" }> }) {
@@ -30,11 +31,11 @@ export function OfferNotices({ notices, onDismiss, copy }: { readonly notices: r
           </span>
           <span className="work-actions">
             {notice.kind === "open_link" && (kioskLink
-              ? <button type="button" className="work-icon-action work-choice primary" data-action="open-offered-link" onClick={async () => { if (await kioskLink(notice.url)) onDismiss(notice.id) }}>Copy link</button>
+              ? <ActionControl action="room.offer"><button type="button" className="work-icon-action work-choice primary" data-action="open-offered-link" onClick={async () => { if (await kioskLink(notice.url)) onDismiss(notice.id) }}>Copy link</button></ActionControl>
               : <ShellLink className="work-icon-action work-choice primary" data-action="open-offered-link" href={notice.url} target="_blank" rel="noopener noreferrer">Open link</ShellLink>)}
-            {notice.kind === "clipboard_write" ? <button type="button" className="work-icon-action work-choice primary" data-action="copy-offered-text" onClick={() => copy(notice.text)}>Copy text</button> : null}
+            {notice.kind === "clipboard_write" ? <ActionControl action="room.offer"><button type="button" className="work-icon-action work-choice primary" data-action="copy-offered-text" onClick={() => copy(notice.text)}>Copy text</button></ActionControl> : null}
             {notice.kind === "file" ? <FileLink notice={notice} /> : null}
-            <button type="button" className="work-icon-action work-choice" data-action="dismiss-offer-notice" onClick={() => onDismiss(notice.id)}>Dismiss</button>
+            <ActionControl action="room.offer"><button type="button" className="work-icon-action work-choice" data-action="dismiss-offer-notice" onClick={() => onDismiss(notice.id)}>Dismiss</button></ActionControl>
           </span>
         </Row>
       })}

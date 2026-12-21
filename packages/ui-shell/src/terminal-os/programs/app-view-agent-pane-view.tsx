@@ -12,6 +12,7 @@ import { useAction } from "../data/use-action.js"
 import { useRoomHold } from "../data/use-room-hold.js"
 import { useOptionalResource } from "../data/use-resource.js"
 import { PaneMarkdown } from "../pane-content.js"
+import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { useCompact } from "../use-compact.js"
 import { PhoneSheet } from "../phone-sheet.js"
@@ -224,7 +225,7 @@ export function AppViewAgentPane({
   const promptAriaLabel = activeAgent ? `Message ${activeAgent.name}` : "Message agent"
 
   const positionMenuTrigger = (
-    <button
+    <ActionControl action="panel.width"><button
       ref={menuTriggerRef}
       type="button"
       className="window-action"
@@ -235,7 +236,7 @@ export function AppViewAgentPane({
       onClick={() => setMenuOpen(open => !open)}
     >
       <Icon name="more-vertical" />
-    </button>
+    </button></ActionControl>
   )
 
   const positionMenuPortal = menuOpen && menuTriggerRef.current ? createPortal(
@@ -251,8 +252,7 @@ export function AppViewAgentPane({
         {PLACEMENT_CHOICES.map(({ value, label }) => {
           const displayLabel = phone && value === "left" ? "Top" : phone && value === "right" ? "Bottom" : label
           return (
-            <button
-              key={value}
+            <ActionControl key={value} action="panel.width"><button
               type="button"
               role="menuitemradio"
               aria-checked={pane.placement === value}
@@ -261,7 +261,7 @@ export function AppViewAgentPane({
               onClick={() => { setMenuOpen(false); onSelectPlacement(value) }}
             >
               <span>{displayLabel}</span>
-            </button>
+            </button></ActionControl>
           )
         })}
       </div>
@@ -291,14 +291,14 @@ export function AppViewAgentPane({
             onChange={event => setDraft(event.target.value)}
             onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setDraft("") } }}
           />
-          <button type="submit" className="app-view-footer-btn variant-primary" data-app-agent-prompt-send disabled={!draft.trim() || !activeAgent || sending}>
+          <ActionControl action="agent.continue"><button type="submit" className="app-view-footer-btn variant-primary" data-app-agent-prompt-send disabled={!draft.trim() || !activeAgent || sending}>
             <Icon name="send" />
             <span>Send</span>
-          </button>
+          </button></ActionControl>
           {positionMenuTrigger}
-          <button type="button" className="window-action" data-action="collapse-app-agent-pane" aria-label="Collapse agent pane" onClick={onCollapse}>
+          <ActionControl action="panel.open"><button type="button" className="window-action" data-action="collapse-app-agent-pane" aria-label="Collapse agent pane" onClick={onCollapse}>
             <Icon name="minus" />
-          </button>
+          </button></ActionControl>
         </form>
         {positionMenuPortal}
       </aside>
@@ -346,9 +346,9 @@ export function AppViewAgentPane({
         </span>
         <div className="app-view-agent-actions">
           {positionMenuTrigger}
-          <button type="button" className="window-action" data-action="collapse-app-agent-pane" aria-label="Collapse agent pane" onClick={onCollapse}>
+          <ActionControl action="panel.open"><button type="button" className="window-action" data-action="collapse-app-agent-pane" aria-label="Collapse agent pane" onClick={onCollapse}>
             <Icon name="minus" />
-          </button>
+          </button></ActionControl>
         </div>
       </div>
       {positionMenuPortal}
@@ -382,9 +382,9 @@ export function AppViewAgentPane({
           onChange={event => setDraft(event.target.value)}
           onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setDraft("") } }}
         />
-        <button type="submit" className="app-view-footer-btn variant-primary" data-app-agent-prompt-send disabled={!draft.trim() || !activeAgent || sending}>
+        <ActionControl action="agent.continue"><button type="submit" className="app-view-footer-btn variant-primary" data-app-agent-prompt-send disabled={!draft.trim() || !activeAgent || sending}>
           <Icon name="send" />
-        </button>
+        </button></ActionControl>
       </form>
     </aside>
   )

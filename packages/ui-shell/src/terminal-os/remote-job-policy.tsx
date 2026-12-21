@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useRef, useState } from "react"
 import { offloadPolicyLabel, offloadPolicyShortLabel, type KernelId, type Navigator, type OffloadPolicy, type RemoteJobScope } from "@chariox/terminal-domain"
+import { ActionControl } from "./action-control.js"
 import { useRemoteJobPolicy } from "./data/use-remote-jobs.js"
 import { Icon } from "./icon.js"
 import { OptionChooser } from "./lazy-surfaces.js"
@@ -31,10 +32,10 @@ export function RemoteJobPolicyOption({ navigator, kernelId, scope, onOpen, othe
     leaving.current = setTimeout(() => { leaving.current = null; setOpen(null) }, 120)
   }
   return <>
-    <button type="button" role="menuitem" className="agent-option-row" data-remote-job-policy={scope.agentId ? "agent" : "session"} aria-label={`Remote jobs: ${inherited ? `As ${parent} · ` : ""}${offloadPolicyLabel(value.effective_policy)}`} aria-haspopup="menu" aria-expanded={open !== null}
+    <ActionControl action="room.remote_jobs"><button type="button" role="menuitem" className="agent-option-row" data-remote-job-policy={scope.agentId ? "agent" : "session"} aria-label={`Remote jobs: ${inherited ? `As ${parent} · ` : ""}${offloadPolicyLabel(value.effective_policy)}`} aria-haspopup="menu" aria-expanded={open !== null}
       onPointerEnter={event => show(event.currentTarget, false)} onPointerLeave={event => leave(event.relatedTarget)} onClick={event => show(event.currentTarget, true)}>
       <span>Remote jobs</span><strong>{inherited ? `As ${parent}` : offloadPolicyShortLabel(value.effective_policy)}</strong><Icon name="chevron" />
-    </button>
+    </button></ActionControl>
     {open ? <OptionChooser anchor={open.anchor} takeFocus={open.focus} onPointerEnter={stay} onPointerLeave={leave} label="Remote jobs" choices={choices} selected={value.policy ?? "inherit"} onClose={() => setOpen(null)} onChoose={next => { setOpen(null); void setting.run(next === "inherit" ? null : next as OffloadPolicy) }} /> : null}
   </>
 }

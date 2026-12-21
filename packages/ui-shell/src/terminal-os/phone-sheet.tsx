@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KeyboardEvent } from "react"
+import { ActionControl } from "./action-control.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { useCompact } from "./use-compact.js"
@@ -19,7 +20,7 @@ function SheetControls(props: SheetProps) {
   usePhoneScreenBack(props.back)
   const chunk = useDeferredChunk(controls)
   if (chunk === "loading") return null
-  if (chunk === "failed") return props.back ? <button type="button" className="nav-row" data-sheet-back onClick={props.back}>Back</button> : null
+  if (chunk === "failed") return props.back ? <ActionControl action="window.focus_previous"><button type="button" className="nav-row" data-sheet-back onClick={props.back}>Back</button></ActionControl> : null
   return <chunk.default {...props} />
 }
 

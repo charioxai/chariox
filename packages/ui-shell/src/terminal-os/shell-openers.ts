@@ -5,13 +5,14 @@
 import type { OutlineKernel, OutlineProject, OutlineRoom } from "@chariox/terminal-domain"
 
 import type { DockAppId } from "./dock-apps.js"
+import type { RevealHit } from "./prepared-rooms.js"
 
 export type ShellOpeners = {
   readonly openProject: (kernel: OutlineKernel, project: OutlineProject) => void
   /** A Project with an id has an Environment; the Default Project has none. */
   readonly openEnvironment: (kernel: OutlineKernel, project: { readonly id: string; readonly name: string }) => void
-  /** A Room that already has a window on the Desk is brought forward. */
-  readonly openRoom: (kernel: OutlineKernel, room: OutlineRoom, agentId?: string) => void
+  /** A Room that already has a window on the Desk is brought forward; `at` shows a line of the agent's conversation, as a search hit does. */
+  readonly openRoom: (kernel: OutlineKernel, room: OutlineRoom, agentId?: string, at?: RevealHit) => void
   /** Pre-warms a Room session on hover or pointerdown so opening it hits an already-attaching session. */
   readonly warmRoom?: (kernel: OutlineKernel, room: OutlineRoom, agentId?: string) => void
   readonly openWorkflow: (kernel: OutlineKernel, room: OutlineRoom, id: string, title: string) => void

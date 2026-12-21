@@ -13,10 +13,11 @@ import { filesFileResource, filesFolderResource, filesFolderSyncsResource, files
 import { resources as eagerResources } from "./resources.js"
 import { providerAccountCopiesResource, providerAccountsResource, vaultEntriesResource, vaultStatusResource } from "./vault-and-accounts-resources.js"
 import { decodeWindowResources } from "./window-resources.js"
+import { archivedRoomsResource } from "../room/archived-rooms.js"
 
 await decodeWindowResources()
 
-const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, projectEnvironmentResource]
+const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, projectEnvironmentResource, archivedRoomsResource]
 
 const secret = "SECRET-VALUE-that-must-never-be-stored"
 const snapshot = { schema_version: 14, inventory_version: "i", structural_version: "s", activity_revision: "r", sessions: [{ id: "room-1", title: "Room", api_token: secret, agents: [{ id: "a", private_key: secret }] }], projects: [{ id: "p", name: "Main", relay_token: secret }], access_token: secret }
@@ -70,6 +71,7 @@ const fixtures: Readonly<Record<string, unknown>> = {
   "skills.catalog": { kind: "catalog", revision: 2, skills: [{ skill: { id: "s1", name: "review", scope: { kind: "chariox" }, api_key: secret }, effective_state: "auto" }], packages: [{ id: "p", name: "Pack", token: secret }], native: [{ name: "n", description: "d", password: secret }], metadata_budget_percent: 3 },
   "kernel.slices": [{ id: "slice-1", name: "qa-browser", backend: "local_docker", os: "linux", status: "running", worker_kernel_ref: "slice-k1", display_mode: "headed", provider_auth: [{ provider: "codex", state: "authenticated", email: "me@example.test", source: "slice_provider_auth_file", api_key: secret }], token: secret }],
   "room.apps": { installations: [{ installation_id: "i1", app_id: "notes", active_release: { id: "r" }, api_key: secret }] },
+  "rooms.archived": { rooms: [{ id: "r9", alias: "Old spike", project_id: null, archived_at_ms: 1, api_token: secret }, { id: "r8", alias: null, project_id: "p", archived_at_ms: null, secret }], token: secret },
   owner_view: { generation: "g1", tab_id: null, watchers: [{ agent_id: "a1", name: "one", token: secret }], secret },
   person_inbox: { cards: [
     { card_id: "p1", session_id: "room-1", snoozed_until_ms: null, token: secret, body: { needs_you: { interaction: { id: "p1", agent_id: "a1", kind: "permission", title: "Allow?", message: "Run it", requested_at_ms: 1, choices: [{ id: "yes", label: "Allow", api_key: secret }], password: secret } } } },
@@ -140,7 +142,7 @@ test("dp-S2 sanitize drops secret-shaped fields wherever they are, for every res
 
 test("dp-S2 sanitize refuses a value of the wrong shape instead of storing it", () => {
   // A list resource keeps an empty list: the kernel said there is nothing.
-  const lists = new Set(["kernels", "agents.search", "kernel.terminals", "room.finished_work", "files.transfers", "vault.entries", "accounts", "accounts.copies", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs"])
+  const lists = new Set(["kernels", "agents.search", "kernel.terminals", "room.finished_work", "files.transfers", "vault.entries", "accounts", "accounts.copies", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs", "rooms.archived"])
   for (const resource of resources) for (const wrong of [null, "text", 7, []]) assert.ok(resource.sanitize(wrong) === undefined || (Array.isArray(wrong) && lists.has(resource.name)), `${resource.name} kept ${JSON.stringify(wrong)}`)
   assert.deepEqual(resources.find(resource => resource.name === "kernels")!.sanitize([]), [], "an empty directory is a value")
   assert.ok(resources.find(resource => resource.name === "room_list")!.sanitize({ ...snapshot, sessions_next_cursor: "more" }) === undefined, "a page of the Room list is not the Room list")

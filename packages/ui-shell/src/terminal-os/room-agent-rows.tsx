@@ -3,6 +3,7 @@
 // The Room panel's agent rows: each has a dots button that replaces its time on hover and opens the row's menu.
 import { memo, useCallback, useEffect, useRef, useState } from "react"
 import { formatElapsed, waitingForText, type AgentSummary, type KernelId, type Navigator, type RoomAgent, type RoomTranscript } from "@chariox/terminal-domain"
+import { ActionControl } from "./action-control.js"
 import { AgentDot } from "./agent-pane.js"
 import { RoomAgentMenu } from "./lazy-surfaces.js"
 import { Icon } from "./icon.js"
@@ -43,7 +44,7 @@ const RoomAgentRow = memo(function RoomAgentRow({
 }) {
   return (
     <div className={`room-agent-item${menuOpen ? " menu-open" : ""}`}>
-      <button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row${selected ? " active" : ""}`} data-room-agent={id} data-status={status} aria-pressed={selected} title={collapsed ? name : undefined} aria-label={collapsed ? name : undefined} onClick={() => onReveal(id)}>
+      <ActionControl action="room.agent_select"><button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row${selected ? " active" : ""}`} data-room-agent={id} data-status={status} aria-pressed={selected} title={collapsed ? name : undefined} aria-label={collapsed ? name : undefined} onClick={() => onReveal(id)}>
         <span className="compact-item-initial" aria-hidden="true">{(name[0] ?? "?").toUpperCase()}</span>
         <span className="room-agent-content">
           <span className="room-agent-primary" data-active-dot={status !== "idle" ? "true" : undefined}>{name === "" ? <strong className="agent-inline-pending" aria-hidden="true">{provider || "agent"} 00000000</strong> : <strong>{name}</strong>}<span className="room-agent-state" data-has-time={elapsed !== null && settled !== null ? "true" : undefined}>{elapsed === null || settled === null ? null : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time>}<AgentDot status={status} /></span></span>
@@ -55,9 +56,9 @@ const RoomAgentRow = memo(function RoomAgentRow({
           {slice ? <RoomRoute machine={{ kind: "slice", name: slice, reachable: true }} /> : null}
           {elsewhereName !== null ? <RoomRoute machine={{ kind: "kernel", name: elsewhereName, reachable: elsewhereReachable }} /> : null}
         </span>
-      </button>
-      {name === "" ? null : <button type="button" className="room-agent-menu-trigger" data-action="room-agent-menu" aria-label={`Options for ${name}`} aria-haspopup="menu" aria-expanded={menuOpen}
-        onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); onToggleMenu(id, event.currentTarget) }}><Icon name="more-vertical" /></button>}
+      </button></ActionControl>
+      {name === "" ? null : <ActionControl action="agent.setting"><button type="button" className="room-agent-menu-trigger" data-action="room-agent-menu" aria-label={`Options for ${name}`} aria-haspopup="menu" aria-expanded={menuOpen}
+        onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); onToggleMenu(id, event.currentTarget) }}><Icon name="more-vertical" /></button></ActionControl>}
     </div>
   )
 })

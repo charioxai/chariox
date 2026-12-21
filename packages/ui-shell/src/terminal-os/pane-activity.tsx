@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react"
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react"
 import { useCompact } from "./use-compact.js"
+import { ActionControl } from "./action-control.js"
+import { useAgentPaneCommands } from "./agent-pane-commands.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
 import { formatWaitAge, runningStepWaitNote, waitReasonText, type AgentRef, type Navigator, type RoomAgent, type RoomLiveness, type RoomSession, type RoomWaitEvent } from "@chariox/terminal-domain"
@@ -302,13 +304,13 @@ function CancelAllConfirmation({ label, action, question, keep, confirmLabel = "
 function RemoveX({ question, reason, action, onConfirm }: { readonly question: string; readonly reason: string; readonly action: string; readonly onConfirm: () => void }) {
   const [confirming, setConfirming] = useState(false)
   return <>
-    <button type="button" className="work-icon-action ap-wait-stop" data-action={action} aria-label={`Remove: ${reason}`} data-tooltip="Remove" onClick={event => { event.stopPropagation(); setConfirming(true) }}><Icon name="close" /></button>
+    <ActionControl action="agent.wait_cancel"><button type="button" className="work-icon-action ap-wait-stop" data-action={action} aria-label={`Remove: ${reason}`} data-tooltip="Remove" onClick={event => { event.stopPropagation(); setConfirming(true) }}><Icon name="close" /></button></ActionControl>
     {confirming ? <Overlay label="Remove wait" className="app-popup window-close-popup" layer="app-popup-layer" onClose={() => setConfirming(false)}>
       <div className="app-popup-body" data-wait-removal>
         <p>{question} {reason}</p>
         <div className="dialog-actions">
-          <button type="button" className="button-secondary" data-autofocus data-action="keep-wait" onClick={() => setConfirming(false)}>Cancel</button>
-          <button type="button" className="button-danger" data-solid="true" data-action="remove-wait" onClick={() => { setConfirming(false); onConfirm() }}>Remove</button>
+          <ActionControl action="agent.wait_cancel"><button type="button" className="button-secondary" data-autofocus data-action="keep-wait" onClick={() => setConfirming(false)}>Cancel</button></ActionControl>
+          <ActionControl action="agent.wait_cancel"><button type="button" className="button-danger" data-solid="true" data-action="remove-wait" onClick={() => { setConfirming(false); onConfirm() }}>Remove</button></ActionControl>
         </div>
       </div>
     </Overlay> : null}
@@ -335,10 +337,19 @@ export function WaitLine({ title, hint, status: reported, events, goalOwned, onR
     {event.cancelWakeId && onRemoveEvent ? <RemoveX question="Remove this event?" reason={event.label} action="cancel-wait-event" onConfirm={() => onRemoveEvent(event)} /> : !goalOwned && <span className="ap-wait-why">Ends when it finishes, or with the whole wait</span>}
   </li>)}</ul>
   const detail = <>{list}{goalOwned && <p className="ap-wait-why">Stop the goal to end this wait.</p>}</>
-  return <section className="ap-step ap-wait">
+  const section = useRef<HTMLElement | null>(null)
+  useAgentPaneCommands(section, envelope => {
+    if (!listed || envelope.command.kind !== "disclosure" || envelope.handled) return
+    if (envelope.command.target && !words.toLowerCase().includes(envelope.command.target.toLowerCase())) return
+    const next = envelope.command.action === "expand" ? true : envelope.command.action === "collapse" ? false : !open
+    setOpen(next)
+    envelope.handled = true
+    envelope.detail = { expanded: next, target: words }
+  })
+  return <section ref={section} className="ap-step ap-wait">
     <div className="ap-step-row">
       {listed
-        ? <button type="button" className="ap-what ap-wait-what" aria-expanded={open} title={hintTitle(hint, words, root)} onClick={() => setOpen(!open)}>{words}</button>
+        ? <ActionControl action="pane.disclosure"><button type="button" className="ap-what ap-wait-what" aria-expanded={open} title={hintTitle(hint, words, root)} onClick={() => setOpen(!open)}>{words}</button></ActionControl>
         : <span className="ap-what" title={hintTitle(hint, words, root)}>{words}</span>}
       {!phone && stop}
     </div>
@@ -361,15 +372,24 @@ export function CallRow({ id, title, note, hint, status: reported, time, onOpen,
   const waitNote = waiting ? runningStepWaitNote(liveness, stepNow) : undefined
   const loadable = onOpen !== undefined
   const shown = workspaceRelative(title, root)
+  const section = useRef<HTMLElement | null>(null)
   useEffect(() => { if (open) onOpen?.() }, [open, loadable])
-  return <section className={`ap-step${stateClass(status)}`}>
-    <button type="button" className="ap-step-row" aria-expanded={open} onClick={event => { disclose(event.currentTarget); setOpen(!open) }}>
+  useAgentPaneCommands(section, envelope => {
+    if (envelope.command.kind !== "disclosure" || envelope.handled) return
+    if (envelope.command.target && envelope.command.target !== id && !title.toLowerCase().includes(envelope.command.target.toLowerCase())) return
+    const next = envelope.command.action === "expand" ? true : envelope.command.action === "collapse" ? false : !open
+    setOpen(next)
+    envelope.handled = true
+    envelope.detail = { id, expanded: next }
+  })
+  return <section ref={section} className={`ap-step${stateClass(status)}`}>
+    <ActionControl action="pane.disclosure"><button type="button" className="ap-step-row" aria-expanded={open} onClick={event => { disclose(event.currentTarget); setOpen(!open) }}>
       <span className="ap-what" title={hintTitle(hint, shown, root)}>{shown}{status === "failed" || status === "stopped" ? <span className="sr-only"> ({status})</span> : null}</span>
       {elapsed !== null ? <span className="ap-clock-time">{elapsed}</span> : null}
       {waitNote ? <span className="ap-meta-text" data-step-wait>{waitNote}</span> : null}
       {note ? <span className="ap-meta-text">{note}</span> : null}
       <Icon name="chevron" />
-    </button>
+    </button></ActionControl>
     {open || always ? <div className="ap-step-body">{open ? children : null}{always}</div> : null}
   </section>
 }
@@ -394,13 +414,22 @@ export function CallRun({ id, label, status: reported, since, calls, children }:
     if (grouped && calls.some(call => rows?.has(call))) setOpen(true)
   }
   const what = useWorkspaceRelative(label ?? "")
-  return <section className={grouped ? `ap-step ap-run${stateClass(status)}` : "ap-call"}>
-    {grouped ? <button type="button" className="ap-step-row" aria-expanded={open} onClick={event => { disclose(event.currentTarget); setOpen(!open) }}>
+  const section = useRef<HTMLElement | null>(null)
+  useAgentPaneCommands(section, envelope => {
+    if (!grouped || envelope.command.kind !== "disclosure" || envelope.handled) return
+    if (envelope.command.target && envelope.command.target !== id && !what.toLowerCase().includes(envelope.command.target.toLowerCase())) return
+    const next = envelope.command.action === "expand" ? true : envelope.command.action === "collapse" ? false : !open
+    setOpen(next)
+    envelope.handled = true
+    envelope.detail = { id, expanded: next }
+  })
+  return <section ref={section} className={grouped ? `ap-step ap-run${stateClass(status)}` : "ap-call"}>
+    {grouped ? <ActionControl action="pane.disclosure"><button type="button" className="ap-step-row" aria-expanded={open} onClick={event => { disclose(event.currentTarget); setOpen(!open) }}>
       <span className="ap-what">{what}{status === "failed" || status === "stopped" ? <span className="sr-only"> ({status})</span> : null}</span>
       {elapsed !== null ? <span className="ap-clock-time">{elapsed}</span> : null}
       {waitNote ? <span className="ap-meta-text" data-step-wait>{waitNote}</span> : null}
       <Icon name="chevron" />
-    </button> : null}
+    </button></ActionControl> : null}
     {grouped && !open ? null : <div className="ap-steps">{children}</div>}
   </section>
 }

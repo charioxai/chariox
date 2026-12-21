@@ -3,6 +3,7 @@
 // Confirmations use the shell's notice. Failed background actions are logged elsewhere.
 import { useLayoutEffect, useRef, useState } from "react"
 import type { DownloadAnnouncement } from "./download-announcement.js"
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 
 export function Toast({ message, onDismiss, download }: { readonly message: string | null; readonly onDismiss?: () => void; readonly download?: DownloadAnnouncement | undefined }) {
@@ -22,8 +23,8 @@ export function Toast({ message, onDismiss, download }: { readonly message: stri
   if (!visible) return null
   return <div ref={toastRef} className={download ? "toast toast-download" : "toast"} role="status">
     <span>{message}</span>
-    {download ? <button type="button" className="window-tab-action" aria-label="Show in folder" title="Show in folder" onClick={download.reveal}><Icon name="folder" /></button> : null}
-    {download?.open ? <button type="button" className="window-tab-action toast-open" onClick={download.open}>Open</button> : null}
-    <button type="button" className="window-tab-action" aria-label="Dismiss notification" onClick={() => { setDismissed(message); onDismiss?.() }}><Icon name="close" /></button>
+    {download ? <ActionControl action="notice.download"><button type="button" className="window-tab-action" aria-label="Show in folder" title="Show in folder" onClick={download.reveal}><Icon name="folder" /></button></ActionControl> : null}
+    {download?.open ? <ActionControl action="notice.download"><button type="button" className="window-tab-action toast-open" onClick={download.open}>Open</button></ActionControl> : null}
+    <ActionControl action="notice.dismiss"><button type="button" className="window-tab-action" aria-label="Dismiss notification" onClick={() => { setDismissed(message); onDismiss?.() }}><Icon name="close" /></button></ActionControl>
   </div>
 }

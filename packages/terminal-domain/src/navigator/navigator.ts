@@ -1229,7 +1229,8 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
           const sanitized = resource.sanitize(value)
           if (sanitized !== undefined) show(sanitized)
         },
-        unchanged: () => data?.confirm(resource, kernelId, params),
+        // The kernel confirmed the remembered copy: it is the current answer, so a view waiting for the kernel hears it.
+        unchanged: () => { data?.confirm(resource, kernelId, params); current() },
       }, data?.revision(resource, kernelId, params) ?? null)
     },
     watchKernelFeed: (kernelId, feed, feedParams, watcher) => feedOf(kernelId).watch(feed, feedParams, watcher),

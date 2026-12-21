@@ -3,6 +3,7 @@
 import { MachineContributionsContext } from "./machine-contributions.js"
 import { PhoneSheet } from "./phone-sheet.js"
 import { useContext, useEffect, useRef, useState } from "react"
+import { ActionControl } from "./action-control.js"
 import { reportUiError } from "./ui-error.js"
 import { createPortal } from "react-dom"
 import { connectivityLabel, formatElapsed, listedKernels, needsUpdate, updateThenRestartHint, type KernelChoice, type KernelId } from "@chariox/terminal-domain"
@@ -62,8 +63,8 @@ export function KernelRows({ kernels, selected, choose, forget, note, restart, b
       const isEditing = editing === kernel.id
       const canChoose = kernel.availability.listed || (allowOutdated && outdated)
       return <div key={kernel.id} className={`nav-row-action settings-kernel${selected === kernel.id ? " selected" : ""}${rename ? " machine-rename-row" : ""}`} data-settings-kernel={kernel.id} data-kernel-needs-update={outdated ? "true" : undefined} data-machine-rename={isEditing ? kernel.id : undefined}>
-        <button type="button" role="menuitemradio" aria-checked={selected === kernel.id} disabled={!canChoose} data-value={kernel.id} tabIndex={isEditing ? -1 : 0} aria-hidden={isEditing ? true : undefined} className={`agent-option-choice${selected === kernel.id ? " selected" : ""}`} onClick={() => choose(kernel.id)}>{contents}</button>
-        {rename ? <button type="button" className="nav-row-trailing-action machine-row-edit" role="menuitem" data-action="edit-machine-name" data-machine-edit={kernel.id} aria-label={`Edit name of ${kernel.name}`} data-tooltip={`Rename ${kernel.name}`} tabIndex={isEditing ? -1 : 0} aria-hidden={isEditing ? true : undefined} onClick={() => setEditing(kernel.id)}><Icon name="edit" /></button> : null}
+        <ActionControl action="kernel.select"><button type="button" role="menuitemradio" aria-checked={selected === kernel.id} disabled={!canChoose} data-value={kernel.id} tabIndex={isEditing ? -1 : 0} aria-hidden={isEditing ? true : undefined} className={`agent-option-choice${selected === kernel.id ? " selected" : ""}`} onClick={() => choose(kernel.id)}>{contents}</button></ActionControl>
+        {rename ? <ActionControl action="machine.action"><button type="button" className="nav-row-trailing-action machine-row-edit" role="menuitem" data-action="edit-machine-name" data-machine-edit={kernel.id} aria-label={`Edit name of ${kernel.name}`} data-tooltip={`Rename ${kernel.name}`} tabIndex={isEditing ? -1 : 0} aria-hidden={isEditing ? true : undefined} onClick={() => setEditing(kernel.id)}><Icon name="edit" /></button></ActionControl> : null}
         {isEditing ? <form className="room-name-form" onSubmit={event => {
           event.preventDefault()
           const next = (event.currentTarget.elements.namedItem("name") as HTMLInputElement).value.trim()
@@ -72,14 +73,14 @@ export function KernelRows({ kernels, selected, choose, forget, note, restart, b
           void rename!(kernel.id, next).then(saved => { setBusy(false); if (saved) setEditing(null) })
         }}><input className="ui-input ui-input-compact" name="name" defaultValue={kernel.name} aria-label={`Machine name for ${kernel.name}`} maxLength={80} autoFocus disabled={busy} /></form> : null}
         {restart ? <KernelRestartButton kernel={kernel} restart={restart} /> : null}
-        {forget ? <button type="button" className="nav-row-trailing-action" role="menuitem" aria-label={`Unlink ${kernel.name}`} title={`Unlink ${kernel.name}`} disabled={removing.includes(kernel.id)} onClick={() => setUnlinking(kernel)}><Icon name="trash" /></button> : null}
+        {forget ? <ActionControl action="kernel.remove"><button type="button" className="nav-row-trailing-action" role="menuitem" aria-label={`Unlink ${kernel.name}`} title={`Unlink ${kernel.name}`} disabled={removing.includes(kernel.id)} onClick={() => setUnlinking(kernel)}><Icon name="trash" /></button></ActionControl> : null}
       </div>
     }
     return <div key={kernel.id} className="status-row settings-kernel settings-kernel-management-row" data-settings-kernel={kernel.id}>
       {contents}
       <span className="status-row-actions">
         {restart ? <KernelRestartButton kernel={kernel} restart={restart} /> : null}
-        {forget ? <button type="button" className="button-danger" aria-label={`Unlink ${kernel.name}`} disabled={removing.includes(kernel.id)} onClick={() => setUnlinking(kernel)}>Unlink</button> : null}
+        {forget ? <ActionControl action="kernel.remove"><button type="button" className="button-danger" aria-label={`Unlink ${kernel.name}`} disabled={removing.includes(kernel.id)} onClick={() => setUnlinking(kernel)}>Unlink</button></ActionControl> : null}
       </span>
     </div>
   })
@@ -89,7 +90,7 @@ export function KernelRows({ kernels, selected, choose, forget, note, restart, b
     {unlinking ? <Overlay label="Confirm unlink" className="app-popup" layer="app-popup-layer" host={confirmationHost.current ?? undefined} onClose={() => setUnlinking(null)}>
       <div className="app-popup-body">
         <p>Unlink {unlinking.name}? Access from this account will end. You will need to link it again to reconnect.</p>
-        <div className="dialog-actions"><button type="button" className="button-secondary" data-action="cancel-unlink-kernel" onClick={() => setUnlinking(null)}>Cancel</button><button type="button" className="button-danger" data-solid="true" data-action="confirm-unlink-kernel" onClick={() => { const kernel = unlinking; setUnlinking(null); void remove(kernel) }}>Unlink</button></div>
+        <div className="dialog-actions"><ActionControl action="kernel.remove"><button type="button" className="button-secondary" data-action="cancel-unlink-kernel" onClick={() => setUnlinking(null)}>Cancel</button></ActionControl><ActionControl action="kernel.remove"><button type="button" className="button-danger" data-solid="true" data-action="confirm-unlink-kernel" onClick={() => { const kernel = unlinking; setUnlinking(null); void remove(kernel) }}>Unlink</button></ActionControl></div>
       </div>
     </Overlay> : null}
   </>

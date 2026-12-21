@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionControl } from "../action-control.js"
 import { DataTable, type DataTableColumn } from "../data-table.js"
 import { ServiceSection } from "../service-section.js"
 import { useCompact } from "../use-compact.js"
@@ -58,7 +59,7 @@ export function SourcesTable({ outline, inventory, change, pause, remove, open, 
       <th scope="row">{phone ? <ServiceSection label={row.name}>
         <strong>{row.name}</strong><p>{row.sentence}</p>
         <dl>{[["Runs on",row.runsOn],["Checked",row.checked],["Last fired",row.lastFired],["Subscribers",row.subscribers],["Made by",row.madeBy],["Health",row.health]].map(([label,value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-        {row.actions.map(action => <button key={action} type="button" className="nav-row" disabled={busy === row.id} onClick={() => void perform(row, action)}>{sourceActionLabels[action]}</button>)}
+        {row.actions.map(action => <ActionControl key={action} action="notifications.source"><button type="button" className="nav-row" disabled={busy === row.id} onClick={() => void perform(row, action)}>{sourceActionLabels[action]}</button></ActionControl>)}
       </ServiceSection> : <div className="machines-identity"><div>{row.name}<small>{row.sentence}</small></div></div>}</th>
       <td>Watcher</td>
       <td>{row.runsOn}<KernelStatusLine source={outline.find(kernel => kernel.id === row.kernelId) ?? {}} name={row.runsOn}/></td>

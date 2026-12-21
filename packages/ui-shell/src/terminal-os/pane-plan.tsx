@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { createContext, useContext, useState } from "react"
+import { createContext, useContext, useRef, useState } from "react"
+import { ActionControl } from "./action-control.js"
+import { useAgentPaneCommands } from "./agent-pane-commands.js"
 import { PaneClipboardContext } from "./pane-clipboard.js"
 import { PaneMarkdown } from "./pane-content.js"
 import { reportUiError } from "./ui-error.js"
@@ -35,20 +37,40 @@ export function PlanCard({ plan, live = false }: { readonly plan: string; /** St
   const clipboard = useContext(PaneClipboardContext)
   const [copied, setCopied] = useState(false)
   const [implementing, setImplementing] = useState(false)
-  const save = (button: HTMLButtonElement) => {
-    const view = button.ownerDocument.defaultView!
-    const link = button.ownerDocument.createElement("a")
+  const section = useRef<HTMLElement | null>(null)
+  const save = (host: HTMLElement) => {
+    const view = host.ownerDocument.defaultView!
+    const link = host.ownerDocument.createElement("a")
     link.href = view.URL.createObjectURL(new view.Blob([`${plan}\n`], { type: "text/markdown" }))
     link.download = "plan.md"
     link.click()
     view.setTimeout(() => view.URL.revokeObjectURL(link.href), 0)
   }
-  return <section className="ap-plan" aria-label="Plan">
+  useAgentPaneCommands(section, envelope => {
+    if (live || envelope.command.kind !== "plan" || envelope.handled) return
+    const pane = section.current?.closest("[data-room-pane], [data-sub-agent-pane], [data-carried-agent]")
+    const cards = pane ? [...pane.querySelectorAll("section.ap-plan")] : []
+    if (section.current && cards.at(-1) !== section.current) return
+    envelope.handled = true
+    if (envelope.command.action === "copy") {
+      if (!clipboard) { envelope.code = "copy_unavailable"; envelope.message = "Clipboard is unavailable in this pane."; return }
+      void clipboard.writeText(plan).then(() => setCopied(true), error => reportUiError("plan.copy", error))
+      envelope.detail = { action: "copy" }
+    } else if (envelope.command.action === "save") {
+      if (section.current) save(section.current)
+      envelope.detail = { action: "save" }
+    } else if (envelope.command.action === "implement") {
+      if (!actions || implementing) { envelope.code = "cannot_implement"; envelope.message = "Plan implementation is unavailable right now."; return }
+      setImplementing(true)
+      envelope.pending = actions.implement(plan).then(() => { envelope.detail = { action: "implement" } }, error => { reportUiError("plan.implement", error); setImplementing(false); envelope.code = "implement_failed"; envelope.message = error instanceof Error ? error.message : String(error) })
+    }
+  })
+  return <section ref={section} className="ap-plan" aria-label="Plan">
     <PaneMarkdown text={plan} />
     {live ? null : <div className="ap-actions">
-      {clipboard ? <button type="button" className="ap-btn" data-action="copy-plan" onClick={() => { void clipboard.writeText(plan).then(() => setCopied(true), error => reportUiError("plan.copy", error)) }}>{copied ? "Copied" : "Copy"}</button> : null}
-      <button type="button" className="ap-btn" data-action="save-plan" onClick={event => save(event.currentTarget)}>Save</button>
-      {actions ? <button type="button" className="ap-btn primary" data-action="implement-plan" disabled={implementing} onClick={() => { setImplementing(true); void actions.implement(plan).catch(error => { reportUiError("plan.implement", error); setImplementing(false) }) }}>Implement</button> : null}
+      {clipboard ? <ActionControl action="agent.plan"><button type="button" className="ap-btn" data-action="copy-plan" onClick={() => { void clipboard.writeText(plan).then(() => setCopied(true), error => reportUiError("plan.copy", error)) }}>{copied ? "Copied" : "Copy"}</button></ActionControl> : null}
+      <ActionControl action="agent.plan"><button type="button" className="ap-btn" data-action="save-plan" onClick={event => save(event.currentTarget)}>Save</button></ActionControl>
+      {actions ? <ActionControl action="agent.plan"><button type="button" className="ap-btn primary" data-action="implement-plan" disabled={implementing} onClick={() => { setImplementing(true); void actions.implement(plan).catch(error => { reportUiError("plan.implement", error); setImplementing(false) }) }}>Implement</button></ActionControl> : null}
     </div>}
   </section>
 }

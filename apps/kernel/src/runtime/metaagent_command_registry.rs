@@ -669,6 +669,13 @@ fn routed_family_policy(first: &str, tokens: &[String]) -> Option<MetaCommandExe
         "calls" | "recents" | "contacts" | "notifications" | "inbox" | "settings" | "device" => {
             Some(MetaCommandExecutionPolicy::Routed)
         }
+        // Rows 883/908: `ui changes` and `ui batch` stay off the tool catalog.
+        "ui" => match tokens.get(1).map(String::as_str) {
+            Some("changes" | "batch") => Some(MetaCommandExecutionPolicy::Routed),
+            _ => Some(MetaCommandExecutionPolicy::NotRouted {
+                message: "routed UI commands: `ui changes '<json>'` and `ui batch '<json>'`".to_string(),
+            }),
+        },
         "credential" | "credentials" => match tokens.get(1).map(String::as_str) {
             Some("list" | "ls" | "get" | "show" | "upsert-json" | "remove") => {
                 Some(MetaCommandExecutionPolicy::Routed)

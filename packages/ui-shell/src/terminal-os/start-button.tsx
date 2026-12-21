@@ -4,6 +4,7 @@
 // (working ring and waiting, blocked and done dots). Reused by both the Dock and the phone overview.
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
 
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 
 export const totalsLabel = (totals: PersonAgentTotals) => `Agents: ${totals.working} working, ${totals.waiting} waiting, ${totals.blocked} blocked, ${totals.done} done, ${totals.idle} idle`
@@ -29,21 +30,25 @@ export function StartButton({ totals, open, onClick, variant = "dock" }: {
   const hasTotals = totals.working > 0 || totals.waiting > 0 || totals.blocked > 0 || totals.done > 0
   if (variant === "overview") {
     return (
-      <button type="button" className="phone-switcher-start" aria-label={label} onClick={onClick}>
-        <AgentTotalsMarks totals={totals} className="room-agent-summary-items phone-switcher-totals" />
-      </button>
+      <ActionControl action="panel.open">
+        <button type="button" className="phone-switcher-start" data-dock-start aria-label={label} onClick={onClick}>
+          <AgentTotalsMarks totals={totals} className="room-agent-summary-items phone-switcher-totals" />
+        </button>
+      </ActionControl>
     )
   }
   return (
-    <button type="button" className={`dock-tile dock-start${open ? " active" : ""}`} data-dock-start aria-label={label} aria-expanded={open} data-tooltip={label} data-tooltip-placement="right" onClick={onClick}>
-      {variant === "phone" ? <AgentTotalsMarks totals={totals} className="dock-totals" /> : <span className="dock-totals" aria-hidden="true">
-        {hasTotals ? <>
-          {totals.working > 0 && <span className="room-agent-summary-item" data-total="working"><span className="room-card-state working" aria-hidden="true" /><strong>{totals.working}</strong></span>}
-          {totals.waiting > 0 && <span className="room-agent-summary-item" data-total="waiting"><span className="room-agent-summary-dot waiting" aria-hidden="true" /><strong>{totals.waiting}</strong></span>}
-          {totals.blocked > 0 && <span className="room-agent-summary-item" data-total="blocked"><span className="room-agent-summary-dot error" aria-hidden="true" /><strong>{totals.blocked}</strong></span>}
-          {totals.done > 0 && <span className="room-agent-summary-item" data-total="done"><span className="room-agent-summary-dot done" aria-hidden="true" /><strong>{totals.done}</strong></span>}
-        </> : <Icon name="agent" />}
-      </span>}
-    </button>
+    <ActionControl action="panel.open">
+      <button type="button" className={`dock-tile dock-start${open ? " active" : ""}`} data-dock-start aria-label={label} aria-expanded={open} data-tooltip={label} data-tooltip-placement="right" onClick={onClick}>
+        {variant === "phone" ? <AgentTotalsMarks totals={totals} className="dock-totals" /> : <span className="dock-totals" aria-hidden="true">
+          {hasTotals ? <>
+            {totals.working > 0 && <span className="room-agent-summary-item" data-total="working"><span className="room-card-state working" aria-hidden="true" /><strong>{totals.working}</strong></span>}
+            {totals.waiting > 0 && <span className="room-agent-summary-item" data-total="waiting"><span className="room-agent-summary-dot waiting" aria-hidden="true" /><strong>{totals.waiting}</strong></span>}
+            {totals.blocked > 0 && <span className="room-agent-summary-item" data-total="blocked"><span className="room-agent-summary-dot error" aria-hidden="true" /><strong>{totals.blocked}</strong></span>}
+            {totals.done > 0 && <span className="room-agent-summary-item" data-total="done"><span className="room-agent-summary-dot done" aria-hidden="true" /><strong>{totals.done}</strong></span>}
+          </> : <Icon name="agent" />}
+        </span>}
+      </button>
+    </ActionControl>
   )
 }

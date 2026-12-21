@@ -11,13 +11,16 @@ import { reportUiError } from "./ui-error.js"
 import { lazy, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { KioskWifiContext } from "./shell-link.js"
 import { LocalWifiButton } from "./local-wifi.js"
+import { ActionControl } from "./action-control.js"
+import { PhoneLocalButton } from "./phone-local-button.js"
 import { useSelectedMachine } from "./selected-machine.js"
+import { SETTINGS_COMMAND_EVENT, useSettingsCommands, type SettingsCommandEnvelope } from "./ui-actions/settings-commands.js"
 
 import { useCompact } from "./use-compact.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { deviceLockResource, kernelRefusesDeviceLock, kernelSupportsDeviceLock, listedKernels, type ClientStorage, KernelToolLoading, KernelDictation, KernelId, type Navigator, OutlineKernel, type PendingKernelRemoval, type ProviderAccountsRegistry } from "@chariox/terminal-domain"
 import { kernelVoiceFor, type KernelVoice } from "@chariox/terminal-domain/voice"
-import { isDeviceSettingsSection, isSettingsSection, loadSettingsSection, saveSettingsSection, settingsSections, type DeviceSettingsSection, type SettingsSection, type WorkspaceSettingsSection } from "@chariox/terminal-os-model"
+import { isDeviceSettingsSection, isSettingsSection, loadSettingsSection, lookKit, saveSettingsSection, settingsSections, type DeviceSettingsSection, type SettingsSection, type WorkspaceSettingsSection } from "@chariox/terminal-os-model"
 import { areaStatusOf, useDeviceSettingsHost } from "./data/use-device-settings.js"
 import { sortedSettingsSections, type SettingsExtensions, type SettingsSlotContext } from "./extensions.js"
 
@@ -29,6 +32,9 @@ import { useStore } from "./use-store.js"
 import { useHolders } from "./data/use-resource.js"
 import type { UninstallAppRequest } from "./settings-apps.js"
 import type { SettingsPrograms } from "./settings-kernel-programs.js"
+import { useArchivedRooms } from "./data/use-archived-rooms.js"
+import { installSettingsWindowStyles } from "./shell-sheets.js"
+import { settingsWindowStyles } from "./settings-window-styles.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import type { PersonDocDevice } from "@chariox/terminal-domain"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
@@ -40,10 +46,12 @@ import { cachedViewMarks } from "../platform/os-view-cache-window.js"
 import { ProviderAccountsModel } from "@chariox/terminal-domain/dist/provider-accounts/model.js"
 import type { ProviderAccountsState, Store } from "@chariox/terminal-domain"
 
+installSettingsWindowStyles(settingsWindowStyles)
+
 export type { SettingsSection } from "@chariox/terminal-os-model"
 
 export type QuickSettingsSection = "wifi" | "bluetooth" | "mobile" | "location" | PhoneMode
-export type SettingsRequest = { readonly section: "accounts" | "dictation" | "updates" | QuickSettingsSection; readonly kernelId: KernelId | null; readonly sequence: number }
+export type SettingsRequest = { readonly section: SettingsPage | QuickSettingsSection; readonly kernelId: KernelId | null; readonly sequence: number }
 
 type SettingsPage = SettingsSection | PhoneMode | string
 export type SettingsServices = {
@@ -103,7 +111,7 @@ const deviceSectionLooks: Readonly<Record<DeviceSettingsSection, { readonly labe
   about: { label: "About", icon: "info" },
 }
 
-const sectionLooks: Readonly<Record<WorkspaceSettingsSection, { readonly label: string; readonly icon: string }>> = {
+const sectionLooks: Readonly<Record<WorkspaceSettingsSection | "archived", { readonly label: string; readonly icon: string }>> = {
   appearance: { label: "Appearance", icon: "grid" },
   "notification-settings": { label: "Notifications", icon: "bell" },
   machines: { label: "Machines", icon: "desktop" },
@@ -112,11 +120,14 @@ const sectionLooks: Readonly<Record<WorkspaceSettingsSection, { readonly label: 
   apps: { label: "Apps", icon: "browser" },
   accounts: { label: "Accounts", icon: "people" },
   dictation: { label: "Voice", icon: "mic" },
+  archived: { label: "Archived Rooms", icon: "archive" },
   extensions: { label: "Extensions", icon: "extensions" },
   skills: { label: "Skills", icon: "bolt" },
   slices: { label: "Slices", icon: "slices" },
 }
-const sections = settingsSections.map(id => ({ id, ...sectionLooks[id] }))
+// Archived Rooms follows Voice (dictation); it is not a saved choice (view-preferences.ts).
+const dictationIndex = settingsSections.indexOf("dictation")
+const sections = [...settingsSections.slice(0, dictationIndex + 1), "archived" as const, ...settingsSections.slice(dictationIndex + 1)].map(id => ({ id, ...sectionLooks[id] }))
 // Section pages load in one deferred chunk so opening Settings on phone (section list only) skips parsing and evaluating off-screen pages.
 const LazySettingsSectionPage = lazy(() => import("./settings-pages.js"))
 
@@ -148,9 +159,10 @@ export function SettingsWindow({ services, programs, request, section: initial }
     const enabled = modes[mode.id]
     return enabled === null ? [] : [{ ...mode, enabled }]
   })
-  // A device shortcut without a registered page still opens the Settings list; outdated App update requests open Machines.
+  const isValidSection = (value: string): value is SettingsSection => value === "archived" || isSettingsSection(value)
+  // A device shortcut without a registered page still opens the Settings list; a machine's outdated App update request opens Machines.
   const destination = request
-    ? (request.section === "updates" ? "machines" : isSettingsSection(request.section) ? request.section : availableModes.find(mode => mode.id === request.section)?.id ?? null)
+    ? (request.section === "updates" && request.kernelId !== null ? "machines" : isValidSection(request.section) ? request.section : availableModes.find(mode => mode.id === request.section)?.id ?? null)
     : null
   const [showDetail, setDetail] = useState(request ? destination !== null : initial !== "appearance")
   const list = useRef<HTMLDivElement>(null)
@@ -160,6 +172,7 @@ export function SettingsWindow({ services, programs, request, section: initial }
   const entered = useRef(request ? destination !== null : initial !== "appearance")
   const returned = useRef<null | "sections" | "appearance" | "tree">(null)
   const { acknowledgeRequest } = services
+  const root = useRef<HTMLElement>(null)
   const [selection, setSelection] = useState<{ section: SettingsPage; request: SettingsRequest | null }>(() => ({
     section: destination ?? (initial === "appearance" ? loadSettingsSection(services.storage) ?? initial : initial),
     request,
@@ -185,8 +198,8 @@ export function SettingsWindow({ services, programs, request, section: initial }
   const extraSections = useMemo(() => sortedSettingsSections(services.extensions), [services.extensions])
   const activeExtensionSection = extraSections.find(entry => entry.id === rawSection) ?? null
   const mode = availableModes.find(entry => entry.id === rawSection)
-  const detail = showDetail && (isSettingsSection(rawSection) || !!mode || !!activeExtensionSection)
-  const section = isSettingsSection(rawSection) && (rawSection !== "lock" || supportsLock) ? rawSection : "appearance"
+  const detail = showDetail && (isValidSection(rawSection) || !!mode || !!activeExtensionSection)
+  const section = isValidSection(rawSection) && (rawSection !== "lock" || supportsLock) ? rawSection : "appearance"
   // Customize replaces this window's section list with its tree and the section with its page; its code loads on the first open.
   const [customize, setCustomize] = useState<CustomizeModule | null>(null)
   const [customizing, setCustomizing] = useState(false)
@@ -236,7 +249,7 @@ export function SettingsWindow({ services, programs, request, section: initial }
     returned.current = null
     setDetail(true)
     if (next !== rawSection) setSelection({ section: next, request: null })
-    if (!isSettingsSection(next)) return // Phone controls are local to this visit.
+    if (!isSettingsSection(next) || next === "archived") return // Phone controls and Archived Rooms are local to this visit.
     const saved = saveSettingsSection(services.storage, next)
     if (!saved.saved) reportUiError("settings.section-save", saved.reason)
   }
@@ -276,6 +289,8 @@ export function SettingsWindow({ services, programs, request, section: initial }
   }, [phone, detail, mode?.id, effectiveSection, editor, nodeDetail, node])
   const accountsReady = useSettingsAccountsReady(services.accounts.registry, effectiveSection === "accounts" ? selectedKernel : null)
   const ownCachedMarks = effectiveSection === "skills" || effectiveSection === "extensions" ? {} : cachedViewMarks("settings", effectiveSection === "accounts" ? accountsReady : true)
+  // Archived Rooms reads its feed as Settings opens, so its rows are there when the section is chosen.
+  const archived = useArchivedRooms(programs.navigator, services.kernels)
   // A shortcut belongs to this visit. Keep its destination here so a new window starts at the saved section.
   useEffect(() => {
     if (!request) return
@@ -288,6 +303,15 @@ export function SettingsWindow({ services, programs, request, section: initial }
     if (request.kernelId) select(request.kernelId)
     acknowledgeRequest(request)
   }, [request, destination, acknowledgeRequest, select])
+  useSettingsCommands(root, envelope => {
+    if (envelope.command.kind === "setTheme") {
+      const wanted = envelope.command.theme
+      envelope.handled = true
+      const id = lookKit.themes.find(theme => theme.id === wanted || theme.base === wanted)?.id ?? wanted
+      void services.look.document().then(doc => doc.set([{ path: "appearance.active", value: id }])).catch(error => reportUiError("appearance.theme", error))
+      envelope.detail = { theme: wanted }
+    }
+  })
   const showList = !phone || (editor ? !nodeDetail : !detail)
   const showWorkspace = !phone || (editor ? nodeDetail : detail)
   const phoneBack = phone ? PhoneBackTrap : undefined
@@ -310,21 +334,21 @@ export function SettingsWindow({ services, programs, request, section: initial }
     reportError: reportUiError,
   }), [linkedKernels, orderedLinkedKernels, selectedKernel, phone, services.accounts.registry])
   return (
-    <section className="room-shell settings-shell" data-settings-window data-owner-view-surface="settings" {...ownCachedMarks}>
+    <section ref={root} className="room-shell settings-shell" data-settings-window data-owner-view-surface="settings" {...ownCachedMarks}>
       <div ref={list} className="inner-panel room-panel" hidden={!showList}>
         <div className="inner-panel-head"><strong>Settings</strong></div>
         {phone && editor && !nodeDetail ? <>
           <span hidden data-phone-service-subtitle>Customize</span>
-          <button type="button" className="nav-row" ref={treeBack} data-phone-page-back data-action="appearance-back" onClick={exitCustomize}><Icon name="chevron" />Appearance</button>
+          <PhoneLocalButton data-phone-local="settings-appearance-back" className="nav-row" ref={treeBack} data-phone-page-back data-action="appearance-back" onClick={exitCustomize}><Icon name="chevron" />Appearance</PhoneLocalButton>
         </> : null}
         {editor ? <editor.CustomizeTree look={services.look} node={node} phone={phone} onNode={selectNode} onBack={exitCustomize} /> : <nav className="inner-panel-tabs" aria-label="Settings sections">
           {leadingUpdateSection ? (
             <div key={leadingUpdateSection.id} className="nav-row-action">
-              <button type="button" className={`nav-row nav-row-primary${effectiveSection === leadingUpdateSection.id ? " active" : ""}`} data-settings-section={leadingUpdateSection.id} aria-label={`${leadingUpdateSection.label}, ${selectedUpdateCount} ${selectedUpdateCount === 1 ? "update" : "updates"}`} aria-current={effectiveSection === leadingUpdateSection.id ? "true" : undefined} onClick={() => chooseSection(leadingUpdateSection.id)}>
+              <ActionControl action="settings.open"><button type="button" className={`nav-row nav-row-primary${effectiveSection === leadingUpdateSection.id ? " active" : ""}`} data-settings-section={leadingUpdateSection.id} aria-label={`${leadingUpdateSection.label}, ${selectedUpdateCount} ${selectedUpdateCount === 1 ? "update" : "updates"}`} aria-current={effectiveSection === leadingUpdateSection.id ? "true" : undefined} onClick={() => chooseSection(leadingUpdateSection.id)}>
                 <Icon name={leadingUpdateSection.icon} />
                 <span data-owner-view-row>{leadingUpdateSection.label}</span>
                 <TileBadge count={selectedUpdateCount} inline />
-              </button>
+              </button></ActionControl>
             </div>
           ) : null}
           {selectedKernel ? (
@@ -333,10 +357,10 @@ export function SettingsWindow({ services, programs, request, section: initial }
                 <div key={entry.id} className="nav-row-action">
                   {localWifi && entry.id === "wifi" ? <LocalWifiButton>
                     <Icon name={entry.icon} /><span data-owner-view-row>{entry.label}</span>
-                  </LocalWifiButton> : <button type="button" className={`nav-row nav-row-primary${(mode?.id ?? effectiveSection) === entry.id ? " active" : ""}`} data-settings-section={entry.id} data-device-settings-section={entry.id} data-phone-settings-section={entry.id} aria-current={(mode?.id ?? effectiveSection) === entry.id ? "true" : undefined} onClick={() => chooseSection(entry.id)}>
+                  </LocalWifiButton> : <ActionControl action="settings.open"><button type="button" className={`nav-row nav-row-primary${(mode?.id ?? effectiveSection) === entry.id ? " active" : ""}`} data-settings-section={entry.id} data-device-settings-section={entry.id} data-phone-settings-section={entry.id} aria-current={(mode?.id ?? effectiveSection) === entry.id ? "true" : undefined} onClick={() => chooseSection(entry.id)}>
                     <Icon name={entry.icon} />
                     <span data-owner-view-row>{entry.label}</span>
-                  </button>}
+                  </button></ActionControl>}
                 </div>
               ))}
               <hr className="settings-window-rule" />
@@ -347,7 +371,7 @@ export function SettingsWindow({ services, programs, request, section: initial }
             const active = activeExtensionSection ? activeExtensionSection.id === entry.id : (mode?.id ?? effectiveSection) === entry.id
             return (
               <div key={entry.id} className="nav-row-action">
-                <button type="button" className={`nav-row nav-row-primary${active ? " active" : ""}`} data-settings-section={entry.id} aria-current={active ? "true" : undefined} onClick={() => chooseSection(entry.id)}>{"Icon" in entry ? <entry.Icon className="icon" aria-hidden /> : <Icon name={entry.icon} />}<span data-owner-view-row>{entry.label}</span></button>
+                <ActionControl action="settings.open"><button type="button" className={`nav-row nav-row-primary${active ? " active" : ""}`} data-settings-section={entry.id} aria-current={active ? "true" : undefined} onClick={() => chooseSection(entry.id)}>{"Icon" in entry ? <entry.Icon className="icon" aria-hidden /> : <Icon name={entry.icon} />}<span data-owner-view-row>{entry.label}</span></button></ActionControl>
               </div>
             )
           })}
@@ -355,16 +379,16 @@ export function SettingsWindow({ services, programs, request, section: initial }
       </div>
       <div ref={workspace} className="room-workspace" hidden={!showWorkspace}>
         {phone && showWorkspace && (editor
-          ? <button type="button" className="nav-row" ref={back} data-phone-page-back data-action="customize-back" onClick={backToTree}><Icon name="chevron" />Customize</button>
+          ? <PhoneLocalButton data-phone-local="customize-back" type="button" className="nav-row" ref={back} data-phone-page-back data-action="customize-back" onClick={backToTree}><Icon name="chevron" />Customize</PhoneLocalButton>
           : <>
             {!mode && effectiveSection === "appearance" ? <span hidden data-phone-service-subtitle>Appearance</span> : null}
-            <button type="button" className="nav-row" ref={back} data-phone-page-back onClick={() => { entered.current = false; returned.current = "sections"; setDetail(false) }}><Icon name="chevron" />Settings</button>
+            <PhoneLocalButton data-phone-local="settings-back" type="button" className="nav-row" ref={back} data-phone-page-back onClick={() => { entered.current = false; returned.current = "sections"; setDetail(false) }}><Icon name="chevron" />Settings</PhoneLocalButton>
           </>)}
         {showWorkspace ? <section className="workspace-surface settings-view"><Suspense fallback={<div className="settings-window"><small className="nav-row-count">Loading…</small></div>}>{editor ? <editor.CustomizePage look={services.look} node={node} onNode={selectNode} Chooser={OptionChooser} phone={phone} PhoneBack={phoneBack} /> : activeExtensionSection ? activeExtensionSection.render(settingsSlotContext) : mode && phoneKernel ? <PhoneModePage key={mode.id} mode={mode} enabled={mode.enabled} navigator={programs.navigator} kernel={phoneKernel} /> : isDeviceSettingsSection(effectiveSection) && selectedKernel ? (deviceModule ? <deviceModule.DeviceSettingsPage section={effectiveSection} navigator={programs.navigator} host={deviceHost} renderWifi={services.renderWifi ?? (context => (
           <Suspense fallback={<div className="settings-window" data-wifi-settings role="status">Checking Wi-Fi…</div>}>
             <LazyWifiSettings key={context.kernelId} {...context} active={programs.current && (!phone || detail)} openVault={() => services.accounts.openVault(selectedKernel)} />
           </Suspense>
-        ))} /> : <div className="settings-window"><small className="nav-row-count">Loading…</small></div>) : <LazySettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} onOpenMachines={() => chooseSection("machines")} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} />}</Suspense></section> : null}
+        ))} /> : <div className="settings-window"><small className="nav-row-count">Loading…</small></div>) : <LazySettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} archived={archived} />}</Suspense></section> : null}
       </div>
     </section>
   )

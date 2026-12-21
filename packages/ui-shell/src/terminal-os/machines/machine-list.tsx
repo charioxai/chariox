@@ -3,6 +3,7 @@
 import { KernelStatusLine } from "../kernel-status.js"
 import { MachineRowMenu } from "./row-menu.js"
 import type { MachineRow } from "./machine-rows.js"
+import { ActionControl } from "../action-control.js"
 
 export const machineDetail = (row: MachineRow) =>
   row.node.children.length > 1 ? `Own · ${row.node.children.length} instances` : "Own"
@@ -22,7 +23,7 @@ export function RowMenu<Action extends string>({ label, actions, busy, onPick, l
 }) {
   if (!actions.length) return <span className="machines-menu-slot" aria-hidden="true"/>
   return <MachineRowMenu label={`Actions for ${label}`}>{close => actions.map(action =>
-    <button key={action} type="button" role="menuitem" className="agent-option-choice" data-machine-action={action}
-      disabled={busy} onClick={() => { close(); onPick(action) }}>{labels?.[action] ?? action[0]!.toUpperCase() + action.slice(1)}</button>
+    <ActionControl key={action} action="machine.action"><button key={action} type="button" role="menuitem" className="agent-option-choice" data-machine-action={action}
+      disabled={busy} onClick={() => { close(); onPick(action) }}>{labels?.[action] ?? action[0]!.toUpperCase() + action.slice(1)}</button></ActionControl>
   )}</MachineRowMenu>
 }

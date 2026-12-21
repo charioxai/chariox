@@ -42,6 +42,22 @@ test("dp-S3 a watch names the remembered revision, and the kernel's answer reach
   assert.deepEqual(shown, [[{ credentials: [] }, "r2"]])
 })
 
+test("a view that joins a watch the kernel already answered `unchanged` hears that answer at once, not nothing (review P1 @ 81b4d1f51a, be7aa4492a, 7dc9ef7590)", async () => {
+  const { link, emit } = fakeLink()
+  const feed = startKernelResourceFeed()
+  feed.attach(link)
+  feed.watch("room_apps", { session_id: "r1" }, { snapshot: () => {} }, "r1")
+  await settle()
+  emit({ event: "kernel_resource_changed", resource: "room_apps", params: { session_id: "r1" }, revision: "r1", body: { unchanged: {} } })
+  const confirmed: string[] = []
+  feed.watch("room_apps", { session_id: "r1" }, { snapshot: () => assert.fail("no snapshot to replay"), unchanged: revision => confirmed.push(revision) }, "r1")
+  assert.deepEqual(confirmed, ["r1"], "the joining view hears the kernel's answer inside its watch call")
+  const early: string[] = []
+  feed.watch("room_apps", { session_id: "r2" }, { snapshot: () => {} }, "r7")
+  feed.watch("room_apps", { session_id: "r2" }, { snapshot: () => {}, unchanged: revision => early.push(revision) }, "r7")
+  assert.deepEqual(early, [], "a remembered revision the kernel has not answered yet is no answer")
+})
+
 test("dp-S3 the watch set is sent again after the feed's subscription is renewed, with the newest revision", async () => {
   const { link, sent, emit, setStatus } = fakeLink()
   const feed = startKernelResourceFeed()

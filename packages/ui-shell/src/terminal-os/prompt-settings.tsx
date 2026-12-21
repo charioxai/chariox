@@ -5,6 +5,7 @@ import { KernelStatus } from "./kernel-status.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { accessModeLabel, accessModeOf, agentMoveChoices, backendExecutionModeLabel, cancelMoveChoice, formatBackendProviderLabel, formatServiceTierLabel, retryMoveChoice, executionRouteView, launchOf, type KernelId, type AgentUsageSnapshot, type AgentRef, type Navigator, type PromptAgentConfiguration } from "@chariox/terminal-domain"
 import { accessModeIcon, AgentChoices, applicablePromptFields, hasNamedProvider, substitutesApplicable, useAgentSettings } from "./agent-settings.js"
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { OptionChooser, PromptOptionsMenu, SubstitutesDialog } from "./lazy-surfaces.js"
 import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
@@ -66,7 +67,7 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
     resize.observe(row); resize.observe(content)
     return () => resize.disconnect()
   }, [settings.config, phone, readOnly])
-  const kernel = <button type="button" className="prompt-setting prompt-setting-kernel" data-prompt-config-field="kernel" data-tooltip={`Machine: ${kernelName}`} aria-label={routeView.label} aria-haspopup={assistantMode ? undefined : "menu"} aria-expanded={assistantMode ? undefined : kernelMenu !== null} disabled={readOnly || assistantMode} onClick={event => { if (assistantMode) return; settings.close(); setKernelMenu(kernelMenu ? null : event.currentTarget) }}><>{routeView.targetReachable !== null ? <KernelStatus connectivity={kernels.byId[executionRoute?.target_kernel_id ?? agent.kernelId]?.connectivity ?? null} /> : null}<span>{routeView.target}</span>{machineNote ? <><Icon name="history" /><span className="prompt-machine-note">{machineNote}</span></> : null}{routeView.via ? <><span className="prompt-route-via">via</span><KernelStatus connectivity={executionRoute?.via_kernel_id ? kernels.byId[executionRoute.via_kernel_id]?.connectivity ?? null : null} /><span>{routeView.via}</span></> : null}</></button>
+  const kernel = <ActionControl action="agent.setting"><button type="button" className="prompt-setting prompt-setting-kernel" data-prompt-config-field="kernel" data-tooltip={`Machine: ${kernelName}`} aria-label={routeView.label} aria-haspopup={assistantMode ? undefined : "menu"} aria-expanded={assistantMode ? undefined : kernelMenu !== null} disabled={readOnly || assistantMode} onClick={event => { if (assistantMode) return; settings.close(); setKernelMenu(kernelMenu ? null : event.currentTarget) }}><>{routeView.targetReachable !== null ? <KernelStatus connectivity={kernels.byId[executionRoute?.target_kernel_id ?? agent.kernelId]?.connectivity ?? null} /> : null}<span>{routeView.target}</span>{machineNote ? <><Icon name="history" /><span className="prompt-machine-note">{machineNote}</span></> : null}{routeView.via ? <><span className="prompt-route-via">via</span><KernelStatus connectivity={executionRoute?.via_kernel_id ? kernels.byId[executionRoute.via_kernel_id]?.connectivity ?? null : null} /><span>{routeView.via}</span></> : null}</></button></ActionControl>
   // The workspace, and in a git repository the worktree too; the kernel moves an agent only between its turns.
   const launch = launchOf(useStore(navigator.launch), agent.kernelId)
   const workspace = settings.config?.workspaceId ?? (workspaceLocation?.kind === "directory" ? workspaceLocation.label : null)
@@ -76,7 +77,7 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
   const branch = !repository ? null : workspaceLocation?.kind === "branch" ? workspaceLocation.label : current?.branch || current?.label || null
   const place = <>
     {workspace ? <PromptWorkspace navigator={navigator} agent={agent} workspace={workspace} disabled={working || !settings.config || readOnly} opened={() => { setKernelMenu(null); settings.close() }} /> : null}
-    {branch ? <button type="button" className="prompt-setting prompt-setting-worktree" data-prompt-config-field="worktree" data-tooltip={`Worktree: ${branch}`} aria-label={`Worktree: ${branch}`} aria-haspopup="menu" aria-expanded={settings.open?.field === "worktree"} disabled={working || readOnly || !settings.config?.worktree} onClick={event => { setKernelMenu(null); settings.toggle("worktree", event.currentTarget) }}><Icon name="branch" /><span>{branch}</span></button> : null}
+    {branch ? <ActionControl action="agent.setting"><button type="button" className="prompt-setting prompt-setting-worktree" data-prompt-config-field="worktree" data-tooltip={`Worktree: ${branch}`} aria-label={`Worktree: ${branch}`} aria-haspopup="menu" aria-expanded={settings.open?.field === "worktree"} disabled={working || readOnly || !settings.config?.worktree} onClick={event => { setKernelMenu(null); settings.toggle("worktree", event.currentTarget) }}><Icon name="branch" /><span>{branch}</span></button></ActionControl> : null}
   </>
 
   if (phone && !readOnly) {
@@ -137,9 +138,8 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
         const tipValue = modeLabel && text ? `${text} (${modeLabel})` : (text ?? "Loading…")
         const effortTier = field === "effort" && config.serviceTier && config.serviceTier !== "standard" ? formatServiceTierLabel([], config.serviceTier) : null
         return (
-          <button
+          <ActionControl key={field} action="agent.setting"><button
             type="button"
-            key={field}
             className={`prompt-setting prompt-setting-${field}`}
             data-prompt-config-field={field}
             aria-label={`${tipName}: ${tipValue}`}
@@ -162,7 +162,7 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
                 {modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
               </>
             )}
-          </button>
+          </button></ActionControl>
         )
       }) : null}
       {canConfigureSubstitutes && substitutesApplicable(settings.config!, settings.launch) ? <button type="button" className="prompt-setting prompt-setting-substitutes" data-action="open-substitutes" aria-haspopup="dialog" aria-expanded={substitutesOpen} data-tooltip="Fallback substitutes" onClick={() => { setKernelMenu(null); settings.close(); setSubstitutesOpen(true) }}><Icon name="return" /><span>{settings.config!.substitutes?.length ? `Substitutes (${settings.config!.substitutes.length})` : "Substitutes"}</span></button> : null}

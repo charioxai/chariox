@@ -923,4 +923,5 @@ pub use workspace::*;
 /// - o#2599 (row 1437): separate ringer volume control (`SoundTarget::Ringer` and optional `SoundState.ringer: RingerState`).
 /// - o#2611 (row 1446): Location status, machine and shared agent switches, current fix and run log.
 /// - o#2908 (row 1247): `ListInboxCards` -> `InboxCards`, the Inbox as the Notification Center lists it.
+/// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1051;

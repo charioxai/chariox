@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Voice is a single Settings section holding both Dictation and Speech output.
 // Its controls reuse the window's existing ChoiceRow and the Work editor's key field.
-import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from "react"
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type RefObject } from "react"
 import {
   type ClientStorage,
   type DictationProvider,
@@ -22,9 +22,11 @@ import {
   type VoiceStatus,
 } from "@chariox/terminal-domain/voice"
 
+import { ActionControl } from "./action-control.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { ChoiceRow } from "./choice-row.js"
 import { Icon } from "./icon.js"
+import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "./ui-actions/settings-commands.js"
 import { reportUiError } from "./ui-error.js"
 import { useSpeechStatus } from "./data/use-speech-status.js"
 import { useKernelVaultUnlock } from "./use-kernel-vault-unlock.js"
@@ -121,6 +123,7 @@ export function DictationSettings({ dictation, voice, voiceNavigator, storage, p
   readonly kernels: readonly OutlineKernel[]
   readonly focus: boolean
 }) {
+  const root = useRef<HTMLDivElement>(null)
   const [bargeIn, setBargeIn] = useState<VoiceBargeInChoice>(() => (storage && principal && storage.read(voiceBargeInKey(principal)) === "disabled") ? "disabled" : "enabled")
   useEffect(() => {
     if (!storage || !principal) return
@@ -129,10 +132,10 @@ export function DictationSettings({ dictation, voice, voiceNavigator, storage, p
   // The machine is the one the top bar picked: no picker here.
   const selected = useSelectedMachine().kernel
   const kernel = selected ? kernels.find(entry => entry.id === selected.id) : undefined
-  return <div className="settings-window" data-dictation-settings>
+  return <div ref={root} className="settings-window" data-dictation-settings>
     <h3 className="settings-window-section">Voice</h3>
     {kernel ? <>
-      <KernelSettings key={`dictation:${kernel.id}`} dictation={dictation} vaults={vaults} kernel={kernel} focus={focus} />
+      <KernelSettings key={`dictation:${kernel.id}`} root={root} dictation={dictation} vaults={vaults} kernel={kernel} focus={focus} />
       {voice ? <KernelVoiceSettings key={`voice:${kernel.id}`} voice={voice} vaults={vaults} kernel={kernel} /> : null}
       {voiceNavigator ? <Suspense fallback={null}><VoiceCallsSettings key={kernel.id} voiceNavigator={voiceNavigator} kernel={kernel} /></Suspense> : null}
     </> : null}
@@ -159,7 +162,7 @@ export function DictationSettings({ dictation, voice, voiceNavigator, storage, p
 
 export { DictationSettings as VoiceSettings }
 
-function KernelSettings({ dictation, vaults, kernel, focus }: { readonly dictation: KernelDictation; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel; readonly focus: boolean }) {
+function KernelSettings({ root, dictation, vaults, kernel, focus }: { readonly root: RefObject<HTMLDivElement | null>; readonly dictation: KernelDictation; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel; readonly focus: boolean }) {
   const kernelId = kernel.id
   const { status, unreadable, setStatus, pause, refresh } = useSpeechStatus(dictation, kernelId, "dictation.status")
   const [predictedService, setPredictedService] = useState<{ readonly configured: boolean; readonly service: DictationProvider | null } | null>(null)
@@ -222,6 +225,20 @@ function KernelSettings({ dictation, vaults, kernel, focus }: { readonly dictati
     catch (error) { reportUiError("dictation.setup", error); notifyFailure?.(formatRollbackReason(failureMessage, error, { machineName: kernel.name })) }
     finally { if (alive.current) { setBusy(false); refresh() } }
   }
+  useEffect(() => {
+    const host = root.current
+    if (!host) return
+    const listener = (event: Event) => {
+      const envelope = (event as CustomEvent<SettingsCommandEnvelope>).detail
+      if (envelope.command.kind !== "dictation" || envelope.command.kernelId !== kernelId) return
+      envelope.handled = true
+      const cmd = envelope.command
+      envelope.pending = perform(() => cmd.action === "download_model" ? dictation.downloadModel(kernelId) : dictation.setService(kernelId, cmd.service ?? null), "Couldn’t update dictation settings")
+      envelope.detail = { kernel: kernelId, ...(cmd.action === "set_service" ? { service: cmd.service ?? "none" } : { downloading: true }) }
+    }
+    host.addEventListener(SETTINGS_COMMAND_EVENT, listener)
+    return () => host.removeEventListener(SETTINGS_COMMAND_EVENT, listener)
+  })
   const save = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const field = event.currentTarget.elements.namedItem("apiKey") as HTMLInputElement
@@ -252,7 +269,7 @@ function KernelSettings({ dictation, vaults, kernel, focus }: { readonly dictati
     if (next.length > 0) void chooseLanguages.run({ languages: next, autoDetect: false })
   }
   return <>
-    <ChoiceRow label="Dictation" value={service ?? ""} buttonRef={select} disabled={!status || busy} options={[
+    <ChoiceRow action="dictation.configure" label="Dictation" value={service ?? ""} buttonRef={select} disabled={!status || busy} options={[
       { value: "", label: status ? "Not set up" : "Checking dictation…" }, { value: "local", label: "On this machine" }, { value: "openai", label: "OpenAI" }, { value: "elevenlabs", label: "ElevenLabs" },
     ]} change={value => { void chooseService.run(value ? value as DictationProvider : null) }} />
     {activeStatus?.configured ? <ChoiceRow label="Dictation languages" value={languageValue} note={!activeStatus.languagesChosen && !activeStatus.autoDetect ? "device default" : undefined} disabled={!status || busy} options={languageOptions} change={selectLanguages} /> : null}
@@ -260,14 +277,14 @@ function KernelSettings({ dictation, vaults, kernel, focus }: { readonly dictati
     {activeStatus?.configured && activeStatus.service === "local" ? <>
       {activeStatus.model.state === "ready" ? <div className="status-row" role="status"><Icon name="mic" /><span>Speech model downloaded ({formatSize(activeStatus.modelSizeBytes)})</span></div>
         : activeStatus.model.state === "downloading" ? <div className="status-row" role="status"><Icon name="mic" /><span>Downloading ({formatSize(activeStatus.modelSizeBytes)}) — {Math.min(100, Math.floor(activeStatus.model.receivedBytes * 100 / Math.max(1, activeStatus.model.totalBytes)))}%</span></div>
-          : <button type="button" className="nav-row nav-row-primary" data-action="download-dictation-model" disabled={busy} onClick={() => { void perform(() => dictation.downloadModel(kernelId), "Couldn’t download speech model") }}><Icon name="mic" /><span>Download ({formatSize(activeStatus.modelSizeBytes)})</span></button>}
+          : <ActionControl action="dictation.configure"><button type="button" className="nav-row nav-row-primary" data-action="download-dictation-model" disabled={busy} onClick={() => { void perform(() => dictation.downloadModel(kernelId), "Couldn’t download speech model") }}><Icon name="mic" /><span>Download ({formatSize(activeStatus.modelSizeBytes)})</span></button></ActionControl>}
     </> : null}
-    {activeStatus?.configured && activeStatus.service !== "local" && !predictedService ? activeStatus.keyState === "locked" ? <button type="button" className="inner-list-row nav-row nav-row-primary" data-action="unlock-vault" onClick={askUnlock}><Icon name="vault" /><span>Vault locked</span></button>
-      : activeStatus.keyState === "saved" && !replace ? <button type="button" className="inner-list-row nav-row nav-row-primary" data-action="replace-dictation-key" onClick={() => setReplace(true)}>
+    {activeStatus?.configured && activeStatus.service !== "local" && !predictedService ? activeStatus.keyState === "locked" ? <ActionControl action="dictation.configure"><button type="button" className="inner-list-row nav-row nav-row-primary" data-action="unlock-vault" onClick={askUnlock}><Icon name="vault" /><span>Vault locked</span></button></ActionControl>
+      : activeStatus.keyState === "saved" && !replace ? <ActionControl action="dictation.configure"><button type="button" className="inner-list-row nav-row nav-row-primary" data-action="replace-dictation-key" onClick={() => setReplace(true)}>
         <Icon name="vault" /><span>API key · Key in Vault</span><small>Replace</small>
-      </button> : <form key={`${activeStatus.service}:${activeStatus.vaultKey}`} onSubmit={save}>
+      </button></ActionControl> : <form key={`${activeStatus.service}:${activeStatus.vaultKey}`} onSubmit={save}>
         <label className="work-editor-field"><span>API key</span><input name="apiKey" type="password" autoComplete="off" spellCheck={false} disabled={busy} data-dictation-key /></label>
-        <div className="dialog-actions"><button type="submit" className="button-inverted" disabled={busy}>Save to Vault</button></div>
+        <div className="dialog-actions"><ActionControl action="dictation.configure"><button type="submit" className="button-inverted" disabled={busy}>Save to Vault</button></ActionControl></div>
       </form> : null}
     {unlockPopup}
   </>

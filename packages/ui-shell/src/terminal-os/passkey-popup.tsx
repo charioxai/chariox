@@ -18,9 +18,13 @@ import { appInstallSummary } from "@chariox/terminal-domain/passkeys/app-install
 import { appInstallVoiceAccess, appInstallVoiceCapabilities, bindInstalledAppVoiceProvider, filterVoiceProvidersForApp, queryKernelVoiceProviders, type VoiceCapabilityProvider } from "@chariox/terminal-domain/passkeys/app-install-voice"
 import { useOptionalResource } from "./data/use-resource.js"
 import { resolveAccessCardCopy, splitAccessRequester } from "./access-card-copy.js"
+import { interactionCardStyles } from "./interaction-card-styles.js"
 import { Overlay } from "./overlay.js"
+import { installInteractionCardStyles } from "./shell-sheets.js"
 import { usePasskeyHub } from "./passkey-context.js"
 import { useStore } from "./use-store.js"
+
+installInteractionCardStyles(interactionCardStyles)
 
 const noInstallFailures = createStore<readonly never[]>([])
 

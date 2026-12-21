@@ -8,7 +8,7 @@ import { carryTransition, returnCarriedAgent, type CarryAction, type CarryRect, 
 
 export interface CarriedAgent extends CarryState { readonly session: RoomSession; readonly interactionBrowser?: InteractionBrowser }
 type Change = (update: (state: ShellState) => ShellState) => void
-interface CarryControls {
+export interface CarryControls {
   readonly carried: CarriedAgent | null
   readonly navigator: Navigator
 
@@ -26,7 +26,7 @@ interface CarryControls {
 const CarryContext = createContext<CarryControls | null>(null)
 export const useCarryAgent = () => useContext(CarryContext)
 
-export function CarryProvider({ state, change, navigator, children }: { readonly state: ShellState | null; readonly change: Change | undefined; readonly navigator: Navigator; readonly children: ReactNode }) {
+export function CarryProvider({ state, change, navigator, controlsRef, children }: { readonly state: ShellState | null; readonly change: Change | undefined; readonly navigator: Navigator; readonly controlsRef?: { current: CarryControls | null }; readonly children: ReactNode }) {
   const [carried, setCarried] = useState<CarryState | null>(null)
   const session = useRef<RoomSession | null>(null)
   const interactionBrowser = useRef<InteractionBrowser | undefined>(undefined)
@@ -92,5 +92,6 @@ export function CarryProvider({ state, change, navigator, children }: { readonly
     },
     forget: () => { dispatch({ type: "forget" }); session.current = null },
   }), [carried, navigator])
+  if (controlsRef) controlsRef.current = controls
   return <CarryContext.Provider value={controls}>{children}</CarryContext.Provider>
 }

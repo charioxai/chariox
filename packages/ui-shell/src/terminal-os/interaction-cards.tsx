@@ -11,9 +11,14 @@ import { reportUiError } from "./ui-error.js"
 import { copyWording, customReplyProblem, isBlockedWorkDecision, isStoppedWork, sudoCardContent, vaultUnlockDurationKey, type RoomInteraction, type RoomInteractionChoice, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
 import { resolveAccessCardCopy, splitAccessRequester } from "./access-card-copy.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
+import { ActionControl } from "./action-control.js"
+import { interactionCardStyles } from "./interaction-card-styles.js"
 import type { InteractionActions } from "./interaction-stripes.js"
 import { cancelPhoneField } from "./phone-sheet.js"
 import { Overlay } from "./overlay.js"
+import { installInteractionCardStyles } from "./shell-sheets.js"
+
+installInteractionCardStyles(interactionCardStyles)
 import type { InteractionBrowser } from "./interaction-browser-region.js"
 import { VaultUnlockForm } from "./vault-unlock-form.js"
 import { PaymentDetail } from "./payment-approval-card.js"
@@ -85,7 +90,7 @@ export function ChooseFilesButton({ disabled, compact = true, onChosen }: { read
   const input = useRef<HTMLInputElement>(null)
   return (
     <>
-      <button type="button" className={compact ? "work-icon-action work-choice primary" : "button-inverted"} data-action="choose-files" disabled={disabled} onClick={() => input.current?.click()}>Choose files</button>
+      <ActionControl action="interaction.answer"><button type="button" className={compact ? "work-icon-action work-choice primary" : "button-inverted"} data-action="choose-files" disabled={disabled} onClick={() => input.current?.click()}>Choose files</button></ActionControl>
       <input ref={input} type="file" multiple hidden data-choose-files-input aria-label="Choose files" onChange={event => { const files = Array.from(event.target.files ?? []); event.target.value = ""; onChosen(files) }} />
     </>
   )
@@ -100,7 +105,7 @@ export function InlineReply({ custom, primary, disabled, className = "work-inlin
   return (
     <form className={className} data-inline-reply onSubmit={event => { event.preventDefault(); send() }}>
       <input type="text" autoComplete="off" value={reply} aria-label={custom.label || "Your answer"} title={custom.description} placeholder={custom.placeholder || custom.label || undefined} disabled={disabled} onInput={event => setReply(event.currentTarget.value)} />
-      <button type="submit" className={`work-icon-action work-choice${primary ? " primary" : ""}`} data-action="reply-interaction-inline" disabled={disabled || tooShort}>Send</button>
+      <ActionControl action="interaction.answer"><button type="submit" className={`work-icon-action work-choice${primary ? " primary" : ""}`} data-action="reply-interaction-inline" disabled={disabled || tooShort}>Send</button></ActionControl>
     </form>
   )
 }
@@ -215,20 +220,20 @@ export function InteractionCards({ roomId, interactions: allInteractions, action
         return (
           <article key={interaction.id} className="agent-work-item" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending === interaction.id}>
             <span className="work-kind">{kind}</span>
-            <button type="button" className="work-copy" data-action="read-interaction" title={shortenedMessage ? interaction.message : undefined} data-tooltip={!shortenedMessage ? (words ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`) : undefined} data-tooltip-overflow={!shortenedMessage ? "span" : undefined} aria-label={`${words ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`}. Read it`} onClick={() => read(interaction)}>
+            <ActionControl action="interaction.answer"><button type="button" className="work-copy" data-action="read-interaction" title={shortenedMessage ? interaction.message : undefined} data-tooltip={!shortenedMessage ? (words ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`) : undefined} data-tooltip-overflow={!shortenedMessage ? "span" : undefined} aria-label={`${words ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`}. Read it`} onClick={() => read(interaction)}>
               <span role={failed ? "alert" : undefined}>{failed ?? words ?? <>{who(interaction)}{interaction.title} <code className="inline">{requestedCommand(interaction.message)}</code></>}</span>
-            </button>
+            </button></ActionControl>
             {inlineConfirm ? <AppConfirmationPreviewRows preview={confirming!.preview!} /> : null}
             <span className="work-actions">
               {time ? <time className="work-countdown" title={`Asked ${new Date(interaction.requestedAtMs).toLocaleString()}`}>{time}</time> : null}
-              {interaction.kind === "choice" && !unlock && tabId && actions.showPage ? <button type="button" className="work-icon-action work-choice" data-action="show-page" disabled={!!interaction.browserRoom && (actions.browser?.room?.roomId!==interaction.browserRoom.session_id || !actions.browser?.host.openRoom)} onClick={() => actions.showPage!(tabId, interaction.browserRegion?.tab_id === tabId ? { interactionId: interaction.id, generation: interaction.browserRegion.generation } : undefined)}>Show page</button> : null}
+              {interaction.kind === "choice" && !unlock && tabId && actions.showPage ? <ActionControl action="browser.tab_show"><button type="button" className="work-icon-action work-choice" data-action="show-page" disabled={!!interaction.browserRoom && (actions.browser?.room?.roomId!==interaction.browserRoom.session_id || !actions.browser?.host.openRoom)} onClick={() => actions.showPage!(tabId, interaction.browserRegion?.tab_id === tabId ? { interactionId: interaction.id, generation: interaction.browserRegion.generation } : undefined)}>Show page</button></ActionControl> : null}
               {interaction.filePick && actions.grantFiles ? <ChooseFilesButton disabled={pending === interaction.id} onChosen={files => { void chooseFiles(interaction, files) }} /> : null}
-              {confirming && !inlineConfirm ? <button type="button" className="work-icon-action work-choice" data-action="review-interaction" onClick={() => read(interaction)}>Review</button> : null}
+              {confirming && !inlineConfirm ? <ActionControl action="interaction.answer"><button type="button" className="work-icon-action work-choice" data-action="review-interaction" onClick={() => read(interaction)}>Review</button></ActionControl> : null}
               {visibleChoices.map(choice => (
-                <button key={choice.id} type="button" className={`work-icon-action work-choice${choice.style === "danger" ? " work-delete danger" : choice.id === leading ? " primary" : ""}`} data-choice-id={choice.id} title={choice.description && choice.description !== choice.label ? choice.description : undefined} aria-description={choice.description} disabled={pending === interaction.id} onClick={() => { void send(interaction, choice) }}>{choice.label}</button>
+                <ActionControl key={choice.id} action="interaction.answer"><button type="button" className={`work-icon-action work-choice${choice.style === "danger" ? " work-delete danger" : choice.id === leading ? " primary" : ""}`} data-choice-id={choice.id} title={choice.description && choice.description !== choice.label ? choice.description : undefined} aria-description={choice.description} disabled={pending === interaction.id} onClick={() => { void send(interaction, choice) }}>{choice.label}</button></ActionControl>
               ))}
-              {!unlock && !confirming && visibleChoices.length === 0 ? <button key="cancel" type="button" className="work-icon-action work-choice" data-choice-id="cancel" disabled={pending === interaction.id} onClick={() => { void send(interaction, { id: "cancel" }) }}>{runtimeCardCopy.Question.dismiss_label}</button> : null}
-              {interaction.customChoice && (unlock || interaction.customChoice.secret) ? <button type="button" className={`work-icon-action work-choice${!unlock && leading === undefined ? " primary" : ""}`} data-action="reply-interaction" title={interaction.customChoice.description && interaction.customChoice.description !== (unlock ? "Unlock" : interaction.customChoice.label) ? interaction.customChoice.description : undefined} aria-description={interaction.customChoice.description} disabled={pending === interaction.id} onClick={() => read(interaction)}>{unlock ? "Unlock" : interaction.customChoice.label}</button> : null}
+              {!unlock && !confirming && visibleChoices.length === 0 ? <ActionControl key="cancel" action="interaction.answer"><button type="button" className="work-icon-action work-choice" data-choice-id="cancel" disabled={pending === interaction.id} onClick={() => { void send(interaction, { id: "cancel" }) }}>{runtimeCardCopy.Question.dismiss_label}</button></ActionControl> : null}
+              {interaction.customChoice && (unlock || interaction.customChoice.secret) ? <ActionControl action="interaction.answer"><button type="button" className={`work-icon-action work-choice${!unlock && leading === undefined ? " primary" : ""}`} data-action="reply-interaction" title={interaction.customChoice.description && interaction.customChoice.description !== (unlock ? "Unlock" : interaction.customChoice.label) ? interaction.customChoice.description : undefined} aria-description={interaction.customChoice.description} disabled={pending === interaction.id} onClick={() => read(interaction)}>{unlock ? "Unlock" : interaction.customChoice.label}</button></ActionControl> : null}
               {interaction.customChoice && !unlock && !interaction.customChoice.secret ? <InlineReply key={interaction.id} custom={interaction.customChoice} primary={leading === undefined} disabled={pending === interaction.id} onSend={reply => { void send(interaction, { id: interaction.customChoice!.id }, reply) }} /> : null}
               {menu?.(interaction)}
             </span>
@@ -288,7 +293,7 @@ function InteractionDetail({ browser, interaction, asker, askedByName = null, ro
             const choice = interaction.choices.find(item => item.unlock && vaultUnlockDurationKey(item.unlock) === vaultUnlockDurationKey(duration))
             if (choice) onChoose(choice, passphrase)
           }}>
-            {interaction.choices.filter(choice => choice.unlock === null).map(choice => <button key={choice.id} type="button" className={!noDanger && choice.style === "danger" ? "button-danger" : "button-secondary"} data-choice-id={choice.id} disabled={pending} onClick={() => onChoose(choice)}>{choice.label}</button>)}
+            {interaction.choices.filter(choice => choice.unlock === null).map(choice => <ActionControl key={choice.id} action="interaction.answer"><button type="button" className={!noDanger && choice.style === "danger" ? "button-danger" : "button-secondary"} data-choice-id={choice.id} disabled={pending} onClick={() => onChoose(choice)}>{choice.label}</button></ActionControl>)}
           </VaultUnlockForm> : null}
           {custom ? (
             <label className="work-editor-field">{custom.secret ? <span>{custom.label}</span> : null}
@@ -304,9 +309,9 @@ function InteractionDetail({ browser, interaction, asker, askedByName = null, ro
           {!unlock && problem ? <p role="alert">{problem}</p> : null}
           {!unlock ? <div className="dialog-actions">
             {interaction.filePick && onFiles ? <ChooseFilesButton disabled={pending} compact={false} onChosen={onFiles} /> : null}
-            {interaction.choices.filter(choice => !(choice.id === "choose_files" && interaction.filePick && onFiles)).map(choice => <button key={choice.id} type="button" data-choice-id={choice.id} disabled={pending || (interaction.appConfirmation !== undefined && !isAppConfirmationCancelChoice(choice) && !(interaction.appConfirmation.preview || (interaction.browserRegion && browser)))} className={!noDanger && choice.style === "danger" ? "button-danger" : choice.style === "primary" ? "button-inverted" : "button-secondary"} onClick={() => onChoose(choice)}>{choice.label}</button>)}
-            {!interaction.appConfirmation && interaction.choices.filter(choice => !(choice.id === "choose_files" && interaction.filePick && onFiles)).length === 0 ? <button type="button" data-choice-id="cancel" disabled={pending} className="button-secondary" onClick={() => onChoose({ id: "cancel" })}>{runtimeCardCopy.Question.dismiss_label}</button> : null}
-            {custom ? <button type="button" className="button-inverted" disabled={pending || tooShort} onClick={() => onChoose({ id: custom.id }, reply)}>{custom.label || "Send"}</button> : null}
+            {interaction.choices.filter(choice => !(choice.id === "choose_files" && interaction.filePick && onFiles)).map(choice => <ActionControl key={choice.id} action="interaction.answer"><button key={choice.id} type="button" data-choice-id={choice.id} disabled={pending || (interaction.appConfirmation !== undefined && !isAppConfirmationCancelChoice(choice) && !(interaction.appConfirmation.preview || (interaction.browserRegion && browser)))} className={!noDanger && choice.style === "danger" ? "button-danger" : choice.style === "primary" ? "button-inverted" : "button-secondary"} onClick={() => onChoose(choice)}>{choice.label}</button></ActionControl>)}
+            {!interaction.appConfirmation && interaction.choices.filter(choice => !(choice.id === "choose_files" && interaction.filePick && onFiles)).length === 0 ? <ActionControl action="interaction.answer"><button type="button" data-choice-id="cancel" disabled={pending} className="button-secondary" onClick={() => onChoose({ id: "cancel" })}>{runtimeCardCopy.Question.dismiss_label}</button></ActionControl> : null}
+            {custom ? <ActionControl action="interaction.answer"><button type="button" className="button-inverted" disabled={pending || tooShort} onClick={() => onChoose({ id: custom.id }, reply)}>{custom.label || "Send"}</button></ActionControl> : null}
           </div> : null}
         </div>
       </div>

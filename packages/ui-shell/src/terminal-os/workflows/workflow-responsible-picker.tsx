@@ -4,6 +4,7 @@ import { PhoneSheet } from "../phone-sheet.js"
 import { Fragment, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { noResponsiblePaging, olderRoomsStep, responsibleChoices, roomAge, roomKey, sameResponsible, type KernelId, type Navigator, type ResponsiblePaging, type ResponsibleTarget } from "@chariox/terminal-domain"
+import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { useStore } from "../use-store.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
@@ -31,20 +32,20 @@ export function WorkflowResponsiblePicker({ anchor, navigator, home, current, pi
         // Enter takes the first agent the search leaves; with nothing typed it takes the person.
         if (event.key === "Enter") { event.preventDefault(); (panel.current?.querySelector<HTMLElement>(search.trim() ? "[data-responsible-agent]" : "[data-responsible-person]"))?.click() }
       }} />
-    {choices.you ? <button type="button" role="menuitemradio" aria-checked={current.kind === "person"} className={`nav-row nav-row-primary${current.kind === "person" ? " active" : ""}`} data-responsible-person onClick={() => choose({ target: { kind: "person" }, name: "You" })}><span>You</span></button> : null}
+    {choices.you ? <ActionControl action="workflow.responsible"><button type="button" role="menuitemradio" aria-checked={current.kind === "person"} className={`nav-row nav-row-primary${current.kind === "person" ? " active" : ""}`} data-responsible-person onClick={() => choose({ target: { kind: "person" }, name: "You" })}><span>You</span></button></ActionControl> : null}
     {choices.machines.map(machine => <div key={machine.kernelId} className="responsible-machine-group">
       <div className="responsible-machine">{machine.name}{machine.thisMachine ? <small>this machine</small> : null}</div>
       {machine.projects.map(project => <div key={project.key}>
         <div className="responsible-project">{project.name}</div>
         {project.rooms.map(room => <Fragment key={room.id}>
-          <button type="button" role="menuitem" className="nav-row nav-row-compact responsible-room" aria-expanded={room.open} data-responsible-room={room.id} onClick={() => flip(roomKey(machine.kernelId, room.id))}><Icon name="chevron" className={room.open ? "expanded" : ""} /><span data-tooltip={room.title} data-tooltip-overflow>{room.title}</span><small>{roomAge(room.lastActiveMs, now)}</small></button>
+          <ActionControl action="workflow.responsible"><button type="button" role="menuitem" className="nav-row nav-row-compact responsible-room" aria-expanded={room.open} data-responsible-room={room.id} onClick={() => flip(roomKey(machine.kernelId, room.id))}><Icon name="chevron" className={room.open ? "expanded" : ""} /><span data-tooltip={room.title} data-tooltip-overflow>{room.title}</span><small>{roomAge(room.lastActiveMs, now)}</small></button></ActionControl>
           {room.open ? room.agents.map(agent => {
             const target: ResponsibleTarget = { kind: "agent", kernel_id: machine.kernelId, room_id: room.id, agent_id: agent.id }
             const chosen = sameResponsible(target, current)
-            return <button key={agent.id} type="button" role="menuitemradio" aria-checked={chosen} className={`nav-row nav-row-compact responsible-agent${chosen ? " active" : ""}`} data-responsible-agent={agent.id} onClick={() => choose({ target, name: agent.name })}><span data-tooltip={agent.name} data-tooltip-overflow>{agent.name}</span></button>
+            return <ActionControl key={agent.id} action="workflow.responsible"><button type="button" role="menuitemradio" aria-checked={chosen} className={`nav-row nav-row-compact responsible-agent${chosen ? " active" : ""}`} data-responsible-agent={agent.id} onClick={() => choose({ target, name: agent.name })}><span data-tooltip={agent.name} data-tooltip-overflow>{agent.name}</span></button></ActionControl>
           }) : null}
         </Fragment>)}
-        {project.older > 0 ? <button type="button" role="menuitem" className="nav-row nav-row-compact responsible-more" data-responsible-older={project.key} onClick={() => showOlder(project.key)}><span>Show older</span><small>{project.older}</small></button> : null}
+        {project.older > 0 ? <ActionControl action="workflow.responsible"><button type="button" role="menuitem" className="nav-row nav-row-compact responsible-more" data-responsible-older={project.key} onClick={() => showOlder(project.key)}><span>Show older</span><small>{project.older}</small></button></ActionControl> : null}
       </div>)}
     </div>)}
   </div>, anchor.closest(".shell") ?? anchor.ownerDocument.body)

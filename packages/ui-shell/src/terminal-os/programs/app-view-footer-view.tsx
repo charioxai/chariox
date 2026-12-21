@@ -4,6 +4,7 @@
 // alongside the Chariox-owned Agent Pane toggle, strictly outside the opaque srcdoc iframe.
 import { useRef, useState } from "react"
 import { DictationMenu } from "../dictation-menu.js"
+import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import type { AppAgentPaneState } from "./app-view-agent-pane.js"
 import { isAgentPaneVisible } from "./app-view-agent-pane.js"
@@ -54,8 +55,7 @@ export function AppViewFooter({
           }
           if (item.kind === "toggle") {
             return (
-              <button
-                key={key}
+              <ActionControl key={key} action="room.app_open"><button
                 type="button"
                 className={`app-view-footer-btn${item.pressed ? " pressed" : ""}`}
                 data-footer-action={item.id}
@@ -65,12 +65,11 @@ export function AppViewFooter({
               >
                 {item.icon ? <Icon name={item.icon} /> : null}
                 <span>{item.label}</span>
-              </button>
+              </button></ActionControl>
             )
           }
           return (
-            <button
-              key={key}
+            <ActionControl key={key} action="room.app_open"><button
               type="button"
               className={`app-view-footer-btn variant-${item.variant ?? "default"}`}
               data-footer-action={item.id}
@@ -79,7 +78,7 @@ export function AppViewFooter({
             >
               {item.icon ? <Icon name={item.icon} /> : null}
               <span>{item.label}</span>
-            </button>
+            </button></ActionControl>
           )
         })}
       </div>
@@ -117,7 +116,7 @@ export function AppViewFooter({
             <span>Dev</span>
           </button>
         ) : null}
-        <button
+        <ActionControl action="panel.open"><button
           type="button"
           className={`app-view-footer-btn app-view-agent-toggle${paneVisible ? " pressed" : ""}`}
           data-action="toggle-app-agent-pane"
@@ -127,7 +126,7 @@ export function AppViewFooter({
         >
           <Icon name="agent" />
           <span>Agent</span>
-        </button>
+        </button></ActionControl>
       </div>
     </footer>
   )

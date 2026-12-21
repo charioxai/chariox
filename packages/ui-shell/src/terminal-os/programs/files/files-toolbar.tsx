@@ -3,6 +3,7 @@
 import type { ReactNode } from "react"
 import type { FolderSync } from "@chariox/terminal-domain"
 
+import { ActionControl } from "../../action-control.js"
 import { Icon } from "../../icon.js"
 
 import type { FilesView, FinderMode } from "./files-state.js"
@@ -10,7 +11,7 @@ import { syncPillLabel, syncToneClass } from "./files-sync.js"
 
 function Switch<T extends string>({ label, value, options, choose, attribute }: { readonly label: string; readonly value: T; readonly options: readonly { readonly id: T; readonly label: string }[]; readonly choose: (id: T) => void; readonly attribute: string }) {
   return <div className="files-switch" role="tablist" aria-label={label}>
-    {options.map(option => <button key={option.id} type="button" role="tab" className={`window-tab${value === option.id ? " active" : ""}`} aria-selected={value === option.id} {...{ [attribute]: option.id }} onClick={() => choose(option.id)}>{option.label}</button>)}
+    {options.map(option => <ActionControl key={option.id} action="files.view"><button type="button" role="tab" className={`window-tab${value === option.id ? " active" : ""}`} aria-selected={value === option.id} {...{ [attribute]: option.id }} onClick={() => choose(option.id)}>{option.label}</button></ActionControl>)}
   </div>
 }
 
@@ -39,6 +40,7 @@ export interface ToolbarProps {
   readonly syncOpen?: boolean
   readonly toggleSync?: (button: HTMLElement) => void
   readonly pasteRef: (button: HTMLButtonElement | null) => void
+  readonly transfersRef?: (button: HTMLButtonElement | null) => void
 }
 
 export function FilesToolbar(props: ToolbarProps) {
@@ -46,20 +48,20 @@ export function FilesToolbar(props: ToolbarProps) {
     {props.phoneMenu ?? props.picker}
     {!props.phoneMenu && <FilesLayouts {...props} />}
     <span className="files-toolbar-spacer" />
-    <button type="button" className="button-secondary files-toolbar-action" data-files-copy disabled={!props.canCopy} onClick={props.copy} aria-label="Copy" data-tooltip="Copy"><Icon name="copy" />{props.phoneMenu && <small>Copy</small>}</button>
-    <button type="button" className="button-secondary files-toolbar-action" data-files-cut disabled={!props.canCopy} onClick={props.cut} aria-label="Cut" data-tooltip="Cut"><Icon name="cut" />{props.phoneMenu && <small>Cut</small>}</button>
-    <button type="button" ref={props.pasteRef} className="button-secondary files-toolbar-action" data-files-paste disabled={!props.canPaste} onClick={props.paste} aria-label="Paste" data-tooltip="Paste"><Icon name="paste" />{props.phoneMenu && <small>Paste</small>}</button>
-    <button type="button" className="button-secondary files-toolbar-action" data-files-download disabled={!props.canDownload} onClick={props.download} aria-label="Download" data-tooltip="Download"><Icon name="download" />{props.phoneMenu && <small>Download</small>}</button>
-    <button type="button" className="button-secondary files-toolbar-action" data-files-upload onClick={props.upload} aria-label="Upload" data-tooltip="Upload"><Icon name="upload" />{props.phoneMenu && <small>Upload</small>}</button>
+    <ActionControl action="files.entry"><button type="button" className="button-secondary files-toolbar-action" data-files-copy disabled={!props.canCopy} onClick={props.copy} aria-label="Copy" data-tooltip="Copy"><Icon name="copy" />{props.phoneMenu && <small>Copy</small>}</button></ActionControl>
+    <ActionControl action="files.entry"><button type="button" className="button-secondary files-toolbar-action" data-files-cut disabled={!props.canCopy} onClick={props.cut} aria-label="Cut" data-tooltip="Cut"><Icon name="cut" />{props.phoneMenu && <small>Cut</small>}</button></ActionControl>
+    <ActionControl action="files.entry"><button type="button" ref={props.pasteRef} className="button-secondary files-toolbar-action" data-files-paste disabled={!props.canPaste} onClick={props.paste} aria-label="Paste" data-tooltip="Paste"><Icon name="paste" />{props.phoneMenu && <small>Paste</small>}</button></ActionControl>
+    <ActionControl action="files.entry"><button type="button" className="button-secondary files-toolbar-action" data-files-download disabled={!props.canDownload} onClick={props.download} aria-label="Download" data-tooltip="Download"><Icon name="download" />{props.phoneMenu && <small>Download</small>}</button></ActionControl>
+    <ActionControl action="files.entry"><button type="button" className="button-secondary files-toolbar-action" data-files-upload onClick={props.upload} aria-label="Upload" data-tooltip="Upload"><Icon name="upload" />{props.phoneMenu && <small>Upload</small>}</button></ActionControl>
     {props.showSyncControl && props.toggleSync ? <button type="button" className={`button-secondary files-sync-pill${props.activeSync ? ` ${syncToneClass(props.activeSync.state)}` : ""}`} data-files-sync-toggle data-files-sync-state={props.activeSync?.state} aria-haspopup="dialog" aria-expanded={Boolean(props.syncOpen)} onClick={event => props.toggleSync!(event.currentTarget)} aria-label={props.activeSync ? syncPillLabel(props.activeSync) : "Sync folder"} data-tooltip={props.activeSync ? syncPillLabel(props.activeSync) : "Sync folder"}>
       {props.activeSync ? <>
         {props.activeSync.state === "syncing" ? <span className="files-transfer-spinner" aria-hidden="true" /> : <span className="files-sync-dot" aria-hidden="true" />}
         <span className="files-sync-pill-label">{syncPillLabel(props.activeSync)}</span>
       </> : <><Icon name="transfers" /><span className="files-sync-pill-label">Sync</span></>}
     </button> : null}
-    {props.hasTransfers ? <button type="button" className="button-secondary files-toolbar-action" data-files-transfers-toggle aria-haspopup="dialog" aria-expanded={props.transfersOpen} onClick={event => props.toggleTransfers(event.currentTarget)} aria-label="Transfers" data-tooltip="Transfers" data-files-transfers-running={props.progress ? "" : undefined}>
+    {props.hasTransfers ? <ActionControl action="files.transfers"><button type="button" ref={props.transfersRef} className="button-secondary files-toolbar-action" data-files-transfers-toggle aria-haspopup="dialog" aria-expanded={props.transfersOpen} onClick={event => props.toggleTransfers(event.currentTarget)} aria-label="Transfers" data-tooltip="Transfers" data-files-transfers-running={props.progress ? "" : undefined}>
       {props.progress ? <><span className="files-transfer-spinner" aria-hidden="true" />{props.progress.percent !== null ? <span className="files-transfers-percent" data-files-transfers-percent>{props.progress.percent}%</span> : null}</> : <Icon name="transfers" />}
-    </button> : null}
+    </button></ActionControl> : null}
   </div>
 }
 

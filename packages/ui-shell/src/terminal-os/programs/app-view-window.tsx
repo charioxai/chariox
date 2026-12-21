@@ -36,6 +36,7 @@ import { AppFolderGrantsPanel } from "./app-folder-grants-panel.js"
 import {
   applyAppAgentPaneHint,
   applyManifestAgentPane,
+  defaultAgentPaneConfig,
   initialAgentPaneState,
   isAgentPaneVisible,
   readManifestAgentPane,
@@ -53,6 +54,7 @@ import { emptyAppFooter, type AppFooterActionEvent, type AppFooterState } from "
 import { AppViewFooter } from "./app-view-footer-view.js"
 import { formatRecoveryExport, type AppViewHandoffPhase, type AppViewRecoveryState } from "./app-view-handoff.js"
 import { startAppViewSession, type AppViewFailure, type AppViewSession } from "./app-view-session.js"
+import { ActionControl } from "../action-control.js"
 import { InstalledAppIcon } from "../dock.js"
 import { useScreenLocked } from "../screen-lock-context.js"
 import { useCompact } from "../use-compact.js"
@@ -160,6 +162,8 @@ export function AppViewWindow({
   const pendingFilePickerInteraction = resolvePendingFilePickerInteraction(inbox, kernelId, effectiveRoomId, installationId)
   const surface = useRef<HTMLElement>(null)
   const phone = useCompact()
+  const phoneRef = useRef(phone)
+  phoneRef.current = phone
   const screenLocked = useScreenLocked()
   const foreground = useRef(false)
   const viewVisible = !screenLocked && deskActive && !tab?.minimized && (!phone || focused)
@@ -359,6 +363,9 @@ export function AppViewWindow({
       if (foreground.current && area && area.ownerDocument.visibilityState !== "hidden" && area.contains(area.ownerDocument.activeElement)) focusAppContent(area)
     }
 
+    const paneForSurface = (config: AppAgentPaneConfig): AppAgentPaneConfig =>
+      phoneRef.current ? defaultAgentPaneConfig : config
+
     const createMountBridge = (staged: boolean, manifestAgentPane: AppAgentPaneConfig, viewId: string | undefined, trusted: boolean): MountSlotBridge => {
       const slotBridge: MountSlotBridge = {
         bridge: null as unknown as AppChromeBridge,
@@ -377,7 +384,7 @@ export function AppViewWindow({
         },
         onSetAgentPane: hint => {
           slotBridge.agentPaneHint = hint
-          if (isActive()) setAgentPane(current => applyAppAgentPaneHint(current, hint))
+          if (isActive()) setAgentPane(current => applyAppAgentPaneHint(current, paneForSurface(hint)))
         },
         ...(trusted ? {
           onDictation: (action: AppDictationAction) => {
@@ -404,7 +411,7 @@ export function AppViewWindow({
         activeBridgeRef.current = slotBridge
         setActiveViewId(viewId ?? null)
         setFooter(emptyAppFooter)
-        setAgentPane(current => applyManifestAgentPane(current, manifestAgentPane))
+        setAgentPane(current => applyManifestAgentPane(current, paneForSurface(manifestAgentPane)))
       }
       return slotBridge
     }
@@ -585,8 +592,8 @@ export function AppViewWindow({
           setActiveViewId(promoted.viewId ?? null)
           setFooter(promoted.footer)
           setAgentPane(current => {
-            let next = applyManifestAgentPane(current, promoted.manifestAgentPane)
-            if (promoted.agentPaneHint) next = applyAppAgentPaneHint(next, promoted.agentPaneHint)
+            let next = applyManifestAgentPane(current, paneForSurface(promoted.manifestAgentPane))
+            if (promoted.agentPaneHint) next = applyAppAgentPaneHint(next, paneForSurface(promoted.agentPaneHint))
             return next
           })
         }
@@ -678,6 +685,19 @@ export function AppViewWindow({
       for (const cleanup of cleanups) cleanup()
     }
   }, [look, phone])
+
+  // On compact phone viewports, keep an App's Agent Pane closed unless the person explicitly opens it so the App fills the screen.
+  useEffect(() => {
+    setAgentPane(current => {
+      if (current.userOverridden) return current
+      if (phone) return applyManifestAgentPane(current, defaultAgentPaneConfig)
+      const active = activeBridgeRef.current
+      if (!active) return current
+      let next = applyManifestAgentPane(current, active.manifestAgentPane)
+      if (active.agentPaneHint) next = applyAppAgentPaneHint(next, active.agentPaneHint)
+      return next
+    })
+  }, [phone])
 
   // Deliver deep-link `navigate({ route, params })` through the active per-mount App chrome bridge once mounted.
   const activeNavigation = useMemo<AppNavigationRequest | undefined>(() => {
@@ -1013,18 +1033,18 @@ export function AppViewWindow({
         <div className="app-view-recovery" role="region" aria-label="Draft recovery" data-app-view-recovery={recovery.reason}>
           <span className="app-view-recovery-text">{recovery.message}</span>
           <div className="app-view-recovery-actions">
-            <button type="button" className="app-view-footer-btn variant-primary" data-recovery-action="retry" onClick={() => sessionRef.current?.retry()}>
+            <ActionControl action="room.app_open"><button type="button" className="app-view-footer-btn variant-primary" data-recovery-action="retry" onClick={() => sessionRef.current?.retry()}>
               <span>Retry</span>
-            </button>
+            </button></ActionControl>
             {recovery.hasDraft ? (
-              <button type="button" className="app-view-footer-btn" data-recovery-action="copy" onClick={handleCopyDraft}>
+              <ActionControl action="pane.copy"><button type="button" className="app-view-footer-btn" data-recovery-action="copy" onClick={handleCopyDraft}>
                 <span>{copiedDraft ? "Copied" : "Copy draft"}</span>
-              </button>
+              </button></ActionControl>
             ) : null}
             {recovery.hasDraft ? (
-              <button type="button" className="app-view-footer-btn variant-danger" data-recovery-action="discard" onClick={() => sessionRef.current?.discardDraft()}>
+              <ActionControl action="room.app_open"><button type="button" className="app-view-footer-btn variant-danger" data-recovery-action="discard" onClick={() => sessionRef.current?.discardDraft()}>
                 <span>Discard draft</span>
-              </button>
+              </button></ActionControl>
             ) : null}
           </div>
         </div>

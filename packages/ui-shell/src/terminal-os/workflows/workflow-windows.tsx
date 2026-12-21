@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's Workflows list, using the shared window cards.
-import { useCallback, useMemo, useRef, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react"
 import type { Navigator } from "@chariox/terminal-domain"
 import { deskName, type ShellState } from "@chariox/terminal-os-model"
+import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { Overlay } from "../overlay.js"
+import { installOverviewStyles } from "../shell-sheets.js"
 import { RoomWindow } from "../lazy-surfaces.js"
 import { awaitsWorkflowRoom, workflowWindows } from "./workflow-window-state.js"
 
@@ -44,6 +46,7 @@ export function WorkflowWindows({ state, navigator, choose, newWorkflow, close }
   readonly choose: (deskId: string, windowId: string, tabId: string) => void
   readonly newWorkflow: () => void; readonly close: () => void
 }) {
+  useEffect(() => { void import("../overview-styles.js").then(module => installOverviewStyles(module.overviewStyles)) }, [])
   const entries = useMemo(() => workflowWindows(state), [state])
   const kernelNames = useWorkflowKernelNames(navigator, entries)
   return <Overlay label="Workflows" className="overview-sheet service-overview-sheet" layer="window-list-overlay service-window-overview" onClose={close}>
@@ -56,7 +59,7 @@ export function WorkflowWindows({ state, navigator, choose, newWorkflow, close }
           <small>{deskName(state, desk)} · {String(kernelNames[String(tab.kernel)] ?? tab.kernelName ?? tab.kernel ?? "")}</small>
         </div>
       }) : <div className="overview-empty">No workflow windows.</div>}
-      <button type="button" className="window-card new-window-card" data-overview-new="workflow" onClick={newWorkflow}><Icon name="plus" /><strong>New workflow</strong></button>
+      <ActionControl action="workflow.new"><button type="button" className="window-card new-window-card" data-overview-new="workflow" onClick={newWorkflow}><Icon name="plus" /><strong>New workflow</strong></button></ActionControl>
     </div>
   </Overlay>
 }

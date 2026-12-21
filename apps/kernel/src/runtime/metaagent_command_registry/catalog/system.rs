@@ -385,4 +385,43 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         routed: false,
         description: "Denied for agents: they stay in their own Room. Create a Room with `room create` and delete one of your owner's Rooms with `room delete <room-id>`; the owner decides everything else.",
     },
+    MetaCommandDoc {
+        name: "ui changes",
+        aliases: &[],
+        usage: "ui changes '<json>'",
+        examples: &[
+            r#"ui changes '{"since":0}'"#,
+            r#"ui changes '{"target":{"kind":"desktop"},"since":2,"wait_ms":5000}'"#,
+        ],
+        tags: &["ui", "screen", "state", "changes", "wait"],
+        intents: &[
+            "read what changed on a screen",
+            "wait for the next screen change",
+        ],
+        scope: "session",
+        mutates: false,
+        policy: MetaCommandPolicy::Allow,
+        authority: "the person's open screens for this turn's sender",
+        routed: true,
+        description: "Read what changed on a screen after revision `since` (0: since it opened): `{target?, since, wait_ms?}`. With `wait_ms` (0..=30000; values over 30000 are refused), wait for the next change; `reset: true` answers the whole state when older changes were dropped. Pass raw JSON (`ui changes {...}`) or escape apostrophes as `'\\''` inside single quotes.",
+    },
+    MetaCommandDoc {
+        name: "ui batch",
+        aliases: &[],
+        usage: "ui batch '<json>'",
+        examples: &[
+            r#"ui batch '{"steps":[{"action":"app.open","input":{"app":"Mail"}},{"tool":"highlight","control":"dock.mail"}]}'"#,
+        ],
+        tags: &["ui", "screen", "batch", "actions", "pointer", "highlight"],
+        intents: &[
+            "run several UI actions in order",
+            "batch shell actions, pointer and highlight on one screen",
+        ],
+        scope: "session",
+        mutates: true,
+        policy: MetaCommandPolicy::Allow,
+        authority: "the person's open screens for this turn's sender",
+        routed: true,
+        description: "Run 1 to 16 steps in order on one screen: `{target?, steps: [{action, input?}|{tool:\"point\"|\"highlight\", control?, x?, y?, label?}]}`. Every step is checked before the first runs; stops at the first failure without rollback. Steps may act on any of your Rooms and machines, and a step may act on a window an earlier step opened. Pass raw JSON (`ui batch {...}`) or escape apostrophes as `'\\''` inside single quotes.",
+    },
 ];

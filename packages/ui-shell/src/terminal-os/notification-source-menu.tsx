@@ -4,6 +4,7 @@ import { PhoneSheet } from "./phone-sheet.js"
 import { useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { roomsOf, type Navigator, type KernelId, type NotificationSource } from "@chariox/terminal-domain"
+import { ActionControl } from "./action-control.js"
 import { reportBackgroundReadError, reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 
@@ -23,7 +24,7 @@ export function NotificationSourceMenu({ anchor, load, choose, close, beside = f
     <input className="notification-source-search" aria-label="Search notification sources" placeholder="Search" value={search} onChange={event => setSearch(event.target.value)} autoFocus />
     {(["Apps", "Workflows"] as const).map(group => {
       const rows = sources.filter(source => source.group === group && `${source.name} ${label?.(source) ?? source.kernelId}`.toLowerCase().includes(search.toLowerCase()))
-      return rows.length ? <div key={group}><div className="notification-menu-label">{group}</div>{rows.map(source => <button key={source.id} type="button" role="menuitem" className="nav-row nav-row-primary notification-source-row" disabled={!source.available || busy} onClick={() => { void pick(source) }}><span data-tooltip={source.name} data-tooltip-overflow="">{source.name}</span><span className="notification-source-location">{source.available ? label?.(source) ?? source.kernelId : "offline"}</span></button>)}</div> : null
+      return rows.length ? <div key={group}><div className="notification-menu-label">{group}</div>{rows.map(source => <ActionControl key={source.id} action="notifications.subscribe_source"><button type="button" role="menuitem" className="nav-row nav-row-primary notification-source-row" disabled={!source.available || busy} onClick={() => { void pick(source) }}><span data-tooltip={source.name} data-tooltip-overflow="">{source.name}</span><span className="notification-source-location">{source.available ? label?.(source) ?? source.kernelId : "offline"}</span></button></ActionControl>)}</div> : null
     })}
   </div>, anchor.closest(".shell") ?? anchor.ownerDocument.body)
 }

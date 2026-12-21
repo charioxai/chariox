@@ -17,7 +17,7 @@ export interface CustomizeNode {
 type Groups = readonly (readonly [string, Readonly<Record<string, string>>])[]
 
 const everything: Groups = [
-  ["Type", { "ui-font": "Font", "ui-text": "Text size", "ui-text-small": "Sub text size" }],
+  ["Type", { "ui-font": "Font", "serif-font": "Heading font", "mono-font": "Key font", "ui-text": "Text size", "ui-text-small": "Sub text size" }],
   ["Colours", {
     accent: "Accent", ink: "Text", muted: "Secondary text", paper: "Page background", panel: "Window and panel background", desktop: "Desktop colour",
     line: "Lines and borders", "on-accent": "Text on the accent", "action-fill": "Primary button", "action-label": "Primary button text",

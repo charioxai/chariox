@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react"
 import { tabsForFrame, type ShellState } from "@chariox/terminal-os-model"
 
+import { ActionControl } from "./action-control.js"
 import { Overlay } from "./overlay.js"
 
 function findWindowFrame(state: ShellState | null, windowId: string) {
@@ -33,8 +34,8 @@ export function useWindowClose(state: ShellState | null, close: ((windowId: stri
       <div className="app-popup-body">
         <p>Are you sure you want to close {tabsForFrame(frame).length} tabs?</p>
         <div className="work-editor-actions">
-          <button type="button" data-autofocus data-action="cancel-close-window" onClick={cancel}>Cancel</button>
-          <button type="button" className="work-editor-save" data-action="confirm-close-window" onClick={() => { close(frame.id); cancel() }}>Close</button>
+          <ActionControl action="window.close"><button type="button" data-autofocus data-action="cancel-close-window" onClick={cancel}>Cancel</button></ActionControl>
+          <ActionControl action="window.close"><button type="button" className="work-editor-save" data-action="confirm-close-window" onClick={() => { close(frame.id); cancel() }}>Close</button></ActionControl>
         </div>
       </div>
     </Overlay>

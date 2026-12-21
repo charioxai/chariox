@@ -21,7 +21,9 @@ import {
   type BrowserKeyboardTarget,
 } from "../kernel-browser/phone-keyboard-sink.js"
 import type { RoomBrowserClient, RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
+import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
+import { useRoomTerminalCommands, type RoomTerminalResult } from "./room-terminal-commands.js"
 import { roomAgentLine } from "./room-agent-line.js"
 import { RoomRoute, type RoomMachine } from "./room-machine.js"
 import { holdRoomBrowserLink } from "./room-browser-link.js"
@@ -84,6 +86,7 @@ function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, s
   const [chosen, setChosen] = useState<string | null>(null)
   const phone = useCompact()
   const [choosing, setChoosing] = useState(false)
+  const root = useRef<HTMLElement>(null)
   const screens = useRef<HTMLDivElement>(null)
   const agentLine = useMemo(() => roomAgentLine(agents), [agents])
   const terminals = state.terminals
@@ -123,6 +126,33 @@ function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, s
     opening.current = true
     void list.open(guessedSize(screens.current), !recovering && hostMachine && selectedAgent ? selectedAgent : undefined).then(opened => { if (opened) { setOpenRefusal(null); setChosen(opened.terminal_id); setChoosing(false) } }, error => { setOpenRefusal(refusalText(error)); logFailure("open a Room terminal")(error) }).finally(() => { opening.current = false })
   }
+  useRoomTerminalCommands(root, command => {
+    const named = (wanted: string) => terminals.find(t => t.terminal_id === wanted) ?? terminals.find(t => t.title.trim().toLowerCase() === wanted.trim().toLowerCase())
+    const notFound = (wanted: string): RoomTerminalResult => ({ done: false, code: "terminal_not_found", message: `No terminal "${wanted}" in this Room. Terminals: ${terminals.map(t => `"${t.title}" (${t.terminal_id})`).join(", ") || "none"}` })
+    switch (command.kind) {
+      case "new":
+        if (!canOpenHere) return { done: false, code: "cannot_open_here", message: !state.loaded ? "The Room's terminal list is still loading; try again in a moment" : !canOpen ? `This Room already has the ${maxTerminals} terminals the kernel allows; close one first` : "No terminal can open here now: the machine of the selected agent is not reachable" }
+        openTerminal()
+        return { done: true }
+      case "select": {
+        const match = named(command.terminal)
+        if (!match) return notFound(command.terminal)
+        setChosen(match.terminal_id)
+        return { done: true }
+      }
+      case "close": {
+        const match = command.terminal === undefined ? active : named(command.terminal)
+        if (!match) return notFound(command.terminal ?? "shown")
+        if (terminals.length <= 1) return { done: false, code: "last_terminal", message: "The Room's last terminal stays open; open another one first" }
+        if (command.force) { setAsking(null); void list.close(match.terminal_id).catch(logFailure("close a Room terminal")) }
+        else void closeTerminal(match.terminal_id).catch(logFailure("close a Room terminal"))
+        return { done: true }
+      }
+      case "retry":
+        void list.refresh()
+        return { done: true }
+    }
+  })
   // A Room whose view is opened for the first time starts with one shell, in the project folder.
   const started = useRef(false)
   useEffect(() => {
@@ -139,28 +169,28 @@ function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, s
           const id = terminal.terminal_id
           const machine = terminal.host_agent ? machineOf(terminal.host_agent) : null
           return <div key={id} className={`window-tab${id === active?.terminal_id ? " active" : ""}`} role="presentation">
-            <button type="button" className="window-tab-main" role="tab" aria-selected={id === active?.terminal_id} data-terminal-tab={id} data-tooltip={machine ? `${terminal.title} · ${machine.name}` : terminal.title} data-tooltip-placement="bottom" data-tooltip-overflow="span" onClick={() => { setChosen(id); setChoosing(false) }}>
+            <ActionControl action="room.terminal"><button type="button" className="window-tab-main" role="tab" aria-selected={id === active?.terminal_id} data-terminal-tab={id} data-tooltip={machine ? `${terminal.title} · ${machine.name}` : terminal.title} data-tooltip-placement="bottom" data-tooltip-overflow="span" onClick={() => { setChosen(id); setChoosing(false) }}>
               <Icon name="code" /><TabText label={terminal.title} agent={drivingAgent(terminal, agents)} agentLine={agentLine} />{machine ? <RoomRoute machine={machine} /> : null}
-            </button>
-            {terminals.length > 1 ? <button type="button" className="window-tab-action window-tab-close" data-terminal-close={id} aria-label={`Close ${terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeTerminal(id).catch(logFailure("close a Room terminal")) }}><Icon name="close" /></button> : null}
+            </button></ActionControl>
+            {terminals.length > 1 ? <ActionControl action="room.terminal"><button type="button" className="window-tab-action window-tab-close" data-terminal-close={id} aria-label={`Close ${terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeTerminal(id).catch(logFailure("close a Room terminal")) }}><Icon name="close" /></button></ActionControl> : null}
           </div>
         })}
       </div>
-      <span className="room-view-header-actions">{canOpen ? <button type="button" className="pane-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="bottom" disabled={!canOpenHere} onClick={openTerminal}><Icon name="plus" /></button> : null}</span>
+      <span className="room-view-header-actions">{canOpen ? <ActionControl action="room.terminal"><button type="button" className="pane-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="bottom" disabled={!canOpenHere} onClick={openTerminal}><Icon name="plus" /></button></ActionControl> : null}</span>
     </header>
   const confirm = asked ? <div ref={confirmation} className="desk-delete-confirmation" role="alertdialog" aria-label={`Confirm closing ${asked.title}`}>
         <span><strong>Close {asked.title}?</strong><small>A program is still running.</small></span>
         <span className="dialog-actions">
-          <button type="button" className="button-secondary" onClick={() => setAsking(null)}>Cancel</button>
-          <button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void list.close(asked.terminal_id).catch(logFailure("close a Room terminal")) }}>Close</button>
+          <ActionControl action="room.terminal"><button type="button" className="button-secondary" onClick={() => setAsking(null)}>Cancel</button></ActionControl>
+          <ActionControl action="room.terminal"><button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void list.close(asked.terminal_id).catch(logFailure("close a Room terminal")) }}>Close</button></ActionControl>
         </span>
       </div> : null
-  return <section className="workspace-surface workspace-terminal" data-room-terminal aria-label="Room terminal">
+  return <section ref={root} className="workspace-surface workspace-terminal" data-room-terminal aria-label="Room terminal">
     {phone ? <>
       <style>{phoneTerminalStyles}</style>
-      <button type="button" className="phone-terminal-chooser" data-phone-service-menu aria-label="Terminals" onClick={() => setChoosing(true)}><Icon name="code" /><span data-phone-service-subtitle>{active?.title ?? "Terminals"}</span></button>
-      <button type="button" hidden disabled={!back} data-phone-service-back onClick={back}>Back</button>
-      <button type="button" hidden disabled={!forward} data-phone-service-forward onClick={forward}>Forward</button>
+      <ActionControl action="room.terminal"><button type="button" className="phone-terminal-chooser" data-phone-service-menu aria-label="Terminals" onClick={() => setChoosing(true)}><Icon name="code" /><span data-phone-service-subtitle>{active?.title ?? "Terminals"}</span></button></ActionControl>
+      <ActionControl action="room.terminal"><button type="button" hidden disabled={!back} data-phone-service-back onClick={back}>Back</button></ActionControl>
+      <ActionControl action="room.terminal"><button type="button" hidden disabled={!forward} data-phone-service-forward onClick={forward}>Forward</button></ActionControl>
       {choosing && visible && <Overlay label="Terminals" className="phone-terminal-sessions short-sheet" onClose={() => setChoosing(false)}>{sessions}</Overlay>}
     </> : sessions}
     <div ref={screens} className="room-terminal-screens">
@@ -174,11 +204,11 @@ function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, s
       <span className="work-kind">Offline</span><span className="work-copy" data-terminal-unreachable><span>{offlineLine}</span></span>
     </article></section> : state.loadFailed ? <section className="agent-work-stack" aria-label="Terminals not loaded"><article className="agent-work-item">
       <span className="work-kind">Not loaded</span><span className="work-copy" data-terminal-load-failed><span>The terminals couldn't be loaded.</span></span>
-      <span className="work-actions"><button type="button" className="work-icon-action" data-terminal-retry aria-label="Try again" data-tooltip="Try again" data-tooltip-placement="top" onClick={() => void list.refresh()}><Icon name="return" /></button></span>
+      <span className="work-actions"><ActionControl action="room.terminal"><button type="button" className="work-icon-action" data-terminal-retry aria-label="Try again" data-tooltip="Try again" data-tooltip-placement="top" onClick={() => void list.refresh()}><Icon name="return" /></button></ActionControl></span>
     </article></section> : null}
     {active && active.status.state === "ended" ? <section className="agent-work-stack" aria-label="Terminal state"><article className="agent-work-item">
       <span className="work-kind">Ended</span><span className="work-copy" data-tooltip={active.status.description || undefined} data-tooltip-overflow={active.status.description === endedWord(active.status) ? "span" : undefined}><span>{endedWord(active.status)}</span></span>
-      <span className="work-actions">{canOpen ? <button type="button" className="work-icon-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="top" disabled={!canOpenHere} onClick={openTerminal}><Icon name="plus" /></button> : null}</span>
+      <span className="work-actions">{canOpen ? <ActionControl action="room.terminal"><button type="button" className="work-icon-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="top" disabled={!canOpenHere} onClick={openTerminal}><Icon name="plus" /></button></ActionControl> : null}</span>
     </article></section> : null}
   </section>
 }

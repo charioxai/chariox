@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's agent settings and their choosers, shared by the pane and Prompt bar; their menu rows load with the menus (agent-setting-rows.tsx).
 import { useEffect, useRef, useState } from "react"
-import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, AgentLeftRoom, createWorktreeValue, formatBackendProviderLabel, formatServiceTierLabel, isKernelAwayMessage, kernelEntrySupportsServiceTier, launchCatalogScopeKey, launchOf, modelDisplayName, modelIdForBackend, normalizeBackendProviderId, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, selectConfiguredModel, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration } from "@chariox/terminal-domain"
+import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, AgentLeftRoom, createWorktreeValue, formatBackendProviderLabel, formatServiceTierLabel, isKernelAwayMessage, kernelEntrySupportsServiceTier, launchCatalogScopeKey, launchOf, modelDisplayName, modelIdForBackend, normalizeBackendProviderId, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, selectConfiguredModel, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration, type PendingSettingField } from "@chariox/terminal-domain"
 import { ModelChooser, OptionChooser, SettingRefusalNotice, VariantChooser } from "./lazy-surfaces.js"
 import type { SettingRefusalEntry } from "./setting-refusal.js"
 import { pointerAim } from "./submenu-aim.js"
@@ -50,6 +50,15 @@ export function substitutesApplicable(config: PromptAgentConfiguration, launch: 
 /** What a row shows for a setting; the model is its display name. */
 export const settingValue = (config: ShownSettings, field: SettingField): string => field === "model" ? (hasNamedProvider(config.provider) && config.model ? modelDisplayName(config.model) : formatBackendProviderLabel(config.provider)) : field === "permissions" ? config.permission === "yolo" ? "Full access" : "Ask first" : field === "effort" ? config.effort || "Default" : config[field]
 export const profileValue = (config: PromptAgentConfiguration, field: AgentMenuField): string => field === "account" ? config.accountProfile : field === "worktree" ? config.worktree : field === "access" ? accessModeLabel(accessModeOf(config.mode, config.permission)) : settingValue(config, field)
+
+/** A setting written the way the menu writes it: it shows at once and the kernel's answer settles it (UI-OPTIMISTIC-01). */
+function applyAgentSetting(navigator: Navigator, agent: AgentRef, field: ProfileField, value: string): Promise<void> {
+  if (field === "worktree") return navigator.prompts.setWorktree(agent, value === createWorktreeValue ? { kind: "create" } : { kind: "existing", path: value })
+  if (field === "mode" || field === "permissions") return navigator.prompts.setConfiguration(agent, field === "mode" ? value as "build" | "plan" : undefined, field === "permissions" ? value as "required" | "yolo" : undefined)
+  return navigator.prompts.updateProfile(agent, field === "provider" ? { provider: value } : field === "account" ? { accountProfile: value } : field === "model" ? { model: value } : { effort: value })
+}
+
+const pendingField = (field: Exclude<ProfileField, "worktree">): PendingSettingField => field === "account" ? "accountProfile" : field === "permissions" ? "permission" : field
 
 /** `given` is a configuration the caller already holds (a sub-agent's, from the kernel's tree): it is shown as it is and nothing is read. */
 export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled = true, given?: PromptAgentConfiguration) {
@@ -121,12 +130,12 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
   const chooseField = async (field: AgentMenuField, value: string) => {
     if (!config) return
     try {
-      if (field === "worktree") await navigator.prompts.setWorktree(agent, value === createWorktreeValue ? { kind: "create" } : { kind: "existing", path: value })
-      else if (field === "access") {
+      if (field === "access") {
         const next = accessModeConfig(value as AccessMode)
         await navigator.prompts.setConfiguration(agent, next.mode, next.permission)
-      } else if (field === "mode" || field === "permissions") await navigator.prompts.setConfiguration(agent, field === "mode" ? value as "build" | "plan" : undefined, field === "permissions" ? value as "required" | "yolo" : undefined)
-      else await navigator.prompts.updateProfile(agent, field === "provider" ? { provider: value } : field === "account" ? { accountProfile: value } : field === "model" ? { model: value } : { effort: value })
+      } else {
+        await applyAgentSetting(navigator, agent, field, value)
+      }
     } catch (error) { reportUiError("agent-settings.write", error) }
   }
   const choose = async (value: string) => {
@@ -187,7 +196,7 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
     if (given || field === "worktree") return false
     if (field === "access") return navigator.prompts.appliesAfterTurn(agent, "mode") || navigator.prompts.appliesAfterTurn(agent, "permission")
     if (field === "effort") return navigator.prompts.appliesAfterTurn(agent, "effort") || navigator.prompts.appliesAfterTurn(agent, "serviceTier")
-    return navigator.prompts.appliesAfterTurn(agent, field === "account" ? "accountProfile" : field === "permissions" ? "permission" : field)
+    return navigator.prompts.appliesAfterTurn(agent, pendingField(field))
   }
   return { config, launch, supportsServiceTier, readFailed, label, afterTurn, open, choices, choose, chooseField, chooseModel, chooseExecutionMode, chooseServiceTier, warm, cancelClose,
     close: () => { cancelClose(); setOpen(null) },

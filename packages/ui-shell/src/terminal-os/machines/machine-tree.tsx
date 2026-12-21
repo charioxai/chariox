@@ -23,6 +23,7 @@ import { MachineRenameRow } from "../machine-rename-row.js"
 import { useAction } from "../data/use-action.js"
 import { renameMachineThrough } from "../data/rename-machine-through.js"
 import { findProcessPath, jobDestinations, queuedLaunches, type MachineNode } from "./process-tree.js"
+import { ActionControl } from "../action-control.js"
 
 const waitingCount = (node: MachineNode): number => node.rows !== null ? node.rows.filter(row => row.state.kind !== "running").length + queuedLaunches(node) : node.launch ? 1 : node.children.reduce((sum, child) => sum + waitingCount(child), 0)
 const toggle = (before: ReadonlySet<string>, id: string) => { const next = new Set(before); next.has(id) ? next.delete(id) : next.add(id); return next }
@@ -143,16 +144,16 @@ export function MachineTable<Row extends TableRow, Offline extends OfflineRow & 
     if (!node.process && !node.launch && !node.removable && !(node.kind === "kernel" && node.kernelId && kernels.byId[node.kernelId]?.connectivity.state === "connected") && !(node.kind === "owner" && node.target?.owner.kind === "agent" && (node.rows?.length ?? 0) > 0)) return null
     return <MachineRowMenu label={`Actions for ${node.label}`}>{close => <>
       {node.launch && <>
-        <button type="button" role="menuitem" className="agent-option-choice" data-exec-action="start-now" disabled={!enabled || busy.has(node.id)} onClick={() => { close(); void queuedAction(node, "exec_start_now") }}>Start now</button>
-        <button type="button" role="menuitem" className="agent-option-choice" data-exec-action="cancel" disabled={!enabled || busy.has(node.id)} onClick={() => { close(); void queuedAction(node, "exec_cancel") }}>Cancel</button>
+        <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-exec-action="start-now" disabled={!enabled || busy.has(node.id)} onClick={() => { close(); void queuedAction(node, "exec_start_now") }}>Start now</button></ActionControl>
+        <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-exec-action="cancel" disabled={!enabled || busy.has(node.id)} onClick={() => { close(); void queuedAction(node, "exec_cancel") }}>Cancel</button></ActionControl>
       </>}
       {node.process && <>
-        {node.process.state.kind !== "running" && <button type="button" role="menuitem" className="agent-option-choice" data-process-action="run-anyway" disabled={!enabled || busy.has(node.id)} aria-label={`Run ${node.process.pid === 0 ? "queued command" : `process ${node.process.pid}`} anyway, ignoring the ${node.process.state.reason} limit`} onClick={() => { close(); void start(node) }}>Run anyway<small>Ignore the {node.process.state.reason} limit</small></button>}
-        <button type="button" role="menuitem" className="agent-option-choice" disabled={!enabled || busy.has(node.id)} aria-label={node.process.pid === 0 ? "Stop queued command" : `Kill process ${node.process.pid}`} onClick={() => { close(); void stop(node) }}>{node.process.pid === 0 ? "Stop command" : "Kill process"}</button>
+        {node.process.state.kind !== "running" && <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-process-action="run-anyway" disabled={!enabled || busy.has(node.id)} aria-label={`Run ${node.process.pid === 0 ? "queued command" : `process ${node.process.pid}`} anyway, ignoring the ${node.process.state.reason} limit`} onClick={() => { close(); void start(node) }}>Run anyway<small>Ignore the {node.process.state.reason} limit</small></button></ActionControl>}
+        <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" disabled={!enabled || busy.has(node.id)} aria-label={node.process.pid === 0 ? "Stop queued command" : `Kill process ${node.process.pid}`} onClick={() => { close(); void stop(node) }}>{node.process.pid === 0 ? "Stop command" : "Kill process"}</button></ActionControl>
       </>}
       {node.kind === "kernel" && node.kernelId && kernels.byId[node.kernelId]?.connectivity.state === "connected" && <MachineRenameRow name={node.label} label="Edit name" rowClass="agent-option-choice" save={name => renameMachine.run(node.kernelId!, name)} />}
-      {node.kind === "kernel" && node.removable && <button type="button" role="menuitem" className="agent-option-choice" data-kernel-action="remove" disabled={machineBusy.has(node.id)} aria-label={`Remove ${node.label}`} onClick={() => { close(); onRemoveKernel(node) }}>Remove</button>}
-      {node.kind === "owner" && node.target?.owner.kind === "agent" && (node.rows?.length ?? 0) > 0 && <button type="button" role="menuitem" className="agent-option-choice" disabled={!enabled || busy.has(node.id)} aria-label={`Kill all processes of ${node.label}`} onClick={() => { close(); setKillAll(node) }}>Kill all</button>}
+      {node.kind === "kernel" && node.removable && <ActionControl action="kernel.remove"><button type="button" role="menuitem" className="agent-option-choice" data-kernel-action="remove" disabled={machineBusy.has(node.id)} aria-label={`Remove ${node.label}`} onClick={() => { close(); onRemoveKernel(node) }}>Remove</button></ActionControl>}
+      {node.kind === "owner" && node.target?.owner.kind === "agent" && (node.rows?.length ?? 0) > 0 && <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" disabled={!enabled || busy.has(node.id)} aria-label={`Kill all processes of ${node.label}`} onClick={() => { close(); setKillAll(node) }}>Kill all</button></ActionControl>}
     </>}</MachineRowMenu>
   }
   // A kernel that needs an update says how to update it on its own row: its machine may read Connected through another kernel.
@@ -170,7 +171,7 @@ export function MachineTable<Row extends TableRow, Offline extends OfflineRow & 
     if (trigger.getAttribute("aria-expanded") !== "true") trigger.click()
   }
   const identity = (node: MachineNode, open: boolean, onToggle: () => void, depth: number, label = node.label, detail = node.detail) => <div className="machines-identity" style={depth > 0 ? { paddingLeft: `calc(var(--px) * ${depth * 18})` } : undefined}>
-    {node.children.length > 0 ? <button className="window-action machines-disclosure" aria-label={`Expand or collapse ${label}`} aria-expanded={open} onClick={onToggle}><Icon name="chevron"/></button> : <span className="machines-leaf"/>}
+    {node.children.length > 0 ? <ActionControl action="machine.view"><button className="window-action machines-disclosure" aria-label={`Expand or collapse ${label}`} aria-expanded={open} onClick={onToggle}><Icon name="chevron"/></button></ActionControl> : <span className="machines-leaf"/>}
     <div data-tooltip={label} data-tooltip-overflow="span"><span>{label}</span>{detail && <small>{detail}</small>}</div>
   </div>
   const cpuOf = (node: MachineNode) => node.rows === null ? null : node.rows.reduce((sum, row) => sum + row.cpu_millis, 0)
@@ -211,9 +212,9 @@ export function MachineTable<Row extends TableRow, Offline extends OfflineRow & 
   const machine = (row: Row) => {
     const open = expanded.has(row.id)
     return <Fragment key={row.id}><tr onContextMenu={openActions} data-machine-id={row.id} data-machine-name={row.name} data-machine-status={row.status ?? undefined} data-machine-node="machine" data-node-id={row.node.id}>
-      <th scope="row">{phone ? <button className="nav-row" data-phone-machine-open onClick={event => {
+      <th scope="row">{phone ? <ActionControl action="machine.view"><button className="nav-row" data-phone-machine-open onClick={event => {
         event.currentTarget.focus(); setPhonePath([row.node.id])
-      }}>{row.name}</button> : identity(row.node, open, () => setExpanded(before => toggle(before, row.id)), 0, row.name, detail(row))}</th>
+      }}>{row.name}</button></ActionControl> : identity(row.node, open, () => setExpanded(before => toggle(before, row.id)), 0, row.name, detail(row))}</th>
       <td>{state(row, waitingCount(row.node))}</td>{metrics(row.node)}
       <td>{menu(row)}</td>
     </tr>{open && ordered(row.node.children).map(child => render(child, 1, row))}</Fragment>
@@ -232,14 +233,14 @@ export function MachineTable<Row extends TableRow, Offline extends OfflineRow & 
         {depth === 0 ? state(pathRow, waitingCount(current)) : stateCell(current, waitingCount(current), pathRow)}
         <dl>{load(current).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
         {depth === 0 ? menu(pathRow) : actions(current)}
-        {ordered(current.children).map(child => <button key={child.id} className="nav-row" onClick={event => { event.currentTarget.focus(); setPhonePath(path => [...path.slice(0, depth + 1), child.id]) }}>{child.label}</button>)}
+        {ordered(current.children).map(child => <ActionControl key={child.id} action="machine.view"><button key={child.id} className="nav-row" onClick={event => { event.currentTarget.focus(); setPhonePath(path => [...path.slice(0, depth + 1), child.id]) }}>{child.label}</button></ActionControl>)}
       </Overlay>)
       node = current.children.find(child => child.id === phonePath[depth + 1])
     }
   }
   const offlineGroup = offline.length > 0 && <>
     <tr data-machine-node="offline-group" data-offline-machines>
-      <th scope="row"><div className="machines-identity"><button className="window-action machines-disclosure" aria-label="Expand or collapse Offline" aria-expanded={offlineOpen} onClick={() => setOfflineOpen(open => !open)}><Icon name="chevron"/></button><div><span>Offline ({offline.length})</span></div></div></th>
+      <th scope="row"><div className="machines-identity"><ActionControl action="machine.view"><button className="window-action machines-disclosure" aria-label="Expand or collapse Offline" aria-expanded={offlineOpen} onClick={() => setOfflineOpen(open => !open)}><Icon name="chevron"/></button></ActionControl><div><span>Offline ({offline.length})</span></div></div></th>
       <td/><td/><td/><td/><td/><td/>
     </tr>
     {offlineOpen && offline.map(row => <tr key={row.machineId} onContextMenu={openActions} data-machine-node="offline" data-offline-machine={row.machineId} data-machine-name={row.name}>
@@ -260,6 +261,6 @@ export function MachineTable<Row extends TableRow, Offline extends OfflineRow & 
       afterRows={offlineGroup}
     />
     {phoneDetails}
-    {killAll && <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" onClose={() => setKillAll(null)}><div className="app-popup-body"><p>Kill all processes of {killAll.label}?</p><div className="dialog-actions"><button type="button" className="button-secondary" data-autofocus onClick={() => setKillAll(null)}>Cancel</button><button type="button" className="button-danger" data-solid="true" data-action="confirm-action" onClick={() => void stop(killAll)}>Kill all</button></div></div></Overlay>}
+    {killAll && <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" onClose={() => setKillAll(null)}><div className="app-popup-body"><p>Kill all processes of {killAll.label}?</p><div className="dialog-actions"><ActionControl action="machine.process"><button type="button" className="button-secondary" data-autofocus onClick={() => setKillAll(null)}>Cancel</button></ActionControl><ActionControl action="machine.process"><button type="button" className="button-danger" data-solid="true" data-action="confirm-action" onClick={() => void stop(killAll)}>Kill all</button></ActionControl></div></div></Overlay>}
   </>
 }

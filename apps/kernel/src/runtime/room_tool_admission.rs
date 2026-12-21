@@ -270,6 +270,10 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
         }
         Some("camera") => Ok(()),
         Some("slice") if tokens.len() == 2 && matches!(tokens[1].as_str(), "list" | "ls") => Ok(()),
+        // Rows 883/908: screen change polling and batched UI actions stay on-demand.
+        Some("ui") if matches!(tokens.get(1).map(String::as_str), Some("changes" | "batch")) => {
+            Ok(())
+        }
         _ => Err(denied("command is outside the regular room surface")),
     }
 }
@@ -313,6 +317,8 @@ pub(crate) fn command_doc(mut value: serde_json::Value) -> serde_json::Value {
                 "the owner's Vault, for ordinary secrets"
             } else if tokens.first().map(String::as_str) == Some("goal") {
                 "owner agents in this room (non-owner agents cannot control goals)"
+            } else if tokens.first().map(String::as_str) == Some("ui") {
+                "the person's open screens for this turn's sender"
             } else if tokens.first().map(String::as_str) == Some("extension") {
                 "self on the user's request in this turn, or a direct child for an App you hold"
             } else {

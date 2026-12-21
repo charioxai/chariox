@@ -328,6 +328,29 @@ async fn service_commands_add_no_tool_to_any_provider_catalog() {
     }
 }
 
+/// Rows 883/908: `ui changes` and `ui batch` are room commands found through
+/// chariox.commands.docs/search, so no provider's catalog lists them.
+#[tokio::test]
+async fn row_883_ui_room_commands_add_no_tool_to_any_provider_catalog() {
+    for (provider, model) in [
+        ("claude", "sonnet"),
+        ("codex", "gpt-6.2-sol"),
+        ("opencode", OPENCODE),
+        ("antigravity", ANTIGRAVITY),
+    ] {
+        let (_, tools) = provider_catalog(provider, model, false).await;
+        let listed: Vec<String> = listed_names(&tools)
+            .into_iter()
+            .filter(|name| {
+                ["chariox.ui_changes", "chariox.ui_batch"]
+                    .iter()
+                    .any(|tool| name == tool || *name == tool.replace('.', "_"))
+            })
+            .collect();
+        assert!(listed.is_empty(), "{provider}: {listed:?}");
+    }
+}
+
 /// Row 1157: Camera is an on-demand room command found through `chariox.commands.docs`,
 /// so no provider's MCP catalog lists a `chariox.device.camera` tool.
 #[tokio::test]

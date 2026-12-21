@@ -20,6 +20,7 @@ import { AgentDot } from "../agent-pane.js"
 import { DataTable, sortRows, type DataTableColumn, type SortState } from "../data-table.js"
 import { Icon } from "../icon.js"
 import { ProviderIcon } from "../provider-icon.js"
+import { ActionControl } from "../action-control.js"
 import { RoomAgentMenu } from "../room-agent-menu.js"
 import { RoomSettingsMenu } from "../room-settings.js"
 import { inventoryTableStyles } from "../table-styles.js"
@@ -77,6 +78,8 @@ export interface AgentsPanelProps {
   readonly onToggleStatus?: (status: PersonAgentStatus) => void
   readonly search: string
   readonly onSearch: (text: string) => void
+  readonly hiddenOpen?: boolean
+  readonly onToggleHidden?: () => void
   readonly selected: string | null
   /** The search field takes the focus when the panel opens, but not when the panel takes over from its first paint. */
   readonly takeFocus: boolean
@@ -84,6 +87,8 @@ export interface AgentsPanelProps {
   /** Opens the agent's Room on it; from a search hit, the Room then shows that conversation line. */
   readonly onOpen: (row: PersonAgentRow, revealHit: RevealHit | null) => void
   readonly changeRoom: (room: AgentsPanelRoomRef, change: RoomChange) => Promise<boolean>
+  /** Settings at Archived Rooms: the expanded panel's last line, after Hidden (approved mock r9). */
+  readonly onSeeArchive: () => void
   /** The Rooms the person starred, as the shell's favorites keep them (`favoriteRoomKey`). */
   readonly favoriteRooms: readonly string[]
   readonly toggleFavorite: (room: AgentsPanelRoomRef) => void
@@ -98,7 +103,7 @@ export interface AgentsPanelProps {
   readonly onBack?: () => void
 }
 
-export function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, selected, takeFocus, startButton, onOpen, changeRoom, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
+export function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, hiddenOpen: controlledHidden, onToggleHidden, selected, takeFocus, startButton, onOpen, changeRoom, onSeeArchive, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
   const panel = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const thumbRef = useRef<HTMLDivElement>(null)
@@ -142,7 +147,9 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
   const hits = useAgentsSearch(navigator, search)
   // Opened from a matching line, the Room shows that line: the hit rides with the opening to the browser tab that shows the Room.
   const open = (row: PersonAgentRow, hit: AgentSearchHit | null) => onOpen(row, hit ? { agentId: row.agent_id, sequence: hit.sequence, line: hit.line, query } : null)
-  const [hiddenOpen, setHiddenOpen] = useState(false)
+  const [localHiddenOpen, setLocalHiddenOpen] = useState(false)
+  const hiddenOpen = controlledHidden ?? localHiddenOpen
+  const toggleHidden = onToggleHidden ?? (() => setLocalHiddenOpen(value => !value))
   const [menu, setMenu] = useState<Menu | null>(null)
   const [roomMenu, setRoomMenu] = useState<RoomMenu | null>(null)
   // A delete leaves at once and offers Undo until the kernel is asked (the product's pending deletes, as in the Room panel).
@@ -303,7 +310,7 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
   const hasWhere = view.show.room || view.show.project || view.show.machine
 
   const empty: ReactNode = view.empty === "none" ? <p className="agents-empty" data-empty="none">No agents yet.</p>
-    : view.empty === "filters" ? <div className="agents-empty" data-empty="filters"><p>No agents in this selection.</p><button type="button" className="prompt-setting" onClick={() => change(current => ({ ...current, filters: noAgentsPanelFilters }))}>Show all</button></div>
+    : view.empty === "filters" ? <div className="agents-empty" data-empty="filters"><p>No agents in this selection.</p><ActionControl action="panel.filter"><button type="button" className="prompt-setting" onClick={() => change(current => ({ ...current, filters: noAgentsPanelFilters }))}>Show all</button></ActionControl></div>
     : view.empty === "search" ? <p className="agents-empty" data-empty="search">Nothing matches “{query}”.</p>
     : null
   return (
@@ -351,7 +358,7 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
             sort={tableSort}
             onSortChange={setTableSort}
             hiddenOpen={hiddenOpen}
-            onToggleHidden={() => setHiddenOpen(value => !value)}
+            onToggleHidden={toggleHidden}
             query={query}
             selected={selected}
             rowMenu={rowMenu}
@@ -374,19 +381,19 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
             if (!collapsed && rowBudget <= 0) return null
             const visibleRows = collapsed || rowBudget === Infinity ? section.rows : section.rows.slice(0, rowBudget)
             if (!collapsed && rowBudget !== Infinity) rowBudget -= visibleRows.length
-            const toggleSection = section.hidden ? () => setHiddenOpen(value => !value) : isStatus ? () => onToggleStatus?.(section.key as PersonAgentStatus) : undefined
+            const toggleSection = section.hidden ? toggleHidden : isStatus ? () => onToggleStatus?.(section.key as PersonAgentStatus) : undefined
             return (
               <section key={section.key} className="agents-section" data-section={section.key}>
                 <header className="agents-section-header">
                   <SectionTitle label={section.label} count={section.rows.length} hidden={section.hidden} collapsible={isStatus} collapsed={collapsed} onToggle={toggleSection}
-                    opens={section.room !== undefined || section.project !== undefined} onOpen={() => { if (section.room) openRoom(section.room); else if (section.project) openProject(section.project) }} />
+                    openKind={section.project ? "project" : section.room ? "room" : undefined} onOpen={() => { if (section.room) openRoom(section.room); else if (section.project) openProject(section.project) }} />
                   {section.project ? <span className="agents-section-actions">
                     <FavoriteButton kind="project" name={section.project.name} favorite={pinnedProjects.includes(`${section.project.kernel_id}/${section.project.project_id}`)} toggle={() => toggleProjectPin(section.project!)} />
                   </span> : null}
                   {section.room ? <span className="agents-section-actions">
                     <FavoriteButton kind="room" name={section.room.name} favorite={favoriteRooms.includes(favoriteRoomKey(section.room.kernel_id, section.room.room_id))} toggle={() => toggleFavorite(section.room!)} />
-                    <button type="button" className="agents-section-action" data-tooltip="Room settings" aria-label={`Room settings: ${section.room.name}`} aria-haspopup="menu" onClick={event => { ensureAgentsPanelMoreStyles(); setRoomMenu({ room: section.room!, anchor: event.currentTarget }) }}><Icon name="settings" /></button>
-                    <button type="button" className="agents-section-action" data-tooltip="Archive Room" aria-label={`Archive Room ${section.room.name}`} aria-haspopup="menu" onClick={event => { ensureAgentsPanelMoreStyles(); setRoomMenu({ room: section.room!, anchor: event.currentTarget, action: "archive" }) }}><Icon name="archive" /></button>
+                    <ActionControl action="room.rename"><button type="button" className="agents-section-action" data-tooltip="Room settings" aria-label={`Room settings: ${section.room.name}`} aria-haspopup="menu" onClick={event => { ensureAgentsPanelMoreStyles(); setRoomMenu({ room: section.room!, anchor: event.currentTarget }) }}><Icon name="settings" /></button></ActionControl>
+                    <ActionControl action="room.archive"><button type="button" className="agents-section-action" data-tooltip="Archive Room" aria-label={`Archive Room ${section.room.name}`} aria-haspopup="menu" onClick={event => { ensureAgentsPanelMoreStyles(); setRoomMenu({ room: section.room!, anchor: event.currentTarget, action: "archive" }) }}><Icon name="archive" /></button></ActionControl>
                   </span> : null}
                 </header>
                 {collapsed ? null : visibleRows.map(({ row, hit }) => (
@@ -394,15 +401,21 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
                     <AgentRow row={row} where={rowPlace(view.show, row)} chip={chip} active={personAgentKey(row) === selected} menuOpen={rowMenu !== null && personAgentKey(rowMenu.row) === personAgentKey(row)} now={waitClock}
                       onMenu={anchorElement => { ensureAgentsPanelMoreStyles(); setRowMenu(current => current && personAgentKey(current.row) === personAgentKey(row) ? null : { row, anchor: anchorElement }) }}
                       onOpen={() => open(row, null)} />
-                    {hit ? <button type="button" className="nav-row agents-row-match" data-agent-match={personAgentKey(row)} onClick={() => open(row, hit)}>
+                    {hit ? <ActionControl action="room.open"><button type="button" className="nav-row agents-row-match" data-agent-match={personAgentKey(row)} onClick={() => open(row, hit)}>
                       <span><Highlight line={hit.line} query={query} /></span>
-                    </button> : null}
+                    </button></ActionControl> : null}
                   </Fragment>
                 ))}
               </section>
             )
           })
         })())}
+        {/* Archiving is the step after hiding, so its way back sits after Hidden; desktop compact has no room for it, phone shows it. */}
+        {width === "expanded" || place.phone ? <section className="agents-section" data-section="archive">
+          <header className="agents-section-header">
+            <ActionControl action="settings.open"><button type="button" className="agents-section-toggle" data-action="see-archive" onClick={onSeeArchive}><span>See archive</span><Icon name="chevron" /></button></ActionControl>
+          </header>
+        </section> : null}
       </div>
       <div ref={thumbRef} className="agents-scroll-thumb" aria-hidden="true" />
       </div>
@@ -411,7 +424,7 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
         return (
           <div key={`${entry.agent.kernelId}/${entry.agent.sessionId}/${entry.agent.agentId}`} className="toast" role="status" data-undo-delete={entry.agent.agentId}>
             <span>{`${row?.name ?? "Agent"} deleted`}</span>
-            <button type="button" className="window-tab-action" data-action="undo-delete" onClick={() => navigator.prompts.undoDelete(entry.agent)}>Undo</button>
+            <ActionControl action="agent.undo_delete"><button type="button" className="window-tab-action" data-action="undo-delete" onClick={() => navigator.prompts.undoDelete(entry.agent)}>Undo</button></ActionControl>
           </div>
         )
       })}
@@ -430,11 +443,9 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
 }
 
 function FilterButton({ label, value, open, onClick, plain = false }: { readonly label: string; readonly value: string; readonly open: boolean; readonly onClick: (event: React.MouseEvent<HTMLElement>) => void; readonly plain?: boolean }) {
-  return (
-    <button type="button" className={`prompt-setting agents-filter${plain ? " plain" : ""}${value !== "All" && !plain ? " set" : ""}`} data-filter={label} aria-haspopup="menu" aria-expanded={open} onClick={onClick}>
-      <span className="agents-filter-label">{label}</span><span className="agents-filter-value">{value}</span><Icon name="chevron" />
-    </button>
-  )
+  const props = { type: "button" as const, className: `prompt-setting agents-filter${plain ? " plain" : ""}${value !== "All" && !plain ? " set" : ""}`, "data-filter": label, "aria-haspopup": "menu" as const, "aria-expanded": open, onClick }
+  const body = <><span className="agents-filter-label">{label}</span><span className="agents-filter-value">{value}</span><Icon name="chevron" /></>
+  return plain ? <ActionControl action="panel.group"><button {...props}>{body}</button></ActionControl> : <ActionControl action="panel.filter"><button {...props}>{body}</button></ActionControl>
 }
 
 /** The compact filter popover: the Room panel's row-options menu with one row per choice; each opens its list beside it. */
@@ -458,10 +469,11 @@ function FilterPopover({ anchor, values, group, open, onRow, close }: {
   }, [anchor])
   useChoiceMenu(anchor, panel, () => { if (!lastDown.current?.closest?.(".agents-filter-menu")) close() }, values)
   const host = anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
-  const row = (kind: "machine" | "project" | "room" | "group", label: string, value: string) =>
-    <button type="button" role="menuitem" className={`agent-option-row agents-filter-row${open === kind ? " open" : ""}`} data-filter-row={kind} aria-haspopup="menu" aria-expanded={open === kind} aria-label={`${label}: ${value}`} onClick={onRow(kind)}>
-      <span>{label}</span><strong>{value}</strong><Icon name="chevron" />
-    </button>
+  const row = (kind: "machine" | "project" | "room" | "group", label: string, value: string) => {
+    const props = { type: "button" as const, role: "menuitem" as const, className: `agent-option-row agents-filter-row${open === kind ? " open" : ""}`, "data-filter-row": kind, "aria-haspopup": "menu" as const, "aria-expanded": open === kind, "aria-label": `${label}: ${value}`, onClick: onRow(kind) }
+    const body = <><span>{label}</span><strong>{value}</strong><Icon name="chevron" /></>
+    return kind === "group" ? <ActionControl action="panel.group"><button {...props}>{body}</button></ActionControl> : <ActionControl action="panel.filter"><button {...props}>{body}</button></ActionControl>
+  }
   return createPortal(<div ref={panel} className="provider-menu agent-options-menu agent-row-options-menu agents-filter-popover" role="menu" tabIndex={-1} aria-label="Filter and group">
     <div className="agent-option-list">
       {row("machine", "Machine", values.machine)}
@@ -537,14 +549,14 @@ function ExpandedAgentsTable({
               <td colSpan={columns.length}>
                 <div className="agents-section-header">
                   <SectionTitle label={section.label} count={section.rows.length} hidden={section.hidden} collapsible={isStatus} collapsed={collapsed} onToggle={toggleSection}
-                    opens={section.room !== undefined || section.project !== undefined} onOpen={() => { if (section.room) openRoom(section.room); else if (section.project) openProject(section.project) }} />
+                    openKind={section.project ? "project" : section.room ? "room" : undefined} onOpen={() => { if (section.room) openRoom(section.room); else if (section.project) openProject(section.project) }} />
                   {section.project ? <span className="agents-section-actions">
                     <FavoriteButton kind="project" name={section.project.name} favorite={pinnedProjects.includes(`${section.project.kernel_id}/${section.project.project_id}`)} toggle={() => toggleProjectPin(section.project!)} />
                   </span> : null}
                   {section.room ? <span className="agents-section-actions">
                     <FavoriteButton kind="room" name={section.room.name} favorite={favoriteRooms.includes(favoriteRoomKey(section.room.kernel_id, section.room.room_id))} toggle={() => toggleFavorite(section.room!)} />
-                    <button type="button" className="agents-section-action" data-tooltip="Room settings" aria-label={`Room settings: ${section.room.name}`} aria-haspopup="menu" onClick={event => onRoomMenu({ room: section.room!, anchor: event.currentTarget })}><Icon name="settings" /></button>
-                    <button type="button" className="agents-section-action" data-tooltip="Archive Room" aria-label={`Archive Room ${section.room.name}`} aria-haspopup="menu" onClick={event => onRoomMenu({ room: section.room!, anchor: event.currentTarget, action: "archive" })}><Icon name="archive" /></button>
+                    <ActionControl action="room.rename"><button type="button" className="agents-section-action" data-tooltip="Room settings" aria-label={`Room settings: ${section.room.name}`} aria-haspopup="menu" onClick={event => onRoomMenu({ room: section.room!, anchor: event.currentTarget })}><Icon name="settings" /></button></ActionControl>
+                    <ActionControl action="room.archive"><button type="button" className="agents-section-action" data-tooltip="Archive Room" aria-label={`Archive Room ${section.room.name}`} aria-haspopup="menu" onClick={event => onRoomMenu({ room: section.room!, anchor: event.currentTarget, action: "archive" })}><Icon name="archive" /></button></ActionControl>
                   </span> : null}
                 </div>
               </td>
@@ -564,7 +576,7 @@ function ExpandedAgentsTable({
           <Fragment key={key}>
             <tr className={`agents-table-row${menuOpen ? " menu-open" : ""}`} data-agent-row={key}>
               <td>
-                <button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={key} data-status={dot} aria-pressed={active} onClick={() => onOpen(row, null)}>
+                <ActionControl action="room.open"><button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={key} data-status={dot} aria-pressed={active} onClick={() => onOpen(row, null)}>
                   <span className="room-agent-content agents-cell-agent">
                     <span className="room-agent-primary" data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={dot === "idle" && settled !== null && Date.now() - settled >= 60_000 ? "true" : undefined}>{dot !== "idle" || settled === null || Date.now() - settled < 60_000 ? null : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${formatElapsed(settled)} ago`}>{formatElapsed(settled)}</time>}<AgentDot status={dot} /></span></span>
                     <span className="room-agent-secondary">
@@ -572,7 +584,7 @@ function ExpandedAgentsTable({
                       <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
                     </span>
                   </span>
-                </button>
+                </button></ActionControl>
               </td>
               <td>
                 <span className="agents-cell-where">
@@ -588,16 +600,16 @@ function ExpandedAgentsTable({
                 {shown?.burnText ?? <span className="agents-usage-empty">—</span>}
               </td>
               <td data-actions="">
-                <button type="button" className="room-agent-menu-trigger" data-action="room-agent-menu" aria-label={`Options for ${row.name}`} aria-haspopup="menu" aria-expanded={menuOpen}
-                  onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); const anchor = event.currentTarget; onRowMenu(current => current && personAgentKey(current.row) === key ? null : { row, anchor }) }}><Icon name="more-vertical" /></button>
+                <ActionControl action="agent.setting"><button type="button" className="room-agent-menu-trigger" data-action="room-agent-menu" aria-label={`Options for ${row.name}`} aria-haspopup="menu" aria-expanded={menuOpen}
+                  onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); const anchor = event.currentTarget; onRowMenu(current => current && personAgentKey(current.row) === key ? null : { row, anchor }) }}><Icon name="more-vertical" /></button></ActionControl>
               </td>
             </tr>
             {hit ? (
               <tr className="agents-table-match-row">
                 <td colSpan={columns.length}>
-                  <button type="button" className="nav-row agents-row-match" data-agent-match={key} onClick={() => onOpen(row, hit)}>
+                  <ActionControl action="room.open"><button type="button" className="nav-row agents-row-match" data-agent-match={key} onClick={() => onOpen(row, hit)}>
                     <span><Highlight line={hit.line} query={query} /></span>
-                  </button>
+                  </button></ActionControl>
                 </td>
               </tr>
             ) : null}
@@ -633,10 +645,12 @@ function MultiChooser({ anchor, beside, label, choices, chosen, choose, close, a
   const host = anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
   return createPortal(<div ref={panel} className="provider-menu agent-option-submenu agents-filter-menu" role="menu" tabIndex={-1} aria-label={label}>
     <div className="agent-option-choices">
-      {single ? null : <button type="button" role="menuitemcheckbox" aria-checked={all} className={`agent-option-choice${all ? " selected" : ""}`} data-value="" onClick={() => choose(null)}><span>All</span></button>}
+      {single ? null : <ActionControl action="panel.filter"><button type="button" role="menuitemcheckbox" aria-checked={all} className={`agent-option-choice${all ? " selected" : ""}`} data-value="" onClick={() => choose(null)}><span>All</span></button></ActionControl>}
       {choices.map(choice => {
         const on = chosen.includes(choice.value)
-        return <button key={choice.value} type="button" role={single ? "menuitemradio" : "menuitemcheckbox"} aria-checked={on} data-value={choice.value} className={`agent-option-choice${on ? " selected" : ""}`} onClick={() => choose(choice.value)}><span>{choice.label}</span></button>
+        const props = { type: "button" as const, role: (single ? "menuitemradio" : "menuitemcheckbox") as "menuitemradio" | "menuitemcheckbox", "aria-checked": on, "data-value": choice.value, className: `agent-option-choice${on ? " selected" : ""}`, onClick: () => choose(choice.value) }
+        const body = <span>{choice.label}</span>
+        return single ? <ActionControl key={choice.value} action="panel.group"><button {...props}>{body}</button></ActionControl> : <ActionControl key={choice.value} action="panel.filter"><button {...props}>{body}</button></ActionControl>
       })}
     </div>
   </div>, host)
@@ -645,5 +659,6 @@ function MultiChooser({ anchor, beside, label, choices, chosen, choose, close, a
 /** A Room's or Project's header star: the same favorites (pinned Projects) the Desktop's tiles show. */
 function FavoriteButton({ kind, name, favorite, toggle }: { readonly kind: "room" | "project"; readonly name: string; readonly favorite: boolean; readonly toggle: () => void }) {
   const label = favorite ? "Remove from favorites" : "Add to favorites"
-  return <button type="button" className="agents-section-action" data-action={`favorite-${kind}`} data-tooltip={label} aria-label={`${label}: ${name}`} aria-pressed={favorite} onClick={toggle}><Icon name="star" /></button>
+  const props = { type: "button" as const, className: "agents-section-action", "data-action": `favorite-${kind}`, "data-tooltip": label, "aria-label": `${label}: ${name}`, "aria-pressed": favorite, onClick: toggle }
+  return kind === "project" ? <ActionControl action="project.pin"><button {...props}><Icon name="star" /></button></ActionControl> : <ActionControl action="room.star"><button {...props}><Icon name="star" /></button></ActionControl>
 }

@@ -4,7 +4,7 @@ import { useAppVisibility } from "./data/use-messages-unread.js"
 // The Apps tile's sheet: everything on the selected machine, as the Desktop's tiles: the built-in apps, then the Chariox Apps
 // installed on that machine. The search field on top filters by name as the person types. A tile opens its app the
 // way its dock tile does; a tile's menu (right click on desktop, long press on phone) keeps it in the dock, removes it, or uninstalls non-system Apps.
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
 import { desktopAppsResource, type DesktopApp, type OutlineKernel } from "@chariox/terminal-domain"
 
@@ -15,6 +15,8 @@ import { AppTile, InstalledAppIcon, TileBadge, TileMenu, dockMenuId, tileLabel, 
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
 import { useTileLongPress } from "./use-tile-long-press.js"
+import { overviewStyles } from "./overview-styles.js"
+import { installOverviewStyles } from "./shell-sheets.js"
 
 function toLauncherEntry(kernel: OutlineKernel, app: DesktopApp): MachineAppEntry {
   return {
@@ -55,12 +57,16 @@ function LauncherInstalledTile({ app, onOpen, onMenu }: {
   )
 }
 
-export function AppsLauncher({ kernel, kept, badges, open, openApp, keep, remove, onDeleteApp, modalOpen = false, onClose }: {
+// The launcher is a `.shortcut-sheet`: its header and width are the overview sheet's, which may not have loaded yet.
+installOverviewStyles(overviewStyles)
+
+export function AppsLauncher({ kernel, kept, badges, open, initialQuery, openApp, keep, remove, onDeleteApp, modalOpen = false, onClose }: {
   /** The selected machine. */
   readonly kernel: OutlineKernel | null
   readonly kept: readonly string[]
   readonly badges: Readonly<Record<string, number>>
   readonly open: ReadonlySet<string>
+  readonly initialQuery?: string
   readonly openApp: (app: DockApp) => void
   readonly keep: (id: string, index?: number) => void
   readonly remove: (id: string) => void
@@ -69,7 +75,8 @@ export function AppsLauncher({ kernel, kept, badges, open, openApp, keep, remove
   readonly modalOpen?: boolean
   readonly onClose: (opened: { readonly kernelId: OutlineKernel["id"]; readonly installationId: string; readonly name: string } | null) => void
 }) {
-  const [query, setQuery] = useState("")
+  const [query, setQuery] = useState(initialQuery ?? "")
+  useEffect(() => { if (initialQuery !== undefined) setQuery(initialQuery) }, [initialQuery])
   const [menu, setMenu] = useState<DockMenu | null>(null)
   const grid = useRef<HTMLDivElement | null>(null)
   const installed = useResource(desktopAppsResource, kernel?.id ?? null, undefined)
