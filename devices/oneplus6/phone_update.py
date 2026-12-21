@@ -1,4 +1,6 @@
 #!/usr/bin/python3 -I
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Update an already provisioned OnePlus from a trusted, unpacked phone image."""
 import argparse
 import ast
@@ -126,6 +128,9 @@ def release_files(user, home, root, *, kiosk, bundle):
     for name in ("libavcodec.so.61", "libavutil.so.59", "COPYING.LGPLv2.1", "FFMPEG-NOTICE.txt"):
         source = "lib/chariox/display-codecs/" + name
         files.append(File(source, local / source, "chariox-kernel", user=True))
+    if (bundle / "devices/oneplus6.json").is_file():
+        # The device pack manifest the kernel reads at start (device service v1).
+        files.append(File("devices/oneplus6.json", root / "usr/lib/chariox/devices/oneplus6.json", "chariox-kernel"))
     files.append(File("local-linux/start-kernel.sh", local / "lib/chariox/start-kernel.sh", "chariox-kernel", 0o755, True))
     files.append(File("local-linux/chariox-kernel.service", user_units / "chariox-kernel.service", "chariox-kernel", user=True))
     return files

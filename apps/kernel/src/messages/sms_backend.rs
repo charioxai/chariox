@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! ModemManager SMS backend over system D-Bus (`org.freedesktop.ModemManager1.Modem.Messaging`
 //! and `org.freedesktop.ModemManager1.Sms`) plus an in-memory mock backend for tests.
 use crate::error::DaemonError;
@@ -680,6 +682,18 @@ pub mod linux_dbus {
 }
 
 pub fn default_sms_backend() -> Arc<dyn SmsBackend> {
+    sms_backend_for(&crate::device_interface::DeviceRegistry::of_this_machine())
+}
+
+/// SMS on this machine: a device pack's `sms` program when one declares it, else ModemManager on Linux.
+pub fn sms_backend_for(devices: &crate::device_interface::DeviceRegistry) -> Arc<dyn SmsBackend> {
+    #[cfg(unix)]
+    if let Some(socket) = devices.socket(crate::device_interface::Service::Sms) {
+        return Arc::new(crate::device_interface::SocketSmsBackend::new(
+            crate::device_interface::PackClient::new(crate::device_interface::Service::Sms, socket),
+        ));
+    }
+    let _ = devices;
     #[cfg(target_os = "linux")]
     {
         Arc::new(linux_dbus::ZbusModemSmsBackend)

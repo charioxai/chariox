@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel voice: spoken output (text-to-speech) and voice capability discovery.
 use super::*;
 

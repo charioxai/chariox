@@ -691,6 +691,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chariox-device-interface"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "chariox-event-protocol"
 version = "0.1.0"
 dependencies = [
@@ -717,6 +726,7 @@ dependencies = [
  "chariox-app-package",
  "chariox-app-runtime",
  "chariox-app-wasm-worker",
+ "chariox-device-interface",
  "chariox-event-protocol",
  "chariox-kernel-display",
  "chariox-relay",

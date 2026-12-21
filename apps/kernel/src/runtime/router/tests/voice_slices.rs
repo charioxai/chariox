@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Rows 1142–1143: the `voice` and `slices` room commands. Each runs the same kernel request the
 //! person's Voice/Dictation settings and Slices page use, is found through
 //! chariox.commands.docs/search rather than listed as a tool, and keeps secrets with the person.

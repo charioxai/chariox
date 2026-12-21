@@ -813,3 +813,46 @@ test("relay bridge requires Desktop session cookie, exact Host/Origin, wss:// re
   assert.match(receivedUpgradeHeaders, /\/v1\/relay\?chariox_transport=chunks-v2/)
   assert.equal(receivedUpgradeHeaders.includes(loopback.sessionCookieName), false, "Desktop session cookie must never leak to remote relay")
 })
+
+test("Desktop shell document CSP permits Mirror2 blob webfonts, PDF blob frames, and blob/data media while keeping remote frames and App View HOST_CSP locked", async t => {
+  const server = await startDesktopLoopbackServer({ webDistRoot: builtWebDist, launchNonce: "csp-parity-nonce" })
+  t.after(async () => { await server.close() })
+
+  const launch = await rawHttp({
+    port: server.port,
+    path: DESKTOP_LAUNCH_PATH,
+    method: "POST",
+    headers: { Host: server.host, Origin: "null", "Content-Type": "application/x-www-form-urlencoded" },
+    body: "nonce=csp-parity-nonce",
+  })
+  assert.equal(launch.status, 200)
+  const setCookie = Array.isArray(launch.headers["set-cookie"]) ? launch.headers["set-cookie"][0] : launch.headers["set-cookie"]
+  assert.ok(setCookie)
+  const sessionCookie = setCookie.split(";")[0]!
+
+  const terminalDoc = await rawHttp({
+    port: server.port,
+    path: server.terminalPath,
+    headers: { Host: server.host, Origin: server.origin, Cookie: sessionCookie },
+  })
+  assert.equal(terminalDoc.status, 200)
+  const csp = String(terminalDoc.headers["content-security-policy"] ?? "")
+  assert.match(csp, /(?:^|;\s*)font-src 'self' data: blob:(?:;|$)/, "Mirror2 kernel browser feed webfonts require font-src blob:")
+  assert.match(csp, /(?:^|;\s*)media-src 'self' blob: data:(?:;|$)/, "Desktop shell audio/media playback requires media-src blob: data:")
+  assert.match(csp, /(?:^|;\s*)frame-src 'self' blob:(?:;|$)/, "Files PDF viewer requires frame-src 'self' blob:")
+  assert.doesNotMatch(csp, /frame-src[^;]*(?:https?:|\*|data:)/, "Desktop shell frame-src must never permit remote or data: frames")
+  assert.match(csp, /(?:^|;\s*)object-src 'none'(?:;|$)/)
+  assert.match(csp, /(?:^|;\s*)frame-ancestors 'none'(?:;|$)/)
+
+  // Untrusted App View host retains its strict build-owned HOST_CSP unchanged.
+  const appHost = await rawHttp({
+    port: server.port,
+    path: APP_VIEW_HOST_PATH,
+    headers: { Host: server.host, Cookie: sessionCookie },
+  })
+  assert.equal(appHost.status, 200)
+  const hostCsp = String(appHost.headers["content-security-policy"] ?? "")
+  assert.match(hostCsp, /default-src 'none'/)
+  assert.match(hostCsp, /connect-src 'none'/)
+  assert.doesNotMatch(hostCsp, /frame-src[^;]*blob:/)
+})
