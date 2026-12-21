@@ -2337,7 +2337,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const view = owner.ownerDocument?.defaultView ?? window;
       const b = owner.getBoundingClientRect(), style = view.getComputedStyle(owner);
       for (let a = owner, d = 0; a && d < DEPTH; d++, a = flatAncestor(a)) {
-        if (nonAxisAlignedTransform(view.getComputedStyle(a))) throw new Error('mirror2 transformed frame');
+        const st = a === owner ? style : view.getComputedStyle(a);
+        if (a !== owner && st.display === 'contents') continue;
+        if (nonAxisAlignedTransform(st)) throw new Error('mirror2 transformed frame');
       }
       const sx = owner.offsetWidth > 0 ? b.width / owner.offsetWidth : 1, sy = owner.offsetHeight > 0 ? b.height / owner.offsetHeight : 1;
       return { x: b.x + (owner.clientLeft + (parseFloat(style.paddingLeft) || 0)) * sx, y: b.y + (owner.clientTop + (parseFloat(style.paddingTop) || 0)) * sy, sx, sy };

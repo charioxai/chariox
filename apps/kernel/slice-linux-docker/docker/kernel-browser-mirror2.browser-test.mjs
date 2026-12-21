@@ -4369,6 +4369,7 @@ test('row 1449: frameStep refuses CSS rotate, flipped scale, 3D rotate, and rota
     <iframe id="rot3d" src="/btn" style="position:fixed;left:310px;top:110px;width:120px;height:60px;border:0;transform:rotateY(45deg)"></iframe>
     <iframe id="scaled" src="/btn" style="position:fixed;left:160px;top:110px;width:120px;height:60px;border:0;transform:scale(0.5);transform-origin:0 0"></iframe>
     <div style="position:fixed;left:10px;top:210px;transform:translate3d(0,0,1px)"><iframe id="gpuFlat" src="/btn" style="width:120px;height:60px;border:0"></iframe></div>
+    <div style="display:contents;rotate:30deg"><iframe id="contentsAnc" src="/btn" style="position:fixed;left:160px;top:210px;width:120px;height:60px;border:0"></iframe></div>
   </body></html>`,
   async ({ host, next, subscription_id }) => {
     await settle(250);
@@ -4377,7 +4378,7 @@ test('row 1449: frameStep refuses CSS rotate, flipped scale, 3D rotate, and rota
     const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
       const obs = ${stream.world.ref};
       const btn = fid => obs.idOfNode.call(document.getElementById(fid).contentDocument.getElementById('b'));
-      return { rot: btn('rot'), flip: btn('flip'), flipProp: btn('flipProp'), rotAnc: btn('rotAnc'), rot3d: btn('rot3d'), scaled: btn('scaled'), gpuFlat: btn('gpuFlat') };
+      return { rot: btn('rot'), flip: btn('flip'), flipProp: btn('flipProp'), rotAnc: btn('rotAnc'), rot3d: btn('rot3d'), scaled: btn('scaled'), gpuFlat: btn('gpuFlat'), contentsAnc: btn('contentsAnc') };
     })()`);
     for (const [k, v] of Object.entries(ids)) assert.ok(v, `missing mirrored button id for ${k}`);
 
@@ -4396,6 +4397,9 @@ test('row 1449: frameStep refuses CSS rotate, flipped scale, 3D rotate, and rota
     assert.ok(okRes.pt.x >= 160 && okRes.pt.x <= 220 && okRes.pt.y >= 110 && okRes.pt.y <= 140, `scaled point out of bounds: ${JSON.stringify(okRes.pt)}`);
     const flatRes = await tryPoint(ids.gpuFlat);
     assert.equal(flatRes.ok, true, `translate3d(0,0,1px) ancestor iframe must still map points, got ${JSON.stringify(flatRes)}`);
+    const contentsRes = await tryPoint(ids.contentsAnc);
+    assert.equal(contentsRes.ok, true, `display:contents rotated ancestor must NOT block frame point mapping, got ${JSON.stringify(contentsRes)}`);
+    assert.ok(contentsRes.pt.x >= 160 && contentsRes.pt.x <= 280 && contentsRes.pt.y >= 210 && contentsRes.pt.y <= 270, `contentsAnc point out of bounds: ${JSON.stringify(contentsRes.pt)}`);
   },
   {
     '/btn': {
