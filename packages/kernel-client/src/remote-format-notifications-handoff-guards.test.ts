@@ -87,6 +87,6 @@ test("executeWorkflowNotificationTrigger guards missing publication lists and ha
   assert.equal(result.ok, false)
   assert.match(result.message ?? "", /select a workflow/)
 
-  assert.equal(handoffReasonLabel("toString" as HandoffReason), "Your confirmation is required")
+  assert.equal(handoffReasonLabel("toString" as HandoffReason), "Your authorization is required")
   assert.equal(handoffReasonLabel("human_verification"), "A human verification is required")
 })

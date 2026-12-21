@@ -72,7 +72,7 @@ const HANDOFF_REASON_LABELS: Record<HandoffReason, string> = {
 export function handoffReasonLabel(reason: HandoffReason): string {
   return Object.hasOwn(HANDOFF_REASON_LABELS, reason)
     ? HANDOFF_REASON_LABELS[reason]
-    : "Your confirmation is required"
+    : HANDOFF_REASON_LABELS.owner_authorization
 }
 
 /** The intended change as diff lines: `+` add, `-` remove, ` ` keep. */
