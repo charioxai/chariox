@@ -37,7 +37,6 @@
  {"path":"packages/kernel-client/src/prompt-meta.ts","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
  {"path":"packages/kernel-client/src/prompt-provider-selection.ts","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
  {"path":"packages/kernel-client/src/provider-account-capacity.ts","count":3,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
- {"path":"packages/kernel-client/src/shell-core.ts","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
  {"path":"scripts/drills/catalog-continuation-restart.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
  {"path":"scripts/drills/inbox-peer-acceptance.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
  {"path":"scripts/drills/message-task-continuity.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
