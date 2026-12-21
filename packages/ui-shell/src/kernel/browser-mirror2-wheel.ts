@@ -310,7 +310,7 @@ export class Mirror2Wheel {
       const nextHost = (): Element | null => {
         if (!chainable || !topDoc || doc === topDoc) return null
         const frame = doc.defaultView?.frameElement as Element | null
-        return frame && frame.ownerDocument !== doc ? frame.parentElement ?? ((frame.getRootNode() as ShadowRoot).host ?? null) : null
+        return frame && frame.ownerDocument !== doc ? flatParent(frame) : null
       }
       if (!top) {
         const parent = nextHost()

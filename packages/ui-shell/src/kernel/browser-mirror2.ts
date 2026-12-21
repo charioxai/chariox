@@ -1702,6 +1702,13 @@ export class BrowserMirror2Renderer {
   private clearDeferredScrollFlush(): void {
     if (this.deferredFlushTimer !== undefined) { clearTimeout(this.deferredFlushTimer); this.deferredFlushTimer = undefined }
   }
+  private composedWheelParent(el: Element, rootDoc: Document | null): Element | null {
+    const inDoc = el.assignedSlot ?? el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)
+    if (inDoc) return inDoc
+    if (!rootDoc || el.ownerDocument === rootDoc) return null
+    const frame = el.ownerDocument.defaultView?.frameElement as Element | null
+    return frame && frame.ownerDocument !== el.ownerDocument ? frame : null
+  }
   private wheelOwner(hitTarget: Element | null, doc: Document, dx: number, dy: number): Element | null {
     const view = doc.defaultView
     if (!hitTarget || !view) return null
@@ -1712,16 +1719,30 @@ export class BrowserMirror2Renderer {
       return delta > 0 ? pos < max - 0.5 : pos > 0.5
     }
     const scrollable = (ov: string): boolean => ov === 'auto' || ov === 'scroll' || ov === 'overlay'
-    for (let el: Element | null = hitTarget; el; el = el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)) {
-      if (el === doc.scrollingElement || el === doc.documentElement || el === doc.body) continue
-      const style = view.getComputedStyle(el)
+    for (let el: Element | null = hitTarget, depth = 0; el && depth < 512; el = this.composedWheelParent(el, this.doc), depth++) {
+      const curDoc = el.ownerDocument, curView = curDoc.defaultView
+      if (!curView) continue
+      if (el === curDoc.scrollingElement || el === curDoc.documentElement || el === curDoc.body) {
+        if (el === curDoc.documentElement && curDoc !== this.doc) {
+          const frameScrolling = curView.frameElement?.getAttribute?.('scrolling')?.trim() ?? ''
+          if (!/^(?:no|noscroll|off)$/i.test(frameScrolling)) {
+            const curTop = curDoc.scrollingElement ?? curDoc.documentElement
+            if (curTop && (canMove(curTop, 'x', dx) || canMove(curTop, 'y', dy))) return curTop
+            const rootOverscroll = curView.getComputedStyle(curDoc.documentElement).overscrollBehavior
+            if (rootOverscroll !== 'auto auto' && rootOverscroll !== 'auto') return curTop
+          }
+        }
+        continue
+      }
+      const style = curView.getComputedStyle(el)
       const sx = scrollable(style.overflowX) && el.scrollWidth > el.clientWidth
       const sy = scrollable(style.overflowY) && el.scrollHeight > el.clientHeight
       if (!sx && !sy) continue
       if (sx && canMove(el, 'x', dx) || sy && canMove(el, 'y', dy)) return el
       if (style.overscrollBehavior !== 'auto auto' && style.overscrollBehavior !== 'auto') return el
     }
-    const top = doc.scrollingElement ?? doc.documentElement
+    const topDoc = this.doc ?? doc
+    const top = topDoc.scrollingElement ?? topDoc.documentElement
     return top && (canMove(top, 'x', dx) || canMove(top, 'y', dy)) ? top : null
   }
   private clearScrollOwnership(): void {
@@ -2129,12 +2150,12 @@ export class BrowserMirror2Renderer {
       }
       if (!forward) {
         const hitTarget = target(event)
+        const rootDoc = this.doc, rootView = rootDoc?.defaultView
         const candidates: Array<{ el: Element; left: number; top: number }> = []
-        for (let el = hitTarget; el; el = el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)) {
+        for (let el: Element | null = hitTarget, depth = 0; el && depth < 512; el = this.composedWheelParent(el, rootDoc), depth++) {
           candidates.push({ el, left: el.scrollLeft, top: el.scrollTop })
         }
         const x = view.scrollX, y = view.scrollY
-        const rootDoc = this.doc, rootView = rootDoc?.defaultView
         const rx = rootView?.scrollX ?? 0, ry = rootView?.scrollY ?? 0
         const taken = this.wheel.take(wheel, hitTarget, undefined, this.pageWheel ? undefined : (rootDoc ?? undefined))
         if (taken === 'scrolled') event.preventDefault()
