@@ -646,12 +646,13 @@ export class BrowserMirror2Renderer {
     }
     return this.commitLocalEcho(id, field, current, start, end, nextValue, nextCaret)
   }
-  // A paste, typed text or ranged cut echoed at once in a plain text control (CRLF folded as the control would).
+  // A paste, typed text or ranged cut echoed at once in a plain text control (line breaks folded as the control
+  // would: Chromium's single-line field drops trailing breaks and turns each inner one into a space).
   private applyLocalTextEcho(active: Element | null, replacement: string, chunks = 1): string | undefined {
     const target = this.echoField(active)
     if (!target) return undefined
     const { id, field, local, start, end } = target
-    const normalized = local === 'input' ? replacement.replace(/\r\n?|\n/g, '') : replacement.replace(/\r\n?/g, '\n')
+    const normalized = local === 'input' ? replacement.replace(/[\r\n]+$/, '').replace(/\r\n|\r|\n/g, ' ') : replacement.replace(/\r\n?/g, '\n')
     if (normalized === '' && start === end) return undefined
     const current = field.value
     const nextValue = current.slice(0, start) + normalized + current.slice(end)
@@ -3531,6 +3532,9 @@ const ADDRESSED: Partial<Record<Mirror2Action['kind'], string[]>> = { click: ['n
 const LOST_MS = 1000
 // A viewer with no input and no page change for this long is idle: one credit, parked for the idle wait.
 const IDLE_AFTER_MS = 3000
+// A snapshot the kernel has not marked complete (still draining, or a page whose load never finishes) keeps the
+// full window only this long after the last change, so a stuck `readyState` cannot keep the view from going idle.
+const INCOMPLETE_SNAPSHOT_IDLE_AFTER_MS = 15_000
 // Credit-gated push: `credits` long-poll requests stay outstanding; packets
 // apply strictly in sequence. A lasting gap or repeated failure asks for a fresh snapshot.
 function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
@@ -3684,7 +3688,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   const terminal = (error: unknown): boolean => unavailable(error) || (error instanceof Error && ((error as Error & {code?:unknown}).code === 'user_domain_stale_reference' || /stale or foreign mirror|MD-2: (?:browser operation failed: |host browser operation failed; refresh state or check host browser readiness \()[A-Za-z0-9_ .:-]*\bmirror_subscription_retired\b/.test(error.message)))
   const retired = (error: unknown): boolean => error instanceof Error && /MD-2: (?:browser operation failed: |host browser operation failed; refresh state or check host browser readiness \()Error stale_document_reference\b/.test(error.message)
   const fatal = (error: unknown): boolean => error instanceof Error && /(invalid|unsafe|foreign|executable|active|protected|mirror resource digest|mirror packet bounds)/.test(error.message)
-  const idle = (): boolean => (!base || base.snapshot_complete === true) && performance.now() - activeAt > IDLE_AFTER_MS
+  const idle = (): boolean => performance.now() - activeAt > (!base || base.snapshot_complete === true ? IDLE_AFTER_MS : INCOMPLETE_SNAPSHOT_IDLE_AFTER_MS)
   const credit = (): void => {
     const reset = wantReset && !resetOutstanding, resend = !reset && wantResend && !resendOutstanding && applied > 0, generation = failGeneration
     if (reset) resetOutstanding = true

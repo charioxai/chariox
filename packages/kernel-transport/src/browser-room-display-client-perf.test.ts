@@ -77,6 +77,7 @@ test("BrowserRoomDisplayClient reuses shared TextEncoder and TextDecoder across 
     )
     assert.equal(encoderConstructions, 0, "bindRelayIdentity must reuse a shared TextEncoder")
 
+    const states: string[] = []
     const session = client.connect({
       endpoint: {
         url: "wss://relay.example.test/display/stream-perf",
@@ -85,7 +86,7 @@ test("BrowserRoomDisplayClient reuses shared TextEncoder and TextDecoder across 
         peerPublicKey: kernelKeypair.publicKeyBase64,
       },
       canvas: {} as HTMLCanvasElement,
-      onState: () => {},
+      onState: (state) => states.push(state.status),
     })
 
     for (let i = 0; i < 50 && sockets.length === 0; i += 1) await new Promise((r) => setTimeout(r, 5))
@@ -95,7 +96,8 @@ test("BrowserRoomDisplayClient reuses shared TextEncoder and TextDecoder across 
     for (let i = 0; i < 50 && socket.sent.length < 1; i += 1) await new Promise((r) => setTimeout(r, 5))
     assert.equal(socket.sent.length, 1)
 
-    // Pre-encrypt 4 VIDEO_STARTED packets before resetting decoder counter.
+    // Pre-encrypt 3 VIDEO_STARTED packets and a final VIDEO_STOPPED (the observable end of the run) before
+    // resetting the decoder counter.
     const encryptedPackets: ArrayBuffer[] = []
     const enc = new OriginalTextEncoder()
     for (let seq = 0; seq < 4; seq += 1) {
@@ -109,7 +111,7 @@ test("BrowserRoomDisplayClient reuses shared TextEncoder and TextDecoder across 
           sequence: seq,
           kind: "text",
           final_fragment: true,
-          data_base64: Buffer.from("VIDEO_STARTED", "utf8").toString("base64"),
+          data_base64: Buffer.from(seq < 3 ? "VIDEO_STARTED" : "VIDEO_STOPPED", "utf8").toString("base64"),
         }),
       )
       const bytes = enc.encode(JSON.stringify(payload))
@@ -120,6 +122,11 @@ test("BrowserRoomDisplayClient reuses shared TextEncoder and TextDecoder across 
     for (const data of encryptedPackets) {
       socket.emit("message", new MessageEvent("message", { data }))
     }
+    for (let i = 0; i < 200 && !states.includes("degraded") && !states.includes("error"); i += 1) {
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    assert.ok(!states.includes("error"), `the display channel rejected a kernel fragment: ${states.join(", ")}`)
+    assert.ok(states.includes("degraded"), `all 4 messages must be decoded before allocations are counted: ${states.join(", ")}`)
     await session.close()
 
     // On origin/main, browser-room-display-channel.ts + relay-crypto.ts construct at most 2 TextDecoders per packet
