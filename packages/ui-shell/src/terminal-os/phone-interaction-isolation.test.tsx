@@ -885,3 +885,9 @@ test("1365 Wave 18: phoneProgramStyles replaces all :has() selectors with explic
   assert.match(phoneProgramStyles, /\.phone-body\[data-phone-view="incall"\]/)
   assert.match(phoneProgramStyles, /\.phone-incall\[data-has-keypad="true"\]/)
 })
+
+test("1365 Wave 19: phonePromptStyles hides .phone-model-summary while typing with visibility:hidden instead of display:none to prevent layout shift", () => {
+  assert.doesNotMatch(phonePromptStyles, /\.prompt-bar\[data-phone-typing="true"\]\s+\.phone-model-summary\s*\{[^}]*display\s*:\s*none/)
+  assert.match(phonePromptStyles, /\.prompt-bar\[data-phone-typing="true"\]\s+\.phone-model-summary\s*\{[^}]*visibility\s*:\s*hidden/)
+  assert.match(phonePromptStyles, /\.prompt-bar\[data-phone-typing="true"\]\s+\.phone-model-summary\s*\{[^}]*pointer-events\s*:\s*none/)
+})

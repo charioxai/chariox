@@ -29,9 +29,8 @@ export const phonePromptStyles = `
   .terminal-os .shell > .prompt-bar[data-phone-typing="true"][data-inapp-keyboard="true"] {
     transform: translate3d(0, calc(-1 * (var(--px) * 284 + env(safe-area-inset-bottom) + var(--density-radius))), 0);
   }
-  /* Row 1070: typing above the keyboard, row 2 is + and the provider icon with the model name on the left, the three
-     action buttons on the right; the model's access and effort summary stays in its sheet so the name fits. */
-  .terminal-os .shell .prompt-bar[data-phone-typing="true"] .phone-model-summary { display: none; }
+  /* Row 1070: typing above the keyboard, hide the model's access and effort summary visually while reserving its flex space so toggling typing causes zero layout shift. */
+  .terminal-os .shell .prompt-bar[data-phone-typing="true"] .phone-model-summary { visibility: hidden; pointer-events: none; }
   .terminal-os .shell .prompt-bar[data-phone-folded="true"] { left: auto; }
   .terminal-os .shell .prompt-bar[data-phone-folded="true"] > :not(.phone-show-prompt, style) { display: none; }
   .terminal-os .phone-show-prompt { min-height: var(--touch-target); padding-inline: 0.875rem; border: var(--rule); border-radius: 1rem; background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow); }
