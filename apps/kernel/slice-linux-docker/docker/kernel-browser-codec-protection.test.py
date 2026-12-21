@@ -79,4 +79,25 @@ class ProtectionTests(unittest.TestCase):
         self.assertEqual(len(rows),8)
         self.assertTrue(all(row['key'] for row in rows))
 
+    def test_invalid_dimensions_malformed_regions_and_unknown_codec_fail_closed(self):
+        for bad_w, bad_h in [(0, 128), (128, 0), (-16, 128), (128.0, 128), (True, 128)]:
+            with self.assertRaisesRegex(ValueError, 'mask geometry'):
+                s._protection.bounds([], bad_w, bad_h)
+        for bad_region in [None, 'bad', [0, 0, 10, 10], {'x': 0, 'y': 0, 'width': 10}]:
+            with self.assertRaisesRegex(ValueError, 'mask geometry'):
+                s._protection.bounds([bad_region], 128, 128)
+        for bad_codec in ['', 'av01', 'hevc', None, 123]:
+            with self.assertRaisesRegex(ValueError, 'unsupported mask guard codec'):
+                s._protection.DecodedMaskGuard(bad_codec)
+        rows = s.StripeEncoder().encode(bytes(128*128*4), 128, 128, 8000000, True, 'avc1.420033')
+        pkt = base64.b64decode(rows[0]['data_base64'])
+        guard = s._protection.DecodedMaskGuard('avc1.420033')
+        for bad_src in [0, -128, float('nan'), True]:
+            with self.assertRaisesRegex(ValueError, 'mask geometry'):
+                guard.safe(pkt, [region], 128, rows[0]['height'], source_width=bad_src)
+        with self.assertRaisesRegex(ValueError, 'mask metadata'):
+            guard.safe(pkt, 'not-a-list', 128, rows[0]['height'])
+        with self.assertRaisesRegex(ValueError, 'mask geometry'):
+            guard.safe(pkt, [None], 128, rows[0]['height'])
+
 if __name__=='__main__':unittest.main()
