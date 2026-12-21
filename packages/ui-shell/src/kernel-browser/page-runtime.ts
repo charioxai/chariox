@@ -39,14 +39,32 @@ async function bounded(work:Promise<unknown>|undefined,ms:number):Promise<void>{
   await Promise.race([work?.catch(()=>{}),new Promise(resolve=>{timer=setTimeout(resolve,ms)})])
   clearTimeout(timer)
 }
-async function visibleAfter(document: Document|undefined, ms: number, active: () => boolean, signal?: AbortSignal) {
+export async function visibleAfter(document: Document|undefined, ms: number, active: () => boolean, signal?: AbortSignal) {
   await new Promise<void>(resolve=>{
-    if(signal?.aborted){resolve();return}
+    if(signal?.aborted||!active()){resolve();return}
     const finish=()=>{clearTimeout(timer);signal?.removeEventListener("abort",finish);resolve()}
     const timer=setTimeout(finish,ms)
     signal?.addEventListener("abort",finish,{once:true})
   })
-  while (active()&&document?.hidden) await new Promise(resolve=>setTimeout(resolve,250))
+  if(!active()||signal?.aborted||!document?.hidden)return
+  if(typeof document.addEventListener==="function"){
+    await new Promise<void>(resolve=>{
+      let settled=false
+      const done=()=>{
+        if(settled)return
+        if(!signal?.aborted&&active()&&document.hidden)return
+        settled=true
+        document.removeEventListener("visibilitychange",done)
+        signal?.removeEventListener("abort",done)
+        resolve()
+      }
+      document.addEventListener("visibilitychange",done)
+      signal?.addEventListener("abort",done,{once:true})
+      done()
+    })
+    return
+  }
+  while (active()&&!signal?.aborted&&document.hidden) await new Promise(resolve=>setTimeout(resolve,250))
 }
 const attachOptionalDisplay:typeof attachBrowserDisplay=async(...args)=>(await import("./display.js")).attachBrowserDisplay(...args)
 // A navigation's native preview starts with the display presenter; load it while the person reads the first page.
