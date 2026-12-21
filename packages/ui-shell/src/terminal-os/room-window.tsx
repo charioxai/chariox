@@ -248,7 +248,13 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
     if (tab.title !== state.title) onRenamed(state.title)
   }, [tab.kind, deskActive, state.phase, state.title, tab.title, onRenamed])
   // Archiving or unarchiving takes effect in the kernel's Room state, which this Room reads again at once rather than waiting for the kernel's announcement.
-  const changed = useStore(navigator.prompts.configurationChanges)
+  const changed = useSyncExternalStore(
+    navigator.prompts.configurationChanges.subscribe,
+    () => {
+      const current = navigator.prompts.configurationChanges.get()
+      return current?.kernelId === kernelId && current.sessionId === roomId ? current : null
+    },
+  )
   useEffect(() => { if (changed?.kernelId === kernelId && changed.sessionId === roomId && live) void session.refresh() }, [changed])
   // A card bound to a browser Tab asks for exactly that Tab: the Browser view opens and shows it (the only way besides the person's own click).
   const [showTab, setShowTab] = useState<{ readonly tabId: string; readonly nonce: number } | null>(null)

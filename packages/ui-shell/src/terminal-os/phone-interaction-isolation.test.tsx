@@ -7534,3 +7534,209 @@ test("1394 Wave 80: SkillsWindow, ExtensionsWindow, DeleteAgentConfirm, and Reac
   assert.ok(extensionsCommits >= 2, "ExtensionsWindow child must commit when target k1 rooms change")
   assert.match(mountNode.textContent ?? "", /stays on Phone-Renamed/)
 })
+
+test("1394 Wave 81: AssistantsWindow, NewRoom, PromptBar, AgentPane, and RoomWindow narrow launch/kernel/prompt subscriptions", async t => {
+  const [assistantsMod, newRoomMod, selectedMachineMod, carryMod] = await Promise.all([
+    import("./assistants/assistants-window.js"),
+    import("./new-room.js"),
+    import("./selected-machine.js"),
+    import("./carry-state.js"),
+  ])
+
+  assert.equal(
+    (assistantsMod.AssistantsWindow as unknown as { $$typeof?: symbol }).$$typeof,
+    Symbol.for("react.memo"),
+    "AssistantsWindow must be wrapped in React.memo",
+  )
+
+  const kernelListeners = new Set<() => void>()
+  const launchListeners = new Set<() => void>()
+  const k1Entry = { id: "k1", name: "Phone", link: { state: "ready", protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" } }
+  let kState = {
+    byId: {
+      k1: k1Entry,
+      k2: { id: "k2", name: "Cloud", link: { state: "ready", protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" } },
+    } as Record<string, typeof k1Entry>,
+    order: ["k1", "k2"] as readonly string[],
+  }
+  const k1Launch = { catalog: null, defaults: null, projects: null, target: null, worktrees: null, refreshing: false }
+  let launchState = {
+    byKernel: {
+      k1: k1Launch,
+      k2: { catalog: null, defaults: null, projects: null, target: null, worktrees: null, refreshing: false },
+    } as Record<string, typeof k1Launch>,
+  }
+  const readyDir = { state: "ready" as const }
+  const emptyObj = {}
+  const emptyArr: readonly unknown[] = []
+  const emptySubObj = { get: () => emptyObj, subscribe: () => () => {} }
+  const emptySubArr = { get: () => emptyArr, subscribe: () => () => {} }
+  const stopListeners = new Set<() => void>()
+  let stopsTurns: readonly { readonly agent: { readonly kernelId: string; readonly sessionId: string; readonly agentId: string } }[] = []
+  const failureListeners = new Set<() => void>()
+  let promptFailures: readonly { readonly agent: { readonly kernelId: string; readonly sessionId: string; readonly agentId: string }; readonly action: string }[] = []
+  const fakeNav = {
+    kernels: {
+      get: () => kState,
+      subscribe: (fn: () => void) => { kernelListeners.add(fn); return () => { kernelListeners.delete(fn) } },
+    },
+    launch: {
+      get: () => launchState,
+      subscribe: (fn: () => void) => { launchListeners.add(fn); return () => { launchListeners.delete(fn) } },
+    },
+    directoryPhase: { get: () => readyDir, subscribe: () => () => {} },
+    stops: {
+      turns: {
+        get: () => stopsTurns,
+        subscribe: (fn: () => void) => { stopListeners.add(fn); return () => { stopListeners.delete(fn) } },
+      },
+    },
+    prompts: {
+      canInviteByLink: false,
+      roomName: async () => "room",
+      worktrees: async () => ({ list: [], empty: true }),
+      roomSlices: async () => [],
+      collaborators: async () => [],
+      directories: async () => ({ entries: [], exists: true }),
+      creationIssues: emptySubObj,
+      pending: emptySubArr,
+      failures: {
+        get: () => promptFailures,
+        subscribe: (fn: () => void) => { failureListeners.add(fn); return () => { failureListeners.delete(fn) } },
+      },
+      settingRefusals: emptySubArr,
+      queueChanges: emptySubArr,
+      configurationChanges: { get: () => null, subscribe: () => () => {} },
+      pendingSettings: emptySubObj,
+      afterTurn: emptySubObj,
+      configurationSnapshot: () => null,
+      withPendingSettings: (_a: unknown, c: unknown) => c,
+      configuration: async () => null,
+    },
+    warmLaunch: () => {},
+    reconnectKernel: () => {},
+    watchKernelResource: () => () => {},
+  } as unknown as Parameters<typeof newRoomMod.NewRoom>[0]["navigator"]
+
+  const prevRaf = window.requestAnimationFrame
+  const prevCancelRaf = window.cancelAnimationFrame
+  window.requestAnimationFrame = (() => 1) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCancelRaf
+  })
+
+  let assistantsCommits = 0
+  let sessionForCalls = 0
+  let newRoomCommits = 0
+  const noop = () => {}
+  const tab = { id: "t1", kind: "feature", title: "Assistants", feature: { id: "assistants" } } as unknown as Parameters<typeof assistantsMod.AssistantsWindow>[0]["tab"]
+  const kernelsOutline = [{ id: "k1", name: "Phone", connectivity: { state: "connected" }, availability: { listed: true }, projects: [] }] as unknown as Parameters<typeof assistantsMod.AssistantsWindow>[0]["kernels"]
+  const assistants = [{ kernel_id: "k1", machine: "Phone", id: "asst-1", name: "Assistant", is_default: true, provider: "codex", status: "idle", last_active_ms: null, unreachable: false, session_id: null, agent_id: null }] as unknown as Parameters<typeof assistantsMod.AssistantsWindow>[0]["assistants"]
+  const memStorage: ClientStorage = { read: () => undefined, write: () => ({ saved: true }) }
+  const sessionFor = () => { sessionForCalls += 1; return null }
+
+  const selectedMachine = { kernel: kernelsOutline[0]!, select: noop }
+
+  await act(async () => root.render(
+    <carryMod.CarryProvider state={null} change={undefined} navigator={fakeNav as never}>
+      <selectedMachineMod.SelectedMachineContext.Provider value={selectedMachine}>
+        <Profiler id="assistants-window" onRender={() => { assistantsCommits += 1 }}>
+          <assistantsMod.AssistantsWindow
+            tab={tab}
+            navigator={fakeNav as never}
+            kernels={kernelsOutline}
+            assistants={assistants}
+            selectedKey={null}
+            focused={false}
+            onSelect={noop}
+            onCreate={noop}
+            onSetDefault={noop}
+            sessionFor={sessionFor}
+          />
+        </Profiler>
+        <Profiler id="new-room" onRender={() => { newRoomCommits += 1 }}>
+          <newRoomMod.NewRoom
+            navigator={fakeNav}
+            storage={memStorage}
+            principal="person-1"
+            preferred={"k1" as never}
+            restored={null}
+            begin={noop}
+            close={noop}
+            openAccounts={noop}
+          />
+        </Profiler>
+      </selectedMachineMod.SelectedMachineContext.Provider>
+    </carryMod.CarryProvider>,
+  ))
+
+  const baseAssistantsCommits = assistantsCommits
+  const baseSessionForCalls = sessionForCalls
+  const baseNewRoomCommits = newRoomCommits
+
+  // 1a) Unrelated k2 launch refresh must trigger ZERO commits in NewRoom (or AssistantsWindow).
+  await act(async () => {
+    launchState = {
+      byKernel: {
+        k1: k1Launch,
+        k2: { ...launchState.byKernel.k2!, refreshing: true },
+      },
+    }
+    for (const fn of launchListeners) fn()
+  })
+
+  assert.equal(newRoomCommits, baseNewRoomCommits, "NewRoom must not commit when another kernel's launch state updates")
+  assert.equal(assistantsCommits, baseAssistantsCommits, "AssistantsWindow must not commit on launch updates")
+
+  // 1b) Unrelated k2 kernel heartbeat and unrelated stops.turns must trigger ZERO commits in AssistantsWindow subtree.
+  await act(async () => {
+    kState = {
+      byId: {
+        k1: k1Entry,
+        k2: { id: "k2", name: "Cloud-2", link: { state: "disconnected", protocol: 1000 }, availability: { listed: true }, connectivity: { state: "offline" } },
+      },
+      order: ["k1", "k2"],
+    }
+    for (const fn of kernelListeners) fn()
+
+    stopsTurns = [{ agent: { kernelId: "k2", sessionId: "r2", agentId: "a2" } }]
+    for (const fn of stopListeners) fn()
+  })
+
+  assert.equal(assistantsCommits, baseAssistantsCommits, "AssistantsWindow subtree must not commit on unrelated k2 heartbeat")
+  assert.equal(sessionForCalls, baseSessionForCalls, "AssistantsWindow body must not re-render on kernel heartbeats")
+  // 2a) Target k1 heartbeat updates LiveKernelStatus inside AssistantsWindow WITHOUT re-rendering AssistantsWindow itself.
+  await act(async () => {
+    kState = {
+      byId: {
+        k1: { ...k1Entry, connectivity: { state: "offline" }, link: { state: "disconnected", protocol: 1040 } },
+        k2: kState.byId.k2!,
+      },
+      order: ["k1", "k2"],
+    }
+    for (const fn of kernelListeners) fn()
+  })
+
+  assert.ok(assistantsCommits > baseAssistantsCommits, "LiveKernelStatus inside AssistantsWindow must commit on target k1 status change")
+  assert.equal(sessionForCalls, baseSessionForCalls, "AssistantsWindow body itself must stay un-rendered when only LiveKernelStatus updates")
+
+  // 2b) Target k1 launch update commits NewRoom on its own (without any kernel store event).
+  const beforeTargetLaunchOnly = newRoomCommits
+  await act(async () => {
+    launchState = {
+      byKernel: {
+        k1: { ...k1Launch, refreshing: true },
+        k2: launchState.byKernel.k2!,
+      },
+    }
+    for (const fn of launchListeners) fn()
+  })
+  assert.ok(newRoomCommits > beforeTargetLaunchOnly, "NewRoom must commit when target k1 launch state updates")
+})

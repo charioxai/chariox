@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { PhoneSheet } from "./phone-sheet.js"
 import { AgentTriggerMenu, DictationBanner, DictationModelMenu, DictationWaveform, NewRoomPromptSettings, PromptNotificationSourceMenu } from "./lazy-surfaces.js"
-import { createWorktreeValue, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
+import { createWorktreeValue, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
 import { createPortal, flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
-import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react"
+import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject } from "react"
 import type { VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
 import { keyboardWasLast, watchInputModality } from "../kernel-browser/input-modality.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
+
+const emptyLaunchState: LaunchState = { byKernel: {} }
 
 const PromptFileInput = memo(function PromptFileInput({ inputRef, onFiles }: {
   readonly inputRef: RefObject<HTMLInputElement | null>
@@ -251,8 +253,7 @@ export function PromptBar(props: PromptBarProps) {
 }
 
 const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, openDictationSettings, openAccounts }: PromptBarInnerProps) {
-  const configurationChange = useStore(navigator.prompts.configurationChanges)
-  const agents = useStore(navigator.agents), rooms = useStore(navigator.rooms), kernels = useStore(navigator.kernels), launches = useStore(navigator.launch), directory = useStore(navigator.directoryPhase)
+  const agents = useStore(navigator.agents), rooms = useStore(navigator.rooms), kernels = useStore(navigator.kernels), directory = useStore(navigator.directoryPhase)
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
   // The Room just created and its first agent are known before the Navigator lists them.
   const [opening, setOpening] = useState<(AgentRef & { readonly title: string }) | null>(null)
@@ -419,6 +420,26 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const retry = retries[0] ?? null
   const [pendingNewRoomSend, setPendingNewRoomSend] = useState<{ readonly key: string; readonly edits: number } | null>(null)
   const providerRegistry = useProviderRegistry()
+  const footerLaunchKernel = useMemo(() => {
+    if (target.kind !== "newRoom") return null
+    const directoryReady = directory.state === "ready"
+    let listedIds: readonly KernelId[] | null = null
+    const listed = (id: KernelId | null) => {
+      if (id === null) return null
+      if (!directoryReady) return id
+      if (listedIds === null) listedIds = listedKernelIds(kernels)
+      return listedIds.includes(id) ? id : null
+    }
+    return listed(newRoomSelection.kernel) ?? listed(target.kernelId ?? selectedMachine) ?? defaultKernel(kernels)
+  }, [target.kind, target.kind === "newRoom" ? target.kernelId : null, directory.state, kernels, newRoomSelection.kernel, selectedMachine])
+  const footerKernelLaunch = useSyncExternalStore(
+    navigator.launch.subscribe,
+    () => (footerLaunchKernel ? launchOf(navigator.launch.get(), footerLaunchKernel) : null),
+  )
+  const launches = useMemo<LaunchState>(
+    () => (footerLaunchKernel && footerKernelLaunch ? { byKernel: { [footerLaunchKernel]: footerKernelLaunch } } : emptyLaunchState),
+    [footerLaunchKernel, footerKernelLaunch],
+  )
   const footerNewRoom = useMemo(
     () => target.kind === "newRoom" ? resolveFooterNewRoom({ kernels, launches, directoryReady: directory.state === "ready", selection: newRoomSelection, preferred: target.kernelId ?? selectedMachine, now: Date.now() }) : null,
     [target.kind, target.kind === "newRoom" ? target.kernelId : null, kernels, launches, directory.state, newRoomSelection, selectedMachine, providerRegistry],
@@ -459,15 +480,24 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const stopTurn = useStopTurn(navigator, agent)
   const [machineNote, setMachineNote] = useState<string | null>(null)
   // A turn this client's send just started runs from the kernel's answer, before the Room's agent list says the agent works.
-  const sent = useStore(navigator.prompts.pending)
-  const started = agent !== null && sent.some(row => row.state === "accepted" && row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId)
+  const started = useSyncExternalStore(
+    navigator.prompts.pending.subscribe,
+    () => agent !== null && navigator.prompts.pending.get().some(row => row.state === "accepted" && row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId),
+  )
   const working = listedAgent?.working === true || started
   const stopAsked = useStopConfirmation(storage, agent, agentDisplayName || "this agent", working, stopTurn.ends, stopTurn.stop)
   const stopSince = useRef<number | null>(null)
   const [, releaseStop] = useState(0)
   const node = target.kind === "workflowNode" ? target.node : null
   const nodeKey = node ? JSON.stringify([node.kernelId, node.sessionId, node.workflowId, node.nodeId]) : null
-  const nodeConfiguration = node && configurationChange?.kernelId === node.kernelId && configurationChange.sessionId === node.sessionId ? configurationChange : null
+  const nodeConfiguration = useSyncExternalStore(
+    navigator.prompts.configurationChanges.subscribe,
+    () => {
+      if (!node) return null
+      const current = navigator.prompts.configurationChanges.get()
+      return current?.kernelId === node.kernelId && current.sessionId === node.sessionId ? current : null
+    },
+  )
   const nodeRoomPhase = node ? roomsOf(rooms, node.kernelId).phase.state : null
   const [nodeLabel, setNodeLabel] = useState<{ readonly key: string; readonly name: string } | null>(null)
   useEffect(() => {

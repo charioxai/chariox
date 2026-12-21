@@ -10,7 +10,7 @@ import { useStillLoading } from "./loading-patience.js"
 import { reportUiError } from "./ui-error.js"
 import { KernelStatus } from "./kernel-status.js"
 import { createPortal } from "react-dom"
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, kernelConnectivity, connectivityLabel, listedKernelIds, shownKernelIds, readNewRoomPicks, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
 
 import { Icon } from "./icon.js"
@@ -43,7 +43,6 @@ export interface NewRoomRetry extends NewRoomDraft {
 export function NewRoom({ navigator, storage, principal, preferred, chooseMachine, initialPicks, restored, begin, close, openAccounts, setupActions, autoCreate = false, landed, initialNames }: {readonly initialNames?: { readonly alias: string; readonly agentName: string };  readonly setupActions?: MachineSetupActions; readonly autoCreate?: boolean; /** The Project a Cloud machine launch carried to its kernel, which that kernel confirmed. */ readonly landed?: PreparedProject; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly preferred: KernelId | null; /** The machine the dialog shows is the prompt bar's too: it follows every change made here. */ readonly chooseMachine?: (kernel: KernelId) => void; readonly initialPicks?: NewRoomPicks; readonly restored: NewRoomRetry | null; readonly begin: (kernel: KernelId, options: NewRoomOptions, projectName: string | null, draft: NewRoomDraft) => void; readonly close: () => void; readonly openAccounts: (kernel: KernelId) => void }) {
   const setupDescription = useContext(MachineContributionsContext)?.setupDescription
   const kernels = useStore(navigator.kernels)
-  const launches = useStore(navigator.launch)
   const directory = useStore(navigator.directoryPhase)
   const providerRegistry = useProviderRegistry()
   const remembered = useMemo(() => readNewRoomPicks(storage, principal), [storage, principal])
@@ -114,7 +113,10 @@ export function NewRoom({ navigator, storage, principal, preferred, chooseMachin
   const connectivity = present ? kernelConnectivity(present) : null
   const [retrySeq, setRetrySeq] = useState(0)
   useEffect(() => { if (kernel) navigator.warmLaunch(kernel as KernelId, undefined, undefined, { force: true }) }, [navigator, kernel, retrySeq])
-  const listedLaunch = launchOf(launches, kernel as KernelId)
+  const listedLaunch = useSyncExternalStore(
+    navigator.launch.subscribe,
+    () => launchOf(navigator.launch.get(), kernel as KernelId),
+  )
   // The Room list this page read may predate the Project the launch brought: the kernel confirmed it, so the Room goes into it and not into a second Project for its folder.
   const launch = landed && landed.kernelId === kernel && listedLaunch.projects && !listedLaunch.projects.some(item => item.id === landed.projectId)
     ? { ...listedLaunch, projects: [...listedLaunch.projects, { id: landed.projectId, name: landed.projectName, kind: "named", status: "active", workspace_id: landed.workspacePath }] }

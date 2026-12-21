@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // One Assistants window: left list of assistants, right single thread reusing Room's AgentPane directly.
 // Clicking any assistant switches the entire window to that assistant's thread (no multiple panels).
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import {
   assistantKey, assistantStatusDot, defaultAssistantOf, formatElapsed,
   type KernelId, type Navigator, type OutlineKernel, type PersonAssistantRow, type RoomSession,
@@ -10,12 +10,11 @@ import { filterAssistants, offeredAssistantMachines } from "@chariox/terminal-do
 import { widthFromDrag, type WindowTab } from "@chariox/terminal-os-model"
 import { AgentDot } from "../agent-pane.js"
 import { Icon } from "../icon.js"
-import { KernelStatusOf } from "../kernel-status.js"
+import { LiveKernelStatus } from "../kernel-status.js"
 import { OptionChooser } from "../option-chooser.js"
 import { ProviderIcon } from "../provider-icon.js"
 import { panelResizeKey, usePanelResize } from "../use-panel-resize.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
-import { useStore } from "../use-store.js"
 import { AssistantThread } from "./assistant-thread.js"
 import { ensureAssistantsStyles } from "./assistants-styles.js"
 
@@ -44,7 +43,7 @@ export interface AssistantsWindowProps {
 const defaultPanelWidth = 224
 const minPanelWidth = 156
 
-export function AssistantsWindow({
+export const AssistantsWindow = memo(function AssistantsWindow({
   tab, navigator, kernels, assistants, selectedKey, focused, deskActive = true, sidePanelOpen = false,
   onSelect, onCreate, onSetDefault, onRename, onDelete, sessionFor, roomBrowser, onOpenBrowserTab,
 }: AssistantsWindowProps) {
@@ -59,7 +58,6 @@ export function AssistantsWindow({
   const [renamingKey, setRenamingKey] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState("")
   const resizePanel = usePanelResize()
-  const kernelStates = useStore(navigator.kernels)
 
   useLayoutEffect(() => {
     ensureAssistantsStyles(shellRef.current?.ownerDocument)
@@ -316,8 +314,8 @@ export function AssistantsWindow({
                 )}
               </span>
               <span className="room-footer-field" data-assistant-footer-machine={selectedAssistant.kernel_id}>
-                <KernelStatusOf
-                  kernels={kernelStates}
+                <LiveKernelStatus
+                  kernelsStore={navigator.kernels}
                   id={selectedAssistant.kernel_id}
                   name={selectedKernel?.name ?? selectedAssistant.machine}
                 />
@@ -390,4 +388,4 @@ export function AssistantsWindow({
       </footer>
     </section>
   )
-}
+})

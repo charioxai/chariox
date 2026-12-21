@@ -3,7 +3,7 @@ import { KioskLinkContext } from "./shell-link.js"
 import { useAction } from "./data/use-action.js"
 import { OperationStatusLines } from "./operation-status-lines.js"
 // The same live agent pane renders on a Room canvas and in the carried portal.
-import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEventHandler, type ReactNode } from "react"
+import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEventHandler, type ReactNode } from "react"
 import { reportUiError } from "./ui-error.js"
 import { type KernelId, type Navigator, type PendingUserPrompt, type RoomAgent, type RoomBanner, type RoomDecision, type RoomInteraction, type RoomLiveness, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, decisionAsRequest } from "@chariox/terminal-domain"
 import type { WindowTab } from "@chariox/terminal-os-model"
@@ -153,7 +153,10 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   // The wait counts from the first card that holds the turn, not from the turn's start.
   const awaitingSince = !inlineConfirmOnly && mine.length > 0 ? Math.min(...mine.map(interaction => interaction.requestedAtMs)) : undefined
   // A Stop in progress is said by the turn it stops, in its status, from the click until the turn has ended: no row comes and goes.
-  const stopping = stopTurnOf(useStore(navigator.stops.turns), { kernelId, sessionId: roomId, agentId: agent.id }) !== undefined
+  const stopping = useSyncExternalStore(
+    navigator.stops.turns.subscribe,
+    () => stopTurnOf(navigator.stops.turns.get(), { kernelId, sessionId: roomId, agentId: agent.id }) !== undefined,
+  )
   const hub = usePasskeyHub()
   const prompts = useStore(hub?.state ?? idlePasskeys).entries
   // A critical choice of a request card opens its own prompt; the rest (sudo, access) would otherwise have no way back once closed.
@@ -226,9 +229,11 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
     if (!restoring) void session.pageOlder(agent.id, "boundary")
   }
   // A prompt the kernel just started has its turn open in the kernel's history at once; the Room only learns of it by asking.
-  const creationIssues = useStore(navigator.prompts.creationIssues)
   const creationIssueKey = useMemo(() => JSON.stringify([kernelId, roomId]), [kernelId, roomId])
-  const creationIssue = creationIssues[creationIssueKey]
+  const creationIssue = useSyncExternalStore(
+    navigator.prompts.creationIssues.subscribe,
+    () => navigator.prompts.creationIssues.get()[creationIssueKey],
+  )
   useEffect(() => { if (creationIssue) reportUiError("room.creation", creationIssue) }, [creationIssue])
   const pending = useStore(navigator.prompts.pending)
   const agentPending = useMemo(() => {
@@ -237,7 +242,10 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
     return filtered.length > 0 ? filtered : EMPTY_PENDING
   }, [pending, kernelId, roomId, agent.id])
   // A request the kernel did not take (send, stop, settings) is only logged; the pane's own dot turns to its error state for as long as the failure holds.
-  const requestFailed = useStore(navigator.prompts.failures).some(failure => failure.agent.kernelId === kernelId && failure.agent.sessionId === roomId && failure.agent.agentId === agent.id)
+  const requestFailed = useSyncExternalStore(
+    navigator.prompts.failures.subscribe,
+    () => navigator.prompts.failures.get().some(failure => failure.agent.kernelId === kernelId && failure.agent.sessionId === roomId && failure.agent.agentId === agent.id),
+  )
   const continuing = agentPending.length > 0
   const canContinue = !subAgent && ready && agent.status !== "working" && !continuing
   const continueTurn = useMemo(() => canContinue ? async () => {
