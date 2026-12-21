@@ -19,6 +19,8 @@ const marks: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   "Machine acquisition": { "data-machine-acquisition-choice": "" },
   "Spending cap": { "data-offload-cap-choice": "" },
   "When an agent hits a usage limit": { "data-usage-limit-choice": "" },
+  "Assistant tools": { "data-assistant-tool-loading-choice": "" },
+  "Room agent tools": { "data-room-agent-tool-loading-choice": "" },
   "For every Room in this project": { "data-remote-job-policy": "project" },
   "Auto-lock": { "data-lock-auto-lock": "" },
 }

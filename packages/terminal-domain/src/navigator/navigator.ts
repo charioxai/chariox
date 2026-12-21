@@ -12,6 +12,7 @@
 // snapshot, and clearing one means telling the kernel and reading it again.
 import { startKernelMachineAcquisition, type KernelMachineAcquisition } from "../machine-acquisition/kernel-machine-acquisition.js"
 import { startKernelUsageLimitResume, type KernelUsageLimitResume } from "../usage-limit/kernel-usage-limit-resume.js"
+import { startKernelToolLoading, type KernelToolLoading } from "../tool-loading/kernel-tool-loading.js"
 import { startKernelDictation, type KernelDictation } from "../dictation/kernel-dictation.js"
 import type { AgentRef } from "../prompt-target.js"
 import { whenKernelReady } from "./kernel-action.js"
@@ -108,6 +109,7 @@ export interface Navigator {
   /** The "ask before agents use other machines" setting of each kernel. */
   readonly machineAcquisition: KernelMachineAcquisition
   readonly usageLimitResume: KernelUsageLimitResume
+  readonly toolLoading: KernelToolLoading
 
   readonly kernels: Store<KernelsState>
   /** Which machines are online, reconnecting or offline, as one connected kernel says. */
@@ -509,6 +511,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   }
   const machineAcquisition = startKernelMachineAcquisition(sendUserConfig, kernelId => whenKernelReady(kernels, kernelId))
   const usageLimitResume = startKernelUsageLimitResume(sendUserConfig)
+  const toolLoading = startKernelToolLoading(sendUserConfig)
   /** Stars with a wish the kernel has not settled, or answered while a Room list read that began earlier was still in flight; that read must not take them back. */
   const stars = new Map<string, Star>()
   let clicked = 0
@@ -1211,6 +1214,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     dictation,
     machineAcquisition,
     usageLimitResume,
+    toolLoading,
     openViewLink: kernelId => openKernelLink(kernelId),
     openFileWatchLink: kernelId => deps.openKernelLink(kernelId),
     data,

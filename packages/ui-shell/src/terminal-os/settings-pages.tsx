@@ -12,6 +12,7 @@ import { Icon } from "./icon.js"
 import { KernelRows } from "./kernel-choices.js"
 import { KernelRestartButton } from "./kernel-restart-button.js"
 import type { KernelSetup, SetupKernel } from "./kernel-setup.js"
+import { ToolLoadingSettings } from "./tool-loading-settings.js"
 import { Overlay } from "./overlay.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { ServiceSection } from "./service-section.js"
@@ -141,6 +142,7 @@ function Machines({ services, phone, updateKernelId }: { readonly services: Sett
         </div>
       ) : null}
       {services.agentAccess ? <ServiceSection label="External agent access"><SettingsAgentAccess kernels={linked} access={services.agentAccess} /></ServiceSection> : null}
+      {services.toolLoading ? <ToolLoadingSettings key={selected?.id} service={services.toolLoading} kernels={ordered} /> : null}
       {afterList.map(item => <Fragment key={item.id}>{item.render(slotContext)}</Fragment>)}
     </div>
   )

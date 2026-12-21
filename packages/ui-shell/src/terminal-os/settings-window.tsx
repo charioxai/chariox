@@ -15,7 +15,7 @@ import { useSelectedMachine } from "./selected-machine.js"
 
 import { useCompact } from "./use-compact.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
-import { deviceLockResource, kernelRefusesDeviceLock, kernelSupportsDeviceLock, listedKernels, type ClientStorage, KernelDictation, KernelId, type Navigator, OutlineKernel, type PendingKernelRemoval, type ProviderAccountsRegistry } from "@chariox/terminal-domain"
+import { deviceLockResource, kernelRefusesDeviceLock, kernelSupportsDeviceLock, listedKernels, type ClientStorage, KernelToolLoading, KernelDictation, KernelId, type Navigator, OutlineKernel, type PendingKernelRemoval, type ProviderAccountsRegistry } from "@chariox/terminal-domain"
 import { kernelVoiceFor, type KernelVoice } from "@chariox/terminal-domain/voice"
 import { isDeviceSettingsSection, isSettingsSection, loadSettingsSection, saveSettingsSection, settingsSections, type DeviceSettingsSection, type SettingsSection, type WorkspaceSettingsSection } from "@chariox/terminal-os-model"
 import { areaStatusOf, useDeviceSettingsHost } from "./data/use-device-settings.js"
@@ -75,6 +75,8 @@ export type SettingsServices = {
   readonly voiceNavigator?: Pick<Navigator, "openViewLink">
   /** Present where the phone kernel's designated Call agent can be configured in Settings. */
   readonly callNavigator?: Pick<Navigator, "launch" | "watchKernelResource" | "requestKernel">
+  /** Per-machine tool loading settings for Assistants and Room agents. */
+  readonly toolLoading?: KernelToolLoading
   readonly dictationKernel: KernelId | null
   /** Present where the page can open a kernel link for the browser; Settings > Apps restarts a machine's browser over it. */
   readonly roomBrowser?: RoomBrowserHost
