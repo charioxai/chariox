@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy user-triggered assistant actions (Row 1135) — deferred out of the cold-Room initial bundle.
-import { defaultCatalogBackendProvider, launchOf, plainFailureText, providerAccountProfilesForProvider, type AssistantsController, type KernelId, type Navigator, type OutlineKernel, type PersonAssistantRow, type PromptDraft, type ProviderAccountProfile } from "@chariox/terminal-domain"
+import { defaultCatalogBackendProvider, launchOf, plainFailureText, providerAccountProfilesForProvider, signedOutAccountWarning, type AssistantsController, type KernelId, type Navigator, type OutlineKernel, type PersonAssistantRow, type PromptDraft, type ProviderAccountProfile } from "@chariox/terminal-domain"
 import { tabsForFrame, type ShellState } from "@chariox/terminal-os-model"
 import { featureId } from "../programs/open-program.js"
 import type { EnsureDefaultAssistantInput } from "../prompt-bar.js"
@@ -113,6 +113,8 @@ export async function resolveAndEnsureDefaultAssistant(options: {
   readonly formRows: readonly { readonly key: string; readonly value: string }[] | undefined
   readonly picks: { readonly provider?: string; readonly model?: string; readonly account?: string }
   readonly ensure: (draft: EnsureDefaultAssistantInput) => Promise<PersonAssistantRow | null>
+  /** Tells the person why no Assistant was started; their words stay in the composer. */
+  readonly refuse: (reason: string) => void
 }): Promise<PersonAssistantRow | null> {
   const rowValue = (key: string) => options.formRows?.find(row => row.key === key)?.value
   const provider = rowValue("provider") || options.picks.provider || options.launch?.defaults?.provider || defaultCatalogBackendProvider(options.launch?.catalog?.catalog ?? null) || "claude"
@@ -120,6 +122,13 @@ export async function resolveAndEnsureDefaultAssistant(options: {
   const preferredAccount = rowValue("account") || options.picks.account || null
   const accounts = options.launch?.catalog?.accounts
   const accountProfile = accounts ? assistantAccountProfile(provider, accounts, preferredAccount) : null
+  // As in the New Room form, a provider nobody chose never starts the Assistant on a signed-out account (tracker#387).
+  const chosen = Boolean(options.picks.provider || options.picks.account || options.launch?.defaults?.provider)
+  const signedOut = !chosen && accounts && accountProfile ? signedOutAccountWarning(provider, accounts, accountProfile, model) : null
+  if (signedOut) {
+    options.refuse(signedOut)
+    return null
+  }
   return options.ensure({
     kernelId: options.machineId,
     provider,

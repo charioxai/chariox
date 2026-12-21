@@ -107,6 +107,31 @@ test("UX-NEW-ROOM-WORKSPACE Auto Project follows the chosen workspace rather tha
   assert.equal(form.create.projectName, null)
 })
 
+// tracker#387: the phone's "Ask an assistant…" send makes the default Assistant with this form's provider. A catalog reply that
+// left out the signed-in Antigravity made it fall back to Claude's signed-out claude-1 with Create ready; the kernel then refused the prompt.
+test("tracker#387 a reply that omits the signed-in provider never readies Create on a signed-out account nobody chose", () => {
+  const drillAccounts = [account("claude", "claude-1", "claude-1", true, "not_configured"), account("antigravity", "copy-8f89775e", "Copied account 8f89775e", true, "authenticated")]
+  const drillCatalog = (connected: string[]) => ({
+    all: [
+      { id: "claude-p", name: "Claude", models: Object.fromEntries([model("claude-haiku-5-5", ["low"])]) },
+      { id: "claude-headless", name: "Claude", models: Object.fromEntries([model("claude-haiku-5-5", ["low"])]) },
+      ...connected.includes("antigravity") ? [{ id: "antigravity", name: "Antigravity", models: Object.fromEntries([model("gemini-4-neon", ["low"])]) }] : [],
+    ],
+    default: { "claude-p": "claude-haiku-5-5", antigravity: "gemini-4-neon" },
+    connected,
+  })
+  const drill = (connected: string[], picks: NewRoomPicks = {}) => resolve({ catalog: { catalog: drillCatalog(connected), accounts: drillAccounts, revisions: null } }, picks)
+
+  const listed = drill(["antigravity", "claude-headless", "claude-p"])
+  assert.deepEqual([row(listed, "provider").value, row(listed, "account").value, listed.create.ready], ["antigravity", "copy-8f89775e", true])
+
+  const omitted = drill(["claude-headless", "claude-p"])
+  assert.deepEqual(omitted.create, { ready: false, reason: "claude-1 needs sign-in. Sign in through Provider Accounts." })
+
+  const pickedClaude = drill(["claude-headless", "claude-p"], { provider: "claude-p" })
+  assert.equal(pickedClaude.create.ready, true, "a person who picks the signed-out provider still may")
+})
+
 test("UX-NEW-ROOM-FIELDS a kernel with no signed-in provider shows what is missing in its rows, never a loading placeholder, and Create stays waiting", () => {
   const form = resolve({ catalog: { ...launch.catalog!, catalog: { ...launch.catalog!.catalog, all: [], default: {}, connected: [] }, accounts: [] } })
   assert.deepEqual(["provider", "account", "model", "variant"].map(key => row(form, key).display), ["No provider", "No accounts", "No model", "None"])

@@ -157,17 +157,17 @@ pub(super) struct HeldCatalogPeek {
 /// background discovery yet.
 pub(super) fn peek_held_catalog(
     provider_catalog_projection: &ProviderCatalogProjectionStore,
+    account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
     owner_user_id: &str,
     request: &crate::local::GetProviderCatalogRequest,
     allow_stale: bool,
 ) -> HeldCatalogPeek {
     let cache_key = provider_catalog_cache_key(owner_user_id, request);
-    let executable_revision =
-        crate::provider::provider_catalog_executables_revision(request.provider.as_deref());
+    let catalog_revision = provider_catalog_revision(account_profiles, request);
     if let Some(catalog) = provider_catalog_projection.get_scoped_for_revision(
         &cache_key,
         PROVIDER_CATALOG_CACHE_TTL,
-        &executable_revision,
+        &catalog_revision,
     ) {
         return HeldCatalogPeek {
             catalog: Some(catalog),
@@ -175,7 +175,7 @@ pub(super) fn peek_held_catalog(
         };
     }
     let stale = provider_catalog_projection
-        .cached_scoped_for_revision(&cache_key, &executable_revision)
+        .cached_scoped_for_revision(&cache_key, &catalog_revision)
         .filter(|_| allow_stale);
     HeldCatalogPeek {
         catalog: stale,
@@ -195,17 +195,16 @@ pub(super) fn held_catalog(
     allow_stale: bool,
 ) -> HeldCatalog {
     let cache_key = provider_catalog_cache_key(owner_user_id, &request);
-    let executable_revision =
-        crate::provider::provider_catalog_executables_revision(request.provider.as_deref());
+    let catalog_revision = provider_catalog_revision(account_profiles, &request);
     if let Some(catalog) = provider_catalog_projection.get_scoped_for_revision(
         &cache_key,
         PROVIDER_CATALOG_CACHE_TTL,
-        &executable_revision,
+        &catalog_revision,
     ) {
         return HeldCatalog::Held(catalog);
     }
     let stale = provider_catalog_projection
-        .cached_scoped_for_revision(&cache_key, &executable_revision)
+        .cached_scoped_for_revision(&cache_key, &catalog_revision)
         .filter(|_| allow_stale);
     let failure = provider_catalog_projection.load_failure(&cache_key);
     refresh_provider_catalog_in_background(
@@ -239,12 +238,11 @@ pub(super) async fn read_catalog(
     // and home aliases are resolved per provider below the catalog loader.
     let owner_user_id = owner_user_id.to_string();
     let cache_key = provider_catalog_cache_key(&owner_user_id, &request);
-    let executable_revision =
-        crate::provider::provider_catalog_executables_revision(request.provider.as_deref());
+    let catalog_revision = provider_catalog_revision(account_profiles, &request);
     if let Some(catalog) = provider_catalog_projection.get_scoped_for_revision(
         &cache_key,
         PROVIDER_CATALOG_CACHE_TTL,
-        &executable_revision,
+        &catalog_revision,
     ) {
         crate::logging::info_with_fields(
             "daemon.startup",
@@ -257,7 +255,7 @@ pub(super) async fn read_catalog(
         return Ok(CatalogRead::Loaded(catalog));
     }
     let stale = provider_catalog_projection
-        .cached_scoped_for_revision(&cache_key, &executable_revision)
+        .cached_scoped_for_revision(&cache_key, &catalog_revision)
         .filter(|_| allow_stale);
     if stale.is_some() || (allow_stale && caller_holds_catalog) {
         refresh_provider_catalog_in_background(
@@ -286,13 +284,12 @@ pub(super) async fn read_catalog(
     }
 
     let _load_guard = provider_catalog_projection.lock_load(&cache_key).await;
-    let executable_revision =
-        crate::provider::provider_catalog_executables_revision(request.provider.as_deref());
+    let catalog_revision = provider_catalog_revision(account_profiles, &request);
     // Another caller may have filled this scope while we waited.
     if let Some(catalog) = provider_catalog_projection.get_scoped_for_revision(
         &cache_key,
         PROVIDER_CATALOG_CACHE_TTL,
-        &executable_revision,
+        &catalog_revision,
     ) {
         return Ok(CatalogRead::Loaded(catalog));
     }
@@ -328,14 +325,14 @@ pub(super) async fn read_catalog(
         &cache_key,
         catalog.clone(),
         generation,
-        Some(executable_revision.clone()),
+        Some(catalog_revision.clone()),
     ) {
         // An account change during discovery must not fail the read.
         provider_catalog_projection.update_scoped_stale_for_revision_if_absent(
             &cache_key,
             catalog.clone(),
             generation,
-            Some(executable_revision),
+            Some(catalog_revision),
         );
     }
     Ok(CatalogRead::Loaded(catalog))
@@ -354,10 +351,9 @@ pub(super) async fn warm_catalog(
 ) -> Result<(), DaemonError> {
     let cache_key = provider_catalog_cache_key(owner_user_id, &request);
     let _load_guard = provider_catalog_projection.lock_load(&cache_key).await;
-    let executable_revision =
-        crate::provider::provider_catalog_executables_revision(request.provider.as_deref());
+    let catalog_revision = provider_catalog_revision(account_profiles, &request);
     if provider_catalog_projection
-        .get_scoped_for_revision(&cache_key, PROVIDER_CATALOG_CACHE_TTL, &executable_revision)
+        .get_scoped_for_revision(&cache_key, PROVIDER_CATALOG_CACHE_TTL, &catalog_revision)
         .is_some()
     {
         return Ok(());
@@ -378,7 +374,7 @@ pub(super) async fn warm_catalog(
         &cache_key,
         catalog,
         generation,
-        Some(executable_revision),
+        Some(catalog_revision),
     );
     Ok(())
 }
@@ -402,15 +398,10 @@ fn refresh_provider_catalog_in_background(
     }
     tokio::spawn(async move {
         let _load_guard = provider_catalog_projection.lock_load(&cache_key).await;
-        let executable_revision =
-            crate::provider::provider_catalog_executables_revision(request.provider.as_deref());
+        let catalog_revision = provider_catalog_revision(&registry, &request);
         if crate::shutdown::in_progress()
             || provider_catalog_projection
-                .get_scoped_for_revision(
-                    &cache_key,
-                    PROVIDER_CATALOG_CACHE_TTL,
-                    &executable_revision,
-                )
+                .get_scoped_for_revision(&cache_key, PROVIDER_CATALOG_CACHE_TTL, &catalog_revision)
                 .is_some()
         {
             provider_catalog_projection.finish_refresh(&cache_key, generation, None);
@@ -453,13 +444,13 @@ fn refresh_provider_catalog_in_background(
                     &cache_key,
                     catalog.clone(),
                     generation,
-                    Some(executable_revision.clone()),
+                    Some(catalog_revision.clone()),
                 ) {
                     provider_catalog_projection.update_scoped_stale_for_revision_if_absent(
                         &cache_key,
                         catalog,
                         generation,
-                        Some(executable_revision),
+                        Some(catalog_revision),
                     );
                     crate::logging::info(
                         "daemon.startup",
@@ -491,6 +482,20 @@ fn refresh_provider_catalog_in_background(
 pub(crate) fn execute_get_provider_command_catalogs_request(
 ) -> Result<LocalDaemonResponse, DaemonError> {
     provider_command_catalogs_response()
+}
+
+/// The revision a held catalog must match: the provider CLIs and the accounts it was discovered
+/// for. Adding, copying, linking or removing an account, or one signing in or out, moves it, so no
+/// read is answered from a list discovered before; a renamed account keeps it.
+pub(crate) fn provider_catalog_revision(
+    account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
+    request: &crate::local::GetProviderCatalogRequest,
+) -> String {
+    format!(
+        "{}:{}",
+        crate::provider::provider_catalog_executables_revision(request.provider.as_deref()),
+        account_profiles.catalog_revision()
+    )
 }
 
 pub(crate) fn provider_catalog_cache_key(

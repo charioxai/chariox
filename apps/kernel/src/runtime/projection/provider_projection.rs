@@ -959,8 +959,11 @@ impl ProviderCatalogProjectionStore {
         drop(failures);
         // MP-08 / MP-10 / MP-11: account metadata is read fresh separately.
         // Keep scoped model metadata for the existing stale-while-refresh path,
-        // so account changes do not block on provider model discovery. The
-        // generation fence still rejects fresh reads and older refresh jobs.
+        // so changes such as a rename do not block on provider model discovery.
+        // The generation fence still rejects fresh reads and older refresh jobs.
+        // An account added, removed or signed in or out moves the catalog
+        // revision instead (`provider_catalog_revision`), so its stale copy is
+        // never served.
         self.changed();
     }
 

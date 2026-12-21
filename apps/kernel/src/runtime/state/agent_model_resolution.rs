@@ -488,6 +488,7 @@ impl KernelRuntimeState {
             .is_some_and(|descriptor| descriptor.capabilities.requires_fresh_model_catalog);
         let peek = crate::runtime::provider_catalog_control::peek_held_catalog(
             &self.owned.provider_catalog_projection,
+            &self.owned.provider_account_profiles,
             owner_user_id,
             &request,
             allow_stale,

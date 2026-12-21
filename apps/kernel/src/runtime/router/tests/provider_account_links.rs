@@ -508,3 +508,60 @@ async fn refused_delete_with_mismatched_confirmation_does_not_cancel_running_log
     .await;
     router.runtime_state().shutdown_cleanup().await.unwrap();
 }
+
+// tracker#387: the first catalog read after an account is added named the providers from before
+// it, so a client fell back to a signed-out provider. The next read lists the new account's provider.
+#[tokio::test]
+async fn an_added_account_is_connected_on_the_next_catalog_read() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("added-account-catalog");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    // An Antigravity CLI whose model probe answers for any account.
+    let executable = root.path().join("agy");
+    std::fs::write(
+        &executable,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; exit 0; fi\nread -r init\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nread -r session\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"gemini-4-neon\",\"availableModels\":[{\"modelId\":\"gemini-4-neon\",\"name\":\"Gemini 4 Neon\"}]}}}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", &executable);
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap())),
+        4,
+    );
+    async fn connected(router: &CommandRouter) -> Vec<String> {
+        match request(router, serde_json::json!({"GetProviderCatalog": {}})).await {
+            Ok(LocalDaemonResponse::ProviderCatalog { catalog }) => catalog.connected,
+            other => panic!("expected ProviderCatalog, got {other:?}"),
+        }
+    }
+
+    let before = connected(&router).await;
+    assert!(!before.contains(&"antigravity".to_string()), "{before:?}");
+    // As in the drill, the added account is the provider's default, which a whole-machine read offers.
+    let added = request(
+        &router,
+        serde_json::json!({"CreateProviderAccountProfile": {"provider": "antigravity", "label": "Copied account"}}),
+    )
+    .await
+    .expect("the account is added");
+    let LocalDaemonResponse::ProviderAccountProfile { profile } = added else {
+        panic!("expected ProviderAccountProfile, got {added:?}")
+    };
+    request(
+        &router,
+        serde_json::json!({"SetDefaultProviderAccountProfile": {"provider": "antigravity", "account_profile": profile.profile_id}}),
+    )
+    .await
+    .expect("the added account becomes the default");
+
+    let after = connected(&router).await;
+    assert!(
+        after.contains(&"antigravity".to_string()),
+        "the read after the account was added must list it, not the catalog from before: {after:?}"
+    );
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}

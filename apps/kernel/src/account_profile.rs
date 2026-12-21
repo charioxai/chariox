@@ -1688,6 +1688,34 @@ impl ProviderAccountProfileRegistry {
             .collect())
     }
 
+    /// What a provider catalog was discovered for in this registry: which accounts exist, which
+    /// one is each provider's default and how each is signed in. Labels and usage leave it as is.
+    pub(crate) fn catalog_revision(&self) -> String {
+        let document = self
+            .document
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hasher = Sha256::new();
+        for stored in &document.profiles {
+            let profile = &stored.public;
+            let services: Vec<_> = profile
+                .services
+                .iter()
+                .map(|service| (&service.service_id, service.auth_state))
+                .collect();
+            let entry = (
+                &profile.owner_user_id,
+                &profile.provider,
+                &profile.profile_id,
+                profile.is_default,
+                profile.auth_state,
+                services,
+            );
+            hasher.update(serde_json::to_vec(&entry).expect("account sign-in state serializes"));
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
     pub fn get(
         &self,
         owner_user_id: &str,
