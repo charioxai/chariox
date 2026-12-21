@@ -11940,3 +11940,51 @@ test("1394 Wave 125: workflow-window-state and popout-queue preserve structural 
     globalThis.structuredClone = realClone
   }
 })
+
+test("1394 Wave 126: windowPreview omits hidden subtrees and closed dialogs on hydration and re-syncs when shown", async () => {
+  const { windowPreview } = await import("./window-preview.js")
+
+  const source = document.createElement("div")
+  source.className = "window-body"
+  const visiblePane = document.createElement("section")
+  visiblePane.className = "room-workspace"
+  visiblePane.textContent = "Visible Settings Page"
+  const hiddenPane = document.createElement("nav")
+  hiddenPane.className = "inner-panel"
+  hiddenPane.hidden = true
+  for (let i = 0; i < 20; i += 1) {
+    const item = document.createElement("button")
+    item.textContent = `Hidden item ${i}`
+    hiddenPane.appendChild(item)
+  }
+  const closedDialog = document.createElement("dialog")
+  closedDialog.textContent = "Closed modal body"
+  source.append(visiblePane, hiddenPane, closedDialog)
+  const surface = document.createElement("div")
+  document.body.append(source, surface)
+
+  const preview = windowPreview(source, surface)
+  try {
+    assert.ok(surface.textContent?.includes("Visible Settings Page"))
+    assert.strictEqual(surface.querySelector(".inner-panel"), null, "hidden pane must not be cloned into preview")
+    assert.strictEqual(surface.querySelector("dialog"), null, "closed dialog must not be cloned into preview")
+
+    // Unhiding the pane or opening the dialog re-syncs it into the preview via MutationObserver.
+    hiddenPane.hidden = false
+    closedDialog.setAttribute("open", "")
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.ok(surface.querySelector(".inner-panel"), "unhidden pane syncs into preview")
+    assert.ok(surface.querySelector("dialog[open]"), "opened dialog syncs into preview")
+
+    // Re-hiding prunes it back out of the preview.
+    hiddenPane.hidden = true
+    closedDialog.removeAttribute("open")
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.strictEqual(surface.querySelector(".inner-panel"), null, "re-hidden pane is pruned from preview")
+    assert.strictEqual(surface.querySelector("dialog"), null, "closed dialog is pruned from preview")
+  } finally {
+    preview.close()
+    source.remove()
+    surface.remove()
+  }
+})

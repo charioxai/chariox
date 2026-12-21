@@ -60,7 +60,7 @@ test("saveShellState scans without flatMap allocations when no revealHit.line ex
     Array.prototype.flatMap = origFlatMap
   }
 
-  // Verify revealHit.line is still stripped when present.
+  // Verify revealHit.line is still stripped with 0 structuredClone calls and without mutating in-memory state.
   const withLine: ShellState = {
     ...state,
     desks: [
@@ -71,14 +71,29 @@ test("saveShellState scans without flatMap allocations when no revealHit.line ex
             id: "w1",
             kind: "room",
             revealHit: { sequence: 5, query: "abc", line: "secret conversation text" },
+            popout: { requests: [{ action: { tab: { id: "q1", revealHit: { sequence: 6, query: "xyz", line: "secret popout text" } } } }] },
           },
+          { id: "w2", kind: "settings" },
         ],
       },
     ],
   }
-  saveShellState(storage, "person-1", withLine)
+  const realClone = globalThis.structuredClone
+  let clones = 0
+  globalThis.structuredClone = ((value: unknown, options?: Parameters<typeof structuredClone>[1]) => {
+    clones += 1
+    return realClone(value, options)
+  }) as typeof structuredClone
+  try {
+    saveShellState(storage, "person-1", withLine)
+    assert.equal(clones, 0, `saveShellState must strip revealHit.line without structuredClone, got ${clones}`)
+  } finally {
+    globalThis.structuredClone = realClone
+  }
   const raw = [...storage.map.values()][0]!
   assert.equal(raw.includes("secret conversation text"), false)
+  assert.equal(raw.includes("secret popout text"), false)
+  assert.equal((withLine.desks[0]!.windows[0]!.revealHit as { line?: string }).line, "secret conversation text", "live state revealHit.line must stay intact")
   const restored = decodeShellState(raw, "person-1")
   assert.equal(restored.kind, "restored")
 })

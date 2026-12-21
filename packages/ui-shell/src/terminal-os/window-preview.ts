@@ -97,9 +97,15 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
   source.addEventListener("input", onFormEvent, formEventOptions)
   source.addEventListener("change", onFormEvent, formEventOptions)
   const loaded = () => refresh(true)
+  const isOmittedPreviewNode = (node: Node): boolean => {
+    if (node === source || node.nodeType !== 1) return false
+    const el = node as Element
+    return el.hasAttribute("hidden") || (el.localName === "dialog" && !el.hasAttribute("open"))
+  }
   const children = (original: Node, copy: Node, seen: Set<Node>, deferredFrames?: Array<readonly [HTMLIFrameElement, HTMLIFrameElement]>) => {
     let next = copy.firstChild
     for (const child of original.childNodes) {
+      if (isOmittedPreviewNode(child)) continue
       const borrowed = sync(child, copy.ownerDocument!, seen)
       if (borrowed !== next) copy.insertBefore(borrowed, next)
       next = borrowed.nextSibling
@@ -285,8 +291,9 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
     let body = nodes.get(source) as HTMLElement | undefined
     const needsAttach = !body || surface.firstChild !== body
     const deferredFrames = needsAttach ? [] as Array<readonly [HTMLIFrameElement, HTMLIFrameElement]> : undefined
-    if (!body) {
-      // Single native deep clone keeps initial switcher hydration off the JS node-by-node insertBefore path.
+    if (!body && source.querySelector("[hidden], dialog:not([open])") === null) {
+      // Single native deep clone keeps initial switcher hydration off the JS node-by-node insertBefore path
+      // when there are no hidden subtrees or closed dialogs to prune.
       body = surface.ownerDocument.importNode(source, true) as HTMLElement
       registerClonedTree(source, body, seen, deferredFrames!)
     } else {
