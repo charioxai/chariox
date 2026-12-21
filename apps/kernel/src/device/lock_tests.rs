@@ -1328,6 +1328,7 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
                         guidance: vec!["SECRET_GUIDANCE_1156".into()],
                         voice_fallback: None,
                         voice_timing: None,
+                        system_prompt_version: None,
                     },
                     agent_unavailable: None,
                 },
@@ -1340,6 +1341,7 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
                 }],
             }],
             missed_count: 0,
+            default_system_prompt: None,
         }),
     };
     crate::runtime::router::priority_dispatch::redact_call_result_for_lock(&mut populated_status);

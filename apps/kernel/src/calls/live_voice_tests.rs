@@ -58,6 +58,7 @@ fn call_agent() -> CallAgentChoice {
         provider: "claude".into(),
         model: "claude-haiku-5-5".into(),
         account_id: None,
+        system_prompt_additions: None,
     }
 }
 
@@ -283,6 +284,7 @@ impl Phone {
             instruction: "Take the order.".into(),
             opening: None,
             context,
+            system_prompt_additions: None,
         };
         let person = CallActor::Person {
             client: "phone".into(),
@@ -1039,12 +1041,33 @@ fn row_1371_live_voice_instructions_allow_taking_appointment_requests_without_ag
         incoming: true,
         instruction: "Screen the call.",
         context: &context,
+        system_prompt_additions: None,
     };
     let instructions = super::live_voice::live_voice_instructions(&brief);
     assert!(
         instructions.to_ascii_lowercase().contains("appointment")
             && instructions.to_ascii_lowercase().contains("take messages"),
         "live voice must be told to take messages and appointment requests without agreeing: {instructions}"
+    );
+    assert!(
+        !instructions.contains("Additional instructions from the person"),
+        "no additions section when unset: {instructions}"
+    );
+
+    let with_additions = super::live_voice::LiveVoiceBrief {
+        system_prompt_additions: Some("Speak Finnish if the caller starts in Finnish."),
+        ..brief
+    };
+    let composed = super::live_voice::live_voice_instructions(&with_additions);
+    let rules_pos = composed
+        .find(super::agent_call::LIVE_VOICE_CALL_RULES)
+        .unwrap();
+    let extra_pos = composed
+        .find("Speak Finnish if the caller starts in Finnish.")
+        .unwrap();
+    assert!(
+        rules_pos < extra_pos,
+        "Chariox rules must come before person additions in live voice instructions: {composed}"
     );
 }
 
@@ -1335,6 +1358,7 @@ fn live_voice_instructions_strips_agent_preamble_phone_numbers_and_forbids_spoke
         incoming: false,
         instruction: raw_instruction,
         context: &context,
+        system_prompt_additions: None,
     };
     let instructions = super::live_voice::live_voice_instructions(&brief);
     let lower = instructions.to_ascii_lowercase();
@@ -1423,6 +1447,7 @@ async fn live_voice_session_update_never_sends_agent_preamble_or_phone_number() 
     )
     .await;
     let binding = AgentBinding {
+        system_prompt_additions: None,
         owner_id: OWNER.into(),
         live_voice: phone.live_voice.clone(),
         session_id: "phone-room".into(),
@@ -1492,6 +1517,7 @@ fn live_voice_instructions_introduces_owner_by_name_and_falls_back_when_unset_or
         incoming: false,
         instruction: "Take Alex's message.",
         context: &named_context,
+        system_prompt_additions: None,
     };
     let named = super::live_voice::live_voice_instructions(&named_brief);
     assert!(
@@ -1521,6 +1547,7 @@ fn live_voice_instructions_introduces_owner_by_name_and_falls_back_when_unset_or
             incoming: false,
             instruction: "Take a message.",
             context: &ctx,
+            system_prompt_additions: None,
         };
         let instructions = super::live_voice::live_voice_instructions(&brief);
         assert!(
@@ -1714,6 +1741,7 @@ async fn take_over_during_live_voice_startup_closes_started_duplex_session() {
         instruction: "Ask for opening hours.".into(),
         opening: None,
         context: Default::default(),
+        system_prompt_additions: None,
     };
     let super::PlaceOutcome::Placed(placed) = phone
         .service

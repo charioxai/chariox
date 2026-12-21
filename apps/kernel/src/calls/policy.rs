@@ -3,7 +3,7 @@
 //! Defaults: an inbound call rings for the person (only blocked numbers are declined), nothing is
 //! auto-answered, and outbound calls an agent asks for need the person's confirmation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -212,6 +212,10 @@ pub struct CallPolicy {
     /// requests are refused ("Choose a call agent in Phone settings"); the person's own calls work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_agent: Option<CallAgentChoice>,
+    /// Per-agent person-editable prompt additions keyed by `agent_id` (row 1281).
+    /// When present for a bound agent, composed after the read-only Chariox default prompt.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_prompt_additions: BTreeMap<String, String>,
 }
 
 /// Designated call agent configured in Phone settings for one phone kernel.
@@ -222,9 +226,19 @@ pub struct CallAgentChoice {
     pub model: String,
     #[serde(default)]
     pub account_id: Option<String>,
+    /// Person-editable additions composed after the read-only Chariox default call-agent prompt (row 1281).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_additions: Option<String>,
 }
 
 impl CallAgentChoice {
+    /// Whether two choices select the same provider, model, and provider account (ignoring prompt additions).
+    pub fn same_runtime_target(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.model == other.model
+            && self.account_id == other.account_id
+    }
+
     pub fn validate_and_normalize(&self) -> Result<Self, String> {
         let provider = self.provider.trim().to_owned();
         let model = self.model.trim().to_owned();
@@ -237,10 +251,15 @@ impl CallAgentChoice {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned);
+        let system_prompt_additions =
+            super::system_prompt::validate_and_normalize_prompt_additions(
+                self.system_prompt_additions.as_deref(),
+            )?;
         Ok(Self {
             provider,
             model,
             account_id,
+            system_prompt_additions,
         })
     }
 }
@@ -265,6 +284,7 @@ impl Default for CallPolicy {
             quiet_hours: None,
             default_country_code: None,
             call_agent: None,
+            agent_prompt_additions: BTreeMap::new(),
         }
     }
 }
@@ -305,6 +325,22 @@ impl CallPolicy {
             .map(normalize_country_code)
             .transpose()?;
 
+        let mut agent_prompt_additions = BTreeMap::new();
+        for (raw_agent_id, raw_additions) in &self.agent_prompt_additions {
+            let agent_id = raw_agent_id.trim();
+            if agent_id.is_empty() || agent_id.chars().any(char::is_control) {
+                return Err(
+                    "agent_prompt_additions keys must be non-empty agent ids without control characters"
+                        .to_string(),
+                );
+            }
+            if let Some(normalized) =
+                super::system_prompt::validate_and_normalize_prompt_additions(Some(raw_additions))?
+            {
+                agent_prompt_additions.insert(agent_id.to_owned(), normalized);
+            }
+        }
+
         Ok(Self {
             inbound_mode: self.inbound_mode,
             allowed_numbers: normalize_number_list(&self.allowed_numbers, "allowed_numbers")?,
@@ -322,7 +358,23 @@ impl CallPolicy {
                 .as_ref()
                 .map(CallAgentChoice::validate_and_normalize)
                 .transpose()?,
+            agent_prompt_additions,
         })
+    }
+
+    /// Resolves person-editable prompt additions for `agent_id`: explicit per-agent entry first,
+    /// falling back to the configured `call_agent.system_prompt_additions`.
+    pub fn prompt_additions_for_agent(&self, agent_id: &str) -> Option<&str> {
+        self.agent_prompt_additions
+            .get(agent_id)
+            .map(String::as_str)
+            .or_else(|| {
+                self.call_agent
+                    .as_ref()
+                    .and_then(|choice| choice.system_prompt_additions.as_deref())
+            })
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
     }
 
     pub fn evaluate_inbound(&self, raw_number: &str, minute_of_day: u16) -> InboundDecision {

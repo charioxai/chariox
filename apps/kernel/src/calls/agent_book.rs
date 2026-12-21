@@ -36,6 +36,8 @@ pub struct AgentBinding {
     pub live_voice: LiveVoiceSettings,
     /// Resolved owner identity, own numbers, matched peer, and contacts summary (row 1371).
     pub context: CallContext,
+    /// Optional person-editable system prompt additions for this agent, composed after Chariox defaults (row 1281).
+    pub system_prompt_additions: Option<String>,
 }
 
 pub(super) struct AgentCall {
@@ -50,6 +52,8 @@ pub(super) struct AgentCall {
     context: CallContext,
     /// Original agent binding kept so transient call-agent turn stalls can retry with full context.
     binding: AgentBinding,
+    /// Person-editable system prompt additions captured at call bind (used when outgoing voice starts on answer).
+    system_prompt_additions: Option<String>,
     /// The agent that asked for this call (`request_call`): it gets the outcome and the summary.
     requester: Option<crate::local::CallRequester>,
 }
@@ -112,9 +116,24 @@ fn bind(snapshot: &mut CallSnapshot, binding: &AgentBinding) {
     snapshot.handler = agent_handler(binding);
     snapshot.audio_owner = Some(CallAudioOwner::Agent);
     snapshot.audit.instruction = Some(binding.instruction.clone());
+    snapshot.audit.system_prompt_version =
+        Some(super::system_prompt::CALL_AGENT_DEFAULT_PROMPT_VERSION.to_owned());
     if snapshot.contact_name.is_none() {
         snapshot.contact_name = binding.context.peer_display_name().map(str::to_owned);
     }
+    crate::logging::info_with_fields(
+        "calls.agent",
+        "bound call agent with system prompt version",
+        serde_json::json!({
+            "call_id": snapshot.call_id,
+            "agent_id": binding.agent_id,
+            "system_prompt_version": super::system_prompt::CALL_AGENT_DEFAULT_PROMPT_VERSION,
+            "has_prompt_additions": binding
+                .system_prompt_additions
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty()),
+        }),
+    );
 }
 
 fn greeting(direction: CallDirection, opening: Option<&str>, context: &CallContext) -> String {
@@ -174,6 +193,7 @@ impl CallService {
         direction: CallDirection,
         owner_id: &str,
         context: &CallContext,
+        system_prompt_additions: Option<&str>,
     ) -> (CallVoiceEngine, VoiceAudit) {
         let (provider_id, voice) = match plan {
             LiveVoicePick::StepByStep { reason } => {
@@ -186,6 +206,7 @@ impl CallService {
             incoming: direction == CallDirection::Incoming,
             instruction: &conversation.instruction,
             context,
+            system_prompt_additions,
         };
         let backoffs = &self.live_voice.start_retry_backoffs;
         let max_attempts = backoffs.len() + 1;
@@ -462,6 +483,7 @@ impl CallService {
                 CallDirection::Incoming,
                 &binding.owner_id,
                 &binding.context,
+                binding.system_prompt_additions.as_deref(),
             )
             .await;
         if let Err(error) = self
@@ -521,6 +543,7 @@ impl CallService {
                     owner_id: binding.owner_id.clone(),
                     context: binding.context.clone(),
                     binding: binding.clone(),
+                    system_prompt_additions: binding.system_prompt_additions.clone(),
                     requester: None,
                 },
             );
@@ -612,6 +635,7 @@ impl CallService {
                     owner_id: binding.owner_id.clone(),
                     context: binding.context.clone(),
                     binding: binding.clone(),
+                    system_prompt_additions: binding.system_prompt_additions.clone(),
                     requester: None,
                 },
             );
@@ -648,10 +672,13 @@ impl CallService {
                         call.voice_plan.clone(),
                         call.owner_id.clone(),
                         call.context.clone(),
+                        call.system_prompt_additions.clone(),
                     )
                 })
         };
-        let Some((conversation, greeting, plan, owner_id, context)) = pending else {
+        let Some((conversation, greeting, plan, owner_id, context, system_prompt_additions)) =
+            pending
+        else {
             return;
         };
         let (engine, voice_audit) = self
@@ -663,6 +690,7 @@ impl CallService {
                 CallDirection::Outgoing,
                 &owner_id,
                 &context,
+                system_prompt_additions.as_deref(),
             )
             .await;
         let still_agent_owned = || {

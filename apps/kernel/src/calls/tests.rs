@@ -173,6 +173,7 @@ fn call_policy_validation_and_persistence_roundtrip() {
         }),
         default_country_code: None,
         call_agent: None,
+        agent_prompt_additions: Default::default(),
     };
     let saved = save_policy(dir.path(), &policy).expect("save policy");
     assert_eq!(saved.allowed_numbers, vec!["+14155550102".to_string()]);
@@ -1089,5 +1090,86 @@ esac
     assert_eq!(
         std::fs::read_to_string(dir.path().join("cleanup")).unwrap(),
         "removed\nremoved\n"
+    );
+}
+
+#[test]
+fn row_1281_policy_persists_per_agent_prompt_additions_and_validates_bounds() {
+    let dir = TestTempDir::new("row-1281-policy-prompt-additions");
+    let wire = serde_json::json!({
+        "inbound_mode": "ask_owner",
+        "allowed_numbers": [],
+        "blocked_numbers": [],
+        "outbound_requires_confirmation": true,
+        "outbound_allowed_numbers": [],
+        "max_call_duration_secs": 600,
+        "call_agent": {
+            "provider": "claude",
+            "model": "claude-sonnet-5-5",
+            "account_id": null,
+            "system_prompt_additions": "  Answer in Spanish when greeted in Spanish.\r\nOffer a callback after 14:00.  "
+        },
+        "agent_prompt_additions": {
+            "agent-a": "  Keep replies under two sentences.  ",
+            "agent-b": "   "
+        }
+    });
+    let parsed: CallPolicy =
+        serde_json::from_value(wire).expect("CallPolicy accepts per-agent prompt additions");
+    let saved = save_policy(dir.path(), &parsed).expect("saves normalized additions");
+    let reloaded = load_policy(dir.path()).expect("reloads normalized additions");
+    assert_eq!(reloaded, saved);
+    let encoded = serde_json::to_value(&reloaded).unwrap();
+    assert_eq!(
+        encoded["call_agent"]["system_prompt_additions"],
+        serde_json::json!(
+            "Answer in Spanish when greeted in Spanish.\nOffer a callback after 14:00."
+        )
+    );
+    assert_eq!(
+        encoded["agent_prompt_additions"],
+        serde_json::json!({ "agent-a": "Keep replies under two sentences." })
+    );
+
+    // Oversized additions (> 4000 chars) and control characters must be rejected.
+    let too_long = "x".repeat(4_001);
+    let oversized: CallPolicy = serde_json::from_value(serde_json::json!({
+        "inbound_mode": "ask_owner",
+        "allowed_numbers": [],
+        "blocked_numbers": [],
+        "outbound_requires_confirmation": true,
+        "outbound_allowed_numbers": [],
+        "max_call_duration_secs": 600,
+        "call_agent": {
+            "provider": "claude",
+            "model": "claude-sonnet-5-5",
+            "account_id": null,
+            "system_prompt_additions": too_long
+        }
+    }))
+    .expect("deserializes before validation");
+    assert!(
+        oversized.validate_and_normalize().is_err(),
+        "must reject additions over 4000 characters"
+    );
+
+    let with_ctrl: CallPolicy = serde_json::from_value(serde_json::json!({
+        "inbound_mode": "ask_owner",
+        "allowed_numbers": [],
+        "blocked_numbers": [],
+        "outbound_requires_confirmation": true,
+        "outbound_allowed_numbers": [],
+        "max_call_duration_secs": 600,
+        "call_agent": {
+            "provider": "claude",
+            "model": "claude-sonnet-5-5",
+            "account_id": null,
+            "system_prompt_additions": "Hello\u{0007}world"
+        }
+    }))
+    .expect("deserializes before validation");
+    assert!(
+        with_ctrl.validate_and_normalize().is_err(),
+        "must reject non-whitespace control characters in prompt additions"
     );
 }
