@@ -1,42 +1,208 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffectEvent, useLayoutEffect, type RefObject } from "react"
 
+export interface EdgeSwipeDragTargets {
+  readonly home: HTMLElement | null
+  readonly frame: HTMLElement | null
+  readonly controls?: HTMLElement | null
+}
+
+const COMMIT_PX = 48
+const FLICK_PX = 24
+const FLICK_PX_PER_MS = 0.45
+const EXIT_MS = 110
+const SPRING_MS = 140
+const EASE_OUT = "cubic-bezier(0.22, 1, 0.36, 1)"
+
+function allowsMotion(frame: HTMLElement): boolean {
+  const view = frame.ownerDocument.defaultView
+  return Boolean(view?.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches && frame.offsetHeight > 0)
+}
+
 // Reserve the two noninteractive edge strips for a single finger. The sheet
 // only observes touches, leaving native controls and scrolling alone.
-export function useEdgeSwipe(ref: RefObject<HTMLElement | null>, zone: "top" | "bottom" | "panel", perform: () => void) {
+export function useEdgeSwipe(
+  ref: RefObject<HTMLElement | null>,
+  zone: "top" | "bottom" | "panel",
+  perform: () => void,
+  getDragTargets?: () => EdgeSwipeDragTargets | null,
+) {
   const run = useEffectEvent(perform)
+  const resolveDrag = useEffectEvent(() => getDragTargets?.() ?? null)
   useLayoutEffect(() => {
     const element = ref.current!
-    let start: Touch | null = null
-    function cancel() { start = null }
+    let start: { readonly id: number; readonly x: number; readonly y: number } | null = null
+    let drag: {
+      readonly home: HTMLElement | null
+      readonly frame: HTMLElement
+      readonly controls: HTMLElement | null
+      readonly height: number
+      lastY: number
+      lastT: number
+      vy: number
+      engaged: boolean
+    } | null = null
+    let settling: { readonly home: HTMLElement | null; readonly frame: HTMLElement; readonly controls: HTMLElement | null } | null = null
+    let settleTimer: ReturnType<typeof setTimeout> | null = null
+    let settleCleanup: (() => void) | null = null
+
+    const clearSettle = () => {
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer)
+        settleTimer = null
+      }
+      settleCleanup?.()
+      settleCleanup = null
+      settling = null
+    }
+
+    const clearInline = (home: HTMLElement | null, frame: HTMLElement, controls: HTMLElement | null) => {
+      frame.style.removeProperty("transition")
+      frame.style.removeProperty("transform")
+      frame.style.removeProperty("transform-origin")
+      frame.style.removeProperty("opacity")
+      delete frame.dataset.homeDragging
+      if (controls) {
+        controls.style.removeProperty("transition")
+        controls.style.removeProperty("opacity")
+      }
+      if (home) delete home.dataset.homeDragging
+    }
+
+    function cancel() {
+      const active = drag
+      start = null
+      drag = null
+      if (active?.engaged) {
+        clearInline(active.home, active.frame, active.controls)
+      }
+    }
+
     function down(event: TouchEvent) {
       const touch = event.touches[0]
       // Chrome may adjust a nearby contact onto the strip. Only claim starts inside the bottom edge.
       if (zone === "bottom" && touch && touch.clientY < element.getBoundingClientRect().top) return cancel()
-      start = event.touches.length === 1 && touch && !(event.target as Element).closest("input,textarea,[contenteditable=true]") ? touch : null
-      if (start && event.cancelable && zone !== "panel") event.preventDefault()
+      const valid = event.touches.length === 1 && touch && !(event.target as Element).closest("input,textarea,[contenteditable=true]")
+      if (!valid) return cancel()
+      if (settling) {
+        const prev = settling
+        clearSettle()
+        clearInline(prev.home, prev.frame, prev.controls)
+      }
+      start = { id: touch.identifier, x: touch.clientX, y: touch.clientY }
+      if (zone === "bottom") {
+        const targets = resolveDrag()
+        if (targets?.frame && allowsMotion(targets.frame)) {
+          drag = {
+            home: targets.home,
+            frame: targets.frame,
+            controls: targets.controls ?? null,
+            height: Math.max(320, targets.frame.offsetHeight),
+            lastY: touch.clientY,
+            lastT: event.timeStamp,
+            vy: 0,
+            engaged: false,
+          }
+        } else {
+          drag = null
+        }
+      } else {
+        drag = null
+      }
+      if (event.cancelable && zone !== "panel") event.preventDefault()
     }
+
     function move(event: TouchEvent) {
       const touch = event.touches[0]
       if (!start || !touch || event.touches.length !== 1) return cancel()
-      const dx = Math.abs(touch.clientX - start.clientX)
-      const dy = Math.abs(touch.clientY - start.clientY)
+      const dx = Math.abs(touch.clientX - start.x)
+      const dy = Math.abs(touch.clientY - start.y)
+      if (drag) {
+        if (!drag.engaged && dx > 12 && dx > dy) return cancel()
+        const upward = Math.max(0, start.y - touch.clientY)
+        const dt = Math.max(1, event.timeStamp - drag.lastT)
+        drag.vy = (drag.lastY - touch.clientY) / dt
+        drag.lastY = touch.clientY
+        drag.lastT = event.timeStamp
+        if (upward <= 0 && !drag.engaged) return
+        if (!drag.engaged) {
+          drag.engaged = true
+          if (drag.home) drag.home.dataset.homeDragging = "true"
+          drag.frame.dataset.homeDragging = "true"
+          drag.frame.style.transition = "none"
+          drag.frame.style.transformOrigin = "50% 100%"
+          if (drag.controls) drag.controls.style.transition = "none"
+        }
+        const progress = Math.min(1, upward / Math.max(220, drag.height * 0.45))
+        const lift = Math.round(upward * 0.55)
+        const scale = (1 - progress * 0.14).toFixed(4)
+        drag.frame.style.transform = `translate3d(0, ${-lift}px, 0) scale(${scale})`
+        drag.frame.style.opacity = String(Math.max(0.18, 1 - progress * 0.72))
+        if (drag.controls) drag.controls.style.opacity = String(Math.max(0, 1 - progress * 1.6))
+        return
+      }
       if (dx > 12 && dx > dy) return cancel()
-      const distance = (touch.clientY - start.clientY) * (zone === "top" ? 1 : -1)
-      if (distance >= 48 && distance > dx * 1.5) {
+      const distance = (touch.clientY - start.y) * (zone === "top" ? 1 : -1)
+      if (distance >= COMMIT_PX && distance > dx * 1.5) {
         cancel()
         run()
       }
     }
+
     function end(event: TouchEvent) {
       const origin = start
-      cancel()
+      const active = drag
+      start = null
+      drag = null
       const touch = event.changedTouches[0]
-      if (!origin || !touch || touch.identifier !== origin.identifier || event.touches.length) return
-      const distance = (touch.clientY - origin.clientY) * (zone === "top" ? 1 : -1)
-      if (distance < 48 || distance <= Math.abs(touch.clientX - origin.clientX) * 1.5) return
+      if (!origin || !touch || touch.identifier !== origin.id || event.touches.length) {
+        if (active?.engaged) clearInline(active.home, active.frame, active.controls)
+        return
+      }
+      const dx = Math.abs(touch.clientX - origin.x)
+      const distance = (touch.clientY - origin.y) * (zone === "top" ? 1 : -1)
+      if (active?.engaged) {
+        const rawDt = Math.max(0, event.timeStamp - active.lastT)
+        const vy = touch.clientY !== active.lastY ? (active.lastY - touch.clientY) / Math.max(1, rawDt) : rawDt <= 80 ? active.vy : 0
+        const committed = (distance >= COMMIT_PX || (distance >= FLICK_PX && vy >= FLICK_PX_PER_MS)) && distance > dx * 1.5
+        const { home, frame, controls } = active
+        settling = { home, frame, controls }
+        let finished = false
+        const done = () => {
+          if (finished) return
+          finished = true
+          clearSettle()
+          clearInline(home, frame, controls)
+          if (committed) run()
+        }
+        const onEnd = (e: TransitionEvent) => { if (e.target === frame && e.propertyName === "transform") done() }
+        frame.addEventListener("transitionend", onEnd)
+        settleCleanup = () => frame.removeEventListener("transitionend", onEnd)
+        if (committed) {
+          settleTimer = setTimeout(done, EXIT_MS + 25)
+          frame.style.transition = `transform ${EXIT_MS}ms ${EASE_OUT}, opacity ${EXIT_MS}ms ease-out`
+          frame.style.transform = "translate3d(0, -180px, 0) scale(0.84)"
+          frame.style.opacity = "0"
+          if (controls) {
+            controls.style.transition = `opacity ${EXIT_MS}ms ease-out`
+            controls.style.opacity = "0"
+          }
+        } else {
+          settleTimer = setTimeout(done, SPRING_MS + 25)
+          frame.style.transition = `transform ${SPRING_MS}ms ${EASE_OUT}, opacity ${SPRING_MS}ms ease-out`
+          frame.style.transform = "translate3d(0, 0, 0) scale(1)"
+          frame.style.opacity = "1"
+          if (controls) {
+            controls.style.transition = `opacity ${SPRING_MS}ms ease-out`
+            controls.style.opacity = "1"
+          }
+        }
+        return
+      }
+      if (distance < COMMIT_PX || distance <= dx * 1.5) return
       run()
     }
+
     // Chrome adjusts touches toward mouse targets. Keep the handle eligible without taking focus.
     function keepFocus(event: MouseEvent) { event.preventDefault() }
     if (zone === "bottom") element.addEventListener("mousedown", keepFocus)
@@ -45,6 +211,12 @@ export function useEdgeSwipe(ref: RefObject<HTMLElement | null>, zone: "top" | "
     element.addEventListener("touchcancel", cancel)
     element.addEventListener("touchend", end, { passive: true })
     return () => {
+      cancel()
+      if (settling) {
+        const pending = settling
+        clearSettle()
+        clearInline(pending.home, pending.frame, pending.controls)
+      }
       if (zone === "bottom") element.removeEventListener("mousedown", keepFocus)
       element.removeEventListener("touchstart", down)
       element.removeEventListener("touchmove", move)

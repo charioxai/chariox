@@ -15,6 +15,7 @@ import { AppTile, InstalledAppIcon, TileBadge, tileLabel, type DockMenu } from "
 import { Icon } from "./icon.js"
 import { Splitter } from "./splitter.js"
 import { useTileLongPress } from "./use-tile-long-press.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useWindowSwap } from "./use-window-swap.js"
 import { useTabDrag, type TabDragActions } from "./use-tab-drag.js"
 import { windowIcon } from "./window-title.js"
@@ -95,9 +96,11 @@ const DesktopHomeGrid = memo(function DesktopHomeGrid({ showStore, kept, badges,
   const cancelWarm = () => { if (warmTimer.current !== null) { clearTimeout(warmTimer.current); warmTimer.current = null } }
   const scheduleWarm = (warm?: () => void) => { cancelWarm(); if (!warm) return; warmTimer.current = setTimeout(() => { warmTimer.current = null; warm() }, 120) }
   useEffect(() => () => cancelWarm(), [])
+  const gridRef = useRef<HTMLDivElement>(null)
+  useFastTouchTap(gridRef, phone, ".desktop-builtin-tile", ".desktop-home")
   const tileCount = tilesForDesktop.length + apps.length + favorites.projects.length + favorites.rooms.length
   return (
-    <div className="desktop-icon-grid" data-dense={tileCount >= 16 ? "true" : undefined} aria-label="Quick access">
+    <div ref={gridRef} className="desktop-icon-grid" data-dense={tileCount >= 16 ? "true" : undefined} aria-label="Quick access">
       {/* Synchronous built-in tiles sit first so late-arriving favorites and installed Apps append after them without shifting the grid. */}
       {tilesForDesktop.map(app => <div key={app.id} className="desktop-tile desktop-app-tile desktop-builtin-tile" data-desktop-builtin={app.id} data-kept={app.id === settingsApp.id || kept.includes(app.id)} role="button" tabIndex={0} aria-label={`Open ${tileLabel(app, badges[app.id] ?? 0, false, app.shortLabel ?? app.label)}`}
         onClick={() => onBuiltinOpen(app)}

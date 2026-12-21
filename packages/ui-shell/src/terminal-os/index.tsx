@@ -19,7 +19,7 @@ import { createRoot } from "react-dom/client"
 
 import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
 import {
-  deskName, activeDesk, forgetRoomPlaces, savePanePlace, tabsForFrame, addDesk, favoriteRoomKey, arrangeRoomViewTiles, arrangeWindowTabs, closeRoomViewTile, closeRoomWindows, moveRoomView, removeRoomView, resizeRoomViews, selectRoomView, selectRoomSubAgent, setRoomSubAgents, toggleRoomViewsFullScreen, closeWindowTab, detachWindowTab, focusWindow, minimizeWindow, moveWindowTab, mostRecentlyFocused, openOrRevealRoomWindow, openRoomView, openWindow, removeDesk, retitleWindowTab, resizeSplit, setFloatRect, revealWindow, selectRoomWorkflow, setWorkflowSurface, takeRoomBrowserPage, takeRoomRevealHit, showWorkflowRun, selectWindowPromptTarget, selectWindowTab, shellPromptContext, switchDesk, switchShellMachine, isFrameVisibleOnDesk, isTabPutAway,
+  deskName, activeDesk, activeTabForFrame, forgetRoomPlaces, savePanePlace, tabsForFrame, addDesk, favoriteRoomKey, arrangeRoomViewTiles, arrangeWindowTabs, closeRoomViewTile, closeRoomWindows, moveRoomView, removeRoomView, resizeRoomViews, selectRoomView, selectRoomSubAgent, setRoomSubAgents, toggleRoomViewsFullScreen, closeWindowTab, detachWindowTab, focusWindow, minimizeWindow, moveWindowTab, mostRecentlyFocused, openOrRevealRoomWindow, openRoomView, openWindow, removeDesk, retitleWindowTab, resizeSplit, setFloatRect, revealWindow, selectRoomWorkflow, setWorkflowSurface, takeRoomBrowserPage, takeRoomRevealHit, showWorkflowRun, selectWindowPromptTarget, selectWindowTab, shellPromptContext, switchDesk, switchShellMachine, isFrameVisibleOnDesk, isTabPutAway,
   loadHeadersHidden, saveHeadersHidden, loadTopBarAutoHide, saveTopBarAutoHide, type ShellState, type WindowFrame, type WindowTab,
 } from "@chariox/terminal-os-model"
 
@@ -519,7 +519,17 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const chooseOverviewWindow = (deskId: string, windowId: string, tabId: string) => {
     setOverlay(null)
     // A window open in its own browser tab is brought forward there, showing the chosen tab.
-    if (!popouts.focus(windowId, tabId)) change?.(current => focusWindow(selectWindowTab(revealWindow(switchDesk(current, deskId), windowId), windowId, tabId), windowId))
+    if (popouts.focus(windowId, tabId)) return
+    change?.(current => {
+      const currentDesk = activeDesk(current)
+      const target = current.activeDeskId === deskId
+        ? currentDesk.windows.find(frame => frame.id === windowId)
+        : undefined
+      if (target && currentDesk.focusedWindowId === windowId && !target.minimized && activeTabForFrame(target).id === tabId) {
+        return current
+      }
+      return focusWindow(selectWindowTab(revealWindow(switchDesk(current, deskId), windowId), windowId, tabId), windowId)
+    })
   }
   const returnToDesk = () => change?.(state => {
     const next = structuredClone(state)

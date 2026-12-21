@@ -8,6 +8,7 @@ import { activeTabForFrame, tabsForFrame, type Desk, type WindowFrame, type Wind
 import { PhoneRoomMenu, type RoomMenuVisit } from "./phone-room-menu.js"
 import { PhoneWindowSwitcher } from "./phone-window-switcher.js"
 import { usePhoneNavigation } from "./use-phone-navigation.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { featureId } from "./programs/open-program.js"
 import { windowTitle } from "./window-title.js"
 import { Icon } from "./icon.js"
@@ -34,6 +35,8 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
   const [menu, setMenu] = useState<"tabs" | "more" | "window" | null>(null)
   const [switcher, setSwitcher] = useState(false)
   const switcherButton = useRef<HTMLButtonElement>(null)
+  const controlsRef = useRef<HTMLDivElement>(null)
+  useFastTouchTap(controlsRef, Boolean(frame), '[data-action="window-switcher"]')
   const returnToSwitcherButton = useRef(false)
   const gesture = useRef<number | null>(null)
   const navigation = usePhoneNavigation(frame, onChoose)
@@ -84,7 +87,7 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
     <PhoneConnectivityPill selected={selectedMachine} outline={outline} chipVisible={!(frame && folded)} />
     {localBack && <WindowPageHistory button={localBack} />}
     <div className="phone-bar-host" data-has-window-menu={frame && (windowMenu || folded) ? "true" : undefined} style={{ display: "contents" }}>
-    {frame ? <div className="phone-controls" data-folded={folded || undefined} data-has-menu-trigger={windowMenu ? "true" : undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
+    {frame ? <div ref={controlsRef} className="phone-controls" data-folded={folded || undefined} data-has-menu-trigger={windowMenu ? "true" : undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
       {windowMenu && <button className="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu" aria-haspopup="menu" aria-expanded={menu === "tabs"} onClick={e => { if (direct) { e.currentTarget.focus(); direct.open() } else toggle("tabs", e.currentTarget) }}><Icon name="menu" /></button>}
       {folded && more(windowMenu ? "more-vertical" : "menu")}
       <button ref={switcherButton} type="button" className="phone-window-title" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${windowTitle(frame)}, all windows and Desk`} onClick={() => setSwitcher(true)}>

@@ -25,7 +25,11 @@ import { phonePromptStyles } from "./phone-prompt-styles.js"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import { phoneFloatingStyles } from "./phone-floating-styles.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
+import { phoneQuickStyles } from "./phone-quick-styles.js"
 import PhoneSheetControls from "./phone-sheet-controls.js"
+import { useEdgeSwipe } from "./use-edge-swipe.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import { PhoneWindowSwitcher } from "./phone-window-switcher.js"
 import { RoomTerminalList } from "./room-terminal-list.js"
 import { phoneTypeStyles } from "./phone-type-styles.js"
 import { promptBarStyles } from "./prompt-bar-styles.js"
@@ -1068,4 +1072,300 @@ test("1365 Wave 23: phoneWorkSheetStyles replaces all :has() selectors with expl
   } finally {
     overlay.remove()
   }
+})
+
+test("1394 Wave 24: bottom home-edge swipe tracks finger 1:1 on touchmove, commits on transitionend, and springs back on cancel", async t => {
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("prefers-reduced-motion: no-preference"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  let deskCount = 0
+  function Harness() {
+    const edge = useRef<HTMLDivElement>(null)
+    const home = useRef<HTMLDivElement>(null)
+    const frame = useRef<HTMLElement>(null)
+    const controls = useRef<HTMLDivElement>(null)
+    useEdgeSwipe(edge, "bottom", () => { deskCount += 1 }, () => ({
+      home: home.current,
+      frame: frame.current,
+      controls: controls.current,
+    }))
+    return (
+      <>
+        <div ref={edge} className="phone-home-edge" />
+        <div className="shell" data-phone-window="true">
+          <div ref={controls} className="phone-controls" />
+          <div ref={home} className="desktop-home" />
+          <section ref={frame} className="window-frame" />
+        </div>
+      </>
+    )
+  }
+
+  await act(async () => root.render(<Harness />))
+  const edge = host.querySelector<HTMLElement>(".phone-home-edge")!
+  const home = host.querySelector<HTMLElement>(".desktop-home")!
+  const frame = host.querySelector<HTMLElement>(".window-frame")!
+  const controls = host.querySelector<HTMLElement>(".phone-controls")!
+  Object.defineProperty(frame, "offsetHeight", { configurable: true, value: 800 })
+  edge.getBoundingClientRect = () => ({ top: 896, bottom: 912, left: 0, right: 432, width: 432, height: 16, x: 0, y: 896, toJSON() {} })
+
+  const touch = (type: string, x: number, y: number, timeStamp = 0) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const list = [{ clientX: x, clientY: y, identifier: 1 }]
+    Object.defineProperty(ev, "timeStamp", { configurable: true, value: timeStamp })
+    Object.assign(ev, { touches: type === "touchend" ? [] : list, changedTouches: list })
+    edge.dispatchEvent(ev)
+  }
+  const endTransform = () => {
+    const ev = new window.Event("transitionend", { bubbles: true })
+    Object.assign(ev, { propertyName: "transform" })
+    frame.dispatchEvent(ev)
+  }
+
+  // First upward touchmove immediately engages 1:1 finger-following transform and reveals Desk behind the window.
+  await act(async () => {
+    touch("touchstart", 216, 904, 100)
+    touch("touchmove", 216, 874, 300)
+  })
+  assert.equal(home.dataset.homeDragging, "true")
+  assert.equal(frame.dataset.homeDragging, "true")
+  assert.match(frame.style.transform, /translate3d\(0, -\d+px, 0\) scale\(0\.\d+\)/)
+  assert.equal(deskCount, 0, "dragging must follow finger instead of snapping mid-drag")
+
+  // Releasing below threshold (slow drag) springs back cleanly without returning to Desk.
+  await act(async () => {
+    touch("touchend", 216, 874, 340)
+    endTransform()
+  })
+  assert.equal(deskCount, 0)
+  assert.equal(home.dataset.homeDragging, undefined)
+  assert.equal(frame.dataset.homeDragging, undefined)
+  assert.equal(frame.style.transform, "")
+
+  // Deliberate upward swipe follows finger, animates exit, then commits onDesk once on transitionend.
+  await act(async () => {
+    touch("touchstart", 216, 904, 500)
+    touch("touchmove", 216, 780, 560)
+    touch("touchend", 216, 720, 600)
+  })
+  assert.match(frame.style.transform, /translate3d\(0, -180px, 0\) scale\(0\.84\)/)
+  assert.equal(frame.style.opacity, "0")
+  assert.equal(controls.style.opacity, "0")
+  assert.equal(deskCount, 0, "commit waits for smooth exit transitionend")
+
+  await act(async () => { endTransform() })
+  assert.equal(deskCount, 1)
+  assert.equal(home.dataset.homeDragging, undefined)
+  assert.equal(frame.dataset.homeDragging, undefined)
+  assert.equal(frame.style.transform, "")
+})
+
+test("1394 Wave 24: useWindowPreviews avoids frame-1 getComputedStyle and defers origin clone past transitionend", async t => {
+  const prevMatchMedia = window.matchMedia
+  const prevGetComputedStyle = window.getComputedStyle
+  const prevRaf = window.requestAnimationFrame
+  const prevCancelRaf = window.cancelAnimationFrame
+  const prevRic = (window as { requestIdleCallback?: unknown }).requestIdleCallback
+  const prevCic = (window as { cancelIdleCallback?: unknown }).cancelIdleCallback
+  let computedStyleCalls = 0
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("prefers-reduced-motion: no-preference"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  window.getComputedStyle = ((...args: Parameters<typeof prevGetComputedStyle>) => {
+    computedStyleCalls += 1
+    return prevGetComputedStyle(...args)
+  }) as typeof window.getComputedStyle
+  const rafs: FrameRequestCallback[] = []
+  const idles: Array<() => void> = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+  ;(window as { requestIdleCallback?: unknown }).requestIdleCallback = (cb: () => void) => { idles.push(cb); return idles.length }
+  ;(window as { cancelIdleCallback?: unknown }).cancelIdleCallback = () => {}
+
+  const host = document.createElement("div")
+  host.innerHTML = `<div class="desktop"><section data-window-id="w1"><div class="window-body"><p>Settings</p></div></section></div>`
+  const mountNode = document.createElement("div")
+  host.appendChild(mountNode)
+  document.body.appendChild(host)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.getComputedStyle = prevGetComputedStyle
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCancelRaf
+    ;(window as { requestIdleCallback?: unknown }).requestIdleCallback = prevRic
+    ;(window as { cancelIdleCallback?: unknown }).cancelIdleCallback = prevCic
+  })
+
+  function Harness() {
+    const track = useRef<HTMLDivElement>(null)
+    useWindowPreviews(track, "s1", { defer: true })
+    return (
+      <div className="phone-switcher-layer">
+        <div ref={track}>
+          <article data-phone-card="w1" data-origin><div className="phone-card-preview"><div data-preview-window="w1" /></div></article>
+        </div>
+      </div>
+    )
+  }
+
+  await act(async () => root.render(<Harness />))
+  assert.equal(rafs.length, 1)
+  await act(async () => rafs.shift()!(16))
+  assert.equal(computedStyleCalls, 0, "frame-1 transition watch must not force getComputedStyle")
+
+  const layer = mountNode.querySelector<HTMLElement>(".phone-switcher-layer")!
+  const preview = mountNode.querySelector<HTMLElement>(".phone-card-preview")!
+  await act(async () => {
+    const ev = new window.Event("transitionend", { bubbles: true })
+    Object.assign(ev, { propertyName: "opacity" })
+    layer.dispatchEvent(ev)
+  })
+  assert.equal(preview.dataset.hasPreview, undefined, "origin preview must not clone synchronously inside transitionend")
+  assert.equal(idles.length, 1, "origin preview is queued for post-settle idle callback")
+
+  await act(async () => { idles.shift()!() })
+  assert.equal(preview.dataset.hasPreview, "true", "origin preview hydrates cleanly once idle runs")
+})
+
+test("1394 Wave 24: PhoneWindowSwitcher isolates .desktop, animates zoom on card choose, and useFastTouchTap fires on clean touchend", async t => {
+  assert.match(phoneQuickStyles, /\.phone-home-edge[^}]*touch-action:\s*none/)
+  assert.match(phoneShellStyles, /@keyframes phone-window-enter/)
+  assert.match(phoneShellStyles, /\[data-phone-window="true"\]\s*>\s*\.desktop\s*>\s*\.desktop-home\[inert\]:not\(\[data-home-dragging="true"\]\)/)
+  assert.doesNotMatch(phoneShellStyles, /:is\(\.desktop,[^)]*\)\[data-phone-switcher="true"\]/)
+
+  const prevMatchMedia = window.matchMedia
+  const prevRaf = window.requestAnimationFrame
+  const prevCancelRaf = window.cancelAnimationFrame
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => setTimeout(() => cb(16), 0) as unknown as number) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = (id: number) => clearTimeout(id)
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("prefers-reduced-motion: no-preference"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><main class="desktop"></main><div class="prompt-bar"></div><nav class="dock"></nav></div>`
+  const mountNode = document.createElement("div")
+  host.querySelector(".shell")!.appendChild(mountNode)
+  document.body.appendChild(host)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCancelRaf
+  })
+
+  const chosen: Array<[string, string]> = []
+  let fastClicks = 0
+  const desk = {
+    id: "desk-1",
+    name: "Desk",
+    focusedWindowId: "w1",
+    windows: [{ id: "w1", title: "Settings", kind: "feature" as const, feature: { id: "settings" } }],
+    splits: [],
+  }
+  function Harness() {
+    const tapHost = useRef<HTMLDivElement>(null)
+    useFastTouchTap(tapHost, true, "[data-fast-btn]")
+    return (
+      <>
+        <div ref={tapHost}>
+          <button type="button" data-fast-btn onClick={() => { fastClicks += 1 }}>Open</button>
+        </div>
+        <PhoneWindowSwitcher
+          desk={desk as never}
+          name="Desk"
+          onDesk={() => {}}
+          onChoose={(w, tab) => { chosen.push([w, tab]) }}
+          closeWindow={() => {}}
+          dismiss={() => {}}
+          start={() => {}}
+          totals={{ working: 0, waiting: 0, unread: 0, total: 0 } as never}
+          status={() => undefined}
+        />
+      </>
+    )
+  }
+
+  await act(async () => root.render(<Harness />))
+  const desktop = host.querySelector<HTMLElement>(".desktop")!
+  const promptBar = host.querySelector<HTMLElement>(".prompt-bar")!
+  const dock = host.querySelector<HTMLElement>(".dock")!
+  assert.equal(desktop.getAttribute("data-phone-switcher"), null, ".desktop must not be invalidated when Switcher opens")
+  assert.equal(promptBar.getAttribute("data-phone-switcher"), "true")
+  assert.equal(dock.getAttribute("data-phone-switcher"), "true")
+
+  // Card tap starts compositor zoom immediately and commits onChoose on opacity transitionend.
+  const layer = host.querySelector<HTMLElement>(".phone-switcher-layer")!
+  const card = host.querySelector<HTMLElement>("[data-phone-card='w1']")!
+  const openBtn = host.querySelector<HTMLButtonElement>(".phone-card-open")!
+  Object.defineProperty(layer, "offsetHeight", { configurable: true, value: 912 })
+  await act(async () => { openBtn.click() })
+  assert.equal(card.style.transform, "scale(1.22)")
+  assert.equal(layer.style.opacity, "0")
+  assert.equal(chosen.length, 0)
+  await act(async () => {
+    const ev = new window.Event("transitionend", { bubbles: true })
+    Object.assign(ev, { propertyName: "opacity" })
+    layer.dispatchEvent(ev)
+  })
+  assert.deepEqual(chosen, [["w1", "w1"]])
+
+  // useFastTouchTap fires click synchronously on clean touchend and cancels on drag >= 10px.
+  const fastBtn = host.querySelector<HTMLButtonElement>("[data-fast-btn]")!
+  const fireTouch = (type: string, x: number, y: number) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const list = [{ clientX: x, clientY: y, identifier: 7 }]
+    Object.assign(ev, { touches: type === "touchend" ? [] : list, changedTouches: list })
+    fastBtn.dispatchEvent(ev)
+    return ev.defaultPrevented
+  }
+  await act(async () => {
+    fireTouch("touchstart", 100, 100)
+    fireTouch("touchmove", 100, 120)
+    fireTouch("touchend", 100, 120)
+  })
+  assert.equal(fastClicks, 0, "drag >= 10px must cancel fast touch tap")
+  let prevented = false
+  await act(async () => {
+    fireTouch("touchstart", 100, 100)
+    prevented = fireTouch("touchend", 102, 101)
+  })
+  assert.equal(prevented, true, "clean tap suppresses trailing compatibility click")
+  assert.equal(fastClicks, 1, "clean tap dispatches click synchronously on touchend")
 })

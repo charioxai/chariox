@@ -10,7 +10,7 @@ export const phoneQuickStyles = `
   .terminal-os[data-phone-window="true"] > .phone-home-edge:not([data-field-focused="true"]):not([data-phone-typing="true"]) {
     display: grid; place-items: center; position: fixed; inset: auto 0 0; height: calc(calc(16 * var(--px)) + env(safe-area-inset-bottom)); z-index: var(--z-raised);
   }
-  .terminal-os :is(.phone-status-bar, .quick-grip) { touch-action: none; user-select: none; }
+  .terminal-os :is(.phone-status-bar, .phone-home-edge, .quick-grip) { touch-action: none; user-select: none; }
   .terminal-os .phone-home-edge::after, .terminal-os .quick-grip::after {
     content: ""; height: calc(4 * var(--px)); width: 28%; max-width: calc(118 * var(--px)); border-radius: calc(9 * var(--px)); background: var(--muted);
   }

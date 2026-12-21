@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { activeTabForFrame, tabsForFrame, type WindowFrame } from "@chariox/terminal-os-model"
 
 const attributes = ["data-phone-service-menu", "data-phone-section", "data-machines-tab", "data-center-tab", "data-room-panel", "data-room-agent", "data-room-action", "data-settings-section", "data-terminal-tab", "data-files-view-toggle", "data-files-tab", "data-tab-id"]
@@ -37,7 +37,7 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
   const [windowActions, setWindowActions] = useState<PhoneChoice[]>([])
   const [service, setService] = useState<ServiceNavigation>({actions: []})
   const [pageBack, setPageBack] = useState<HTMLButtonElement | null>(null)
-  useLayoutEffect(() => {
+  useEffect(() => {
     const source = [...document.querySelectorAll<HTMLElement>(".desktop [data-window-id]")].find(node => node.dataset.windowId === frameId)
     if (!source || !frameId || !tabId) { setSections([]); setWindowActions([]); setPageBack(null); setService({actions: []}); return }
     const trail: Trail = trails.current.get(frameId) ?? {entries: [], index: -1}

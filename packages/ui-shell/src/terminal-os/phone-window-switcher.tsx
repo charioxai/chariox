@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
 import { activeTabForFrame, visibleDeskWindows, type Desk, type WindowTab } from "@chariox/terminal-os-model"
 import { Icon } from "./icon.js"
@@ -23,6 +23,40 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
   const prevWindowCount = useRef(windows.length)
   const onDeskRef = useRef(onDesk)
   onDeskRef.current = onDesk
+  const closingRef = useRef(false)
+  const closeCleanupRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => { closeCleanupRef.current?.(); closeCleanupRef.current = null }, [])
+  const chooseCard = (winId: string, tabId: string, cardEl: HTMLElement | null) => {
+    if (closingRef.current) return
+    const layer = surface.current?.closest<HTMLElement>(".phone-switcher-layer") ?? null
+    const view = layer?.ownerDocument.defaultView
+    const motion = Boolean(layer && cardEl && view?.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches && layer.offsetHeight > 0)
+    if (!motion || !layer || !cardEl) {
+      onChoose(winId, tabId)
+      return
+    }
+    closingRef.current = true
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      closeCleanupRef.current?.()
+      closeCleanupRef.current = null
+      onChoose(winId, tabId)
+    }
+    const ZOOM_MS = 115
+    const onEnd = (event: TransitionEvent) => { if (event.target === layer && event.propertyName === "opacity") finish() }
+    layer.addEventListener("transitionend", onEnd)
+    const timer = setTimeout(finish, ZOOM_MS + 25)
+    closeCleanupRef.current = () => {
+      layer.removeEventListener("transitionend", onEnd)
+      clearTimeout(timer)
+    }
+    cardEl.style.transition = `transform ${ZOOM_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`
+    cardEl.style.transform = "scale(1.22)"
+    layer.style.transition = `opacity ${ZOOM_MS}ms ease-out`
+    layer.style.opacity = "0"
+  }
   const centerCard = (index: number) => {
     const row = track.current, card = row?.children[index] as HTMLElement | undefined
     if (!row || !card) return
@@ -48,19 +82,20 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
   useLayoutEffect(() => {
     const shell = surface.current?.closest<HTMLElement>(".shell")
     if (!shell) return
-    // Mark only the directly hidden shell children rather than .shell so opening/closing the switcher never invalidates all descendants.
+    // Mark only the floating chrome children (not .desktop) so opening/closing the switcher avoids
+    // recalculating styles across the entire app DOM and keeps the window visible under the zoom-in exit.
     const hidden: HTMLElement[] = []
     const marked: HTMLElement[] = []
     for (const child of shell.children) {
       const el = child as HTMLElement
       const isChrome = el.classList.contains("prompt-bar") || el.classList.contains("dock")
-      if (isChrome || el.classList.contains("desktop")) {
+      if (isChrome) {
         el.setAttribute("data-phone-switcher", "true")
         hidden.push(el)
-      }
-      if (isChrome && !el.inert) {
-        el.inert = true
-        marked.push(el)
+        if (!el.inert) {
+          el.inert = true
+          marked.push(el)
+        }
       }
     }
     return () => {
@@ -176,14 +211,14 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
           const title = windowTitle(win)
           const detail = win.minimized ? "Minimized" : status(tab)
           return <article className="phone-card" key={win.id} data-phone-card={win.id} data-origin={win.id === initial.current || undefined}>
-            <header className="phone-card-head" onClick={() => onChoose(win.id, tab.id)}>
+            <header className="phone-card-head" onClick={event => chooseCard(win.id, tab.id, event.currentTarget.closest<HTMLElement>("[data-phone-card]"))}>
               <span className="phone-card-icon" aria-hidden="true"><Icon name={windowIcon(tab)} /></span>
               <span className="phone-card-title"><strong>{title}</strong>{detail ? <small>{detail}</small> : null}</span>
             </header>
             <div className="phone-card-screen">
               <div className="phone-card-preview" inert aria-hidden="true"><Icon name={windowIcon(tab)} /><div data-preview-window={win.id} /></div>
               <button type="button" className="phone-card-open" data-autofocus={win.id === desk.focusedWindowId || undefined} data-reveal-window={win.id} aria-label={detail ? `${title}, ${detail}` : title} aria-current={win.id === selected || undefined}
-                onClick={() => onChoose(win.id, tab.id)}
+                onClick={event => chooseCard(win.id, tab.id, event.currentTarget.closest<HTMLElement>("[data-phone-card]"))}
                 onKeyDown={event => { if (event.key === "Delete" || event.key === "Backspace") { event.preventDefault(); closeWindow(win.id) } }} />
             </div>
           </article>

@@ -70,7 +70,17 @@ export default function PhoneStatusBar({ navigator, kernel, height, locked = fal
   const bottom = useRef<HTMLDivElement>(null)
   const wokeOnPointerRef = useRef(false)
   useEdgeSwipe(bar, "top", () => { if (!locked) setOpened(kernel) })
-  useEdgeSwipe(bottom, "bottom", () => { if (!locked) onDesk() })
+  useEdgeSwipe(bottom, "bottom", () => { if (!locked) onDesk() }, () => {
+    if (locked) return null
+    const host = bar.current?.parentElement
+    const shell = host?.querySelector<HTMLElement>(":scope > .shell[data-phone-window='true']") ?? null
+    if (!shell) return null
+    return {
+      home: shell.querySelector<HTMLElement>(":scope > .desktop > .desktop-home"),
+      frame: shell.querySelector<HTMLElement>(":scope > .desktop > .window-layer > .window-frame:not([hidden])"),
+      controls: shell.querySelector<HTMLElement>(".phone-controls"),
+    }
+  })
   useEffect(() => {
     if (locked && opened !== null) setOpened(null)
   }, [locked, opened])

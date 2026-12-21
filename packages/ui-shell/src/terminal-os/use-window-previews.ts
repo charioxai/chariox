@@ -5,22 +5,10 @@ import { windowPreview } from "./window-preview.js"
 const sourceWindowBody = (doc: Document, id: string) =>
   [...doc.querySelectorAll<HTMLElement>(".desktop [data-window-id]")].find(frame => frame.dataset.windowId === id)?.querySelector<HTMLElement>(".window-body")
 
-function cssDurationMs(value: string | undefined): number {
-  if (!value) return 0
-  let max = 0
-  for (const part of value.split(",")) {
-    const token = part.trim()
-    const n = parseFloat(token)
-    if (!Number.isFinite(n) || n <= 0) continue
-    max = Math.max(max, token.endsWith("ms") ? n : n * 1000)
-  }
-  return max
-}
-
 /**
  * Miniatures copy the presented window; they do not attach a second Room or browser viewer.
  * Runs synchronously by default for desktop overview; when `defer` is set (phone switcher),
- * defers DOM cloning past first paint and hydrates only the origin card and cards near the viewport.
+ * defers DOM cloning past transition settle and hydrates only the origin card and cards near the viewport.
  * The rAF sync loop runs only while a preview has live canvas or video and the document is visible.
  */
 export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: unknown, options?: { readonly defer?: boolean }) {
@@ -122,8 +110,9 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
         buildFrame = 0
         if (cancelled) return
         const first = surfaces[0]
-        if (first) buildOne(first)
-        startPaintLoop()
+        // Enqueue the origin card via idle/next-frame instead of cloning synchronously inside transitionend,
+        // so the switcher open animation never drops a frame right at card settle (Row 1394).
+        if (first) enqueue(first)
         const rest = surfaces.slice(1)
         if (rest.length === 0) return
         const IO = (view as Window & { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver
@@ -148,20 +137,14 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
           for (const surface of rest) enqueue(surface)
         }
       }
-      // Defer transition detection to the first rAF so mount never forces a synchronous style recalc
-      // or flushes @starting-style before first paint, and so the fallback timer measures from frame 1.
+      // Wait for the switcher layer's opacity transition without calling getComputedStyle() on frame 1
+      // (which would force a synchronous style recalc before first paint).
       buildFrame = view.requestAnimationFrame(() => {
         if (cancelled) return
         buildFrame = 0
         const layer = root.closest<HTMLElement>(".phone-switcher-layer")
         const reducedMotion = view.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false
-        const layerStyle = !reducedMotion && layer ? view.getComputedStyle(layer) : null
-        const animMs = layerStyle && layerStyle.animationName && layerStyle.animationName !== "none" ? cssDurationMs(layerStyle.animationDuration) : 0
-        const hasAnim = animMs > 0
-        const transProp = layerStyle?.transitionProperty ?? ""
-        const transMs = layerStyle && (transProp === "all" || transProp.split(",").some(p => p.trim() === "opacity")) ? cssDurationMs(layerStyle.transitionDuration) : 0
-        const hasTrans = transMs > 0
-        if ((hasAnim || hasTrans) && layer) {
+        if (!reducedMotion && layer) {
           let started = false
           const trigger = () => {
             if (started || cancelled) return
@@ -170,15 +153,11 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
             transitionCleanup = null
             beginHydration()
           }
-          const onAnimEnd = (event: AnimationEvent) => { if (event.target === layer) trigger() }
           const onTransEnd = (event: TransitionEvent) => { if (event.target === layer && event.propertyName === "opacity") trigger() }
-          if (hasAnim) layer.addEventListener("animationend", onAnimEnd)
-          if (hasTrans) layer.addEventListener("transitionend", onTransEnd)
-          const fallbackMs = Math.min(260, Math.ceil(Math.max(animMs, transMs)) + 50)
-          transitionTimer = setTimeout(trigger, fallbackMs)
+          layer.addEventListener("transitionend", onTransEnd)
+          transitionTimer = setTimeout(trigger, 160)
           transitionCleanup = () => {
-            if (hasAnim) layer.removeEventListener("animationend", onAnimEnd)
-            if (hasTrans) layer.removeEventListener("transitionend", onTransEnd)
+            layer.removeEventListener("transitionend", onTransEnd)
             if (transitionTimer !== null) { clearTimeout(transitionTimer); transitionTimer = null }
           }
         } else {
