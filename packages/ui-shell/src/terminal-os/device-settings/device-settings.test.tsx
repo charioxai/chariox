@@ -42,7 +42,9 @@ await decodeWindowResources()
 const flush = () => act(async () => { await new Promise(done => setTimeout(done, 30)) })
 
 // With no connected or previously known lock-capable machine, Settings omits Lock screen.
-const sectionsBeforeLock = settingsSections.filter(id => id !== "lock")
+// Settings lists Archived Rooms after Dictation; it is local to the visit, so it is not a stored section.
+const shownSettingsSections = settingsSections.flatMap(id => id === "dictation" ? [id, "archived"] : [id])
+const sectionsBeforeLock = shownSettingsSections.filter(id => id !== "lock")
 
 const laptopAreas: readonly DeviceAreaStatus[] = [
   { area: "network", availability: { state: "available", service: "Wi-Fi" } },
@@ -367,7 +369,7 @@ test("C1041-1: desktop top-bar selection Mac -> Linux laptop -> phone -> b3 driv
 
   // 1. Mac (macOS unsupported.rs: all hardware areas absent) -> About only; sidebar never prints "Mac"; About shows Name + Model
   assert.equal(sidebarText().includes("MacBook"), false)
-  assert.deepEqual(sectionIds(), ["about", ...settingsSections])
+  assert.deepEqual(sectionIds(), ["about", ...shownSettingsSections])
   await act(async () => harness.shell.querySelector<HTMLButtonElement>("[data-settings-section='about']")!.click())
   await flush()
   const macAboutRows = [...harness.shell.querySelectorAll<HTMLElement>("[data-device-panel='about'] [data-settings-row]")].map(el => el.dataset.settingsRow)
@@ -380,12 +382,12 @@ test("C1041-1: desktop top-bar selection Mac -> Linux laptop -> phone -> b3 driv
   // 2. Linux laptop -> 5 real areas + About (no Mobile, no unbacked Lock/Notifications, no "Work laptop" in sidebar)
   await harness.render(linuxLaptop.id)
   assert.equal(sidebarText().includes("Work laptop"), false, "Settings sidebar never prints machine name")
-  assert.deepEqual(sectionIds(), ["wifi", "bluetooth", "sound", "display", "power", "about", ...settingsSections])
+  assert.deepEqual(sectionIds(), ["wifi", "bluetooth", "sound", "display", "power", "about", ...shownSettingsSections])
 
   // 3. Personal phone -> 6 real areas + About; sidebar & Sound/Display never print "Personal phone"
   await harness.render(phone.id)
   assert.equal(sidebarText().includes("Personal phone"), false, "Settings sidebar never prints machine name")
-  assert.deepEqual(sectionIds(), [...phoneSettingsSections, ...settingsSections])
+  assert.deepEqual(sectionIds(), [...phoneSettingsSections, ...shownSettingsSections])
 
   // Display shows NO Apply-to-all before changing a value; after changing brightness, ONLY that row shows it,
   // applies ONLY to Work laptop (silently skipping Mac and b3 with zero errors), and clears after one-time apply.
@@ -445,7 +447,7 @@ test("C1041-1: desktop top-bar selection Mac -> Linux laptop -> phone -> b3 driv
   // 4. Desktop chip switches to b3 -> About only, falls back cleanly, omits unknown Model (never shows hostname b3.internal)
   await harness.render(b3.id)
   assert.equal(sidebarText().includes("b3"), false, "Settings sidebar never prints machine name")
-  assert.deepEqual(sectionIds(), ["about", ...settingsSections])
+  assert.deepEqual(sectionIds(), ["about", ...shownSettingsSections])
   const b3AboutRows = [...harness.shell.querySelectorAll<HTMLElement>("[data-device-panel='about'] [data-settings-row]")].map(el => el.dataset.settingsRow)
   assert.deepEqual(b3AboutRows, ["Name"], "unknown hardware model leaves Model row out (never shows hostname)")
   const b3AboutText = harness.shell.querySelector("[data-device-panel='about']")!.textContent ?? ""
@@ -487,11 +489,11 @@ test("C1041-1 & C1041-2: sidebar shows no machine name/label + names-only rows, 
 
   // Names only in sidebar: no value captions (.nav-row-count) inside any section button
   const sectionButtons = [...harness.shell.querySelectorAll<HTMLElement>("[data-settings-section]")]
-  assert.deepEqual(sectionButtons.map(el => el.dataset.settingsSection), [...phoneSettingsSections, ...settingsSections])
+  assert.deepEqual(sectionButtons.map(el => el.dataset.settingsSection), [...phoneSettingsSections, ...shownSettingsSections])
   assert.equal(sectionButtons.some(el => el.querySelector(".nav-row-count") !== null), false, "sidebar rows carry names only, never inline values")
   assert.deepEqual(
     sectionButtons.map(el => el.textContent),
-    ["Wi-Fi", "Mobile", "Bluetooth", "Sound", "Display", "Power", "About", "Appearance", "Notifications", "Machines", "Lock screen", "Software Update", "Apps", "Accounts", "Voice", "Extensions", "Skills", "Slices"],
+    ["Wi-Fi", "Mobile", "Bluetooth", "Sound", "Display", "Power", "About", "Appearance", "Notifications", "Machines", "Lock screen", "Software Update", "Apps", "Accounts", "Voice", "Archived Rooms", "Extensions", "Skills", "Slices"],
   )
 
   // Wi-Fi links cleanly into row 1040 slot
@@ -740,14 +742,14 @@ test("C1041-1: reconnecting a machine preserves its remembered device sections i
   })
   const sectionIds = () => [...harness.shell.querySelectorAll<HTMLElement>("[data-settings-section]")].map(el => el.dataset.settingsSection)
   await harness.render()
-  assert.deepEqual(sectionIds(), [...phoneSettingsSections, ...settingsSections])
+  assert.deepEqual(sectionIds(), [...phoneSettingsSections, ...shownSettingsSections])
 
   // Drop connection to reconnecting -> remembered areas remain intact (no collapse to About-only).
   activeKernels = [phoneReconnecting, oldKernel]
   await harness.render(selectedId, activeKernels)
   assert.deepEqual(
     sectionIds(),
-    [...phoneSettingsSections, ...settingsSections],
+    [...phoneSettingsSections, ...shownSettingsSections],
     "remembered areas must stay visible while the machine reconnects",
   )
 

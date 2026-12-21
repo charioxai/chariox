@@ -19,6 +19,7 @@ import { PanelTop } from "./agents-panel-parts.js"
 import type { PanelChoice } from "../ui-actions/shell-ui-actions.js"
 import type { PersonLayout } from "../person-layout.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
+import type { PanelShows } from "../ui-actions/shell-ui-state.js"
 
 const panelChunk = deferredChunk("agents-panel.load", () => import("./agents-panel.js"))
 export const loadAgentsPanelChunk = panelChunk.load
@@ -34,12 +35,16 @@ function useChoices({ device, section, change }: PersonLayout) {
   return [choices, setChoices] as const
 }
 
-export function AgentsPanelHost({ place, navigator, layout, openRoom, assistants = [], assistantMachines = [], selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, startButton, favoriteRooms, toggleFavorite, openProject, pinnedProjects, toggleProjectPin, choice, choiceApplied, usageSummaries, onUsageVisible }: {
+export function AgentsPanelHost({ place, navigator, layout, openRoom, openArchive, assistants = [], assistantMachines = [], selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, startButton, favoriteRooms, toggleFavorite, openProject, pinnedProjects, toggleProjectPin, choice, choiceApplied, shows, usageSummaries, onUsageVisible }: {
   readonly place: AgentsPanelPlace
   /** New filters, grouping or search an agent chose (`panel.filter`, `panel.search`); applied once each, like the person's own choice. */
   readonly choice?: PanelChoice | null
   /** The choice is in the panel now: the shell lets go of it, so a panel that opens again starts from the person's own choices. */
   readonly choiceApplied?: (choice: PanelChoice) => void
+  /** Told what the panel lists at every change, so the screen's UI state shows an agent what the person sees. */
+  readonly shows?: (shows: PanelShows) => void
+  /** Settings at Archived Rooms ("See archive", the expanded panel's last line). */
+  readonly openArchive: () => void
   readonly navigator: Navigator
   readonly layout: PersonLayout
   readonly openRoom: (room: RoomLaunch) => Promise<void>
@@ -68,10 +73,17 @@ export function AgentsPanelHost({ place, navigator, layout, openRoom, assistants
     layout.change({ kind: "field", device: layout.device, field: "panelCollapsedStatuses", value: next })
   }, [collapsedStatuses, layout])
   const [search, setSearchState] = useState(() => place.phone?.search ?? "")
+  const prevPhone = useRef(place.phone)
+  useEffect(() => {
+    if (prevPhone.current === place.phone) return
+    prevPhone.current = place.phone
+    if (place.phone) setSearchState(place.phone.search ?? "")
+  }, [place.phone])
   const setSearch = (next: string) => {
     if (place.phone) place.phone.search = next
     setSearchState(next)
   }
+  const [hiddenOpen, setHiddenOpen] = useState(false)
   const applied = useRef<PanelChoice | null>(null)
   useEffect(() => {
     if (!choice || choice === applied.current) return
@@ -81,8 +93,12 @@ export function AgentsPanelHost({ place, navigator, layout, openRoom, assistants
       if (place.phone) place.phone.search = choice.search
       setSearchState(choice.search)
     }
+    if (choice.hiddenOpen !== undefined) setHiddenOpen(choice.hiddenOpen)
     choiceApplied?.(choice)
   }, [choice, choiceApplied, place.phone, setChoices])
+  useEffect(() => {
+    shows?.({ filters: choices.filters, group: choices.group, search, hiddenOpen })
+  }, [shows, choices, search, hiddenOpen, place.phone])
   const panel = useDeferredChunk<typeof import("./agents-panel.js")>(panelChunk)
   // The search field takes the focus when the person opens the panel, not when the panel takes over from its first paint.
   const [takeFocus] = useState(() => !place.phone && typeof panelChunk.state() === "object")
@@ -141,5 +157,6 @@ export function AgentsPanelHost({ place, navigator, layout, openRoom, assistants
     open={{ agent: row => onOpen(row, null), room: openRoomHeader, project: openProjectHeader, assistant: openAssistantRow, newAssistant: () => createAssistant(null), newRoom: startNewRoom }} />
   return <panel.AgentsPanel navigator={navigator} agents={agents} assistants={assistants} assistantMachines={assistantMachines} selectedAssistant={selectedAssistant} onOpenAssistant={openAssistantRow} onCreateAssistant={createAssistant} onNewRoom={startNewRoom} place={place} choices={choices} change={setChoices} collapsedStatuses={collapsedStatuses} onToggleStatus={toggleStatusGroup} search={search} onSearch={setSearch}
     selected={selected} takeFocus={takeFocus} startButton={startButton} onOpen={onOpen} changeRoom={changeRoom} favoriteRooms={favoriteRooms} toggleFavorite={toggleFavorite}
-    openRoom={openRoomHeader} openProject={openProjectHeader} pinnedProjects={pinnedProjects} toggleProjectPin={toggleProjectPin} usageSummaries={usageSummaries} onUsageVisible={onUsageVisible} onBack={onBack} />
+    hiddenOpen={hiddenOpen} onToggleHidden={() => setHiddenOpen(value => !value)}
+    openRoom={openRoomHeader} openProject={openProjectHeader} pinnedProjects={pinnedProjects} toggleProjectPin={toggleProjectPin} onSeeArchive={() => { leave(); openArchive() }} usageSummaries={usageSummaries} onUsageVisible={onUsageVisible} onBack={onBack} />
 }

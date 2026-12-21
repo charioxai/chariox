@@ -5,6 +5,7 @@
 import type { ReactNode } from "react"
 import { assistantKey, assistantStatusDot, formatElapsed, personAgentKey, waitingForText, type AgentsPanelChoice, type AgentsPanelGroup, type PersonAgentRow, type PersonAssistantRow } from "@chariox/terminal-domain"
 import { AgentDot } from "../agent-dot.js"
+import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
 
@@ -53,15 +54,15 @@ export function PanelTop({ width, pinned, search, onSearch, onPin, onWidth, onBa
 }) {
   return (
     <div className="agents-top">
-      {onBack ? <button type="button" className="agents-tool" data-start-back aria-label="Back" onClick={onBack}><Icon name="chevron" /></button> : null}
+      {onBack ? <ActionControl action="panel.open"><button type="button" className="agents-tool" data-start-back aria-label="Back" onClick={onBack}><Icon name="chevron" /></button></ActionControl> : null}
       <label className="agents-search">
         <Icon name="search" />
         <input type="search" aria-label="Search agents, Rooms and conversations" placeholder={width === "compact" ? "Search agents, messages" : "Search agents, Rooms and conversations"} value={search} readOnly={!onSearch}
           onInput={event => onSearch?.(event.currentTarget.value)}
           onKeyDown={event => { if (event.key === "Escape" && search && onSearch) { event.preventDefault(); event.stopPropagation(); onSearch("") } }} />
       </label>
-      <button type="button" className={`agents-tool${pinned ? " on" : ""}`} data-action="pin-panel" aria-pressed={pinned} aria-label={pinned ? "Unpin the agents panel" : "Pin the agents panel"} data-tooltip={pinned ? "Unpin" : "Pin: keep the panel open"} onClick={onPin}><Icon name="pin" /></button>
-      <button type="button" className="agents-tool" data-action="panel-width" aria-label={width === "compact" ? "Expand the agents panel" : "Make the agents panel compact"} data-tooltip={width === "compact" ? "Expand" : "Compact"} onClick={onWidth}><Icon name={width === "compact" ? "expand" : "collapse"} /></button>
+      <ActionControl action="panel.pin"><button type="button" className={`agents-tool${pinned ? " on" : ""}`} data-action="pin-panel" aria-pressed={pinned} aria-label={pinned ? "Unpin the agents panel" : "Pin the agents panel"} data-tooltip={pinned ? "Unpin" : "Pin: keep the panel open"} onClick={onPin}><Icon name="pin" /></button></ActionControl>
+      <ActionControl action="panel.width"><button type="button" className="agents-tool" data-action="panel-width" aria-label={width === "compact" ? "Expand the agents panel" : "Make the agents panel compact"} data-tooltip={width === "compact" ? "Expand" : "Compact"} onClick={onWidth}><Icon name={width === "compact" ? "expand" : "collapse"} /></button></ActionControl>
     </div>
   )
 }
@@ -69,17 +70,21 @@ export function PanelTop({ width, pinned, search, onSearch, onPin, onWidth, onBa
 /** The compact width's one filter button: what the filters leave and how the list is grouped. */
 export function CompactFilter({ summary, chosen, group, open = false, onClick }: { readonly summary: string; readonly chosen: boolean; readonly group: AgentsPanelGroup; readonly open?: boolean; readonly onClick?: (event: React.MouseEvent<HTMLElement>) => void }) {
   return (
-    <button type="button" className={`prompt-setting agents-filter agents-filter-all${chosen ? " set" : ""}`} data-filter="Filters" aria-haspopup="menu" aria-expanded={open} onClick={onClick}>
-      <span className="agents-filter-label">Filter</span><span className="agents-filter-value agents-filter-summary">{summary}</span>
-      <span className="agents-filter-label agents-filter-by">Group by</span><span className="agents-filter-value">{groupLabel[group]}</span><Icon name="chevron" />
-    </button>
+    <ActionControl action="panel.filter">
+      <button type="button" className={`prompt-setting agents-filter agents-filter-all${chosen ? " set" : ""}`} data-filter="Filters" aria-haspopup="menu" aria-expanded={open} onClick={onClick}>
+        <span className="agents-filter-label">Filter</span><span className="agents-filter-value agents-filter-summary">{summary}</span>
+        <span className="agents-filter-label agents-filter-by">Group by</span><span className="agents-filter-value">{groupLabel[group]}</span><Icon name="chevron" />
+      </button>
+    </ActionControl>
   )
 }
 
 /** A section's title with its count; collapsible sections (status groups and Hidden) toggle with a chevron; a Room's or Project's title opens it. */
-export function SectionTitle({ label, count, hidden, collapsible = false, collapsed, onToggle, opens = false, onOpen }: { readonly label: string; readonly count: number; readonly hidden: boolean | undefined; readonly collapsible?: boolean; readonly collapsed: boolean | undefined; readonly onToggle?: () => void; readonly opens?: boolean; readonly onOpen?: () => void }) {
-  if (hidden || collapsible) return <button type="button" className={`agents-section-toggle${collapsed ? "" : " expanded"}`} aria-expanded={!collapsed} onClick={onToggle}><span>{label}</span><small>{count}</small><Icon name="chevron" /></button>
-  if (opens) return <button type="button" className="agents-section-title agents-section-open" aria-label={`Open ${label}`} onClick={onOpen}><span>{label}</span><small>{count}</small></button>
+export function SectionTitle({ label, count, hidden, collapsible = false, collapsed, onToggle, openKind, onOpen }: { readonly label: string; readonly count: number; readonly hidden: boolean | undefined; readonly collapsible?: boolean; readonly collapsed: boolean | undefined; readonly onToggle?: () => void; readonly openKind?: "room" | "project" | undefined; readonly onOpen?: () => void }) {
+  if (hidden) return <ActionControl action="panel.hidden"><button type="button" className={`agents-section-toggle${collapsed ? "" : " expanded"}`} aria-expanded={!collapsed} onClick={onToggle}><span>{label}</span><small>{count}</small><Icon name="chevron" /></button></ActionControl>
+  if (collapsible) return <ActionControl action="panel.group"><button type="button" className={`agents-section-toggle${collapsed ? "" : " expanded"}`} aria-expanded={!collapsed} onClick={onToggle}><span>{label}</span><small>{count}</small><Icon name="chevron" /></button></ActionControl>
+  if (openKind === "project") return <ActionControl action="project.open"><button type="button" className="agents-section-title agents-section-open" aria-label={`Open ${label}`} onClick={onOpen}><span>{label}</span><small>{count}</small></button></ActionControl>
+  if (openKind === "room") return <ActionControl action="room.open"><button type="button" className="agents-section-title agents-section-open" aria-label={`Open ${label}`} onClick={onOpen}><span>{label}</span><small>{count}</small></button></ActionControl>
   return <span className="agents-section-title"><span>{label}</span><small>{count}</small></span>
 }
 
@@ -97,7 +102,7 @@ export function AgentRow({ row, where, chip, active, columns, menuOpen, onMenu, 
   const noProvider = !hasProviderIcon(row.provider)
   return (
     <div className={`room-agent-item agents-item${menuOpen ? " menu-open" : ""}`}>
-      <button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={personAgentKey(row)} data-status={dot} data-waiting-line={waitText ? "true" : undefined} aria-pressed={active} onClick={onOpen}>
+      <ActionControl action="room.open"><button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={personAgentKey(row)} data-status={dot} data-waiting-line={waitText ? "true" : undefined} aria-pressed={active} onClick={onOpen}>
         <span className="room-agent-content agents-cell-agent">
           <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={elapsed !== null ? "true" : undefined}>{elapsed === null ? null : <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time>}<AgentDot status={dot} /></span></span>
           {waitText ? <small className="agents-wait-line" data-agent-wait={personAgentKey(row)} data-tooltip={waitText} data-tooltip-overflow>{waitText}</small> : null}
@@ -109,10 +114,10 @@ export function AgentRow({ row, where, chip, active, columns, menuOpen, onMenu, 
             <span>{where.machine ?? where.room}</span>{where.machine && where.room ? <small>· {where.room}</small> : null}</span> : null}
         </span>
         {columns}
-      </button>
+      </button></ActionControl>
       {/* The Room panel's dots (room-agent-rows.tsx): it takes the time's place on hover and opens the row's menu. */}
-      <button type="button" className="room-agent-menu-trigger" data-action="room-agent-menu" aria-label={`Options for ${row.name}`} aria-haspopup="menu" aria-expanded={menuOpen}
-        onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); onMenu?.(event.currentTarget) }}><Icon name="more-vertical" /></button>
+      <ActionControl action="agent.setting"><button type="button" className="room-agent-menu-trigger" data-action="room-agent-menu" aria-label={`Options for ${row.name}`} aria-haspopup="menu" aria-expanded={menuOpen}
+        onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); onMenu?.(event.currentTarget) }}><Icon name="more-vertical" /></button></ActionControl>
     </div>
   )
 }

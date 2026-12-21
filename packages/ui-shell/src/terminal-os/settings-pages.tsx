@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { Fragment, lazy, Suspense, useEffect, useState, type ComponentType, type FormEvent } from "react"
+import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type FormEvent } from "react"
 import { clientTokenPlaceholder, parseTerminalPairingLink } from "@chariox/control-plane-none"
 import { listedKernels, type KernelId, type OutlineKernel } from "@chariox/terminal-domain"
 import type { KernelVoice } from "@chariox/terminal-domain/voice"
 import type { SettingsSection } from "@chariox/terminal-os-model"
+import { ActionControl } from "./action-control.js"
 import { AppearancePage } from "./appearance/appearance-page.js"
+import type { useArchivedRooms } from "./data/use-archived-rooms.js"
 import { DictationSettings } from "./dictation-settings.js"
 import { sortedSettingsSubsections, type SettingsSlotContext } from "./extensions.js"
 import { Icon } from "./icon.js"
@@ -17,11 +19,13 @@ import { useSelectedMachine } from "./selected-machine.js"
 import { ServiceSection } from "./service-section.js"
 import { Accounts } from "./settings-accounts.js"
 import { SettingsAgentAccess } from "./settings-agent-access.js"
+import { ArchivedRooms } from "./settings-archived-rooms.js"
 import { AppsSettings } from "./settings-apps.js"
 import { SettingsKernelInventory } from "./settings-kernel-inventory.js"
 import { KernelProgramSection, SlicesSection, type SettingsPrograms } from "./settings-kernel-programs.js"
 import type { SettingsRequest, SettingsServices } from "./settings-window.js"
 import { SoftwareUpdate } from "./software-update.js"
+import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "./ui-actions/settings-commands.js"
 import { reportUiError } from "./ui-error.js"
 import { useStore } from "./use-store.js"
 
@@ -46,6 +50,7 @@ export default function SettingsSectionPage({
   dictationRequest,
   voice,
   voiceKernel,
+  archived,
 }: {
   readonly section: SettingsSection
   readonly services: SettingsServices
@@ -61,6 +66,7 @@ export default function SettingsSectionPage({
   readonly dictationRequest: SettingsRequest | null
   readonly voice: KernelVoice | undefined
   readonly voiceKernel: OutlineKernel | null
+  readonly archived: ReturnType<typeof useArchivedRooms>
 }) {
   if (section === "appearance") return <AppearancePage services={services} onCustomize={onCustomize} phone={phone} PhoneBack={PhoneBack} />
   if (section === "notification-settings") return <Suspense fallback={null}><LazyNotificationsSettingsPage navigator={programs.navigator} kernels={kernels} storage={services.storage} principal={services.principal} /></Suspense>
@@ -73,6 +79,7 @@ export default function SettingsSectionPage({
   if (section === "accounts") return <Accounts services={services.accounts} kernels={kernels} kernel={selectedKernel} />
   if (section === "extensions" || section === "skills") return <KernelProgramSection program={section} title={section === "skills" ? "Skills" : "Extensions"} programs={programs} kernelId={shown} />
   if (section === "slices") return <SlicesSection />
+  if (section === "archived") return <ArchivedRooms archived={archived} />
   const callKernelId = (dictationRequest?.kernelId ?? services.dictationKernel ?? shown) as KernelId | null
   const callKernel = kernels.find(kernel => kernel.id === callKernelId) ?? voiceKernel
   const callAgents = callKernel?.projects.flatMap(project =>
@@ -99,8 +106,24 @@ function Machines({ services, phone, updateKernelId }: { readonly services: Sett
   const kernelSetup = machineEnrollment?.kind === "pairing" ? machineEnrollment.setup : undefined
   const updateTarget = updateKernelId ? kernels.find(kernel => kernel.id === updateKernelId) ?? null : null
   const [addingMachine, setAddingMachine] = useState(false)
+  const root = useRef<HTMLDivElement>(null)
   const closeEnrollment = () => setAddingMachine(false)
   const now = Date.now()
+  // Listening from the commit on: an agent's Add this machine that opened Settings sends its command as soon as this section is on the page.
+  // Pairing is this shell's; a contributed enrollment (beforeList) answers the command itself.
+  useLayoutEffect(() => {
+    const host = root.current?.closest<HTMLElement>("[data-settings-window]") ?? root.current
+    if (!host || !kernelSetup) return
+    const listener = (event: Event) => {
+      const envelope = (event as CustomEvent<SettingsCommandEnvelope>).detail
+      if (envelope.command.kind !== "addMachine") return
+      envelope.handled = true
+      setAddingMachine(envelope.command.open)
+      envelope.detail = { open: envelope.command.open }
+    }
+    host.addEventListener(SETTINGS_COMMAND_EVENT, listener)
+    return () => host.removeEventListener(SETTINGS_COMMAND_EVENT, listener)
+  })
   const beforeList = sortedSettingsSubsections(services.extensions, "machines", "before-list")
   const afterList = sortedSettingsSubsections(services.extensions, "machines", "after-list")
   const hasContributedEmptyState = linked.length === 0 && beforeList.some(item => item.providesEnrollment)
@@ -114,7 +137,7 @@ function Machines({ services, phone, updateKernelId }: { readonly services: Sett
     reportError: reportUiError,
   }
   return (
-    <div className="settings-window">
+    <div ref={root} className="settings-window">
       <h3 className="settings-window-section" data-owner-view-row>Machines</h3>
       {updateKernelId !== null ? (
         <div className="settings-machine-update-guide" role="region" aria-label="Software update" data-machine-update-guide={updateKernelId}>
@@ -129,7 +152,7 @@ function Machines({ services, phone, updateKernelId }: { readonly services: Sett
         </div>
       ) : null}
       {beforeList.map(item => <Fragment key={item.id}>{item.render(slotContext)}</Fragment>)}
-      {kernelSetup && <button type="button" className="nav-row nav-row-primary" data-action="add-this-machine" onClick={() => setAddingMachine(true)}><Icon name="plus" /><span>Add this machine</span></button>}
+      {kernelSetup && <ActionControl action="settings.add_machine"><button type="button" className="nav-row nav-row-primary" data-action="add-this-machine" onClick={() => setAddingMachine(true)}><Icon name="plus" /><span>Add this machine</span></button></ActionControl>}
       {addingMachine && kernelSetup && <Overlay label="Add this machine" className="app-popup" layer="app-popup-layer" onClose={closeEnrollment}>
         <div className="app-popup-body">
           <AddKernel setup={kernelSetup} onAdded={closeEnrollment} onCancel={closeEnrollment} />
@@ -148,10 +171,28 @@ function Machines({ services, phone, updateKernelId }: { readonly services: Sett
 
 function SetupRows({ kernels, all, setup, restart }: { readonly kernels: readonly OutlineKernel[]; readonly all: readonly OutlineKernel[]; readonly setup: KernelSetup; readonly restart?: ((id: KernelId) => Promise<void>) | undefined }) {
   const added = useStore(setup.kernels)
+  const anchor = useRef<HTMLDivElement>(null)
   useEffect(() => { for (const entry of added) if (entry.status.state === "waiting" || entry.status.state === "refused") reportUiError("kernel-setup.pairing", entry.status.reason) }, [added])
   const remove = (kernelId: string) => { const result = setup.remove(kernelId); if (!result.saved) reportUiError("kernel-setup.remove", result.reason) }
+  useEffect(() => {
+    const host = anchor.current?.closest<HTMLElement>("[data-settings-window]") ?? anchor.current
+    if (!host) return
+    const listener = (event: Event) => {
+      const envelope = (event as CustomEvent<SettingsCommandEnvelope>).detail
+      if (envelope.command.kind !== "kernel" || envelope.command.action !== "remove" || !envelope.command.kernelId) return
+      const kernelId = envelope.command.kernelId
+      const match = added.find(entry => entry.kernelId === kernelId)
+      if (!match) return
+      envelope.handled = true
+      remove(match.kernelId)
+      envelope.detail = { action: "remove", machine: match.name }
+    }
+    host.addEventListener(SETTINGS_COMMAND_EVENT, listener)
+    return () => host.removeEventListener(SETTINGS_COMMAND_EVENT, listener)
+  })
   return (
     <>
+      <div ref={anchor} hidden />
       <KernelRows kernels={kernels} {...(restart ? { restart } : {})} forget={async id => { const result = setup.remove(id); if (!result.saved) throw new Error(result.reason) }} />
       {added.filter(entry => unpaired(entry) || !all.some(kernel => kernel.id === entry.kernelId)).map(entry => {
         return (
@@ -161,7 +202,7 @@ function SetupRows({ kernels, all, setup, restart }: { readonly kernels: readonl
               <span className="settings-kernel-name">{entry.name}</span>
               <small className="nav-row-count">{pairingLabel(entry)}</small>
             </div>
-            <button type="button" className="nav-row-trailing-action" data-action="remove-kernel" aria-label={`Remove ${entry.name}`} title={`Remove ${entry.name}`} onClick={() => remove(entry.kernelId)}><Icon name="trash" /></button>
+            <ActionControl action="settings.kernel"><button type="button" className="nav-row-trailing-action" data-action="remove-kernel" aria-label={`Remove ${entry.name}`} title={`Remove ${entry.name}`} onClick={() => remove(entry.kernelId)}><Icon name="trash" /></button></ActionControl>
           </div>
         )
       })}
@@ -205,8 +246,8 @@ function AddKernel({ setup, onAdded, onCancel }: { readonly setup: KernelSetup; 
         </div>
       </div>
       <footer className="dialog-actions">
-        <button type="button" className="button-secondary" onClick={onCancel}>Cancel</button>
-        <button type="submit" className="button-inverted" disabled={!addable}><Icon name="plus" /><span>Add machine</span></button>
+        <ActionControl action="settings.add_machine"><button type="button" className="button-secondary" onClick={onCancel}>Cancel</button></ActionControl>
+        <ActionControl action="settings.add_machine"><button type="submit" className="button-inverted" disabled={!addable}><Icon name="plus" /><span>Add machine</span></button></ActionControl>
       </footer>
     </form>
   )

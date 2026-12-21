@@ -508,7 +508,7 @@ test("N3 Settings has Extensions, Skills and Slices sections, each showing its v
   await shell.openRoom()
   await shell.click("[data-dock-item='settings']")
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
-  assert.deepEqual([...shell.doc.querySelectorAll<HTMLElement>("[data-focused='true'] [data-settings-section]")].map(row => row.dataset.settingsSection), ["about", "appearance", "notification-settings", "machines", "updates", "apps", "accounts", "dictation", "extensions", "skills", "slices"])
+  assert.deepEqual([...shell.doc.querySelectorAll<HTMLElement>("[data-focused='true'] [data-settings-section]")].map(row => row.dataset.settingsSection), ["about", "appearance", "notification-settings", "machines", "updates", "apps", "accounts", "dictation", "archived", "extensions", "skills", "slices"])
   await shell.click("[data-focused='true'] [data-settings-section='extensions']")
   assert.ok(shell.doc.querySelector("[data-focused='true'] [data-settings-program='extensions'] [data-extensions-window]"))
   assert.ok(shell.doc.querySelector("[data-focused='true'] [data-settings-program='extensions'] select[aria-label='Machine']") === null, "Settings has no machine picker: Extensions shows the machine selected in the top bar")

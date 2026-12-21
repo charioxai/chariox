@@ -5,6 +5,7 @@
 // and nothing moves when the whole panel takes over. What needs no chunk works already: pin, width, opening an agent, a Room or a
 // Project. Search, filters and menus come with the chunk; when its download failed, the panel says so and offers a reload.
 import { agentsPanelView, narrowFilters, personAgentKey, sortAssistants, type AgentSearchHit, type AgentsPanelChoices, type AgentsPanelProjectRef, type AgentsPanelRoomRef, type PersonAgentRow, type PersonAgents, type PersonAgentStatus, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { ActionControl } from "../action-control.js"
 import { ChunkLoadFailed } from "../chunk-load-failed.js"
 import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle } from "./agents-panel-parts.js"
 import type { AgentsPanelPlace } from "./agents-panel.js"
@@ -69,7 +70,7 @@ export function AgentsPanelFirstPaint({ agents, assistants = noAssistants, selec
       {failed ? <div className="agents-empty" data-agents-chunk-failed><ChunkLoadFailed message="Search and filters did not load." /></div> : null}
       <div className="agents-list" role="group" aria-label="Agents">
         {view.empty === "none" ? <p className="agents-empty" data-empty="none">No agents yet.</p>
-          : view.empty === "filters" ? <div className="agents-empty" data-empty="filters"><p>No agents in this selection.</p><button type="button" className="prompt-setting" onClick={showAll}>Show all</button></div>
+          : view.empty === "filters" ? <div className="agents-empty" data-empty="filters"><p>No agents in this selection.</p><ActionControl action="panel.filter"><button type="button" className="prompt-setting" onClick={showAll}>Show all</button></ActionControl></div>
           : (() => {
             let rowBudget = place.phone ? 8 : Infinity
             const now = Date.now()
@@ -83,7 +84,7 @@ export function AgentsPanelFirstPaint({ agents, assistants = noAssistants, selec
                 <section key={section.key} className="agents-section" data-section={section.key}>
                   <header className="agents-section-header"><SectionTitle label={section.label} count={section.rows.length} hidden={section.hidden} collapsible={isStatus} collapsed={collapsed}
                     onToggle={isStatus ? () => onToggleStatus?.(section.key as PersonAgentStatus) : undefined}
-                    opens={section.room !== undefined || section.project !== undefined}
+                    openKind={section.project ? "project" : section.room ? "room" : undefined}
                     onOpen={() => { if (section.room) open.room(section.room); else if (section.project) open.project(section.project) }} /></header>
                   {collapsed ? null : visibleRows.map(({ row }) =>
                     <AgentRow key={personAgentKey(row)} row={row} where={rowPlace(view.show, row)} chip={chip} active={personAgentKey(row) === selected} menuOpen={false} now={now} onOpen={() => open.agent(row)} />)}

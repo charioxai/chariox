@@ -41,11 +41,12 @@ export function deviceSectionsForAreas(
   return list
 }
 
-/** Settings' Chariox sections in their order: the list the window draws and a saved choice is checked against. */
+/** Settings' Chariox sections in their order: the list the window draws and a saved choice is checked against.
+ *  Archived Rooms is drawn by the (lazy) Settings window after Dictation and never saved, so its id stays off the first load. */
 export const settingsSections = ["appearance", "notification-settings", "machines", "lock", "updates", "apps", "accounts", "dictation", "extensions", "skills", "slices"] as const
 export type WorkspaceSettingsSection = typeof settingsSections[number]
 export const allSettingsSections = [...deviceSettingsSections, ...settingsSections] as const
-export type SettingsSection = typeof allSettingsSections[number]
+export type SettingsSection = typeof allSettingsSections[number] | "archived"
 const deviceSectionSet: readonly string[] = deviceSettingsSections
 const sections: readonly string[] = allSettingsSections
 export const isDeviceSettingsSection = (value: SettingsSection): value is DeviceSettingsSection => deviceSectionSet.includes(value)
