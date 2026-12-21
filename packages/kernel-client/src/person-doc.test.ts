@@ -16,6 +16,7 @@ import {
   type PersonDocEntry,
   type PersonDocStamp,
 } from "./index.js"
+import { isPersonDocStamp } from "./person-doc-stamp.js"
 
 interface Vectors {
   readonly clock: readonly {
@@ -55,6 +56,16 @@ test("person doc clock never goes backwards and passes every stamp it observes",
       if (step.observe !== undefined) assert.ok(comparePersonDocStamps(next, step.observe) > 0)
       clock = next
     })
+  }
+  const base: PersonDocStamp = { ms: 100, n: 2, r: "0123456789abcdef" }
+  const remote: PersonDocStamp = { ms: 100, n: 5, r: "fedcba9876543210" }
+  for (const badNow of [Number.NaN, Number.POSITIVE_INFINITY, -50, 105.7]) {
+    const next = nextPersonDocStamp(base, badNow)
+    assert.ok(isPersonDocStamp(next))
+    assert.ok(comparePersonDocStamps(next, base) > 0)
+    const obs = observePersonDocStamp(base, remote, badNow)
+    assert.ok(isPersonDocStamp(obs))
+    assert.ok(comparePersonDocStamps(obs, remote) > 0)
   }
 })
 

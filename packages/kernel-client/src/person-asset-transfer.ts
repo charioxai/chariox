@@ -56,10 +56,10 @@ const isCount = (value: unknown): value is number => Number.isSafeInteger(value)
 
 // The fields of a `PersonAssetChunk` answer, checked.
 export function readPersonAssetChunk(answer: unknown): PersonAssetChunk {
-  if (typeof answer !== "object" || answer === null) throw new Error("PersonAssetChunk is an object")
+  if (typeof answer !== "object" || answer === null || Array.isArray(answer)) throw new Error("PersonAssetChunk is an object")
   const { sha256, offset, data_base64: dataBase64, size, eof } = answer as Record<string, unknown>
   if (!isPersonAssetSha256(sha256)) throw new Error("PersonAssetChunk.sha256 is a sha256")
-  if (!isCount(offset) || !isCount(size) || typeof eof !== "boolean" || typeof dataBase64 !== "string") {
+  if (!isCount(offset) || !isCount(size) || size > PERSON_ASSET_MAX_BYTES || offset > size || typeof eof !== "boolean" || typeof dataBase64 !== "string") {
     throw new Error("PersonAssetChunk has offset, data_base64, size and eof")
   }
   return { sha256, offset, dataBase64, size, eof }
@@ -67,10 +67,10 @@ export function readPersonAssetChunk(answer: unknown): PersonAssetChunk {
 
 // The fields of a `PersonAssetWritten` answer, checked.
 export function readPersonAssetWritten(answer: unknown): PersonAssetWritten {
-  if (typeof answer !== "object" || answer === null) throw new Error("PersonAssetWritten is an object")
+  if (typeof answer !== "object" || answer === null || Array.isArray(answer)) throw new Error("PersonAssetWritten is an object")
   const { sha256, received, complete } = answer as Record<string, unknown>
   if (!isPersonAssetSha256(sha256)) throw new Error("PersonAssetWritten.sha256 is a sha256")
-  if (!isCount(received) || typeof complete !== "boolean") {
+  if (!isCount(received) || received > PERSON_ASSET_MAX_BYTES || typeof complete !== "boolean") {
     throw new Error("PersonAssetWritten has received and complete")
   }
   return { sha256, received, complete }
