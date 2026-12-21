@@ -390,6 +390,11 @@ body,
   display: block;
 }
 
+.viewfinder-img:not([src]),
+.viewfinder-img[src=""] {
+  display: none;
+}
+
 .viewfinder-empty {
   position: absolute;
   inset: 0;
