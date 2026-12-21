@@ -80,10 +80,11 @@ export async function createRegionDisplay({host,command,scope,signal,target,leas
   Object.assign(stream,{regionLease:lease,regionSource:source,regionTarget:target,regionWindow:window,regionOffset:offset,regionPlacement:placement,regionRelease:opened.releaseRender});
   const checks=regionChecks(host,stream,lease,window,opened);
   stream.regionCurrent=checks.regionCurrent;if(checks.regionInputCurrent)stream.regionInputCurrent=checks.regionInputCurrent;if(checks.regionFrameCurrent)stream.regionFrameCurrent=checks.regionFrameCurrent;
-  const close=stream.close.bind(stream);let closing,offRetire;
+  const close=stream.close.bind(stream);let closing,unwatch=null,offBand=null,offWindow=null,listenersClosed=false;
+  const offRetire=()=>{listenersClosed=true;unwatch?.();unwatch=null;offBand?.();offBand=null;offWindow?.();offWindow=null;};
   // Teardown closes the source and lease the stream holds now (a rebind replaced the first ones).
   stream.close=()=>closing??=(async()=>{
-   if(typeof offRetire==='function')offRetire();host.displays.delete(stream.subscription_id);host.cpuGovernor?.unregister(stream.subscription_id);stream.rebinding?.settle(false);
+   offRetire();host.displays.delete(stream.subscription_id);host.cpuGovernor?.unregister(stream.subscription_id);stream.rebinding?.settle(false);
    try{
     const results=await Promise.allSettled([close(),stream.regionSource.close()]);
     const errors=results.filter(result=>result.status==='rejected').map(result=>result.reason);
@@ -91,12 +92,14 @@ export async function createRegionDisplay({host,command,scope,signal,target,leas
    }finally{try{await stream.regionRelease?.();}finally{await stream.regionLease.close();}}
   })();
   if(target.kind==='region')lease.attachDisplay(stream);else host.displays.set(stream.subscription_id,stream);
-  const unwatch=target.kind==='browser_chrome'&&typeof source.windows==='function'?host.chromeWindows.watch?.(()=>source.windows(),undefined,fn=>source.onWindowsChanged?.(fn)):null;
+  unwatch=target.kind==='browser_chrome'&&typeof source.windows==='function'?host.chromeWindows.watch?.(()=>source.windows(),undefined,fn=>source.onWindowsChanged?.(fn)):null;
+  if(listenersClosed){unwatch?.();unwatch=null;}
   // The band's own frames tell when a browser-modal dialog dims the window (no other signal exists).
-  const offBand=target.kind==='browser_chrome'&&typeof source.subscribe==='function'?source.subscribe(frame=>host.chromeWindows.observeBand?.(frame?.raw)):null;
+  offBand=target.kind==='browser_chrome'&&typeof source.subscribe==='function'?source.subscribe(frame=>host.chromeWindows.observeBand?.(frame?.raw)):null;
+  if(listenersClosed){offBand?.();offBand=null;}
   // Row 487: a visible page that asked for resize_rebind outlives the resize's own window retire: its delivery waits while
   // the kernel admits the same Tab on the new window (rebindRegion). Any other retire removes it, as before.
-  const offWindow=host.chromeWindows.onRetire?.(({reason}={})=>{
+  offWindow=host.chromeWindows.onRetire?.(({reason}={})=>{
    if(stream.regionWindow.isCurrent())return;
    // A resize retires the window twice (viewport_resize, then window_changed when the window re-binds): a pending rebind
    // keeps its hold through both; it re-admits on whatever window is current then, within the same bound.
@@ -104,7 +107,7 @@ export async function createRegionDisplay({host,command,scope,signal,target,leas
    if(reason==='viewport_resize'&&stream.resizeRebind===true&&['visible_page','region'].includes(target.kind)&&typeof stream.rebindSource==='function'){stream.rebinding=rebindHold(host,stream);return;}
    void host.removeDisplay(stream.subscription_id).catch(()=>{});
   });
-  offRetire=()=>{unwatch?.();offBand?.();offWindow?.();};
+  if(listenersClosed){offWindow?.();offWindow=null;}
   host.armDisplayExpiry(stream);return result;
  }catch(error){
   // Startup may fail after its admitted display retires; check before cleanup closes the lease.
