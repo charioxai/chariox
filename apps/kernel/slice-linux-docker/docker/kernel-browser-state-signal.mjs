@@ -7,9 +7,10 @@ export class StateSignal {
   /** Resolves with the count once it differs from `after`, `ms` elapse or `signal` aborts. */
   wait(after, ms, signal) {
     if (after === null || this.count !== after || !(ms > 0) || signal?.aborted) return Promise.resolve(this.count);
+    const delay = Math.min(ms, 2_147_483_647);
     return new Promise(resolve => {
       const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); this.waiters.delete(done); resolve(this.count); };
-      const timer = setTimeout(done, ms);
+      const timer = setTimeout(done, delay);
       this.waiters.add(done);
       signal?.addEventListener('abort', done, { once: true });
     });
@@ -20,10 +21,11 @@ export class StateSignal {
 // Row 655: the controller's own short attachments to a frame's renderer (a card following an element inside a
 // challenge frame reads its geometry every 100 ms) end with a detach the controller asked for: that is no Tab change.
 export function expectDetach(connection, sessionId) {
-  if (!connection || typeof sessionId !== 'string') return;
+  if (!connection || typeof sessionId !== 'string' || !sessionId) return;
   const expected = connection.expectedDetaches ??= new Set();
   // A detach whose event never came (the browser went away) is forgotten, never kept without bound.
-  if (expected.size >= 1_024) expected.clear();
+  expected.delete(sessionId);
+  if (expected.size >= 1_024) expected.delete(expected.values().next().value);
   expected.add(sessionId);
 }
 export function stateChangingEvent(message, connection) {
