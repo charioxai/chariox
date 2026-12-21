@@ -13,9 +13,13 @@ export class BrowserDialogDefaults {
   }
 
   observe(message, targetId, documentId) {
+    if (message?.method === "Chariox.browserDisconnected") {
+      this.clear();
+      return;
+    }
     if (!targetId) return;
     if (message.method === "Page.javascriptDialogOpening") {
-      this.byTarget.delete(targetId);
+      this.delete(targetId);
       const { type, message: text, url } = message.params ?? {};
       if (!["alert", "confirm", "prompt", "beforeunload"].includes(type)) return;
       let origin = "null";
@@ -37,8 +41,7 @@ export class BrowserDialogDefaults {
       message.method === "Inspector.targetCrashed" ||
       (message.method === "Page.frameNavigated" && !message.params?.frame?.parentId)
     ) {
-      this.byTarget.delete(targetId);
-      this.dialogs.delete(targetId);
+      this.delete(targetId);
     }
   }
 
@@ -58,6 +61,11 @@ export class BrowserDialogDefaults {
     return true;
   }
   release(dialogId) { this.answering.delete(dialogId); }
-  delete(targetId) { this.byTarget.delete(targetId); this.dialogs.delete(targetId); }
+  delete(targetId) {
+    const prev = this.dialogs.get(targetId);
+    if (prev) this.answering.delete(prev.dialog_id);
+    this.byTarget.delete(targetId);
+    this.dialogs.delete(targetId);
+  }
   clear() { this.byTarget.clear(); this.dialogs.clear(); this.permissions.clear(); this.answering.clear(); }
 }
