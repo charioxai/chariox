@@ -4359,3 +4359,45 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10 Row 1449: observer regionShape clips fixed regions under modern CSS containing blocks and escapes top-layer dialogs', () => mirrored(
+  `<style>
+    body{margin:0}
+    .c{margin:16px;width:120px;height:60px;overflow:hidden}
+    .f{position:fixed;left:0;top:0;width:200px;height:100px;display:block}
+  </style>
+  <div class="c" id="cTrans" style="translate:0 0"><canvas class="f" id="fTrans" width="200" height="100"></canvas></div>
+  <div class="c" id="cWc" style="will-change:transform"><canvas class="f" id="fWc" width="200" height="100"></canvas></div>
+  <div class="c" id="cPlain"><canvas class="f" id="fPlain" width="200" height="100"></canvas></div>
+  <div class="c" id="cWcOrigin" style="will-change:transform-origin"><canvas class="f" id="fWcOrigin" width="200" height="100"></canvas></div>
+  <div class="c" id="cDlg" style="width:60px;height:40px"><dialog id="dlg" style="padding:0;border:0;margin:0;width:180px;height:90px"><canvas id="cModal" width="180" height="90" style="display:block;width:180px;height:90px"></canvas></dialog></div>
+  <div id="cContents" style="display:contents;rotate:30deg"><div style="margin:16px;width:110px;height:50px;overflow:hidden"><canvas id="fContents" width="200" height="100" style="display:block;width:200px;height:100px"></canvas></div></div>
+  <script>
+    for (const c of document.querySelectorAll('canvas')) { const g = c.getContext('2d'); g.fillStyle = '#08c'; g.fillRect(0, 0, c.width, c.height); }
+    document.getElementById('dlg').showModal();
+  </script>`,
+  async ({ host, subscription_id, next }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const shapes = await host.mirror.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const shape = id => obs.regionShape(obs.idOfNode.call(document.getElementById(id)));
+      return {
+        trans: shape('fTrans').clip,
+        wc: shape('fWc').clip,
+        plain: shape('fPlain').clip,
+        wcOrigin: shape('fWcOrigin').clip,
+        modal: shape('cModal').clip,
+        contents: shape('fContents').clip,
+      };
+    })()`);
+    assert.equal(Math.round(shapes.trans[2]), 120, `translate:0 0 + overflow:hidden must clip fixed canvas to 120px, got ${JSON.stringify(shapes.trans)}`);
+    assert.equal(Math.round(shapes.wc[2]), 120, `will-change:transform + overflow:hidden must clip fixed canvas to 120px, got ${JSON.stringify(shapes.wc)}`);
+    assert.equal(Math.round(shapes.plain[2]), 200, `plain overflow:hidden must NOT clip position:fixed canvas, got ${JSON.stringify(shapes.plain)}`);
+    assert.equal(Math.round(shapes.wcOrigin[2]), 200, `will-change:transform-origin must NOT clip position:fixed canvas, got ${JSON.stringify(shapes.wcOrigin)}`);
+    assert.equal(Math.round(shapes.modal[2]), 180, `canvas inside top-layer showModal() dialog must escape ancestor overflow:hidden (60px), got ${JSON.stringify(shapes.modal)}`);
+    assert.equal(Math.round(shapes.contents[2]), 110, `display:contents;rotate:30deg ancestor must not disable inner overflow:hidden clip, got ${JSON.stringify(shapes.contents)}`);
+  },
+  {},
+));
+
