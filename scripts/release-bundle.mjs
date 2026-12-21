@@ -259,7 +259,17 @@ export async function assemble(options) {
   const installer = [];
   if (platform.linuxInstaller) {
     const local = join(sourceRoot, 'deploy/local-linux');
-    for (const name of ['install-browser-dependencies.sh', 'install-root.sh', 'install-user.sh', 'start-kernel.sh', 'chariox-kernel.service', 'chariox-app-bwrap.apparmor'])
+    for (const name of [
+      'install-browser-dependencies.sh',
+      'install-root.sh',
+      'install-user.sh',
+      'start-kernel.sh',
+      'chariox-kernel.service',
+      'chariox-app-bwrap.apparmor',
+      'kernel-browser-chromium.lock.json',
+      'provision-docker-admission-locks.py',
+      'chariox-docker-admission-locks.service',
+    ])
       await regularFile(join(local, name), `deploy/local-linux/${name}`);
     for (const path of await files(local)) installer.push([join(local, path), `deploy/local-linux/${path}`]);
     installer.push([join(sourceRoot, 'deploy/release-bundle/install.sh'), 'install.sh']);
