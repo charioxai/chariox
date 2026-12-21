@@ -288,6 +288,30 @@ impl AgentConversation {
         })
     }
 
+    /// Carries accumulated final transcript lines, sequence counter, and recorded tools from an
+    /// earlier agent segment on the same call (e.g. `take_over` followed by `hand_to_agent`), so
+    /// prior lines survive `read` and persisted history and `seq` stays strictly monotonic.
+    pub(crate) fn carry_transcript_from(&self, prior: &AgentConversation) {
+        let (lines, next_seq, tools_used) = {
+            let prior_state = prior.lock();
+            let max_seq = prior_state
+                .lines
+                .iter()
+                .map(|line| line.seq)
+                .max()
+                .unwrap_or(0);
+            (
+                prior_state.lines.clone(),
+                prior_state.next_seq.max(max_seq),
+                prior_state.tools_used.clone(),
+            )
+        };
+        let mut state = self.lock();
+        state.lines = lines;
+        state.next_seq = next_seq;
+        state.tools_used = tools_used;
+    }
+
     fn lock(&self) -> MutexGuard<'_, ConversationState> {
         self.state
             .lock()

@@ -1068,3 +1068,165 @@ async fn take_over_while_dialing_or_ringing_out_hands_microphone_to_person_and_s
         );
     }
 }
+
+async fn row_1425_hand_to_agent_cuts_handset_mic_switches_handler_and_round_trips_with_take_over() {
+    let phone = Phone::new("calls-1425-hand-to-agent").await;
+    let (ringing, modem_call_id) = phone.ring("+491701234567").await;
+    let call_id = ringing.call_id;
+
+    // Person answers first: handset microphone is active and handler is Person.
+    let answered = phone.service.answer(&call_id, person()).await.unwrap();
+    phone.service.audio_settled().await;
+    assert_eq!(answered.state, CallState::Active);
+    assert_eq!(answered.handler, CallHandler::Person);
+    assert_eq!(
+        phone.bridge.audio_use(&modem_call_id),
+        Some(CallAudioUse::Person)
+    );
+
+    // Hand to agent mid-call: cuts handset mic, switches handler/audio_owner to Agent, plays disclosure.
+    let (handed, conversation) = phone
+        .service
+        .hand_to_agent(
+            &call_id,
+            binding(
+                "Help the caller finish scheduling.",
+                Some("I'm taking over from here."),
+            ),
+            person(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(handed.handler, CallHandler::Agent { ref agent_id, .. } if agent_id == "agent-1"),
+        "handler must become Agent: {handed:?}"
+    );
+    assert_eq!(
+        handed.audio_owner,
+        Some(crate::local::CallAudioOwner::Agent)
+    );
+    assert_eq!(
+        phone.bridge.audio_use(&modem_call_id),
+        Some(CallAudioUse::KernelVoice),
+        "handset microphone must be cut when handed to agent"
+    );
+    phone.until_spoken("I'm taking over from here.").await;
+    phone.until_quiet(&conversation).await;
+    conversation.note("First segment note: caller asked for callback.");
+    conversation.record_tool("chariox.call.note");
+
+    // Duplicate hand_to_agent while already agent-handled must be refused cleanly.
+    let dup = phone
+        .service
+        .hand_to_agent(&call_id, binding("Duplicate handoff.", None), person())
+        .await
+        .err()
+        .expect("already-agent call must refuse hand_to_agent");
+    assert!(
+        matches!(dup, crate::DaemonError::RelayTransport { ref code, .. } if code == "call_already_agent"),
+        "expected call_already_agent, got {dup:?}"
+    );
+
+    // Take over returns call to Person and restores handset mic.
+    let taken = phone.service.take_over(&call_id, person()).await.unwrap();
+    assert_eq!(taken.handler, CallHandler::Person);
+    assert_eq!(taken.audio_owner, Some(crate::local::CallAudioOwner::Phone));
+    assert_eq!(
+        phone.bridge.audio_use(&modem_call_id),
+        Some(CallAudioUse::Person)
+    );
+    let before_second_handoff = phone.service.lines(&call_id, 0);
+    let cursor = before_second_handoff
+        .last()
+        .expect("first segment must record transcript lines")
+        .seq;
+
+    // Handing back to the agent a second time must preserve earlier transcript lines and keep seq monotonic.
+    let (handed_again, conversation_two) = phone
+        .service
+        .hand_to_agent(
+            &call_id,
+            binding("Take a final message.", Some("I'm back on the line.")),
+            person(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(handed_again.handler, CallHandler::Agent { .. }));
+    assert_eq!(
+        phone.bridge.audio_use(&modem_call_id),
+        Some(CallAudioUse::KernelVoice)
+    );
+    phone.until_spoken("I'm back on the line.").await;
+    conversation_two.note("Second segment note: confirmed callback number.");
+
+    let full_lines = phone.service.lines(&call_id, 0);
+    assert!(
+        full_lines.windows(2).all(|pair| pair[0].seq < pair[1].seq),
+        "transcript sequence must stay strictly monotonic across repeated handoffs: {full_lines:?}"
+    );
+    for expected in [
+        "I'm taking over from here.",
+        "First segment note: caller asked for callback.",
+        "The person took over the call.",
+        "The person handed the call to the assistant.",
+        "I'm back on the line.",
+        "Second segment note: confirmed callback number.",
+    ] {
+        assert!(
+            full_lines.iter().any(|line| line.text.contains(expected)),
+            "expected {expected:?} in combined transcript: {full_lines:?}"
+        );
+    }
+    let incremental = phone.service.lines(&call_id, cursor);
+    assert!(
+        incremental
+            .iter()
+            .any(|line| line.text.contains("I'm back on the line.")),
+        "reader keeping pre-handoff cursor {cursor} must see segment 2 lines immediately: {incremental:?}"
+    );
+    assert!(
+        incremental.iter().any(|line| line
+            .text
+            .contains("Second segment note: confirmed callback number.")),
+        "reader keeping pre-handoff cursor {cursor} must see segment 2 notes: {incremental:?}"
+    );
+    assert!(
+        phone
+            .service
+            .agent_tools_used(&call_id)
+            .iter()
+            .any(|tool| tool == "chariox.call.note"),
+        "tools recorded in segment 1 must be preserved across repeated handoffs"
+    );
+    phone.service.hangup(&call_id, person()).await.unwrap();
+}
+
+#[tokio::test]
+async fn row_1425_hand_to_agent_refuses_non_active_and_ended_calls() {
+    let phone = Phone::new("calls-1425-refusals").await;
+    let (ringing, _) = phone.ring("+491701234567").await;
+    let call_id = ringing.call_id;
+
+    let ringing_err = phone
+        .service
+        .hand_to_agent(&call_id, binding("Take over.", None), person())
+        .await
+        .err()
+        .expect("ringing call must refuse hand_to_agent");
+    assert!(
+        matches!(ringing_err, crate::DaemonError::RelayTransport { ref code, .. } if code == "call_not_active"),
+        "expected call_not_active, got {ringing_err:?}"
+    );
+
+    phone.service.decline(&call_id, person()).await.unwrap();
+    let ended_err = phone
+        .service
+        .hand_to_agent(&call_id, binding("Take over.", None), person())
+        .await
+        .err()
+        .expect("ended call must refuse hand_to_agent");
+    assert!(
+        matches!(ended_err, crate::DaemonError::RelayTransport { ref code, .. } if code == "call_not_found"),
+        "expected call_not_found, got {ended_err:?}"
+    );
+}
