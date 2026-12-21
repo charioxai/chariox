@@ -183,6 +183,41 @@ test("workflow schedule list toggle and remove use schedule labels", async () =>
   ])
 })
 
+test("workflow watchdog/schedule handlers guard invalid timestamps, overflowing intervals, non-decimal limits, and conflicting triggers", async () => {
+  const listHarness = createHarness({
+    listWorkflowWatchdogs: async () => ({
+      watchdogs: [watchdog({ next_run_at_ms: Number.NaN })],
+    }),
+    listWorkflowSchedules: async () => ({
+      schedules: [watchdog({ id: "schedule-bad", next_run_at_ms: Number.POSITIVE_INFINITY })],
+    }),
+  })
+  await handleWorkflowWatchdogCommand(listHarness.deps, listHarness.context, ["watchdog", "list"])
+  await handleWorkflowWatchdogCommand(listHarness.deps, listHarness.context, ["schedule", "list"])
+  assert.match(listHarness.calls[0] ?? "", /next=invalid/)
+  assert.match(listHarness.calls[2] ?? "", /next=invalid/)
+
+  const invalidHarness = createHarness()
+  await handleWorkflowWatchdogCommand(invalidHarness.deps, invalidHarness.context, [
+    "watchdog", "add", "entry", "every", "999999999999999999d",
+  ])
+  await handleWorkflowWatchdogCommand(invalidHarness.deps, invalidHarness.context, [
+    "watchdog", "add", "entry", "every", "5m", "max-wakeups", "0x10",
+  ])
+  await handleWorkflowWatchdogCommand(invalidHarness.deps, invalidHarness.context, [
+    "schedule", "add", "entry", "--every", "5m", "--cron", "0 0 * * * *",
+  ])
+  await handleWorkflowWatchdogCommand(invalidHarness.deps, invalidHarness.context, [
+    "schedule", "add", "entry", "--cron", "--tz", "UTC",
+  ])
+  assert.deepEqual(invalidHarness.calls, [
+    "footer:error:watchdog interval must be like 30s, 5m, 1h, or 1d",
+    "footer:error:max-wakeups must be a positive integer or `null`",
+    "footer:error:specify either --every or --cron, not both",
+    "footer:error:schedule cron expression is required",
+  ])
+})
+
 type HarnessOptions = Omit<Partial<WorkflowWatchdogCommandDeps>, "createWorkflowWatchdog"> & {
   createWorkflowWatchdog?: WorkflowWatchdogCommandDeps["createWorkflowWatchdog"] | undefined
   context?: Partial<WorkflowWatchdogCommandContext>
