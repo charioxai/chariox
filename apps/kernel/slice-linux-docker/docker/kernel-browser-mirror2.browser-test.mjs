@@ -4380,6 +4380,7 @@ test('MP-10: density-2 viewer preloads @media (min-resolution: 2dppx) nested ins
     @scope (.missing) {
       @media (min-resolution: 2dppx) {
         :scope { background-image: url("/missing-scope-2x.svg"); }
+        .icon { background-image: url("/outside-scope-2x.svg"); }
       }
     }
   </style>
@@ -4399,7 +4400,8 @@ test('MP-10: density-2 viewer preloads @media (min-resolution: 2dppx) nested ins
       assert.equal(got.has(color), true, `expected 2x CSS resource #${color} to arrive (got: ${[...got].join(',')})`);
     }
     assert.equal(requested.includes('/absent-2x.svg'), false, 'unmatched nested selector &.absent must not preload');
-    assert.equal(requested.includes('/missing-scope-2x.svg'), false, 'unmatched @scope (.missing) must not preload');
+    assert.equal(requested.includes('/missing-scope-2x.svg'), false, 'unmatched @scope (.missing) :scope must not preload');
+    assert.equal(requested.includes('/outside-scope-2x.svg'), false, 'ordinary .icon inside absent @scope (.missing) must not match .icon outside scope');
   },
   {
     ...DENSITY_ROUTES,
@@ -4410,6 +4412,7 @@ test('MP-10: density-2 viewer preloads @media (min-resolution: 2dppx) nested ins
     '/x-nested-2x.svg': SVG('556677'),
     '/absent-2x.svg': SVG('aa0000'),
     '/missing-scope-2x.svg': SVG('bb0000'),
+    '/outside-scope-2x.svg': SVG('cc0000'),
     '/cross-nested.css': {
       type: 'text/css',
       body: '.cross-box { background-image: url("/one.svg"); @media (min-resolution: 2dppx) { background-image: url("/x-nested-2x.svg"); } }',

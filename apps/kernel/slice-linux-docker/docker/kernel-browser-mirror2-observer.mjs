@@ -138,7 +138,7 @@ export function densityMediaBlocks(css) {
       if (scope?.own) {
         if (usedScope) return resolved;
         if (/^[>+~]/.test(resolved)) return `${scopeTarget} ${resolved}`;
-        return resolved;
+        return scope.root ? `${scopeTarget}:is(${resolved}), ${scopeTarget} :is(${resolved})` : resolved;
       }
       if (parent) return `:is(${parent}) ${resolved}`;
       if (scope && /^[>+~]/.test(resolved)) return `${scopeTarget} ${resolved}`;
