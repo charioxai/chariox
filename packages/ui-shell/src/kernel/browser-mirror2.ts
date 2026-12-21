@@ -60,6 +60,15 @@ const FOCUS_HOLD_MS = 200 // bounded reconcile window when a click/focus handler
 const CREDIT_FLOOR = 4 // ...and at least, once packets are big
 const CREDIT_BYTES = 96 * 1024 // wire bytes one window of typical packets may hold
 const BULK_ACK_BYTES = 24 * 1024 // conservative threshold below the kernel's 32 KB bulk gate
+function nodeAffectsGutterSheets(node: Node): boolean {
+  if (node.nodeType !== 1) return false
+  const el = node as Element
+  return el.localName === 'style' || el.localName === 'link' || el.localName === 'iframe' || el.localName === 'body'
+    || el.querySelector('style, link, iframe, body') !== null
+}
+function recordAffectsGutterSheets(record: Mirror2Record): boolean {
+  return record.kind === 'frame' || record.tag === 'style' || record.tag === 'link' || record.tag === 'iframe' || record.tag === 'body'
+}
 const IMAGE_HOLD_MS = 3000 // resource-quiet time after which a missing visible image stops holding the handover
 const FONT_HOLD_MS = 6000 // the same for fonts: a face that never materializes must not keep the native preview forever (MIRROR-ROBUST-ADOPT)
 const FONT_CHECK_MS = 3000 // one readiness check never waits longer than this on a face that is loading
@@ -3149,7 +3158,8 @@ export class BrowserMirror2Renderer {
       mark('apply_build')
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
-      for (const resource of complete) for (const entry of this.styled.values()) if (entry.keys.includes(resource.key)) { this.restyle(entry); this.gutterStale = true; this.gutterSheetsStale = true }
+      // Replacing placeholder blob URLs with resolved resource blob URLs cannot alter scrollbar-gutter rules or selectors.
+      for (const resource of complete) for (const entry of this.styled.values()) if (entry.keys.includes(resource.key)) this.restyle(entry)
       for (const resource of complete) for (const [id, record] of this.records) if (record.res === resource.key) { const node = this.dom.get(id); if (node?.nodeType === 1) this.image(id, node as Element, record.res) }
       for (const tile of packet.tiles) this.tile(tile)
       mark('apply_resources')
@@ -3283,7 +3293,7 @@ export class BrowserMirror2Renderer {
   private op(op: Mirror2Op, scrolls: Array<[Element, number, number]>): void {
     const node = this.dom.get(op.id)
     if (!node) return // removed earlier in this packet
-    if (feedsGutter(op, node)) { this.gutterStale = true; if (feedsGutterSheets(op, node)) this.gutterSheetsStale = true }
+    if (op.op !== 'children' && feedsGutter(op, node)) { this.gutterStale = true; if (feedsGutterSheets(op, node)) this.gutterSheetsStale = true }
     if (op.op === 'attr' || op.op === 'children' || op.op === 'text' || op.op === 'form' || op.op === 'state') this.elementsChanged = true
     switch (op.op) {
       case 'fonts': this.fontRequirements.set(op.id, op.required); this.fontRequirementsVersion++; this.fontsAt = performance.now(); this.shadowFonts(node as Document, op.absent ?? []); break
@@ -3291,12 +3301,17 @@ export class BrowserMirror2Renderer {
         const frames: Array<{ frame: HTMLIFrameElement; id: string }> = []
         // A frame's child is its document: rebuild the frame's own document.
         if (this.records.get(op.id)?.kind === 'frame') {
+          this.gutterStale = true; this.gutterSheetsStale = true
           const nested = (node as HTMLIFrameElement).contentDocument
           if (nested) this.forgetTree(nested)
           this.hydrateFrames([{ frame: node as HTMLIFrameElement, id: op.id }], op.nodes, scrolls)
           break
         }
         const doc = node.nodeType === 9 ? node as Document : node.ownerDocument!
+        const wasBodyEmpty = node === doc.body && node.childNodes.length === 0
+        let sheetsTouched = node.nodeType === 9 || node === doc.documentElement
+          || (node.nodeType === 1 && ((node as Element).localName === 'style' || (node as Element).localName === 'link' || (node as Element).localName === 'iframe'))
+          || op.nodes.some(recordAffectsGutterSheets)
         const fresh = this.build(op.nodes, doc, frames, scrolls)
         const container: Node = node
         const desired: Node[] = [], shadowIds: string[] = []
@@ -3312,20 +3327,31 @@ export class BrowserMirror2Renderer {
           while (ancestor && ancestor !== container) ancestor = ancestor.parentNode
             ?? (ancestor.nodeType === 11 ? (ancestor as ShadowRoot).host ?? null
               : ancestor.nodeType === 9 ? (ancestor as Document).defaultView?.frameElement ?? null : null)
-          if (ancestor === container && child.parentNode !== container) container.appendChild(child)
+          if (ancestor === container && child.parentNode !== container) {
+            if (!sheetsTouched && nodeAffectsGutterSheets(child)) sheetsTouched = true
+            container.appendChild(child)
+          }
           const record = this.records.get(this.ids.get(child) ?? ''); if (record) record.parent = op.id
         }
         const keep = new Set(desired)
         // The renderer's own head nodes (the page policy and the scrollbar style) are not the page's: a head update keeps them.
         // Forgotten before removal: a detached iframe no longer exposes its document.
-        for (const child of Array.from(container.childNodes)) if (!keep.has(child) && !isRegionOverlay(child) && !isTileInk(child) && (this.ids.has(child) || child.nodeType !== 1 || !(child as Element).matches?.('meta[http-equiv], style[data-chariox-native-scrollbar]'))) { this.forgetTree(child); container.removeChild(child) }
-        for (let i = 0; i < desired.length; i++) if (container.childNodes[i] !== desired[i]) container.insertBefore(desired[i]!, container.childNodes[i] ?? null)
+        for (const child of Array.from(container.childNodes)) if (!keep.has(child) && !isRegionOverlay(child) && !isTileInk(child) && (this.ids.has(child) || child.nodeType !== 1 || !(child as Element).matches?.('meta[http-equiv], style[data-chariox-native-scrollbar]'))) {
+          if (!sheetsTouched && nodeAffectsGutterSheets(child)) sheetsTouched = true
+          this.forgetTree(child); container.removeChild(child)
+        }
+        for (let i = 0; i < desired.length; i++) if (container.childNodes[i] !== desired[i]) {
+          if (!sheetsTouched && nodeAffectsGutterSheets(desired[i]!)) sheetsTouched = true
+          container.insertBefore(desired[i]!, container.childNodes[i] ?? null)
+        }
         for (const id of shadowIds) { const record = this.records.get(id)!; const fragment = fresh.get(id); if (fragment && node.nodeType === 1) this.attachShadow(node as Element, record, fragment as DocumentFragment) }
         if (node.nodeType === 9 && !(node as Document).head?.querySelector('meta[http-equiv]')) this.csp(node as Document)
         // Changed options (also beneath an optgroup) reset a select's selection: restore its recorded state.
         const select = node.nodeType === 1 ? (node as Element).closest('select') : null, selected = select && this.records.get(this.ids.get(select) ?? '')?.form
         if (selected) this.form(select!, selected)
         this.hydrateFrames(frames, op.nodes, scrolls)
+        if (sheetsTouched) { this.gutterStale = true; this.gutterSheetsStale = true }
+        else if (node === doc.body && wasBodyEmpty !== (node.childNodes.length === 0)) this.gutterStale = true
         break
       }
       case 'attr': {
@@ -3359,7 +3385,6 @@ export class BrowserMirror2Renderer {
       case 'fragment': { const record = this.records.get(op.id)!; if (op.fragment === null) delete record.fragment; else record.fragment = op.fragment; break }
       case 'state': { const record = this.records.get(op.id)!; record.state = { ...record.state, ...op.state }; this.states.push(node as Element); break }
     }
-    if (op.op === 'children' && feedsGutter(op, node)) { this.gutterStale = true; this.gutterSheetsStale = true } // a style or link it added
   }
   // Opaque region pixels paint as the element's own background: they scroll and
   // reflow with the mirrored layout instead of floating at a stale viewport box.
