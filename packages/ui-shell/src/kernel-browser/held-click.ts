@@ -6,9 +6,70 @@
 const INTERACTIVE = 'a,button,input,select,textarea,summary,label,[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[tabindex]'
 const MAX_AGE_MS = 15_000
 export const WINDOW_CLICK_MAX_AGE_MS = 60_000
-const text = (element: Element): string => (element.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 80)
+function collectComposedText(node: Node, out: string[], depth = 0): void {
+  if (depth > 32 || out.length >= 64) return
+  if (node.nodeType === 3) {
+    const data = node.textContent
+    if (data) out.push(data)
+    return
+  }
+  if (node.nodeType !== 1) return
+  const el = node as Element
+  if (el.localName === 'style' || el.localName === 'script') return
+  if (el.localName === 'slot' && typeof (el as HTMLSlotElement).assignedNodes === 'function') {
+    const assigned = (el as HTMLSlotElement).assignedNodes({ flatten: true })
+    if (assigned.length) {
+      for (let i = 0; i < assigned.length && out.length < 64; i++) collectComposedText(assigned[i]!, out, depth + 1)
+      return
+    }
+  }
+  const children = el.shadowRoot ? el.shadowRoot.childNodes : el.childNodes
+  for (let i = 0; i < children.length && out.length < 64; i++) collectComposedText(children[i]!, out, depth + 1)
+}
+const text = (element: Element): string => {
+  const parts: string[] = []
+  collectComposedText(element, parts)
+  return parts.join('').replace(/\s+/g, ' ').trim().slice(0, 80)
+}
 export type HeldClick = { x: number; y: number; tag: string; text: string; href: string | null; label: string | null; id: string | null; at: number; src?: 'incoming' | 'shown'; point?: true }
-const aimed = (hit: Element | null): Element | null => !hit || hit.localName === 'html' || hit.localName === 'body' ? null : hit.closest(INTERACTIVE) ?? hit
+const composedParent = (el: Element): Element | null => {
+  const root = el.getRootNode?.() as (Node & { host?: Element }) | undefined
+  return el.assignedSlot ?? el.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null)
+}
+function deepElementFromPoint(doc: Document, x: number, y: number): Element | null {
+  let hit = doc.elementFromPoint(x, y)
+  for (let depth = 0; hit && depth < 64; depth++) {
+    const sr = hit.shadowRoot as (ShadowRoot & { elementFromPoint?: (x: number, y: number) => Element | null }) | null | undefined
+    if (!sr || typeof sr.elementFromPoint !== 'function') break
+    const inner = sr.elementFromPoint(x, y)
+    if (!inner || inner === hit) break
+    hit = inner
+  }
+  return hit
+}
+function queryByTagDeep(doc: Document, tag: string): Element[] {
+  const out: Element[] = []
+  const stack: Array<Document | ShadowRoot> = [doc]
+  let scanned = 0
+  while (stack.length && scanned < 20_000) {
+    const root = stack.pop()!
+    const all = root.querySelectorAll('*')
+    for (let i = 0; i < all.length && scanned < 20_000; i++) {
+      const el = all[i]!
+      scanned += 1
+      if (el.localName === tag) out.push(el)
+      if (el.shadowRoot) stack.push(el.shadowRoot)
+    }
+  }
+  return out
+}
+const aimed = (hit: Element | null): Element | null => {
+  if (!hit || hit.localName === 'html' || hit.localName === 'body') return null
+  for (let cur: Element | null = hit, depth = 0; cur && depth < 512; cur = composedParent(cur), depth++) {
+    if (cur.matches?.(INTERACTIVE)) return cur
+  }
+  return hit
+}
 const same = (element: Element, held: HeldClick): boolean => element.localName === held.tag
   && element.getAttribute('id') === held.id && element.getAttribute('href') === held.href && element.getAttribute('aria-label') === held.label && text(element) === held.text
 
@@ -27,7 +88,7 @@ function captureClickOn(frame: HTMLIFrameElement | undefined, event: MouseEvent,
   const rect = frame?.getBoundingClientRect()
   if (!frame?.contentDocument || !rect?.width || !rect.height) return null
   const x = (event.clientX - rect.left) * frame.offsetWidth / rect.width, y = (event.clientY - rect.top) * frame.offsetHeight / rect.height
-  const element = aimed(frame.contentDocument.elementFromPoint(x, y))
+  const element = aimed(deepElementFromPoint(frame.contentDocument, x, y))
   if (!element) return null
   return { x, y, tag: element.localName, text: text(element), href: element.getAttribute('href'), label: element.getAttribute('aria-label'), id: element.getAttribute('id'), at: now }
 }
@@ -46,9 +107,9 @@ export function heldClickState(frame: HTMLIFrameElement | undefined, held: HeldC
   const doc = frame?.contentDocument
   if (!doc) return `src=${held.src};page=none`
   if (held.point) return 'src=window;point=pending'
-  const under = aimed(doc.elementFromPoint(held.x, held.y))
+  const under = aimed(deepElementFromPoint(doc, held.x, held.y))
   let sameCount = 0
-  for (const element of doc.querySelectorAll(held.tag)) {
+  for (const element of queryByTagDeep(doc, held.tag)) {
     if (same(element, held)) sameCount += 1
   }
   return `src=${held.src};under=${under ? (same(under, held) ? 'same' : 'other') : 'none'};same=${sameCount}`
@@ -70,13 +131,13 @@ export function replayHeldClick(frame: HTMLIFrameElement | undefined, held: Held
     const aimed = captureClickOn(frame, { button: 0, clientX: held.x, clientY: held.y, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false } as MouseEvent, now)
     return !!aimed && replayHeldClick(frame, aimed, now)
   }
-  const under = aimed(doc.elementFromPoint(held.x, held.y))
+  const under = aimed(deepElementFromPoint(doc, held.x, held.y))
   // The page may have shifted: a unique element with the same fingerprint is still what the user aimed at.
   let target: Element | undefined
   if (under && same(under, held)) {
     target = under
   } else {
-    for (const element of doc.querySelectorAll(held.tag)) {
+    for (const element of queryByTagDeep(doc, held.tag)) {
       if (!same(element, held)) continue
       if (target) return false
       target = element
