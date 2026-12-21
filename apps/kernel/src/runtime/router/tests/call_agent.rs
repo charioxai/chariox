@@ -3906,6 +3906,45 @@ fn call_agent_provider_stall_mid_call_hands_the_call_to_the_person() {
         .any(|said| said == "Sorry for the wait!"));
 }
 
+/// Row 1273: a call the agent places with its own tool is watched like an answered one. The person asks, the agent
+/// dials, the other side answers, and then its provider goes silent: the call goes to the person within the bound.
+#[test]
+fn call_agent_provider_stall_after_the_agent_places_a_call_hands_it_to_the_person() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-stall-placed");
+    rig.person_prompt("Call the clinic and ask for the opening hours.");
+    let dialing = rig
+        .finish(rig.tool(
+            "chariox.call.place",
+            serde_json::json!({"number": "+49 30 1234567", "goal": "Ask for the opening hours."}),
+        ))
+        .unwrap();
+    let placed_at = Instant::now();
+    assert_eq!(dialing["event"], "dialing");
+    let call_id = dialing["call"]["call_id"].as_str().unwrap().to_string();
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    let dialled = harness_calls(&rig, &modem);
+    modem.remote_answer("0", &dialled).unwrap();
+    rig.signal(ModemSignal::Calls);
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_OUTGOING)
+    });
+
+    while !rig
+        .spoken()
+        .iter()
+        .any(|said| said == "One moment, please.")
+    {
+        assert!(
+            placed_at.elapsed() < Duration::from_secs(14),
+            "the stalled call agent hands its own call over within the stall bound"
+        );
+        rig.harness
+            .block_on_test_task(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    }
+    assert_lost_connection_hand_over(&rig, &call_id);
+}
+
 /// Row 1273: a provider that reports an API retry (Claude `system/api_retry`) while its agent is on a call hands the
 /// call to the person at once instead of waiting for the retries to end. Off a call it changes nothing.
 #[test]

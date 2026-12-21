@@ -1184,7 +1184,6 @@ impl KernelRuntimeState {
         if let Some(remote_dispatch) = submission.remote_dispatch.take() {
             self.spawn_remote_prompt_dispatch(remote_dispatch);
         }
-        self.watch_call_agent(&binding.session_id, &binding.agent_id, &call.call_id);
         Ok(())
     }
 
@@ -1285,6 +1284,8 @@ impl KernelRuntimeState {
             self.store_call(&call, &self.owned.calls.lines(&call.call_id, 0));
             if matches!(call.state, CallState::Ended { .. }) {
                 self.owned.calls.drop_ended_agent_call(&call.call_id).await;
+            } else {
+                self.watch_call_agent(&call.call_id);
             }
             if call.state == CallState::RingingIn {
                 self.ring(&call);

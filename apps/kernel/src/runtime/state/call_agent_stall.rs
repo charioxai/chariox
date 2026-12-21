@@ -14,12 +14,20 @@ const CALL_AGENT_STALL: Duration = Duration::from_secs(10);
 const CHECK_EVERY: Duration = Duration::from_secs(1);
 
 impl KernelRuntimeState {
-    /// Watches the call agent's turns until `call_id` closes or the call has gone to the person.
-    pub(super) fn watch_call_agent(&self, session_id: &str, agent_id: &str, call_id: &str) {
+    /// Watches the turns of the agent on `call_id` until the call closes or has gone to the person. Every way an agent
+    /// comes onto a call (the person's answer, the ringing card, the call rules, the agent's own place or answer)
+    /// publishes the call, which calls this; the conversation starts one watchdog per call.
+    pub(super) fn watch_call_agent(&self, call_id: &str) {
+        let Some(conversation) = self.owned.calls.conversation(call_id) else {
+            return;
+        };
+        if !conversation.start_watch() {
+            return;
+        }
         let state = self.clone();
         let (session_id, agent_id, call_id) = (
-            session_id.to_string(),
-            agent_id.to_string(),
+            conversation.session_id.clone(),
+            conversation.agent_id.clone(),
             call_id.to_string(),
         );
         tokio::spawn(async move {
