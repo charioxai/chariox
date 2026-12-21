@@ -1,6 +1,6 @@
 import { existsSync, statSync } from "node:fs"
 import { isIP } from "node:net"
-import { join, normalize, sep } from "node:path"
+import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path"
 
 import type {
   AgentAppConfig,
@@ -51,7 +51,10 @@ function validateNetwork(agentApp: AgentAppConfig): void {
   const ids = new Set<string>()
   const hosts = new Set<string>()
   for (const destination of destinations) {
-    if (!/^[a-z][a-z0-9:_-]{0,127}$/.test(destination.id) || ids.has(destination.id)) {
+    if (!destination || typeof destination !== "object" || Array.isArray(destination)) {
+      throw new Error("Agent App network destination must be an object")
+    }
+    if (typeof destination.id !== "string" || !/^[a-z][a-z0-9:_-]{0,127}$/.test(destination.id) || ids.has(destination.id)) {
       throw new Error(`Agent App network destination id ${String(destination.id)} is invalid or duplicated`)
     }
     ids.add(destination.id)
@@ -87,11 +90,22 @@ function validateAssets(agentApp: AgentAppConfig, packageRoot: string | undefine
   if (typeof publicDir !== "string" || !publicDir.trim()) {
     throw new Error("Agent App package is missing assets.public_dir")
   }
-  if (publicDir.includes("\0") || normalize(publicDir).startsWith("..")) {
+  if (
+    publicDir.includes("\0")
+    || isAbsolute(publicDir)
+    || publicDir.startsWith("/")
+    || publicDir.startsWith("\\")
+    || normalize(publicDir).startsWith("..")
+  ) {
     throw new Error("Agent App assets.public_dir must stay inside the package")
   }
   if (!packageRoot) return
-  const assetDir = join(packageRoot, publicDir)
+  const resolvedRoot = resolve(packageRoot)
+  const assetDir = resolve(resolvedRoot, publicDir)
+  const rel = relative(resolvedRoot, assetDir)
+  if (rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error("Agent App assets.public_dir must stay inside the package")
+  }
   if (!existsSync(assetDir) || !statSync(assetDir).isDirectory()) {
     throw new Error(`Agent App assets.public_dir does not exist: ${publicDir}`)
   }
@@ -155,12 +169,19 @@ function validateActionUrl(actionId: string, url: string): void {
 }
 
 function validateAppPathPattern(routePath: string, path: string): void {
-  const normalized = normalize(`/${path}`).replaceAll(sep, "/")
-  if (!path.startsWith("/") || normalized.includes("\0") || normalized.includes("..")) {
-    throw new Error(`Agent App route ${routePath} has invalid app path pattern ${path}`)
+  const normalized = typeof path === "string" ? normalize(`/${path}`).replaceAll(sep, "/") : ""
+  if (
+    typeof path !== "string"
+    || !path.startsWith("/")
+    || path.includes("\0")
+    || path.includes("\\")
+    || path.split("/").includes("..")
+    || normalized.includes("..")
+  ) {
+    throw new Error(`Agent App route ${routePath} has invalid app path pattern ${String(path)}`)
   }
 }
 
 function isSafeIdentifier(value: string): boolean {
-  return /^[a-zA-Z0-9_.-]+$/.test(value)
+  return value !== "." && value !== ".." && /^[a-zA-Z0-9_.-]+$/.test(value)
 }

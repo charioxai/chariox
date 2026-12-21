@@ -51,7 +51,15 @@ export type AgentAppReplicaStatus = {
   readonly queueDepth: number
 }
 
+const MAX_REPLICA_TIMEOUT_MS = 2_147_483_647
+
 export function clearAgentAppReplicaPoolsForTests(): void {
+  for (const pool of replicaPools.values()) {
+    for (const tracked of pool.invocationLeases.values()) {
+      if (tracked.timeout) clearTimeout(tracked.timeout)
+    }
+    pool.invocationLeases.clear()
+  }
   replicaPools.clear()
 }
 
@@ -137,7 +145,10 @@ export function enqueueAgentAppReplicaDispatch(
   dispatch: (lease: AgentAppReplicaLease) => Promise<void>,
 ): boolean {
   const pool = replicaPool(publication)
-  const maxQueueDepth = publication.agent_app?.replicas?.max_queue_depth ?? 100
+  const rawMax = publication.agent_app?.replicas?.max_queue_depth
+  const maxQueueDepth = typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax >= 0
+    ? Math.floor(rawMax)
+    : 100
   if (pool.pending.length >= maxQueueDepth) return false
   pool.pending.push({ publication, callerKey, dispatch })
   drainReplicaPool(publication)
@@ -151,14 +162,16 @@ export function trackAgentAppReplicaInvocation(
 ): void {
   if (!requestId) return
   const pool = replicaPool(publication)
+  const existing = pool.invocationLeases.get(requestId)
+  if (existing?.timeout) clearTimeout(existing.timeout)
   const tracked: TrackedReplicaLease = {
     release: lease.release,
   }
   const timeoutMs = publication.agent_app?.replicas?.timeout_ms
-  if (typeof timeoutMs === "number" && timeoutMs > 0) {
+  if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) {
     tracked.timeout = setTimeout(() => {
       releaseAgentAppReplicaInvocation(publication, requestId)
-    }, timeoutMs)
+    }, Math.min(Math.floor(timeoutMs), MAX_REPLICA_TIMEOUT_MS))
     tracked.timeout.unref?.()
   }
   pool.invocationLeases.set(requestId, tracked)
@@ -280,13 +293,19 @@ function loadPersistedReplicaPool(publication: WorkflowPublicationConfig): Repli
   const stateFile = stateFileForPublication(publication)
   if (!stateFile || !existsSync(stateFile)) return null
   try {
-    const persisted = JSON.parse(readFileSync(stateFile, "utf8")) as PersistedReplicaPool
+    const raw = JSON.parse(readFileSync(stateFile, "utf8")) as unknown
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+    const persisted = raw as PersistedReplicaPool
     if (persisted.schema_version !== 1) return null
+    const rawSessions = persisted.caller_sessions
+    const callerEntries = rawSessions && typeof rawSessions === "object" && !Array.isArray(rawSessions)
+      ? Object.entries(rawSessions).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0)
+      : []
     return {
-      nextIndex: typeof persisted.next_index === "number" && Number.isInteger(persisted.next_index) && persisted.next_index >= 0
+      nextIndex: typeof persisted.next_index === "number" && Number.isSafeInteger(persisted.next_index) && persisted.next_index >= 0
         ? persisted.next_index
         : 0,
-      callerSessions: new Map(Object.entries(persisted.caller_sessions ?? {})),
+      callerSessions: new Map(callerEntries),
       busyCounts: new Map(),
       pending: [],
       invocationLeases: new Map(),
@@ -330,7 +349,8 @@ function stateFileForPublication(publication: WorkflowPublicationConfig): string
 }
 
 function safeStateSegment(value: string): string {
-  return value.replace(/[^a-zA-Z0-9_.-]/g, "_") || "publication"
+  const sanitized = value.replace(/[^a-zA-Z0-9_.-]/g, "_")
+  return !sanitized || sanitized === "." || sanitized === ".." ? "publication" : sanitized
 }
 
 function firstHeader(value: string | string[] | undefined): string | null {
