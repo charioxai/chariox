@@ -158,7 +158,6 @@ impl LinuxCameraBackend {
         self
     }
 
-    #[cfg(test)]
     /// Uses the device pack's camera values (stall-prone sensors, flash LEDs, colour calibration).
     pub(crate) fn with_quirks(mut self, quirks: CameraQuirks) -> Self {
         self.flash_leds = quirks.flash_led_paths();
@@ -166,6 +165,7 @@ impl LinuxCameraBackend {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_flash_leds(mut self, flash_leds: Vec<PathBuf>) -> Self {
         self.flash_leds = flash_leds;
         self
