@@ -44,5 +44,50 @@ class RoomProtectionTests(unittest.TestCase):
             self.assertIs(module.snapshot(), tree)
             accessibility.snapshot.assert_called_once_with(processes)
 
+    def test_binding_skips_malformed_proc_stat_and_rejects_oversized_bus_read(self):
+        self.assertIsNone(module.parse_proc_started(''))
+        self.assertIsNone(module.parse_proc_started('42 (truncated'))
+        self.assertIsNone(module.parse_proc_started('42 (app) S ' + '0 ' * 18))
+        self.assertIsNone(module.parse_proc_started('42 (app) S ' + '0 ' * 18 + 'nan'))
+        valid_stat = '42 (my (app)) S ' + ' '.join(str(i) for i in range(1, 19)) + ' 987654 0'
+        self.assertEqual(module.parse_proc_started(valid_stat), '987654')
+
+        with patch.object(module.os, 'getuid', return_value=1001), \
+             patch.dict(module.os.environ, {'CHARIOX_SLICE_ID': 'slice'}, clear=True), \
+             patch.object(module.os, 'open', return_value=77), \
+             patch.object(module.os, 'fstat', return_value=SimpleNamespace(st_mode=0o100600, st_uid=1001, st_size=10)), \
+             patch.object(module.os, 'read', return_value=b'unix:path=' + b'a' * 503), \
+             patch.object(module.os, 'close') as close:
+            with self.assertRaises(ValueError):
+                module.binding()
+            close.assert_called_once_with(77)
+
+        class FakeProcEntry:
+            def __init__(self, name, uid, stat_text):
+                self.name = name
+                self._uid = uid
+                self._stat_text = stat_text
+            def stat(self):
+                return SimpleNamespace(st_uid=self._uid)
+            def __truediv__(self, child):
+                assert child == 'stat'
+                return SimpleNamespace(read_text=lambda: self._stat_text)
+
+        entries = [
+            FakeProcEntry('²', 1001, valid_stat),
+            FakeProcEntry('1', 1001, valid_stat),
+            FakeProcEntry('41', 1001, '41 (dying'),
+            FakeProcEntry('42', 1001, valid_stat),
+        ]
+        with patch.object(module.os, 'getuid', return_value=1001), \
+             patch.dict(module.os.environ, {'CHARIOX_SLICE_ID': 'slice'}, clear=True), \
+             patch.object(module.os, 'open', return_value=88), \
+             patch.object(module.os, 'fstat', return_value=SimpleNamespace(st_mode=0o100600, st_uid=1001, st_size=24)), \
+             patch.object(module.os, 'read', return_value=b'unix:path=/tmp/chariox'), \
+             patch.object(module.os, 'close') as close, \
+             patch.object(module.Path, 'iterdir', return_value=entries):
+            self.assertEqual(module.binding(), [{'pid': 42, 'started': '987654'}])
+            close.assert_called_once_with(88)
+
 
 if __name__ == '__main__': unittest.main()
