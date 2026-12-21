@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -24,10 +25,25 @@ def settle(owner, launch, sig):
 
 
 def load_record(path):
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as source:
-        value = json.load(source)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+            raise ValueError('invalid runtime launch record')
+        with os.fdopen(fd) as source:
+            raw = source.read(4097)
+        fd = None
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if len(raw) > 4096:
+        raise ValueError('invalid runtime launch record')
+    value = json.loads(raw)
+    if not isinstance(value, dict) or 'pid' not in value:
+        raise ValueError('invalid runtime launch record')
     valid_id(value['pid'])
-    if not isinstance(value.get('start'), str) or not value['start'].isdigit():
+    start = value.get('start')
+    if not isinstance(start, str) or not start or not (start.isascii() and start.isdigit()):
         raise ValueError('invalid runtime launch generation')
     return value
 
