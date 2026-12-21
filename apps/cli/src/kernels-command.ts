@@ -342,8 +342,13 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
       kernel = (flags.get("--kernel") as string | undefined) ?? null
       if (!inRoom) {
         const timeoutSeconds = parseTimeout(flags.get("--timeout"))
+        const stdinFile = flags.get("--stdin-file") as string | undefined
         const late = lateStdin()
-        const stdin = await readExecInput(ownStdin(), { file: flags.get("--stdin-file") as string | undefined, wait: flags.has("--stdin"), regularFile: stdinIsRegularFile(), timeoutSeconds, late })
+        const stdin = stdinFile !== undefined
+          ? { kind: "file" as const, path: stdinFile }
+          : flags.has("--stdin")
+            ? { kind: "stream" as const, stream: ownStdin() }
+            : await readExecInput(ownStdin(), { regularFile: stdinIsRegularFile(), timeoutSeconds, late })
         try {
           process.exitCode = await withKernel({ socket, timeoutSeconds: timeoutSeconds + EXEC_REQUEST_MARGIN_SECONDS, kernel: kernel ?? undefined }, send =>
             runKernelExec({ command: program, directory: flags.get("--directory") as string | undefined, timeoutSeconds, stdin, signals: process }, send, process.stdout))
