@@ -322,7 +322,8 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
     if (!element || !view || !ready || !transcript?.cursor || transcript.error) { setFilling(false); return }
     if (!olderAt) return
     const fill = () => {
-      const fits = element.clientHeight > 0 && element.scrollHeight <= element.clientHeight + 1
+      if (element.clientHeight <= 0) return
+      const fits = element.scrollHeight <= element.clientHeight + 1
       setFilling(fits)
       if (fits) void session.pageOlder(agent.id)
     }

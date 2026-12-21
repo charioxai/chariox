@@ -95,7 +95,16 @@ export function Overlay({ label, className, layer = "", host, open = true, dismi
       if (focused && focused !== document.body && !dialog?.contains(focused)) return
       // A nested overlay returns to the control that opened it; one that replaced its opener's overlay returns to where that came from.
       const target = before?.isConnected ? before : outside?.isConnected ? outside : originStack.current
-      if (!target?.closest("[inert]")) target?.focus({ preventScroll: true })
+      if (!target) return
+      if (deferFocus === "after-transition" && typeof view?.requestAnimationFrame === "function") {
+        view.requestAnimationFrame(() => {
+          const activeNow = document.activeElement
+          if (activeNow && activeNow !== document.body && !dialog?.contains(activeNow)) return
+          if (target.isConnected && !target.closest("[inert]")) target.focus({ preventScroll: true })
+        })
+      } else if (!target.closest("[inert]")) {
+        target.focus({ preventScroll: true })
+      }
     }
   }, [active, scoped, deferFocus])
   return createPortal(

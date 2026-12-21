@@ -12272,3 +12272,53 @@ test("1394 Wave 131: useRoomNarrow preserves narrow state when hidden phone wind
     window.ResizeObserver = prevRO
   }
 })
+
+test("1394 Wave 132: Overlay with deferFocus='after-transition' defers unmount focus restoration to rAF without blocking dismiss", async () => {
+  const { Overlay } = await import("./overlay.js")
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  const shell = document.createElement("div")
+  shell.className = "shell"
+  const opener = document.createElement("button")
+  opener.type = "button"
+  const mount = document.createElement("div")
+  shell.append(opener, mount)
+  host.appendChild(shell)
+  document.body.appendChild(host)
+
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  const queued: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { queued.push(cb); return queued.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  let openerFocusCalls = 0
+  const origFocus = opener.focus.bind(opener)
+  opener.focus = (opts?: FocusOptions) => { openerFocusCalls += 1; origFocus(opts) }
+
+  const root = createRoot(mount)
+  try {
+    opener.focus()
+    openerFocusCalls = 0
+    await act(async () => {
+      root.render(
+        <Overlay label="Switcher" className="phone-switcher" deferFocus="after-transition" host={shell} onClose={() => {}}>
+          <button type="button" data-autofocus>Card</button>
+        </Overlay>,
+      )
+    })
+    // Simulate dismiss unmount while document.activeElement is body (e.g. chosen card unmounted).
+    opener.blur()
+    queued.length = 0
+    await act(async () => { root.render(null) })
+    assert.strictEqual(openerFocusCalls, 0, "deferFocus='after-transition' unmount must not call opener.focus synchronously")
+    assert.strictEqual(queued.length, 1, "unmount must schedule focus restoration on rAF")
+    for (const cb of queued.splice(0)) cb(16)
+    assert.strictEqual(openerFocusCalls, 1, "scheduled rAF restores focus to opener when nothing else took focus")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  }
+})

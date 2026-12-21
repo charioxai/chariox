@@ -96,13 +96,22 @@ export function RoomViewLayout({ tab, views, content, heading, tiles, phoneServi
       const currentSized: RoomWindow = { viewSplitSizes: { ...latest.current.layout.sizes } }
       const { first, second, vertical } = sides(handle)
       const a = roomViewSize(currentSized, keyOf(first)), b = roomViewSize(currentSized, keyOf(second))
-      handle.setAttribute("aria-orientation", vertical ? "vertical" : "horizontal")
-      handle.setAttribute("aria-valuenow", String(Math.round(a / (a + b) * 1000) / 10))
+      const orientation = vertical ? "vertical" : "horizontal"
+      const valueNow = String(Math.round(a / (a + b) * 1000) / 10)
+      if (handle.getAttribute("aria-orientation") !== orientation) handle.setAttribute("aria-orientation", orientation)
+      if (handle.getAttribute("aria-valuenow") !== valueNow) handle.setAttribute("aria-valuenow", valueNow)
     }
     const handles = [...element.querySelectorAll<HTMLElement>("[data-room-view-split]")]
     handles.forEach(update)
     const view = element.ownerDocument.defaultView!
-    const observer = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(() => handles.forEach(update)) : null
+    const observer = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(entries => {
+      const anyVisible = entries.some(entry => {
+        const box = entry.borderBoxSize?.[0]
+        return box ? (box.inlineSize > 0 && box.blockSize > 0) : (entry.contentRect.width > 0 && entry.contentRect.height > 0)
+      })
+      if (!anyVisible) return
+      handles.forEach(update)
+    }) : null
     element.querySelectorAll(".room-secondary-tiles").forEach(tiles => observer?.observe(tiles))
     return () => observer?.disconnect()
   }, [splitSignature])
