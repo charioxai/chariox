@@ -156,18 +156,42 @@ impl KernelRuntimeState {
             .collect()
     }
 
-    pub(crate) fn resolve_session_snapshot(
+    fn stored_session_for_read(
+        &self,
+        mut session: crate::session::RuntimeSession,
+    ) -> crate::session::RuntimeSession {
+        let mut agents = self.owned.agent_store.get_session_agents(session.id());
+        self.owned
+            .clear_focus_on_stopped_deadline_agents(session.id(), &mut agents);
+        session.set_agents(agents);
+        self.owned.project_session_runtime_view(&mut session);
+        session
+    }
+
+    /// Stored visible Rooms with their agents and in-memory runtime view: enough for
+    /// `ListSessions` without building a full snapshot (tasks, wakes, queued messages) of
+    /// every Room on the read path.
+    pub(crate) fn list_sessions_for_read(&self) -> Vec<crate::session::RuntimeSession> {
+        self.owned
+            .session_store
+            .list_sessions()
+            .into_iter()
+            .map(|session| self.stored_session_for_read(session))
+            .collect()
+    }
+
+    /// Resolves one stored Room with its agents and in-memory runtime view for
+    /// `ResolveSession` without building a full snapshot or republishing projections.
+    pub(crate) fn resolve_session_for_read(
         &self,
         request: crate::local::ResolveSessionRequest,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
-        let session_id = self
+        let session = self
             .owned
             .session_store
             .read()
-            .resolve_session_ref(&request.session_ref, request.workspace_id.as_deref())?
-            .id()
-            .to_string();
-        self.owned.session_snapshot(&session_id)
+            .resolve_session_ref(&request.session_ref, request.workspace_id.as_deref())?;
+        Ok(self.stored_session_for_read(session))
     }
 
     pub(crate) fn session_state_response(
