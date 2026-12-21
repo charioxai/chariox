@@ -124,6 +124,34 @@ class UploadOwnershipTests(unittest.TestCase):
                     store.transact(root, {"action": "expose", "id": entry["id"]})
             self.assertEqual(json.loads((root / "ledger.json").read_text()), [entry])
 
+    def test_malformed_requests_boolean_counts_and_truncated_stat_fail_closed(self):
+        self.assertIsNone(store.browser_owner(True, 9222, pipe=False))
+        self.assertIsNone(store.browser_owner(1234, True, pipe=False))
+        self.assertIsNone(store.browser_owner(True, None, pipe=True))
+        self.assertEqual(store.process_state(None), "unknown")
+        self.assertEqual(store.process_state({"boot": "b", "namespace": "n", "pid": True, "start": 1}), "unknown")
+        with tempfile.TemporaryDirectory() as temporary:
+            bad_stat = Path(temporary) / "stat"
+            bad_stat.write_text("42 (truncated")
+            self.assertIsNone(store.parse_proc_stat_fields(bad_stat))
+            root = Path(temporary).resolve() / "uploads"
+            with self.assertRaisesRegex(RuntimeError, "invalid upload store request"):
+                store.transact(root, "not-a-dict")
+            uid = str(uuid.uuid4())
+            for bad_request in (
+                {"action": "reserve", "entry": None, "maximumBytes": 100, "maximumFiles": 5},
+                {"action": "reserve", "entry": {"id": 123, "bytes": 8, "count": 1}, "maximumBytes": 100, "maximumFiles": 5},
+                {"action": "reserve", "entry": {"id": uid, "bytes": True, "count": 1}, "maximumBytes": 100, "maximumFiles": 5},
+                {"action": "reserve", "entry": {"id": uid, "bytes": 8, "count": True}, "maximumBytes": 100, "maximumFiles": 5},
+                {"action": "reserve", "entry": {"id": uid, "bytes": 8, "count": 1}, "maximumBytes": True, "maximumFiles": 5},
+                {"action": "reserve", "entry": {"id": uid, "bytes": 8, "count": 1}, "maximumBytes": 100, "maximumFiles": -1},
+            ):
+                with self.subTest(bad_request=bad_request), self.assertRaisesRegex(RuntimeError, "invalid upload reservation"):
+                    store.transact(root, bad_request)
+            store.lifecycle.write_json(root / "ledger.json", [{"id": uid, "bytes": True, "count": 1}])
+            with self.assertRaisesRegex(RuntimeError, "invalid upload ledger entry"):
+                store.transact(root, {"action": "reap"})
+
 
 if __name__ == "__main__":
     unittest.main()
