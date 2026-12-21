@@ -43,6 +43,16 @@ function closestInteractive(element: Element): Element | null {
   return null
 }
 
+function frameGeometry(frame: HTMLIFrameElement): { left: number; top: number; padLeft: number; padTop: number; scaleX: number; scaleY: number } {
+  const box = frame.getBoundingClientRect()
+  const style = frame.ownerDocument.defaultView?.getComputedStyle(frame)
+  const padLeft = style ? parseFloat(style.paddingLeft) || 0 : 0
+  const padTop = style ? parseFloat(style.paddingTop) || 0 : 0
+  const scaleX = frame.offsetWidth ? box.width / frame.offsetWidth : 1
+  const scaleY = frame.offsetHeight ? box.height / frame.offsetHeight : 1
+  return { left: box.left, top: box.top, padLeft, padTop, scaleX: scaleX || 1, scaleY: scaleY || 1 }
+}
+
 function scopeAndCoords(element: Element, x: number, y: number, topDoc?: Document | null): { at: readonly [number, number]; scopes: ScopeStep[] } {
   const ownerDoc = element.ownerDocument ?? null
   const targetTop = topDoc ?? ownerDoc
@@ -62,10 +72,9 @@ function scopeAndCoords(element: Element, x: number, y: number, topDoc?: Documen
       const frame = (root as Document).defaultView?.frameElement as HTMLIFrameElement | null | undefined
       if (!frame) return { at: [px, py], scopes: [DETACHED_SCOPE] }
       scopes.push({ kind: 'frame', host: print(frame) })
-      const box = frame.getBoundingClientRect()
-      const scale = frame.offsetWidth ? box.width / frame.offsetWidth : 1
-      px = box.left + (px + frame.clientLeft) * scale
-      py = box.top + (py + frame.clientTop) * scale
+      const g = frameGeometry(frame)
+      px = g.left + (px + frame.clientLeft + g.padLeft) * g.scaleX
+      py = g.top + (py + frame.clientTop + g.padTop) * g.scaleY
       root = typeof frame.getRootNode === 'function' ? frame.getRootNode() : frame.ownerDocument
       continue
     }
@@ -114,17 +123,16 @@ function hitAtPoint(doc: Document, pointX: number, pointY: number): { hit: Eleme
     const shadow = hit.shadowRoot as (ShadowRoot & { elementFromPoint?: (x: number, y: number) => Element | null }) | null | undefined
     if (shadow && typeof shadow.elementFromPoint === 'function') {
       const inner = shadow.elementFromPoint(x, y)
-      if (inner && inner !== hit) { hit = inner; continue }
+      if (inner && inner !== hit && inner.getRootNode() === shadow) { hit = inner; continue }
     }
     if (hit.localName === 'iframe') {
       let nested: Document | null = null
       try { nested = (hit as HTMLIFrameElement).contentDocument } catch { nested = null }
       if (nested && typeof nested.elementFromPoint === 'function') {
         const frame = hit as HTMLIFrameElement
-        const box = frame.getBoundingClientRect()
-        const scale = frame.offsetWidth ? box.width / frame.offsetWidth : 1
-        x = (x - box.left) / scale - frame.clientLeft
-        y = (y - box.top) / scale - frame.clientTop
+        const g = frameGeometry(frame)
+        x = (x - g.left) / g.scaleX - frame.clientLeft - g.padLeft
+        y = (y - g.top) / g.scaleY - frame.clientTop - g.padTop
         curDoc = nested
         hit = curDoc.elementFromPoint(x, y)
         continue
