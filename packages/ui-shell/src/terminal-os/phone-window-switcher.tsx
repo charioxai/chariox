@@ -221,7 +221,7 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
     if (scrollRafRef.current) return
     scrollRafRef.current = { view, id: view.requestAnimationFrame(sync) }
   }
-  return <Overlay label="All windows" className="phone-switcher" layer="phone-switcher-layer" deferFocus prewarm={prewarm} onClose={dismiss}>
+  return <Overlay label="All windows" className="phone-switcher" layer="phone-switcher-layer" deferFocus="after-transition" prewarm={prewarm} onClose={dismiss}>
     <div className="phone-switcher-surface" ref={surface} onClick={onSurfaceClick}>
       <button type="button" className="phone-switch-desk" onClick={onDesk}><Icon name="desktop" />{name}</button>
       <div className="phone-cards" ref={track} onScroll={onTrackScroll}

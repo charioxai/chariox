@@ -11664,3 +11664,99 @@ test("1394 Wave 120: warm openProgram and chooseOverviewWindow use bringTabForwa
   assert.match(indexSource, /return bringTabForward\(switchDesk\(current, deskId\), windowId, tabId\)/)
   assert.match(openProgramSource, /return bringTabForward\(state, existing\.windowId, existing\.tabId\)/)
 })
+
+test("1394 Wave 121: windowPreview avoids probing nested content-visibility rows on tracked WindowView and Overlay defers switcher focus until transitionend", async () => {
+  const { Overlay } = await import("./overlay.js")
+  const { windowPreview } = await import("./window-preview.js")
+
+  // 1) Tracked visible WindowView must not probe nested descendant scrollTop/scrollLeft while still restoring remembered nested scrolls and root scrollTop.
+  const host = document.createElement("div")
+  const surface = document.createElement("div")
+  document.body.append(host, surface)
+  const root = createRoot(host)
+  const frame = { id: "w-tracked-vis", activeTabId: "t-1", minimized: false, tabs: [{ id: "t-1", kind: "feature", title: "Inbox", feature: { id: "notifications" } }] }
+  const placed = { id: "w-tracked-vis", rect: { x: 0, y: 0, w: 1, h: 1 }, z: 1 }
+  const windowActions = {
+    popOutWindow() {}, setFloatRect() {}, focusWindow() {}, selectTab() {}, closeTab() {},
+    closeWindow() {}, maximizeWindow() {}, minimizeWindow() {}, arrangeTabs() {},
+  }
+  try {
+    await act(async () => {
+      root.render(
+        <WindowView
+          phone
+          hidden={false}
+          frame={frame as never}
+          placed={placed as never}
+          deskActive
+          focused
+          actions={windowActions}
+          renderTab={() => <div className="list"><div className="row-a"><p>Row A</p></div><div className="row-b"><p>Row B</p></div></div>}
+          tabStatus={() => null}
+          tabLabel={() => "Inbox"}
+          beginSwap={() => {}}
+          tabDrag={{ view: null, begin() {}, consumeClick: () => false }}
+        />,
+      )
+    })
+    const body = host.querySelector<HTMLElement>('[data-window-id="w-tracked-vis"] .window-body')!
+    const rowA = body.querySelector<HTMLElement>(".row-a")!
+    const rowB = body.querySelector<HTMLElement>(".row-b")!
+    rowA.scrollTop = 44
+    rowA.dispatchEvent(new window.Event("scroll"))
+    let rowBReads = 0
+    Object.defineProperty(rowB, "scrollTop", { configurable: true, get: () => { rowBReads += 1; return 0 }, set: () => {} })
+    Object.defineProperty(rowB, "scrollLeft", { configurable: true, get: () => { rowBReads += 1; return 0 }, set: () => {} })
+    body.scrollTop = 120
+    const preview = windowPreview(body, surface)
+    assert.strictEqual(rowBReads, 0, "tracked WindowView preview must not probe nested un-scrolled descendants")
+    const clonedBody = surface.firstElementChild as HTMLElement
+    assert.strictEqual(clonedBody.scrollTop, 120, "tracked WindowView preview still copies outer window-body scrollTop")
+    assert.strictEqual(clonedBody.querySelector<HTMLElement>(".row-a")!.scrollTop, 44, "tracked WindowView preview still restores remembered nested scrollTop")
+    preview.close()
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    surface.remove()
+  }
+
+  // 2) Overlay deferFocus="after-transition" waits for transitionend before focusing under motion preference.
+  const prevMatchMedia = window.matchMedia
+  const prevRaf = window.requestAnimationFrame
+  const prevCancelRaf = window.cancelAnimationFrame
+  const rafs: FrameRequestCallback[] = []
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("prefers-reduced-motion: no-preference"),
+    media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  window.requestAnimationFrame = (cb => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = (() => {}) as typeof window.cancelAnimationFrame
+  const ovHost = document.createElement("div")
+  document.body.appendChild(ovHost)
+  const ovRoot = createRoot(ovHost)
+  try {
+    await act(async () => {
+      ovRoot.render(
+        <Overlay label="Switcher" className="phone-switcher" layer="phone-switcher-layer" host={ovHost} deferFocus="after-transition" onClose={() => {}}>
+          <button type="button" data-autofocus>Card</button>
+        </Overlay>,
+      )
+    })
+    const btn = ovHost.querySelector<HTMLButtonElement>("button[data-autofocus]")!
+    const layer = ovHost.querySelector<HTMLElement>(".phone-switcher-layer")!
+    assert.notStrictEqual(document.activeElement, btn, "after-transition overlay must not focus synchronously")
+    assert.strictEqual(rafs.length, 0, "after-transition overlay must wait for transitionend before queuing focus rAF")
+    const ev = new window.Event("transitionend", { bubbles: true })
+    Object.assign(ev, { propertyName: "opacity" })
+    layer.dispatchEvent(ev)
+    assert.strictEqual(rafs.length, 1, "transitionend schedules focus on the next rAF")
+    rafs.shift()!(16)
+    assert.strictEqual(document.activeElement, btn, "focus lands on autofocus button once transition settles")
+  } finally {
+    await act(async () => { ovRoot.unmount() })
+    ovHost.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCancelRaf
+  }
+})

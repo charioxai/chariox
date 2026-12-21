@@ -18,7 +18,7 @@ function outsideOpenerOf(active: HTMLElement | null): HTMLElement | null {
   return parentOverlay && overlayOutsideOpeners.has(parentOverlay) ? (overlayOutsideOpeners.get(parentOverlay) ?? null) : null
 }
 
-export function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, deferFocus = false, prewarm = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; readonly deferFocus?: boolean; readonly prewarm?: boolean; readonly Sheet?: typeof PhoneSheet; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
+export function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, deferFocus = false, prewarm = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; readonly deferFocus?: boolean | "after-transition"; readonly prewarm?: boolean; readonly Sheet?: typeof PhoneSheet; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
   const active = open && !prewarm
   const panel = useRef<HTMLDivElement | null>(null)
   const opener = useRef(document.activeElement as HTMLElement | null)
@@ -55,6 +55,8 @@ export function Overlay({ label, className, layer = "", host, open = true, dismi
     const dialog = panel.current
     if (dialog) overlayOutsideOpeners.set(dialog, outside ?? before)
     let focusFrame = 0
+    let focusTimer: ReturnType<typeof setTimeout> | null = null
+    let focusTransitionCleanup: (() => void) | null = null
     const applyFocus = () => {
       focusFrame = 0
       if (!dialog?.isConnected) return
@@ -62,10 +64,30 @@ export function Overlay({ label, className, layer = "", host, open = true, dismi
       if (!dialog.closest("[inert]") && !dialog.contains(document.activeElement)) (first ?? dialog).focus({ preventScroll: true })
     }
     const view = dialog?.ownerDocument.defaultView
-    if (deferFocus && typeof view?.requestAnimationFrame === "function") focusFrame = view.requestAnimationFrame(applyFocus)
+    const overlayLayer = dialog?.parentElement
+    if (deferFocus === "after-transition" && typeof view?.requestAnimationFrame === "function" && overlayLayer && view.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches) {
+      let settled = false
+      const settle = () => {
+        if (settled) return
+        settled = true
+        focusTransitionCleanup?.()
+        focusTransitionCleanup = null
+        focusFrame = view.requestAnimationFrame(applyFocus)
+      }
+      const onEnd = (event: TransitionEvent) => { if (event.target === overlayLayer && event.propertyName === "opacity") settle() }
+      overlayLayer.addEventListener("transitionend", onEnd)
+      focusTimer = setTimeout(settle, 180)
+      focusTransitionCleanup = () => {
+        overlayLayer.removeEventListener("transitionend", onEnd)
+        if (focusTimer !== null) { clearTimeout(focusTimer); focusTimer = null }
+      }
+    } else if (deferFocus && typeof view?.requestAnimationFrame === "function") focusFrame = view.requestAnimationFrame(applyFocus)
     else applyFocus()
     if (!scoped) document.addEventListener("keydown", key)
     return () => {
+      focusTransitionCleanup?.()
+      focusTransitionCleanup = null
+      if (focusTimer !== null) { clearTimeout(focusTimer); focusTimer = null }
       if (focusFrame && typeof view?.cancelAnimationFrame === "function") view.cancelAnimationFrame(focusFrame)
       if (!scoped) document.removeEventListener("keydown", key)
       // A chosen window may already have taken focus during the same commit.
@@ -79,7 +101,7 @@ export function Overlay({ label, className, layer = "", host, open = true, dismi
   return createPortal(
     <div hidden={!open} inert={prewarm || undefined} data-phone-prewarm={prewarm ? "true" : undefined} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (active && event.target === event.currentTarget) onClose() }}>
       <div ref={panel} tabIndex={-1} className={className} role={prewarm ? undefined : "dialog"} aria-modal={scoped || prewarm ? undefined : (open || undefined)} aria-hidden={prewarm || undefined} aria-label={label} onKeyDown={key}>
-        {active && !scoped && className !== "phone-switcher" && <Sheet back={dismissible ? onClose : undefined} deferFocus={deferFocus} />}
+        {active && !scoped && className !== "phone-switcher" && <Sheet back={dismissible ? onClose : undefined} deferFocus={Boolean(deferFocus)} />}
         {children}
       </div>
     </div>,

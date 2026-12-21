@@ -8,6 +8,12 @@ const mayHaveScrollOffset = (el: Element) =>
   !nonScrollableTag.test(el.localName) &&
   (el.childElementCount > 0 || el.localName === "textarea" || el.localName === "pre")
 const rememberedScrollOffsets = new WeakMap<Element, { readonly top: number; readonly left: number }>()
+const trackedScrollRoots = new WeakSet<Element>()
+
+/** Mark a window frame whose capture scroll listener feeds `rememberWindowScrollOffset` so previews avoid probing off-screen `content-visibility: auto` descendants. */
+export function markWindowScrollTracked(root: Element): void {
+  trackedScrollRoots.add(root)
+}
 
 function storeScrollOffset(element: Element, top: number, left: number): boolean {
   if (top !== 0 || left !== 0) {
@@ -311,13 +317,18 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
     // Read scroll offsets from the clean source tree BEFORE attaching `body` to `surface`.
     // For hidden (`content-visibility: hidden`) window subtrees, restore offsets remembered while visible
     // instead of reading `scrollTop`/`scrollLeft` from the hidden DOM (which forces synchronous layout; Row 1394).
+    // For visible WindowView-tracked frames, probe only the outer `source` root directly and restore nested scrollers
+    // from `rememberedScrollOffsets` so off-screen `content-visibility: auto` rows stay skipped (Row 1394).
     const sourceHidden = Boolean(source.closest("[hidden]"))
+    const hostWindow = source.closest("[data-window-id]")
+    const sourceTracked = trackedScrollRoots.has(source) || (hostWindow !== null && trackedScrollRoots.has(hostWindow))
     const pendingScrolls: Array<{ readonly original: Element; readonly copy: Element; readonly top: number; readonly left: number }> = []
     const collectScrolls = (skip?: ReadonlySet<Node>) => {
+      const iframePass = skip !== undefined
       for (const [original, copy] of nodes) {
         if (skip?.has(original) || original.nodeType !== 1) continue
         const el = original as Element
-        if (sourceHidden) {
+        if (sourceHidden || (!iframePass && sourceTracked && el !== source)) {
           const saved = rememberedScrollOffsets.get(el)
           if (saved) pendingScrolls.push({ original: el, copy: copy as Element, top: saved.top, left: saved.left })
           continue

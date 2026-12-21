@@ -13,7 +13,7 @@ import { TabArrangementPopover } from "./lazy-surfaces.js"
 import type { TabDragView } from "./use-tab-drag.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 import { AgentDot } from "./agent-dot.js"
-import { rememberWindowScrollOffset } from "./window-preview.js"
+import { markWindowScrollTracked, rememberWindowScrollOffset } from "./window-preview.js"
 
 export type WindowActions = {
   readonly popOutWindow: (windowId: string) => void
@@ -119,6 +119,7 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
   useEffect(() => {
     const el = frameRef.current
     if (!el || hidden) return
+    markWindowScrollTracked(el)
     const onScroll = (event: Event) => {
       if (el.hidden) return
       const target = event.target as Node | null
@@ -139,8 +140,31 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
     }
     const view = control.ownerDocument.defaultView
     if (phone && typeof view?.requestAnimationFrame === "function") {
-      const frame = view.requestAnimationFrame(restoreFocus)
-      return () => view.cancelAnimationFrame(frame)
+      const hostFrame = frameRef.current
+      const motion = Boolean(hostFrame && view.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches)
+      if (!motion || !hostFrame) {
+        const frameId = view.requestAnimationFrame(restoreFocus)
+        return () => view.cancelAnimationFrame(frameId)
+      }
+      let settled = false
+      let frameId = 0
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const finish = () => {
+        if (settled) return
+        settled = true
+        hostFrame.removeEventListener("animationend", onEnd)
+        if (timer !== null) { clearTimeout(timer); timer = null }
+        frameId = view.requestAnimationFrame(restoreFocus)
+      }
+      const onEnd = (event: AnimationEvent) => { if (event.target === hostFrame) finish() }
+      hostFrame.addEventListener("animationend", onEnd)
+      timer = setTimeout(finish, 160)
+      return () => {
+        settled = true
+        hostFrame.removeEventListener("animationend", onEnd)
+        if (timer !== null) { clearTimeout(timer); timer = null }
+        if (frameId) view.cancelAnimationFrame(frameId)
+      }
     }
     restoreFocus()
   }, [hidden, phone])
