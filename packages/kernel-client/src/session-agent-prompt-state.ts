@@ -24,24 +24,28 @@ export function sessionHasAgent(session: RuntimeSession, agentId: string): boole
   return sessionAgentIds(session).has(agentId)
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
+}
+
 export function sessionAgentIds(session: RuntimeSession): ReadonlySet<string> {
-  return new Set(session.agents.map((agent) => agent.id))
+  return new Set((Array.isArray(session?.agents) ? session.agents : []).map((agent) => agent.id))
 }
 
 export function sessionHasPromptStateProjection(session: RuntimeSession): boolean {
-  return Boolean(session.prompt_states)
+  return isPlainRecord(session?.prompt_states)
 }
 
 export function sessionHasAgentActivityProjection(session: RuntimeSession): boolean {
-  return Boolean(session.agent_activity)
+  return isPlainRecord(session?.agent_activity)
 }
 
 export function sessionPromptStateRecordForAgent(
   session: RuntimeSession,
   agentId: string,
 ): AgentPromptState | null | undefined {
-  const promptStates = session.prompt_states
-  if (!promptStates) {
+  const promptStates = session?.prompt_states
+  if (!isPlainRecord(promptStates)) {
     return undefined
   }
   if (!Object.prototype.hasOwnProperty.call(promptStates, agentId)) {
@@ -53,8 +57,8 @@ export function sessionPromptStateRecordForAgent(
 export function sessionPromptStateEntriesForSessionAgents(
   session: RuntimeSession,
 ): readonly (readonly [string, AgentPromptState])[] {
-  const promptStates = session.prompt_states
-  if (!promptStates) {
+  const promptStates = session?.prompt_states
+  if (!isPlainRecord(promptStates)) {
     return []
   }
   const agentIds = sessionAgentIds(session)
@@ -70,11 +74,11 @@ export function sessionAgentActivityRecordForAgent(
   if (!sessionHasAgent(session, agentId)) {
     return null
   }
-  if (!sessionHasAgentActivityProjection(session)) {
+  const activityByAgent = session?.agent_activity
+  if (!isPlainRecord(activityByAgent)) {
     return undefined
   }
-  const activityByAgent = session.agent_activity
-  return activityByAgent?.[agentId] ?? null
+  return Object.hasOwn(activityByAgent, agentId) ? (activityByAgent[agentId] ?? null) : null
 }
 
 export function sessionProjectedPromptActivityEntriesForSessionAgents(
