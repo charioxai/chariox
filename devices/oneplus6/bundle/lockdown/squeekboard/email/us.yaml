@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Purism, SPC
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Derived from upstream Purism squeekboard email/us.yaml layout.
 ---
 outlines:
     default:       { width: 35.657, height: 52 }

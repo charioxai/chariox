@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // OF-18+: compute-provider and Cloud-only business logic belongs to Cloud. OSS product code,
 // deploy files and drill scripts stay neutral. Three checks:
 //   1. vocabulary: provider names, server types, API hosts and pinned addresses (OF-18), plus
@@ -12,6 +14,7 @@
 // may only shrink: an entry whose file no longer matches fails, so deleting a leak means deleting
 // its entry in the same change, and an entry that is not in the list at the merge base is red, so a
 // swapped-in entry cannot hide behind a deleted one.
+import { createHash } from 'node:crypto'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { acceptedEntries as acceptedListEntries, isAccepted as isAcceptedIn, newEntryProblems as newListEntryProblems, problem, readList, readText, requiredBaseline, trackedFiles } from './lib/ratchet.mjs'
@@ -147,11 +150,22 @@ const NEUTRAL_DEPLOY_PATTERNS = [['connected-service word', /(?<![A-Za-z0-9])clo
 
 export const providerNameFindings = (path, text) => patternFindings(path, text, PROVIDER_PATTERNS)
 const ENROLLMENT_AUTHORITY_POLICY = ['enrollment authority policy', /provider_rebuild_action_id|expected_data_volume_serial|expected_data_volume_size_gb|freshness_evidence/]
-export const vocabularyFindings = (path, text) => patternFindings(path, text, [
-  ...VOCABULARY_PATTERNS,
-  ...(path.startsWith(NEUTRAL_DEPLOY_ROOT) ? NEUTRAL_DEPLOY_PATTERNS : []),
-  ...(path.startsWith('apps/kernel/src/managed_bootstrap/') ? [ENROLLMENT_AUTHORITY_POLICY] : []),
+const VERBATIM_FSF_LICENCE_SHA256 = new Map([
+  ['LICENSE', 'd8a6cc31abc16b6748c7a21f21611f5a1ec33f67d22ca23d7da1c19b95496bee'],
+  ['LICENSES/AGPL-3.0-only.txt', 'd8a6cc31abc16b6748c7a21f21611f5a1ec33f67d22ca23d7da1c19b95496bee'],
+  ['LICENSES/GPL-2.0-only.txt', 'edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6'],
+  ['LICENSES/GPL-3.0-or-later.txt', '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986'],
 ])
+export function vocabularyFindings(path, text) {
+  // Unmodified FSF licence texts discuss charging a price; scan even these paths if altered.
+  const expectedSha = VERBATIM_FSF_LICENCE_SHA256.get(path)
+  if (expectedSha && createHash('sha256').update(text.replaceAll('\r\n', '\n')).digest('hex') === expectedSha) return []
+  return patternFindings(path, text, [
+    ...VOCABULARY_PATTERNS,
+    ...(path.startsWith(NEUTRAL_DEPLOY_ROOT) ? NEUTRAL_DEPLOY_PATTERNS : []),
+    ...(path.startsWith('apps/kernel/src/managed_bootstrap/') ? [ENROLLMENT_AUTHORITY_POLICY] : []),
+  ])
+}
 
 // Product code for the path and request checks; the whole-file list only excuses names and vocabulary.
 const isProductPath = path => !SELF_FILES.has(path) && !EXEMPT_PATH.test(path)
