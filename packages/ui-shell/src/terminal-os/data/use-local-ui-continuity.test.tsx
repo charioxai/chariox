@@ -321,3 +321,205 @@ test("Row 1439: non-desk shell mutations (such as switchShellMachine on boot) do
   assert.equal(kernel.saves.length, 0, "boot hydration must not overwrite kernel state with Desk 1")
   view.unmount()
 })
+
+test("Row 1439: clearing a draft before hydrate never resurrects the stale kernel draft and preserves sibling drafts", async () => {
+  const kernel = new FakeKernelContinuityStore("phone-a")
+  const clearedDraftId = promptDraftId({
+    kind: "agent",
+    agent: { kernelId: "phone-a" as KernelId, sessionId: "room-1", agentId: "assistant-1" },
+    source: "explicit",
+  })
+  const siblingDraftId = promptDraftId({
+    kind: "agent",
+    agent: { kernelId: "phone-a" as KernelId, sessionId: "room-2", agentId: "assistant-2" },
+    source: "explicit",
+  })
+  kernel.revision = 2
+  kernel.state = {
+    desks: [{ id: "desk-1" }],
+    active_desk_id: "desk-1",
+    drafts: [
+      { draft_id: clearedDraftId, text: "X", attachments: [] },
+      { draft_id: siblingDraftId, text: "keep sibling", attachments: [] },
+    ],
+  }
+
+  let releaseRead!: () => void
+  const readGate = new Promise<void>(resolve => { releaseRead = resolve })
+  const gatedRequestKernel = async (kid: KernelId, req: Record<string, unknown>) => {
+    if ("ReadLocalUiState" in req) await readGate
+    return kernel.requestKernel(kid, req)
+  }
+
+  const storage = memoryStorage()
+  savePromptDraft(storage, "local-ui:phone-a", clearedDraftId, { text: "X", attachments: [] })
+
+  const hydratedEvents: string[][] = []
+  const unsub = subscribeHydratedPromptDrafts((principal, ids) => {
+    if (principal === "local-ui:phone-a") hydratedEvents.push([...ids])
+  })
+
+  function Harness() {
+    const identity = useMemo(() => makeIdentity("local-ui:phone-a"), [])
+    const navigator = useMemo(() => ({ requestKernel: gatedRequestKernel }), [])
+    const session = useShellState(identity, storage, true)
+    useLocalUiContinuity({
+      kernelId: kernel.kernelId,
+      identity,
+      navigator,
+      storage,
+      session,
+      debounceMs: 200,
+    })
+    return null
+  }
+
+  try {
+    const view = render(<Harness />)
+    await flushAsync()
+
+    // User backspaces "X" to empty while ReadLocalUiState is still in flight.
+    savePromptDraft(storage, "local-ui:phone-a", clearedDraftId, { text: "", attachments: [] })
+    notifyPromptDraftChanged("local-ui:phone-a", clearedDraftId, { text: "", attachments: [] })
+
+    releaseRead()
+    await flushAsync()
+
+    assert.equal(readPromptDraft(storage, "local-ui:phone-a", clearedDraftId).text, "", "cleared draft must stay empty after hydrate")
+    assert.equal(readPromptDraft(storage, "local-ui:phone-a", siblingDraftId).text, "keep sibling", "untouched sibling draft still hydrates")
+    assert.deepEqual(hydratedEvents, [[siblingDraftId]], "cleared draft must not be re-emitted as hydrated")
+    assert.deepEqual(
+      kernel.state?.drafts.map(d => ({ id: d.draft_id, text: d.text })),
+      [{ id: siblingDraftId, text: "keep sibling" }],
+      "kernel state drops cleared draft while keeping sibling draft",
+    )
+    view.unmount()
+  } finally {
+    unsub()
+  }
+})
+
+test("Row 1439: emptying a draft flushes immediately without waiting for debounceMs and cancels pending non-empty writes", async () => {
+  const kernel = new FakeKernelContinuityStore("phone-a")
+  const draftId = promptDraftId({
+    kind: "agent",
+    agent: { kernelId: "phone-a" as KernelId, sessionId: "room-1", agentId: "assistant-1" },
+    source: "explicit",
+  })
+  kernel.revision = 1
+  kernel.state = {
+    desks: [{ id: "desk-1" }],
+    active_desk_id: "desk-1",
+    drafts: [{ draft_id: draftId, text: "X", attachments: [] }],
+  }
+
+  const storage = memoryStorage()
+  function Harness() {
+    const identity = useMemo(() => makeIdentity("local-ui:phone-a"), [])
+    const navigator = useMemo(() => ({ requestKernel: kernel.requestKernel }), [])
+    const session = useShellState(identity, storage, true)
+    useLocalUiContinuity({
+      kernelId: kernel.kernelId,
+      identity,
+      navigator,
+      storage,
+      session,
+      debounceMs: 250,
+    })
+    return null
+  }
+
+  const view = render(<Harness />)
+  await flushAsync()
+  assert.equal(readPromptDraft(storage, "local-ui:phone-a", draftId).text, "X")
+
+  // Clear "X" to empty: must flush immediately well before debounceMs (250 ms).
+  savePromptDraft(storage, "local-ui:phone-a", draftId, { text: "", attachments: [] })
+  notifyPromptDraftChanged("local-ui:phone-a", draftId, { text: "", attachments: [] })
+  await flushAsync()
+  assert.deepEqual(kernel.state?.drafts, [], "empty-draft clear flushes immediately instead of debouncing")
+
+  // Type "Y" (debounced 250 ms) then immediately backspace to "": "Y" must never be saved to kernel.
+  const savesAfterClear = kernel.saves.length
+  savePromptDraft(storage, "local-ui:phone-a", draftId, { text: "Y", attachments: [] })
+  notifyPromptDraftChanged("local-ui:phone-a", draftId, { text: "Y", attachments: [] })
+  savePromptDraft(storage, "local-ui:phone-a", draftId, { text: "", attachments: [] })
+  notifyPromptDraftChanged("local-ui:phone-a", draftId, { text: "", attachments: [] })
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 300))
+  })
+  assert.equal(kernel.saves.length, savesAfterClear, "clearing cancels pending debounced non-empty draft timer")
+  assert.deepEqual(kernel.state?.drafts, [])
+  view.unmount()
+})
+
+test("Row 1439: clearing a draft while kernel is offline persists across reconnect without resurrection", async () => {
+  const kernel = new FakeKernelContinuityStore("phone-a")
+  const draftId = promptDraftId({
+    kind: "agent",
+    agent: { kernelId: "phone-a" as KernelId, sessionId: "room-1", agentId: "assistant-1" },
+    source: "explicit",
+  })
+  kernel.revision = 1
+  kernel.state = {
+    desks: [{ id: "desk-1" }],
+    active_desk_id: "desk-1",
+    drafts: [{ draft_id: draftId, text: "X", attachments: [] }],
+  }
+
+  const snapshotFor = (next: "online" | "offline") => ({
+    order: [kernel.kernelId],
+    byId: {
+      [kernel.kernelId]: { id: kernel.kernelId, presence: next },
+    },
+  })
+  let snapshot = snapshotFor("online")
+  const listeners = new Set<() => void>()
+  const kernelsStore = {
+    get: () => snapshot,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+  const setPresence = async (next: "online" | "offline") => {
+    snapshot = snapshotFor(next)
+    await act(async () => {
+      for (const listener of listeners) listener()
+    })
+  }
+
+  const storage = memoryStorage()
+  function Harness() {
+    const identity = useMemo(() => makeIdentity("local-ui:phone-a"), [])
+    const navigator = useMemo(() => ({ requestKernel: kernel.requestKernel, kernels: kernelsStore as never }), [])
+    const session = useShellState(identity, storage, true)
+    useLocalUiContinuity({
+      kernelId: kernel.kernelId,
+      identity,
+      navigator,
+      storage,
+      session,
+      debounceMs: 200,
+    })
+    return null
+  }
+
+  const view = render(<Harness />)
+  await flushAsync()
+  assert.equal(readPromptDraft(storage, "local-ui:phone-a", draftId).text, "X")
+
+  // Kernel goes offline; user empties draft while offline.
+  await setPresence("offline")
+  await flushAsync()
+  savePromptDraft(storage, "local-ui:phone-a", draftId, { text: "", attachments: [] })
+  notifyPromptDraftChanged("local-ui:phone-a", draftId, { text: "", attachments: [] })
+  await flushAsync()
+
+  // Kernel reconnects: re-hydration must NOT resurrect "X" and must flush [] to kernel.
+  await setPresence("online")
+  await flushAsync()
+  assert.equal(readPromptDraft(storage, "local-ui:phone-a", draftId).text, "", "offline clear survives reconnect")
+  assert.deepEqual(kernel.state?.drafts, [], "reconnect flushes offline draft clear to kernel")
+  view.unmount()
+})
