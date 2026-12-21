@@ -3,7 +3,7 @@
 // "Arrange tabs" does. The arrangement is saved on the window; tabs it does not place stay in the strip.
 
 import type { Arrangement } from "./desk-arrangement.js"
-import { updatedActiveDesk, type ShellState } from "./shell-state.js"
+import { clearUnfocusedMaximized, type Desk, type ShellState } from "./shell-state.js"
 import { activeTabForFrame, tabsForFrame, type TabArrangement, type WindowFrame } from "./window-tabs.js"
 
 function hasTabId(tabs: readonly { readonly id: string }[], id: string): boolean {
@@ -65,19 +65,23 @@ export function arrangementColumn(arrangement: TabArrangement, side: "left" | "r
 export function arrangeWindowTabs(state: ShellState, windowId: string, draft: Arrangement): ShellState {
   const preset = draft.preset
   if (preset === null) return state
-  return updatedActiveDesk(state, desk => {
-    let frame: WindowFrame | undefined
-    for (let i = 0; i < desk.windows.length; i += 1) {
-      if (desk.windows[i]!.id === windowId) { frame = desk.windows[i]; break }
-    }
-    if (!frame?.tabs || frame.tabs.length < 2) return
-    if (preset === "freeform") {
-      delete frame.tabArrangement
-      return
-    }
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
+  let frameIndex = -1
+  for (let i = 0; i < current.windows.length; i += 1) {
+    if (current.windows[i]!.id === windowId) { frameIndex = i; break }
+  }
+  const frame = frameIndex === -1 ? undefined : current.windows[frameIndex]
+  if (!frame?.tabs || frame.tabs.length < 2) return state
+  let nextFrame: WindowFrame
+  if (preset === "freeform") {
+    if (!("tabArrangement" in frame)) return state
+    const { tabArrangement: _, ...rest } = frame
+    nextFrame = rest
+  } else {
     const slots = [...draft.slots]
     const arrangement: TabArrangement = { preset, left: draft.left, right: draft.right, slots }
-    frame.tabArrangement = arrangement
     const activeId = activeTabForFrame(frame).id
     let firstPlaced: string | null = null
     let activePlaced = false
@@ -87,6 +91,17 @@ export function arrangeWindowTabs(state: ShellState, windowId: string, draft: Ar
       if (firstPlaced === null) firstPlaced = id
       if (id === activeId) { activePlaced = true; break }
     }
-    if (firstPlaced !== null && !activePlaced) frame.activeTabId = firstPlaced
-  })
+    nextFrame = {
+      ...frame,
+      tabArrangement: arrangement,
+      ...(firstPlaced !== null && !activePlaced ? { activeTabId: firstPlaced } : {}),
+    }
+  }
+  const windows = [...current.windows]
+  windows[frameIndex] = nextFrame
+  const desk: Desk = { ...current, windows }
+  clearUnfocusedMaximized(desk)
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = desk
+  return { ...state, desks }
 }

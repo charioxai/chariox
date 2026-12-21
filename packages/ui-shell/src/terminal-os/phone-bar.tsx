@@ -76,10 +76,22 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   const direct = !navigation.choices.some(choice => choice.tabId || choice.attribute === "data-room-panel") && navigation.choices.find(choice => choice.attribute === "data-phone-service-menu")
   const windowMenu = navigation.choices.length > 0 && !(folded && direct)
   const more = (icon: "menu" | "more-vertical") => <button className={`bar-button ${icon === "menu" ? "phone-fold-trigger" : "phone-more-trigger"}`} data-phone-window-menu={icon === "menu" ? "" : undefined} aria-label="More window actions" aria-haspopup="menu" aria-expanded={menu === "window"} onClick={e => toggle("window", e.currentTarget)}><Icon name={icon} /></button>
-  const dismissSwitcher = () => {
+  const dismissSwitcher = useCallback(() => {
     returnToSwitcherButton.current = true
     setSwitcher(false)
-  }
+  }, [setSwitcher])
+  const handleSwitcherDesk = useCallback(() => {
+    setSwitcher(false)
+    onDesk()
+  }, [setSwitcher, onDesk])
+  const handleSwitcherChoose = useCallback((id: string, tabId: string) => {
+    setSwitcher(false)
+    onChoose(id, tabId)
+  }, [setSwitcher, onChoose])
+  const handleSwitcherStart = useCallback(() => {
+    setSwitcher(false)
+    onStart()
+  }, [setSwitcher, onStart])
   useHeadStyle("phone-shell", phoneShellStyles)
   useEffect(() => {
     // Pre-insert the phone sheet stylesheet and preload controls once at phone mount so the first + / sheet tap never
@@ -112,8 +124,8 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     if (!group) return
     const sync = () => {
       if (group.children.length >= 4 || group.querySelector(".machine-chip[data-connectivity-state]") !== null) {
-        group.dataset.shrink = "true"
-      } else {
+        if (group.dataset.shrink !== "true") group.dataset.shrink = "true"
+      } else if (group.dataset.shrink !== undefined) {
         delete group.dataset.shrink
       }
     }
@@ -182,8 +194,8 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
         {document.fullscreenEnabled && <button className="nav-row" role="menuitem" onClick={() => choose(toggleFullscreen)}>{fullscreen ? "Exit full screen" : "Enter full screen"}</button>}
       </>}
     </div>}
-    {switcherPhase !== "closed" && desk && <PhoneSwitcherWithRooms prewarm={switcherPhase === "prewarm"} desk={desk} name={name} dismiss={dismissSwitcher} onDesk={() => { setSwitcher(false); onDesk() }}
-      onChoose={(id, tab) => { setSwitcher(false); onChoose(id, tab) }} closeWindow={onClose} start={() => { setSwitcher(false); onStart() }} totals={totals} rooms={rooms} roomsStore={roomsStore} />}
+    {switcherPhase !== "closed" && desk && <PhoneSwitcherWithRooms prewarm={switcherPhase === "prewarm"} desk={desk} name={name} dismiss={dismissSwitcher} onDesk={handleSwitcherDesk}
+      onChoose={handleSwitcherChoose} closeWindow={onClose} start={handleSwitcherStart} totals={totals} rooms={rooms} roomsStore={roomsStore} />}
     <Suspense fallback={null}><PhoneKeyboardHost /></Suspense>
   </>
 })

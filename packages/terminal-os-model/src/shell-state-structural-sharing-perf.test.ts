@@ -7,7 +7,8 @@ import { setFilesSplit } from "./files-split.js"
 import { retitleWindowTab, selectWindowPromptTarget } from "./prompt-context.js"
 import { openRoomView, removeRoomView, requestRoomBrowserPage, selectRoomSubAgent, selectRoomView, selectRoomWorkflow, setRoomSubAgents, setWorkflowSurface, showWorkflowRun, takeRoomBrowserPage } from "./room-view-state.js"
 import { activateWindowTab, addDesk, addWindowTab, closeWindow, focusWindow, initialShellState, openWindow, selectWindowTab, switchDesk, updatedActiveDesk } from "./shell-state.js"
-import { bringTabForward, minimizeWindow, revealWindow, toggleWindowMaximized } from "./window-arrangement.js"
+import { arrangeWindowTabs } from "./tab-arrangement.js"
+import { bringTabForward, closeWindowTab, focusAdjacentWindow, minimizeWindow, revealWindow, selectAdjacentWindowTab, swapWindows, toggleWindowMaximized } from "./window-arrangement.js"
 
 test("updatedActiveDesk preserves exact object references for inactive Desks", () => {
   let state = initialShellState()
@@ -246,6 +247,58 @@ test("1394 Wave 129: openWindow, minimizeWindow, revealWindow, closeWindow, and 
     assert.equal(closed.desks[0]!.windows.length, 2)
     assert.equal(filesFrameBefore.filesSplit, undefined, "previous state must remain unmutated")
     assert.equal(winRoom, closed.desks[0]!.windows[0]!.id)
+  } finally {
+    globalThis.structuredClone = realClone
+  }
+})
+
+test("1394 Wave 130: addWindowTab, closeWindowTab, selectAdjacentWindowTab, focusAdjacentWindow, toggleWindowMaximized, swapWindows, and arrangeWindowTabs preserve sibling frames without Desk structuredClone", () => {
+  let state = initialShellState()
+  state = openWindow(state, { id: "t-1", kind: "room", kernel: "k-1", roomId: "room-a", title: "Room A" })
+  const winRoom = state.desks[0]!.windows[0]!.id
+  state = openWindow(state, { id: "t-2", kind: "files", kernel: "k-1", title: "Files" })
+  const winFiles = state.desks[0]!.windows[1]!.id
+  state = addDesk(state)
+  state = openWindow(state, { id: "t-3", kind: "settings", kernel: "k-1", title: "Settings" })
+  state = switchDesk(state, state.desks[0]!.id)
+
+  const desk1Before = state.desks[1]!
+  const filesFrameBefore = state.desks[0]!.windows[1]!
+
+  const realClone = globalThis.structuredClone
+  let clones = 0
+  globalThis.structuredClone = ((...args: Parameters<typeof structuredClone>) => {
+    clones += 1
+    return realClone(...args)
+  }) as typeof structuredClone
+
+  try {
+    const withTab = addWindowTab(state, winRoom, { id: "t-4", kind: "settings", kernel: "k-1", title: "Settings Tab" })
+    assert.equal(clones, 1, `addWindowTab may clone only the incoming tab, got ${clones}`)
+    assert.equal(withTab.desks[1] === desk1Before, true)
+    assert.equal(withTab.desks[0]!.windows[1] === filesFrameBefore, true, "addWindowTab must preserve sibling WindowFrame")
+
+    clones = 0
+    const nextTab = selectAdjacentWindowTab(withTab, 1)
+    const arranged = arrangeWindowTabs(nextTab, winRoom, {
+      preset: "split-2",
+      left: 1,
+      right: 1,
+      slots: [nextTab.desks[0]!.windows[0]!.tabs![0]!.id, nextTab.desks[0]!.windows[0]!.tabs![1]!.id],
+    })
+    const maxed = toggleWindowMaximized(arranged, winRoom)
+    const unmaxed = toggleWindowMaximized(maxed, winRoom)
+    const swapped = swapWindows(unmaxed, winRoom, winFiles)
+    const focusedAdj = focusAdjacentWindow(swapped, 1)
+    const addedTabId = focusedAdj.desks[0]!.windows[0]!.tabs![1]!.id
+    const closedTab = closeWindowTab(focusedAdj, winRoom, addedTabId)
+
+    assert.equal(clones, 0, `expected 0 structuredClone calls across tab/layout ops, got ${clones}`)
+    assert.equal(closedTab.desks[1] === desk1Before, true)
+    assert.equal(arranged.desks[0]!.windows[1] === filesFrameBefore, true, "arrangeWindowTabs must preserve sibling WindowFrame")
+    assert.equal(maxed.desks[0]!.windows[1] === filesFrameBefore, true, "toggleWindowMaximized must preserve non-maximized sibling WindowFrame")
+    assert.equal(swapped.desks[0]!.windows[1] === filesFrameBefore, true, "swapWindows must preserve all WindowFrame references")
+    assert.equal(closedTab.desks[0]!.windows[0]!.tabs!.length, 1)
   } finally {
     globalThis.structuredClone = realClone
   }

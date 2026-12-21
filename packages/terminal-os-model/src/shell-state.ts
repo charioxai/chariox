@@ -8,7 +8,7 @@ import { closeDeskWindow, deleteDesk } from "./desk-overview.js"
 import { openTiledWindow, reconcileDesktopTiles, type TileNode } from "./desktop-tiling.js"
 import { excludedFromTiles, isFrameVisibleOnDesk, visibleDeskWindows, type MachineDeskLayout } from "./machine-windows.js"
 import { withRoomViews } from "./room-catalog.js"
-import { ensureTabsForFrame, type WindowFrame, type WindowTab } from "./window-tabs.js"
+import { standaloneTabForFrame, type WindowFrame, type WindowTab } from "./window-tabs.js"
 
 export type DeskId = string & { readonly __brand: "DeskId" }
 
@@ -116,16 +116,24 @@ export function openWindow(state: ShellState, tab: WindowTab): ShellState {
   return { ...state, desks }
 }
 
-/** Adds a window tab to a window; window tabs are client concepts and may mix kernels. */
+/** Adds a window tab to a window with structural sharing (0 Desk structuredClone calls); window tabs are client concepts and may mix kernels. */
 export function addWindowTab(state: ShellState, windowId: string, tab: WindowTab): ShellState {
-  return updatedActiveDesk(state, desk => {
-    const frame = desk.windows.find(candidate => candidate.id === windowId)
-    if (!frame) return
-    const added = { ...structuredClone(withRoomViews(state, tab)), id: unusedId("tab", takenWindowIds(state)) }
-    ensureTabsForFrame(frame).push(added)
-    frame.activeTabId = added.id
-    focusDeskWindow(desk, frame.id)
-  })
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
+  const frameIndex = current.windows.findIndex(candidate => candidate.id === windowId)
+  if (frameIndex === -1) return state
+  const target = current.windows[frameIndex]!
+  const added = { ...structuredClone(withRoomViews(state, tab)), id: unusedId("tab", takenWindowIds(state)) }
+  const tabs = target.tabs ? [...target.tabs, added] : [standaloneTabForFrame(target), added]
+  const windows = [...current.windows]
+  windows[frameIndex] = { ...target, tabs, activeTabId: added.id }
+  const desk: Desk = { ...current, windows }
+  focusDeskWindowImmutably(desk, target.id)
+  clearUnfocusedMaximized(desk)
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = desk
+  return { ...state, desks }
 }
 
 function focusActiveDeskWindow(state: ShellState, windowId: string, activeTabId?: string): ShellState {

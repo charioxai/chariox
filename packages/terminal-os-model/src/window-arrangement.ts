@@ -5,8 +5,8 @@
 // of the Desk whatever kernel it shows.
 
 import { desktopTilesReconciled, placeDetachedTile, reconcileDesktopTiles, resizeDesktopSplit, swapDesktopTiles, tileLeaves, tileSplits, type TileRect, type TileSplit } from "./desktop-tiling.js"
-import { excludedFromTiles, visibleDeskWindows } from "./machine-windows.js"
-import { activeDesk, clearUnfocusedMaximized, closeWindow, focusDeskWindow, focusDeskWindowImmutably, focusWindow, openWindow, selectWindowTab, switchDesk, updatedActiveDesk, type Desk, type ShellState } from "./shell-state.js"
+import { excludedFromTiles, isFrameVisibleOnDesk, visibleDeskWindows } from "./machine-windows.js"
+import { activeDesk, clearUnfocusedMaximized, closeWindow, focusDeskWindow, focusDeskWindowImmutably, focusWindow, openWindow, selectWindowTab, switchDesk, updateActiveDeskTab, updatedActiveDesk, type Desk, type ShellState } from "./shell-state.js"
 import { adjacentOrderedId } from "./spatial-navigation.js"
 import { showRoomAgent } from "./room-view-state.js"
 import { activeTabForFrame, detachTab, moveTab, tabsForFrame, type UnitRect, type WindowFrame, type WindowTab } from "./window-tabs.js"
@@ -93,18 +93,29 @@ export function toggleWindowFloat(state: ShellState, windowId: string): ShellSta
   return frame?.float ? tileWindow(state, windowId) : floatWindow(state, windowId)
 }
 
-/** Expand one frame without changing the tile tree restored by the same control. */
+/** Expand one frame without changing the tile tree restored by the same control (0 Desk structuredClone calls). */
 export function toggleWindowMaximized(state: ShellState, windowId: string): ShellState {
-  const existing = activeDeskFrame(state, windowId)
-  if (!existing || existing.minimized) return state
-  return updatedActiveDesk(state, desk => {
-    const visible = visibleDeskWindows(desk)
-    const frame = visible.find(candidate => candidate.id === windowId)
-    if (!frame || frame.minimized) return
-    const maximized = !frame.maximized
-    for (const candidate of visible) candidate.maximized = candidate.id === windowId && maximized
-    desk.focusedWindowId = windowId
-  })
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
+  const existing = current.windows.find(candidate => candidate.id === windowId)
+  if (!existing || existing.minimized || !isFrameVisibleOnDesk(current, existing)) return state
+  const maximized = !existing.maximized
+  let windows: WindowFrame[] | null = null
+  for (let i = 0; i < current.windows.length; i++) {
+    const candidate = current.windows[i]!
+    if (!isFrameVisibleOnDesk(current, candidate)) continue
+    const nextMax = candidate.id === windowId && maximized
+    if (Boolean(candidate.maximized) !== nextMax) {
+      if (!windows) windows = [...current.windows]
+      windows[i] = { ...candidate, maximized: nextMax }
+    }
+  }
+  const desk: Desk = { ...current, focusedWindowId: windowId, ...(windows ? { windows } : {}) }
+  clearUnfocusedMaximized(desk)
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = desk
+  return { ...state, desks }
 }
 
 /** Moves or resizes a floating window; a tiled window keeps its tile. */
@@ -199,9 +210,9 @@ export function openOrRevealRoomWindow(state: ShellState, tab: WindowTab): Shell
   const revealed = bringTabForward(state, shown.frame.id, shown.tab.id)
   const onAgent = typeof tab.agentId === "string" ? showRoomAgent(revealed, shown.frame.id, shown.tab.id, tab.agentId) : revealed
   // A conversation line to reveal (a search hit) rides on the Room tab until its window has shown it.
-  return tab.revealHit === undefined ? onAgent : updatedActiveDesk(onAgent, desk => {
-    tabsForFrame(desk.windows.find(frame => frame.id === shown.frame.id)!).find(candidate => candidate.id === shown.tab.id)!.revealHit = structuredClone(tab.revealHit)
-  })
+  return tab.revealHit === undefined
+    ? onAgent
+    : updateActiveDeskTab(onAgent, shown.frame.id, shown.tab.id, candidate => ({ ...candidate, revealHit: structuredClone(tab.revealHit) }))
 }
 
 /** The window tab of the active Desk that shows the same Room as `tab`, the one focused last. */
@@ -210,36 +221,49 @@ export function shownRoomTab(state: ShellState, tab: WindowTab): { readonly fram
 }
 
 export function focusAdjacentWindow(state: ShellState, direction: -1 | 1): ShellState {
-  return updatedActiveDesk(state, desk => {
-    const order = visibleWindowOrder(desk).map(id => ({ id }))
-    const next = adjacentOrderedId(order, desk.focusedWindowId, direction)
-    if (next) focusDeskWindow(desk, next)
-  })
+  const desk = activeDesk(state)
+  const order = visibleWindowOrder(desk).map(id => ({ id }))
+  const next = adjacentOrderedId(order, desk.focusedWindowId, direction)
+  return next ? focusWindow(state, next) : state
 }
 
 export function selectAdjacentWindowTab(state: ShellState, direction: -1 | 1): ShellState {
-  const desk = activeDesk(state)
-  const existing = desk.windows.find(candidate => candidate.id === desk.focusedWindowId)
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
+  const frameIndex = current.windows.findIndex(candidate => candidate.id === current.focusedWindowId)
+  const existing = frameIndex === -1 ? undefined : current.windows[frameIndex]
   if (!existing?.tabs || existing.tabs.length < 2) return state
-  return updatedActiveDesk(state, active => {
-    const frame = active.windows.find(candidate => candidate.id === active.focusedWindowId)!
-    const next = adjacentOrderedId(frame.tabs!, frame.activeTabId, direction)
-    if (next) frame.activeTabId = next
-  })
+  const next = adjacentOrderedId(existing.tabs, existing.activeTabId, direction)
+  if (!next || next === existing.activeTabId) return state
+  const windows = [...current.windows]
+  windows[frameIndex] = { ...existing, activeTabId: next }
+  const desk: Desk = { ...current, windows }
+  clearUnfocusedMaximized(desk)
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = desk
+  return { ...state, desks }
 }
 
-/** Closing the only tab closes the window. */
+/** Closing the only tab closes the window (0 Desk structuredClone calls). */
 export function closeWindowTab(state: ShellState, windowId: string, tabId: string): ShellState {
-  const frame = activeDeskFrame(state, windowId)
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
+  const frameIndex = current.windows.findIndex(candidate => candidate.id === windowId)
+  const frame = frameIndex === -1 ? undefined : current.windows[frameIndex]
   if (!frame || !tabsForFrame(frame).some(tab => tab.id === tabId)) return state
   if (!frame.tabs || frame.tabs.length === 1) return closeWindow(state, windowId)
-  return updatedActiveDesk(state, desk => {
-    const target = desk.windows.find(candidate => candidate.id === windowId)!
-    const tabs = target.tabs!
-    const index = tabs.findIndex(tab => tab.id === tabId)
-    tabs.splice(index, 1)
-    if (target.activeTabId === tabId) target.activeTabId = tabs[Math.min(index, tabs.length - 1)]!.id
-  })
+  const tabIndex = frame.tabs.findIndex(tab => tab.id === tabId)
+  const tabs = frame.tabs.filter((_, i) => i !== tabIndex)
+  const nextActiveTabId = frame.activeTabId === tabId ? tabs[Math.min(tabIndex, tabs.length - 1)]!.id : frame.activeTabId
+  const windows = [...current.windows]
+  windows[frameIndex] = { ...frame, tabs, activeTabId: nextActiveTabId }
+  const desk: Desk = { ...current, windows }
+  clearUnfocusedMaximized(desk)
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = desk
+  return { ...state, desks }
 }
 
 /** Closes every tab that shows the Room (or one of its workflows) on every Desk, for a Room the kernel no longer has. */
@@ -320,11 +344,17 @@ export function resizeSplit(state: ShellState, splitPath: string, ratio: number)
 }
 
 export function swapWindows(state: ShellState, firstId: string, secondId: string): ShellState {
-  const tiled = new Set(tileLeaves(activeDesk(state).tiling).map(leaf => leaf.id))
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
+  const tiled = new Set(tileLeaves(current.tiling).map(leaf => leaf.id))
   if (!tiled.has(firstId) || !tiled.has(secondId)) return state
-  return updatedActiveDesk(state, desk => {
-    swapDesktopTiles(desk, firstId, secondId)
-  })
+  const desk: Desk = { ...current }
+  swapDesktopTiles(desk, firstId, secondId)
+  clearUnfocusedMaximized(desk)
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = desk
+  return { ...state, desks }
 }
 
 /** The keyboard way to move a tiled window: it trades places with the next or previous tile. */

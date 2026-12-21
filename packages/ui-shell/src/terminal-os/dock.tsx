@@ -109,9 +109,11 @@ export const Dock = memo(function Dock({ list, element, kept, open, badges, audi
     return prewarmHiddenPhoneFeature(desktop, feature)
   }, [])
   useFastTouchTap(element, compact, ".dock-tile", ".dock-list", prewarmDockWindow)
+  const handleOpenInstalled = useCallback((app: MachineAppEntry) => { onOpenInstalled?.(app) }, [onOpenInstalled])
+  const prefetchSettings = useCallback(() => { preloadPhoneFeatureChunk(settingsApp.id) }, [])
   const updates = badges[settingsApp.id] ?? 0
   const settings = <li className="dock-row">
-          <button type="button" className="dock-tile" data-dock-item="settings" data-open={open.has(settingsApp.id) ? "true" : undefined} aria-label={tileLabel(settingsApp, updates)} data-tooltip={settingsApp.label} data-tooltip-placement="right" onClick={onSettings}>
+          <button type="button" className="dock-tile" data-dock-item="settings" data-open={open.has(settingsApp.id) ? "true" : undefined} aria-label={tileLabel(settingsApp, updates)} data-tooltip={settingsApp.label} data-tooltip-placement="right" onPointerEnter={prefetchSettings} onFocus={prefetchSettings} onClick={onSettings}>
             <AppTile app={settingsApp} />
             <TileBadge count={updates} />
             {open.has(settingsApp.id) ? <span className="dock-open-mark" aria-hidden="true" /> : null}
@@ -122,12 +124,12 @@ export const Dock = memo(function Dock({ list, element, kept, open, badges, audi
       <ul ref={list} className="dock-list" data-dock-kept>
         {shown.map((entry, index) => entry.kind === "builtin"
           ? <DockTile key={entry.id} app={entry.app} badge={badges[entry.id] ?? 0} playingAudio={Boolean(audioApps?.has(entry.app.id))} open={open.has(entry.id)} gapBefore={gapAt === index} onOpen={onOpen} onMenu={onMenu} beginDrag={compact ? null : beginDrag} />
-          : <InstalledDockTile key={entry.id} dockId={entry.id} app={entry.app} open={open.has(entry.id)} gapBefore={gapAt === index} onOpen={app => onOpenInstalled?.(app)} onMenu={onMenu} />)}
+          : <InstalledDockTile key={entry.id} dockId={entry.id} app={entry.app} open={open.has(entry.id)} gapBefore={gapAt === index} onOpen={handleOpenInstalled} onMenu={onMenu} />)}
         <li className={`dock-drop-gap${gapAt === shown.length ? " open" : ""}`} aria-hidden="true" />
         {transient.length ? <li className="dock-divider" aria-hidden="true" /> : null}
         {transient.map(entry => entry.kind === "builtin"
           ? <DockTile key={entry.id} app={entry.app} badge={badges[entry.id] ?? 0} playingAudio={Boolean(audioApps?.has(entry.app.id))} open gapBefore={false} onOpen={onOpen} onMenu={onMenu} beginDrag={null} transient />
-          : <InstalledDockTile key={entry.id} dockId={entry.id} app={entry.app} open gapBefore={false} onOpen={app => onOpenInstalled?.(app)} onMenu={onMenu} transient />)}
+          : <InstalledDockTile key={entry.id} dockId={entry.id} app={entry.app} open gapBefore={false} onOpen={handleOpenInstalled} onMenu={onMenu} transient />)}
       </ul>
       <ul className="dock-list dock-bottom">
         {settings}
@@ -137,7 +139,7 @@ export const Dock = memo(function Dock({ list, element, kept, open, badges, audi
   )
 })
 
-function InstalledDockTile({ dockId, app, open, gapBefore, onOpen, onMenu, transient = false }: {
+const InstalledDockTile = memo(function InstalledDockTile({ dockId, app, open, gapBefore, onOpen, onMenu, transient = false }: {
   readonly dockId: string
   readonly app: MachineAppEntry
   readonly open: boolean
@@ -163,9 +165,9 @@ function InstalledDockTile({ dockId, app, open, gapBefore, onOpen, onMenu, trans
       </button>
     </li>
   </>
-}
+})
 
-function DockTile({ app, badge, playingAudio = false, open, gapBefore, onOpen, onMenu, beginDrag, transient = false }: {
+const DockTile = memo(function DockTile({ app, badge, playingAudio = false, open, gapBefore, onOpen, onMenu, beginDrag, transient = false }: {
   readonly app: DockApp
   readonly badge: number
   readonly playingAudio?: boolean
@@ -208,7 +210,7 @@ function DockTile({ app, badge, playingAudio = false, open, gapBefore, onOpen, o
       </button>
     </li>
   </>
-}
+})
 
 /** A tile's menu: Open (Show when open), Keep in dock / Remove from dock, and Delete for non-system installed Apps. */
 export function TileMenu({ menu, host, kept, removable, open, onOpen, onKeep, onRemove, onDelete, onClose, order, move }: {
