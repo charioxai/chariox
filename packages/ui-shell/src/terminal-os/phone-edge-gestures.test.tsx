@@ -262,3 +262,150 @@ test("Quick settings keeps stable tile grid slots during hydration and transient
   assert.equal(grid().children.length, 0)
   assert.equal(doc.querySelectorAll("dialog[aria-label='Quick settings'] [role=switch], dialog[aria-label='Quick settings'] input").length, 0)
 })
+
+test("Location and agent access share two switches across Control Center and Settings", async t => {
+  const { doc, kernel } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  const publish = async (result: unknown, detail = false) => act(async () => {
+    kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
+      params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
+  })
+  const locationState = { enabled: false, allow_agents: false, tracking: false, in_use: false, actor: null, interval_s: null, issue: null }
+  await publish({ op: "areas", areas: [{ area: "location", availability: { state: "available", service: "ModemManager" } }] })
+  await publish({ op: "location", location: locationState }, true)
+  let storageAvailable = true
+  const receiverLost = () => publish({ op: "areas", areas: [{ area: "location", availability: { state: "absent", reason: "Receiver disconnected" } }] })
+  const writes: unknown[] = []
+  const send = kernel.send.bind(kernel)
+  kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    if (!("Device" in request)) return send<T>(request)
+    const { command } = request.Device as { command: { enabled?: boolean; allowed?: boolean } }
+    writes.push(command)
+    locationState.enabled = command.enabled ?? locationState.enabled
+    locationState.allow_agents = command.allowed ?? locationState.allow_agents
+    if (!storageAvailable) throw new Error("Could not save device settings.")
+    return { Device: { result: { op: "location", location: { ...locationState } } } } as T
+  }
+  await act(async () => { swipe(doc.querySelector(".phone-status-bar")!, 8, 205) })
+  const tile = (name: string) => doc.querySelector<HTMLButtonElement>(`.quick-tile[aria-label="${name}"]`)!
+  await act(async () => tile("Location").click())
+  await act(async () => tile("Agent location").click())
+  await receiverLost()
+  assert.equal(tile("Location").getAttribute("aria-checked"), "true")
+  assert.equal(tile("Agent location").getAttribute("aria-checked"), "true")
+  await act(async () => {
+    tile("Agent location").dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }))
+  })
+  assert.match(doc.querySelector("[data-device-panel=location]")!.textContent!, /Receiver disconnected/)
+  await publish({ op: "areas", areas: [{ area: "location", availability: { state: "available", service: "ModemManager" } }] })
+  const switches = doc.querySelectorAll<HTMLInputElement>("[data-device-panel=location] [role=switch]")
+  assert.equal(switches.length, 2)
+  assert.ok(switches[0]!.checked && switches[1]!.checked)
+  const indicator = () => doc.querySelector(".phone-status-bar [data-location-indicator]")
+  assert.ok(indicator() === null)
+  await publish({ op: "location", location: { ...locationState, actor: "Assistant", in_use: true, tracking: true, interval_s: 60 } }, true)
+  assert.match(indicator()!.getAttribute("aria-label")!, /Location in use.*Assistant/)
+  await receiverLost()
+  assert.ok(indicator(), "An active run stays visible while its receiver is unavailable")
+  assert.ok(switches[1]!.isConnected)
+  assert.match(doc.querySelector("[data-device-panel=location]")!.textContent!, /Stop/)
+  const retryDenied = async (label: string) => {
+    const retry = () => doc.querySelector<HTMLButtonElement>("[data-device-panel=location] button[data-retry-off]")
+    await publish({ op: "location", location: { ...locationState, issue: "Location settings were not saved. Check storage and retry before restarting." } }, true)
+    assert.ok(retry(), "Settings needs a retry that never grants access")
+    assert.equal(retry()!.textContent, label)
+    await act(async () => retry()!.click())
+    assert.equal(retry()!.textContent, label)
+    assert.ok(indicator() === null)
+    storageAvailable = true
+    await act(async () => retry()!.click())
+    assert.ok(retry() === null)
+    assert.ok(indicator() === null)
+  }
+  storageAvailable = false
+  await act(async () => switches[1]!.click())
+  await retryDenied("Keep agent access off")
+  assert.ok(switches[0]!.checked && !switches[1]!.checked)
+  assert.ok(indicator() === null)
+  assert.ok(switches[0]!.isConnected)
+  storageAvailable = false
+  await act(async () => switches[0]!.click())
+  await retryDenied("Keep Location off")
+  assert.ok(!switches[0]!.checked && !switches[1]!.checked)
+  await publish({ op: "areas", areas: [{ area: "location", availability: { state: "available", service: "ModemManager" } }] })
+  await publish({ op: "location", location: { ...locationState } }, true)
+  assert.ok(indicator() === null)
+  assert.equal(locationState.enabled, false)
+  assert.equal(locationState.allow_agents, false)
+  assert.deepEqual(writes, [
+    { op: "location", action: "set_enabled", enabled: true },
+    { op: "location", action: "set_agents", allowed: true },
+    { op: "location", action: "set_agents", allowed: false },
+    { op: "location", action: "set_agents", allowed: false },
+    { op: "location", action: "set_agents", allowed: false },
+    { op: "location", action: "set_enabled", enabled: false },
+    { op: "location", action: "set_enabled", enabled: false },
+    { op: "location", action: "set_enabled", enabled: false },
+  ])
+})
+
+test("Location settings actions surface a visible reason when a request fails without a feed update", async t => {
+  const { doc, kernel } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  const publish = async (result: unknown, detail = false) => act(async () => {
+    kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
+      params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
+  })
+  const locationState = { enabled: true, allow_agents: true, tracking: true, in_use: true, actor: "Assistant", interval_s: 60, issue: null as string | null }
+  await publish({ op: "areas", areas: [{ area: "location", availability: { state: "available", service: "ModemManager" } }] })
+  await publish({ op: "location", location: { ...locationState } }, true)
+  let failure: Error | null = null
+  const send = kernel.send.bind(kernel)
+  kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    if ("Device" in request && failure) throw failure
+    return send<T>(request)
+  }
+  await act(async () => { swipe(doc.querySelector(".phone-status-bar")!, 8, 205) })
+  await act(async () => {
+    doc.querySelector<HTMLButtonElement>('.quick-tile[aria-label="Location"]')!
+      .dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }))
+  })
+  const panel = () => doc.querySelector("[data-device-panel=location]")!
+  const toast = () => doc.querySelector<HTMLElement>(".toast")
+  const switches = () => panel().querySelectorAll<HTMLInputElement>("[role=switch]")
+  const stopButton = () => Array.from(panel().querySelectorAll<HTMLButtonElement>("button")).find(btn => btn.textContent === "Stop")!
+
+  failure = new Error("Request timed out")
+  await act(async () => stopButton().click())
+  assert.ok(toast(), "Stop rejection without a feed update must show a visible notice")
+  assert.match(toast()!.textContent!, /Couldn’t stop Location.*didn’t answer in time/)
+  assert.ok(stopButton().isConnected, "active run remains visible until the machine confirms stop")
+
+  failure = new Error("Permission denied")
+  await act(async () => switches()[1]!.click())
+  assert.match(toast()!.textContent!, /Couldn’t turn off agent location access.*Permission denied/)
+
+  failure = new Error("Location service busy")
+  await act(async () => switches()[0]!.click())
+  assert.match(toast()!.textContent!, /Couldn’t turn off Location.*Location service busy/)
+
+  await publish({ op: "location", location: { ...locationState, enabled: true, allow_agents: false, in_use: false, tracking: false, actor: null, interval_s: null,
+    issue: "Location settings were not saved. Check storage and retry before restarting." } }, true)
+  failure = new Error("Storage read-only")
+  await act(async () => panel().querySelector<HTMLButtonElement>("button[data-retry-off]")!.click())
+  assert.match(toast()!.textContent!, /Couldn’t turn off agent location access.*Storage read-only/)
+
+  failure = new Error("Policy blocked")
+  await act(async () => switches()[1]!.click())
+  assert.match(toast()!.textContent!, /Couldn’t allow agents to use location.*Policy blocked/)
+
+  await publish({ op: "location", location: { ...locationState, enabled: false, allow_agents: false, in_use: false, tracking: false, actor: null, interval_s: null,
+    issue: "Location settings were not saved. Check storage and retry before restarting." } }, true)
+  failure = new Error("Disk full")
+  await act(async () => panel().querySelector<HTMLButtonElement>("button[data-retry-off]")!.click())
+  assert.match(toast()!.textContent!, /Couldn’t turn off Location.*Disk full/)
+
+  failure = new Error("Receiver unavailable")
+  await act(async () => switches()[0]!.click())
+  assert.match(toast()!.textContent!, /Couldn’t turn on Location.*Receiver unavailable/)
+})

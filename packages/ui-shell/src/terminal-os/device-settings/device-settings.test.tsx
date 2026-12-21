@@ -59,6 +59,7 @@ const fullAreas: readonly DeviceAreaStatus[] = [
   { area: "sound", availability: { state: "available", service: "PipeWire" } },
   { area: "display", availability: { state: "available", service: "GNOME DisplayConfig" } },
   { area: "power", availability: { state: "available", service: "UPower" } },
+  { area: "location", availability: { state: "available", service: "Location" } },
   { area: "contacts", availability: { state: "available", service: "Evolution Data Server" } },
 ]
 
@@ -490,7 +491,7 @@ test("C1041-1 & C1041-2: sidebar shows no machine name/label + names-only rows, 
   assert.equal(sectionButtons.some(el => el.querySelector(".nav-row-count") !== null), false, "sidebar rows carry names only, never inline values")
   assert.deepEqual(
     sectionButtons.map(el => el.textContent),
-    ["Wi-Fi", "Mobile", "Bluetooth", "Sound", "Display", "Power", "About", "Appearance", "Notifications", "Machines", "Lock screen", "Software Update", "Apps", "Accounts", "Voice", "Extensions", "Skills", "Slices"],
+    ["Wi-Fi", "Mobile", "Bluetooth", "Sound", "Display", "Power", "Location", "About", "Appearance", "Notifications", "Machines", "Lock screen", "Software Update", "Apps", "Accounts", "Voice", "Extensions", "Skills", "Slices"],
   )
 
   // Wi-Fi links cleanly into row 1040 slot

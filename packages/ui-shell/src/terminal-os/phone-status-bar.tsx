@@ -15,6 +15,7 @@ import { useEdgeSwipe } from "./use-edge-swipe.js"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { registeredMobile, usePhoneStatus } from "./data/use-phone-status.js"
 import { carrierDisplayName } from "./data/use-device-settings.js"
+import { LocationIndicator } from "./location-indicator.js"
 import { cameraIndicatorLabel } from "./camera-indicator.js"
 
 const LazyPhoneSimUnlockPrompt = lazy(() => import("./sim-unlock-sheet.js"))
@@ -289,6 +290,7 @@ export default function PhoneStatusBar({ navigator, kernel, height, locked = fal
         )}
       </span>
       <div>
+        <LocationIndicator state={status.location} compact />
         {cameraLabel ? (
           <span
             className="phone-camera-indicator"

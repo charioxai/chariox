@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
-import { IconAntennaBars5, IconBluetooth, IconMoon, IconPlane, IconSun, IconVolume, IconWifi } from "@tabler/icons-react"
+import { IconAntennaBars5, IconBluetooth, IconMoon, IconMapPin, IconUsers, IconPlane, IconSun, IconVolume, IconWifi } from "@tabler/icons-react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { Button } from "../design-system/Button.js"
 import { useAction } from "./data/use-action.js"
@@ -102,7 +102,7 @@ export function QuickSettings({ navigator, kernel, status, close, onSettings, on
   usePhoneScreenBack(close)
   useEdgeSwipe(dialog, "panel", close)
   const backdrop = useRef<{ x: number; y: number } | null>(null)
-  const { areas, wifi, bluetooth, mobile, airplane, notifications, output, display, power } = status
+  const { areas, wifi, bluetooth, mobile, airplane, notifications, location: locationState, output, display, power } = status
   const hasAnyTile = Boolean(localWifi || wifi || bluetooth || mobile || airplane || notifications)
   const [seen, setSeen] = useState<ReadonlySet<QuickSlot>>(() =>
     hasAnyTile ? collectQuickSlots(areas, { network: localWifi || wifi, bluetooth, modem: mobile, airplane, notifications }) : new Set())
@@ -171,6 +171,8 @@ export function QuickSettings({ navigator, kernel, status, close, onSettings, on
             />
           ))}
           {tileSlot("airplane", airplane && <Tile name="Airplane mode" icon={<IconPlane />} enabled={airplane.enabled} change={controls.airplane} open={() => open("airplane")} />)}
+          {locationState && <Tile name="Location" icon={<IconMapPin />} enabled={locationState.enabled} change={controls.location} open={() => open("location")} />}
+          {locationState && <Tile name="Agent location" icon={<IconUsers />} enabled={locationState.allow_agents} change={controls.locationAgents} open={() => open("location")} />}
           {tileSlot("notifications", notifications && <Tile name="Do not disturb" icon={<IconMoon />} enabled={notifications.do_not_disturb} change={controls.notifications} open={() => open("notifications")} />)}
         </div>
         {output && <Level name="Volume" icon={<IconVolume aria-hidden />} value={output.volume_percent} min={0} change={controls.volume} />}

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useMemo, useState } from "react"
 import {
-  deviceAirplaneResource, deviceCameraResource, deviceDisplayResource, deviceNotificationsResource, kernelConnectivity, phoneStatusResource, deviceAreasResource, deviceBluetoothResource, deviceMobileResource, devicePowerResource, deviceSoundResource, deviceWifiResource, type KernelId, type Navigator, type Resource,
+  deviceAirplaneResource, deviceCameraResource, deviceLocationResource, deviceDisplayResource, deviceNotificationsResource, kernelConnectivity, phoneStatusResource, deviceAreasResource, deviceBluetoothResource, deviceMobileResource, devicePowerResource, deviceSoundResource, deviceWifiResource, type KernelId, type Navigator, type Resource,
 } from "@chariox/terminal-domain"
 import { startKernelDevice } from "@chariox/terminal-domain/device"
 import type { DeviceArea, MobileState } from "@chariox/kernel-client/device"
@@ -49,9 +49,12 @@ export function usePhoneStatus(navigator: Navigator, kernel: KernelId | null) {
   const display = useDeviceFeed(navigator, source("display"), deviceDisplayResource, "display")
   const airplane = useDeviceFeed(navigator, source("airplane"), deviceAirplaneResource, "airplane")
   const notifications = useDeviceFeed(navigator, source("notifications"), deviceNotificationsResource, "notifications")
+  // Permission and a sleeping run outlive the receiver.
+  const hasLocation = areas?.some(row => row.area === "location")
+  const locationState = useDeviceFeed(navigator, hasLocation ? kernel : null, deviceLocationResource, "location")
   const camera = useDeviceFeed(navigator, source("camera"), deviceCameraResource, "camera")
   const output = sound?.outputs.find(item => item.default)
-  return { areas, power, mobile, wifi, bluetooth, output, display, airplane, notifications, camera, linkDown }
+  return { areas, power, mobile, wifi, bluetooth, output, display, airplane, notifications, camera, location: locationState, linkDown }
 }
 
 // A returning modem can report voice support before it has looked in the SIM tray.
@@ -110,6 +113,9 @@ export function usePhoneControls(navigator: Navigator, kernel: KernelId) {
     mobile: (on: boolean) => write(deviceMobileResource, () => device.mobile.setDataEnabled(kernel, on)),
     airplane: (on: boolean) => write(deviceAirplaneResource, () => device.airplane.setEnabled(kernel, on)),
     notifications: (on: boolean) => write(deviceNotificationsResource, () => device.notifications.setDoNotDisturb(kernel, on)),
+    location: (on: boolean) => write(deviceLocationResource, () => device.location.setEnabled(kernel, on)),
+    locationAgents: (on: boolean) => write(deviceLocationResource, () => device.location.setAgents(kernel, on)),
+    stopLocation: () => write(deviceLocationResource, () => device.location.stop(kernel)),
     volume: (percent: number) => write(deviceSoundResource, () => device.sound.setVolume(kernel, "output", percent)),
     brightness: (percent: number) => write(deviceDisplayResource, () => device.display.setBrightness(kernel, percent)),
   }
