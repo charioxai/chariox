@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { memo, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { IconAntennaBars5, IconBluetooth, IconMoon, IconPlane, IconSun, IconVolume, IconWifi } from "@tabler/icons-react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { Button } from "../design-system/Button.js"
@@ -92,7 +92,7 @@ function collectQuickSlots(
   return into
 }
 
-export function QuickSettings({ navigator, kernel, status, close, onSettings, onUnlockSim }: {
+export const QuickSettings = memo(function QuickSettings({ navigator, kernel, status, close, onSettings, onUnlockSim }: {
   navigator: Navigator; kernel: KernelId; status: ReturnType<typeof usePhoneStatus>
   close: () => void; onSettings: (section: QuickSettingsSection, kernel: KernelId) => void
   onUnlockSim?: () => void
@@ -189,4 +189,4 @@ export function QuickSettings({ navigator, kernel, status, close, onSettings, on
       <div className="quick-grip" aria-hidden />
     </div>
   </dialog>
-}
+})

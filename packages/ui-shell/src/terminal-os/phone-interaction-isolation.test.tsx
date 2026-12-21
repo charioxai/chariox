@@ -3243,3 +3243,99 @@ test("1394 Wave 47: phone Dock uses fast touch tap with active-desk feature prew
   assert.equal(startOpens, 1, "clean StartButton tap opens Agents panel on touchend")
   assert.notEqual(document.activeElement, promptBtn, "fast touch tap on Dock blurs unrelated focused control")
 })
+
+test("1394 Wave 48: PhoneBar fast-taps window Start, More, and Machine triggers and QuickSettings is memoized", async t => {
+  const { default: PhoneBar } = await import("./phone-bar.js")
+  const { QuickSettings } = await import("./phone-quick-settings.js")
+  const { SelectedMachineContext } = await import("./selected-machine.js")
+  assert.equal((QuickSettings as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><div data-mount></div></div>`
+  document.body.appendChild(host)
+  const mountNode = host.querySelector<HTMLElement>("[data-mount]")!
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  let startClicks = 0
+  let machineClicks = 0
+  const win = { id: "w48", activeTabId: "w48", minimized: false, tabs: [{ id: "w48", kind: "feature", title: "Settings", feature: { id: "settings" } }] }
+  const desk = { id: "d1", name: "Desk 1", focusedWindowId: "w48", windows: [win], splits: [] }
+  const totals = { working: 2, waiting: 0, blocked: 0, done: 0, idle: 0 }
+  const machineChip = <button type="button" className="machine-chip" data-machine-chip="k1" onClick={() => { machineClicks += 1 }}>Phone</button>
+  const renderBar = (openFrame: typeof win | undefined) => (
+    <SelectedMachineContext.Provider value={{ kernel: null, select: () => {} }}>
+      <PhoneBar
+        desk={desk as never}
+        name="Desk 1"
+        frame={openFrame as never}
+        usage={null}
+        machine={machineChip}
+        totals={totals}
+        onDesk={() => {}}
+        onDesks={() => {}}
+        onChoose={() => {}}
+        onStart={() => { startClicks += 1 }}
+        onClose={() => {}}
+        onCloseTab={() => {}}
+        shortcuts={() => {}}
+        fullscreen={false}
+        toggleFullscreen={() => {}}
+        rooms={{}}
+      />
+    </SelectedMachineContext.Provider>
+  )
+
+  const fireTouch = (target: HTMLElement, type: string, x: number, y: number, idNum: number) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const list = [{ clientX: x, clientY: y, identifier: idNum }]
+    Object.assign(ev, { touches: type === "touchend" ? [] : list, changedTouches: list })
+    target.dispatchEvent(ev)
+    return ev.defaultPrevented
+  }
+
+  // 1) Window open (.phone-controls): [data-window-start] and [data-machine-chip] fire synchronously on touchend without prewarming Switcher.
+  await act(async () => root.render(renderBar(win)))
+  const winStart = host.querySelector<HTMLButtonElement>("[data-window-start]")!
+  const winChip = host.querySelector<HTMLButtonElement>("[data-machine-chip='k1']")!
+  let startPrev = false
+  await act(async () => {
+    fireTouch(winStart, "touchstart", 320, 24, 31)
+    assert.equal(host.querySelector(".phone-switcher-layer"), null, "non-switcher bar button must not prewarm Switcher")
+    startPrev = fireTouch(winStart, "touchend", 320, 24, 31)
+  })
+  assert.equal(startPrev, true, "window Start button suppresses delayed compatibility click")
+  assert.equal(startClicks, 1)
+
+  let chipPrev = false
+  await act(async () => {
+    fireTouch(winChip, "touchstart", 240, 24, 32)
+    chipPrev = fireTouch(winChip, "touchend", 240, 24, 32)
+  })
+  assert.equal(chipPrev, true, "window Machine chip suppresses delayed compatibility click")
+  assert.equal(machineClicks, 1)
+
+  // 2) Desk open (.phone-bar): [data-machine-chip] and More button fire synchronously on touchend.
+  await act(async () => root.render(renderBar(undefined)))
+  const deskChip = host.querySelector<HTMLButtonElement>(".phone-bar [data-machine-chip='k1']")!
+  const moreBtn = host.querySelector<HTMLButtonElement>('.phone-bar .bar-button[aria-label="More"]')!
+  let deskChipPrev = false
+  await act(async () => {
+    fireTouch(deskChip, "touchstart", 240, 24, 33)
+    deskChipPrev = fireTouch(deskChip, "touchend", 240, 24, 33)
+  })
+  assert.equal(deskChipPrev, true, "desk Machine chip suppresses delayed compatibility click")
+  assert.equal(machineClicks, 2)
+
+  let morePrev = false
+  await act(async () => {
+    fireTouch(moreBtn, "touchstart", 390, 24, 34)
+    morePrev = fireTouch(moreBtn, "touchend", 390, 24, 34)
+  })
+  assert.equal(morePrev, true, "desk More button suppresses delayed compatibility click")
+  assert.equal(moreBtn.getAttribute("aria-expanded"), "true", "desk More menu opens synchronously on touchend")
+})

@@ -44,8 +44,8 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     setSwitcherPhase(current => current === "closed" ? "prewarm" : current)
     return () => { setSwitcherPhase(current => current === "prewarm" ? "closed" : current) }
   }, [])
-  useFastTouchTap(controlsRef, Boolean(frame), '[data-action="window-switcher"]', undefined, prewarmSwitcher)
-  useFastTouchTap(barRef, !frame, '[data-action="window-switcher"], [data-action="desk-overview"]', undefined, prewarmSwitcher)
+  useFastTouchTap(controlsRef, Boolean(frame), '[data-action="window-switcher"], [data-window-start], [data-phone-window-menu], .phone-more-trigger, [data-machine-chip]', undefined, prewarmSwitcher)
+  useFastTouchTap(barRef, !frame, '[data-action="window-switcher"], [data-action="desk-overview"], .bar-button[aria-label="More"], [data-machine-chip]', undefined, prewarmSwitcher)
   const returnToSwitcherButton = useRef(false)
   const gesture = useRef<number | null>(null)
   const navigation = usePhoneNavigation(frame, onChoose)

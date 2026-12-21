@@ -111,7 +111,9 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell .window-body { box-sizing: border-box; padding-top: calc(calc(60 * var(--px)) + env(safe-area-inset-top)); scroll-padding-block: calc(calc(60 * var(--px)) + env(safe-area-inset-top)) var(--phone-prompt-reserve, calc(64 * var(--px))); }
   .terminal-os .shell .window-body::after { content: ""; position: absolute; inset: auto 0 0; height: calc(var(--density-gap) * 5); background: linear-gradient(transparent, var(--panel) 85%); pointer-events: none; }
   .terminal-os :is(.phone-controls, .phone-bar) [data-action="window-switcher"],
-  .terminal-os .phone-bar [data-action="desk-overview"] { touch-action: none; }
+  .terminal-os :is(.phone-controls, .phone-bar) [data-machine-chip],
+  .terminal-os .phone-controls :is([data-window-start], [data-phone-window-menu], .phone-more-trigger),
+  .terminal-os .phone-bar :is([data-action="desk-overview"], .bar-button[aria-label="More"]) { touch-action: none; }
   /* Opaque fixed .phone-switcher-layer covers the viewport; only hide floating chrome so .desktop never invalidates on open/close. */
   .terminal-os .shell > :is(.prompt-bar, .dock)[data-phone-switcher="true"] { opacity: 0; }
   .terminal-os :is(.phone-controls,.phone-bar)[inert] { opacity: 0; }
