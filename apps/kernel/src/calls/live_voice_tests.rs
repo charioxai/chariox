@@ -782,7 +782,8 @@ async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade(
         open.audit
             .voice_fallback
             .as_deref()
-            .is_some_and(|reason| reason == "Live voice stopped, so the phone's voice took over."),
+            .is_some_and(|reason| reason
+                == "Live voice stopped: Live voice connection was interrupted. The phone's voice took over."),
         "the record says the live voice stopped: {:?}",
         open.audit.voice_fallback
     );
@@ -1310,9 +1311,10 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
     assert!(matches!(told, Heard::VoiceChanged(_)), "got {told:?}");
     let open2 = phone2.service.open_call(&call_id2).unwrap();
     let fallback2 = open2.audit.voice_fallback.as_deref().unwrap_or_default();
+    // Row 1364: the drop's own plain reason is kept.
     assert_eq!(
         fallback2,
-        "Live voice stopped, so the phone's voice took over."
+        "Live voice stopped: Live voice connection was interrupted. The phone's voice took over."
     );
     for forbidden in [
         "kernel",
