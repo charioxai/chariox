@@ -1731,10 +1731,19 @@ impl KernelRuntimeState {
                 let prompt = latest.prompt_id.clone();
                 let safe_error =
                     crate::secret_redaction::redact_secrets(&e.to_string()).into_owned();
-                if let Ok(Some((retrying, delay_ms))) = self
-                    .owned
-                    .try_schedule_goal_continuation_retry(&latest, &prompt, &safe_error)
-                {
+                let retry_prompt = task.pending_prompt_id.as_deref().filter(|pending| {
+                    !ledger::goals::is_check(&latest, pending)
+                        && !ledger::goals::is_completion_check_prompt_id(pending)
+                });
+                let retry = match retry_prompt {
+                    Some(retry_prompt) => self
+                        .owned
+                        .try_schedule_goal_continuation_retry(&latest, retry_prompt, &safe_error)
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                if let Some((retrying, delay_ms)) = retry {
                     self.publish_task_change(&latest.room_id);
                     self.spawn_goal_continuation_retry(
                         retrying,
