@@ -1002,6 +1002,79 @@ mod tests {
         assert_eq!(open_cards(&state, room.id()).await.len(), 1);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uninstalling_the_app_retires_its_open_card_so_a_late_answer_keeps_and_sends_nothing() {
+        use crate::runtime::app_scheduled_events_runtime::tests::{
+            install_scheduled_test_app, owner_command,
+        };
+        let (_dir, state, room, agent) = runtime_with_agent().await;
+        let owner = room.owner_user_id().to_owned();
+        install_scheduled_test_app(state.durable_state_store(), &owner, "inst-todo-1");
+        let (broker, _host) = broker_for(&state, &owner, vec![AssetAccess::Activate]);
+        let (_s1, first) = prompt_request(agent.id(), "Todo due now: \"Old message\"");
+        assert_eq!(broker.dispatch(first).await.unwrap()["awaiting"], "person");
+        let cards = open_cards(&state, room.id()).await;
+        let [old_card] = cards.as_slice() else {
+            panic!("one first-use card");
+        };
+
+        // The person uninstalls the App through the normal entry point while its card is open.
+        let uninstall =
+            crate::local::LocalDaemonRequest::UninstallApp(crate::local::UninstallAppRequest {
+                installation_id: "inst-todo-1".into(),
+                expected_generation: "1".into(),
+                delete_data: false,
+            });
+        let uninstalled = state
+            .execute_app_control_request(
+                &owner_command(&owner, "cmd-uninstall-1473", &uninstall),
+                &uninstall,
+            )
+            .await
+            .expect("handled");
+        assert!(
+            matches!(uninstalled, LocalDaemonResponse::AppInstallation { .. }),
+            "{uninstalled:?}"
+        );
+
+        // The card is gone on every screen; answering it late applies to nothing.
+        assert!(open_cards(&state, room.id()).await.is_empty());
+        assert!(state
+            .answer_app_agent_prompt_card(room.id(), old_card, "always", &owner)
+            .is_err());
+
+        // The App's next message (as after a reinstall) asks afresh on a new card.
+        let (_s2, second) = prompt_request(agent.id(), "Todo due now: \"New message\"");
+        assert_eq!(broker.dispatch(second).await.unwrap()["awaiting"], "person");
+        let cards = open_cards(&state, room.id()).await;
+        assert_eq!(cards.len(), 1);
+        assert_ne!(&cards[0], old_card);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let kept = state
+            .app_agent_permission_request(
+                owner.clone(),
+                "inst-todo-1".into(),
+                crate::local::LocalDaemonRequest::ListAppAgentPermissions(
+                    crate::local::AppWorkerRequest {
+                        installation_id: "inst-todo-1".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(&kept, LocalDaemonResponse::AppAgentPermissions { permissions, .. } if permissions.is_empty()),
+            "{kept:?}"
+        );
+        let snapshot = state.session_snapshot(room.id()).await.unwrap();
+        assert!(snapshot.active_prompt_for_agent(agent.id()).is_none());
+        assert!(snapshot
+            .queued_prompts_for_agent(agent.id())
+            .into_iter()
+            .flatten()
+            .all(|item| !item.prompt().contains("Old message")));
+    }
+
     #[tokio::test]
     async fn always_and_deny_are_kept_per_app_and_agent_until_the_person_revokes_them() {
         use crate::local::{LocalDaemonRequest, LocalDaemonResponse};

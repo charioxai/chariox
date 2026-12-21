@@ -56,9 +56,17 @@ type CardKey = (String, String, String);
 /// A held prompt and the Room it goes to.
 type HeldPrompt = (String, PromptQueueItem);
 
-/// The prompts waiting on an open card, by owner, installation and agent.
+/// One open card and the prompts waiting on it. An answer applies only while its own card is
+/// still here: uninstalling the App retires the card, so a late answer keeps and sends nothing.
+struct OpenCard {
+    card_id: String,
+    session_id: String,
+    prompts: Vec<HeldPrompt>,
+}
+
+/// The open cards, by owner, installation and agent.
 #[derive(Clone, Default)]
-pub(crate) struct HeldAppPrompts(Arc<std::sync::Mutex<BTreeMap<CardKey, Vec<HeldPrompt>>>>);
+pub(crate) struct HeldAppPrompts(Arc<std::sync::Mutex<BTreeMap<CardKey, OpenCard>>>);
 
 impl KernelRuntimeState {
     /// Decides an App's prompt to an agent: sent, refused, or held on the person's card.
@@ -117,26 +125,30 @@ impl KernelRuntimeState {
             request.installation.clone(),
             request.agent_id.clone(),
         );
+        let card_id = format!("app-agent-prompt-{}", uuid::Uuid::new_v4());
         {
             let mut held = self
                 .app_agent_prompts
                 .0
                 .lock()
                 .map_err(|_| "STORAGE_UNAVAILABLE")?;
-            if let Some(waiting) = held.get_mut(&key) {
+            if let Some(open) = held.get_mut(&key) {
                 // One card per App and agent: a later prompt waits on the open one.
-                if waiting.len() >= MAX_HELD {
+                if open.prompts.len() >= MAX_HELD {
                     return Err("LIMIT_EXCEEDED");
                 }
-                waiting.push((request.session_id, request.prompt));
+                open.prompts.push((request.session_id, request.prompt));
                 return Ok(());
             }
             held.insert(
                 key.clone(),
-                vec![(request.session_id.clone(), request.prompt.clone())],
+                OpenCard {
+                    card_id: card_id.clone(),
+                    session_id: request.session_id.clone(),
+                    prompts: vec![(request.session_id.clone(), request.prompt.clone())],
+                },
             );
         }
-        let card_id = format!("app-agent-prompt-{}", uuid::Uuid::new_v4());
         let interaction = card(&card_id, &request);
         let receiver = match self
             .create_kernel_operation_interaction(
@@ -150,7 +162,7 @@ impl KernelRuntimeState {
             Ok(receiver) => receiver,
             Err(error) => {
                 tracing::warn!(%error, "app agent prompt card could not be raised");
-                self.take_held(&key);
+                self.take_held(&key, &card_id);
                 return Err("PROMPT_FAILED");
             }
         };
@@ -166,21 +178,48 @@ impl KernelRuntimeState {
             let _ = state
                 .owned
                 .timeout_runtime_interaction(&session_id, &card_id);
-            state.resolve_card(&key, choice.as_deref()).await;
+            state.resolve_card(&key, &card_id, choice.as_deref()).await;
         });
         Ok(())
     }
 
-    fn take_held(&self, key: &CardKey) -> Vec<HeldPrompt> {
-        self.app_agent_prompts
-            .0
-            .lock()
-            .map(|mut held| held.remove(key).unwrap_or_default())
-            .unwrap_or_default()
+    /// The prompts waiting on this card, if the card is still the open one for its App and agent.
+    fn take_held(&self, key: &CardKey, card_id: &str) -> Option<Vec<HeldPrompt>> {
+        let mut held = self.app_agent_prompts.0.lock().ok()?;
+        if held.get(key)?.card_id != card_id {
+            return None;
+        }
+        held.remove(key).map(|open| open.prompts)
     }
 
-    /// The person's answer, or none when the card expired or closed unanswered.
-    async fn resolve_card(&self, key: &CardKey, choice: Option<&str>) {
+    /// Uninstalling an App closes its open cards on every screen and drops what waited on them.
+    pub(crate) fn retire_app_agent_prompt_cards(&self, owner: &str, installation: &str) {
+        let retired: Vec<OpenCard> = match self.app_agent_prompts.0.lock() {
+            Ok(mut held) => {
+                let keys: Vec<CardKey> = held
+                    .keys()
+                    .filter(|(card_owner, card_installation, _)| {
+                        card_owner == owner && card_installation == installation
+                    })
+                    .cloned()
+                    .collect();
+                keys.iter().filter_map(|key| held.remove(key)).collect()
+            }
+            Err(_) => return,
+        };
+        for open in retired {
+            let _ = self
+                .owned
+                .timeout_runtime_interaction(&open.session_id, &open.card_id);
+        }
+    }
+
+    /// The person's answer, or none when the card expired or closed unanswered. A card retired
+    /// meanwhile (the App was uninstalled) keeps and sends nothing.
+    async fn resolve_card(&self, key: &CardKey, card_id: &str, choice: Option<&str>) {
+        let Some(held) = self.take_held(key, card_id) else {
+            return;
+        };
         let kept = match choice {
             Some(ALWAYS) => Some(AgentPromptDecision::Always),
             Some(DENY) => Some(AgentPromptDecision::Deny),
@@ -205,7 +244,6 @@ impl KernelRuntimeState {
                 tracing::warn!("the person's answer on an app agent prompt card was not kept");
             }
         }
-        let held = self.take_held(key);
         if !matches!(choice, Some(ALLOW_ONCE | ALWAYS)) {
             return;
         }
