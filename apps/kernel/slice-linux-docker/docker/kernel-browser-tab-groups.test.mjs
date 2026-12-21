@@ -754,3 +754,95 @@ test('Row 1347 offscreen frameHasSignal checks all stereo channels (encodes righ
   // 2 initial right-only + 4 trailing silent + 1 resumed right-only = 7 frames
   assert.equal(frames.length, 7, `expected 2 right-only + 4 trailing silent + 1 resumed right-only = 7 frames, got ${frames.length}`);
 });
+
+test('Row 1449: ChromeTabGroups close() stops in-flight ensureSession/worker polling and clears session', async () => {
+  let targetCalls = 0;
+  let attachCalls = 0;
+  let releaseAttach;
+  const attachGate = new Promise(r => { releaseAttach = r; });
+  const connection = {
+    subscribe: () => () => {},
+    async send(method) {
+      if (method === 'Target.getTargets') {
+        targetCalls++;
+        return { targetInfos: [{ type: 'service_worker', targetId: 'sw-1', url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` }] };
+      }
+      if (method === 'Target.attachToTarget') {
+        attachCalls++;
+        await attachGate;
+        return { sessionId: 'sess-1' };
+      }
+      if (method === 'Runtime.evaluate') return { result: { value: true } };
+      return {};
+    },
+  };
+  const groups = new ChromeTabGroups(connection, () => {});
+  const pending = groups.ensureSession();
+  await new Promise(r => setImmediate(r));
+  assert.equal(attachCalls, 1);
+  // Close while Target.attachToTarget is in flight.
+  groups.close();
+  releaseAttach();
+  await assert.rejects(pending, /closed/);
+  assert.equal(groups.session, null, 'closed ChromeTabGroups must not retain session');
+
+  // Also verify evaluate() does not retry twice once closed.
+  let getTargetsBefore = targetCalls;
+  await assert.rejects(groups.active(), /closed/);
+  assert.equal(targetCalls, getTargetsBefore, 'closed evaluate() does not poll Target.getTargets');
+
+  // Also verify worker() polling exits immediately when close() runs during empty Target.getTargets loop.
+  let emptyPolls = 0;
+  const conn2 = {
+    subscribe: () => () => {},
+    async send(method) {
+      if (method === 'Target.getTargets') { emptyPolls++; return { targetInfos: [] }; }
+      return {};
+    },
+  };
+  const groups2 = new ChromeTabGroups(conn2, () => {});
+  const started = performance.now();
+  const pending2 = groups2.worker(40);
+  await new Promise(r => setTimeout(r, 20));
+  groups2.close();
+  const res = await pending2;
+  const elapsed = performance.now() - started;
+  assert.equal(res, null);
+  assert.ok(emptyPolls < 10, `worker polling stopped on close() (polls=${emptyPolls})`);
+  assert.ok(elapsed < 400, `worker polling exited promptly (${elapsed.toFixed(1)} ms)`);
+});
+
+test('Row 1449: overlapping ChromeTabGroups.sync() calls do not overwrite newer signature with stale completion', async () => {
+  let releaseFirst;
+  const firstGate = new Promise(r => { releaseFirst = r; });
+  let evals = 0;
+  const connection = {
+    subscribe: () => () => {},
+    async send(method, params) {
+      if (method === 'Target.getTargets') {
+        return { targetInfos: [{ type: 'service_worker', targetId: 'sw-1', url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` }] };
+      }
+      if (method === 'Target.attachToTarget') return { sessionId: 'sess-1' };
+      if (method === 'Runtime.evaluate') {
+        if (params?.expression?.includes('revision')) return { result: { value: true } };
+        evals++;
+        if (evals === 1) await firstGate;
+        return { result: { value: true } };
+      }
+      return {};
+    },
+  };
+  const groups = new ChromeTabGroups(connection, () => {});
+  const a = [{ target_ids: ['t1'], label: 'A' }];
+  const b = [{ target_ids: ['t1'], label: 'B' }];
+  const pA = groups.sync(a);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(await groups.sync(b), true);
+  releaseFirst();
+  await pA;
+  // Because B was the latest sync applied, syncing A again must NOT be skipped as a cached signature hit!
+  const before = evals;
+  assert.equal(await groups.sync(a), true, 're-syncing A after B must not be skipped by stale A signature');
+  assert.equal(evals, before + 1);
+  groups.close();
+});
