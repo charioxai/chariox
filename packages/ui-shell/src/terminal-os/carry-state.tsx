@@ -6,14 +6,14 @@ import type { InteractionBrowser } from "./interaction-browser-region.js"
 import type { AgentRef, Navigator, RoomSession } from "@chariox/terminal-domain"
 import { carryTransition, returnCarriedAgent, type CarryAction, type CarryRect, type CarryState, type ShellState, type WindowTab } from "@chariox/terminal-os-model"
 
-export interface CarriedAgent extends CarryState { readonly session: RoomSession; readonly interactionBrowser?: InteractionBrowser }
+export interface CarriedAgent extends CarryState { readonly session: RoomSession; readonly interactionBrowser?: InteractionBrowser; readonly canControlGoal?: boolean }
 type Change = (update: (state: ShellState) => ShellState) => void
 interface CarryControls {
   readonly carried: CarriedAgent | null
   readonly navigator: Navigator
 
   readonly pointer: React.RefObject<{ x: number; y: number }>
-  start(target: AgentRef, tab: WindowTab, session: RoomSession, browser?: InteractionBrowser): void
+  start(target: AgentRef, tab: WindowTab, session: RoomSession, browser?: InteractionBrowser, canControlGoal?: boolean): void
   toggle(): void
   collapse(): void
   maximize(): void
@@ -30,6 +30,7 @@ export function CarryProvider({ state, change, navigator, children }: { readonly
   const [carried, setCarried] = useState<CarryState | null>(null)
   const session = useRef<RoomSession | null>(null)
   const interactionBrowser = useRef<InteractionBrowser | undefined>(undefined)
+  const canControlGoal = useRef(false)
   const pointer = useRef({ x: 0, y: 0 })
   const pointerReady = useRef(false)
   const latest = useRef(carried); latest.current = carried
@@ -68,12 +69,13 @@ export function CarryProvider({ state, change, navigator, children }: { readonly
     return () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerdown", release); window.removeEventListener("resize", resize) }
   }, [])
   const controls = useMemo<CarryControls>(() => ({
-    carried: carried && session.current ? { ...carried, session: session.current, interactionBrowser: interactionBrowser.current } : null, navigator, pointer,
-    start: (target, tab, room, browser) => {
+    carried: carried && session.current ? { ...carried, session: session.current, interactionBrowser: interactionBrowser.current, canControlGoal: canControlGoal.current } : null, navigator, pointer,
+    start: (target, tab, room, browser, ownerCanControlGoal = false) => {
       const next = carryTransition(latest.current, { type: "start", shell: hostRef.current.state, target, tab, ...bounds() })
       if (next === latest.current) return
       session.current = room
       interactionBrowser.current = browser
+      canControlGoal.current = ownerCanControlGoal
       setCarried(next)
       if (next?.mode === "panel") focusPrompt()
     },

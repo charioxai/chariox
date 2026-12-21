@@ -339,6 +339,7 @@ user-select: none;
 .ap-queue-notice { margin: var(--ap-gap) 0; color: var(--muted); }
 .ap-queue-notice p { margin: 0; }
 .pane-work-status { display: grid; align-items: center; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--density-gap); padding: calc(var(--density-pad-block) * 1.5) calc(var(--density-pad-inline) + var(--density-pad-block)); }
+.work-goal-reason { color: var(--muted); }
 .pane-operation-status[role="alert"], .pane-transcript-progress[role="alert"] { color: var(--danger); }
 .ap-error-final { margin: var(--ap-gap) 0; padding: calc(var(--density-gap) * 1.25) calc(var(--density-gap) * 1.5); border: 1px solid color-mix(in srgb, var(--danger) 36%, var(--line)); border-radius: var(--density-radius); background: color-mix(in srgb, var(--danger) 6%, var(--panel)); font-size: var(--ap-small); }
 .ap-error-final p { margin: 0 0 6px; overflow-wrap: anywhere; }

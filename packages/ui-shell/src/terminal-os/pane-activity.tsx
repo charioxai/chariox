@@ -40,15 +40,22 @@ const stateClass = (status: ActivityStatus) => status === "running" ? " live" : 
 const hintTitle = (hint: string | undefined, shown: string, root: string | undefined) => { const text = hint ? workspaceRelative(hint, root) : undefined; return text && text !== shown ? text : undefined }
 
 /** A thought, or a call whose result is shown in place (a plan, a picture): what it ran and returned is never folded away. `onShow` fires when the row is shown and again when its content becomes loadable (a live call stored as a blob). */
-export function ActivityRow({ title, hint, status: reported, onShow, children }: { readonly title: string; readonly hint?: string | undefined; readonly status: ActivityStatus; readonly onShow?: () => void; readonly children?: ReactNode }) {
+export function ActivityRow({ title, hint, status: reported, time, onShow, children }: { readonly title: string; readonly hint?: string | undefined; readonly status: ActivityStatus; readonly time?: RunTime | undefined; readonly onShow?: () => void; readonly children?: ReactNode }) {
   const status = useSteadyStatus(reported)
   const root = useContext(PaneWorkspaceContext)
+  const { liveness } = useContext(PaneWaitContext)
+  const elapsed = useLineTime(status, time, false)
+  const waiting = reported === "running" && liveness !== undefined
+  const stepNow = usePaneNow(waiting)
+  const waitNote = waiting ? runningStepWaitNote(liveness, stepNow) : undefined
   const shown = workspaceRelative(title, root)
   const loadable = onShow !== undefined
   useEffect(() => { onShow?.() }, [loadable])
   return <section className={`ap-step${stateClass(status)}`}>
     <div className="ap-step-row">
       <span className="ap-what" title={hintTitle(hint, shown, root)}>{shown}{status === "failed" || status === "stopped" ? <span className="sr-only"> ({status})</span> : null}</span>
+      {elapsed !== null ? <span className="ap-clock-time">{elapsed}</span> : null}
+      {waitNote ? <span className="ap-meta-text" data-step-wait>{waitNote}</span> : null}
     </div>
     {children ? <div className="ap-step-body">{children}</div> : null}
   </section>

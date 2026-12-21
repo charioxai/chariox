@@ -143,7 +143,8 @@ const queuedPromptsMayDiffer = (activity: Record<string, unknown>): boolean =>
 /** Remove prompts the activity no longer names before a slower read brings new queue text. */
 function withObservedQueues(session: Record<string, unknown>, activity: Record<string, unknown>): Record<string, unknown> {
   const states = { ...record(session.prompt_states) }
-  for (const [id, entry] of Object.entries(activity)) {
+  for (const id of new Set([...Object.keys(states), ...Object.keys(activity)])) {
+    const entry = activity[id]
     const observed = record(entry)
     if (Number(observed?.queued_prompt_count ?? 0) > 0 && !record(observed?.queued_prompt_controls)) continue
     const ids = new Set(namedQueue(entry))
@@ -526,7 +527,6 @@ export function startRoomSession(deps: {
       if (transcript) transcripts[id] = transcript
     }
     for (const id of latestOutlineBases.keys()) if (!transcripts[id]) latestOutlineBases.delete(id)
-    for (const id of wanted()) transcripts[id] = previous[id] ?? mergeTranscript(undefined, { agent_id: id }, false)
     const entries = Object.entries(transcripts)
     if (entries.length !== Object.keys(previous).length || entries.some(([id, transcript]) => previous[id] !== transcript)) set({ transcripts })
   }
@@ -636,15 +636,15 @@ export function startRoomSession(deps: {
     const id = text(attachment?.id)
     if (!id || (attachment?.session_id !== undefined && attachment.session_id !== deps.roomId)) throw new Error("The machine did not attach this Room. Retry opening it.")
     if (!current(epoch)) { await detachFromSession(active, id).catch(() => {}); return }
+    const attachedHistory = payload?.history !== undefined ? parseSessionHistoryOutlineResponse(record(payload.history) ?? {}) : { agents: [] }
     attachmentId = id
     attachedBefore = true
     // A preview has no runtime revision, but what it shows stays until the attach reply settles it in one step: a turn the kernel returns replaces its cached copy, so the pane never empties and grows again.
     previewing = false
     take(payload?.state, interactionsAtRead, readOrder)
     historyChanges()
-    const attachedHistory = parseSessionHistoryOutlineResponse(record(payload?.history) ?? {})
     merge(attachedHistory, null)
-    // The attach brings the history of one six-agent group only (the kernel's initial view): the Room's other agents are read next.
+    // The attach brings the history of one six-agent group only (the kernel's initial view): any other member agent omitted from attach history is read next.
     const brought = new Set((attachedHistory.agents ?? []).map(agent => agent.agent_id))
     // Output can advance while a long message's blobs load. Subscribe first
     // so those events queue a fresh read instead of leaving the pane behind.
@@ -655,9 +655,14 @@ export function startRoomSession(deps: {
     await finishLatestMessages()
     if (!current(epoch)) return
     failures = 0; resetRetry(); readSucceeded(everything); set({ phase: "ready", error: null })
-    // A Room larger than the attach's group: an agent whose history the attach did not bring is owed until it is read, so its pane is
-    // never taken as loaded and empty.
-    const missing = memberAgentIds.size > attachGroupSize ? wanted().filter(id => memberAgentIds.has(id) && !brought.has(id)) : []
+    // A Room larger than the attach's group, or an active/unread agent omitted from the attach's initial history, is owed until read so its pane is never taken as loaded and empty.
+    const activityMap = record(record(record(payload?.state)?.SessionState)?.agent_activity)
+    const missing = wanted().filter(id => {
+      if (!memberAgentIds.has(id) || brought.has(id)) return false
+      if (memberAgentIds.size > attachGroupSize) return true
+      const entry = record(activityMap?.[id])
+      return Boolean(entry && (entry.working === true || entry.unread_idle_output === true || Number(entry.active_prompt_count ?? 0) > 0 || entry.active_turn != null || entry.latest_turn_id != null))
+    })
     if (missing.length > 0) void refresh(outputOf(missing))
     // A6: the read ends here, so the Room opens and acknowledges the output it shows (a read in flight holds both) while the
     // subscription goes on.
@@ -757,7 +762,7 @@ export function startRoomSession(deps: {
           take(response, interactionsAtRead, readOrder)
           if (wanted().some(id => !known.includes(id))) void refresh(outputOnly)
           readSucceeded(stateOnly)
-          set({ phase: "ready", error: null })
+          if (!failing) set({ phase: "ready", error: null })
         } while (stateAgain)
       } catch (error) { readFailed(error, epoch, stateOnly) }
       finally {
@@ -839,27 +844,41 @@ export function startRoomSession(deps: {
             // Scoped to the agents asked (every agent when it asked for all): a history read that succeeds ends only a history failure for
             // those agents, never a state failure.
             readSucceeded({ state: false, history: true, agents: what.agents && produced.length > 0 ? new Set(asked) : null })
-            set({ phase: "ready", error: null })
+            if (!failing) set({ phase: "ready", error: null })
             return
           }
           const early = what.history && known.length > 0 ? active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, known, 2, null, true, {})) : null
           const interactionsAtRead = interactionRevision
           const readOrder = nextRoomStateReadOrder()
-          const [response, earlyHistory] = await Promise.all([active.send({ GetSessionState: { session_id: deps.roomId } }), early])
+          const [stateResult, earlyResult] = await Promise.allSettled([active.send({ GetSessionState: { session_id: deps.roomId } }), early])
+          if (stateResult.status === "rejected") throw stateResult.reason
+          const response = stateResult.value
           if (!current(epoch)) return
           take(response, interactionsAtRead, readOrder)
           const ids = wanted()
           if (what.history) historyChanges()
           // A state that only changed the Room's own parts leaves the history as it was, unless it brought an agent the history does not know.
           if (what.history || ids.some(id => !known.includes(id))) {
-            const history = earlyHistory && ids.length === known.length && ids.every(id => known.includes(id))
-              ? earlyHistory
-              : await active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, ids, 2, null, true, {}))
+            let history: Record<string, unknown>
+            let pageBlobs = false
+            const reuseEarly = early !== null && ids.length === known.length && ids.every(id => known.includes(id))
+            if (reuseEarly && earlyResult.status === "fulfilled" && earlyResult.value !== null) {
+              history = earlyResult.value
+            } else {
+              try {
+                if (reuseEarly && earlyResult.status === "rejected") throw earlyResult.reason
+                history = await active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, ids, 2, null, true, {}))
+              } catch (error) {
+                if (!current(epoch) || endedRefusal(error) || isKernelAwayMessage(reason(error))) throw error
+                history = await active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, ids, 2, null, false, {}))
+                pageBlobs = true
+              }
+            }
             if (!current(epoch)) return
-            merge(parseSessionHistoryOutlineResponse(history), ids)
+            merge(parseSessionHistoryOutlineResponse(history), ids, false, pageBlobs)
           }
           readSucceeded({ state: true, history: what.history, agents: null })
-          set({ phase: "ready", error: null })
+          if (!failing) set({ phase: "ready", error: null })
         }
       } catch (error) {
         readFailed(error, epoch, attachmentId ? what : everything)
@@ -1570,6 +1589,8 @@ function agentsWithFinishedJobs(transcripts: Readonly<Record<string, RoomTranscr
 }
 
 function mergeTranscript(previous: RoomTranscript | undefined, agent: SessionHistoryOutlineAgent, older: boolean): RoomTranscript {
+  // An outline agent entry whose turns field is absent carries no turn replacement: keep previous turns rather than wiping them.
+  if (agent.turns === undefined && previous !== undefined) return previous
   // A disjoint latest page may have skipped arbitrarily many turns while this
   // client was away. Reset its baseline/cursor so those turns remain reachable.
   let contiguous = older

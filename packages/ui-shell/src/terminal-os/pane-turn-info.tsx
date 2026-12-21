@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createContext, type ReactNode } from "react"
-import { formatSentAt, formatTurnDuration, lastActivityText, liveActivityStep, type KernelId, type RoomLiveness, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
+import { formatSentAt, formatTurnDuration, lastActivityText, liveActivityStep, runningStepWaitNote, type KernelId, type RoomLiveness, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
 import { useWorkspaceRelative } from "./pane-activity.js"
 import { usePaneNow } from "./pane-tick.js"
@@ -43,10 +43,10 @@ export function TurnMeta({ children }: { readonly children: ReactNode }) {
 }
 
 /** The line under a prompt: when it was sent and, once settled, how long it took; nothing of what the turn did, which shows in full below it. */
-export function PaneTurnInfo({ turn, onEdit }: { readonly turn: SessionHistoryOutlineTurn; /** Puts the turn's prompt back into the Prompt bar. */ readonly onEdit?: () => void }) {
+export function PaneTurnInfo({ turn, steered = false, onEdit }: { readonly turn: SessionHistoryOutlineTurn; /** Whether this prompt was steered into a running turn (never show "worked for 0s"). */ readonly steered?: boolean; /** Puts the turn's prompt back into the Prompt bar. */ readonly onEdit?: () => void }) {
   const live = turn.lifecycle === "open"
   const sent = `sent at ${formatSentAt(turn.started_at_ms)}`
-  const settled = live ? "" : settledText(turn)
+  const settled = live ? "" : steered ? "delivered into turn" : settledText(turn)
   return <div className="ap-info">
     <div className="ap-meta">
       <ClockIcon />
@@ -69,7 +69,7 @@ export function TurnClock({ turn, step, sinceMs, liveness }: { readonly turn: Se
   const activeStep = step === "Working" ? (liveActivityStep(liveness) ?? step) : step
   const shownStep = useWorkspaceRelative(activeStep)
   if (turn?.lifecycle !== "open") return null
-  const quiet = lastActivityText(liveness, now)
+  const quiet = lastActivityText(liveness, now) ?? (liveness?.waitingOn?.kind === "tool" ? runningStepWaitNote(liveness, now) : undefined)
   return <div className="ap-clock" aria-hidden="true" data-stalled={liveness?.stalled ? "true" : undefined}>
     <span className="ap-clock-step">{shownStep}</span>
     <span className="ap-clock-time">{formatTurnDuration(Math.max(0, now - (sinceMs ?? turn.started_at_ms)))}</span>
