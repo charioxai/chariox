@@ -115,7 +115,7 @@ const STILL_PACKET_BYTES = 512 * 1024;
 // Protocol 489: resource bytes travel in slices (base64 characters, a multiple
 // of 4) of at most a packet budget; during recent input keep resource slices under
 // BULK_PACKET_BYTES (24 KB) so clicks/keys never queue behind a large image slice.
-const INPUT_PACKET_BYTES = 24 * 1024, MIN_SLICE = 16 * 1024;
+const INPUT_PACKET_BYTES = 24 * 1024, MIN_SLICE = 16 * 1024, JUMBO_FONT_BASE64 = 2 * RESOURCE_PACKET_BYTES;
 // Protocol 489: a body from this size travels deflated in the subscription's
 // context (sync flush per packet, a fresh context per reset); smaller ones
 // (echoes) stay plain and outside the context.
@@ -1310,14 +1310,21 @@ export class Mirror2 {
     // packet budget a font filled, leaves images their retry.
     stream.loadedCount = counts;
     const out = [];
-    // All document fonts precede images, including a child document's fonts
+    // All normal document fonts precede images, including a child document's fonts
     // when main-document images alone would consume the whole packet budget.
-    for (const pass of kind ? [kind] : ['font', null]) {
+    // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting) yield into
+    // a trailing pass so smaller fonts and images finish first.
+    const passes = kind ? (kind === 'font' ? ['font', 'jumbo'] : [kind]) : ['font', 'image', 'jumbo'];
+    for (const pass of passes) {
      for (const [slot, world] of worlds) {
       const remaining = this.packetBytes(stream) - out.reduce((n, r) => n + r.data_base64.length, 0);
       if (remaining <= 0) return out;
-      const due = [...stream.resources.values()].filter(entry => (entry.slot ?? 0) === slot && (pass ? entry.kind === pass : entry.kind !== 'font') && (entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && entry.triedAt !== counts));
-      if (due.length) out.push(...await this.materializeWorld(world, due, slot, remaining, stream));
+      const match = entry => pass === 'font' ? entry.kind === 'font' && !entry.jumbo
+        : pass === 'jumbo' ? entry.kind === 'font' && !!entry.jumbo
+        : pass === 'image' ? entry.kind !== 'font'
+        : entry.kind === pass;
+      const due = [...stream.resources.values()].filter(entry => (entry.slot ?? 0) === slot && match(entry) && (entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && entry.triedAt !== counts));
+      if (due.length) out.push(...await this.materializeWorld(world, due, slot, remaining, stream, pass === 'font'));
      }
     }
     return out;
@@ -1347,10 +1354,11 @@ export class Mirror2 {
   async resourceBody(world, url, maxBytes = RESOURCE_BYTES) {
     return this.host.browser?.responseBodies?.read(world, url, maxBytes) ?? null;
   }
-  async materializeWorld(world, due, slot, budget, stream) {
+  async materializeWorld(world, due, slot, budget, stream, deferJumbo = false) {
     // Top-document element images: near the view first; the rest wait.
-    const fontsFirst = (a, b) => Number(b.kind === 'font') - Number(a.kind === 'font');
-    due = [...due].sort(fontsFirst);
+    // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
+    const fontRank = entry => entry.kind !== 'font' ? 0 : entry.jumbo ? -1 : 1;
+    due = [...due].sort((a, b) => fontRank(b) - fontRank(a));
     let near = null, moving = false, stamp = null;
     if (!slot && stream && due.some(entry => entry.kind !== 'font')) {
       // The view is re-measured only after a root/container scroll, a packet or a page load:
@@ -1359,7 +1367,8 @@ export class Mirror2 {
       if (stamp === stream.nearStamp) return [];
       const view = await this.evaluate(world, `${world.ref}.nearImages(${NEAR_PX})`);
       near = new Map(view.near.map(([key, width, height]) => [key, [width, height]])); const elements = new Set(view.all);
-      due = due.filter(entry => !elements.has(entry.key) || near.has(entry.key)).sort((a, b) => fontsFirst(a, b) || near.has(b.key) - near.has(a.key));
+      const rank = entry => entry.kind === 'font' ? (entry.jumbo ? 0 : 3) : near.has(entry.key) ? 2 : !elements.has(entry.key) ? 1 : -1;
+      due = due.filter(entry => rank(entry) >= 0).sort((a, b) => rank(b) - rank(a));
       moving = Date.now() - stream.movedAt < SETTLE_MS;
     }
     if (!due.length) { if (stamp) stream.nearStamp = stamp; return []; }
@@ -1374,7 +1383,15 @@ export class Mirror2 {
       tree = new Map(); const collect = node => { for (const r of node.resources ?? []) tree.set(r.url, node.frame.id); for (const child of node.childFrames ?? []) collect(child); }; collect(frameTree);
       return tree;
     };
-    const out = []; let bytes = 0;
+    const out = [], deferredJumbo = []; let bytes = 0, stale = false;
+    const emitSlice = entry => {
+      // Within the budget whole; otherwise the next slice (offset/total in base64 characters).
+      const data = entry.resource.data_base64, offset = entry.offset ?? 0, room = budget - bytes;
+      let end = data.length;
+      if (end - offset > room) { if (room < MIN_SLICE) return; end = offset + Math.floor(room / 4) * 4; }
+      bytes += end - offset; entry.offset = end; entry.sent = end === data.length; if (entry.sent) entry.sentAt = stream.issued + 1; // this packet's sequence (packets are serial)
+      out.push(!offset && entry.sent ? entry.resource : { ...entry.resource, data_base64: data.slice(offset, end), offset, total: data.length });
+    };
     const targetId = stream ? this.host.tabs?.get?.(stream.tab_id)?.target_id : null;
     // documentIdsByTarget tracks each target's top-level document; a child frame's own
     // loaderId differs from its tab's document_id, so child slots check the tab document,
@@ -1386,12 +1403,12 @@ export class Mirror2 {
       if (bytes >= budget) break;
       if (targetId && expectedDoc) {
         const live = this.host.browser?.documentIdsByTarget?.get?.(targetId);
-        if (live && live !== expectedDoc) break;
+        if (live && live !== expectedDoc) { stale = true; break; }
       }
-      if (slot && stream?.frameSlots && stream.frameSlots.get(slot)?.child !== world) break;
+      if (slot && stream?.frameSlots && stream.frameSlots.get(slot)?.child !== world) { stale = true; break; }
       if (oopifTarget && expectedOopifDoc) {
         const liveChild = this.host.browser?.documentIdsByTarget?.get?.(oopifTarget);
-        if (liveChild && liveChild !== expectedOopifDoc) break;
+        if (liveChild && liveChild !== expectedOopifDoc) { stale = true; break; }
       }
       entry.triedAt = stream?.loadedCount;
       if (entry.state !== 'ok') {
@@ -1450,13 +1467,15 @@ export class Mirror2 {
         out.push({ key: entry.key, resource_id: entry.resource.resource_id, mime_type: entry.resource.mime_type, data_base64: '', retained: true });
         continue;
       }
-      // Within the budget whole; otherwise the next slice (offset/total in base64 characters).
-      const data = entry.resource.data_base64, offset = entry.offset ?? 0, room = budget - bytes;
-      let end = data.length;
-      if (end - offset > room) { if (room < MIN_SLICE) continue; end = offset + Math.floor(room / 4) * 4; }
-      bytes += end - offset; entry.offset = end; entry.sent = end === data.length; if (entry.sent) entry.sentAt = stream.issued + 1; // this packet's sequence (packets are serial)
-      out.push(!offset && entry.sent ? entry.resource : { ...entry.resource, data_base64: data.slice(offset, end), offset, total: data.length });
+      // Defer un-subsettable jumbo fonts on first materialization so smaller fonts and visible near images finish first.
+      if (entry.kind === 'font' && entry.resource.data_base64.length > JUMBO_FONT_BASE64 && !entry.jumbo) {
+        entry.jumbo = true;
+        if (!deferJumbo) deferredJumbo.push(entry);
+        continue;
+      }
+      emitSlice(entry);
     }
+    if (!stale) for (const entry of deferredJumbo) { if (bytes >= budget) break; emitSlice(entry); }
     return out;
   }
   // MP-10 first-visit bytes: a large face travels as the glyphs the page can show. A face the subsetter does not read

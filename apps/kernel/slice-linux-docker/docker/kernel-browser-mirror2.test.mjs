@@ -5075,3 +5075,93 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('Row 1449: materialize defers un-subsettable jumbo fonts (>512 KiB base64) behind normal fonts and near images while keeping retained and jumbo-only packets immediate', async () => {
+  const { createHash } = await import('node:crypto');
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const jumboFont = Buffer.concat([Buffer.from('wOF2'), Buffer.alloc(600 * 1024, 0x41)]);
+  const normalFont = Buffer.concat([Buffer.from('wOF2'), Buffer.alloc(20 * 1024, 0x42)]);
+  const heroPng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(60 * 1024, 0x43)]);
+  const logoSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="24"><rect width="120" height="24"/></svg>');
+  const bodies = new Map([
+    ['https://fonts.gstatic.com/jumbo-symbols.woff2', jumboFont],
+    ['https://fonts.gstatic.com/sans-text.woff2', normalFont],
+    ['https://example.test/logo.svg', logoSvg],
+    ['https://example.test/hero.png', heroPng],
+  ]);
+  const host = {
+    generation: 1,
+    tabs: new Map(),
+    browser: { responseBodies: { read: (_w, url) => bodies.get(url) ?? null } },
+  };
+  const service = new MirrorService(host);
+  try {
+    service.v2.subsetFont = async (_w, body) => body; // simulate un-subsettable variable icon font
+    service.v2.evaluate = async (_w, expr) => expr.includes('.nearImages(')
+      ? { near: [['r3', 120, 24], ['r4', 600, 400]], all: ['r3', 'r4'] }
+      : 1;
+    const mk = (key, url, kind = 'image', slot = 0) => ({ key, url, kind, slot, state: 'waiting', sent: false, tries: 0 });
+    const stream = {
+      tab_id: 't1', document_id: 'd1', pageScroll: '0,0', scrollEpoch: 0, issued: 1, loadedCount: 0, movedAt: 0,
+      knownFonts: new Set(),
+      frameSlots: new Map(),
+      resources: new Map([
+        ['r1', mk('r1', 'https://fonts.gstatic.com/jumbo-symbols.woff2', 'font')],
+        ['r2', mk('r2', 'https://fonts.gstatic.com/sans-text.woff2', 'font')],
+        ['r3', mk('r3', 'https://example.test/logo.svg', 'image')],
+        ['r4', mk('r4', 'https://example.test/hero.png', 'image')],
+      ]),
+    };
+    const world = { ref: 'obs', frame: { loaderId: 'd1' }, sessionId: 's1' };
+
+    // Packet 1 via materialize() (256 KiB budget): Pass 1 emits normal font, marks jumbo font without
+    // consuming budget, Pass 2 emits logo + hero photo, and Pass 3 slices jumbo font into leftover room.
+    const pkt1 = await service.v2.materialize(world, stream, null, 1);
+    assert.deepEqual(pkt1.slice(0, 3).map(r => r.key), ['r2', 'r3', 'r4'], 'normal font, logo, and hero photo must arrive ahead of jumbo font');
+    assert.equal(pkt1.at(-1)?.key, 'r1', 'leftover packet room must begin slicing jumbo font in pass 3');
+    assert.equal(stream.resources.get('r1').sent, false, 'jumbo font stays partially sliced');
+
+    // Packet 2: newly added near image still runs in Pass 2 ahead of jumbo font continuation in Pass 3.
+    bodies.set('https://example.test/hero2.png', heroPng);
+    stream.resources.set('r5', mk('r5', 'https://example.test/hero2.png', 'image'));
+    service.v2.evaluate = async (_w, expr) => expr.includes('.nearImages(')
+      ? { near: [['r3', 120, 24], ['r4', 600, 400], ['r5', 400, 300]], all: ['r3', 'r4', 'r5'] }
+      : 2;
+    stream.issued = 2;
+    const pkt2 = await service.v2.materialize(world, stream, null, 2);
+    assert.equal(pkt2[0].key, 'r5', 'newly due near image must still stream ahead of jumbo font continuation');
+    assert.equal(pkt2[1].key, 'r1', 'jumbo font continues slicing in remaining packet budget');
+
+    // Font-only pass (e.g. legacy reset / fontsDue): normal child-frame font precedes main-frame jumbo font.
+    const childWorld = { ref: 'childObs', frame: { loaderId: 'd2' }, sessionId: 's2' };
+    const streamFontOnly = {
+      tab_id: 't1', document_id: 'd1', pageScroll: '0,0', scrollEpoch: 0, issued: 1, loadedCount: 0, movedAt: 0,
+      knownFonts: new Set(),
+      frameSlots: new Map([[1, { child: childWorld }]]),
+      resources: new Map([
+        ['r1', mk('r1', 'https://fonts.gstatic.com/jumbo-symbols.woff2', 'font', 0)],
+        ['r2', mk('r2', 'https://fonts.gstatic.com/sans-text.woff2', 'font', 1)],
+      ]),
+    };
+    const pktFonts = await service.v2.materialize(world, streamFontOnly, 'font', 1);
+    assert.deepEqual(pktFonts.map(r => r.key), ['r2', 'r1'], 'normal child-frame font must precede main-frame jumbo font even on font-only pass');
+
+    // Retained jumbo font already held by viewer emits 0-byte retained receipt immediately without deferral.
+    const jumboDigest = createHash('sha256').update(jumboFont).digest('hex').slice(0, 24);
+    const stream2 = {
+      tab_id: 't1', document_id: 'd1', pageScroll: '0,0', scrollEpoch: 0, issued: 1, loadedCount: 0, movedAt: 0,
+      knownFonts: new Set([jumboDigest]),
+      frameSlots: new Map(),
+      resources: new Map([
+        ['r1', mk('r1', 'https://fonts.gstatic.com/jumbo-symbols.woff2', 'font')],
+        ['r4', mk('r4', 'https://example.test/hero.png', 'image')],
+      ]),
+    };
+    const pktRetained = await service.v2.materialize(world, stream2, null, 1);
+    assert.equal(pktRetained[0].key, 'r1', 'retained jumbo font must emit immediately');
+    assert.equal(pktRetained[0].retained, true);
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
