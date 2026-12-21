@@ -3,12 +3,13 @@
  * Gestures and visibility resume refresh immediately; unchanged paint backs off. */
 export function browserReadCadence(document?: Document) {
   let delay=250,closed=false,woken=false,timer:ReturnType<typeof setTimeout>|undefined,resolve:(()=>void)|undefined
+  const view=document?.defaultView
   const clear=()=>{if(timer!==undefined){clearTimeout(timer);timer=undefined}}
   // A wake during a read is kept: that read may predate the input, so the next one starts at once.
   const wake=()=>{if(closed||document?.visibilityState==="hidden")return;delay=250;clear();if(resolve){const done=resolve;resolve=undefined;done()}else woken=true}
   const visibility=()=>{if(document?.visibilityState==="hidden"){woken=false;clear()}else wake()}
   document?.addEventListener("visibilitychange",visibility)
-  document?.defaultView?.addEventListener("online",wake)
+  view?.addEventListener("online",wake)
   return {
     wake,
     async pause(changed:boolean) {
@@ -16,9 +17,8 @@ export function browserReadCadence(document?: Document) {
       delay=changed?250:Math.min(8000,delay*2)
       if(woken&&document?.visibilityState!=="hidden"){woken=false;return}
       woken=false
-      do {await new Promise<void>(done=>{resolve=done;if(closed)done();else if(document?.visibilityState!=="hidden")timer=setTimeout(()=>{timer=undefined;done()},delay)})} while(!closed&&document?.visibilityState==="hidden")
-      resolve=undefined
+      do {await new Promise<void>(done=>{clear();const prev=resolve;resolve=done;prev?.();if(closed){resolve=undefined;done()}else if(document?.visibilityState!=="hidden")timer=setTimeout(()=>{timer=undefined;const next=resolve;resolve=undefined;next?.()},delay)})} while(!closed&&document?.visibilityState==="hidden")
     },
-    close(){closed=true;woken=false;clear();const done=resolve;resolve=undefined;done?.();document?.removeEventListener("visibilitychange",visibility);document?.defaultView?.removeEventListener("online",wake)},
+    close(){closed=true;woken=false;clear();const done=resolve;resolve=undefined;done?.();document?.removeEventListener("visibilitychange",visibility);view?.removeEventListener("online",wake)},
   }
 }
