@@ -218,7 +218,11 @@ export async function checkpointDeploymentSetup(
 }
 
 function setupPath(setupId: string): string {
-  return `/deployment-setups/${encodeURIComponent(setupId)}`
+  const trimmed = setupId.trim()
+  if (!trimmed) {
+    throw new Error("deployment setup ID is required")
+  }
+  return `/deployment-setups/${encodeURIComponent(trimmed)}`
 }
 
 async function getJson<TResponse>(
@@ -250,6 +254,13 @@ async function readJson<TResponse>(response: Response): Promise<TResponse> {
       ? body.error.message
       : `deployed workflow request failed with ${response.status}`
     throw new DeploymentSetupRequestError(message, response.status, body)
+  }
+  if (body === null) {
+    throw new DeploymentSetupRequestError(
+      `deployed workflow request returned non-JSON HTTP ${response.status}`,
+      response.status,
+      null,
+    )
   }
   return body as TResponse
 }

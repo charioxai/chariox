@@ -1,7 +1,19 @@
 import { type IncomingMessage, type ServerResponse } from "node:http"
 import { Readable, Transform } from "node:stream"
+import { StringDecoder } from "node:string_decoder"
 
 import { redactHiddenInstructions } from "./hidden-instructions.js"
+
+function resolveEventTarget(rawPath: string, upstreamBaseUrl: string): URL | null {
+  if (!rawPath.startsWith("/") || rawPath.startsWith("//")) return null
+  try {
+    const base = new URL(upstreamBaseUrl)
+    const target = new URL(rawPath, base)
+    return target.origin === base.origin ? target : null
+  } catch {
+    return null
+  }
+}
 
 type OpenCodeEventProxyState = {
   providerSessionId: string | null
@@ -16,7 +28,12 @@ export async function proxyOpenCodeEventsForNativeTui(
   state: OpenCodeEventProxyState,
   debug: OpenCodeProxyDebug,
 ): Promise<void> {
-  const target = new URL(request.url ?? "/", upstreamBaseUrl)
+  const target = resolveEventTarget(request.url ?? "/", upstreamBaseUrl)
+  if (!target) {
+    response.writeHead(400, { "content-type": "application/json" })
+    response.end(JSON.stringify({ error: "Invalid event stream request URL" }))
+    return
+  }
   const headers = requestHeadersForFetch(request)
   const upstream = await fetch(target, {
     method: request.method ?? "GET",
@@ -60,18 +77,22 @@ export async function proxyOpenCodeEventsForNativeTui(
       debug("native_refresh_timer_failed", { error: formatError(error) })
     })
   }, 1_000)
+  refreshTimer.unref()
   response.once("close", () => clearInterval(refreshTimer))
+  const decoder = new StringDecoder("utf8")
   try {
     for await (const chunk of Readable.fromWeb(upstream.body as never)) {
-      carry += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk)
+      carry += typeof chunk === "string" ? chunk : decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
       while (true) {
         const separator = findSseFrameSeparator(carry)
         if (!separator) break
         const frame = carry.slice(0, separator.index)
         const delimiter = carry.slice(separator.index, separator.index + separator.length)
         const redactedFrame = redactHiddenInstructions(frame)
-        response.write(redactedFrame)
-        response.write(delimiter)
+        if (!response.destroyed && !response.writableEnded) {
+          response.write(redactedFrame)
+          response.write(delimiter)
+        }
         const sessionId = sessionIdNeedingNativeRefresh(frame)
         if (sessionId) {
           refreshCounter = await emitNativeTranscriptRefresh({
@@ -86,13 +107,16 @@ export async function proxyOpenCodeEventsForNativeTui(
         carry = carry.slice(separator.index + separator.length)
       }
     }
-    if (carry) {
+    carry += decoder.end()
+    if (carry && !response.destroyed && !response.writableEnded) {
       response.write(redactHiddenInstructions(carry))
     }
   } finally {
     clearInterval(refreshTimer)
   }
-  response.end()
+  if (!response.destroyed && !response.writableEnded) {
+    response.end()
+  }
 }
 
 export function requestHeadersForFetch(request: IncomingMessage): Headers {
@@ -110,9 +134,10 @@ export function requestHeadersForFetch(request: IncomingMessage): Headers {
 
 export function createSseHiddenInstructionRedactor(): Transform {
   let carry = ""
+  const decoder = new StringDecoder("utf8")
   return new Transform({
     transform(chunk, _encoding, callback) {
-      carry += chunk.toString("utf8")
+      carry += typeof chunk === "string" ? chunk : decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
       while (true) {
         const separator = findSseFrameSeparator(carry)
         if (!separator) break
@@ -125,7 +150,8 @@ export function createSseHiddenInstructionRedactor(): Transform {
       callback()
     },
     flush(callback) {
-      this.push(redactHiddenInstructions(carry))
+      carry += decoder.end()
+      if (carry) this.push(redactHiddenInstructions(carry))
       callback()
     },
   })
@@ -134,9 +160,11 @@ export function createSseHiddenInstructionRedactor(): Transform {
 export function createHiddenInstructionRedactor(): Transform {
   let carry = ""
   const keepTail = 64
+  const decoder = new StringDecoder("utf8")
   return new Transform({
     transform(chunk, _encoding, callback) {
-      const combined = `${carry}${chunk.toString("utf8")}`
+      const text = typeof chunk === "string" ? chunk : decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      const combined = `${carry}${text}`
       const redacted = redactHiddenInstructions(combined)
       const startIndex = redacted.lastIndexOf("<<<CHARIOX_NATIVE_TUI_HIDDEN_INSTRUCTIONS>>>")
       if (startIndex >= 0) {
@@ -150,7 +178,8 @@ export function createHiddenInstructionRedactor(): Transform {
       callback()
     },
     flush(callback) {
-      this.push(redactHiddenInstructions(carry))
+      carry += decoder.end()
+      if (carry) this.push(redactHiddenInstructions(carry))
       callback()
     },
   })
@@ -215,7 +244,7 @@ async function emitNativeTranscriptRefresh(options: {
   if (options.directory) {
     url.searchParams.set("directory", options.directory)
   }
-  const refresh = await fetch(url)
+  const refresh = await fetch(url, { signal: AbortSignal.timeout(5_000) })
   if (!refresh.ok) {
     options.debug("native_refresh_failed", {
       sessionId: options.sessionId,
@@ -262,6 +291,7 @@ async function emitNativeTranscriptRefresh(options: {
 }
 
 function writeSseData(response: ServerResponse, payload: unknown) {
+  if (response.destroyed || response.writableEnded) return
   response.write(`data: ${JSON.stringify(payload)}\n\n`)
 }
 

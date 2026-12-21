@@ -3,7 +3,7 @@ export function expectVariant<T>(response: Record<string, unknown>, variant: str
   if ((response as unknown) === variant) {
     return undefined as T
   }
-  if (typeof response !== "object" || response === null || !(variant in response)) {
+  if (typeof response !== "object" || response === null || Array.isArray(response) || !Object.hasOwn(response, variant)) {
     throw new Error(`unexpected response variant: expected ${variant}`)
   }
   return response[variant] as T
