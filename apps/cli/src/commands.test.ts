@@ -518,4 +518,17 @@ test("/trigger add rejects ambiguous or malformed options before sending", () =>
   const parsed = parseSlashCommand("/trigger add http --parser path_template --template '/:id' --methods GET,POST")
   assert.equal(parsed?.kind, "trigger")
   assert.deepEqual((parsed as { action: unknown }).action, { type: "add", source: { kind: "http", methods: ["GET", "POST"], parser: { kind: "path_template", template: "/:id" } }, busyPolicy: "queue" })
+
+  for (const invalid of [
+    "/trigger add http --methods GET,GET",
+    "/trigger add http --poll-ms 0x10",
+    "/trigger add http --sync-timeout-ms 1e3",
+    "/trigger add http --input-schema '123'",
+    "/trigger add http --input-schema '[]'",
+  ]) {
+    const rejected = parseSlashCommand(invalid)
+    assert.equal(rejected?.kind, "trigger")
+    assert.ok((rejected as { error: string | null }).error, invalid)
+    assert.equal((rejected as { action: unknown }).action, null, invalid)
+  }
 })

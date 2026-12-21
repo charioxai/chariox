@@ -56,8 +56,10 @@ function httpSource(options: Map<string, string>): AddTriggerAction["source"] {
   const route = options.get("--route"), methods = options.get("--methods"), parser = options.get("--parser"), template = options.get("--template"), mode = options.get("--mode")
   if (route) source.route = route
   if (methods) {
+    const seen = new Set<"GET" | "POST">()
     source.methods = methods.split(",").map(method => {
-      if (method !== "GET" && method !== "POST") throw new Error("--methods must be GET, POST or GET,POST")
+      if ((method !== "GET" && method !== "POST") || seen.has(method)) throw new Error("--methods must be GET, POST or GET,POST")
+      seen.add(method)
       return method
     })
   }
@@ -76,13 +78,18 @@ function httpSource(options: Map<string, string>): AddTriggerAction["source"] {
   for (const [flag, field] of [["--sync-timeout-ms", "sync_timeout_ms"], ["--poll-ms", "poll_ms"]] as const) {
     const value = options.get(flag)
     if (!value) continue
-    const number = Number(value)
+    const number = /^\d+$/.test(value) ? Number(value) : Number.NaN
     if (!Number.isSafeInteger(number) || number <= 0) throw new Error(`${flag} must be a positive integer`)
     source[field] = number
   }
   const schema = options.get("--input-schema")
   if (schema) {
-    try { source.input_schema = JSON.parse(schema) } catch { throw new Error("--input-schema must be valid JSON") }
+    let parsed: unknown
+    try { parsed = JSON.parse(schema) } catch { throw new Error("--input-schema must be valid JSON") }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("--input-schema must be a JSON object")
+    }
+    source.input_schema = parsed as Record<string, unknown>
   }
   return source
 }

@@ -223,6 +223,46 @@ test("attachSessionView returns the Room's process and job rows with the session
   assert.equal(view.session.jobs?.[0]?.job_id, "j")
 })
 
+test("attachSessionView rejects malformed attachment/history payloads and listSessions tolerates non-finite timestamps", async () => {
+  const { listSessions } = await import("./session-api.js")
+  await assert.rejects(
+    attachSessionView({
+      send: async () => ({
+        SessionViewAttached: {
+          attachment: null,
+          state: { SessionState: { session: runtimeSession(), processes: [] } },
+          history: { SessionHistoryOutline: { agents: [] } },
+        },
+      }),
+    } as unknown as LocalIpcClient, "session-1", "client-1"),
+    /initial view session mismatch/,
+  )
+  await assert.rejects(
+    attachSessionView({
+      send: async () => ({
+        SessionViewAttached: {
+          attachment: { id: "attachment-1", session_id: "session-1" },
+          state: { SessionState: { session: runtimeSession(), processes: [] } },
+          history: { SessionHistoryOutline: { agents: null } },
+        },
+      }),
+    } as unknown as LocalIpcClient, "session-1", "client-1"),
+    /initial view history agent mismatch/,
+  )
+  const sessions = await listSessions({
+    send: async () => ({
+      SessionsListed: {
+        sessions: [
+          runtimeSession({ id: "s-nan", created_at_ms: Number.NaN }),
+          runtimeSession({ id: "s-newer", created_at_ms: 200 }),
+          runtimeSession({ id: "s-older", created_at_ms: 100 }),
+        ],
+      },
+    }),
+  } as unknown as LocalIpcClient)
+  assert.deepEqual(sessions.map((s) => s.id), ["s-newer", "s-older", "s-nan"])
+})
+
 function runtimeSession(overrides: Partial<RuntimeSession> = {}): RuntimeSession {
   return {
     id: "session-1",

@@ -133,7 +133,7 @@ export async function steerQueuedPrompt(
     steerQueuedPromptRequest(sessionId, attachmentId, targetAgentId, promptId),
   )
   const receipt = expectVariant<QueuedPromptSteeredPayload>(response, "QueuedPromptSteered")
-  if (receipt.session_id !== sessionId || receipt.prompt.id !== promptId) {
+  if (!receipt || receipt.session_id !== sessionId || receipt.prompt?.id !== promptId) {
     throw new Error("The kernel did not confirm this queued prompt for its Room.")
   }
   return receipt
@@ -150,7 +150,7 @@ export async function cancelQueuedPrompt(
     cancelQueuedPromptRequest(sessionId, attachmentId, targetAgentId, promptId),
   )
   const receipt = expectVariant<QueuedPromptCancelledPayload>(response, "QueuedPromptCancelled")
-  if (receipt.session_id !== sessionId || receipt.prompt.id !== promptId) {
+  if (!receipt || receipt.session_id !== sessionId || receipt.prompt?.id !== promptId) {
     throw new Error("The kernel did not confirm this queued prompt for its Room.")
   }
   return receipt
@@ -168,7 +168,7 @@ export async function respondToInteraction(
     respondToInteractionRequest(sessionId, interactionId, choiceId, customReply, proof),
   )
   const payload = expectVariant<{ interaction_id: string; choice_id: string; outcome: string }>(response, "InteractionResponded")
-  if (payload.interaction_id !== interactionId || payload.choice_id !== choiceId) {
+  if (!payload || payload.interaction_id !== interactionId || payload.choice_id !== choiceId) {
     throw new Error("interaction response identity mismatch")
   }
   // The kernel's reply is an acknowledgement; the terminal reads the Room it repaints from the kernel.
@@ -204,5 +204,5 @@ export async function respondToKernelAccessDecision(
     respondToInteractionRequest("kernel-access", interactionId, choiceId, customReply, proof),
   )
   const payload = expectVariant<{ interaction_id: string }>(response, "KernelAccessDecisionResponded")
-  if (payload.interaction_id !== interactionId) throw new Error("access response identity mismatch")
+  if (!payload || payload.interaction_id !== interactionId) throw new Error("access response identity mismatch")
 }

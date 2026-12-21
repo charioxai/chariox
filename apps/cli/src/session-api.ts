@@ -43,20 +43,30 @@ export async function attachSessionView(client: LocalIpcClient, sessionId: strin
     processes: import("@chariox/kernel-client/kernel-events").SessionProcess[]
     jobs?: import("@chariox/kernel-client/kernel-events").JobView[]
   }>(view.state, "SessionState")
-  if (state.session.id !== sessionId || view.attachment.session_id !== sessionId) throw new Error("initial view session mismatch")
+  if (!state?.session || !view?.attachment || state.session.id !== sessionId || view.attachment.session_id !== sessionId) {
+    throw new Error("initial view session mismatch")
+  }
   const history = expectVariant<SessionHistoryOutline>(view.history, "SessionHistoryOutline")
-  if (history.agents.some(agent => !state.session.agents.some(visible => visible.id === agent.agent_id))) throw new Error("initial view history agent mismatch")
+  const historyAgents = Array.isArray(history?.agents) ? history.agents : null
+  const sessionAgents = Array.isArray(state.session.agents) ? state.session.agents : []
+  if (!historyAgents || historyAgents.some(agent => !sessionAgents.some(visible => visible.id === agent.agent_id))) {
+    throw new Error("initial view history agent mismatch")
+  }
   return {
     attachment: view.attachment,
     session: normalizeRoomState({ ...state, session: { ...state.session, processes: state.processes, jobs: state.jobs ?? [], room_workflows: state.room_workflows, room_workflows_fresh: true } }),
-    history: { ...history, agents: history.agents.map(agent => ({ ...agent, loadedBlobs: agent.prefetched_blobs ?? [] })) },
+    history: { ...history, agents: historyAgents.map(agent => ({ ...agent, loadedBlobs: Array.isArray(agent.prefetched_blobs) ? agent.prefetched_blobs : [] })) },
   }
 }
 
 export async function listSessions(client: LocalIpcClient): Promise<RuntimeSession[]> {
   const response = await client.send<Record<string, unknown>>(listSessionsRequest())
   const payload = expectVariant<{ sessions: RuntimeSession[] }>(response, "SessionsListed")
-  return normalizeRuntimeSessions(payload.sessions).sort((left, right) => right.created_at_ms - left.created_at_ms)
+  return normalizeRuntimeSessions(Array.isArray(payload?.sessions) ? payload.sessions : []).sort((left, right) => {
+    const leftTs = typeof left.created_at_ms === "number" && Number.isFinite(left.created_at_ms) ? left.created_at_ms : 0
+    const rightTs = typeof right.created_at_ms === "number" && Number.isFinite(right.created_at_ms) ? right.created_at_ms : 0
+    return rightTs - leftTs
+  })
 }
 
 export async function createSession(
