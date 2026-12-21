@@ -23,7 +23,7 @@ export interface StoreInstallTracker {
   readonly kernelId: KernelId
   readonly requestId: string
   readonly label: string
-  /** Real download/install progress in [0, 1], or null while indeterminate before the first real progress update arrives. */
+  /** Measured install progress in [0, 1] reported by the kernel, or null while indeterminate. */
   readonly progress: number | null
 }
 
@@ -82,28 +82,16 @@ export function plainStoreErrorMessage(err: unknown, mode: "read" | "install"): 
     : "The Store isn't reachable right now. Try again in a moment."
 }
 
-const clampProgress = (value: number): number => Math.max(0, Math.min(1, value))
-const finiteNumber = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null)
-
-/** Derive real download/install progress in [0, 1] from kernel bytes or lifecycle phase; null when indeterminate. */
+/**
+ * Measured install progress in [0, 1], or null while indeterminate. Reads only the kernel's Store install contract
+ * (`install_started` / `AppInstallOperationStatus` -> `AppInstallOperationSummary`). That contract reports a lifecycle
+ * phase but no byte counts or fraction: the kernel finishes the package download before it answers `install_started`.
+ * So every running phase is indeterminate; only `committed` (the kernel's reported completion) is a full ring.
+ * Never estimate progress from the phase or from fields outside the contract.
+ */
 export function readStoreInstallProgress(operation: unknown): number | null {
   if (!operation || typeof operation !== "object") return null
-  const op = operation as Record<string, unknown>
-  const received = finiteNumber(op.downloaded_bytes ?? op.received_bytes ?? op.downloadedBytes ?? op.receivedBytes)
-  const total = finiteNumber(op.total_bytes ?? op.package_bytes ?? op.totalBytes ?? op.packageBytes)
-  if (received !== null && total !== null && received >= 0 && total > 0) {
-    return clampProgress(received / total)
-  }
-  const explicit = finiteNumber(op.progress)
-  if (explicit !== null) return clampProgress(explicit)
-  switch (op.phase) {
-    case "preparing": return 0.25
-    case "awaiting_approval": return 0.45
-    case "queued": return 0.65
-    case "starting": return 0.85
-    case "committed": return 1
-    default: return null
-  }
+  return (operation as { phase?: unknown }).phase === "committed" ? 1 : null
 }
 
 function phaseLabel(phase: string): string {

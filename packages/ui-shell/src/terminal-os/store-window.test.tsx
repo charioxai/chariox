@@ -784,7 +784,8 @@ test("Store install clears waiting banner and restores Get cleanly when approval
   const ring = shell.doc.querySelector(ringSel)
   assert.ok(ring !== null, "circular progress ring replaces Get button")
   assert.equal(ring.textContent?.trim(), "", "progress ring shows no number text")
-  assert.equal(ring.getAttribute("data-store-install-progress"), "determinate")
+  assert.equal(ring.getAttribute("data-store-install-progress"), "indeterminate", "waiting for approval reports no measured progress, so the ring must not show a fraction")
+  assert.equal(ring.getAttribute("aria-valuenow"), null, "no invented percentage while waiting for approval")
   assert.equal(ring.getAttribute("aria-label"), "Waiting for your approval…")
 
   // Wait for poll #2 ("cancelled") to clear the progress ring and restore "Get" cleanly.
@@ -794,31 +795,33 @@ test("Store install clears waiting banner and restores Get cleanly when approval
   assert.ok(!shell.doc.querySelector("[data-store-action-error]"), "owner cancellation does not show a red error alert")
 })
 
-test("Row 1419: Store install replaces Install button with real-progress circular ring (no number, no top banner) and renders cleanly at 360x780 and 1280x800", async t => {
+test("Row 1419: Store install ring follows the kernel-reported phase with no invented progress (no number, no top banner) and renders cleanly at 360x780 and 1280x800", async t => {
   const { readStoreInstallProgress } = await import("./data/use-app-store.js")
-  // Pure unit checks for real progress extraction (bytes, explicit progress, lifecycle phases, unknown -> indeterminate).
+  // The kernel's Store install contract (Store install_started / AppInstallOperationStatus -> AppInstallOperationSummary)
+  // reports a lifecycle phase and no measured fraction or byte counts, so every running phase is indeterminate.
+  const summary = (phase: string) => ({ request_id: "r1", phase, installation_id: null, generation: null, package_digest: "sha256:00", interaction_id: null, failure: null })
   assert.equal(readStoreInstallProgress(null), null)
   assert.equal(readStoreInstallProgress({ phase: "unknown" }), null)
-  assert.equal(readStoreInstallProgress({ downloaded_bytes: 250_000, total_bytes: 1_000_000, phase: "preparing" }), 0.25)
-  assert.equal(readStoreInstallProgress({ received_bytes: 750_000, package_bytes: 1_000_000, phase: "preparing" }), 0.75)
-  assert.equal(readStoreInstallProgress({ progress: 1.5 }), 1)
-  assert.equal(readStoreInstallProgress({ phase: "preparing" }), 0.25)
-  assert.equal(readStoreInstallProgress({ phase: "awaiting_approval" }), 0.45)
-  assert.equal(readStoreInstallProgress({ phase: "queued" }), 0.65)
-  assert.equal(readStoreInstallProgress({ phase: "starting" }), 0.85)
-  assert.equal(readStoreInstallProgress({ phase: "committed" }), 1)
+  for (const phase of ["preparing", "awaiting_approval", "queued", "starting"]) {
+    assert.equal(readStoreInstallProgress(summary(phase)), null, `${phase}: a lifecycle phase is not measured progress`)
+    // Fields the kernel contract does not define are never read as progress.
+    assert.equal(readStoreInstallProgress({ ...summary(phase), downloaded_bytes: 250_000, total_bytes: 1_000_000, progress: 0.5 }), null, `${phase}: fields outside the kernel contract are ignored`)
+  }
+  assert.equal(readStoreInstallProgress(summary("committed")), 1, "committed is the kernel's reported completion")
 
   const shell = await mount(t)
   const original = shell.kernel.send.bind(shell.kernel)
   let appStatus: "not_installed" | "installed" = "not_installed"
   let resolveInstallStart: ((value: unknown) => void) | null = null
   let pollStep = 0
+  // Exact AppInstallOperationSummary shapes, in the order the kernel reports them after install_started.
   const pollSteps: Array<Record<string, unknown>> = [
-    { phase: "preparing", downloaded_bytes: 250_000, total_bytes: 1_000_000 },
-    { phase: "preparing", downloaded_bytes: 750_000, total_bytes: 1_000_000 },
-    { phase: "starting" },
-    { phase: "committed", installation_id: "inst-mail-1" },
+    { phase: "awaiting_approval", interaction_id: "int-mail-1" },
+    { phase: "queued" },
+    { phase: "starting", installation_id: "inst-mail-1" },
+    { phase: "committed", installation_id: "inst-mail-1", generation: "1" },
   ]
+  let releasePolls = false
 
   shell.kernel.send = async <T,>(request: Record<string, unknown>) => {
     if ("Store" in request) {
@@ -898,8 +901,6 @@ test("Row 1419: Store install replaces Install button with real-progress circula
                 operation: {
                   request_id: reqId,
                   phase: "preparing",
-                  downloaded_bytes: 100_000,
-                  total_bytes: 1_000_000,
                   installation_id: null,
                   generation: null,
                   package_digest: "sha256:00",
@@ -915,6 +916,10 @@ test("Row 1419: Store install replaces Install button with real-progress circula
     if ("GetAppInstallOperation" in request) {
       const reqId = (request.GetAppInstallOperation as { request_id: string }).request_id
       const step = pollSteps[Math.min(pollStep, pollSteps.length - 1)]!
+      if (step.phase === "committed" && !releasePolls) {
+        const held = pollSteps[pollSteps.length - 2]!
+        return { AppInstallOperationStatus: { operation: { request_id: reqId, installation_id: null, generation: null, package_digest: "sha256:00", interaction_id: null, failure: null, ...held } } } as T
+      }
       pollStep += 1
       if (step.phase === "committed") appStatus = "installed"
       return {
@@ -941,7 +946,6 @@ test("Row 1419: Store install replaces Install button with real-progress circula
   await settle()
 
   const cardRingSel = "[data-store-card='com.chariox.mail'] [data-store-install-progress]"
-  const cardFillSel = "[data-store-card='com.chariox.mail'] .store-progress-fill"
 
   // 1) Click Get -> while install RPC is in flight (no real progress yet), button morphs to indeterminate spinning ring, zero top banner, zero "Downloading package".
   await shell.click("[data-store-card='com.chariox.mail'] [data-store-card-action='install']")
@@ -956,27 +960,25 @@ test("Row 1419: Store install replaces Install button with real-progress circula
   assert.equal(indetRing.textContent?.trim(), "", "no percentage or number text inside ring")
   assert.equal(shell.doc.querySelector<HTMLButtonElement>("[data-store-card='com.chariox.todo'] [data-store-card-action='install']")?.disabled, true, "other app install button stays disabled while installing")
 
-  // 2) Resolve install_started (10% real bytes) -> ring switches to determinate fill.
+  // 2) Resolve install_started (real shape: phase "preparing", no measured progress) -> ring stays indeterminate.
+  const expectIndeterminate = (label: string, where: string) => {
+    const ring = shell.doc.querySelector(cardRingSel)
+    assert.ok(ring !== null, `${where}: ring present`)
+    assert.equal(ring.getAttribute("data-store-install-progress"), "indeterminate", `${where}: no measured progress, ring is indeterminate`)
+    assert.equal(ring.getAttribute("aria-valuenow"), null, `${where}: no invented percentage`)
+    assert.equal(ring.getAttribute("data-store-progress-value"), null, `${where}: no invented fraction`)
+    assert.equal(ring.getAttribute("aria-label"), label, `${where}: ring follows the kernel-reported phase`)
+    assert.equal(shell.doc.querySelector(`${cardRingSel} svg`)?.getAttribute("data-indeterminate"), "true", `${where}: ring spins`)
+    assert.equal(ring.textContent?.trim(), "", `${where}: no number text`)
+  }
   await act(async () => { resolveInstallStart?.(undefined) })
   await settle()
-  assert.equal(shell.doc.querySelector(cardRingSel)?.getAttribute("data-store-install-progress"), "determinate")
-  assert.equal(shell.doc.querySelector(cardRingSel)?.getAttribute("data-store-progress-value"), "0.100")
-  const offset10 = Number(shell.doc.querySelector(cardFillSel)?.getAttribute("stroke-dashoffset"))
-  const markup10 = shell.doc.querySelector("[data-store-window]")!.outerHTML
-
-  // Wait for 25% real bytes poll
-  for (let i = 0; i < 60 && shell.doc.querySelector(cardRingSel)?.getAttribute("data-store-progress-value") === "0.100"; i++) await settle()
-  assert.equal(shell.doc.querySelector(cardRingSel)?.getAttribute("data-store-progress-value"), "0.250")
-  const offset25 = Number(shell.doc.querySelector(cardFillSel)?.getAttribute("stroke-dashoffset"))
-  assert.ok(offset25 < offset10, `25% offset (${offset25}) must be smaller than 10% offset (${offset10})`)
-
-  // Wait for 75% real bytes poll and capture detail view markup too (also no top banner, ring replaces Install button)
-  for (let i = 0; i < 60 && shell.doc.querySelector(cardRingSel)?.getAttribute("data-store-progress-value") === "0.250"; i++) await settle()
-  assert.equal(shell.doc.querySelector(cardRingSel)?.getAttribute("data-store-progress-value"), "0.750")
-  const offset75 = Number(shell.doc.querySelector(cardFillSel)?.getAttribute("stroke-dashoffset"))
-  assert.ok(offset75 < offset25, `75% offset (${offset75}) must be smaller than 25% offset (${offset25})`)
-  assert.equal(shell.doc.querySelector(cardRingSel)?.textContent?.trim(), "", "determinate ring shows no number text")
-  const markup75 = shell.doc.querySelector("[data-store-window]")!.outerHTML
+  const ringLabel = () => shell.doc.querySelector(cardRingSel)?.getAttribute("aria-label")
+  for (const label of ["Preparing package…", "Waiting for your approval…", "Queued to start…", "Starting App…"]) {
+    for (let i = 0; i < 80 && ringLabel() !== label; i++) await settle()
+    expectIndeterminate(label, label)
+  }
+  const markupBusy = shell.doc.querySelector("[data-store-window]")!.outerHTML
 
   // Open Detail view mid-install -> detail view also replaces Install button with ring and shows no top banner.
   await shell.click("[data-store-card='com.chariox.mail']")
@@ -988,7 +990,8 @@ test("Row 1419: Store install replaces Install button with real-progress circula
   assert.equal(detailRing.textContent?.trim(), "", "detail ring shows no number text")
   const detailBusyMarkup = shell.doc.querySelector("[data-store-window]")!.outerHTML
 
-  // 3) Wait for committed -> ring clears and Open button renders cleanly.
+  // 3) Kernel reports committed -> ring clears and Open button renders cleanly.
+  releasePolls = true
   for (let i = 0; i < 120 && !shell.doc.querySelector("[data-store-detail='com.chariox.mail'] [data-store-action='open']"); i++) await settle()
   assert.ok(!shell.doc.querySelector("[data-store-install-progress]"), "progress ring clears on completion")
   assert.equal(shell.doc.querySelector("[data-store-detail='com.chariox.mail'] [data-store-action='open']")?.textContent?.trim(), "Open")
@@ -1022,7 +1025,7 @@ test("Row 1419: Store install replaces Install button with real-progress circula
     for (const look of ["opal-light", "opal-dark"] as const) {
       const page = await browser.newPage({ viewport: { width: vp.width, height: vp.height }, deviceScaleFactor: 2 })
       try {
-        await page.setContent(wrapHtml(markup10, look, vp.compact))
+        await page.setContent(wrapHtml(markupBusy, look, vp.compact))
         const m10 = await page.evaluate(() => {
           const wrap = document.querySelector<HTMLElement>("[data-store-install-progress]")!
           const svgEl = wrap.querySelector<SVGSVGElement>("svg")!
@@ -1038,14 +1041,9 @@ test("Row 1419: Store install replaces Install button with real-progress circula
             bannerCount: document.querySelectorAll(".store-progress-banner, [data-store-progress]").length,
             hasDownloadingText: (document.body.textContent ?? "").includes("Downloading package"),
             stroke: getComputedStyle(fill).stroke,
-            offset: parseFloat(getComputedStyle(fill).strokeDashoffset),
+            spin: getComputedStyle(svgEl).animationName,
             overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
           }
-        })
-        await page.setContent(wrapHtml(markup75, look, vp.compact))
-        const m75 = await page.evaluate(() => {
-          const fill = document.querySelector<SVGCircleElement>(".store-progress-fill")!
-          return { offset: parseFloat(getComputedStyle(fill).strokeDashoffset) }
         })
         await page.setContent(wrapHtml(detailBusyMarkup, look, vp.compact))
         const mDetail = await page.evaluate(() => ({
@@ -1064,7 +1062,7 @@ test("Row 1419: Store install replaces Install button with real-progress circula
         assert.equal(m10.bannerCount, 0, `${vp.width}x${vp.height} ${look}: no top banner`)
         assert.equal(m10.hasDownloadingText, false, `${vp.width}x${vp.height} ${look}: no 'Downloading package' text`)
         assert.notEqual(m10.stroke, "none", `${vp.width}x${vp.height} ${look}: accent stroke applied`)
-        assert.ok(m75.offset < m10.offset, `${vp.width}x${vp.height} ${look}: 75% stroke-dashoffset (${m75.offset}) < 10% (${m10.offset})`)
+        assert.equal(m10.spin, "store-progress-spin", `${vp.width}x${vp.height} ${look}: indeterminate ring spins`)
         assert.equal(m10.overflowX, false, `${vp.width}x${vp.height} ${look}: no horizontal overflow`)
         assert.equal(mDetail.hasRing, true, `${vp.width}x${vp.height} ${look}: detail view shows circular progress ring`)
         assert.equal(mDetail.bannerCount, 0, `${vp.width}x${vp.height} ${look}: detail view has no top banner`)
