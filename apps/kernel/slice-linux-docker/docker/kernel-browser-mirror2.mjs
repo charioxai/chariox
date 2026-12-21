@@ -956,13 +956,40 @@ export class Mirror2 {
     }
     let sheets = [];
     try {
-      sheets = [...await this.sheetOps(world, source?.sheets), ...(source?.childSheets ?? [])];
+      // Prune large delta-loaded external stylesheets to currently matched rules (reading fresh
+      // responses, never stale sheetSources) so multi-chunk SSR/Next.js bundles ship together
+      // in one packet instead of splitting across RTTs via sheetsWithinBudget.
+      const deltaSheets = await this.sheetOps(world, source?.sheets, !reset, reset);
+      const newDeferred = [];
+      if (!reset && deltaSheets.length) {
+        const known = new Set(stream.knownSheets ?? []);
+        for (const op of deltaSheets) {
+          if (op.full) {
+            if (known.has(sheetDigest(op.full))) op.css = op.full;
+            else newDeferred.push({ op: 'css', id: op.id, css: op.full });
+            delete op.full;
+          }
+        }
+      }
+      sheets = [...deltaSheets, ...(source?.childSheets ?? [])];
       // A pruned first-paint sheet's full text (and any bulk-held child stylesheets) follows without viewer input, once the page is quiet (or after 1 s).
       if (!reset && !fallback) {
         const replaced = new Set([...source.ops ?? [], ...sheets].filter(op => op.op === 'css').map(op => op.id));
         stream.deferredSheets = (stream.deferredSheets ?? []).filter(op => !replaced.has(op.id));
         if (this.sheetsDue(stream)) sheets.push(...await this.dueSheets(world, stream, replaced));
         sheets = this.sheetsWithinBudget(stream, sheets);
+        if (newDeferred.length) {
+          const fullById = new Map(newDeferred.map(op => [op.id, op]));
+          stream.deferredSheets = (stream.deferredSheets ?? []).map(op => fullById.get(op.id) ?? op);
+          const shipped = new Set(sheets.map(op => op.id));
+          const queued = new Set(stream.deferredSheets.map(op => op.id));
+          for (const op of fullById.values()) {
+            if (shipped.has(op.id) && !queued.has(op.id)) {
+              stream.deferredSheets.push(op);
+              queued.add(op.id);
+            }
+          }
+        }
       }
     } catch (error) {
       if (error?.mirrorReason !== 'css_incomplete') throw error;
@@ -1486,14 +1513,15 @@ export class Mirror2 {
     } finally { await world.connection.send('IO.close', { handle: resource.stream }, world.sessionId).catch(() => {}); }
     return Buffer.concat(chunks);
   }
-  // `firstPaint` (a reset): a large sheet travels as the rules the document uses now, its full text as `full`.
-  async sheetOps(world, sheets = [], firstPaint = false) {
+  // `firstPaint` (reset or newly-loaded delta sheets): a large sheet travels as the rules the document uses now, its full text as `full`.
+  // `reuseSource` (reset only): same-document resets reuse cached sheetSources; delta reloads always read the latest response.
+  async sheetOps(world, sheets = [], firstPaint = false, reuseSource = firstPaint) {
     const ops = [], reads = new Map();
     // A page may link one sheet several times (github.com: a 330 KB sheet six times). A first paint prunes it against its
     // root, so only links of the top document share a read; a later change carries the full text, the same for every root.
     const read = sheet => {
       const key = firstPaint && !sheet.top ? sheet.id : sheet.url;
-      if (!reads.has(key)) reads.set(key, this.crossOriginSheet(world, sheet.url, firstPaint ? sheet.id : null));
+      if (!reads.has(key)) reads.set(key, this.crossOriginSheet(world, sheet.url, firstPaint ? sheet.id : null, reuseSource));
       return reads.get(key);
     };
     for (let at = 0; at < sheets.length; at += 4) {
@@ -1513,7 +1541,7 @@ export class Mirror2 {
   // A constructed sheet drops @import: imports the page already loaded are read
   // the same way (depth-first, bounded), each under its conditions and sanitized
   // against its own URL, after the importing sheet's leading layer statements.
-  async crossOriginSheet(world, url, usedBy = null) {
+  async crossOriginSheet(world, url, usedBy = null, reuseSource = usedBy !== null) {
     let frameOf;
     const frames = async () => {
       if (!frameOf) {
@@ -1533,7 +1561,7 @@ export class Mirror2 {
       // latest response and refreshes the copy, so a later reset carries the new bytes too.
       const prefetched = world.sheetReads?.get(requested); world.sheetReads?.delete(requested);
       const reads = world.sheetSources ??= new Map();
-      let text = usedBy !== null ? reads.get(requested) : undefined;
+      let text = reuseSource ? reads.get(requested) : undefined;
       if (text === undefined) text = (await prefetched ?? await this.resourceBody(world, requested, 16 * 1024 * 1024))?.toString('utf8');
       // The network buffer had let go of it: the HTTP cache holds the exact bytes. The frame's own text decodes a response
       // without a charset as Latin-1, on most navigations, so the same sheet differed from page to page and the viewer's

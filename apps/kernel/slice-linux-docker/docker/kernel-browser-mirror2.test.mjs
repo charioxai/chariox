@@ -5075,3 +5075,177 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('Row 1449: delta-loaded large external stylesheets are pruned to fit one packet while reloading fresh bodies', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const mkChunk = (activeClass, unusedPrefix) => {
+    const unused = Array.from({ length: 1400 }, (_, i) => `.${unusedPrefix}_${i} { padding: ${i}px; margin: 1px; background-color: rgb(1, 2, 3); }\n`).join('');
+    return `.${activeClass} { max-width: 468px; display: flex; }\n${unused}`;
+  };
+  const bodies = new Map([
+    ['https://site.example/chunk-a.css', mkChunk('hero_a', 'ua')],
+    ['https://site.example/chunk-b.css', mkChunk('hero_b', 'ub')],
+    ['https://site.example/chunk-c.css', mkChunk('hero_c', 'uc')],
+    ['https://site.example/chunk-d.css', mkChunk('hero_d', 'ud')],
+  ]);
+  const reads = [];
+  const connection = { isOpen: () => true, send: async () => ({}), subscribe: () => () => {} };
+  const host = {
+    generation: 1,
+    protection: { unknown: false, values: [], targets: [] },
+    tabs: new Map([['t1', { tab_id: 't1', target_id: 'T', document_id: 'D', url: 'https://site.example/' }]]),
+    scales: new Map([['t1', 2]]),
+    pageSize: () => ({ width: 768, height: 842 }),
+    viewport: () => ({ device_scale_factor: 2, css_width: 768, css_height: 842 }),
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T', 'D']]),
+      sessionsByTarget: new Map([['T', 's1']]),
+      responseBodies: {
+        async read(_world, url) { reads.push(url); const text = bodies.get(url); return text ? Buffer.from(text, 'utf8') : null; },
+      },
+    },
+  };
+  const service = new MirrorService(host);
+  const mirror = service.v2;
+  const stream = mirror.stream({
+    id: 'm-delta-sheets', scope: 'owner', audience: 'owner', tab_id: 't1',
+    expires: Date.now() + 60000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: 'D', density: 2,
+  });
+  service.streams.set('m-delta-sheets', stream);
+  stream.document_id = 'D';
+  stream.issued = 1;
+  stream.acked = 1;
+  stream.resetAt = 1;
+  stream.header = {
+    title: 'Site', url: 'https://site.example/', snapshot_complete: 'true', font_failures: '[]',
+    scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null',
+    page_wheel: 'false', media_playing: 'false',
+  };
+  const world = {
+    connection, sessionId: 's1', contextId: 1, ref: 'obs', quirks: false,
+    frame: { id: 'T', loaderId: 'D', url: 'https://site.example/' },
+    sheetSources: new Map([['https://site.example/chunk-a.css', '.stale_old_css { color: red; }\n']]),
+  };
+  stream.world = world;
+  mirror.ensureWorld = async () => world;
+  mirror.protectTargets = async () => {};
+  mirror.syncScriptFonts = async () => {};
+  mirror.askWheelBackground = () => {};
+  mirror.frames = {
+    attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }),
+    drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [] }),
+    project: (_, s) => s,
+    opaqueBoxes: async () => [],
+    hasPendingSheets: () => false,
+  };
+  let drainCount = 0;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('obs.drain')) {
+      drainCount++;
+      if (drainCount === 1) {
+        return {
+          title: 'Site',
+          ops: [],
+          sheets: [
+            { id: 'n4', url: 'https://site.example/chunk-a.css', top: true },
+            { id: 'n5', url: 'https://site.example/chunk-b.css', top: true },
+            { id: 'n6', url: 'https://site.example/chunk-c.css', top: true },
+            { id: 'n7', url: 'https://site.example/chunk-d.css', top: true },
+          ],
+          resources: [], changed: [], scroll: [0, 0], focused: null, focus_visible: false,
+          selection: null, fragment: null, snapshot_complete: true, font_failures: [], opaque: false, loaded: 0,
+        };
+      }
+      return {
+        title: 'Site', ops: [], sheets: [], resources: [], changed: [], scroll: [0, 0], focused: null,
+        focus_visible: false, selection: null, fragment: null, snapshot_complete: true, font_failures: [], opaque: false, loaded: 0,
+      };
+    }
+    if (expr.includes('.sheetKeys(')) {
+      const m = /\.sheetKeys\((.*)\)$/.exec(expr);
+      return JSON.parse(m[1]).map(p => p.urls.map((_, i) => `r${i + 1}`));
+    }
+    if (expr.includes('.usedSelectors(')) {
+      const m = /\.usedSelectors\(([^,]+),(.*)\)$/.exec(expr);
+      const selectors = JSON.parse(m[2]);
+      return selectors.map(s => /^\.hero_[abcd]$/.test(s) ? '1' : '0').join('');
+    }
+    if (expr.includes('const parse=text=>')) {
+      const m = /\)\((\[[\s\S]*\])\)$/.exec(expr);
+      return JSON.parse(m[1]).map(s => s.text);
+    }
+    if (expr.includes('.loadedCount()')) return 0;
+    return {};
+  };
+
+  let deflateCtx = Buffer.alloc(0);
+  const decodePacket = pkt => {
+    if (pkt.reset) deflateCtx = Buffer.alloc(0);
+    if (pkt.encoding !== 'deflate') return pkt;
+    deflateCtx = Buffer.concat([deflateCtx, Buffer.from(pkt.packet_base64, 'base64')]);
+    const out = inflateRawSync(deflateCtx, { finishFlush: zlib.Z_SYNC_FLUSH });
+    return JSON.parse(out.subarray(out.length - pkt.packet_bytes).toString('utf8'));
+  };
+  const sheetTextOf = (pkt, op) => op.css ?? pkt.sheets?.[op.css_ref] ?? '';
+  try {
+    // Delta 1: all 4 large newly-loaded external stylesheets (>420 KB unpruned) must ship together pruned in packet 2.
+    const raw2 = await mirror.packet(stream, { subscription_id: 'm-delta-sheets', generation: 1, after_sequence: 1, wait_ms: 0 }, 'owner', undefined, Date.now() + 5000);
+    const pkt2 = decodePacket(raw2);
+    const cssOps2 = (pkt2.ops ?? []).filter(op => op.op === 'css');
+    assert.deepEqual(cssOps2.map(op => op.id), ['n4', 'n5', 'n6', 'n7'], 'all four delta-loaded stylesheets must arrive in the same packet without splitting across RTTs');
+    assert.ok(cssOps2.every(op => { const t = sheetTextOf(pkt2, op); return t.includes('max-width: 468px') && t.length < 2048 && !t.includes('stale_old_css'); }), 'each pruned delta sheet keeps active rules, stays small, and reads fresh response bytes rather than stale world.sheetSources');
+    assert.ok(reads.includes('https://site.example/chunk-a.css'), 'delta sheet read must fetch fresh response instead of reusing cached world.sheetSources');
+    assert.deepEqual((stream.deferredSheets ?? []).map(op => op.id), ['n4', 'n5', 'n6', 'n7'], 'full unpruned copies must be queued on stream.deferredSheets for background backfill');
+
+    // Quiet backfill packet delivers full unpruned sheets once viewer acks packet 2.
+    stream.acked = raw2.sequence;
+    const raw3 = await mirror.packet(stream, { subscription_id: 'm-delta-sheets', generation: 1, after_sequence: raw2.sequence, wait_ms: 0 }, 'owner', undefined, Date.now() + 5000);
+    const pkt3 = decodePacket(raw3);
+    const cssOps3 = (pkt3.ops ?? []).filter(op => op.op === 'css');
+    assert.ok(cssOps3.length >= 1 && cssOps3.every(op => sheetTextOf(pkt3, op).length > 50_000), 'subsequent quiet packet backfills full unpruned CSS');
+
+    // Top-document duplicate URLs on a delta share a single read/prune pass, while a shadow-root sheet (top: false) reads separately.
+    reads.length = 0;
+    const deduped = await mirror.sheetOps(world, [
+      { id: 'n10', url: 'https://site.example/chunk-b.css', top: true },
+      { id: 'n11', url: 'https://site.example/chunk-b.css', top: true },
+      { id: 'n12', url: 'https://site.example/chunk-b.css', top: false },
+    ], true, false);
+    assert.equal(deduped.length, 3);
+    assert.equal(reads.filter(u => u === 'https://site.example/chunk-b.css').length, 2, 'two top-doc links share one read; shadow-root link reads separately');
+
+    // A pruned delta sheet that still overflows sheetsWithinBudget is upgraded to its full copy in deferredSheets without duplication.
+    stream.deferredSheets = [];
+    stream.acked = raw3.sequence;
+    stream.inputAt = Date.now(); // shrinks packetBytes to INPUT_PACKET_BYTES (24 KB) so 2nd pruned sheet overflows
+    const bigPruned = '.hero_a { color: blue; }\n' + '.hero_b { padding: 1px; }\n'.repeat(1200);
+    bodies.set('https://site.example/chunk-over1.css', bigPruned + '.unused_1 { color: red; }\n'.repeat(200));
+    bodies.set('https://site.example/chunk-over2.css', bigPruned + '.unused_2 { color: red; }\n'.repeat(200));
+    const origEval = mirror.evaluate;
+    mirror.evaluate = async (w, expr) => {
+      if (expr.includes('obs.drain')) {
+        return {
+          title: 'Site', ops: [],
+          sheets: [
+            { id: 'n20', url: 'https://site.example/chunk-over1.css', top: true },
+            { id: 'n21', url: 'https://site.example/chunk-over2.css', top: true },
+          ],
+          resources: [], changed: [], scroll: [0, 0], focused: null, focus_visible: false,
+          selection: null, fragment: null, snapshot_complete: true, font_failures: [], opaque: false, loaded: 0,
+        };
+      }
+      return origEval(w, expr);
+    };
+    const raw4 = await mirror.packet(stream, { subscription_id: 'm-delta-sheets', generation: 1, after_sequence: raw3.sequence, wait_ms: 0 }, 'owner', undefined, Date.now() + 5000);
+    const pkt4 = decodePacket(raw4);
+    assert.deepEqual((pkt4.ops ?? []).filter(op => op.op === 'css').map(op => op.id), ['n20']);
+    const n21Deferred = (stream.deferredSheets ?? []).filter(op => op.id === 'n21');
+    assert.equal(n21Deferred.length, 1, 'overflowing pruned delta sheet must appear once in deferredSheets');
+    assert.ok(n21Deferred[0].css.includes('.unused_2'), 'overflowing deferred entry must be upgraded to the full unpruned sheet');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
