@@ -27,6 +27,11 @@ test("provider bridge resolves Docker interface and gateway from Linux route dat
   }), "172.17.0.2")
   assert.equal(gatewaySourceMatches("::ffff:172.17.0.1", "172.17.0.1"), true)
   assert.equal(gatewaySourceMatches("172.17.0.3", "172.17.0.1"), false)
+  assert.equal(gatewaySourceMatches("::FFFF:172.17.0.1", "172.17.0.1"), true)
+  assert.equal(gatewaySourceMatches(undefined, ""), false)
+  assert.equal(gatewaySourceMatches("", undefined), false)
+  assert.equal(gatewaySourceMatches(null, null), false)
+  assert.throws(() => parsePortRanges("1-65535"), /cannot expose more than 256 ports/)
 })
 
 test("provider bridge forwards bytes to the same loopback port", async () => {

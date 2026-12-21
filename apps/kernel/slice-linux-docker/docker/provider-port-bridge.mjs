@@ -19,8 +19,11 @@ export function parsePortRanges(value) {
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end > 65_535 || start > end) {
       throw new Error(`invalid provider bridge port range: ${range}`)
     }
-    for (let port = start; port <= end; port += 1) ports.add(port)
-    if (ports.size > 256) throw new Error("provider bridge cannot expose more than 256 ports")
+    if (end - start + 1 > 256) throw new Error("provider bridge cannot expose more than 256 ports")
+    for (let port = start; port <= end; port += 1) {
+      ports.add(port)
+      if (ports.size > 256) throw new Error("provider bridge cannot expose more than 256 ports")
+    }
   }
   if (ports.size === 0) throw new Error("provider bridge requires at least one port")
   return [...ports].sort((left, right) => left - right)
@@ -46,7 +49,9 @@ export function interfaceIpv4(interfaceName, interfaces = os.networkInterfaces()
 }
 
 export function gatewaySourceMatches(remoteAddress, gateway) {
-  return normalizeIpv4(remoteAddress) === normalizeIpv4(gateway)
+  const normalizedRemote = normalizeIpv4(remoteAddress)
+  const normalizedGateway = normalizeIpv4(gateway)
+  return normalizedRemote.length > 0 && normalizedRemote === normalizedGateway
 }
 
 export async function startProviderPortBridge({
@@ -116,7 +121,7 @@ function hexLittleEndianIpv4(value) {
 }
 
 function normalizeIpv4(value) {
-  return String(value ?? "").replace(/^::ffff:/, "")
+  return String(value ?? "").trim().replace(/^::ffff:/i, "")
 }
 
 async function listen(server, host, port) {
