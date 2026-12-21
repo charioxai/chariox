@@ -47,7 +47,7 @@ export function sessionHasActivePrompt(session: RuntimeSession, agentId: string,
     return promptMatchesProjectedActiveTurn(prompt, projected)
       && promptMatchesId(prompt, promptId)
   }
-  return legacySessionHasPrompt(session, agentId, promptId)
+  return promptMatchesId(activePromptForAgent(session, agentId), promptId)
 }
 
 export function sessionHasPendingPrompt(session: RuntimeSession, agentId: string, promptId: string): boolean {
@@ -74,15 +74,7 @@ export function sessionHasPendingPrompt(session: RuntimeSession, agentId: string
 }
 
 export function sessionPromptForAgent(session: RuntimeSession, agentId: string): PromptQueueItem | null {
-  const projected = sessionProjectedPromptActivityForAgent(session, agentId)
-  if (projected === "not_found" || projected === "idle") {
-    return null
-  }
-  if (projected?.activeTurnPromptId) {
-    const prompt = legacyPromptForAgent(session, agentId)
-    return promptMatchesProjectedActiveTurn(prompt, projected) ? prompt : null
-  }
-  return legacyPromptForAgent(session, agentId)
+  return sessionActivePromptForAgent(session, agentId)
 }
 
 export function sessionActivePromptForAgent(session: RuntimeSession, agentId: string): PromptQueueItem | null {
@@ -114,22 +106,6 @@ export function sessionActivePromptIdForAgent(
 
   const records = sessionActivePromptLifecycleRecords(session)
   return records.length === 1 ? records[0]?.id ?? null : null
-}
-
-function legacySessionHasPrompt(session: RuntimeSession, agentId: string, promptId: string): boolean {
-  const promptState = sessionPromptStateRecordForAgent(session, agentId)
-  if (promptState !== undefined) {
-    return promptMatchesId(promptState?.active_prompt, promptId)
-  }
-  return false
-}
-
-function legacyPromptForAgent(session: RuntimeSession, agentId: string): PromptQueueItem | null {
-  const promptState = sessionPromptStateRecordForAgent(session, agentId)
-  if (promptState !== undefined) {
-    return promptState?.active_prompt ?? null
-  }
-  return null
 }
 
 function activePromptForAgent(session: RuntimeSession, agentId: string): PromptQueueItem | null {
