@@ -4359,3 +4359,34 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: viewport-first snapshot walks off-screen/hidden SVG paint servers and clips/masks/filters without <defs>', () => mirrored(
+  `<style>body{margin:0}.spacer{height:2400px}</style>
+   <svg width="100" height="100"><rect width="100" height="100" fill="url(#g1)" clip-path="url(#c1)" mask="url(#m1)" filter="url(#f1)"/></svg>
+   <div class="spacer"></div>
+   <div id="hidden-defs" style="display:none">
+     <svg>
+       <linearGradient id="g1"><stop offset="0%" stop-color="red"/></linearGradient>
+       <radialGradient id="g2"><stop offset="0%" stop-color="blue"/></radialGradient>
+       <clipPath id="c1"><rect width="50" height="50"/></clipPath>
+       <mask id="m1"><rect width="100" height="100" fill="white"/></mask>
+       <filter id="f1"><feGaussianBlur stdDeviation="2"/></filter>
+       <pattern id="p1" width="10" height="10"><rect width="5" height="5"/></pattern>
+       <marker id="k1" markerWidth="4" markerHeight="4"><path d="M0,0 L4,2 L0,4 Z"/></marker>
+     </svg>
+     <div id="still-deferred" style="display:none"><p>offscreen sibling</p></div>
+   </div>`,
+  async ({ subscribe }) => {
+    const viewer = await subscribe({ viewport_first: true });
+    const first = await viewer.next();
+    assert.equal(first.reset, true);
+    assert.equal(first.snapshot_viewport_complete, true);
+    const rows = viewportRows(first.nodes);
+    for (const defId of ['g1', 'g2', 'c1', 'm1', 'f1', 'p1', 'k1']) {
+      assert(rows.some(r => r.attrs.id === defId), `first-paint viewport snapshot must include SVG definition #${defId}`);
+    }
+    const sibling = rows.find(r => r.attrs.id === 'still-deferred');
+    assert(sibling?.extra.deferred, 'unrelated hidden sibling must remain deferred');
+  },
+  {},
+));

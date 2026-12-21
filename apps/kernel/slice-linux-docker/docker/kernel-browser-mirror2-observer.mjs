@@ -1252,7 +1252,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       };
       scan(document.getElementsByTagName('*'));
       if (document.head) show(document.head);
-      for (const element of document.querySelectorAll('style, link[rel~="stylesheet" i], svg defs, svg symbol')) show(element);
+      for (const element of document.querySelectorAll('style, link[rel~="stylesheet" i], svg defs, svg symbol, svg linearGradient, svg radialGradient, svg clipPath, svg mask, svg filter, svg pattern, svg marker')) show(element);
       return { scanned, shown, flow: new Map(), walked: false };
     };
     // A deferred element keeps its box while its children wait: [x, y, width, height] in document CSS px, the CSS
