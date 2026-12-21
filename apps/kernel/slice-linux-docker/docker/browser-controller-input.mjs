@@ -26,15 +26,20 @@ export class BrowserInputCapture {
         lease.active++;break;
       }
       const capture=this.visibilityBySession.get(sessionId),emulated=capture&&!capture.focusSuspended;
+      let disabled=false,failed=false;
       try {
-        if(emulated)await connection.send('Emulation.setFocusEmulationEnabled',{enabled:false},sessionId);
+        if(emulated){await connection.send('Emulation.setFocusEmulationEnabled',{enabled:false},sessionId);disabled=true;}
         const focused=await read();
         if(capture&&focused===false)capture.focusSuspended=true;
         return focused;
+      } catch(error) {
+        failed=true;throw error;
       } finally {
         try {
-          if(emulated&&!capture.focusSuspended&&lease&&!lease.closing&&this.displayLeases.get(sessionId)===lease)
-            await connection.send('Emulation.setFocusEmulationEnabled',{enabled:true},sessionId);
+          if(disabled&&!capture.focusSuspended&&lease&&!lease.closing&&this.displayLeases.get(sessionId)===lease){
+            const restore=connection.send('Emulation.setFocusEmulationEnabled',{enabled:true},sessionId);
+            await (failed?restore.catch(()=>{}):restore);
+          }
         } finally {if(lease&&!--lease.active)for(const wake of lease.waiters.splice(0))wake()}
       }
     });
@@ -88,9 +93,9 @@ export class BrowserInputCapture {
   async runHeld(connection,sessionId,operation,resumeFocus=true,knownVisible=false){
     const lease=this.displayLeases.get(sessionId);
     if(!lease)return this.runTransient(connection,sessionId,operation,false,knownVisible);
-    if(lease.closing){await lease.closed;return this.runHeld(connection,sessionId,operation,resumeFocus)}
+    if(lease.closing){await lease.closed;return this.runHeld(connection,sessionId,operation,resumeFocus,knownVisible)}
     await lease.ready;
-    if(lease.closing){await lease.closed;return this.runHeld(connection,sessionId,operation,resumeFocus)}
+    if(lease.closing){await lease.closed;return this.runHeld(connection,sessionId,operation,resumeFocus,knownVisible)}
     lease.active++;
     try{
       const capture=this.visibilityBySession.get(sessionId);
@@ -110,24 +115,29 @@ export class BrowserInputCapture {
     if (visible && !keepAlive) return operation();
     const capture = { visible };
     this.visibilityBySession.set(sessionId, capture);
-    let dialogOpened = false;
+    let dialogOpened = false, enabled = false, failed = false;
     const restore = async () => {
       try {
-        await connection.send("Emulation.setFocusEmulationEnabled", { enabled: false }, sessionId);
+        if (enabled) await connection.send("Emulation.setFocusEmulationEnabled", { enabled: false }, sessionId);
       } finally {
         if (this.visibilityBySession.get(sessionId) === capture) this.visibilityBySession.delete(sessionId);
       }
     };
     try {
       await connection.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
+      enabled = true;
       const result = await operation();
       dialogOpened = result?.dialogOpened === true;
       return result;
+    } catch (error) {
+      failed = true;
+      throw error;
     } finally {
       // Chromium applies the browser-side capture release immediately, but its
       // renderer reply waits for an open dialog. Return the dialog result so
       // the next same-tab operation can answer it, as with releaseObject.
       if (dialogOpened) void restore().catch(() => {});
+      else if (failed) await restore().catch(() => {});
       else await restore();
     }
   }
