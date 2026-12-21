@@ -18,15 +18,19 @@ export function FilesSplitter({ host, ratio, change, commit }: { readonly host: 
   useEffect(() => {
     const element = host.current
     if (!element) return
-    const measure = () => setWidth(element.getBoundingClientRect().width)
-    measure()
-    if (typeof ResizeObserver === "undefined") return
+    const measure = () => {
+      const next = element.getBoundingClientRect().width
+      if (next > 0) setWidth(next)
+    }
+    if (typeof ResizeObserver === "undefined") {
+      measure()
+      return
+    }
     const observer = new ResizeObserver(entries => {
       const entry = entries[entries.length - 1]
       const box = entry?.borderBoxSize?.[0]
-      if (box) setWidth(box.inlineSize)
-      else if (entry?.contentRect) setWidth(entry.contentRect.width)
-      else measure()
+      const next = box ? box.inlineSize : entry?.contentRect ? entry.contentRect.width : element.getBoundingClientRect().width
+      if (next > 0) setWidth(next)
     })
     observer.observe(element)
     return () => observer.disconnect()

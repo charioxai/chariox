@@ -12693,3 +12693,102 @@ test("1394 Wave 136: useWorkRowMotion skips layout reads/animations inside hidde
     window.matchMedia = prevMatchMedia
   }
 })
+
+test("1394 Wave 137: VaultSecretTable skips phone pick/anchor layout reads, FilesSplitter defers to ResizeObserver, and FilesColumns skips 0-width hidden layout", async () => {
+  const { VaultSecretTable } = await import("./programs/vault-secret-table.js")
+  const { FilesSplitter } = await import("./programs/files/files-splitter.js")
+  const { FilesColumns } = await import("./programs/files/files-columns.js")
+  const prevMatchMedia = window.matchMedia
+  const prevRO = globalThis.ResizeObserver
+  const prevWinRO = window.ResizeObserver
+
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  let roConstructs = 0
+  const roCallbacks: ResizeObserverCallback[] = []
+  class MockRO implements ResizeObserver {
+    private cb: ResizeObserverCallback
+    constructor(cb: ResizeObserverCallback) { roConstructs += 1; this.cb = cb; roCallbacks.push(cb) }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  globalThis.ResizeObserver = MockRO as unknown as typeof ResizeObserver
+  window.ResizeObserver = MockRO as unknown as typeof ResizeObserver
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+
+  let vaultRectReads = 0
+  let splitterRectReads = 0
+  const origRect = window.Element.prototype.getBoundingClientRect
+  window.Element.prototype.getBoundingClientRect = function (...args) {
+    if ((this as HTMLElement).hasAttribute?.("data-vault-entry")) vaultRectReads += 1
+    if ((this as HTMLElement).hasAttribute?.("data-files-splitter-host")) splitterRectReads += 1
+    return origRect.apply(this, args)
+  }
+
+  try {
+    // 1) VaultSecretTable on phone skips pick() getBoundingClientRect and anchor follow effect.
+    const picked: string[] = []
+    const entry = { id: "v1", name: "API Key", kind: "API key", hosts: ["example.com"], createdAt: 1700000000000 } as unknown as Parameters<typeof VaultSecretTable>[0]["entries"][number]
+    const kernel = { id: "k1", name: "Phone", projects: [] } as unknown as Parameters<typeof VaultSecretTable>[0]["kernel"]
+    await act(async () => {
+      root.render(<VaultSecretTable entries={[entry]} kernel={kernel} expanded={null} choose={(id, action) => picked.push(`${id}:${action}`)} detail={() => <div />} close={() => {}} />)
+    })
+    const btn = host.querySelector<HTMLButtonElement>('[data-vault-entry="v1"]')!
+    await act(async () => { btn.click() })
+    assert.deepEqual(picked, ["v1:details"])
+    assert.equal(vaultRectReads, 0, "phone VaultSecretTable pick must not call getBoundingClientRect")
+    await act(async () => {
+      root.render(<VaultSecretTable entries={[entry]} kernel={kernel} expanded="v1" choose={() => {}} detail={() => <div>Detail</div>} close={() => {}} />)
+    })
+    assert.equal(vaultRectReads, 0, "phone VaultSecretTable expanded effect must not call getBoundingClientRect")
+
+    // 2) FilesSplitter defers initial mount width read to ResizeObserver and ignores 0-width hidden resizes.
+    function SplitterHarness() {
+      const ref = useRef<HTMLDivElement | null>(null)
+      return <div ref={ref} data-files-splitter-host=""><FilesSplitter host={ref} ratio={0.55} change={() => {}} commit={() => {}} /></div>
+    }
+    await act(async () => { root.render(<SplitterHarness />) })
+    assert.equal(splitterRectReads, 0, "FilesSplitter must defer mount measurement to ResizeObserver when available")
+
+    // 3) FilesColumns reuses one ResizeObserver across folder changes and skips 0-width hidden follow().
+    const roBeforeCols = roConstructs
+    const ctx = {
+      selected: new Set<string>(),
+      cut: new Set<string>(),
+      pick: () => {},
+      open: () => {},
+      menu: () => {},
+      drag: { dragging: new Set<string>(), over: null, hint: null, start: () => {}, end: () => {}, target: () => ({}) },
+    } as unknown as Parameters<typeof FilesColumns>[0]["context"]
+    const reads = new Map<string, Parameters<typeof FilesColumns>[0]["reads"] extends ReadonlyMap<string, infer V> ? V : never>([
+      ["/", { listing: { entries: [] }, loading: false, refusal: null } as never],
+      ["/sub", { listing: { entries: [] }, loading: false, refusal: null } as never],
+    ])
+    await act(async () => { root.render(<FilesColumns chain={["/"]} reads={reads} active={null} context={ctx} viewer={null} />) })
+    assert.equal(roConstructs - roBeforeCols, 1, "FilesColumns constructs one ResizeObserver on mount")
+    const strip = host.querySelector<HTMLElement>(".files-columns")!
+    assert.equal((strip.lastElementChild as HTMLElement).style.flexBasis, "", "0-width hidden FilesColumns must not write inline flexBasis")
+    await act(async () => { root.render(<FilesColumns chain={["/", "/sub"]} reads={reads} active={null} context={ctx} viewer={null} />) })
+    assert.equal(roConstructs - roBeforeCols, 1, "FilesColumns must reuse its ResizeObserver across folder changes")
+  } finally {
+    window.Element.prototype.getBoundingClientRect = origRect
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    globalThis.ResizeObserver = prevRO
+    window.ResizeObserver = prevWinRO
+  }
+})

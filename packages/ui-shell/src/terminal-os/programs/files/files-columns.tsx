@@ -57,21 +57,23 @@ export function FilesColumns({ chain, reads, active, context, viewer }: { readon
   // The newest column is the one the person works in, so the strip follows it. The last column takes the width that leaves the others whole, so no column is cut at the left edge.
   const follow = () => {
     const element = strip.current
-    if (!element) return
+    if (!element || element.clientWidth === 0) return
     const smallest = active ? previewWidth : columnWidth
     const width = `${smallest + ((((element.clientWidth - smallest) % columnWidth) + columnWidth) % columnWidth)}px`
     const last = element.lastElementChild as HTMLElement | null
     for (const child of element.children) (child as HTMLElement).style.flexBasis = child === last ? width : ""
     element.scrollLeft = element.scrollWidth
   }
-  useLayoutEffect(follow, [folder, active])
+  const followRef = useRef(follow)
+  followRef.current = follow
+  useLayoutEffect(() => { followRef.current() }, [folder, active])
   useEffect(() => {
     const element = strip.current
     if (!element || typeof ResizeObserver === "undefined") return
-    const watch = new ResizeObserver(follow)
+    const watch = new ResizeObserver(() => { followRef.current() })
     watch.observe(element)
     return () => watch.disconnect()
-  }, [folder, active])
+  }, [])
   return <div ref={strip} className="files-columns">
     {chain.map((path, index) => <Column key={path} path={path} trail={chain[index + 1] ?? active} read={reads.get(path)!} stateKey={columnStateKey(path, context)} contextRef={contextRef} />)}
     {active ? <div className="files-column files-preview">{viewer}</div> : null}

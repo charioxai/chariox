@@ -51,7 +51,7 @@ export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel
   // The entry that was open until the last click keeps its row until it has shrunk away.
   const [closing, setClosing] = useState<string | null>(null)
   const [seen, setSeen] = useState(expanded)
-  if (seen !== expanded) { setSeen(expanded); if (seen && !reducedMotion()) setClosing(seen) }
+  if (seen !== expanded) { setSeen(expanded); if (!phone && seen && !reducedMotion()) setClosing(seen) }
   const scroller = useRef<HTMLDivElement>(null)
   const anchor = useRef<{ readonly id: string; readonly top: number } | null>(null)
   const nameButton = (id: string) => [...(scroller.current?.querySelectorAll<HTMLElement>("[data-vault-entry]") ?? [])].find(button => button.dataset.vaultEntry === id)
@@ -59,7 +59,7 @@ export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel
   // A size observer runs after each frame's layout and before its paint, so no frame shows the row displaced.
   useLayoutEffect(() => {
     const held = anchor.current
-    if (!held) return
+    if (!held || phone) { anchor.current = null; return }
     const follow = () => {
       const row = nameButton(held.id)
       const parent = row && scrollParent(row)
@@ -74,8 +74,13 @@ export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel
     let frame = window.requestAnimationFrame(function again() { follow(); frame = window.requestAnimationFrame(again) })
     const done = window.setTimeout(() => { observer.disconnect(); window.cancelAnimationFrame(frame); if (anchor.current === held) anchor.current = null }, 320)
     return () => { observer.disconnect(); window.cancelAnimationFrame(frame); window.clearTimeout(done) }
-  }, [expanded])
-  const pick = (id: string, action: VaultEntryAction) => { const row = nameButton(id); anchor.current = row ? { id, top: row.getBoundingClientRect().top } : null; choose(id, action) }
+  }, [expanded, phone])
+  const pick = (id: string, action: VaultEntryAction) => {
+    if (phone) { anchor.current = null; choose(id, action); return }
+    const row = nameButton(id)
+    anchor.current = row ? { id, top: row.getBoundingClientRect().top } : null
+    choose(id, action)
+  }
   const creatorOf = (entry: VaultEntry) => {
     const creator = kernel.projects?.flatMap(project => project.rooms).flatMap(room => room.agents).find(agent => agent.id === entry.creator)?.name ?? entry.creator ?? "Owner"
     return [creator, entry.provider].filter(Boolean).join(" · ")
