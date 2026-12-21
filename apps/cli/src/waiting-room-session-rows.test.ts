@@ -4,16 +4,16 @@ import { roomListTimestampLabel } from "@chariox/kernel-client/room-list-activit
 
 import type { SessionListEntry } from "./sessions.js"
 import {
-  MAX_VISIBLE_WAITING_ROOM_SESSIONS,
-  waitingRoomMenuMinWidth,
-  waitingRoomPreviewSessions,
+  MAX_VISIBLE_WAITING_ROOM_SESSIONS as MAX_VISIBLE_ROOM_LIST_SESSIONS,
+  waitingRoomMenuMinWidth as roomListMenuMinWidth,
+  waitingRoomPreviewSessions as roomListPreviewSessions,
   sessionLastActiveMs,
-  waitingRoomSessionRows,
-  waitingRoomSessionTitleWidth,
-  waitingRoomSessions,
+  waitingRoomSessionRows as buildSessionRows,
+  waitingRoomSessionTitleWidth as roomListSessionTitleWidth,
+  waitingRoomSessions as roomListSessions,
 } from "./waiting-room-session-rows.js"
 
-test("waiting room session rows render active sessions with stable columns", () => {
+test("room list session rows render active sessions with stable columns", () => {
   const sessions = [
     session({ id: "session-old", last_activity_at_ms: Date.UTC(2026, 0, 1, 10, 0), last_used_at_ms: Date.UTC(2026, 0, 1, 10, 0) }),
     session({
@@ -37,7 +37,7 @@ test("waiting room session rows render active sessions with stable columns", () 
     }),
   ]
 
-  const rows = waitingRoomSessionRows(
+  const rows = buildSessionRows(
     { focus: "session", sessionIndex: 0 },
     sessions,
     { inventoryLoading: false, loadingText: "loading", titleWidth: 32 },
@@ -54,8 +54,8 @@ test("waiting room session rows render active sessions with stable columns", () 
   assert.equal(rows[1]?.focused, true)
 })
 
-test("waiting room session rows surface active and queued prompt counts", () => {
-  const rows = waitingRoomSessionRows(
+test("room list session rows surface active and queued prompt counts", () => {
+  const rows = buildSessionRows(
     { focus: "session", sessionIndex: 0 },
     [
       session({
@@ -77,8 +77,8 @@ test("waiting room session rows surface active and queued prompt counts", () => 
   assert.equal(rows[1]?.columns?.[2]?.trim(), "1 top-level agent working, 1 active prompt, 2 queued prompts")
 })
 
-test("waiting room session rows render queued-only sessions as queued, not working", () => {
-  const rows = waitingRoomSessionRows(
+test("room list session rows render queued-only sessions as queued, not working", () => {
+  const rows = buildSessionRows(
     { focus: "session", sessionIndex: 0 },
     [
       session({
@@ -100,7 +100,7 @@ test("waiting room session rows render queued-only sessions as queued, not worki
   assert.equal(rows[1]?.columns?.[2]?.trim(), "1 queued prompt")
 })
 
-test("waiting room session rows render done status for unread idle output", () => {
+test("room list session rows render done status for unread idle output", () => {
   const sessions = [
     session({
       id: "session-done",
@@ -116,7 +116,7 @@ test("waiting room session rows render done status for unread idle output", () =
     }),
   ]
 
-  const rows = waitingRoomSessionRows(
+  const rows = buildSessionRows(
     { focus: "session", sessionIndex: 0 },
     sessions,
     { inventoryLoading: false, loadingText: "loading", titleWidth: 32 },
@@ -128,8 +128,8 @@ test("waiting room session rows render done status for unread idle output", () =
   assert.equal(rows[1]?.columns?.[2]?.trim(), "-")
 })
 
-test("waiting room session rows render mixed status for active work with unread idle output", () => {
-  const rows = waitingRoomSessionRows(
+test("room list session rows render mixed status for active work with unread idle output", () => {
+  const rows = buildSessionRows(
     { focus: "session", sessionIndex: 0 },
     [
       session({
@@ -153,21 +153,21 @@ test("waiting room session rows render mixed status for active work with unread 
   assert.equal(rows[1]?.columns?.[0]?.trim(), "Working+Done")
 })
 
-test("waiting room session rows render loading and empty states", () => {
-  assert.deepEqual(waitingRoomSessionRows(
+test("room list session rows render loading and empty states", () => {
+  assert.deepEqual(buildSessionRows(
     { focus: "join-sessions", sessionIndex: 0 },
     [],
     { inventoryLoading: true, loadingText: "loading..", titleWidth: 24 },
   ).map((row) => row.id), ["sessions-loading"])
 
-  assert.deepEqual(waitingRoomSessionRows(
+  assert.deepEqual(buildSessionRows(
     { focus: "join-sessions", sessionIndex: 0 },
     [],
     { inventoryLoading: false, loadingText: "loading", titleWidth: 24 },
   ).map((row) => row.id), ["no-sessions"])
 })
 
-test("waiting room session rows surface aggregate home-proxy recovery", () => {
+test("room list session rows surface aggregate home-proxy recovery", () => {
   const sessions = [
     session({
       id: "session-tools",
@@ -187,7 +187,7 @@ test("waiting room session rows surface aggregate home-proxy recovery", () => {
     }),
   ]
 
-  const rows = waitingRoomSessionRows(
+  const rows = buildSessionRows(
     { focus: "session", sessionIndex: 0 },
     sessions,
     { inventoryLoading: false, loadingText: "loading", titleWidth: 32 },
@@ -203,7 +203,7 @@ test("waiting room session rows surface aggregate home-proxy recovery", () => {
   )
 })
 
-test("waiting room session helpers filter, sort, and size preview rows", () => {
+test("room list session helpers filter, sort, and size preview rows", () => {
   const sessions = [
     session({ id: "ended", status: "Ended", last_prompt_sent_at_ms: Date.UTC(2026, 0, 6) }),
     session({ id: "prompt", last_prompt_sent_at_ms: Date.UTC(2026, 0, 5) }),
@@ -212,18 +212,18 @@ test("waiting room session helpers filter, sort, and size preview rows", () => {
     session({ id: "created", created_at_ms: Date.UTC(2026, 0, 2), last_used_at_ms: null }),
   ]
 
-  assert.deepEqual(waitingRoomSessions(sessions).map((entry) => entry.id), [
+  assert.deepEqual(roomListSessions(sessions).map((entry) => entry.id), [
     "activity",
     "created",
     "last-used",
     "prompt",
   ])
-  assert.equal(waitingRoomPreviewSessions(sessions).length, MAX_VISIBLE_WAITING_ROOM_SESSIONS)
-  assert.equal(waitingRoomSessionTitleWidth(sessions) >= 24, true)
-  assert.equal(waitingRoomMenuMinWidth(sessions) > waitingRoomSessionTitleWidth(sessions), true)
+  assert.equal(roomListPreviewSessions(sessions).length, MAX_VISIBLE_ROOM_LIST_SESSIONS)
+  assert.equal(roomListSessionTitleWidth(sessions) >= 24, true)
+  assert.equal(roomListMenuMinWidth(sessions) > roomListSessionTitleWidth(sessions), true)
 })
 
-test("waiting room session recency uses only semantic activity or creation", () => {
+test("room list session recency uses only semantic activity or creation", () => {
   assert.equal(sessionLastActiveMs(session({
     last_prompt_sent_at_ms: 40,
     last_activity_at_ms: 30,

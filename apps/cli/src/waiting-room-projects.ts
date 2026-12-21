@@ -29,9 +29,70 @@ export function projectSelectionFromId(selectionId: string, name?: string): Sess
 }
 
 export function waitingRoomProjectOptions(
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
+  projects: readonly RoomListProjectSummary[] | undefined,
   workspaceId?: string | null,
-): Array<{ id: string; label: string; project?: WaitingRoomProjectSummary }> {
+): Array<{ id: string; label: string; project?: RoomListProjectSummary }> {
+  return projectOptions(projects, workspaceId)
+}
+
+export function normalizeWaitingRoomProjectSelectionId(
+  selectionId: string | null | undefined,
+  projects: readonly RoomListProjectSummary[] | undefined,
+  workspaceId?: string | null,
+): string {
+  const options = projectOptions(projects, workspaceId)
+  return options.some((option) => option.id === selectionId)
+    ? selectionId!
+    : DEFAULT_PROJECT_SELECTION_ID
+}
+
+export function cycleWaitingRoomProjectSelectionId(
+  selectionId: string,
+  projects: readonly RoomListProjectSummary[] | undefined,
+  delta: number,
+  workspaceId?: string | null,
+): string {
+  const options = projectOptions(projects, workspaceId)
+  const index = Math.max(0, options.findIndex((option) => option.id === selectionId))
+  return options[modulo(index + delta, options.length)]?.id ?? DEFAULT_PROJECT_SELECTION_ID
+}
+
+export function describeWaitingRoomProjectSelection(
+  selectionId: string,
+  projects: readonly RoomListProjectSummary[] | undefined,
+  workspaceId?: string | null,
+): string {
+  return projectOptions(projects, workspaceId)
+    .find((option) => option.id === selectionId)?.label ?? "Auto"
+}
+
+export function sessionsForProject(
+  sessions: readonly SessionListEntry[],
+  projectId: string,
+): SessionListEntry[] {
+  return sessions.filter((session) => session.project_id === projectId)
+}
+
+export function activeWaitingRoomProjects(
+  projects: readonly RoomListProjectSummary[] | undefined,
+): RoomListProjectSummary[] {
+  return (projects ?? [])
+    .filter((project) => project.status === "active")
+    .sort(compareActiveProjects)
+}
+
+export function archivedWaitingRoomProjects(
+  projects: readonly RoomListProjectSummary[] | undefined,
+): RoomListProjectSummary[] {
+  return (projects ?? [])
+    .filter((project) => project.status === "archived")
+    .sort((left, right) => (right.archived_at_ms ?? right.updated_at_ms) - (left.archived_at_ms ?? left.updated_at_ms))
+}
+
+function projectOptions(
+  projects: readonly RoomListProjectSummary[] | undefined,
+  workspaceId?: string | null,
+): Array<{ id: string; label: string; project?: RoomListProjectSummary }> {
   const existing = (projects ?? [])
     .filter((project) => project.status === "active")
     .sort(compareActiveProjects)
@@ -46,66 +107,12 @@ export function waitingRoomProjectOptions(
   ]
 }
 
-export function normalizeWaitingRoomProjectSelectionId(
-  selectionId: string | null | undefined,
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
-  workspaceId?: string | null,
-): string {
-  const options = waitingRoomProjectOptions(projects, workspaceId)
-  return options.some((option) => option.id === selectionId)
-    ? selectionId!
-    : DEFAULT_PROJECT_SELECTION_ID
-}
-
-export function cycleWaitingRoomProjectSelectionId(
-  selectionId: string,
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
-  delta: number,
-  workspaceId?: string | null,
-): string {
-  const options = waitingRoomProjectOptions(projects, workspaceId)
-  const index = Math.max(0, options.findIndex((option) => option.id === selectionId))
-  return options[modulo(index + delta, options.length)]?.id ?? DEFAULT_PROJECT_SELECTION_ID
-}
-
-export function describeWaitingRoomProjectSelection(
-  selectionId: string,
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
-  workspaceId?: string | null,
-): string {
-  return waitingRoomProjectOptions(projects, workspaceId)
-    .find((option) => option.id === selectionId)?.label ?? "Auto"
-}
-
-export function sessionsForProject(
-  sessions: readonly SessionListEntry[],
-  projectId: string,
-): SessionListEntry[] {
-  return sessions.filter((session) => session.project_id === projectId)
-}
-
-export function activeWaitingRoomProjects(
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
-): WaitingRoomProjectSummary[] {
-  return (projects ?? [])
-    .filter((project) => project.status === "active")
-    .sort(compareActiveProjects)
-}
-
-export function archivedWaitingRoomProjects(
-  projects: readonly WaitingRoomProjectSummary[] | undefined,
-): WaitingRoomProjectSummary[] {
-  return (projects ?? [])
-    .filter((project) => project.status === "archived")
-    .sort((left, right) => (right.archived_at_ms ?? right.updated_at_ms) - (left.archived_at_ms ?? left.updated_at_ms))
-}
-
 function modulo(value: number, size: number): number {
   if (size <= 0) return 0
   return ((value % size) + size) % size
 }
 
-function compareActiveProjects(left: WaitingRoomProjectSummary, right: WaitingRoomProjectSummary): number {
+function compareActiveProjects(left: RoomListProjectSummary, right: RoomListProjectSummary): number {
   return Number(right.pinned === true) - Number(left.pinned === true)
     || (left.pinned && right.pinned
       ? (left.pinned_at_ms ?? Number.MAX_SAFE_INTEGER) - (right.pinned_at_ms ?? Number.MAX_SAFE_INTEGER)

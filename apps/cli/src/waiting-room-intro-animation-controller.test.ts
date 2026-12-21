@@ -1,10 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { createWaitingRoomIntroAnimationController } from "./waiting-room-intro-animation-controller.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import { createWaitingRoomIntroAnimationController as createIntroAnimationController } from "./waiting-room-intro-animation-controller.js"
+import type { WaitingRoomState as RoomListState } from "./waiting-room-types.js"
 
-test("waiting room intro animation advances while detached", () => {
+test("room list intro animation advances while detached", () => {
   const harness = createHarness()
 
   harness.controller.tick()
@@ -13,7 +13,7 @@ test("waiting room intro animation advances while detached", () => {
   assert.deepEqual(harness.calls(), ["set:1", "rebuild"])
 })
 
-test("waiting room intro animation is idle when attached", () => {
+test("room list intro animation is idle when attached", () => {
   const harness = createHarness({ attached: true })
 
   harness.controller.tick()
@@ -22,7 +22,7 @@ test("waiting room intro animation is idle when attached", () => {
   assert.deepEqual(harness.calls(), [])
 })
 
-test("waiting room intro animation is idle after the intro completes", () => {
+test("room list intro animation is idle after the intro completes", () => {
   const harness = createHarness({ introStep: 12 })
 
   harness.controller.tick()
@@ -31,7 +31,7 @@ test("waiting room intro animation is idle after the intro completes", () => {
   assert.deepEqual(harness.calls(), [])
 })
 
-test("waiting room intro animation starts and stops one interval", () => {
+test("room list intro animation starts and stops one interval", () => {
   const harness = createHarness()
 
   harness.controller.start()
@@ -48,7 +48,7 @@ function createHarness(options: {
 } = {}) {
   const calls: string[] = []
   let state = startState(options.introStep ?? 0)
-  const controller = createWaitingRoomIntroAnimationController<string>({
+  const controller = createIntroAnimationController<string>({
     intervalMs: 90,
     scheduleInterval: (_callback, intervalMs) => {
       calls.push(`interval:${intervalMs}`)
@@ -75,7 +75,7 @@ function createHarness(options: {
   }
 }
 
-function startState(introStep: number): WaitingRoomState {
+function startState(introStep: number): RoomListState {
   return {
     focus: "new",
     sessionIndex: 0,

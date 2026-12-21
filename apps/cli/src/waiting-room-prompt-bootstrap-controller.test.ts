@@ -2,12 +2,12 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import {
-  createWaitingRoomPromptBootstrapController,
+  createWaitingRoomPromptBootstrapController as createPromptBootstrapController,
 } from "./waiting-room-prompt-bootstrap-controller.js"
 
-test("waiting-room prompt bootstrap starts one session and reports bootstrapped", async () => {
+test("room list prompt bootstrap starts one session and reports bootstrapped", async () => {
   let starts = 0
-  const controller = createWaitingRoomPromptBootstrapController({
+  const controller = createPromptBootstrapController({
     isAttached: () => false,
     startSessionFromWaitingRoomDefaults: async () => {
       starts += 1
@@ -19,14 +19,14 @@ test("waiting-room prompt bootstrap starts one session and reports bootstrapped"
   assert.equal(starts, 1)
 })
 
-test("waiting-room prompt bootstrap guards duplicate submits while pending", async () => {
+test("room list prompt bootstrap guards duplicate submits while pending", async () => {
   let resolveStart!: () => void
   const startBlocked = new Promise<void>((resolve) => {
     resolveStart = resolve
   })
   let starts = 0
   const flashes: string[] = []
-  const controller = createWaitingRoomPromptBootstrapController({
+  const controller = createPromptBootstrapController({
     isAttached: () => false,
     startSessionFromWaitingRoomDefaults: async () => {
       starts += 1
@@ -45,10 +45,10 @@ test("waiting-room prompt bootstrap guards duplicate submits while pending", asy
   assert.deepEqual(flashes, ["starting session"])
 })
 
-test("waiting-room prompt bootstrap handles start failures without throwing", async () => {
+test("room list prompt bootstrap handles start failures without throwing", async () => {
   const flashes: string[] = []
   const warnings: Array<Record<string, unknown>> = []
-  const controller = createWaitingRoomPromptBootstrapController({
+  const controller = createPromptBootstrapController({
     isAttached: () => false,
     startSessionFromWaitingRoomDefaults: async () => {
       throw new Error("create failed")
@@ -68,6 +68,6 @@ test("waiting-room prompt bootstrap handles start failures without throwing", as
 
 // MP-08 OWNER-19: editing a project name must never become a provider prompt.
 test("project-name entry is handled without bootstrapping a session", async () => {
-  const controller = createWaitingRoomPromptBootstrapController({ isAttached: () => false, startSessionFromWaitingRoomDefaults: async () => false, flashFooter: () => {} })
+  const controller = createPromptBootstrapController({ isAttached: () => false, startSessionFromWaitingRoomDefaults: async () => false, flashFooter: () => {} })
   assert.equal(await controller.bootstrap(), "handled")
 })

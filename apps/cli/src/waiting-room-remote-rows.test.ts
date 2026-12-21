@@ -1,18 +1,18 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { TERMINAL_LINK_OPEN_HINT } from "./external-url.js"
-import { formatWaitingRoomMenuRow } from "./waiting-room-menu-row.js"
+import { formatWaitingRoomMenuRow as formatMenuRow } from "./waiting-room-menu-row.js"
 
 import {
-  waitingRoomRemoteKernelCanDelete,
-  waitingRoomRemoteKernelIsAttachable,
-  waitingRoomRemoteKernels,
-  waitingRoomRemoteMachineCanDelete,
-  waitingRoomRemoteRows,
+  waitingRoomRemoteKernelCanDelete as canDeleteRemoteKernel,
+  waitingRoomRemoteKernelIsAttachable as isRemoteKernelAttachable,
+  waitingRoomRemoteKernels as remoteKernels,
+  waitingRoomRemoteMachineCanDelete as canDeleteRemoteMachine,
+  waitingRoomRemoteRows as buildRemoteRows,
 } from "./waiting-room-remote-rows.js"
 
-test("waiting room remote rows render relay status and cloud notices", () => {
-  const rows = waitingRoomRemoteRows(
+test("room list remote rows render relay status and cloud notices", () => {
+  const rows = buildRemoteRows(
     { focus: "relay", machineIndex: 0, remoteKernelIndex: 0 },
     {
       cloudNotice: "Opening Cloud.\nurl=https://cloud.example",
@@ -28,7 +28,7 @@ test("waiting room remote rows render relay status and cloud notices", () => {
   assert.equal(rows.find((row) => row.id === "machines-none")?.value, "waiting for relay connection")
 })
 
-test("waiting room remote rows render machine and kernel inventory", () => {
+test("room list remote rows render machine and kernel inventory", () => {
   const remote = {
     relay: { configured: true, connected: true, relay_url: "wss://relay.example" },
     machines: [{
@@ -70,7 +70,7 @@ test("waiting room remote rows render machine and kernel inventory", () => {
     }],
   }
 
-  const rows = waitingRoomRemoteRows(
+  const rows = buildRemoteRows(
     { focus: "remote-kernel", machineIndex: 0, remoteKernelIndex: 0 },
     remote,
     24,
@@ -87,8 +87,8 @@ test("waiting room remote rows render machine and kernel inventory", () => {
   assert.equal(rows.find((row) => row.id === "remote-kernel:kernel-2")?.value, "blocked no providers · next: run /machine kernels machine-2; enable remote access on cold-kernel or choose another kernel")
 })
 
-test("waiting room remote rows warn when machine kernels reject leases", () => {
-  const rows = waitingRoomRemoteRows(
+test("room list remote rows warn when machine kernels reject leases", () => {
+  const rows = buildRemoteRows(
     { focus: "machine", machineIndex: 0, remoteKernelIndex: 0 },
     {
       relay: { configured: true, connected: true },
@@ -116,8 +116,8 @@ test("waiting room remote rows warn when machine kernels reject leases", () => {
   assert.equal(rows.find((row) => row.id === "machine:machine-1")?.value, "1 kernel codex · ready=0/1 blocked=1 leased=0 · next: run /machine kernels machine-1; enable remote access on kernel-1 or choose another kernel")
 })
 
-test("waiting room remote rows distinguish provider and unknown readiness", () => {
-  const rows = waitingRoomRemoteRows(
+test("room list remote rows distinguish provider and unknown readiness", () => {
+  const rows = buildRemoteRows(
     { focus: "remote-kernel", machineIndex: 0, remoteKernelIndex: 0 },
     {
       relay: { configured: true, connected: true },
@@ -151,8 +151,8 @@ test("waiting room remote rows distinguish provider and unknown readiness", () =
   assert.equal(rows.find((row) => row.id === "remote-kernel:kernel-unknown")?.value, "unknown no providers · next: run /machine kernels machine-1; refresh unknown-kernel readiness or reconnect that kernel before launching agents")
 })
 
-test("waiting room remote rows flag kernels with missing provider accounts", () => {
-  const rows = waitingRoomRemoteRows(
+test("room list remote rows flag kernels with missing provider accounts", () => {
+  const rows = buildRemoteRows(
     { focus: "remote-kernel", machineIndex: 0, remoteKernelIndex: 0 },
     {
       relay: { configured: true, connected: true },
@@ -181,33 +181,33 @@ test("waiting room remote rows flag kernels with missing provider accounts", () 
   assert.equal(rows.find((row) => row.id === "remote-kernel:kernel-account")?.value, "needs-account codex · next: run /machine kernels machine-1; configure/import or refresh provider accounts on account-kernel")
 })
 
-test("waiting room remote helpers classify deletable and attachable inventory", () => {
-  assert.deepEqual(waitingRoomRemoteKernels({}), [])
-  assert.equal(waitingRoomRemoteMachineCanDelete({
+test("room list remote helpers classify deletable and attachable inventory", () => {
+  assert.deepEqual(remoteKernels({}), [])
+  assert.equal(canDeleteRemoteMachine({
     machine_id: "machine-1",
     online: false,
     kernel_count: 1,
   }), true)
-  assert.equal(waitingRoomRemoteKernelIsAttachable({
+  assert.equal(isRemoteKernelAttachable({
     kernel_id: "kernel-1",
     machine_id: "machine-1",
     accepting_remote_leases: false,
   }), false)
-  assert.equal(waitingRoomRemoteKernelIsAttachable({
+  assert.equal(isRemoteKernelAttachable({
     kernel_id: "kernel-1",
     machine_id: "machine-1",
     accepting_remote_leases: true,
     available_providers: ["codex"],
     provider_accounts: [{ provider: "codex", state: "not_configured" }],
   }), false)
-  assert.equal(waitingRoomRemoteKernelIsAttachable({
+  assert.equal(isRemoteKernelAttachable({
     kernel_id: "kernel-1",
     machine_id: "machine-1",
     accepting_remote_leases: true,
     available_providers: ["codex"],
     provider_accounts: [{ provider: "codex", state: "authenticated" }],
   }), true)
-  assert.equal(waitingRoomRemoteKernelCanDelete({
+  assert.equal(canDeleteRemoteKernel({
     kernel_id: "kernel-1",
     machine_id: "machine-1",
     accepting_remote_leases: false,
@@ -217,9 +217,9 @@ test("waiting room remote helpers classify deletable and attachable inventory", 
 })
 
 // MP-08 / MP-11: The real notice was clipped before its copy instruction.
-test("Cloud link gestures remain visible in narrow waiting-room rows", () => {
-  const rows = waitingRoomRemoteRows({ focus: "relay", machineIndex: 0, remoteKernelIndex: 0 }, { cloudNotice: TERMINAL_LINK_OPEN_HINT }, 24)
-  const visible = rows.filter(row => row.id.startsWith("cloud-notice:")).map(row => formatWaitingRoomMenuRow(row, 80)).join("\n")
+test("Cloud link gestures remain visible in narrow room list rows", () => {
+  const rows = buildRemoteRows({ focus: "relay", machineIndex: 0, remoteKernelIndex: 0 }, { cloudNotice: TERMINAL_LINK_OPEN_HINT }, 24)
+  const visible = rows.filter(row => row.id.startsWith("cloud-notice:")).map(row => formatMenuRow(row, 80)).join("\n")
   assert.match(visible, /Cmd-click/)
   assert.match(visible, /Terminal\.app: Cmd-double-click/)
   assert.match(visible, /Cmd-C/)

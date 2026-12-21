@@ -1,4 +1,6 @@
-export type WaitingRoomPromptBootstrapResult = "bootstrapped" | "handled" | "unhandled"
+type PromptBootstrapResult = "bootstrapped" | "handled" | "unhandled"
+
+export type WaitingRoomPromptBootstrapResult = PromptBootstrapResult
 
 export type WaitingRoomPromptBootstrapControllerDeps = {
   isAttached: () => boolean
@@ -10,21 +12,22 @@ export type WaitingRoomPromptBootstrapControllerDeps = {
 }
 
 export type WaitingRoomPromptBootstrapController = {
-  bootstrap(): Promise<WaitingRoomPromptBootstrapResult>
+  bootstrap(): Promise<PromptBootstrapResult>
 }
 
 export function createWaitingRoomPromptBootstrapController(
   deps: WaitingRoomPromptBootstrapControllerDeps,
 ): WaitingRoomPromptBootstrapController {
   const formatError = deps.formatError ?? ((error: unknown) => error instanceof Error ? error.message : String(error))
-  let inFlight: Promise<WaitingRoomPromptBootstrapResult> | null = null
+  let inFlight: Promise<PromptBootstrapResult> | null = null
 
   return {
     async bootstrap() {
       if (deps.isAttached()) {
         return "unhandled"
       }
-      if (!deps.startSessionFromWaitingRoomDefaults) {
+      const startSession = deps.startSessionFromWaitingRoomDefaults
+      if (!startSession) {
         return "unhandled"
       }
       if (deps.isSessionSelecting?.()) {
@@ -36,10 +39,10 @@ export function createWaitingRoomPromptBootstrapController(
         return "handled"
       }
 
-      inFlight = deps.startSessionFromWaitingRoomDefaults()
+      inFlight = startSession()
         .then(result => result === false ? "handled" as const : "bootstrapped" as const)
         .catch((error) => {
-          deps.warn?.("waiting-room prompt bootstrap failed", { error: formatError(error) })
+          deps.warn?.("room list prompt bootstrap failed", { error: formatError(error) })
           deps.flashFooter(formatError(error), "error")
           return "handled" as const
         })
