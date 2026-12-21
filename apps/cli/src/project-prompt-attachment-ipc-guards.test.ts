@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -58,6 +58,20 @@ test("prompt attachment transfer rejects NUL paths and non-regular FIFOs promptl
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test("prompt attachment transfer reads zero-stat virtual regular files to EOF", { skip: process.platform !== "linux" }, async () => {
+  const virtualPath = "/proc/version"
+  const info = await stat(virtualPath)
+  assert.equal(info.isFile(), true)
+  assert.equal(info.size, 0)
+  const expected = await readFile(virtualPath)
+  assert.ok(expected.length > 1)
+  const [inlined] = await preparePromptAttachmentsForSubmit(
+    [{ url: virtualPath, mime: "text/plain", filename: "version" }],
+    { inlineLocalFiles: true },
+  )
+  assert.equal(inlined?.contents_base64, expected.toString("base64"))
 })
 
 test("createMutableLocalIpcClient tracks duplicate listener registrations independently without leaking on dispose or swap", () => {

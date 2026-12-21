@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url"
 import type { PromptAttachmentPart } from "./cli-types.js"
 
 const MAX_INLINE_ATTACHMENT_BYTES = 32 * 1024 * 1024
+const READ_CHUNK_BYTES = 64 * 1024
 
 export type PromptAttachmentTransferOptions = {
   inlineLocalFiles: boolean
@@ -39,19 +40,23 @@ async function inlineAttachmentContents(attachment: PromptAttachmentPart): Promi
     if (info.size > MAX_INLINE_ATTACHMENT_BYTES) {
       throw new Error(`Prompt attachment exceeds ${MAX_INLINE_ATTACHMENT_BYTES} bytes: ${localPath}`)
     }
-    const buffer = Buffer.alloc(info.size + 1)
+    // Read until EOF rather than trusting stat.size: virtual regular files like /proc/* report size 0.
+    const chunks: Buffer[] = []
     let total = 0
-    while (total < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total)
+    while (true) {
+      const remaining = MAX_INLINE_ATTACHMENT_BYTES + 1 - total
+      const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, remaining))
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null)
       if (bytesRead === 0) break
       total += bytesRead
-    }
-    if (total > MAX_INLINE_ATTACHMENT_BYTES) {
-      throw new Error(`Prompt attachment exceeds ${MAX_INLINE_ATTACHMENT_BYTES} bytes: ${localPath}`)
+      if (total > MAX_INLINE_ATTACHMENT_BYTES) {
+        throw new Error(`Prompt attachment exceeds ${MAX_INLINE_ATTACHMENT_BYTES} bytes: ${localPath}`)
+      }
+      chunks.push(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead))
     }
     return {
       ...attachment,
-      contents_base64: buffer.subarray(0, total).toString("base64"),
+      contents_base64: Buffer.concat(chunks, total).toString("base64"),
     }
   } finally {
     await handle.close()
