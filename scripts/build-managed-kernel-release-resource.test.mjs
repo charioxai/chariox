@@ -237,23 +237,33 @@ if [ "$1" = buildx ] && [ "$2" = build ]; then
   done
   [ -n "$destination" ] || exit 97
   mkdir "$destination"
-  printf 'kernel\\n' > "$destination/chariox-kernel"
+  '${process.execPath}' --input-type=module -e '
+    import { writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    import { createMinimalLinuxElfFixture } from ${JSON.stringify(pathToFileURL(join(repositoryRoot, "scripts/lib/linux-elf-fixture.mjs")).href)};
+    const dest = process.argv[1];
+    for (const [name, marker] of [
+      ["chariox-kernel", "kernel"],
+      ["chariox-managed-bootstrap", "bootstrap"],
+      ["chariox-relay", "relay"],
+      ["chariox-app-package", "app package"],
+      ["chariox-app-wasm-worker", "app wasm worker"],
+      ["chariox-app-node-worker", "app node worker"],
+      ["chariox", "chariox CLI"],
+    ]) writeFileSync(join(dest, name), createMinimalLinuxElfFixture("linux-x64", "executable", marker));
+    for (const [name, marker] of [
+      ["libavcodec.so.61", "libavcodec"],
+      ["libavutil.so.59", "libavutil"],
+      ["libva.so.2", "libva"],
+      ["libva-drm.so.2", "libva-drm"],
+      ["libdrm.so.2", "libdrm"],
+    ]) writeFileSync(join(dest, name), createMinimalLinuxElfFixture("linux-x64", "codec", marker));
+  ' "$destination"
   case "$scenario" in
     source-commit-missing) ;;
     source-commit-mismatch) printf '0000000000000000000000000000000000000000\\n' > "$destination/chariox-kernel.source-commit" ;;
     *) [ -z "$source_commit_arg" ] || printf '%s\\n' "$source_commit_arg" > "$destination/chariox-kernel.source-commit" ;;
   esac
-  printf 'bootstrap\\n' > "$destination/chariox-managed-bootstrap"
-  printf 'relay\\n' > "$destination/chariox-relay"
-  printf 'app package\\n' > "$destination/chariox-app-package"
-  printf 'app wasm worker\\n' > "$destination/chariox-app-wasm-worker"
-  printf 'app node worker\\n' > "$destination/chariox-app-node-worker"
-  printf 'chariox CLI\\n' > "$destination/chariox"
-  printf 'libavcodec\\n' > "$destination/libavcodec.so.61"
-  printf 'libavutil\\n' > "$destination/libavutil.so.59"
-  printf 'libva\\n' > "$destination/libva.so.2"
-  printf 'libva-drm\\n' > "$destination/libva-drm.so.2"
-  printf 'libdrm\\n' > "$destination/libdrm.so.2"
   printf 'GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\\n' > "$destination/COPYING.LGPLv2.1"
   printf 'MIT License\\n' > "$destination/COPYING.VAAPI-MIT"
   printf 'FFmpeg 7.1.6 notice\\n' > "$destination/FFMPEG-NOTICE.txt"

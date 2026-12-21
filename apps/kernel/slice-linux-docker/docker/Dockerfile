@@ -127,6 +127,7 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
           && CARGO_BUILD_JOBS="$CHARIOX_CARGO_BUILD_JOBS" CARGO_INCREMENTAL=0 cargo build --locked --release --package chariox-app-package --bin chariox-app-package \
           && CARGO_BUILD_JOBS="$CHARIOX_CARGO_BUILD_JOBS" CARGO_INCREMENTAL=0 cargo build --locked --release --package chariox-app-wasm-worker --bin chariox-app-wasm-worker \
           && CARGO_BUILD_JOBS="$CHARIOX_CARGO_BUILD_JOBS" CARGO_INCREMENTAL=0 cargo build --locked --release --package chariox-app-node-worker --bin chariox-app-node-worker \
+          && CHARIOX_GLIBC_FLOOR=2.36 CHARIOX_GLIBCXX_FLOOR=3.4.30 bash apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh target/release/chariox-kernel target/release/chariox-managed-bootstrap target/release/chariox-relay target/release/chariox-app-package target/release/chariox-app-wasm-worker target/release/chariox-app-node-worker \
           && profile_dir="release" \
           ;; \
         dev) \

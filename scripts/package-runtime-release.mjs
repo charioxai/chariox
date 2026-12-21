@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { bootArtifacts } from '../deploy/runtime-release/boot-release.mjs'
+import { assertLinuxElfPortability } from './lib/linux-elf-portability.mjs'
 
 // Run on the release signer. Lane drills use an ephemeral TEST key only.
 const options = Object.fromEntries(process.argv.slice(2).reduce((pairs, arg, i, args) => i % 2 ? pairs : [...pairs, [arg, args[i + 1]]], []))
@@ -23,6 +24,21 @@ if (git(['status', '--porcelain']).length) throw new Error('release source workt
 const sourceCommit = git(['rev-parse', 'HEAD'])
 const sourceTree = git(['rev-parse', 'HEAD^{tree}'])
 const sha = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`
+const glibcFloor = process.env.CHARIOX_GLIBC_FLOOR || undefined
+const glibcxxFloor = process.env.CHARIOX_GLIBCXX_FLOOR || undefined
+for (const [flag, kind] of [
+  ['kernel', 'executable'], ['bootstrap', 'executable'], ['app-package', 'executable'],
+  ['worker', 'executable'], ['node-worker', 'executable'], ['relay', 'executable'],
+  ['avcodec', 'codec'], ['avutil', 'codec'], ['libva', 'codec'], ['libva-drm', 'codec'], ['libdrm', 'codec'],
+]) {
+  await assertLinuxElfPortability(options[`--${flag}`], {
+    platform: 'linux-x64',
+    glibcFloor,
+    glibcxxFloor,
+    kind,
+    label: flag,
+  })
+}
 const kernel = await readFile(options['--kernel'])
 const bootstrap = await readFile(options['--bootstrap'])
 const appPackage = await readFile(options['--app-package'])

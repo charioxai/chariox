@@ -29,6 +29,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { relativeFile, sha256, stableJson } from './release-files.mjs';
+import { assertLinuxElfPortability } from './lib/linux-elf-portability.mjs';
 import { SLICE_DOCKERFILE, sliceDockerfileInputs, sliceInputRoot, validateSliceBuildContext } from './slice-build-context.mjs';
 
 export const SCHEMA = 'chariox.release-bundle.v1';
@@ -225,6 +226,27 @@ export async function assemble(options) {
   }
   const unexpected = (await files(executables)).filter(path => !inputs.some(([, expected]) => expected === path));
   if (unexpected.length) fail(`--executables has files a ${options.platform} bundle does not ship: ${unexpected.join(', ')}`);
+  if (options.platform.startsWith('linux-')) {
+    for (const [source, path] of executableInputs) {
+      await assertLinuxElfPortability(source, {
+        platform: options.platform,
+        glibcFloor: options.glibcFloor,
+        glibcxxFloor: options.glibcxxFloor,
+        kind: 'executable',
+        label: path,
+      });
+    }
+    for (const [source, path] of libraryInputs) {
+      if (!/\.so(?:\.\d+)*$/.test(path)) continue;
+      await assertLinuxElfPortability(source, {
+        platform: options.platform,
+        glibcFloor: options.glibcFloor,
+        glibcxxFloor: options.glibcxxFloor,
+        kind: 'codec',
+        label: path,
+      });
+    }
+  }
   let macosSigning = null;
   if (options.platform.startsWith('darwin-')) {
     if (!options.macosSigningReceipt) fail('a macOS bundle needs --macos-signing-receipt from scripts/sign-macos-release.mjs');
@@ -333,7 +355,7 @@ export async function signBundle(bundle, signingKey) {
 
 const COMMANDS = {
   'slice-context': ['source-root', 'source-commit', 'output'],
-  assemble: ['platform', 'version', 'source-commit', 'executables', 'slice-build-context', 'builtin-apps-dir', 'macos-signing-receipt', 'source-root', 'output'],
+  assemble: ['platform', 'version', 'source-commit', 'executables', 'slice-build-context', 'builtin-apps-dir', 'macos-signing-receipt', 'glibc-floor', 'glibcxx-floor', 'source-root', 'output'],
   sign: ['bundle', 'signing-key'],
   verify: ['bundle', 'public-key'],
 };

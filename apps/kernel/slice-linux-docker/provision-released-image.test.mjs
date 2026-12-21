@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
+import { createMinimalLinuxElfFixture } from "../../../scripts/lib/linux-elf-fixture.mjs"
 import { assemble, exportSliceBuildContext, PLATFORMS, SLICE_CONTEXT } from "../../../scripts/release-bundle.mjs"
 
 const sliceDirectory = dirname(fileURLToPath(import.meta.url))
@@ -203,11 +204,11 @@ test("a normal assembled Linux bundle can build its first Room image on an empty
   const executables = join(root, "executables")
   await mkdir(join(executables, "bin"), { recursive: true })
   for (const name of PLATFORMS["linux-x64"].bin)
-    await writeFile(join(executables, "bin", name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    await writeFile(join(executables, "bin", name), createMinimalLinuxElfFixture("linux-x64", "executable", name), { mode: 0o755 })
   for (const rel of PLATFORMS["linux-x64"].lib) {
     const dest = join(executables, "lib", rel)
     await mkdir(dirname(dest), { recursive: true })
-    await writeFile(dest, "stub-codec\n", { mode: 0o644 })
+    await writeFile(dest, /\.so(?:\.\d+)*$/.test(rel) ? createMinimalLinuxElfFixture("linux-x64", "codec", rel) : "stub-codec\n", { mode: 0o644 })
   }
   const output = join(root, "normal-bundle")
   await assemble({ platform: "linux-x64", version: "0.1.0", sourceCommit: commit, executables, sliceBuildContext: context, output })
