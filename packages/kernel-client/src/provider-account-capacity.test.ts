@@ -196,3 +196,21 @@ test("inline status names only what stops an account, and healthy accounts have 
     assert.equal(providerAccountStatusLabel({ ...profile("codex", []), auth_state: authState }, nowMs), label, authState)
   }
 })
+
+test("ignores non-finite or out-of-range reset and observation timestamps safely", () => {
+  const day = Date.UTC(2026, 9, 22, 6, 13)
+  for (const badReset of [Number.NaN, Number.POSITIVE_INFINITY, 9e15]) {
+    const account = profile("codex", [
+      { ...usage, resets_at_ms: badReset, observed_at_ms: day - 1_000 },
+      { ...credits, observed_at_ms: day - 1_000 },
+    ])
+    assert.equal(providerAccountCapacity(account, day - 1_000).state, "exhausted")
+    assert.equal(providerAccountStatusLabel(account, day - 1_000), "usage limit reached")
+    assert.equal(providerAccountCapacityResetLabel(account, day - 1_000), null)
+  }
+  const infiniteObserved = profile("codex", [
+    { ...usage, observed_at_ms: Number.POSITIVE_INFINITY },
+    { ...credits, observed_at_ms: Number.POSITIVE_INFINITY },
+  ])
+  assert.equal(providerAccountCapacity(infiniteObserved, day).state, "unknown")
+})

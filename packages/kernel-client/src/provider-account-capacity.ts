@@ -8,11 +8,22 @@ export type ProviderAccountCapacity = {
 }
 
 const PROVIDER_USAGE_STALE_AFTER_MS = 24 * 60 * 60 * 1000
+const MAX_DATE_MS = 8.64e15
+
+function isValidDateMs(ms: unknown): ms is number {
+  return typeof ms === "number" && Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS
+}
+
+function isFreshObservation(observedAtMs: number, nowMs: number): boolean {
+  return Number.isFinite(observedAtMs)
+    && Number.isFinite(nowMs)
+    && nowMs - observedAtMs <= PROVIDER_USAGE_STALE_AFTER_MS
+}
 
 function meterCurrentlyExhausted(meter: ProviderAccountUsageMeter, nowMs: number): boolean {
-  return nowMs - meter.observed_at_ms <= PROVIDER_USAGE_STALE_AFTER_MS
+  return isFreshObservation(meter.observed_at_ms, nowMs)
     && meter.state === "exhausted"
-    && (meter.resets_at_ms == null || meter.resets_at_ms > nowMs)
+    && (meter.resets_at_ms == null || !isValidDateMs(meter.resets_at_ms) || meter.resets_at_ms > nowMs)
 }
 
 export function providerAccountCapacity(
@@ -29,7 +40,7 @@ export function providerAccountCapacity(
   }
   const meters = usage.meters ?? []
   const isFresh = (meter: ProviderAccountUsageMeter): boolean => (
-    nowMs - meter.observed_at_ms <= PROVIDER_USAGE_STALE_AFTER_MS
+    isFreshObservation(meter.observed_at_ms, nowMs)
   )
   const currentlyExhausted = (meter: ProviderAccountUsageMeter): boolean => meterCurrentlyExhausted(meter, nowMs)
   const provider = profile.provider === "claude-headless" || profile.provider === "claude-p"
@@ -153,7 +164,9 @@ function providerAccountRecoveryMs(profile: ProviderAccountProfile, nowMs: numbe
   // A group reopens when every exhausted meter has reset; one without a scheduled reset keeps it closed.
   const reopens = (meters: readonly ProviderAccountUsageMeter[]): number | null => {
     const live = meters.filter(meter => meterCurrentlyExhausted(meter, nowMs))
-    return live.length && live.every(meter => meter.resets_at_ms != null) ? Math.max(...live.map(meter => meter.resets_at_ms!)) : null
+    return live.length && live.every(meter => isValidDateMs(meter.resets_at_ms))
+      ? Math.max(...live.map(meter => meter.resets_at_ms as number))
+      : null
   }
   const isCredit = (meter: ProviderAccountUsageMeter): boolean => meter.kind === "credit_balance" || meter.kind === "spend_limit"
   const modelMeters = providerAccountModelMeters(profile, model)
