@@ -82,6 +82,32 @@ test("transcript retention keeps at least one entry when trimming by characters"
   assert.deepEqual(entries.map((entry) => entry.id), [2])
 })
 
+test("removeRenderable deletes the map entry even if destroyRecursively throws", () => {
+  const renderables = new Map<number, TranscriptRenderableHandle>([
+    [1, {
+      wrapper: {
+        id: "r-1",
+        destroyRecursively: () => {
+          throw new Error("already destroyed")
+        },
+      },
+    }],
+  ])
+  const controller = createTranscriptRetentionController({
+    entries: () => [],
+    setEntries: () => {},
+    renderables,
+    removeFromScrollbox: () => true,
+    requestScrollboxRender: () => {},
+    deleteTool: () => {},
+    maxEntries: 10,
+    maxChars: 1_000,
+  })
+
+  assert.throws(() => controller.removeRenderable(1), /already destroyed/)
+  assert.equal(renderables.has(1), false)
+})
+
 function renderable(id: string, destroyed: string[]): TranscriptRenderableHandle {
   return {
     wrapper: {

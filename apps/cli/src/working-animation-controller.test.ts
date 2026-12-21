@@ -79,3 +79,26 @@ test("MP-08/MP-09/MP-10/MP-11 waiting deadlines repaint once per second while na
   for (let i = 0; i < 9; i++) harness.controller.tick()
   assert.equal(harness.calls().filter((call) => call === "chrome").length, 1)
 })
+
+test("working animation normalizes invalid intervalMs and ignores stale scheduled callbacks after stop", () => {
+  const calls: string[] = []
+  const callbacks: Array<() => void> = []
+  const controller = createWorkingAnimationController<string>({
+    intervalMs: Number.NaN,
+    scheduleInterval: (cb, ms) => {
+      callbacks.push(cb)
+      calls.push(`interval:${ms}`)
+      return "timer-1"
+    },
+    clearInterval: (handle) => { calls.push(`clear:${handle}`) },
+    incrementFrame: () => { calls.push("frame") },
+    sessionStatusMode: () => "working",
+    splitAgentResponseMode: () => false,
+    updateSessionChrome: () => { calls.push("chrome") },
+    renderSplitPaneFooters: () => { calls.push("footers") },
+  })
+  controller.start()
+  controller.stop()
+  callbacks[0]?.()
+  assert.deepEqual(calls, ["interval:120", "clear:timer-1"])
+})
