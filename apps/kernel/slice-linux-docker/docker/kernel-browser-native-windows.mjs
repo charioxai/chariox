@@ -6,13 +6,24 @@ export async function nativeWindowInventory({display,pid,isCurrent}){
  const current=()=>ownsDisplay(display)&&Number.isSafeInteger(pid)&&pid>1&&typeof isCurrent==='function'&&isCurrent()===true;
  if(!current()||!process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER)throw Error('MP-11: native window inventory lease');
  const child=spawn(process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER,['--display-native-windows'],{env:{...process.env,...display.environment},stdio:['pipe','pipe','ignore']});
- let bytes='',timer;
+ const chunks=[];let totalBytes=0,timer,killTimer,settled=false;
  try{
   const rows=await new Promise((resolve,reject)=>{
-   const refuse=()=>reject(Error('MP-11: native window inventory unavailable'));
+   const refuse=()=>{if(settled)return;settled=true;child.stdout.destroy();reject(Error('MP-11: native window inventory unavailable'));};
    timer=setTimeout(refuse,5000);child.once('error',refuse);child.stdin.once('error',refuse);
-   child.stdout.on('data',data=>{bytes+=data;if(bytes.length>32768)refuse()});
-   child.once('close',code=>{try{if(code!==0||bytes.length>32768)throw Error();resolve(JSON.parse(bytes))}catch{refuse()}});
+   child.stdout.on('data',data=>{
+    if(settled)return;
+    const chunk=Buffer.isBuffer(data)?data:Buffer.from(String(data),'utf8');
+    totalBytes+=chunk.length;
+    if(totalBytes>32768){refuse();return;}
+    chunks.push(chunk);
+   });
+   child.once('close',code=>{
+    if(settled)return;
+    settled=true;
+    try{if(code!==0||totalBytes>32768)throw Error();resolve(JSON.parse(Buffer.concat(chunks,totalBytes).toString('utf8')))}
+    catch{reject(Error('MP-11: native window inventory unavailable'))}
+   });
    child.stdin.end(JSON.stringify({pid}));
   });
   if(!current())throw Error('MP-11: native window inventory binding');
@@ -20,7 +31,14 @@ export async function nativeWindowInventory({display,pid,isCurrent}){
  }finally{
   clearTimeout(timer);
   if(child.pid!==undefined){if(!Number.isSafeInteger(child.pid)||child.pid<=1)throw Error('MP-11: unsafe native inventory PID');
-   if(child.exitCode===null&&child.signalCode===null){const exited=new Promise(r=>child.once('exit',r));child.kill('SIGTERM');await Promise.race([exited,new Promise(r=>setTimeout(r,1000))]);if(child.exitCode===null&&child.signalCode===null){child.kill('SIGKILL');await exited;}}
+   const safeKill=sig=>{try{child.kill(sig);}catch(error){if(error?.code!=='ESRCH')throw error;}};
+   if(child.exitCode===null&&child.signalCode===null){
+    const exited=new Promise(r=>child.once('exit',r));
+    safeKill('SIGTERM');
+    try{await Promise.race([exited,new Promise(r=>{killTimer=setTimeout(r,1000);})]);}
+    finally{clearTimeout(killTimer);}
+    if(child.exitCode===null&&child.signalCode===null){safeKill('SIGKILL');await exited;}
+   }
   }
  }
 }
