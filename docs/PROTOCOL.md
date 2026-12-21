@@ -4638,8 +4638,9 @@ Workflow trigger and deployment direction:
   from an agent driving a Room through reach settles any open card of the person, in any of
   their Rooms and from any agent depth, except the cards the person keeps for every choice:
   secret entry (credential prompts, secret inputs, hand-offs), Vault unlock, passkey choices
-  (access grants, sudo, critical approvals), Vault card payments and any card marked critical.
-  Those are refused with
+  (access grants, sudo, critical approvals), Vault card payments, App confirmations (an App's
+  person-confirmed action and a remote assistant's App action, rows 1177 and 1182) and any card
+  marked critical. Those are refused with
   `kernel_access_human_only` and stay open; outside events carry them as pointers and every
   other card as a question. `ListOwnerInteractions {}` (terminals and local grant holders)
   answers `OwnerInteractionsListed { interactions }`, oldest first: each `OwnerInteraction` has

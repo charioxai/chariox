@@ -100,7 +100,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     name: "interaction answer", brief: "Answer a card for the owner",
     flags: [{ name: "--reply", value: "TEXT" }, KERNEL, SOCKET],
     args: ["INTERACTION_ID", "CHOICE_ID"],
-    summary: "answer one of those cards for the person; --reply TEXT with the card's reply_choice_id. Secret entry, Vault unlock, passkeys and payments stay the person's own"
+    summary: "answer one of those cards for the person; --reply TEXT with the card's reply_choice_id. Secret entry, Vault unlock, passkeys, payments and App confirmations stay the person's own"
   },
   { name: "inbox list", brief: "List the person's Notification Center", flags: [KERNEL, SOCKET, { name: "--origin", value: "room_agent|assistant|app|chariox" }, { name: "--app", value: "APP_ID" }, { name: "--section", value: "needs_you|apps|information" }, { name: "--unread" }, { name: "--snoozed" }], summary: "the cards of the person's Notification Center on every machine they own (one with --kernel), as the center lists them: what needs them first, newest first; each card with its machine, group and actions, and the agents whose notices are muted. --unread keeps what waits for them; --snoozed lists only the cards snoozed now" },
   { name: "inbox show", brief: "Read one Notification Center card", flags: [KERNEL, SOCKET], args: ["CARD_ID"], summary: "one card in full, with the actions it takes" },
@@ -413,6 +413,6 @@ export function guideText(): string {
     ...exits,
     "Sudo outcomes: kernel_sudo_refused means the person refused; kernel_sudo_expired means the approval deadline passed; kernel_sudo_room_owner_local means the Room predates enrollment (re-create the Room after enrollment). None starts elevation or retries automatically. Submit a new request only when needed and approve it in a Chariox client.",
     "Retry rule: on kernel_request_timeout, kernel_connection_lost or steer_unconfirmed retry ONCE with the same --command-id. On kernel_outcome_unknown read the state first; never retry blindly.",
-    "Human-only, never attempted by you: passkey approvals, grants, sudo approvals, secrets and credentials, relay and pairing configuration. You answer the person's other cards for them with interaction list and interaction answer.",
+    "Human-only, never attempted by you: passkey approvals, grants, sudo approvals, App confirmations, secrets and credentials, relay and pairing configuration. You answer the person's other cards for them with interaction list and interaction answer.",
   ].join("\n")
 }
