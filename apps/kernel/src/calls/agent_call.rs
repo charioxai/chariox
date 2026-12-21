@@ -248,6 +248,8 @@ struct ConversationState {
     live_failure: Option<String>,
     /// Why the agent cannot go on (its provider turn failed, row 1273); the kernel holds the line for the person.
     agent_failed: Option<String>,
+    /// The kernel follows the agent's turns on this call (row 1273).
+    watched: bool,
 }
 
 /// One agent call's meeting point of the voice loop, the agent's tools and the person.
@@ -401,6 +403,11 @@ impl AgentConversation {
 
     pub fn ended(&self) -> Option<ConversationEnd> {
         self.lock().ended
+    }
+
+    /// True only the first time: one kernel watchdog follows the agent's turns on this call (row 1273).
+    pub fn start_watch(&self) -> bool {
+        !std::mem::replace(&mut self.lock().watched, true)
     }
 
     pub fn has_agent_failed(&self) -> bool {

@@ -1468,6 +1468,8 @@ impl KernelRuntimeState {
             self.store_call(&call, &self.owned.calls.lines(&call.call_id, 0));
             if matches!(call.state, CallState::Ended { .. }) {
                 self.owned.calls.drop_ended_agent_call(&call.call_id).await;
+            } else {
+                self.watch_call_agent(&call.call_id);
             }
             if call.state == CallState::RingingIn {
                 self.ring(&call);

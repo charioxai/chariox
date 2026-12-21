@@ -4256,3 +4256,229 @@ fn row_1425_hand_to_agent_transitions_person_call_to_call_agent_and_take_over_re
         );
     }
 }
+
+/// Answers `number` with the call agent and waits until the disclosure has played.
+fn agent_on_a_call(rig: &Rig, number: &str) -> CallSnapshot {
+    let ringing = rig.ring(number);
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = rig
+        .harness
+        .runtime_state()
+        .calls()
+        .conversation(&ringing.call_id)
+        .unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    ringing
+}
+
+fn call_agent_run_id(rig: &Rig) -> String {
+    rig.harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string()
+    })
+}
+
+/// The caller hears that someone is coming, the person gets the hand-over card and the notice saying the call agent
+/// lost its connection, and the caller hears the hold line while the person decides.
+fn assert_lost_connection_hand_over(rig: &Rig, call_id: &str) {
+    rig.until("call_hand_over", || rig.card("call_hand_over").is_some());
+    let (_, card) = rig.card("call_hand_over").unwrap();
+    assert_eq!(
+        card.message(),
+        "Take over the call? The call agent lost its connection."
+    );
+    assert!(
+        rig.notices().iter().any(|(title, body)| title
+            == "Your call assistant stopped during a call"
+            && body.as_deref()
+                == Some("The call agent lost its connection, so the call is being handed to you.")),
+        "{:?}",
+        rig.notices()
+    );
+    let lines = rig.harness.runtime_state().calls().lines(call_id, 0);
+    assert!(lines.iter().any(
+        |line| line.speaker == crate::local::CallTranscriptSpeaker::Note
+            && line.text == "The call agent lost its connection."
+    ));
+    rig.until("the caller hears the hold line", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said == "Please hold, I'm getting the person for you.")
+    });
+    rig.answer_card("call_hand_over", "take_over");
+    rig.until("the person has the call", || {
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == call_id && call.handler == CallHandler::Person)
+    });
+}
+
+/// Row 1273: the call agent's provider stalls mid-call without failing (on the OnePlus, Claude retried a blocked API
+/// for 140 s and wrote nothing, so the call never reached the person). A call tool that waits longer than the stall
+/// bound is not a stall. Once it returns and the provider stays quiet, the call goes to the person within the bound,
+/// and the stopped provider can no longer talk on the call.
+#[test]
+fn call_agent_provider_stall_mid_call_hands_the_call_to_the_person() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-stall");
+    let ringing = agent_on_a_call(&rig, "+12025550193");
+    let one_moment_said = || {
+        rig.spoken()
+            .iter()
+            .any(|said| said == "One moment, please.")
+    };
+
+    // The agent listens for 12 s, longer than the stall bound: it waits on the caller, not on its provider.
+    let listen = rig.tool("chariox.call.speak", serde_json::json!({"text":"Hello?"}));
+    rig.harness
+        .block_on_test_task(async { tokio::time::sleep(Duration::from_secs(12)).await });
+    assert!(!one_moment_said(), "a waiting call tool is not a stall");
+    assert!(rig.card("call_hand_over").is_none());
+    rig.harness
+        .runtime_state()
+        .calls()
+        .test_voice()
+        .caller_says("Please tell him to call me back.");
+    assert_eq!(
+        rig.finish(listen).unwrap()["heard"],
+        "Please tell him to call me back."
+    );
+
+    // The caller's words went to the provider, and the provider says nothing.
+    let returned_at = Instant::now();
+    while !one_moment_said() {
+        assert!(
+            returned_at.elapsed() < Duration::from_secs(14),
+            "the stalled call agent hands over within the stall bound"
+        );
+        rig.harness
+            .block_on_test_task(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    }
+    assert!(
+        returned_at.elapsed() >= Duration::from_secs(9),
+        "a provider is given the stall bound to answer: {:?}",
+        returned_at.elapsed()
+    );
+    assert_lost_connection_hand_over(&rig, &ringing.call_id);
+
+    // A late reply of the stopped provider never reaches the caller.
+    let late = rig.finish(rig.tool(
+        "chariox.call.speak",
+        serde_json::json!({"text":"Sorry for the wait!", "wait":false}),
+    ));
+    assert!(
+        !matches!(&late, Ok(result) if result["event"] == "queued"),
+        "{late:?}"
+    );
+    assert!(!rig
+        .spoken()
+        .iter()
+        .any(|said| said == "Sorry for the wait!"));
+}
+
+/// Row 1273: a call the agent places with its own tool is watched like an answered one. The person asks, the agent
+/// dials, the other side answers, and then its provider goes silent: the call goes to the person within the bound.
+#[test]
+fn call_agent_provider_stall_after_the_agent_places_a_call_hands_it_to_the_person() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-stall-placed");
+    rig.person_prompt("Call the clinic and ask for the opening hours.");
+    let dialing = rig
+        .finish(rig.tool(
+            "chariox.call.place",
+            serde_json::json!({"number": "+49 30 1234567", "goal": "Ask for the opening hours."}),
+        ))
+        .unwrap();
+    let placed_at = Instant::now();
+    assert_eq!(dialing["event"], "dialing");
+    let call_id = dialing["call"]["call_id"].as_str().unwrap().to_string();
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    let dialled = harness_calls(&rig, &modem);
+    modem.remote_answer("0", &dialled).unwrap();
+    rig.signal(ModemSignal::Calls);
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_OUTGOING)
+    });
+
+    while !rig
+        .spoken()
+        .iter()
+        .any(|said| said == "One moment, please.")
+    {
+        assert!(
+            placed_at.elapsed() < Duration::from_secs(14),
+            "the stalled call agent hands its own call over within the stall bound"
+        );
+        rig.harness
+            .block_on_test_task(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    }
+    assert_lost_connection_hand_over(&rig, &call_id);
+}
+
+/// Row 1273: a provider that reports an API retry (Claude `system/api_retry`) while its agent is on a call hands the
+/// call to the person at once instead of waiting for the retries to end. Off a call it changes nothing.
+#[test]
+fn call_agent_provider_api_retry_mid_call_hands_the_call_to_the_person_at_once() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-api-retry");
+    let state = rig.harness.runtime_state();
+    let run_id = call_agent_run_id(&rig);
+    let retrying = || crate::provider::ProviderPromptSignalBatch {
+        provider_api_retry: Some("Connection error (HTTP 503)".into()),
+        ..Default::default()
+    };
+
+    rig.harness
+        .block_on_test_task(state.apply_owned_structured_output_batch(
+            &rig.session_id,
+            &run_id,
+            Vec::new(),
+            retrying(),
+        ))
+        .expect("the batch applies");
+    rig.harness
+        .block_on_test_task(async { tokio::time::sleep(Duration::from_millis(500)).await });
+    assert!(
+        !rig.notices()
+            .iter()
+            .any(|(title, _)| title == "Your call assistant stopped during a call"),
+        "{:?}",
+        rig.notices()
+    );
+    assert_eq!(
+        call_agent_run_id(&rig),
+        run_id,
+        "off a call the run goes on"
+    );
+
+    let ringing = agent_on_a_call(&rig, "+12025550194");
+    let retried_at = Instant::now();
+    rig.harness
+        .block_on_test_task(state.apply_owned_structured_output_batch(
+            &rig.session_id,
+            &run_id,
+            Vec::new(),
+            retrying(),
+        ))
+        .expect("the batch applies");
+    rig.until("the caller hears someone is coming", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said == "One moment, please.")
+    });
+    assert!(
+        retried_at.elapsed() < Duration::from_secs(2),
+        "handed over at once"
+    );
+    assert_lost_connection_hand_over(&rig, &ringing.call_id);
+}

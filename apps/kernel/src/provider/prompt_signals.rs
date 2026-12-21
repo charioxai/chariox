@@ -72,6 +72,9 @@ pub struct ProviderPromptSignalBatch {
     /// The provider sent a live protocol update (e.g., usage, plan, or ACP session update)
     /// without emitting a visible transcript chunk.
     pub provider_activity: bool,
+    /// The provider's API call failed and it is retrying (Claude `system/api_retry`), with the detail for logs.
+    /// Not output: nothing reached the model. An agent on a call hands the call over at once (row 1273).
+    pub provider_api_retry: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

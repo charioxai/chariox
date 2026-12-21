@@ -309,6 +309,17 @@ impl KernelRuntimeState {
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let tool = canonical(name).expect("checked by is_call_tool");
+        // A call tool can wait on the caller or the person for long: the agent is busy then, not waiting on its
+        // provider, and the call's stall watchdog (row 1273) must see that.
+        let _in_flight = self.owned.runtime_tool_call_activity.begin_named(
+            tool,
+            self.owned
+                .provider_store
+                .get_runs_by_runtime_mcp_auth_token(token)
+                .iter()
+                .map(|run| run.id().to_string()),
+            self.owned.provider_output_deadlines.clone(),
+        );
         let agent = self.call_agent(token)?;
         if IN_CALL.contains(&tool) {
             let (_, conversation) = self.bound_call(&agent)?;
