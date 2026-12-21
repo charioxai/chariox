@@ -17,6 +17,10 @@ export function useWorkRowMotion(stack: RefObject<HTMLElement | null>, banners: 
   const wanted = useRef(banners)
   wanted.current = banners
   const reduced = () => stack.current?.ownerDocument.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+  const hidden = () => {
+    const el = stack.current
+    return !el || el.ownerDocument.hidden || Boolean(el.closest("[hidden]"))
+  }
   const remember = () => {
     positions.current = new Map([...(stack.current?.querySelectorAll<HTMLElement>("[data-banner-id]") ?? [])].map(element => [element.dataset.bannerId!, element.getBoundingClientRect().top]))
   }
@@ -31,7 +35,10 @@ export function useWorkRowMotion(stack: RefObject<HTMLElement | null>, banners: 
   }, [])
   useLayoutEffect(() => {
     if (sameRows(rowsRef.current, banners)) return
-    if (!painted.current) {
+    if (!painted.current || hidden()) {
+      positions.current.clear()
+      for (const timer of timers.current.values()) clearTimeout(timer)
+      timers.current.clear()
       setRows(previous => sameRows(previous, banners) ? previous : banners.map(banner => ({ banner, leaving: false })))
       return
     }
@@ -45,7 +52,8 @@ export function useWorkRowMotion(stack: RefObject<HTMLElement | null>, banners: 
         next.splice(Math.min(index, next.length), 0, { banner: row.banner, leaving: true })
         if (!timers.current.has(row.banner.id)) timers.current.set(row.banner.id, setTimeout(() => {
           timers.current.delete(row.banner.id)
-          remember()
+          if (hidden()) positions.current.clear()
+          else remember()
           setRows(current => current.filter(item => item.banner.id !== row.banner.id || wanted.current.some(banner => banner.id === item.banner.id)))
         }, 150))
       }
@@ -53,7 +61,10 @@ export function useWorkRowMotion(stack: RefObject<HTMLElement | null>, banners: 
     })
   }, [banners])
   useLayoutEffect(() => {
-    if (reduced() || rows.length === 0 || positions.current.size === 0) return
+    if (reduced() || hidden() || rows.length === 0 || positions.current.size === 0) {
+      positions.current.clear()
+      return
+    }
     const elements = [...(stack.current?.querySelectorAll<HTMLElement>("[data-banner-id]") ?? [])]
     for (const element of elements) {
       const before = positions.current.get(element.dataset.bannerId!)

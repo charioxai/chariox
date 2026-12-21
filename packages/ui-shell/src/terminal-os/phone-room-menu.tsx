@@ -19,7 +19,7 @@ export const PhoneRoomMenu = memo(function PhoneRoomMenu({ choices, close, close
   usePhoneScreenBack(back)
   useLayoutEffect(() => {
     if (!list.current) return
-    const previous = [...list.current.querySelectorAll<HTMLButtonElement>("[data-room-menu-row]")].find(button => button.dataset.roomMenuRow === visit.row)
+    const previous = visit.row ? [...list.current.querySelectorAll<HTMLButtonElement>("[data-room-menu-row]")].find(button => button.dataset.roomMenuRow === visit.row) : undefined
     if (previous) {
       previous.focus({ preventScroll: true })
       list.current.scrollTop = visit.top
@@ -39,7 +39,7 @@ export const PhoneRoomMenu = memo(function PhoneRoomMenu({ choices, close, close
     choice.open()
   }
   const agentsView = choices.find(choice => choice.attribute === "data-room-panel" && choice.value === "agents")
-  return <Overlay Sheet={PhoneSheetControls} label="Room navigation" className="phone-room-menu short-sheet" deferFocus={!visit.row && !agents && !anchor.current.returning} onClose={back}>
+  return <Overlay Sheet={PhoneSheetControls} label="Room navigation" className="phone-room-menu short-sheet" deferFocus={!visit.row && !agents && !anchor.current.returning ? "after-transition" : false} onClose={back}>
     <div className="phone-room-menu-list" ref={list} role="menu" aria-label={agents ? "Room agents" : "Room sections"}>
       {agents && agentsView && <button type="button" className="nav-row" role="menuitem" data-room-menu-row={agentsView.id} onClick={() => open(agentsView)}>Open agents view</button>}
       {choices.filter(choice => agents === (choice.attribute === "data-room-agent" || choice.attribute === "data-room-action" && choice.value === "create-agent")).map(choice => {

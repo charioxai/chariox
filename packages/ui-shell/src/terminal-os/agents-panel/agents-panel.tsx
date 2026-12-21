@@ -169,8 +169,16 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
   }, [menu, rowMenu, roomMenu, place, startButton, width, pinned])
   useEffect(() => {
     if (takeFocus) panel.current?.querySelector<HTMLInputElement>(".agents-search input")?.focus({ preventScroll: true })
-    // The selected agent is in view when the panel opens; skip DOM query/reflow when nothing is selected.
-    if (selected) listRef.current?.querySelector<HTMLElement>(".agents-row.active")?.scrollIntoView({ block: "nearest" })
+    // The selected agent is in view when the panel opens; skip DOM query/reflow when nothing is selected,
+    // and defer past first paint on phone so opening the Start sheet never forces synchronous layout (Row 1394).
+    if (!selected) return
+    const revealSelected = () => { listRef.current?.querySelector<HTMLElement>(".agents-row.active")?.scrollIntoView({ block: "nearest" }) }
+    const view = listRef.current?.ownerDocument.defaultView
+    if (place.phone && typeof view?.requestAnimationFrame === "function") {
+      const frame = view.requestAnimationFrame(revealSelected)
+      return () => view.cancelAnimationFrame(frame)
+    }
+    revealSelected()
   }, [])
   // The list keeps the row at its top where it was while the width changes (compact rows are taller when they carry the route line or a search match line).
   const anchor = useRef<{ id: string; offset: number } | null>(null)

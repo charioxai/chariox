@@ -12591,3 +12591,105 @@ test("1394 Wave 135: useWindowPreviews defers cloning inside [data-phone-sheet] 
     globalThis.clearTimeout = prevClearTimeout
   }
 })
+
+test("1394 Wave 136: useWorkRowMotion skips layout reads/animations inside hidden phone windows and PhoneRoomMenu defers cold unmount focus to rAF", async () => {
+  const { useWorkRowMotion } = await import("./use-work-row-motion.js")
+  const { PhoneRoomMenu } = await import("./phone-room-menu.js")
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  const prevMatchMedia = window.matchMedia
+  let nextFrame = 1
+  const frames = new Map<number, FrameRequestCallback>()
+  window.requestAnimationFrame = (cb => { const id = nextFrame++; frames.set(id, cb); return id }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = (id => { frames.delete(id) }) as typeof window.cancelAnimationFrame
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px") || query.includes("prefers-reduced-motion: no-preference"),
+    media: query,
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const flushRaf = () => {
+    const batch = [...frames.entries()]
+    frames.clear()
+    for (const [, cb] of batch) cb(performance.now())
+  }
+
+  const osHost = document.createElement("div")
+  osHost.className = "terminal-os"
+  const shellHost = document.createElement("div")
+  shellHost.className = "shell"
+  const hiddenWindow = document.createElement("div")
+  hiddenWindow.className = "window-frame"
+  hiddenWindow.hidden = true
+  const opener = document.createElement("button")
+  opener.type = "button"
+  opener.textContent = "Menu"
+  shellHost.appendChild(hiddenWindow)
+  shellHost.appendChild(opener)
+  osHost.appendChild(shellHost)
+  document.body.appendChild(osHost)
+
+  const mount = document.createElement("div")
+  hiddenWindow.appendChild(mount)
+  const root = createRoot(mount)
+
+  let rectReads = 0
+  let animateCalls = 0
+  const origRect = window.Element.prototype.getBoundingClientRect
+  const origAnimate = window.Element.prototype.animate
+  window.Element.prototype.getBoundingClientRect = function (...args) {
+    if ((this as HTMLElement).hasAttribute?.("data-banner-id")) rectReads += 1
+    return origRect.apply(this, args)
+  }
+  window.Element.prototype.animate = function (...args) {
+    if ((this as HTMLElement).hasAttribute?.("data-banner-id")) animateCalls += 1
+    return origAnimate ? origAnimate.apply(this, args) : ({ cancel() {} } as unknown as Animation)
+  }
+
+  type Banner = Parameters<typeof useWorkRowMotion>[1][number]
+  function BannerHarness({ banners }: { readonly banners: readonly Banner[] }) {
+    const ref = useRef<HTMLDivElement | null>(null)
+    const rows = useWorkRowMotion(ref, banners)
+    return <div ref={ref}>{rows.map(r => <div key={r.banner.id} data-banner-id={r.banner.id}>{r.banner.id}</div>)}</div>
+  }
+
+  const menuMount = document.createElement("div")
+  shellHost.appendChild(menuMount)
+  const menuRoot = createRoot(menuMount)
+
+  try {
+    const b1 = { id: "b1", kind: "info", text: "One" } as unknown as Banner
+    const b2 = { id: "b2", kind: "info", text: "Two" } as unknown as Banner
+    await act(async () => { root.render(<BannerHarness banners={[b1]} />) })
+    flushRaf()
+    // While inside a hidden phone window, updating banners must skip getBoundingClientRect() and animate().
+    await act(async () => { root.render(<BannerHarness banners={[b2, b1]} />) })
+    assert.equal(rectReads, 0, "hidden phone window banner updates must not read getBoundingClientRect")
+    assert.equal(animateCalls, 0, "hidden phone window banner updates must not spawn Web Animations")
+
+    // PhoneRoomMenu cold open/close defers unmount focus restoration to rAF via deferFocus="after-transition".
+    opener.focus()
+    assert.equal(document.activeElement, opener)
+    const visit = { agents: false, rootTop: 0, top: 0, row: null, opened: false }
+    const choices = [{ id: "c1", label: "Agents", attribute: "data-room-panel", value: "agents", selected: false, open: () => {} }]
+    await act(async () => { menuRoot.render(<PhoneRoomMenu choices={choices} close={() => {}} closeTab={() => {}} visit={visit} />) })
+    const dialog = shellHost.querySelector<HTMLElement>(".phone-room-menu")!
+    dialog.focus()
+    await act(async () => { menuRoot.render(null) })
+    assert.notEqual(document.activeElement, opener, "PhoneRoomMenu cold unmount must defer opener focus to rAF")
+    flushRaf()
+    assert.equal(document.activeElement, opener, "PhoneRoomMenu unmount rAF must restore opener focus")
+  } finally {
+    window.Element.prototype.getBoundingClientRect = origRect
+    window.Element.prototype.animate = origAnimate
+    await act(async () => { root.unmount(); menuRoot.unmount() })
+    osHost.remove()
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+    window.matchMedia = prevMatchMedia
+  }
+})
