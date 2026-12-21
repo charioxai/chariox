@@ -50,7 +50,11 @@ async def connect_viewer(client, access):
                     message = await websocket.receive()
                     if message.type == aiohttp.WSMsgType.TEXT:
                         if message.data.startswith("AUTH_SUCCESS,"):
-                            authenticated = json.loads(message.data.split(",", 1)[1]).get("role") == "viewer"
+                            try:
+                                auth_payload = json.loads(message.data.split(",", 1)[1])
+                            except json.JSONDecodeError:
+                                raise PrivateStreamError("private viewer handshake payload invalid") from None
+                            authenticated = isinstance(auth_payload, dict) and auth_payload.get("role") == "viewer"
                             if not authenticated:
                                 raise PrivateStreamError("private stream was not read-only")
                         elif message.data == "MK_ACCESS,0" and authenticated:
@@ -98,7 +102,10 @@ async def stream(access, lease_ms):
                 async def controls():
                     nonlocal deadline
                     while line := await reader.readline():
-                        value = json.loads(line)
+                        try:
+                            value = json.loads(line)
+                        except json.JSONDecodeError:
+                            raise PrivateStreamError("unsupported private viewer control") from None
                         if not isinstance(value, dict):
                             raise PrivateStreamError("unsupported private viewer control")
                         if value == {"kind": "close"}:
