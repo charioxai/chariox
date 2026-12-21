@@ -10877,3 +10877,77 @@ test("1394 Wave 107: useKernelRoster shields PromptSettings, PhoneModelSheet Roo
     assert.match(src, /useKernelRoster\(navigator\.kernels\)/, `${rel} should use useKernelRoster(navigator.kernels)`)
   }
 })
+
+test("1394 Wave 108: remove last :has() from phoneShellStyles, browser tab dividers in screenshotStyles, and dead workflow trace-pane rule", async () => {
+  const { screenshotStyles } = await import("../styles/screenshot.js")
+  const { workflowStylesPart002 } = await import("../styles/workflows/part-002.js")
+  const { default: PhoneBar } = await import("./phone-bar.js")
+  const { SelectedMachineContext } = await import("./selected-machine.js")
+
+  assert.doesNotMatch(phoneShellStyles, /:has\(/, "phoneShellStyles should have zero :has() selectors")
+  assert.match(phoneShellStyles, /\.phone-status-group\[data-shrink="true"\]/)
+  assert.doesNotMatch(screenshotStyles, /\.kernel-browser-tab:not\(\[data-selected\]\):not\(:hover\):not\(:has\(/)
+  assert.match(screenshotStyles, /\.kernel-browser-tab:not\(\[data-selected\]\):not\(:hover\) \+ \.kernel-browser-tab:not\(\[data-selected\]\):not\(:hover\)::before/)
+  assert.doesNotMatch(workflowStylesPart002, /:has\(/)
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  const selectedMachine = { kernel: null, select: () => {} }
+  const desk = {
+    id: "desk-1",
+    name: "Desk 1",
+    focusedWindowId: "w-1",
+    windows: [{ id: "w-1", activeTabId: "t-1", tabs: [{ id: "t-1", kind: "feature", feature: { id: "settings" }, title: "Settings" }] }],
+  } as unknown as Parameters<typeof PhoneBar>[0]["desk"]
+  const frame = desk!.windows[0]!
+  const baseProps = {
+    desk,
+    frame,
+    name: "Desk 1",
+    totals: { total: 0, working: 0, waiting: 0, unread: 0 },
+    onCloseTab: () => {},
+    onDesk: () => {},
+    onDesks: () => {},
+    onChoose: () => {},
+    onStart: () => {},
+    onClose: () => {},
+    shortcuts: () => {},
+    fullscreen: false,
+    toggleFullscreen: () => {},
+  } as unknown as Parameters<typeof PhoneBar>[0]
+  const renderBar = async (extra: Partial<Parameters<typeof PhoneBar>[0]>) => {
+    await act(async () => {
+      root.render(
+        <SelectedMachineContext.Provider value={selectedMachine}>
+          <PhoneBar {...baseProps} {...extra} />
+        </SelectedMachineContext.Provider>,
+      )
+    })
+    await Promise.resolve()
+  }
+
+  try {
+    // 3 children (machine + start + more) and no connectivity state -> data-shrink unset.
+    await renderBar({ machine: <button type="button" className="machine-chip">This device</button> })
+    const group = host.querySelector<HTMLElement>(".phone-status-group")!
+    assert.equal(group.dataset.shrink, undefined)
+
+    // Connectivity state attribute on .machine-chip triggers data-shrink="true".
+    await renderBar({ machine: <button type="button" className="machine-chip" data-connectivity-state="offline">Offline</button> })
+    assert.equal(group.dataset.shrink, "true")
+
+    // Clearing connectivity state restores data-shrink=undefined, then adding a 4th child sets data-shrink="true".
+    await renderBar({ machine: <button type="button" className="machine-chip">This device</button> })
+    assert.equal(group.dataset.shrink, undefined)
+
+    await renderBar({
+      cameraIndicator: <span className="camera-pill">Cam</span>,
+      machine: <button type="button" className="machine-chip">This device</button>,
+    })
+    assert.equal(group.dataset.shrink, "true")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})

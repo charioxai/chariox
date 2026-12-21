@@ -62,7 +62,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-window-title > * { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.33; }
   .terminal-os .phone-window-title strong { font-weight: 600; }
   .terminal-os .phone-status-group { flex: 0 0 auto; min-width: 0; display: flex; align-items: center; padding: 0 calc(var(--px) * 2); }
-  .terminal-os .phone-status-group:has(> :nth-child(4), .machine-chip[data-connectivity-state]) { flex: 0 1 auto; }
+  .terminal-os .phone-status-group[data-shrink="true"] { flex: 0 1 auto; }
   .terminal-os .phone-status-group .bar-button { flex: 0 0 auto; display: grid; place-items: center; border-radius: 50%; }
   .terminal-os :is(.phone-bar, .phone-status-group) .machine-chip { margin: 0; width: auto; min-width: 0; max-width: calc(144 * var(--px)); min-height: var(--touch-target); flex: 0 1 auto; }
   .terminal-os .phone-bar .machine-chip { max-width: calc(168 * var(--px)); }

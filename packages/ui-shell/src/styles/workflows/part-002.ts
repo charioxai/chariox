@@ -29,10 +29,4 @@ export const workflowStylesPart002 = `
   scrollbar-width: thin;
 }
 
-.workflow-inspector-body:has(.workflow-console-trace-pane) {
-  grid-template-rows: auto minmax(0, 1fr);
-  align-content: stretch;
-  overflow: hidden;
-}
-
 `

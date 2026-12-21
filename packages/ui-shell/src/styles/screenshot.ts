@@ -13,7 +13,7 @@ export const screenshotStyles = `
 .kernel-browser-tab { position: relative; display: flex; align-items: center; gap: calc(var(--px) * 4); flex: 0 1 calc(var(--px) * 240); width: calc(var(--px) * 240); max-width: calc(var(--px) * 240); min-width: calc(var(--px) * 36); height: calc(var(--px) * 32); padding: 0 calc(var(--px) * 6) 0 calc(var(--px) * 10); border-radius: calc(var(--px) * 8) calc(var(--px) * 8) 0 0; box-sizing: border-box; container-type: inline-size; }
 .kernel-browser-tab[data-selected] { background: var(--surface-selected); }
 .kernel-browser-tab:not([data-selected]):hover { background: var(--panel); }
-.kernel-browser-tab:not([data-selected]):not(:hover):not(:has(+ .kernel-browser-tab[data-selected])):not(:has(+ .kernel-browser-tab:hover)):not(:last-child)::after { content: ""; position: absolute; right: 0; top: calc(var(--px) * 7); bottom: calc(var(--px) * 7); width: var(--px); background: var(--line); pointer-events: none; }
+.kernel-browser-tab:not([data-selected]):not(:hover) + .kernel-browser-tab:not([data-selected]):not(:hover)::before { content: ""; position: absolute; left: 0; top: calc(var(--px) * 7); bottom: calc(var(--px) * 7); width: var(--px); background: var(--line); pointer-events: none; }
 .kernel-browser-tab[data-dragging] { opacity: .45; }
 .kernel-browser-tab[data-drop-before] { border-inline-start: calc(var(--px) * 2) solid var(--accent); }
 .kernel-browser-tab[data-drop-after] { border-inline-end: calc(var(--px) * 2) solid var(--accent); }

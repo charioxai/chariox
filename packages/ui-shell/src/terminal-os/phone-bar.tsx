@@ -104,6 +104,26 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     restore()
   }, [switcher])
   const allWindows = <button ref={switcherButton} type="button" className="bar-button" disabled={!desk} data-action="window-switcher" aria-label="All windows and Desk" aria-haspopup="dialog" onClick={() => setSwitcher(true)}><Icon name="cascade" /></button>
+  const statusGroupRef = useRef<HTMLDivElement>(null)
+  const hasStatusGroup = Boolean(frame) && !folded
+  useLayoutEffect(() => {
+    if (!hasStatusGroup) return
+    const group = statusGroupRef.current
+    if (!group) return
+    const sync = () => {
+      if (group.children.length >= 4 || group.querySelector(".machine-chip[data-connectivity-state]") !== null) {
+        group.dataset.shrink = "true"
+      } else {
+        delete group.dataset.shrink
+      }
+    }
+    sync()
+    const Observer = group.ownerDocument.defaultView?.MutationObserver
+    if (typeof Observer !== "function") return
+    const observer = new Observer(sync)
+    observer.observe(group, { childList: true, attributes: true, subtree: true, attributeFilter: ["data-connectivity-state"] })
+    return () => observer.disconnect()
+  }, [hasStatusGroup])
   return <>
     {agentPresence ? <div className="phone-agent-presence">{agentPresence}</div> : null}
     <PhoneConnectivityPill selected={selectedMachine} outline={outline} chipVisible={!(frame && folded)} />
@@ -115,7 +135,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
       <button ref={switcherButton} type="button" className="phone-window-title" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${windowTitle(frame)}, all windows and Desk`} onClick={() => setSwitcher(true)}>
         <strong>{tab && featureId(tab) === "notifications" ? "Inbox" : windowTitle(frame)}</strong>
       </button>
-      {!folded && <div className="phone-status-group">
+      {!folded && <div ref={statusGroupRef} className="phone-status-group">
         {cameraIndicator}
         {audioIndicator}
         {machine}
