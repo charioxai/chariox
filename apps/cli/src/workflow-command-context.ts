@@ -10,10 +10,18 @@ export type WorkflowCommandContextDeps = {
 export type WorkflowCommandContext = ReturnType<typeof createWorkflowCommandContext>
 
 export function createWorkflowCommandContext(deps: WorkflowCommandContextDeps) {
-  const selectedWorkflowRef = () => deps.selectedWorkflowId?.() ?? null
-  const workflowRefOrSelected = (workflowRef: string | null | undefined) => workflowRef ?? selectedWorkflowRef()
+  const selectedWorkflowRef = () => {
+    const selected = deps.selectedWorkflowId?.() ?? null
+    return typeof selected === "string" && selected.trim().length > 0 ? selected : null
+  }
+  const workflowRefOrSelected = (workflowRef: string | null | undefined) => {
+    if (workflowRef === undefined || workflowRef === null) {
+      return selectedWorkflowRef()
+    }
+    return workflowRef.trim().length > 0 ? workflowRef : null
+  }
   const isKnownWorkflowReference = (reference: string | undefined) => {
-    if (!reference) {
+    if (!reference || reference.trim().length === 0) {
       return false
     }
     if (reference === selectedWorkflowRef()) {

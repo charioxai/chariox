@@ -15,7 +15,11 @@ export type WorkflowEndpointPoolStatus = {
 }
 
 export function workflowEndpointCapacity(endpoint: { id: string; max_instances?: number }): number {
-  return endpoint.max_instances ?? WORKFLOW_ENDPOINT_DEFAULT_MAX_INSTANCES
+  const max = endpoint.max_instances
+  if (typeof max !== "number" || !Number.isSafeInteger(max) || max < 1) {
+    return WORKFLOW_ENDPOINT_DEFAULT_MAX_INSTANCES
+  }
+  return Math.min(max, WORKFLOW_ENDPOINT_MAX_INSTANCES_LIMIT)
 }
 
 export function parseWorkflowEndpointMaxInstances(value: string): number | null {
@@ -42,7 +46,7 @@ export function buildWorkflowEndpointPoolStatus(
   ))
   const activeRunIds = new Set<string>()
   for (const instance of endpointInstances) {
-    if (instance.active_run_id) {
+    if (typeof instance.active_run_id === "string" && instance.active_run_id.length > 0) {
       activeRunIds.add(instance.active_run_id)
     }
   }
@@ -59,6 +63,8 @@ export function buildWorkflowEndpointPoolStatus(
   for (const run of runs) {
     if (run.workflow_id === workflowId
       && run.endpoint_id === endpoint.id
+      && typeof run.id === "string"
+      && run.id.length > 0
       && !isTerminalWorkflowRunStatus(run.status)) {
       activeRunIds.add(run.id)
     }
@@ -73,15 +79,24 @@ export function buildWorkflowEndpointPoolStatus(
 }
 
 export function formatWorkflowEndpointPoolSummary(status: WorkflowEndpointPoolStatus): string {
+  const busyCount = nonNegativeInt(status.busyCount)
+  const capacity = Math.max(WORKFLOW_ENDPOINT_DEFAULT_MAX_INSTANCES, nonNegativeInt(status.capacity))
+  const registered = nonNegativeInt(status.registered)
+  const staleCount = nonNegativeInt(status.staleCount)
+  const activeRuns = Array.isArray(status.activeRunIds) ? status.activeRunIds.length : 0
   const parts = [
-    `${status.busyCount}/${status.capacity} busy`,
-    `${status.registered} registered`,
+    `${busyCount}/${capacity} busy`,
+    `${registered} registered`,
   ]
-  if (status.staleCount > 0) {
-    parts.push(`${status.staleCount} stale`)
+  if (staleCount > 0) {
+    parts.push(`${staleCount} stale`)
   }
-  parts.push(`${status.activeRunIds.length} active run${status.activeRunIds.length === 1 ? "" : "s"}`)
+  parts.push(`${activeRuns} active run${activeRuns === 1 ? "" : "s"}`)
   return parts.join(" • ")
+}
+
+function nonNegativeInt(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0
 }
 
 function isTerminalWorkflowRunStatus(status: string) {

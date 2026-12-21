@@ -52,18 +52,22 @@ export type KernelResyncController = {
 
 export function createKernelResyncController(options: KernelResyncControllerOptions): KernelResyncController {
   let inFlight: Promise<void> | null = null
+  let inFlightBinding: { sessionId: string; attachmentId: string } | null = null
 
   return {
     resync(reason) {
-      if (inFlight) {
+      const attachment = options.getAttachment()
+      if (!attachment || !options.isAttached()) {
+        return Promise.resolve()
+      }
+      const sessionId = options.getSessionId()
+      if (inFlight && inFlightBinding
+        && inFlightBinding.sessionId === sessionId
+        && inFlightBinding.attachmentId === attachment.id) {
         return inFlight
       }
-      inFlight = (async () => {
-        const attachment = options.getAttachment()
-        if (!attachment || !options.isAttached()) {
-          return
-        }
-        const sessionId = options.getSessionId()
+      const binding = { sessionId, attachmentId: attachment.id }
+      const run = (async () => {
         const bindingStillCurrent = () => options.isAttached()
           && options.getSessionId() === sessionId
           && options.getAttachment()?.id === attachment.id
@@ -95,18 +99,18 @@ export function createKernelResyncController(options: KernelResyncControllerOpti
             options.applyProviderRun(null)
           }
         } else {
-          const activeRun = options.getProviderRunState()
-          const run = await options.tryGetProviderRun(nextProviderRunId)
+          const fetchedRun = await options.tryGetProviderRun(nextProviderRunId)
           if (!bindingStillCurrent()) return
-          if (run && (!activeRun || !options.sameProviderRun(activeRun, run))) {
+          const activeRun = options.getProviderRunState()
+          if (fetchedRun && (!activeRun || !options.sameProviderRun(activeRun, fetchedRun))) {
             options.onProviderRunRefreshed(
-              run,
+              fetchedRun,
               sessionId,
               activeRun?.id ?? null,
               reason,
             )
-            options.applyProviderRun(run)
-            options.applySession(options.projectSession(options.getSessionStateSnapshot(), run))
+            options.applyProviderRun(fetchedRun)
+            options.applySession(options.projectSession(options.getSessionStateSnapshot(), fetchedRun))
           }
         }
 
@@ -119,9 +123,14 @@ export function createKernelResyncController(options: KernelResyncControllerOpti
       })().catch((error) => {
         options.onResyncFailed(reason, error)
       }).finally(() => {
-        inFlight = null
+        if (inFlight === run) {
+          inFlight = null
+          inFlightBinding = null
+        }
       })
-      return inFlight
+      inFlight = run
+      inFlightBinding = binding
+      return run
     },
     isInFlight() {
       return inFlight !== null

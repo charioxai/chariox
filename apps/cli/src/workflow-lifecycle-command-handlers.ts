@@ -47,6 +47,10 @@ export async function handleWorkflowDeleteCommand(
   context: WorkflowLifecycleCommandContext,
   args: readonly string[],
 ): Promise<void> {
+  if (args.length > 2 || (args[1] !== undefined && args[1].trim().length === 0)) {
+    deps.flashFooter("usage: /workflow delete [workflow-ref]", "error")
+    return
+  }
   const workflowRef = context.workflowRefOrSelected(args[1])
   if (!workflowRef) {
     deps.flashFooter("usage: /workflow delete [workflow-ref]", "error")
@@ -56,8 +60,10 @@ export async function handleWorkflowDeleteCommand(
     deps.flashFooter("workflow deletion unavailable", "error")
     return
   }
+  const sessionId = deps.sessionState().id
   const selectedWorkflowId = deps.selectedWorkflowId?.() ?? null
   const payload = await deps.deleteWorkflow(workflowRef)
+  if (deps.sessionState().id !== sessionId) return
   deps.applySessionState(payload.session)
   const nextWorkflowId = selectedWorkflowId !== payload.workflow.id
     && payload.session.workflows?.some((workflow) => workflow.id === selectedWorkflowId)
@@ -70,6 +76,7 @@ export async function handleWorkflowDeleteCommand(
 export async function handleWorkflowRootCommand(
   deps: WorkflowLifecycleCommandDeps,
 ): Promise<void> {
+  const sessionId = deps.sessionState().id
   const knownWorkflows = deps.sessionState().workflows ?? []
   if (knownWorkflows.length > 0) {
     if (!deps.workflowScreenActive()) {
@@ -85,6 +92,7 @@ export async function handleWorkflowRootCommand(
   }
 
   const workflows = await deps.listWorkflows()
+  if (deps.sessionState().id !== sessionId) return
   if (workflows.length > 0) {
     deps.replaceWorkflowDefinitions(workflows)
     deps.selectWorkflowCanvas(workflows[0]?.id ?? null)
@@ -92,6 +100,7 @@ export async function handleWorkflowRootCommand(
   }
 
   const payload = await deps.createWorkflow(null)
+  if (deps.sessionState().id !== sessionId) return
   deps.selectWorkflowCanvas(payload.workflow.id)
   deps.applySessionState(payload.session)
   deps.flashFooter(`created workflow ${payload.workflow.id}`, "info")
@@ -100,7 +109,9 @@ export async function handleWorkflowRootCommand(
 export async function handleWorkflowListCommand(
   deps: WorkflowLifecycleCommandDeps,
 ): Promise<void> {
+  const sessionId = deps.sessionState().id
   const workflows = await deps.listWorkflows()
+  if (deps.sessionState().id !== sessionId) return
   deps.replaceWorkflowDefinitions(workflows)
   deps.flashFooter(
     workflows.length === 0
@@ -115,6 +126,10 @@ export async function handleWorkflowShowCommand(
   context: WorkflowLifecycleCommandContext,
   args: readonly string[],
 ): Promise<void> {
+  if (args.length > 2 || (args[1] !== undefined && args[1].trim().length === 0)) {
+    deps.flashFooter("usage: /workflow show [workflow-ref]", "error")
+    return
+  }
   const workflowRef = context.workflowRefOrSelected(args[1])
   if (!workflowRef) {
     deps.flashFooter("usage: /workflow show [workflow-ref]", "error")
@@ -143,7 +158,13 @@ export async function handleWorkflowNewCommand(
   deps: WorkflowLifecycleCommandDeps,
   args: readonly string[],
 ): Promise<void> {
+  if (args.length > 2 || (args[1] !== undefined && args[1].trim().length === 0)) {
+    deps.flashFooter("usage: /workflow new [alias]", "error")
+    return
+  }
+  const sessionId = deps.sessionState().id
   const payload = await deps.createWorkflow(args[1] ?? null)
+  if (deps.sessionState().id !== sessionId) return
   deps.selectWorkflowCanvas(payload.workflow.id)
   deps.showWorkflowScreen()
   deps.applySessionState(payload.session)
@@ -161,13 +182,17 @@ export async function handleWorkflowFromAgentCommand(
   args: readonly string[],
 ): Promise<void> {
   const [, agentRef, reason, ...rest] = args
-  if (!agentRef || (reason !== "trigger" && reason !== "deploy")) {
+  if (!agentRef?.trim() || (reason !== "trigger" && reason !== "deploy")) {
     deps.flashFooter(fromAgentUsage, "error")
     return
   }
   const kind = reason === "trigger" && rest[0] && Object.hasOwn(triggerNextCommand, rest[0])
     ? rest.shift() as keyof typeof triggerNextCommand
     : null
+  if (rest.length > 1 || (rest[0] !== undefined && rest[0].trim().length === 0)) {
+    deps.flashFooter(fromAgentUsage, "error")
+    return
+  }
   const alias = rest[0]
   const agentId = deps.resolveSessionAgent(agentRef)?.agent?.id
   if (!agentId) {
@@ -178,7 +203,9 @@ export async function handleWorkflowFromAgentCommand(
     deps.flashFooter("workflows from agents are unavailable in this view", "error")
     return
   }
+  const sessionId = deps.sessionState().id
   const payload = await deps.createAgentWorkflow(agentId, reason, alias ?? null)
+  if (deps.sessionState().id !== sessionId) return
   deps.selectWorkflowCanvas(payload.workflow.id)
   deps.showWorkflowScreen()
   const next = kind
@@ -203,12 +230,14 @@ export async function handleWorkflowAliasCommand(
 ): Promise<void> {
   const workflowRef = args[0]
   const alias = args[1]
-  if (!workflowRef || !alias) {
+  if (!workflowRef?.trim() || !alias?.trim() || args.length > 2) {
     deps.flashFooter(workflowUsage, "error")
     return
   }
 
+  const sessionId = deps.sessionState().id
   const workflow = await deps.assignWorkflowAlias(workflowRef, alias)
+  if (deps.sessionState().id !== sessionId) return
   if (!workflow) {
     deps.flashFooter(`unknown workflow: ${workflowRef}`, "error")
     return
