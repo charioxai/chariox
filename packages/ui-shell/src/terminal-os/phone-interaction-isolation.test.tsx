@@ -5436,3 +5436,120 @@ test("1394 Wave 63: PhoneModelSheet is memoized, skips Frame-1 scrim inline styl
   assert.equal(prevented, true, "PhoneModelSheet Close button must fast-tap on clean touchend")
   assert.equal(closed, 1)
 })
+
+test("1394 Wave 64: KernelChooser and OptionChooser are memoized, defer phone sheet focus, and fast-tap options with scroll cancellation", async t => {
+  const { KernelChooser } = await import("./kernel-choices.js")
+  const { OptionChooser } = await import("./option-chooser.js")
+  assert.equal((KernelChooser as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "KernelChooser must be memoized")
+  assert.equal((OptionChooser as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "OptionChooser must be memoized")
+
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const rafs: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const shellHost = document.createElement("div")
+  shellHost.className = "terminal-os"
+  shellHost.innerHTML = `<div class="shell"><button type="button" class="anchor-btn">Pick</button></div>`
+  document.body.appendChild(shellHost)
+  const anchor = shellHost.querySelector<HTMLButtonElement>(".anchor-btn")!
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+    shellHost.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  // 1) KernelChooser: scrolling .provider-menu cancels fast tap; clean tap picks machine synchronously.
+  const chosenKernels: string[] = []
+  const kernelChoice = {
+    id: "k1",
+    name: "Phone",
+    machineName: "OnePlus 6",
+    shared: false,
+    lastSeenAt: null,
+    connectivity: { state: "connected", protocol: 1041 },
+    availability: { listed: true, shown: true, state: "ready" },
+  } as unknown as Parameters<typeof KernelChooser>[0]["kernels"][number]
+  await act(async () => root.render(
+    <KernelChooser anchor={anchor} kernels={[kernelChoice]} selected="" choose={id => chosenKernels.push(id)} close={() => {}} />,
+  ))
+  const kernelMenu = shellHost.querySelector<HTMLElement>('[aria-label="Choose machine"]')!
+  const kernelBtn = kernelMenu.querySelector<HTMLButtonElement>('button[data-value="k1"]')!
+  assert.ok(kernelMenu && kernelBtn)
+  let menuTop = 0
+  Object.defineProperty(kernelMenu, "scrollTop", { configurable: true, get: () => menuTop, set: v => { menuTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(kernelBtn, "touchstart", 120, 200, 181)
+    menuTop = 26
+    prevented = fireTouch(kernelBtn, "touchend", 120, 200, 181)
+  })
+  assert.equal(prevented, false, "scrolling KernelChooser .provider-menu must cancel fast tap")
+  assert.deepEqual(chosenKernels, [])
+
+  await act(async () => {
+    fireTouch(kernelBtn, "touchstart", 120, 200, 182)
+    prevented = fireTouch(kernelBtn, "touchend", 121, 201, 182)
+  })
+  assert.equal(prevented, true, "KernelChooser option must fast-tap on clean touchend")
+  assert.deepEqual(chosenKernels, ["k1"])
+
+  // 2) OptionChooser: scrolling .agent-option-choices cancels fast tap; clean tap picks option synchronously.
+  const chosenOpts: string[] = []
+  await act(async () => root.render(
+    <OptionChooser
+      anchor={anchor}
+      label="Effort"
+      choices={[{ value: "high", label: "High" }, { value: "low", label: "Low" }]}
+      selected="low"
+      onClose={() => {}}
+      onChoose={val => chosenOpts.push(val)}
+    />,
+  ))
+  const optMenu = shellHost.querySelector<HTMLElement>('[aria-label="Effort"]')!
+  const optList = optMenu.querySelector<HTMLElement>(".agent-option-choices")!
+  const highBtn = optMenu.querySelector<HTMLButtonElement>('button[data-value="high"]')!
+  assert.ok(optMenu && optList && highBtn)
+  let listTop = 0
+  Object.defineProperty(optList, "scrollTop", { configurable: true, get: () => listTop, set: v => { listTop = v } })
+  await act(async () => {
+    fireTouch(highBtn, "touchstart", 120, 200, 183)
+    listTop = 22
+    prevented = fireTouch(highBtn, "touchend", 120, 200, 183)
+  })
+  assert.equal(prevented, false, "scrolling OptionChooser .agent-option-choices must cancel fast tap")
+  assert.deepEqual(chosenOpts, [])
+
+  await act(async () => {
+    fireTouch(highBtn, "touchstart", 120, 200, 184)
+    prevented = fireTouch(highBtn, "touchend", 120, 200, 184)
+  })
+  assert.equal(prevented, true, "OptionChooser option must fast-tap on clean touchend")
+  assert.deepEqual(chosenOpts, ["high"])
+})

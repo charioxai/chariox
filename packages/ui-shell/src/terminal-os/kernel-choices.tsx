@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { MachineContributionsContext } from "./machine-contributions.js"
 import { PhoneSheet } from "./phone-sheet.js"
-import { useContext, useEffect, useRef, useState } from "react"
+import { memo, useContext, useEffect, useRef, useState } from "react"
 import { reportUiError } from "./ui-error.js"
 import { createPortal } from "react-dom"
 import { connectivityLabel, formatElapsed, listedKernels, needsUpdate, updateThenRestartHint, type KernelChoice, type KernelId } from "@chariox/terminal-domain"
@@ -12,6 +12,8 @@ import { KernelStatus } from "./kernel-status.js"
 import { KernelRestartButton } from "./kernel-restart-button.js"
 import { formatLocaleDateTime } from "./locale-format.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
 /** A row of a kernel chooser: what it says and whether it may be chosen, both settled by the domain (`kernelChoices`, the outline). */
 type ListedKernel = KernelChoice
@@ -93,11 +95,13 @@ export function KernelRows({ kernels, selected, choose, forget, note, restart, b
 }
 
 /** A chooser offers the machines that are online or reconnecting; offline ones are only in the Offline table of the Machines window. */
-export function KernelChooser({ anchor, kernels: inventory, selected, choose, forget, note, badge, create, rename, close }: { /** Per-row trailing edit pencil to rename any listed machine in place. */ readonly rename?: (id: KernelId, name: string) => Promise<boolean>; /** Offers "New managed machine…" under the machines; chosen, it closes the menu and runs this. */ readonly create?: () => void; readonly anchor: HTMLElement; readonly kernels: readonly ListedKernel[]; readonly selected: string; readonly choose: (id: string) => void; readonly forget?: (id: KernelId) => Promise<void>; readonly note?: (id: KernelId) => string | null; /** Row 989: waiting Software Update count shown as the shared blue TileBadge on each machine row. */ readonly badge?: (id: KernelId) => number; readonly close: () => void }) {
+export const KernelChooser = memo(function KernelChooser({ anchor, kernels: inventory, selected, choose, forget, note, badge, create, rename, close }: { /** Per-row trailing edit pencil to rename any listed machine in place. */ readonly rename?: (id: KernelId, name: string) => Promise<boolean>; /** Offers "New managed machine…" under the machines; chosen, it closes the menu and runs this. */ readonly create?: () => void; readonly anchor: HTMLElement; readonly kernels: readonly ListedKernel[]; readonly selected: string; readonly choose: (id: string) => void; readonly forget?: (id: KernelId) => Promise<void>; readonly note?: (id: KernelId) => string | null; /** Row 989: waiting Software Update count shown as the shared blue TileBadge on each machine row. */ readonly badge?: (id: KernelId) => number; readonly close: () => void }) {
   const setupDescription = useContext(MachineContributionsContext)?.setupDescription
+  const compact = useCompact()
   const panel = useRef<HTMLDivElement>(null)
   const kernels = listedKernels(inventory)
   useChoiceMenu(anchor, panel, close, kernels)
+  useFastTouchTap(panel, compact, ".agent-option-choice", ".provider-menu, .agent-option-choices")
   const host = anchor.closest<HTMLElement>(".shell-overlay") ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
-  return createPortal(<div ref={panel} data-new-room-choices className="provider-menu agent-option-submenu" role="menu" aria-label="Choose machine" tabIndex={-1}><PhoneSheet back={close} opener={anchor} /><div className="agent-option-choices"><KernelRows kernels={kernels} selected={selected} choose={id => { choose(id); anchor.focus() }} forget={forget} note={note} badge={badge} rename={rename} />{create ? <><hr /><button type="button" role="menuitem" className="agent-option-choice" data-action="new-managed-machine" onClick={() => { close(); create() }}><Icon name="plus" /><span className="kernel-choice-name"><span>New managed machine…</span><small>{setupDescription}</small></span></button></> : null}</div></div>, host)
-}
+  return createPortal(<div ref={panel} data-new-room-choices className="provider-menu agent-option-submenu" role="menu" aria-label="Choose machine" tabIndex={-1}><PhoneSheet back={close} opener={anchor} deferFocus={compact} /><div className="agent-option-choices"><KernelRows kernels={kernels} selected={selected} choose={id => { choose(id); anchor.focus() }} forget={forget} note={note} badge={badge} rename={rename} />{create ? <><hr /><button type="button" role="menuitem" className="agent-option-choice" data-action="new-managed-machine" onClick={() => { close(); create() }}><Icon name="plus" /><span className="kernel-choice-name"><span>New managed machine…</span><small>{setupDescription}</small></span></button></> : null}</div></div>, host)
+})
