@@ -12,14 +12,30 @@ const validTabIndex = (el: Element): boolean => {
   return typeof raw === 'string' && /^-?\d+$/.test(raw.trim())
 }
 
+function composedParent(el: Element): Element | null {
+  return el.assignedSlot ?? el.parentElement ?? ((el.getRootNode?.() as ShadowRoot | undefined)?.host ?? null)
+}
+
+function composedClosest(target: Element, selector: string): Element | null {
+  for (let el: Element | null = target, depth = 0; el && depth < 512; el = composedParent(el), depth++) {
+    if (el.matches?.(selector)) return el
+  }
+  return null
+}
+
+function composedContains(ancestor: Element, desc: Element): boolean {
+  for (let el: Element | null = desc, depth = 0; el && depth < 512; el = composedParent(el), depth++) {
+    if (el === ancestor) return true
+  }
+  return false
+}
+
 /** Nearest mouse-focusable element for a prevented pointerdown, matching Chrome's native press focus target. */
 export function pointerFocusTarget(target: Element): HTMLElement | null {
   let candidate: HTMLElement | null = null
-  for (let el: Element | null = target, depth = 0; el && depth < 512; depth++) {
+  for (let el: Element | null = target, depth = 0; el && depth < 512; el = composedParent(el), depth++) {
     if (el.hasAttribute?.('inert')) return null
     if (!candidate && (el.matches?.(FOCUSABLE) || validTabIndex(el))) candidate = el as HTMLElement
-    const root = el.getRootNode?.() as (Node & { host?: Element }) | undefined
-    el = el.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null)
   }
   return candidate
 }
@@ -40,10 +56,6 @@ function isUnselectable(doc: Document, target: Element): boolean {
 type CaretPositionLike = { offsetNode: Node | null; offset: number }
 type CaretPositionDocument = Document & {
   caretPositionFromPoint?: (x: number, y: number, options?: { shadowRoots?: ShadowRoot[] }) => CaretPositionLike | null
-}
-
-function composedParent(el: Element): Element | null {
-  return el.assignedSlot ?? el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)
 }
 
 function isEditable(target: Element): boolean {
@@ -70,6 +82,7 @@ function isDraggable(target: Element): boolean {
 function shadowRootsOf(target: Element): ShadowRoot[] {
   const roots: ShadowRoot[] = []
   for (let el: Element | null = target, depth = 0; el && depth < 512; el = composedParent(el), depth++) {
+    if (el.shadowRoot && !roots.includes(el.shadowRoot)) roots.push(el.shadowRoot)
     const root = el.getRootNode()
     if (root && root.nodeType === 11 && !roots.includes(root as ShadowRoot)) roots.push(root as ShadowRoot)
   }
@@ -83,7 +96,7 @@ export function forwardsDrag(doc: Document, target: Element, x: number, y: numbe
   const view = doc.defaultView
   const style = view?.getComputedStyle(target)
   const cursor = style?.cursor ?? ''
-  if (isDraggable(target) || DRAG_CURSOR.test(cursor) || userSelect(style) === 'none' || isUnselectable(doc, target) || target.closest(WIDGET_TARGET) || (target.closest('svg') && !target.closest('text,tspan'))) return true
+  if (isDraggable(target) || DRAG_CURSOR.test(cursor) || userSelect(style) === 'none' || isUnselectable(doc, target) || composedClosest(target, WIDGET_TARGET) || (target.closest('svg') && !target.closest('text,tspan'))) return true
   if (cursor === 'text') return false
   // A caret API also returns the nearest text when the pointer is over an icon.
   // Keep selection when the press falls within a glyph's line-height box (with natural edge slack)
@@ -108,7 +121,7 @@ export function forwardsDrag(doc: Document, target: Element, x: number, y: numbe
     const fontSize = Number.parseFloat(textStyle?.fontSize ?? '') || 16
     const lineHeight = Number.parseFloat(textStyle?.lineHeight ?? '') || fontSize * 1.2
     const padX = Math.max(12, Math.min(24, fontSize * 0.75))
-    const onTextElement = parent !== null && (target === parent || parent.contains(target))
+    const onTextElement = parent !== null && (target === parent || composedContains(parent, target))
     const hits = (rect: DOMRect): boolean => {
       const padY = Math.max(4, Math.min(24, (lineHeight - rect.height) / 2))
       if (y < rect.top - padY || y > rect.bottom + padY) return false
