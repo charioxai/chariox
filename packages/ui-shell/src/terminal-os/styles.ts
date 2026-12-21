@@ -140,16 +140,15 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .agent-terminal { font-family: var(--ui-font); }
 .terminal-os .agent-terminal.filling > * { visibility: hidden; }
 .terminal-os .agent-pane [role="alert"] { margin: 0; padding: var(--density-pad-block) var(--density-pad-inline); color: var(--danger); border-top: var(--rule); }
-.terminal-os .agent-work-item:has(:is(.work-choice, [data-usage-limit-action])) .work-actions { gap: var(--density-pad-block); }
+.terminal-os .agent-work-item[data-work-choice="true"] .work-actions { gap: var(--density-pad-block); }
 @container (max-width: 440px) {
-.terminal-os .agent-work-item:has(:is(.work-choice, [data-usage-limit-action])) { grid-template-columns: auto minmax(0, 1fr); row-gap: 4px; }
-.terminal-os .agent-work-item:has(> .work-when):has(> .work-actions):has(:is(.work-choice, [data-usage-limit-action])) { grid-template-columns: auto minmax(0, 1fr) auto; row-gap: var(--density-pad-block); }
-.terminal-os .agent-work-item:has(:is(.work-choice, [data-usage-limit-action])) .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
+.terminal-os .agent-work-item[data-work-choice="true"] { grid-template-columns: auto minmax(0, 1fr); row-gap: 4px; }
+.terminal-os .agent-work-item[data-work-choice="true"] .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
 }
-.terminal-os .agent-work-item:has(.work-inline-reply) { grid-template-columns: auto minmax(0, 1fr); row-gap: 4px; }
-.terminal-os .agent-work-item:has(.work-inline-reply) .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
-.terminal-os .agent-work-item:has([data-app-inline-preview]) { grid-template-columns: auto minmax(0, 1fr); row-gap: var(--density-gap); align-items: start; }
-.terminal-os .agent-work-item:has([data-app-inline-preview]) .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
+.terminal-os .agent-work-item[data-has-inline-reply="true"] { grid-template-columns: auto minmax(0, 1fr); row-gap: 4px; }
+.terminal-os .agent-work-item[data-has-inline-reply="true"] .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
+.terminal-os .agent-work-item[data-has-inline-preview="true"] { grid-template-columns: auto minmax(0, 1fr); row-gap: var(--density-gap); align-items: start; }
+.terminal-os .agent-work-item[data-has-inline-preview="true"] .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
 .terminal-os .work-preview-rows { grid-column: 1 / -1; display: grid; gap: calc(var(--density-pad-block) / 2); margin: 0; padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: color-mix(in srgb, var(--desktop) 55%, var(--panel)); color: var(--ink); }
 .terminal-os .work-preview-rows > div { display: grid; grid-template-columns: minmax(calc(var(--density-row) * 2), auto) minmax(0, 1fr); gap: var(--density-gap); align-items: baseline; }
 .terminal-os .work-preview-rows dt { color: var(--muted); white-space: nowrap; }
@@ -157,8 +156,8 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .work-inline-reply { display: flex; flex: 1 1 200px; min-width: 0; gap: 4px; margin: 0; }
 .terminal-os .work-inline-reply input { flex: 1 1 auto; min-width: 0; font: inherit; padding: 2px 6px; color: inherit; background: transparent; border: var(--rule); border-radius: 4px; }
 .terminal-os :is(.agent-work-item, .pane-work-status) .work-copy { line-height: 1.35; }
-.terminal-os .agent-work-item:has(:is(.work-choice, [data-usage-limit-action])) .work-copy { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
-.terminal-os .agent-work-item:has(:is(.work-choice, [data-usage-limit-action])) .work-kind { color: var(--ink); font-weight: 500; }
+.terminal-os .agent-work-item[data-work-choice="true"] .work-copy { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
+.terminal-os .agent-work-item[data-work-choice="true"] .work-kind { color: var(--ink); font-weight: 500; }
 .terminal-os .work-icon-action.work-choice { width: auto; height: calc(var(--density-row-compact) - var(--density-pad-block)); padding: 0 var(--density-pad-inline); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: calc(var(--density-radius) - var(--density-pad-block) / 2); background: var(--panel); color: var(--ink); font: inherit; font-weight: 500; white-space: nowrap; }
 .terminal-os .work-icon-action.work-choice.primary { border-color: transparent; background: var(--action-fill); color: var(--action-label); }
 .terminal-os .work-icon-action.work-choice.primary:hover, .terminal-os .work-icon-action.work-choice.primary:focus-visible { background: var(--action-fill); color: var(--action-label); opacity: .9; }

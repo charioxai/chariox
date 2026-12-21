@@ -211,8 +211,17 @@ export function InteractionCards({ roomId, interactions: allInteractions, action
         const leading = leadingChoice(interaction)
 
         const shortenedMessage = words !== null && !words.includes(interaction.message)
+        const hasInlineReply = Boolean(interaction.customChoice && !unlock && !interaction.customChoice.secret)
+        const hasWorkChoice = Boolean(
+          (interaction.kind === "choice" && !unlock && tabId && actions.showPage)
+          || (interaction.filePick && actions.grantFiles)
+          || (confirming && !inlineConfirm)
+          || visibleChoices.length > 0
+          || (!unlock && !confirming && visibleChoices.length === 0)
+          || interaction.customChoice,
+        )
         return (
-          <article key={interaction.id} className="agent-work-item" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending === interaction.id}>
+          <article key={interaction.id} className="agent-work-item" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-work-choice={hasWorkChoice ? "true" : undefined} data-has-inline-reply={hasInlineReply ? "true" : undefined} data-has-inline-preview={inlineConfirm ? "true" : undefined} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending === interaction.id}>
             <span className="work-kind">{kind}</span>
             <button type="button" className="work-copy" data-action="read-interaction" title={shortenedMessage ? interaction.message : undefined} data-tooltip={!shortenedMessage ? (words ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`) : undefined} data-tooltip-overflow={!shortenedMessage ? "span" : undefined} aria-label={`${words ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`}. Read it`} onClick={() => read(interaction)}>
               <span role={failed ? "alert" : undefined}>{failed ?? words ?? <>{who(interaction)}{interaction.title} <code className="inline">{requestedCommand(interaction.message)}</code></>}</span>

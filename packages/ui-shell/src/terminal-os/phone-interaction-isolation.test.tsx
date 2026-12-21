@@ -1908,7 +1908,7 @@ test("1394 Wave 32: Desk tile touchstart pre-warms its hidden feature WindowFram
   assert.match(phoneShellStyles, /\.window-frame\[hidden\]\[data-phone-prewarm="true"\]:not\(\[data-has-app-view\]\)\s*\{\s*content-visibility:\s*visible;\s*visibility:\s*visible;\s*opacity:\s*0\.001;\s*will-change:\s*transform,\s*opacity;/)
   const { canPrewarmPhoneFeature } = await import("./desktop.js")
   assert.equal(canPrewarmPhoneFeature("settings"), true)
-  assert.equal(canPrewarmPhoneFeature("notifications"), false, "heavy Notification Center feed skips touchstart pre-warm to avoid overlapping touchend")
+  assert.equal(canPrewarmPhoneFeature("notifications"), true, "hidden-trimmed Notification Center pre-warms cleanly on touchstart")
   assert.equal(canPrewarmPhoneFeature(undefined), false)
 })
 
@@ -2621,4 +2621,44 @@ test("1394 Wave 42: phoneServiceStyles replaces all Room :has() selectors with e
   ))
   assert.equal(layout.dataset.phoneServiceLayout, "workbench")
   assert.equal(focusedSurface.dataset.phoneServiceMenuSurface, undefined, "workbench mode sets layout attribute without menu-surface override")
+})
+
+test("1394 Wave 43: agent-work-item replaces all :has() selectors with explicit data attributes and pre-warms trimmed notifications", async t => {
+  const { terminalOsStyles } = await import("./styles.js")
+  const { canPrewarmPhoneFeature } = await import("./desktop.js")
+  const { InteractionStripes } = await import("./interaction-stripes.js")
+  const { OfferNotices } = await import("./offer-notices.js")
+  assert.equal(canPrewarmPhoneFeature("notifications"), true)
+  assert.doesNotMatch(terminalOsStyles, /\.agent-work-item:has\(/)
+  assert.match(terminalOsStyles, /\.agent-work-item\[data-work-choice="true"\]/)
+  assert.match(terminalOsStyles, /\.agent-work-item\[data-has-inline-reply="true"\]/)
+  assert.match(terminalOsStyles, /\.agent-work-item\[data-has-inline-preview="true"\]/)
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  await act(async () => root.render(
+    <>
+      <InteractionStripes
+        sudoWindows={[{ entryId: "sudo-1", expiresAtMs: Date.now() + 600_000, warned: false } as never]}
+        passkeys={[{ key: "pk-1", prompt: { sessionId: "s1", interactionId: "i1", kind: "sudo" } } as never]}
+        actions={{ answer: async () => {}, sudo: async () => {}, passkey: () => true }}
+      />
+      <OfferNotices
+        notices={[{ id: "o-1", kind: "open_link", url: "https://example.com" } as never]}
+        onDismiss={() => {}}
+        copy={() => {}}
+      />
+    </>,
+  ))
+  const items = [...host.querySelectorAll<HTMLElement>(".agent-work-item")]
+  assert.ok(items.length >= 2, "expected sudo/passkey work items to mount")
+  for (const item of items) {
+    assert.equal(item.dataset.workChoice, "true", "work items with choice buttons must set data-work-choice='true'")
+  }
 })

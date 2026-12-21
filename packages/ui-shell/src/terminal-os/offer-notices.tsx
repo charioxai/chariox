@@ -18,7 +18,7 @@ export function OfferNotices({ notices, onDismiss, copy }: { readonly notices: r
       {notices.map(notice => {
         const card = runtimeCardClass(notice.kind) !== undefined
         const Row = card ? "article" : "div"
-        return <Row key={notice.id} className={card ? "agent-work-item" : "pane-work-status"} role={card ? undefined : "status"} data-offer-notice={notice.kind}>
+        return <Row key={notice.id} className={card ? "agent-work-item" : "pane-work-status"} role={card ? undefined : "status"} data-work-choice={card ? "true" : undefined} data-offer-notice={notice.kind}>
           <span className="work-kind">App</span>
           <span className="work-copy">
             <span>

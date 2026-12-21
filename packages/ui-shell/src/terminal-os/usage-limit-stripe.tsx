@@ -14,7 +14,7 @@ export function UsageLimitStripe({ navigator, session, agent, model, limit, aske
   )
   const text = askedBy ? `${askedBy}: ${usageLimitWording(limit)}` : usageLimitWording(limit)
   return (
-    <div className="agent-work-item" role="status" data-usage-limit-stripe={limit.decision.state}>
+    <div className="agent-work-item" role="status" data-work-choice="true" data-usage-limit-stripe={limit.decision.state}>
       <span className="work-kind">Limit</span>
       <span className="work-copy" data-tooltip={text} data-tooltip-overflow="span"><span>{text}</span></span>
       <span className="work-actions">

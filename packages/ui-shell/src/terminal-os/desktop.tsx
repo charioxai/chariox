@@ -72,9 +72,9 @@ function DesktopInstalledTile({ app, onOpen, onMenu }: {
   )
 }
 
-/** Heavy scrollable card feeds (Notification Center) exceed the ~60ms touchstart->touchend pre-warm budget on phone. */
+/** Built-in phone feature windows (including hidden-trimmed Notification Center) pre-warm during touchstart->touchend. */
 export function canPrewarmPhoneFeature(feature: string | undefined): boolean {
-  return Boolean(feature) && feature !== "notifications"
+  return Boolean(feature)
 }
 
 const DesktopHomeGrid = memo(function DesktopHomeGrid({ showStore, kept, badges, apps, favorites, phone, onBuiltinOpen, onBuiltinMenu, onBuiltinBeginDrag, onOpenApp, onFavoriteActions }: {

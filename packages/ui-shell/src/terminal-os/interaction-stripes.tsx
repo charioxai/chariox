@@ -52,7 +52,7 @@ export function InteractionStripes({ sudoWindows, passkeys, actions }: { readonl
       {passkeys.map(entry => {
         const label = passkeyKindLabel(entry.prompt)
         return (
-          <article key={entry.key} className="agent-work-item" data-passkey-stripe={entry.prompt.interactionId}>
+          <article key={entry.key} className="agent-work-item" data-work-choice="true" data-passkey-stripe={entry.prompt.interactionId}>
             <span className="work-kind">Passkey</span>
             <button type="button" className="work-copy" data-action="review-passkey" data-tooltip={label} data-tooltip-overflow="span" aria-label={`Passkey request: ${label}. Review it`} onClick={() => actions.passkey(entry.prompt.sessionId, entry.prompt.interactionId)}><span>{label}</span></button>
             <span className="work-actions"><button type="button" className="work-icon-action work-choice" onClick={() => actions.passkey(entry.prompt.sessionId, entry.prompt.interactionId)}>Review</button></span>
@@ -76,7 +76,7 @@ function SudoStripe({ window, actions }: { readonly window: RoomSudoWindow; read
   }
   const text = `${left} left · until ${formatLocaleTime(window.expiresAtMs)}${window.warned ? " · expiring soon" : ""}`
   return (
-    <article className="agent-work-item" data-sudo-window={window.entryId}>
+    <article className="agent-work-item" data-work-choice="true" data-sudo-window={window.entryId}>
       <span className="work-kind">Sudo</span>
       <span className="work-copy" data-tooltip={text} data-tooltip-overflow="span"><span>{text}</span></span>
       <span className="work-actions">
