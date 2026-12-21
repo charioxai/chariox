@@ -4359,3 +4359,73 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10 Row 1449: observer focus() and blur() support delegatesFocus Shadow hosts while still refusing real redirects', () => mirrored(
+  `<div id="dfHost" tabindex="0"></div>
+   <div id="nestedOuter" tabindex="0"></div>
+   <div id="noDfHost" tabindex="0"></div>
+   <div id="mixedOuter" tabindex="0"></div>
+   <button id="redirBtn">Redir</button>
+   <button id="otherBtn">Other</button>
+   <script>
+     const sr1 = document.getElementById('dfHost').attachShadow({ mode: 'open', delegatesFocus: true });
+     sr1.innerHTML = '<input id="dfInput" type="text">';
+
+     const outerSr = document.getElementById('nestedOuter').attachShadow({ mode: 'open', delegatesFocus: true });
+     outerSr.innerHTML = '<div id="nestedInner" tabindex="0"></div>';
+     const innerSr = outerSr.getElementById('nestedInner').attachShadow({ mode: 'open', delegatesFocus: true });
+     innerSr.innerHTML = '<input id="nestedInput" type="text">';
+
+     const noDfHost = document.getElementById('noDfHost');
+     const noDfSr = noDfHost.attachShadow({ mode: 'open', delegatesFocus: false });
+     noDfSr.innerHTML = '<input id="noDfInput" type="text">';
+     noDfHost.addEventListener('focus', () => noDfSr.getElementById('noDfInput').focus());
+
+     const mixedSr = document.getElementById('mixedOuter').attachShadow({ mode: 'open', delegatesFocus: true });
+     mixedSr.innerHTML = '<div id="mixedInner" tabindex="0"></div>';
+     const mixedInner = mixedSr.getElementById('mixedInner');
+     const mixedInnerSr = mixedInner.attachShadow({ mode: 'open', delegatesFocus: false });
+     mixedInnerSr.innerHTML = '<input id="mixedInput" type="text">';
+     mixedInner.addEventListener('focus', () => mixedInnerSr.getElementById('mixedInput').focus());
+
+     document.getElementById('redirBtn').addEventListener('focus', () => document.getElementById('otherBtn').focus());
+   </script>`,
+  async ({ host, subscription_id, next }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const out = await host.mirror.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const idOf = el => obs.idOfNode.call(el);
+      const tryFocus = el => { try { return { ok: obs.focus({ node_id: idOf(el) }), active: document.activeElement?.id ?? null }; } catch (e) { return { ok: false, err: e.message }; } };
+      const dfHost = document.getElementById('dfHost');
+      const r1 = tryFocus(dfHost);
+      const b1 = obs.blur({ node_id: idOf(dfHost) });
+      const afterB1 = document.activeElement?.id ?? null;
+
+      const nestedOuter = document.getElementById('nestedOuter');
+      const r2 = tryFocus(nestedOuter);
+      const b2 = obs.blur({ node_id: idOf(nestedOuter) });
+      const afterB2 = document.activeElement?.id ?? null;
+
+      const r3 = tryFocus(document.getElementById('redirBtn'));
+      const r4 = tryFocus(document.getElementById('noDfHost'));
+      const r5 = tryFocus(document.getElementById('mixedOuter'));
+      return { r1, b1, afterB1, r2, b2, afterB2, r3, r4, r5 };
+    })()`);
+
+    assert.equal(out.r1.ok, true, `delegatesFocus host focus() must succeed; got ${JSON.stringify(out.r1)}`);
+    assert.equal(out.b1, true, 'delegatesFocus host blur() must return true');
+    assert.equal(out.afterB1, '', 'delegatesFocus host blur() must clear activeElement');
+    assert.equal(out.r2.ok, true, `nested delegatesFocus host focus() must succeed; got ${JSON.stringify(out.r2)}`);
+    assert.equal(out.b2, true, 'nested delegatesFocus host blur() must return true');
+    assert.equal(out.afterB2, '', 'nested delegatesFocus host blur() must clear activeElement');
+    assert.equal(out.r3.ok, false, 'real focus redirect to sibling button must still refuse');
+    assert.match(out.r3.err ?? '', /mirror2 focus redirected/);
+    assert.equal(out.r4.ok, false, 'non-delegatesFocus host redirecting into shadow must still refuse');
+    assert.match(out.r4.err ?? '', /mirror2 focus redirected/);
+    assert.equal(out.r5.ok, false, 'delegatesFocus host over non-delegatesFocus redirecting inner host must still refuse');
+    assert.match(out.r5.err ?? '', /mirror2 focus redirected/);
+  },
+  {},
+));
+

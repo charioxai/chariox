@@ -2501,9 +2501,21 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // The target and every mirrored ancestor, leaf first (the kernel checks each against the viewer's epoch).
     const ancestry = id => { const out = []; for (let at = id; at && out.length < 4096; at = parentOf.get(at)) out.push(at); return out; };
-    const focus = request => { const node = live(request.node_id); if (node.nodeType !== 1) throw new Error('mirror2 element required'); node.focus({ preventScroll: true }); let active = node.ownerDocument.activeElement; while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement; if (active !== node) throw new Error('mirror2 focus redirected'); return true; };
+    const focusedTarget = node => {
+      let active = node.ownerDocument.activeElement;
+      let delegated = false;
+      for (let depth = 0; active && depth < 128; depth++) {
+        if (active === node) delegated = Boolean(node.shadowRoot?.delegatesFocus);
+        const deeper = active.shadowRoot?.activeElement;
+        if (!deeper || deeper === active) break;
+        if (delegated && !active.shadowRoot?.delegatesFocus) delegated = false;
+        active = deeper;
+      }
+      return active === node || delegated ? active : null;
+    };
+    const focus = request => { const node = live(request.node_id); if (node.nodeType !== 1) throw new Error('mirror2 element required'); node.focus({ preventScroll: true }); if (!focusedTarget(node)) throw new Error('mirror2 focus redirected'); return true; };
     // Protocol 492: the viewer's focus left this control; only while it is still the live focus.
-    const blur = request => { const node = live(request.node_id); let active = node.ownerDocument.activeElement; while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement; if (active !== node) return false; node.blur(); return true; };
+    const blur = request => { const node = live(request.node_id); const active = focusedTarget(node); if (!active) return false; active.blur(); return true; };
     // Protocol 492: control state committed by the viewer's own UI (select pick, date/color/range
     // picker, a multiple select's option). Written here; the page sees input + change.
     const PICKED = new Set('date time datetime-local month week color range'.split(' '));
