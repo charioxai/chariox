@@ -917,3 +917,87 @@ fn unknown_call_action_returns_a_plain_refusal_over_the_relay() {
     );
     assert!(!refusal.retryable);
 }
+
+/// Row 1489: ModemManager keeps every ended call until it is deleted, and reading them all made each incoming call
+/// ring later. Once the kernel has stored a call as ended, its ModemManager call is deleted. A call still open, or
+/// one the kernel never tracked, stays.
+#[test]
+fn an_ended_call_is_deleted_from_modem_manager_once_stored_and_an_open_or_unknown_one_stays() {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    // A call that rang and ended before the kernel saw it: never tracked, never deleted.
+    let unknown = modem.simulate_incoming_call("0", "+491700000001").unwrap();
+    modem.remote_hangup("0", &unknown.id).unwrap();
+    signal(&harness, ModemSignal::Calls);
+
+    let missed = modem.simulate_incoming_call("0", "+491700000002").unwrap();
+    signal(&harness, ModemSignal::Calls);
+    let ringing = open_calls(&harness);
+    assert_eq!(ringing.len(), 1, "{ringing:?}");
+    let answered = modem.simulate_incoming_call("0", "+491700000003").unwrap();
+    signal(&harness, ModemSignal::Calls);
+    let answered_call = open_calls(&harness)
+        .into_iter()
+        .find(|open| open.number.as_deref() == Some("+491700000003"))
+        .expect("second ringing call");
+    call(
+        &harness,
+        "phone",
+        CallCommand::Answer {
+            call_id: answered_call.call_id.clone(),
+            handler: CallHandlerChoice::Person,
+        },
+    );
+
+    // The first caller gives up: the missed call is stored and its ModemManager call deleted.
+    modem.remote_hangup("0", &missed.id).unwrap();
+    signal(&harness, ModemSignal::Calls);
+    assert!(
+        modem.get_call("0", &missed.id).is_none(),
+        "the stored missed call is deleted from ModemManager"
+    );
+    assert_eq!(
+        modem.get_call("0", &unknown.id).map(|call| call.state),
+        Some(crate::calls::ModemCallState::Terminated),
+        "a call the kernel never tracked stays"
+    );
+    assert_eq!(
+        modem.get_call("0", &answered.id).map(|call| call.state),
+        Some(crate::calls::ModemCallState::Active),
+        "the open call stays"
+    );
+
+    // The person hangs up: once ModemManager reports the call ended, it is deleted too.
+    call(
+        &harness,
+        "phone",
+        CallCommand::Hangup {
+            call_id: answered_call.call_id.clone(),
+        },
+    );
+    assert!(modem.get_call("0", &answered.id).is_some());
+    signal(&harness, ModemSignal::Calls);
+    assert!(modem.get_call("0", &answered.id).is_none());
+    assert!(modem.get_call("0", &unknown.id).is_some());
+
+    let CallResult::History { calls } = call(
+        &harness,
+        "phone",
+        CallCommand::History {
+            before_ms: None,
+            limit: 10,
+        },
+    ) else {
+        panic!("history");
+    };
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0].number.as_deref(), Some("+491700000003"));
+    assert_eq!(calls[1].number.as_deref(), Some("+491700000002"));
+    assert_eq!(
+        calls[1].state,
+        CallState::Ended {
+            reason: CallEndReason::Missed
+        }
+    );
+}

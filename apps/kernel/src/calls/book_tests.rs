@@ -653,6 +653,15 @@ async fn row_1370_place_and_place_for_agent_adopt_existing_modem_call_when_recon
         fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
             self.inner.list_calls(modem_id)
         }
+        fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>> {
+            self.inner.list_call_ids(modem_id)
+        }
+        fn read_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+            self.inner.read_call(modem_id, call_id)
+        }
+        fn delete_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+            self.inner.delete_call(modem_id, call_id)
+        }
         fn create_and_start_call(
             &self,
             modem_id: &str,
@@ -838,6 +847,15 @@ async fn row_1370_adopted_call_on_bridge_failure_stays_reserved_through_hangup_a
         }
         fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
             self.inner.list_calls(modem_id)
+        }
+        fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>> {
+            self.inner.list_call_ids(modem_id)
+        }
+        fn read_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+            self.inner.read_call(modem_id, call_id)
+        }
+        fn delete_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+            self.inner.delete_call(modem_id, call_id)
         }
         fn create_and_start_call(
             &self,

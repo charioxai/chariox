@@ -96,6 +96,12 @@ pub struct ModemCall {
 pub trait ModemBackend: Send + Sync {
     fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>>;
     fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>>;
+    /// The ids of every call object the modem keeps, ended ones included, without reading any of them.
+    fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>>;
+    /// One call as the modem reports it now.
+    fn read_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall>;
+    /// Removes a call object from the modem. ModemManager keeps every ended call until it is deleted.
+    fn delete_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()>;
     fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall>;
     fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall>;
     fn hangup_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()>;
@@ -299,16 +305,7 @@ impl ModemBackend for MmcliModemBackend {
     fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
         let modem_id = modem_id.to_string();
         Box::pin(async move {
-            validate_modem_id(&modem_id)?;
-            let list_stdout = self
-                .run_mmcli(vec![
-                    "-J".to_string(),
-                    "-m".to_string(),
-                    modem_id.clone(),
-                    "--voice-list-calls".to_string(),
-                ])
-                .await?;
-            let call_ids = parse_call_list_json(&list_stdout)?;
+            let call_ids = self.list_call_ids(&modem_id).await?;
             let mut calls = Vec::with_capacity(call_ids.len());
             for call_id in call_ids {
                 match self.fetch_call_detail(&modem_id, &call_id).await {
@@ -319,6 +316,48 @@ impl ModemBackend for MmcliModemBackend {
                 }
             }
             Ok(calls)
+        })
+    }
+
+    fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>> {
+        let modem_id = modem_id.to_string();
+        Box::pin(async move {
+            validate_modem_id(&modem_id)?;
+            let list_stdout = self
+                .run_mmcli(vec![
+                    "-J".to_string(),
+                    "-m".to_string(),
+                    modem_id,
+                    "--voice-list-calls".to_string(),
+                ])
+                .await?;
+            parse_call_list_json(&list_stdout)
+        })
+    }
+
+    fn read_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+        let modem_id = modem_id.to_string();
+        let call_id = call_id.to_string();
+        Box::pin(async move {
+            validate_modem_id(&modem_id)?;
+            validate_call_id(&call_id)?;
+            self.fetch_call_detail(&modem_id, &call_id).await
+        })
+    }
+
+    fn delete_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+        let modem_id = modem_id.to_string();
+        let call_id = call_id.to_string();
+        Box::pin(async move {
+            validate_modem_id(&modem_id)?;
+            validate_call_id(&call_id)?;
+            self.run_mmcli(vec![
+                "-m".to_string(),
+                modem_id,
+                format!("--voice-delete-call={call_id}"),
+            ])
+            .await?;
+            Ok(())
         })
     }
 
@@ -916,6 +955,65 @@ impl ModemBackend for MockModemBackend {
                 .map(|(_, record)| record.clone())
                 .collect();
             Ok(calls)
+        })
+    }
+
+    fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>> {
+        let modem_id = modem_id.to_string();
+        Box::pin(async move {
+            validate_modem_id(&modem_id)?;
+            let state = self.lock();
+            Self::ensure_modem_exists(&state, &modem_id)?;
+            Ok(state
+                .calls
+                .keys()
+                .filter(|(entry_modem, _)| entry_modem == &modem_id)
+                .map(|(_, call_id)| call_id.clone())
+                .collect())
+        })
+    }
+
+    fn read_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+        let modem_id = modem_id.to_string();
+        let call_id = call_id.to_string();
+        Box::pin(async move {
+            validate_modem_id(&modem_id)?;
+            validate_call_id(&call_id)?;
+            let state = self.lock();
+            Self::ensure_modem_exists(&state, &modem_id)?;
+            state
+                .calls
+                .get(&(modem_id.clone(), call_id.clone()))
+                .cloned()
+                .ok_or_else(|| {
+                    super::refuse(
+                        "calls_not_found",
+                        format!("Call `{call_id}` on modem `{modem_id}` was not found."),
+                        false,
+                    )
+                })
+        })
+    }
+
+    fn delete_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+        let modem_id = modem_id.to_string();
+        let call_id = call_id.to_string();
+        Box::pin(async move {
+            validate_modem_id(&modem_id)?;
+            validate_call_id(&call_id)?;
+            let mut state = self.lock();
+            Self::ensure_modem_exists(&state, &modem_id)?;
+            state
+                .calls
+                .remove(&(modem_id.clone(), call_id.clone()))
+                .map(|_| ())
+                .ok_or_else(|| {
+                    super::refuse(
+                        "calls_not_found",
+                        format!("Call `{call_id}` on modem `{modem_id}` was not found."),
+                        false,
+                    )
+                })
         })
     }
 
