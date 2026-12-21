@@ -105,6 +105,37 @@ test('MP-11 a dead observer (navigation) has no context left to tear down',async
   assert.deepEqual(c.sent.slice(before).map(s=>s.method),['Runtime.removeBinding']);
 });
 
+test('Row 1449: observeLayout retires on Inspector.targetCrashed, tears down if retired mid-install, and makes close() idempotent', async () => {
+  // Case 1: Inspector.targetCrashed retires the observer and unsubscribes listener.
+  const [o1, c1] = await ready();
+  c1.emit({ sessionId: 's', method: 'Inspector.targetCrashed', params: {} });
+  assert.equal(o1.valid(), false, 'Inspector.targetCrashed must retire layout observer');
+  assert.equal(c1.listeners.size, 0, 'Inspector.targetCrashed must unsubscribe listener');
+
+  // Case 2: close() called twice sends Runtime.removeBinding only once.
+  const [o2, c2] = await ready();
+  const beforeClose = c2.sent.length;
+  o2.close();
+  o2.close();
+  const removeCount = c2.sent.slice(beforeClose).filter(s => s.method === 'Runtime.removeBinding').length;
+  assert.equal(removeCount, 1, 'second close() must be a no-op');
+
+  // Case 3: if Page.frameNavigated fires while Runtime.evaluate is in flight, observeLayout must tear down and return null.
+  const c3 = fake();
+  const origSend = c3.send.bind(c3);
+  c3.send = async (method, params, sessionId) => {
+    const res = await origSend(method, params, sessionId);
+    if (method === 'Runtime.evaluate') {
+      c3.emit({ sessionId: 's', method: 'Page.frameNavigated', params: { frame: { id: 'f' } } });
+    }
+    return res;
+  };
+  const o3 = await observeLayout(c3, 's');
+  assert.equal(o3, null, 'observer retired during install must return null');
+  assert.equal(c3.listeners.size, 0, 'observer retired during install must unsubscribe listener');
+  assert.ok(c3.sent.some(s => s.method === 'Runtime.removeBinding'), 'observer retired during install must remove binding');
+});
+
 // --- real Chrome: each page-side trigger reaches Node as a report ---
 const chrome=process.env.CHARIOX_TEST_CHROMIUM||(existsSync('/usr/bin/google-chrome')?'/usr/bin/google-chrome':null);
 const real=chrome?test:test.skip;
