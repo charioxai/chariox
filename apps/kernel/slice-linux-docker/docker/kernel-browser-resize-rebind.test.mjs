@@ -229,3 +229,83 @@ test('Row 871: resize_rebind in a non-main watched window preserves its watched-
  assert.equal(holders.size,0);
  assert.equal(retiredCount,1);
 });
+
+test('Row 1449: rebindMirrorRegion skips closed-stream attachDisplay and attaches on old-source close error; subscribeRegion releases watchHolder when isActiveTab throws',async()=>{
+ const {subscribeRegion}=await import('./kernel-browser-display-regions.mjs');
+ const {Mirror2Regions}=await import('./kernel-browser-mirror2-regions.mjs');
+ const {windowRegionGeometry}=await import('./kernel-browser-window-region.mjs');
+
+ const makeRig=({onFirstClose,isActiveTab}={})=>{
+  const tab={tab_id:'t',target_id:'target',document_id:'d'};
+  const makeWin=(g,w,h)=>({...windowAt(g,w,h),isPageCurrent:async target=>target===undefined||target==='target'});
+  let win=makeWin(2,1280,712),pageSize={width:1280,height:712},boxes=[{id:'n3',box:[40,60,640,360]}];
+  const listeners=new Set(),holders=new Set();
+  const mstream={id:'m1',tab_id:'t',document_id:'d',wire:2,resetAt:1,issued:5,policy:null,chain:Promise.resolve(),
+   regionRecords:new Map([['n1',{id:'n1',kind:'document'}],['n3',{id:'n3',parent:'n1',kind:'tile'}]]),
+   introduced:new Map([['n1',1],['n3',1]]),identity:new Map([['n1',1],['n3',1]])};
+  const mirror={service:{require:()=>mstream},regionBoxes:async()=>boxes,hurry:()=>{}};
+  const host={generation:1,protection:{unknown:false},tabs:new Map([['t',tab]]),scales:new Map([['t',1]]),displays:new Map(),
+   displayTarget:async()=>tab,pageSize:()=>({...pageSize}),chromium:{display:{},scale:1,browserPid:42},
+   timing:Object.assign(()=>{},{event:()=>{}}),armDisplayExpiry:()=>{},
+   ensureWatchedWindow:async(_t,h)=>{holders.add(h);},
+   releaseWatchedWindow:async(_id,h)=>{holders.delete(h);},
+   arbiter:{isActiveTab:isActiveTab??(async()=>true)},
+   chromeWindows:{current:()=>({tabbed:win}),inWindowOverNow:async()=>false,onRetire:fn=>{listeners.add(fn);return()=>listeners.delete(fn);}},
+   browser:{inputCapture:{hold:async()=>async()=>{}},resolvePageTarget:async()=>({connection:{},sessionId:'s'})},
+   removeDisplay:async id=>{const s=host.displays.get(id);if(s)await s.close();}};
+  mstream.policy=host.protection;
+  mirror.host=host;
+  host.mirror={v2:{regions:new Mirror2Regions(mirror)}};
+  let closeCalls=0;
+  class Capture{
+   constructor(o){this.options=o;this.region=windowRegionGeometry(o.surface,o.window,o.rect,o.contentHeight,o.scale,o.contentRect);this.tab=o.tab;}
+   async start(){return this;}
+   async close(){if(++closeCalls===1&&onFirstClose)return onFirstClose();}
+   valid(){return true;}
+  }
+  const resize=(w,h)=>{win.current=false;for(const fn of listeners)fn({window_generation:win.window_generation,reason:'viewport_resize'});
+   pageSize={width:w,height:h};mstream.issued=9;boxes=[{id:'n3',box:[40,60,800,450]}];win=makeWin(win.window_generation+1,w,h);};
+  const cmd={op:'display_subscribe',tab_id:'t',generation:1,codecs:['png','avc1.420033'],bitrate:8_000_000,device_scale_factor:1,resize_rebind:true,
+   target:{kind:'region',mirror_subscription_id:'m1',document_id:'d',sequence:5,region_id:'n3'}};
+  return {host,Capture,resize,cmd,holders,mstream};
+ };
+
+ // 1) Concurrent stream.close() during old source close must not throw region_display or re-insert closed stream.
+ {
+  let enterOldClose,releaseOldClose;
+  const entered=new Promise(r=>{enterOldClose=r;});
+  const gate=new Promise(r=>{releaseOldClose=r;});
+  const r=makeRig({onFirstClose:async()=>{enterOldClose();await gate;}});
+  const res=await subscribeRegion(r.host,r.cmd,'owner',undefined,{Capture:r.Capture});
+  const stream=r.host.displays.get(res.subscription_id);
+  r.resize(1600,900);
+  const rebinding=stream.rebindSource();
+  await entered;
+  await stream.close();
+  releaseOldClose();
+  await rebinding;
+  assert.equal(r.host.displays.has(res.subscription_id),false,'closed stream must not be re-inserted into host.displays');
+  assert.equal(r.holders.size,0,'all watch holders must be released');
+ }
+
+ // 2) Old source close failure after swap must still attach the swapped lease and refresh region moveCrop.
+ {
+  const r=makeRig({onFirstClose:async()=>{throw Error('old close boom');}});
+  const res=await subscribeRegion(r.host,r.cmd,'owner',undefined,{Capture:r.Capture});
+  const stream=r.host.displays.get(res.subscription_id);
+  const oldMoveCrop=stream.moveRegionCrop;
+  r.resize(1600,900);
+  await assert.rejects(stream.rebindSource(),/old close boom/);
+  assert.equal(r.host.displays.get(res.subscription_id),stream,'stream remains registered');
+  assert.notEqual(stream.moveRegionCrop,oldMoveCrop,'moveRegionCrop must be refreshed after lease swap');
+  await stream.close();
+  assert.equal(r.holders.size,0);
+ }
+
+ // 3) Throwing arbiter.isActiveTab must release the acquired watchHolder.
+ {
+  const r=makeRig({isActiveTab:async()=>{throw Error('arbiter boom');}});
+  await assert.rejects(subscribeRegion(r.host,r.cmd,'owner',undefined,{Capture:r.Capture}),/arbiter boom/);
+  assert.equal(r.holders.size,0,'watchHolder must be released when arbiter.isActiveTab throws');
+ }
+});

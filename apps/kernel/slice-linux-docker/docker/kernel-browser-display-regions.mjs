@@ -94,6 +94,10 @@ function attachRegionMoveCrop(stream,page,scale,placement,setCurrentRect) {
   return true;
  };
 }
+const wrapWatchLease=(origLease,host,tabId,watchHolder)=>Object.create(origLease,{
+ binding_id:{value:origLease.binding_id,enumerable:true,configurable:true,writable:true},
+ close:{value:async()=>{try{await origLease.close();}finally{await host.releaseWatchedWindow?.(tabId,watchHolder).catch(()=>{});}},enumerable:true,configurable:true,writable:true},
+});
 async function rebindMirrorRegion(host,stream,scope,signal,{Capture}) {
  assertNotCancelled(signal);
  const target=stream.regionTarget,policy=host.protection,generation=host.generation;
@@ -113,7 +117,7 @@ async function rebindMirrorRegion(host,stream,scope,signal,{Capture}) {
   const {kind,...reference}=target;
   prepared=await prepareMirrorRegion(host,tab,window,{...reference,sequence:nextSequence},generation,scope,{signal,bindingId:stream.binding_id});
   const origLease=prepared.lease;
-  wrappedLease={...origLease,close:async()=>{try{await origLease.close();}finally{await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});}}};
+  wrappedLease=wrapWatchLease(origLease,host,tab.tab_id,watchHolder);
  }catch(error){
   await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
   throw error;
@@ -123,11 +127,16 @@ async function rebindMirrorRegion(host,stream,scope,signal,{Capture}) {
   await wrappedLease.close();
   refuse();
  }
- await rebindRegion(host,stream,{lease:wrappedLease,args:prepared.args,window,tab,policy,generation,Capture});
- wrappedLease.attachDisplay(stream);
- stream.regionOffset=prepared.offset;
- stream.regionPlacement=prepared.placement;
- attachRegionMoveCrop(stream,prepared.page,prepared.scale,prepared.placement,prepared.setCurrentRect);
+ try {
+  await rebindRegion(host,stream,{lease:wrappedLease,args:prepared.args,window,tab,policy,generation,Capture});
+ } finally {
+  if(host.displays.get(stream.subscription_id)===stream&&stream.regionLease===wrappedLease&&wrappedLease.isAlive()){
+   wrappedLease.attachDisplay(stream);
+   stream.regionOffset=prepared.offset;
+   stream.regionPlacement=prepared.placement;
+   attachRegionMoveCrop(stream,prepared.page,prepared.scale,prepared.placement,prepared.setCurrentRect);
+  }
+ }
 }
 async function subscribeReservedRegion(host,command,scope,signal,{Capture=NativeWindowRegionCapture,Screencast}={}) {
  assertNotCancelled(signal);
@@ -187,7 +196,14 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
   // Row 665: when another Tab owns Chrome's single X11 window, serve this
   // background Tab's opaque region from its own MP-11-fenced screencast crop
   // so multiple panes and cards can stream live video simultaneously.
-  if(!await host.arbiter.isActiveTab(tab,window)){
+  let active;
+  try {
+   active=await host.arbiter.isActiveTab(tab,window);
+  }catch(error){
+   if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
+   throw error;
+  }
+  if(!active){
    if(watchHolder)await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});
    if(typeof host.screencastFor!=='function')refuse();
    const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
@@ -203,7 +219,7 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
   ({lease,args,placement,offset}=mirrorRegion);
   if(watchHolder){
    const origLease=lease;
-   lease={...origLease,close:async()=>{try{await origLease.close();}finally{await host.releaseWatchedWindow?.(tab.tab_id,watchHolder).catch(()=>{});}}};
+   lease=wrapWatchLease(origLease,host,tab.tab_id,watchHolder);
   }
  } else {
   if(!Number.isSafeInteger(target.window_generation)||target.window_generation!==window.window_generation)refuse();
