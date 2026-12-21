@@ -32,25 +32,40 @@ export function createCliAutomationServerController(
   deps: CliAutomationServerControllerDeps,
 ): CliAutomationServerController {
   let server: CliAutomationServer | null = null
+  let active = false
+  let generation = 0
 
   return {
     start() {
       const socketPath = deps.socketPath
-      if (!socketPath) {
+      if (!socketPath || active) {
         return
       }
+      active = true
+      const startGeneration = ++generation
       void deps.startServer({
         socketPath,
         handleRequest: deps.handleRequest,
         formatError: deps.formatError,
         onListening: (listeningSocketPath) => {
+          if (startGeneration !== generation || !active) {
+            return
+          }
           deps.logger?.info("cli automation socket listening", { socket_path: listeningSocketPath })
         },
       })
         .then((startedServer) => {
+          if (startGeneration !== generation || !active) {
+            deps.stopServer(startedServer, socketPath)
+            return
+          }
           server = startedServer
         })
         .catch((error) => {
+          if (startGeneration !== generation) {
+            return
+          }
+          active = false
           deps.logger?.error("failed to start cli automation socket", {
             socket_path: socketPath,
             error: deps.formatError(error),
@@ -61,11 +76,14 @@ export function createCliAutomationServerController(
 
     stop() {
       const socketPath = deps.socketPath
+      active = false
+      generation += 1
       if (!server || !socketPath) {
         return
       }
-      deps.stopServer(server, socketPath)
+      const activeServer = server
       server = null
+      deps.stopServer(activeServer, socketPath)
     },
   }
 }

@@ -97,12 +97,14 @@ type KernelEventDispatchControllerDeps = {
 export function createKernelEventDispatchController(
   deps: KernelEventDispatchControllerDeps,
 ) {
+  const MAX_TRACKED_BACKFILL_AGENTS = 512
   const lastBackfilledTurnByAgent = new Map<string, string>()
   const backfillInFlightByAgent = new Map<string, {
     turnId: string
     result: Promise<boolean>
   }>()
   let resyncInFlight: Promise<unknown> | null = null
+  const awaitSettled = (pending: Promise<unknown>) => pending.then(() => undefined, () => undefined)
   const restoreBaseline = async (restore: () => unknown) => {
     const pending = Promise.resolve().then(restore)
     resyncInFlight = pending
@@ -115,6 +117,10 @@ export function createKernelEventDispatchController(
 
   const applySessionSnapshot = async (event: KernelEventSessionSnapshot) => {
     deps.recordDaemonActivity("kernel_session_snapshot")
+    if (!isRecord(event.session)) {
+      deps.appendNotice("Kernel sent malformed session snapshot.", "warning")
+      return
+    }
     deps.scheduleSharedPromptInputHistoryRefresh()
     await deps.applyKernelSessionSnapshot(
       normalizeRoomState({
@@ -122,11 +128,11 @@ export function createKernelEventDispatchController(
         agent_activity: isRecord(event.agent_activity)
           ? event.agent_activity as RuntimeSession["agent_activity"]
           : null,
-        agent_activity_revision: typeof event.agent_activity_revision === "number"
+        agent_activity_revision: Number.isSafeInteger(event.agent_activity_revision)
           ? event.agent_activity_revision
           : null,
       }),
-      (event.provider_run as RuntimeProviderRun | null) ?? null,
+      isRecord(event.provider_run) ? (event.provider_run as RuntimeProviderRun) : null,
     )
   }
 
@@ -134,19 +140,27 @@ export function createKernelEventDispatchController(
     switch (event.event) {
       case "terminal_output":
         deps.recordDaemonActivity("kernel_terminal_output")
+        if (!Array.isArray(event.records)) {
+          deps.appendNotice("Kernel sent malformed terminal output update.", "warning")
+          return
+        }
         // The new event stream can lead the history read after a reload. Its
         // deltas only make sense once that baseline fills the disconnected gap.
-        if (resyncInFlight) await resyncInFlight
+        if (resyncInFlight) await awaitSettled(resyncInFlight)
         deps.queueTerminalOutputRecords(event.records as TerminalOutputRecord[])
         return
       case "runtime_notices":
+        if (!Array.isArray(event.notices)) {
+          deps.appendNotice("Kernel sent malformed runtime notices update.", "warning")
+          return
+        }
         deps.applyRuntimeNotices(event.notices as RuntimeNoticeRecord[])
         return
       case "assistant_message_completed":
         deps.drainTerminalOutputRecords()
         deps.applyAssistantMessageCompleted(event)
         if (typeof event.agent_id === "string") {
-          void deps.refreshAssistantMessageHistory(event.agent_id)
+          void deps.refreshAssistantMessageHistory(event.agent_id).catch(() => false)
         }
         return
       // These feed events serve live turn/audit views; this TUI reads those on demand.
@@ -155,9 +169,17 @@ export function createKernelEventDispatchController(
       case "home_extension_audit_lagged":
         return
       case "session_jobs_changed":
+        if (!event.session_id || !Array.isArray(event.jobs)) {
+          deps.appendNotice("Kernel sent malformed session jobs update.", "warning")
+          return
+        }
         await deps.applySessionJobs?.(event.session_id, event.jobs)
         return
       case "session_processes_changed":
+        if (!event.session_id || !Array.isArray(event.processes)) {
+          deps.appendNotice("Kernel sent malformed session processes update.", "warning")
+          return
+        }
         await deps.applySessionProcesses?.(event.session_id, event.processes)
         return
       case "session_snapshot":
@@ -206,11 +228,6 @@ export function createKernelEventDispatchController(
       case "runtime_interactions_changed":
         deps.recordDaemonActivity("kernel_runtime_interactions_changed")
         await applyRuntimeInteractionsChanged(event)
-        return
-      case "agent_turn_changed":
-      case "home_extension_audit_appended":
-        // Incremental session feeds are opt-in; this client keeps its snapshot and history subscriptions.
-        deps.recordDaemonActivity(`kernel_${event.event}`)
         return
       case "kernel_browser_frame":
         // MD-DISPLAY-04: raster presentation is consumed by an admitted display viewer.
@@ -268,7 +285,7 @@ export function createKernelEventDispatchController(
         await applyWorkflowRunUpdated(event)
         return
       case "transport_resumed":
-        if (resyncInFlight) await resyncInFlight
+        if (resyncInFlight) await awaitSettled(resyncInFlight)
         deps.applyTransportResumed()
         deps.scheduleSharedPromptInputHistoryRefresh()
         await resync("transport_resumed")
@@ -277,7 +294,10 @@ export function createKernelEventDispatchController(
         deps.recordDaemonActivity("kernel_replay_gap")
         deps.appendNotice("Missed retained kernel events, refreshed session state.", "warning")
         deps.flashFooter("Missed retained kernel events, refreshed session state.", "info")
-        void resync("replay_gap")
+        void resync("replay_gap").catch((error) => {
+          const message = error instanceof Error ? error.message : String(error)
+          deps.appendNotice(`Failed to refresh session state after replay gap: ${message}`, "warning")
+        })
         return
       case "transport_closed":
         deps.applyTransportClosed(event.message)
@@ -302,7 +322,7 @@ export function createKernelEventDispatchController(
     await deps.applyAgentActivityChanged(
       event.session_id,
       event.agent_activity,
-      typeof event.agent_activity_revision === "number"
+      Number.isSafeInteger(event.agent_activity_revision)
         ? event.agent_activity_revision
         : null,
     )
@@ -335,10 +355,18 @@ export function createKernelEventDispatchController(
     }
     entry.result = deps.refreshAssistantMessageHistory(agentId).then((refreshed) => {
       if (refreshed && backfillInFlightByAgent.get(agentId) === entry) {
+        lastBackfilledTurnByAgent.delete(agentId)
         lastBackfilledTurnByAgent.set(agentId, turnId)
+        while (lastBackfilledTurnByAgent.size > MAX_TRACKED_BACKFILL_AGENTS) {
+          const oldest = lastBackfilledTurnByAgent.keys().next().value
+          if (oldest === undefined) {
+            break
+          }
+          lastBackfilledTurnByAgent.delete(oldest)
+        }
       }
       return refreshed
-    }).finally(() => {
+    }, () => false).finally(() => {
       if (backfillInFlightByAgent.get(agentId) === entry) {
         backfillInFlightByAgent.delete(agentId)
       }
@@ -502,4 +530,6 @@ function isRemoteMachineRecord(value: unknown): value is Record<string, unknown>
     && (value.presence === "online" || value.presence === "reconnecting")
     && typeof value.pending === "boolean"
     && typeof value.kernel_count === "number"
+    && Number.isSafeInteger(value.kernel_count)
+    && value.kernel_count >= 0
 }
