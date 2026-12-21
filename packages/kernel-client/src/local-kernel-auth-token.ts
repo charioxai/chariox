@@ -65,12 +65,16 @@ function loopbackKernelPort(endpoint: string): number | null {
   if (url.protocol !== "ws:" || !LOOPBACK_HOSTNAMES.has(url.hostname) || url.username || url.password) {
     return null
   }
-  return url.port ? Number(url.port) : 80
+  const port = url.port ? Number(url.port) : 80
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null
 }
 
 function kernelStateDirectory(environment: NodeJS.ProcessEnv): string {
-  if (environment.CHARIOX_HOME) return join(environment.CHARIOX_HOME, "state")
-  if (environment.XDG_STATE_HOME) return join(environment.XDG_STATE_HOME, "chariox")
-  if (environment.HOME) return join(environment.HOME, ".local", "state", "chariox")
+  const charioxHome = environment.CHARIOX_HOME?.trim()
+  if (charioxHome) return join(charioxHome, "state")
+  const xdgStateHome = environment.XDG_STATE_HOME?.trim()
+  if (xdgStateHome) return join(xdgStateHome, "chariox")
+  const home = environment.HOME?.trim()
+  if (home) return join(home, ".local", "state", "chariox")
   return join(tmpdir(), "chariox")
 }
