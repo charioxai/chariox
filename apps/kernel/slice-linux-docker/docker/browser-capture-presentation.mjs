@@ -46,11 +46,14 @@ export class CapturePresentationFence {
     // Row 532: retire active L3 direct leases and speculative auto-encode states synchronously
     // before CDP screenshot starts so the native worker cannot publish transient X11 pixels.
     retireNativeStates();
+    let captureFailed = false;
     try { return await capture(); }
+    catch (error) { captureFailed = true; throw error; }
     finally {
-      try { await restore(); }
-      catch (error) { interval.restore = restore; throw error; }
-      this.restored(interval);
+      let ok = false;
+      try { await restore(); ok = true; }
+      catch (error) { interval.restore = restore; if (!captureFailed) throw error; }
+      if (ok) this.restored(interval);
     }
   }
 }
