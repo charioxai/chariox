@@ -792,39 +792,17 @@ pub(super) mod linux {
         own_fallback.or(seat_active)
     }
 
-    const KIOSK_SCREEN_STATE_FILE: &str = "chariox-kiosk-screen.json";
-
-    #[derive(serde::Deserialize)]
-    struct KioskScreenStateFile {
-        #[serde(default)]
-        screen_blanked: bool,
-        #[serde(default)]
-        pid: Option<u32>,
-    }
-
+    /// The kiosk session's screen state file (the generic [`crate::device_interface::Lock`] implementation).
+    #[cfg(test)]
     pub(crate) fn read_kiosk_screen_blanked(runtime_dir: Option<&Path>) -> bool {
-        let Some(dir) = runtime_dir else {
-            return false;
-        };
-        let Ok(bytes) = std::fs::read(dir.join(KIOSK_SCREEN_STATE_FILE)) else {
-            return false;
-        };
-        let Ok(parsed) = serde_json::from_slice::<KioskScreenStateFile>(&bytes) else {
-            return false;
-        };
-        if let Some(pid) = parsed.pid {
-            if pid == 0 || !Path::new(&format!("/proc/{pid}")).exists() {
-                return false;
-            }
-        }
-        parsed.screen_blanked
+        crate::device_interface::KioskScreenFile::read_blanked(runtime_dir)
     }
 
     pub(in crate::device) async fn probe_shell_and_screen(
         system: Option<&Connection>,
         session: Option<&Connection>,
         backlight_dir: &Path,
-        runtime_dir: Option<&Path>,
+        screen: std::sync::Arc<dyn crate::device_interface::Lock>,
     ) -> (bool, bool) {
         let mut shell_locked = false;
         if let Some(system) = system {
@@ -846,12 +824,12 @@ pub(super) mod linux {
             }
         }
         let backlight_path = backlight_dir.to_path_buf();
-        let runtime_path = runtime_dir.map(Path::to_path_buf);
         let screen_blanked = tokio::task::spawn_blocking(move || {
             let panel_off = display::Panel::find(&backlight_path)
                 .map(|panel| panel.is_screen_off())
                 .unwrap_or(false);
-            panel_off || read_kiosk_screen_blanked(runtime_path.as_deref())
+            // The device's lock service: its pack's program, else the kiosk session's state file.
+            panel_off || screen.screen().is_ok_and(|state| state.blanked)
         })
         .await
         .unwrap_or(false);
@@ -1143,6 +1121,41 @@ pub(super) mod linux {
         }
     }
 
+    /// Follows the screen state: the kiosk state file of the generic implementation, or the events of a device
+    /// pack's lock program.
+    async fn watch_screen_state(
+        screen: std::sync::Arc<dyn crate::device_interface::Lock>,
+        tell: &Tell,
+    ) {
+        if let Some(client) = screen.events() {
+            return watch_pack_screen_events(client, tell).await;
+        }
+        let Some(file) = screen.watched_file() else {
+            return;
+        };
+        let Some(dir) = file.parent() else {
+            return;
+        };
+        watch_kiosk_screen_state(Some(dir), tell).await;
+    }
+
+    async fn watch_pack_screen_events(client: crate::device_interface::PackClient, tell: &Tell) {
+        loop {
+            let said = tell.clone();
+            let events = client.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(stream) = events.subscribe() {
+                    said.changed();
+                    for _ in stream {
+                        said.changed();
+                    }
+                }
+            })
+            .await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    }
+
     async fn watch_kiosk_screen_state(runtime_dir: Option<&Path>, tell: &Tell) {
         use notify::{EventKind, RecursiveMode, Watcher as _};
         let Some(dir) = runtime_dir.filter(|path| path.is_dir()) else {
@@ -1150,18 +1163,19 @@ pub(super) mod linux {
         };
         let said = tell.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            let relevant = match event {
-                Ok(ev) if matches!(ev.kind, EventKind::Access(_)) => false,
-                Ok(ev) => {
-                    ev.paths.is_empty()
-                        || ev.paths.iter().any(|path| {
-                            path.file_name()
-                                .and_then(|name| name.to_str())
-                                .is_some_and(|name| name == KIOSK_SCREEN_STATE_FILE)
-                        })
-                }
-                Err(_) => true,
-            };
+            let relevant =
+                match event {
+                    Ok(ev) if matches!(ev.kind, EventKind::Access(_)) => false,
+                    Ok(ev) => {
+                        ev.paths.is_empty()
+                            || ev.paths.iter().any(|path| {
+                                path.file_name().and_then(|name| name.to_str()).is_some_and(
+                                    |name| name == crate::device_interface::KIOSK_SCREEN_STATE_FILE,
+                                )
+                            })
+                    }
+                    Err(_) => true,
+                };
             if relevant {
                 said.changed();
             }
@@ -1204,8 +1218,7 @@ pub(super) mod linux {
             display::follow(&environment.backlight_dir, &notify_backlight).await;
         };
         let kiosk_screen_watch = async move {
-            watch_kiosk_screen_state(environment.runtime_dir.as_deref(), &notify_kiosk_screen)
-                .await;
+            watch_screen_state(environment.screen_state(), &notify_kiosk_screen).await;
         };
         let power_key_watch = watch_power_key(controller, power_tell, power_retry_rx);
         let sleep_watch = watch_prepare_for_sleep(environment, controller, sleep_tell);
@@ -1275,7 +1288,7 @@ pub(super) mod linux {
                         system.as_ref(),
                         session.as_ref(),
                         &environment.backlight_dir,
-                        environment.runtime_dir.as_deref(),
+                        environment.screen_state(),
                     )
                     .await;
                     if controller.set_shell_observation(Some(shell_locked), Some(screen_blanked)) {

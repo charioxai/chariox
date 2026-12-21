@@ -359,7 +359,7 @@ fn pipewire_parser_recognizes_oneplus6_sensors() {
         }
     ]);
     // The rear imx519 is not offered: it never delivers a frame and stopping it aborts PipeWire.
-    let nodes = parse_pipewire_camera_nodes(&dump, true);
+    let nodes = parse_pipewire_camera_nodes(&dump, true, &reference_pack_quirks());
     assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0].device.facing, CameraFacing::Back);
     assert_eq!(nodes[0].device.name, "Back Camera (imx376)");
@@ -472,7 +472,11 @@ fn a_stalled_sensor_leaves_the_list_so_the_other_back_camera_is_the_default() {
     use std::time::Instant;
 
     // A second rear sensor that is not on the excluded list; sorted by hardware path it is the default back camera.
-    let nodes = parse_pipewire_camera_nodes(&phone_pipewire_dump("imx999"), true);
+    let nodes = parse_pipewire_camera_nodes(
+        &phone_pipewire_dump("imx999"),
+        true,
+        &reference_pack_quirks(),
+    );
     assert_eq!(
         camera_names(&nodes),
         [
@@ -514,7 +518,8 @@ fn a_failed_capture_reaches_the_person_as_one_plain_sentence() {
     use super::camera_linux::capture_failure;
     use crate::error::DaemonError;
 
-    let nodes = parse_pipewire_camera_nodes(&oneplus6_pipewire_dump(), true);
+    let nodes =
+        parse_pipewire_camera_nodes(&oneplus6_pipewire_dump(), true, &reference_pack_quirks());
     let message = |error: DaemonError| match error {
         DaemonError::MachineRequest { code, message } => {
             assert_eq!(code, "camera_capture_failed");
@@ -587,6 +592,7 @@ fn flash_on_fires_the_torch_during_the_capture_and_puts_it_out_after() {
             Some(tools),
             Duration::from_secs(10),
         )
+        .with_quirks(reference_pack_quirks())
         .with_flash_leds(vec![led.clone()]);
 
         let cameras = backend.discover_cameras().unwrap();
@@ -658,6 +664,7 @@ fn discovery_keeps_the_last_camera_list_and_never_reads_libcamera_sensors_as_raw
             Some(bin.clone().into_os_string()),
             Duration::from_secs(10),
         )
+        .with_quirks(reference_pack_quirks())
         .with_flash_leds(Vec::new())
     };
     let busy = |result: Result<Vec<crate::local::CameraDevice>, DaemonError>| match result {
@@ -719,7 +726,8 @@ fn discovery_keeps_the_last_camera_list_and_never_reads_libcamera_sensors_as_raw
 #[test]
 fn the_rear_main_sensor_that_aborts_pipewire_is_not_offered_and_the_other_back_camera_is_the_default(
 ) {
-    let nodes = parse_pipewire_camera_nodes(&oneplus6_pipewire_dump(), true);
+    let nodes =
+        parse_pipewire_camera_nodes(&oneplus6_pipewire_dump(), true, &reference_pack_quirks());
     assert_eq!(
         camera_names(&nodes),
         ["Back Camera (imx376)", "Front Camera (imx371)"]
@@ -789,6 +797,7 @@ fn the_camera_list_is_read_once_and_reused_for_every_viewfinder_picture() {
         Some(bin.into_os_string()),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new());
 
     for _ in 0..5 {
@@ -843,6 +852,7 @@ fn with_libcamerasrc_installed_the_capture_runs_libcamera_in_its_own_process() {
             Some(tools),
             Duration::from_secs(10),
         )
+        .with_quirks(reference_pack_quirks())
         .with_flash_leds(Vec::new());
         let camera = backend
             .discover_cameras()
@@ -937,6 +947,7 @@ fn only_a_plain_libcamera_name_goes_into_the_pipeline_description() {
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new());
     let camera = backend
         .discover_cameras()
@@ -997,6 +1008,7 @@ fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new())
     .with_viewfinder_idle(Duration::from_millis(1000));
     let camera = backend
@@ -1126,6 +1138,7 @@ fn portrait_sensors_keep_aspect_ratio_lanczos_scale_and_rotate_after_scaling() {
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new());
     let cameras = backend.discover_cameras().unwrap();
     let back = cameras
@@ -1238,6 +1251,7 @@ fn a_viewfinder_stream_that_stops_writing_frames_reports_stalled_and_stops() {
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new())
     .with_viewfinder_idle(Duration::from_secs(10))
     .with_preview_timeout(Duration::from_millis(350));
@@ -1316,6 +1330,7 @@ fn viewfinder_teardown_finishes_before_photo_and_switching_to_pipewire_stops_str
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new())
     .with_viewfinder_idle(Duration::from_secs(10));
     let cameras = backend.discover_cameras().unwrap();
@@ -1428,6 +1443,35 @@ async fn preview_frame_is_rejected_when_viewfinder_is_closed_or_stopped() {
     );
 }
 
+/// The camera values the OnePlus 6 device pack declares in its manifest (`devices/oneplus6/bundle/devices`).
+fn reference_pack_quirks() -> super::camera_linux::CameraQuirks {
+    let manifest = crate::device_interface::Manifest::parse(include_bytes!(
+        "../../../../devices/oneplus6/bundle/devices/oneplus6.json"
+    ))
+    .expect("the OnePlus 6 manifest parses");
+    let registry = crate::device_interface::DeviceRegistry::empty().with_manifest(manifest);
+    let quirks = super::camera_linux::CameraQuirks::from_devices(&registry);
+    assert!(!quirks.stall_prone_sensors.is_empty(), "{quirks:?}");
+    quirks
+}
+
+#[test]
+fn without_a_device_pack_no_sensor_is_left_out() {
+    let nodes = parse_pipewire_camera_nodes(
+        &oneplus6_pipewire_dump(),
+        true,
+        &super::camera_linux::CameraQuirks::default(),
+    );
+    assert_eq!(
+        camera_names(&nodes),
+        [
+            "Back Camera 2 (imx519)",
+            "Back Camera (imx376)",
+            "Front Camera (imx371)"
+        ]
+    );
+}
+
 #[test]
 fn imx519_exclusion_is_scoped_to_oneplus6_sdm845_path_only() {
     use super::camera_linux::parse_pipewire_camera_nodes;
@@ -1449,7 +1493,7 @@ fn imx519_exclusion_is_scoped_to_oneplus6_sdm845_path_only() {
         } }
     }));
 
-    let nodes = parse_pipewire_camera_nodes(&dump, false);
+    let nodes = parse_pipewire_camera_nodes(&dump, false, &reference_pack_quirks());
     let ids: Vec<&str> = nodes.iter().map(|n| n.device.id.as_str()).collect();
     assert!(
         !ids.contains(&"/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a"),
@@ -1482,6 +1526,7 @@ fn expire_node_list_does_not_rejuvenate_stale_cache_past_fallback_deadline() {
         Some(tools.clone()),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new());
 
     // Populate the cache with a successful pw-dump.
@@ -1518,6 +1563,7 @@ async fn viewfinder_idle_watchdog_clears_in_use_and_notifies_panel_without_stop_
         rfkill: temp.path().join("rfkill"),
         rfkill_dir: temp.path().join("rfkill_dir"),
         lock_state_path: temp.path().join("device-lock.json"),
+        devices: Default::default(),
         waits: super::DeviceWaits::default(),
     };
     let services =
@@ -1773,6 +1819,7 @@ fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new())
     .with_viewfinder_idle(Duration::from_secs(10));
     let cameras = backend.discover_cameras().unwrap();
@@ -2007,6 +2054,7 @@ fn viewfinder_fast_path_skips_pw_dump_while_streaming_and_delivers_ready_frame()
         Some(bin.into_os_string()),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new())
     .with_viewfinder_idle(Duration::from_secs(10));
 
@@ -2115,6 +2163,7 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
             Some(tools),
             Duration::from_secs(10),
         )
+        .with_quirks(reference_pack_quirks())
         .with_flash_leds(Vec::new())
         .with_viewfinder_idle(Duration::from_secs(10)),
     );
@@ -2312,6 +2361,7 @@ fn warm_discovery_and_five_minute_node_list_ttl_avoid_cold_open_pw_dump() {
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new());
 
     // Boot warm-up populates both gst-inspect-1.0 and pw-dump once.
@@ -2525,6 +2575,7 @@ fn non_libcamerasrc_oversized_preview_is_bounded_under_app_call_limit() {
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new());
     let back = backend
         .discover_cameras()
@@ -2647,6 +2698,7 @@ fn dual_stream_viewfinder_delivers_compact_preview_without_transcode_while_keepi
         Some(tools),
         Duration::from_secs(10),
     )
+    .with_quirks(reference_pack_quirks())
     .with_flash_leds(Vec::new())
     .with_viewfinder_idle(Duration::from_secs(10));
     let back = backend

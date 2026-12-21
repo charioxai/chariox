@@ -1,6 +1,7 @@
 //! Real Linux camera backend using PipeWire + libcamera + GStreamer and sysfs flash LEDs.
-//! Verified against the OnePlus 6 (Mobian 13 / sdm845: imx519 back main, imx376 back
-//! secondary, imx371 front, qcom-camss, leds_qcom_flash white:flash / yellow:flash).
+//! Device quirks (sensors that stall, flash LED names, colour calibration) come from the device pack's `camera`
+//! data ([`CameraQuirks`]). Verified against the OnePlus 6 (Mobian 13 / sdm845: imx519 back main, imx376 back
+//! secondary, imx371 front, qcom-camss, leds_qcom_flash white:flash / yellow:flash) with its pack's values.
 use super::camera::{CameraBackend, CaptureOutput};
 use super::camera_colour::SensorColourProfile;
 use super::camera_viewfinder::{StreamFailure, StreamMode, ViewfinderStream};
@@ -20,13 +21,6 @@ const TIMED_OUT: &str = "Camera operation timed out.";
 /// gave their first picture in 0.4-0.5 s (imx376 and imx371, 12-17, the first captures after a PipeWire restart),
 /// so this is twenty times the measured time; the tool is stopped with an interrupt first (`STOP_GRACE`).
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
-/// Known stall-prone `(node.nick, api.libcamera.path)` pairs excluded from discovery. On the OnePlus 6 (`sdm845`),
-/// the rear `imx519` at `/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a` never delivers a frame through libcamera
-/// 0.4.0's PipeWire node and stopping it with requests still queued aborts PipeWire (`pipeline_handler.cpp:375`),
-/// taking the phone's call audio with it. Scoping to both `device.api == "libcamera"` and the OnePlus 6 device-tree
-/// path keeps working IMX519 cameras on other Linux hardware (e.g. Raspberry Pi) available.
-const STALL_PRONE_LIBCAMERA_SENSORS: [(&str, &str); 1] =
-    [("imx519", "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a")];
 /// How long a tool that has to stop gets to close its stream before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// Pictures a `libcamerasrc` stream has to pass before ending (`identity eos-after` stops on the Nth buffer,
@@ -48,10 +42,56 @@ const NODE_LIST_FALLBACK: Duration = Duration::from_secs(600);
 /// How long a sensor that stalled stays out of the camera list while another camera of its side remains.
 const SENSOR_STALL_MEMORY: Duration = Duration::from_secs(600);
 
-const FLASH_LED_CANDIDATES: [&str; 2] = [
-    "/sys/class/leds/white:flash/brightness",
-    "/sys/class/leds/yellow:flash/brightness",
-];
+/// The flash LEDs of the Linux LED class naming convention (`<colour>:flash`), used when the device pack names none.
+const GENERIC_FLASH_LEDS: [&str; 2] = ["white:flash", "yellow:flash"];
+
+/// Device values for the Linux camera backend, from the device pack's `camera` data
+/// (`/usr/lib/chariox/devices/*.json`, `"data": {"camera": {...}}`). A machine without a pack uses none of the quirks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct CameraQuirks {
+    /// `[node.nick, api.libcamera.path]` of sensors left out of discovery: their libcamera node never delivers a
+    /// frame, and stopping it with requests queued aborts PipeWire (and the call audio with it).
+    pub(crate) stall_prone_sensors: Vec<[String; 2]>,
+    /// LED class names under `/sys/class/leds` that light the flash; the generic names when absent.
+    pub(crate) flash_leds: Option<Vec<String>>,
+    /// Colour calibration for sensors without libcamera tuning.
+    pub(crate) colour: Option<super::camera_colour::ColourScope>,
+}
+
+impl CameraQuirks {
+    pub(crate) fn from_devices(devices: &crate::device_interface::DeviceRegistry) -> Self {
+        let Some(data) = devices.data(crate::device_interface::Service::Camera) else {
+            return Self::default();
+        };
+        serde_json::from_value(data.clone()).unwrap_or_else(|error| {
+            crate::logging::warn_with_fields(
+                "device.camera",
+                "the device pack's camera data has the wrong shape; no camera quirks are used",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            Self::default()
+        })
+    }
+
+    fn flash_led_paths(&self) -> Vec<PathBuf> {
+        let names: Vec<&str> = match &self.flash_leds {
+            Some(names) => names.iter().map(String::as_str).collect(),
+            None => GENERIC_FLASH_LEDS.to_vec(),
+        };
+        names
+            .into_iter()
+            .filter(|name| !name.is_empty() && !name.contains('/') && *name != "..")
+            .map(|name| PathBuf::from(format!("/sys/class/leds/{name}/brightness")))
+            .collect()
+    }
+
+    fn stall_prone(&self, nick: &str, path: &str) -> bool {
+        self.stall_prone_sensors
+            .iter()
+            .any(|[stalled_nick, stalled_path]| stalled_nick == nick && stalled_path == path)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct LinuxCameraNode {
@@ -75,6 +115,8 @@ pub(crate) struct LinuxCameraBackend {
     last_pipewire_nodes: Mutex<Option<(Instant, Vec<LinuxCameraNode>)>>,
     /// Brightness files of the torch LEDs.
     flash_leds: Vec<PathBuf>,
+    /// The device pack's camera values.
+    quirks: CameraQuirks,
     /// Whether GStreamer's `libcamerasrc` is installed, asked once. With it libcamera runs inside the capture
     /// process: a stall that makes libcamera abort ends that process, not PipeWire and the call audio with it.
     libcamerasrc: std::sync::OnceLock<bool>,
@@ -96,7 +138,8 @@ impl LinuxCameraBackend {
             capture_timeout,
             stalled: Mutex::new(HashMap::new()),
             last_pipewire_nodes: Mutex::new(None),
-            flash_leds: FLASH_LED_CANDIDATES.iter().map(PathBuf::from).collect(),
+            flash_leds: CameraQuirks::default().flash_led_paths(),
+            quirks: CameraQuirks::default(),
             libcamerasrc: std::sync::OnceLock::new(),
             viewfinder: ViewfinderStream::new(VIEWFINDER_IDLE),
             preview_timeout: PREVIEW_TIMEOUT,
@@ -112,6 +155,13 @@ impl LinuxCameraBackend {
     #[cfg(test)]
     pub(crate) fn with_preview_timeout(mut self, timeout: Duration) -> Self {
         self.preview_timeout = timeout;
+        self
+    }
+
+    /// Uses the device pack's camera values (stall-prone sensors, flash LEDs, colour calibration).
+    pub(crate) fn with_quirks(mut self, quirks: CameraQuirks) -> Self {
+        self.flash_leds = quirks.flash_led_paths();
+        self.quirks = quirks;
         self
     }
 
@@ -206,7 +256,11 @@ impl LinuxCameraBackend {
             _ => return None,
         };
         let parsed = serde_json::from_slice::<Value>(&output).ok()?;
-        Some(parse_pipewire_camera_nodes(&parsed, has_flash))
+        Some(parse_pipewire_camera_nodes(
+            &parsed,
+            has_flash,
+            &self.quirks,
+        ))
     }
 
     /// The list from the last `pw-dump`, while it is young enough to trust.
@@ -284,7 +338,11 @@ impl LinuxCameraBackend {
         plan: ViewfinderPlan,
         zoom_tenths: u16,
     ) -> Command {
-        let colour = SensorColourProfile::for_sensor(&node.nick, Some(libcamera_name));
+        let colour = SensorColourProfile::for_sensor(
+            &node.nick,
+            Some(libcamera_name),
+            self.quirks.colour.as_ref(),
+        );
         let mut args = vec![
             "libcamerasrc".to_owned(),
             format!("camera-name={libcamera_name}"),
@@ -497,7 +555,11 @@ impl LinuxCameraBackend {
         output_path: &Path,
         timeout: Duration,
     ) -> Result<u64, DaemonError> {
-        let colour = SensorColourProfile::for_sensor(&node.nick, node.libcamera_name.as_deref());
+        let colour = SensorColourProfile::for_sensor(
+            &node.nick,
+            node.libcamera_name.as_deref(),
+            self.quirks.colour.as_ref(),
+        );
         let mut args = build_source_args(node, 4, self.libcamerasrc_installed(), &colour)?;
         args.extend(build_transform_args(
             node.device.rotation_degrees,
@@ -549,7 +611,11 @@ impl LinuxCameraBackend {
         duration_seconds: u8,
         output_path: &Path,
     ) -> Result<u64, DaemonError> {
-        let colour = SensorColourProfile::for_sensor(&node.nick, node.libcamera_name.as_deref());
+        let colour = SensorColourProfile::for_sensor(
+            &node.nick,
+            node.libcamera_name.as_deref(),
+            self.quirks.colour.as_ref(),
+        );
         let frames = u32::from(duration_seconds.clamp(1, 30)) * 24;
         let mut args = build_source_args(node, frames, self.libcamerasrc_installed(), &colour)?;
         args.extend(build_transform_args(
@@ -852,7 +918,11 @@ impl CameraBackend for LinuxCameraBackend {
     }
 }
 
-pub(crate) fn parse_pipewire_camera_nodes(value: &Value, has_flash: bool) -> Vec<LinuxCameraNode> {
+pub(crate) fn parse_pipewire_camera_nodes(
+    value: &Value,
+    has_flash: bool,
+    quirks: &CameraQuirks,
+) -> Vec<LinuxCameraNode> {
     let Some(items) = value.as_array() else {
         return Vec::new();
     };
@@ -906,10 +976,7 @@ pub(crate) fn parse_pipewire_camera_nodes(value: &Value, has_flash: bool) -> Vec
             .or_else(|| props.get("device.product.name").and_then(Value::as_str))
             .unwrap_or("camera");
         let libcamera_path = props.get("api.libcamera.path").and_then(Value::as_str);
-        if api == "libcamera"
-            && libcamera_path
-                .is_some_and(|path| STALL_PRONE_LIBCAMERA_SENSORS.contains(&(nick, path)))
-        {
+        if api == "libcamera" && libcamera_path.is_some_and(|path| quirks.stall_prone(nick, path)) {
             continue;
         }
         let id = libcamera_path

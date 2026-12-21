@@ -54,6 +54,7 @@ chariox-kernel-display = { path = "display" }
 aes-gcm = "0.10.3"
 argon2 = "0.5.3"
 base64 = "0.22.1"
+chariox-device-interface = { path = "../../packages/device-interface" }
 flate2 = "1.0.35"
 png = "0.17.16"
 rqrr = { version = "0.11.0", default-features = false }

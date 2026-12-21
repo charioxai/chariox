@@ -77,6 +77,7 @@ impl PrivateBus {
             rfkill: dir.join("no-rfkill"),
             rfkill_dir: dir.join("no-rfkill-state"),
             lock_state_path: dir.join("device-lock.json"),
+            devices: Default::default(),
             waits: super::DeviceWaits {
                 call: wait,
                 wifi_join: wait,

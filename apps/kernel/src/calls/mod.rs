@@ -10,6 +10,7 @@ pub mod callaudiod;
 pub mod context;
 pub mod dsp_bridge;
 pub mod emergency;
+pub mod generic_bridge;
 pub mod live_voice;
 pub mod mixer;
 pub mod modem;
@@ -65,11 +66,12 @@ pub use alsa_bridge::{
 };
 pub use book::PlaceOutcome;
 pub use bridge::{
-    BridgeHandle, CallAudioBridge, CallAudioModeState, CallAudioUse, LoopbackCallBridge,
-    DEFAULT_CALL_SAMPLE_RATE_HZ,
+    BridgeHandle, CallAudioBridge, CallAudioModeState, CallAudioUse, CallStreams,
+    LoopbackCallBridge, DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
 pub use context::{CallContactSummary, CallContext, CallParty};
-pub use dsp_bridge::DspCallBridge;
+pub use dsp_bridge::{DspCallBridge, DspProfile};
+pub use generic_bridge::GenericCallAudioBridge;
 pub use modem::{
     parse_call_detail_json, parse_call_list_json, parse_modem_detail_json, parse_modem_list_json,
     validate_call_id, validate_dtmf_tones, validate_modem_id, MmcliModemBackend, MockModemBackend,
@@ -83,7 +85,7 @@ pub use policy::{
     MIN_CALL_DURATION_SECS, POLICY_FILE_NAME,
 };
 pub use remote_audio::{
-    decode_remote_uplink_pcm, AlsaRemoteAudioFactory, AttachedRemoteAudio,
+    decode_remote_uplink_pcm, AttachedRemoteAudio, BridgeRemoteAudioFactory,
     LoopbackRemoteAudioFactory, RemoteAudioEvent, RemoteAudioFactory, RemoteAudioSession,
     MAX_REMOTE_AUDIO_FRAME_BYTES, REMOTE_DOWNLINK_FRAME_BYTES,
 };
@@ -205,8 +207,8 @@ pub struct CallService {
     remote_audio: Mutex<BTreeMap<String, Arc<remote_audio::RemoteAudioSession>>>,
     /// Records whether a ringing/hand-over card answer came from a remote client (`!from_the_phone`).
     pending_remote_card: Mutex<BTreeMap<String, bool>>,
-    /// The modem is ModemManager's: the kernel follows its signals (not for simulated modems).
-    follows_modem_manager: bool,
+    /// Whose signals the kernel follows for calls (none for simulated modems).
+    telephony: CallTelephony,
     /// One reconcile at a time: two could both take the same new call for theirs.
     reconciling: tokio::sync::Mutex<()>,
     /// One call audio start or stop at a time: a stop that comes while a start runs waits for it, so a call that
@@ -218,24 +220,127 @@ pub struct CallService {
     test_voice: Option<Arc<voice_fixture::ScriptedVoiceKit>>,
 }
 
+/// Whose signals tell the kernel that calls changed.
+#[derive(Debug, Clone)]
+pub enum CallTelephony {
+    /// Nothing to follow: a simulated modem, or a machine whose packs declare no telephony.
+    None,
+    /// ModemManager's D-Bus signals. `guess`: no device pack is installed, so the machine has calls only when the
+    /// ModemManager tools are (the rule before device packs).
+    ModemManager { guess: bool },
+    /// The telephony events of a device pack's program.
+    #[cfg(unix)]
+    Pack(crate::device_interface::PackClient),
+}
+
+/// The modem and call audio of this machine, as its device packs declare them (generic Linux without packs).
+pub struct MachineCallParts {
+    pub backend: Arc<dyn ModemBackend>,
+    pub bridge: Arc<dyn CallAudioBridge>,
+    pub telephony: CallTelephony,
+}
+
+impl MachineCallParts {
+    pub fn for_devices(devices: &crate::device_interface::DeviceRegistry) -> Self {
+        use crate::device_interface::{builtin, Service, ServiceSource, TelephonyDetection};
+        let (backend, telephony): (Arc<dyn ModemBackend>, CallTelephony) = match devices.telephony()
+        {
+            #[cfg(unix)]
+            TelephonyDetection::Declared(ServiceSource::Socket(path)) => {
+                let client = crate::device_interface::PackClient::new(Service::Telephony, &path);
+                (
+                    Arc::new(crate::device_interface::SocketModemBackend::new(
+                        client.clone(),
+                    )),
+                    CallTelephony::Pack(client),
+                )
+            }
+            TelephonyDetection::Declared(source) => {
+                if source != ServiceSource::Builtin(builtin::MODEMMANAGER.into()) {
+                    crate::logging::warn_with_fields(
+                        "calls.modem",
+                        "a device pack declares telephony the kernel cannot serve; ModemManager is used",
+                        serde_json::json!({ "source": format!("{source:?}") }),
+                    );
+                }
+                (
+                    Arc::new(MmcliModemBackend::new()),
+                    CallTelephony::ModemManager { guess: false },
+                )
+            }
+            TelephonyDetection::NotDeclared => {
+                (Arc::new(MmcliModemBackend::new()), CallTelephony::None)
+            }
+            TelephonyDetection::Unmanaged => (
+                Arc::new(MmcliModemBackend::new()),
+                CallTelephony::ModemManager { guess: true },
+            ),
+        };
+        let voice_call_profiles = devices.data_value(Service::Audio, "voice_call_profiles");
+        let bridge: Arc<dyn CallAudioBridge> = match devices.provider(Service::Audio) {
+            #[cfg(unix)]
+            crate::device_interface::Provider::Pack {
+                source: ServiceSource::Socket(path),
+                ..
+            } => Arc::new(crate::device_interface::SocketCallAudioBridge::new(
+                crate::device_interface::PackClient::new(Service::Audio, &path),
+            )),
+            crate::device_interface::Provider::Pack {
+                source: ServiceSource::Builtin(name),
+                ..
+            } if name == builtin::QCOM_Q6_DSP => Arc::new(DspCallBridge::with_profile(
+                devices
+                    .data_value(Service::Audio, "q6_dsp")
+                    .unwrap_or_default(),
+                voice_call_profiles,
+            )),
+            provider => {
+                let callaudiod = matches!(
+                    &provider,
+                    crate::device_interface::Provider::Pack {
+                        source: ServiceSource::Builtin(name),
+                        ..
+                    } if name == builtin::CALLAUDIOD
+                );
+                if !callaudiod && provider != crate::device_interface::Provider::Generic {
+                    crate::logging::warn_with_fields(
+                        "calls.audio",
+                        "a device pack declares call audio the kernel cannot serve; the generic call audio is used",
+                        serde_json::json!({ "provider": format!("{provider:?}") }),
+                    );
+                }
+                Arc::new(GenericCallAudioBridge::new(voice_call_profiles))
+            }
+        };
+        Self {
+            backend,
+            bridge,
+            telephony,
+        }
+    }
+}
+
 impl CallService {
-    pub fn new_with_mmcli(
+    /// The calls of this machine: its modem and call audio come from its device packs ([`MachineCallParts`]).
+    pub fn for_machine(
         dir: PathBuf,
         vault: crate::config::UserCredentialVaultConfig,
         dictation: Arc<crate::dictation::DictationService>,
+        devices: &crate::device_interface::DeviceRegistry,
     ) -> Arc<Self> {
         let state_root = dir
             .parent()
             .map(PathBuf::from)
             .unwrap_or_else(|| dir.clone());
-        let mut service = Self::build(
-            dir,
-            Arc::new(MmcliModemBackend::new()),
-            Arc::new(DspCallBridge::new()),
-        );
-        service.voice_kit = Arc::new(agent_call::PhoneVoiceKit::new(&state_root, dictation));
+        let parts = MachineCallParts::for_devices(devices);
+        let mut service = Self::build(dir, parts.backend, parts.bridge.clone());
+        service.voice_kit = Arc::new(agent_call::PhoneVoiceKit::new(
+            &state_root,
+            dictation,
+            parts.bridge,
+        ));
         service.live_voice.vault = Some(vault);
-        service.follows_modem_manager = true;
+        service.telephony = parts.telephony;
         service.into_arc()
     }
 
@@ -245,7 +350,12 @@ impl CallService {
     }
 
     pub fn follows_modem_manager(&self) -> bool {
-        self.follows_modem_manager
+        matches!(self.telephony, CallTelephony::ModemManager { .. })
+    }
+
+    /// Whose signals the kernel follows for this machine's calls.
+    pub fn telephony(&self) -> &CallTelephony {
+        &self.telephony
     }
 
     /// The calls service of a test kernel: a simulated voice modem `0` and the loopback audio bridge.
@@ -358,6 +468,8 @@ impl CallService {
             }
         };
         let call_agent = policy::load_call_agent_ref(&dir);
+        let remote_audio_factory: Arc<dyn remote_audio::RemoteAudioFactory> =
+            Arc::new(remote_audio::BridgeRemoteAudioFactory::new(bridge.clone()));
         Self {
             dir,
             backend,
@@ -380,12 +492,12 @@ impl CallService {
                 vault: None,
             },
             agent_calls: Mutex::new(BTreeMap::new()),
-            remote_audio_factory: Arc::new(remote_audio::AlsaRemoteAudioFactory),
+            remote_audio_factory,
             remote_audio: Mutex::new(BTreeMap::new()),
             pending_remote_card: Mutex::new(BTreeMap::new()),
             me: std::sync::Weak::new(),
             unpublished: Mutex::new(Vec::new()),
-            follows_modem_manager: false,
+            telephony: CallTelephony::None,
             reconciling: tokio::sync::Mutex::new(()),
             audio_ops: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]

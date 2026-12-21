@@ -1,4 +1,4 @@
-//! Row 1052: bidirectional call audio streamed between the phone kernel's DSP bridge and one remote client.
+//! Row 1052: bidirectional call audio streamed between the phone kernel's call audio bridge and one remote client.
 //!
 //! The phone kernel owns the call's DSP routes and keeps the phone's physical handset microphone cut while a remote
 //! client holds the stream (`CallAudioUse::KernelVoice`). Downlink caller audio is captured in 40 ms mono S16_LE
@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use super::agent_loop::{resample_pcm16_linear, CallAudioSink};
-use super::alsa_bridge::{AlsaCallBridge, CallAudioCapture};
-use super::bridge::{BridgeHandle, LoopbackCallBridge, DEFAULT_CALL_SAMPLE_RATE_HZ};
+use super::alsa_bridge::CallAudioCapture;
+use super::bridge::{
+    BridgeHandle, CallAudioBridge, LoopbackCallBridge, DEFAULT_CALL_SAMPLE_RATE_HZ,
+};
 use super::refuse;
 use crate::error::DaemonError;
 
@@ -62,20 +64,25 @@ pub trait RemoteAudioFactory: Send + Sync {
     ) -> Result<RemoteAudioPair, DaemonError>;
 }
 
-/// Production factory opening `arecord` + persistent `aplay` on the phone's `DspCallBridge` PCMs.
-#[derive(Debug, Default)]
-pub struct AlsaRemoteAudioFactory;
+/// Production factory: the streams the call's audio bridge opens for the kernel ([`CallAudioBridge::open_streams`]),
+/// so the device decides where a call's audio is.
+pub struct BridgeRemoteAudioFactory {
+    bridge: Arc<dyn CallAudioBridge>,
+}
 
-impl RemoteAudioFactory for AlsaRemoteAudioFactory {
+impl BridgeRemoteAudioFactory {
+    pub fn new(bridge: Arc<dyn CallAudioBridge>) -> Self {
+        Self { bridge }
+    }
+}
+
+impl RemoteAudioFactory for BridgeRemoteAudioFactory {
     fn open(
         &self,
         handle: &BridgeHandle,
         _stopped: Arc<AtomicBool>,
     ) -> Result<RemoteAudioPair, DaemonError> {
-        let alsa = AlsaCallBridge::new();
-        let capture = alsa.open_capture(handle)?;
-        let sink = alsa.open_sink(handle)?;
-        Ok((Box::new(capture), Arc::new(sink)))
+        self.bridge.open_streams(handle)
     }
 }
 

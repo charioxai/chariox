@@ -66,7 +66,22 @@ pub trait CallAudioBridge: Send + Sync {
         let _ = call_id;
         Ok(())
     }
+    /// Opens the kernel's own streams of a bridged call: what the caller says, and a sink into what the caller
+    /// hears. The kernel's call voice (an agent on the call) and remote call audio use them. By default they are
+    /// the ALSA PCMs the handle names, played and recorded with `aplay`/`arecord`.
+    fn open_streams(&self, handle: &BridgeHandle) -> Result<CallStreams, DaemonError> {
+        let alsa = super::AlsaCallBridge::new();
+        let capture = alsa.open_capture(handle)?;
+        let sink = alsa.open_sink(handle)?;
+        Ok((Box::new(capture), std::sync::Arc::new(sink)))
+    }
 }
+
+/// The capture and playback streams of one bridged call.
+pub type CallStreams = (
+    Box<dyn super::CallAudioCapture>,
+    std::sync::Arc<dyn super::CallAudioSink>,
+);
 
 #[derive(Debug, Default)]
 struct LoopbackState {

@@ -374,7 +374,7 @@ async fn stock_sound_modules_refuse_the_call_audio_and_change_nothing() {
         .expect_err("no in-call path");
 
     assert_eq!(error_code(&error), "calls_audio_path_missing");
-    assert!(error.to_string().contains("devices/oneplus6"), "{error}");
+    assert!(error.to_string().contains("call-audio modules"), "{error}");
     assert_eq!(phone.mixer(), before);
     assert!(phone.log("cset.log").is_empty());
     assert!(phone.log("busctl.log").is_empty(), "callaudiod untouched");
