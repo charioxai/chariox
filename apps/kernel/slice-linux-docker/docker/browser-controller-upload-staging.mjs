@@ -93,14 +93,25 @@ export class BrowserUploadStaging {
 
   async prepare({ files, metadata, browserIdentity, signal, connection }) {
     if (!Array.isArray(files) || files.length < 1 || files.length > 20
+      || files.some(item => typeof item !== "string" || !item || !path.isAbsolute(item) || ["", ".", ".."].includes(path.basename(item)))
       || !Array.isArray(metadata) || metadata.length !== files.length
       || metadata.some(item => !item || !Number.isSafeInteger(item.size) || item.size < 0)
       || metadata.reduce((sum, item) => sum + item.size, 0) > 512 * 1024 * 1024) {
       throw denied("upload staging requires a bounded approved file set");
     }
     const pipe = typeof browserIdentity === 'string' && /^pipe:[a-f0-9-]{36}$/.test(browserIdentity);
-    if (typeof browserIdentity !== "string" || (!pipe && !/^wss?:\/\/[^\s]+\/devtools\/browser\/[A-Za-z0-9-]+$/.test(browserIdentity))) {
-      throw denied("upload staging requires an observed physical browser identity");
+    let browserPort;
+    if (!pipe) {
+      if (typeof browserIdentity !== "string" || !/^wss?:\/\/[^\s]+\/devtools\/browser\/[A-Za-z0-9-]+$/.test(browserIdentity)) {
+        throw denied("upload staging requires an observed physical browser identity");
+      }
+      let parsed;
+      try { parsed = new URL(browserIdentity); } catch { throw denied("upload staging requires an observed physical browser identity"); }
+      if (!/^\d+$/.test(parsed.port)) throw denied("upload staging requires an observed physical browser identity");
+      browserPort = Number(parsed.port);
+      if (!Number.isSafeInteger(browserPort) || browserPort < 1 || browserPort > 65535) {
+        throw denied("upload staging requires an observed physical browser identity");
+      }
     }
     const bytes = metadata.reduce((sum, item) => sum + item.size, 0);
     const deadline = this.now() + uploadCopyTimeoutMs(bytes);
@@ -112,10 +123,11 @@ export class BrowserUploadStaging {
     const id = randomUUID();
     const browser = createHash("sha256").update(browserIdentity).digest("hex");
     const processes = await connection?.send("SystemInfo.getProcessInfo").catch(() => undefined);
+    check();
     const browserPid = processes?.processInfo?.find(item => item.type === "browser")?.id;
     const root = await this.transaction({ action: "reserve", entry: { id, browser, bytes, count: files.length },
       maximumBytes: this.maximumBytes, maximumFiles: this.maximumFiles,
-      browserPid, ...(pipe ? { browserPipe: true } : { browserPort: Number(new URL(browserIdentity).port) }) });
+      browserPid, ...(pipe ? { browserPipe: true } : { browserPort }) });
     const leaseRoot = path.join(root, id);
     let exposed = false;
     const discard = async () => {
