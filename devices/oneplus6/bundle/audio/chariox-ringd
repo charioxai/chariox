@@ -110,9 +110,6 @@ SPEAKER_CALL_DIGITAL_MAX = 64
 # with the level reaches -13 dB.
 SPEAKER_CALL_QUIETEST_DB = -13.0
 SPEAKER_CALL_LOUDEST_DB = 12.0
-# The amp has no mute of its own: 0% disconnects the call's downlink from the speaker (the switch the UCM speaker
-# device turns on), and any level above 0% connects it again.
-SPEAKER_CALL_PATH = "QUAT_MI2S_RX Voice Mixer VoiceMMode1"
 
 
 def speaker_pct_to_controls(pct):
@@ -132,8 +129,7 @@ def apply_hardware_call_volume(route, pct):
         amp, digital = speaker_pct_to_controls(pct)
         ok_amp = set_amixer_control("Speaker Volume", amp)
         ok_dig = set_amixer_control("Digital Volume", digital)
-        ok_path = set_amixer_control(SPEAKER_CALL_PATH, 1 if pct > 0 else 0)
-        return ok_amp and ok_dig and ok_path
+        return ok_amp and ok_dig
     ok_pa = set_amixer_control("EAR PA Volume", EAR_PA_CALL_VOLUME)
     ok_rx = set_amixer_control("RX0 Digital Volume", earpiece_pct_to_rx0(pct))
     return ok_pa and ok_rx
