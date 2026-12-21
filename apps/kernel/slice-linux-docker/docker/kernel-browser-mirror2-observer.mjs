@@ -303,8 +303,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const urlKeys = new Map(), usedKeys = new Set(), cssKeys = new Set(); let snapshotted = false;
     let selectedDoc = null; // the document whose selection changed last
     const tileDeferredSince = new Map();
-    let tileTimer = 0, focusCheckTimer = 0, lastFocusedNode = null, lastFocusVisible = false, lastSelection = null, cachedScroll = [scrollX, scrollY];
-    let newResources = [], pendingSheets = [], adoptedDirty = false, lastFormCheck = 0, formCursor = 0, lastStateCheck = 0, stateCursor = 0, lastHostCheck = 0, hostIterator = null, lastClosedCheck = 0, observerBornAt = performance.now(), pressedAt = -Infinity;
+    let tileTimer = 0, focusCheckTimer = 0, clickFocusTimer = 0, lastFocusedNode = null, lastFocusVisible = false, lastSelection = null, cachedScroll = [scrollX, scrollY];
+    let newResources = [], pendingSheets = [], adoptedDirty = false, lastFormCheck = 0, formCursor = 0, lastStateCheck = 0, stateCursor = 0, lastHostCheck = 0, hostIterator = null, lastClosedCheck = 0, observerBornAt = performance.now(), pressedAt = -Infinity, clickedAt = -Infinity;
+    // Decision G (Row 1319): a pointer press holds focus/selection briefly (12 ms) while the button is down,
+    // and a completed click holds a focus-only packet for one frame + timer margin (50 ms max) so an overlay
+    // rendered a frame later (e.g. GitHub ref picker) travels with the click's focus in one packet.
+    const PRESS_HOLD_MS = 12, CLICK_HOLD_MS = 50;
+    const clickHoldMs = () => Math.max(0, Math.ceil(Math.max(pressedAt + PRESS_HOLD_MS, clickedAt + CLICK_HOLD_MS) - performance.now()));
     const dirty = { children: new Set(), attrs: new Map(), text: new Set(), form: new Set(), state: new Set(), scroll: new Set(), replace: new Set(), sheets: new Set(), frames: new Set(), masks: new Set() };
     let waiters = [];
     const wake = () => { const list = waiters; waiters = []; for (const resolve of list) resolve(true); };
@@ -555,7 +560,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
+    const dispose = () => { continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -590,19 +595,34 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         // (its MutationObserver record wakes immediately) so toggled control + DOM theme/state travel in one packet.
         const formEvent = event => { const target = event.composedPath()[0] ?? event.target; changedForm(target); if (stateNodes.has(mirrored(target))) { dirty.state.add(target); setTimeout(() => { dirty.state.add(target); wake(); }, 0); } if (target.type === 'radio' && target.name) for (const radio of target.getRootNode().querySelectorAll?.('input[type=radio]') ?? []) if (radio.name === target.name) dirty.form.add(radio); if (target.type === 'radio' || target.type === 'checkbox') setTimeout(wake, 0); else wake(); };
         listen('input', formEvent); listen('change', formEvent); listen('reset', event => { for (const control of event.target.elements ?? []) changedForm(control); wake(); });
-        // Focus and selection taken by a pointer press wait briefly (12 ms at most) for the rest of its click, so the
-        // click's own changes leave in the same packet; pointerup/click clears the hold so clicks never stall 50 ms.
-        listen('pointerdown', () => { pressedAt = performance.now(); });
-        const moved = () => { const { focused, focus_visible, selection, range } = focusState(); if (JSON.stringify([focused, focus_visible, selection, range]) !== reported) wake(); };
-        const later = () => setTimeout(moved, 0);
-        // Defer non-press focusin/selectionchange to the end of the current task so <label>/click
-        // handlers that focus a control and mutate the DOM (e.g. theme toggles) ship in one packet.
-        const soon = () => { if (performance.now() - pressedAt < 100) setTimeout(moved, 12); else later(); };
+        // Focus and selection taken by a pointer press wait briefly (12 ms) while down, and a completed
+        // click holds focus-only wakes for one frame + timer margin (30 ms max) so an overlay rendered a
+        // frame later leaves in the same packet. Synchronous DOM mutations wake immediately (0 ms delay).
+        listen('pointerdown', () => { pressedAt = performance.now(); clickedAt = -Infinity; });
+        const moved = () => {
+          clickFocusTimer = 0;
+          const hold = clickHoldMs();
+          if (hold > 0) {
+            clearTimeout(clickFocusTimer);
+            clickFocusTimer = setTimeout(moved, hold);
+            return;
+          }
+          const { focused, focus_visible, selection, range } = focusState();
+          if (JSON.stringify([focused, focus_visible, selection, range]) !== reported) wake();
+        };
+        const later = () => { clearTimeout(clickFocusTimer); clickFocusTimer = setTimeout(moved, 0); };
+        // Defer focusin/selectionchange past the current task (or active press/click hold) so click
+        // handlers that focus a control and mutate the DOM (or render an overlay a frame later) ship in one packet.
+        const soon = () => {
+          const hold = clickHoldMs();
+          clearTimeout(clickFocusTimer);
+          clickFocusTimer = setTimeout(moved, hold);
+        };
         listen('focusin', soon);
         // A key (or a press) can turn the focused element's ring on (off) without moving the focus.
-        listen('keydown', later);
+        listen('keydown', () => { clickedAt = -Infinity; later(); });
         listen('pointerup', () => { pressedAt = -Infinity; later(); });
-        listen('click', () => { pressedAt = -Infinity; });
+        listen('click', () => { pressedAt = -Infinity; clickedAt = performance.now(); soon(); });
         // Popover and dialog transitions (toggle does not bubble: capture sees it); the cursor samples the rest.
         const stateEvent = event => { const target = event.composedPath()[0] ?? event.target; if (target?.nodeType === 1) { dirty.state.add(target); wake(); } };
         listen('toggle', stateEvent); listen('close', stateEvent); listen('selectionchange', event => { selectedDoc = event.target.nodeType === 9 ? event.target : event.target.ownerDocument; soon(); });
@@ -1475,7 +1495,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const snapshot = (known = [], options = {}) => {
       retained = new Set(known); viewportFirst = options.viewport_first === true; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
       observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
-      clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
+      clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // The producer fences the old epoch before calling snapshot. Reclaim the
@@ -1737,7 +1757,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // When an earlier large packet is still unacknowledged on the wire (`holdBulk`), hold continuation
       // chunks so below-the-fold DOM never piles up behind the link ahead of echoes or navigations.
       if (!holdBulk && continuation && (yielded || !urgent && !ops.length)) { yielded = false; ops.push(...continuationOps(chunk())); } else if (!holdBulk && continuation) yielded = true;
-      return { ops: fontOps(ops), changed: rebound, ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: Math.max(0, Math.ceil(pressedAt + 12 - performance.now())), loaded: loadedCount() };
+      const finalOps = fontOps(ops);
+      if (finalOps.length > 0) { clickedAt = -Infinity; clearTimeout(clickFocusTimer); clickFocusTimer = 0; }
+      return { ops: finalOps, changed: rebound, ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: finalOps.length > 0 ? 0 : clickHoldMs(), loaded: loadedCount() };
     };
     const topBox = node => {
       let [x, y, width, height] = hostBox(node);
