@@ -17,7 +17,22 @@ import { useSelectedMachine } from "./selected-machine.js"
 
 const noopSubscribe = () => () => {}
 
-export const MachineChip = memo(function MachineChip({ navigator, kernels: outline, desk, updateBadge, compact = false }: { readonly navigator: Navigator; readonly kernels: readonly OutlineKernel[]; readonly desk: Desk | null; /** How many updates wait on a machine (row 989): shown beside it in the menu. */ readonly updateBadge?: ((id: KernelId) => number) | undefined; readonly compact?: boolean }) {
+export type MachineChipFocusedRoom = {
+  readonly kernelId: KernelId
+  readonly roomId: string
+  readonly agentId: string | null
+}
+
+/** Narrow identity of the focused Room tab (if any) so non-Room desk transitions keep MachineChip stable. */
+export function machineChipFocusedRoom(desk: Desk | null): MachineChipFocusedRoom | null {
+  const focusedFrame = desk?.windows.find(frame => frame.id === desk.focusedWindowId && !frame.minimized)
+  const focusedTab = focusedFrame ? activeTabForFrame(focusedFrame) : null
+  if (focusedTab?.kind !== "room" || typeof focusedTab.kernel !== "string" || typeof focusedTab.roomId !== "string") return null
+  const selectedAgentId = focusedTab.promptAgentId === null || typeof focusedTab.promptAgentId === "string" ? focusedTab.promptAgentId : focusedTab.agentId
+  return { kernelId: focusedTab.kernel as KernelId, roomId: focusedTab.roomId, agentId: typeof selectedAgentId === "string" ? selectedAgentId : null }
+}
+
+export const MachineChip = memo(function MachineChip({ navigator, kernels: outline, desk, focusedRoom, updateBadge, compact = false }: { readonly navigator: Navigator; readonly kernels: readonly OutlineKernel[]; readonly desk?: Desk | null; /** Pre-narrowed focused Room identity; when passed, MachineChip skips raw desk churn across non-Room transitions. */ readonly focusedRoom?: MachineChipFocusedRoom | null; /** How many updates wait on a machine (row 989): shown beside it in the menu. */ readonly updateBadge?: ((id: KernelId) => number) | undefined; readonly compact?: boolean }) {
   const { kernel: selected, select, handset } = useSelectedMachine()
   const connectivityCache = useRef<{ sig: string; value: KernelConnectivity | null }>({ sig: "", value: null })
   const selectedConnectivity = useSyncExternalStore(
@@ -33,18 +48,16 @@ export const MachineChip = memo(function MachineChip({ navigator, kernels: outli
   )
   const renameMachine = useAction("machine.rename", async (id: KernelId, name: string) => renameMachineThrough(navigator)(id, name))
   const [chooser, setChooser] = useState<HTMLElement | null>(null)
-  const focusedFrame = desk?.windows.find(frame => frame.id === desk.focusedWindowId && !frame.minimized)
-  const focusedTab = focusedFrame ? activeTabForFrame(focusedFrame) : null
+  const activeRoom = focusedRoom !== undefined ? focusedRoom : machineChipFocusedRoom(desk ?? null)
   // A Room follows its agent's machine; the warning icon only appears when that is not the machine the services show.
-  const agentMachine = selected && focusedTab?.kind === "room" ? outline.find(candidate => candidate.id === focusedTab.kernel && candidate.id !== selected.id) : undefined
-  const watchRemoteAgent = Boolean(agentMachine && focusedTab?.kind === "room" && typeof focusedTab.roomId === "string")
+  const agentMachine = selected && activeRoom ? outline.find(candidate => candidate.id === activeRoom.kernelId && candidate.id !== selected.id) : undefined
+  const watchRemoteAgent = Boolean(agentMachine && activeRoom)
   const focusedAgentName = useSyncExternalStore(
     watchRemoteAgent ? navigator.agents.subscribe : noopSubscribe,
     () => {
-      if (!agentMachine || focusedTab?.kind !== "room" || typeof focusedTab.roomId !== "string") return undefined
-      const roomAgents = agentsOfRoom(navigator.agents.get(), agentMachine.id, focusedTab.roomId).filter(agent => !agent.hidden)
-      const selectedAgentId = focusedTab.promptAgentId === null || typeof focusedTab.promptAgentId === "string" ? focusedTab.promptAgentId : focusedTab.agentId
-      const focusedAgent = (selectedAgentId ? roomAgents.find(agent => agent.id === selectedAgentId) : undefined) ?? roomAgents[0]
+      if (!agentMachine || !activeRoom) return undefined
+      const roomAgents = agentsOfRoom(navigator.agents.get(), agentMachine.id, activeRoom.roomId).filter(agent => !agent.hidden)
+      const focusedAgent = (activeRoom.agentId ? roomAgents.find(agent => agent.id === activeRoom.agentId) : undefined) ?? roomAgents[0]
       return focusedAgent?.name || "This agent"
     },
   )

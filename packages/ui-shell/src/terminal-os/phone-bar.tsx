@@ -3,7 +3,7 @@ import { loadPhoneSheetControls, PhoneSheet } from "./phone-sheet.js"
 import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
-import { lazy, memo, Suspense, useCallback, useEffect, Fragment, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { lazy, memo, Suspense, useCallback, useEffect, Fragment, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { activeTabForFrame, tabsForFrame, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 import { PhoneRoomMenu, type RoomMenuVisit } from "./phone-room-menu.js"
 import { PhoneWindowSwitcher } from "./phone-window-switcher.js"
@@ -15,19 +15,22 @@ import { Icon } from "./icon.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { PhoneConnectivityPill } from "./kernel-status.js"
 import { useSelectedMachine } from "./selected-machine.js"
-import type { OutlineKernel, PersonAgentTotals, RoomsState } from "@chariox/terminal-domain"
+import type { OutlineKernel, PersonAgentTotals, RoomsState, Store } from "@chariox/terminal-domain"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
 
 const PhoneKeyboardHost = lazy(() => import("./phone-keyboard/keyboard-view.js"))
 warmHeadStyle("phone-shell", phoneShellStyles)
 
-const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cameraIndicator, agentPresence, audioIndicator, totals, onDesk, onDesks, onChoose, onStart, onClose, onCloseTab, shortcuts, fullscreen, toggleFullscreen, outline, rooms, startOrigin, topBarRight, topBarSlotContext }: {
+const emptyRoomsState: RoomsState = {}
+const noopSubscribe = () => () => {}
+
+const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cameraIndicator, agentPresence, audioIndicator, totals, onDesk, onDesks, onChoose, onStart, onClose, onCloseTab, shortcuts, fullscreen, toggleFullscreen, outline, rooms, roomsStore, startOrigin, topBarRight, topBarSlotContext }: {
   desk: Desk | null; name: string; frame?: WindowFrame; usage: ReactNode; /** The machine chip, the one place that picks the machine. */ machine: ReactNode; cameraIndicator?: ReactNode; agentPresence?: ReactNode; audioIndicator?: ReactNode; totals: PersonAgentTotals
   onDesk: () => void; onDesks: () => void; onChoose: (id: string, tab: string) => void; onStart: () => void
   onCloseTab: (id: string, tab: string) => void; onClose: (id: string) => void; shortcuts: () => void; fullscreen: boolean; toggleFullscreen: () => void
   startOrigin?: { kernel: string; room?: string; project?: string }
-  outline?: readonly OutlineKernel[]; rooms: RoomsState
+  outline?: readonly OutlineKernel[]; rooms?: RoomsState; roomsStore?: Store<RoomsState>
   topBarRight?: readonly TopBarExtensionItem[]
   topBarSlotContext?: TopBarSlotContext
 }) {
@@ -73,7 +76,6 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   const direct = !navigation.choices.some(choice => choice.tabId || choice.attribute === "data-room-panel") && navigation.choices.find(choice => choice.attribute === "data-phone-service-menu")
   const windowMenu = navigation.choices.length > 0 && !(folded && direct)
   const more = (icon: "menu" | "more-vertical") => <button className={`bar-button ${icon === "menu" ? "phone-fold-trigger" : "phone-more-trigger"}`} data-phone-window-menu={icon === "menu" ? "" : undefined} aria-label="More window actions" aria-haspopup="menu" aria-expanded={menu === "window"} onClick={e => toggle("window", e.currentTarget)}><Icon name={icon} /></button>
-  const status = (tab: WindowTab) => tab.kind === "room" ? rooms[String(tab.kernel)]?.rooms.find(room => room.id === tab.roomId)?.status : undefined
   const dismissSwitcher = () => {
     returnToSwitcherButton.current = true
     setSwitcher(false)
@@ -160,11 +162,21 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
         {document.fullscreenEnabled && <button className="nav-row" role="menuitem" onClick={() => choose(toggleFullscreen)}>{fullscreen ? "Exit full screen" : "Enter full screen"}</button>}
       </>}
     </div>}
-    {switcherPhase !== "closed" && desk && <PhoneWindowSwitcher prewarm={switcherPhase === "prewarm"} desk={desk} name={name} dismiss={dismissSwitcher} onDesk={() => { setSwitcher(false); onDesk() }}
-      onChoose={(id, tab) => { setSwitcher(false); onChoose(id, tab) }} closeWindow={onClose} start={() => { setSwitcher(false); onStart() }} totals={totals} status={status} />}
+    {switcherPhase !== "closed" && desk && <PhoneSwitcherWithRooms prewarm={switcherPhase === "prewarm"} desk={desk} name={name} dismiss={dismissSwitcher} onDesk={() => { setSwitcher(false); onDesk() }}
+      onChoose={(id, tab) => { setSwitcher(false); onChoose(id, tab) }} closeWindow={onClose} start={() => { setSwitcher(false); onStart() }} totals={totals} rooms={rooms} roomsStore={roomsStore} />}
     <Suspense fallback={null}><PhoneKeyboardHost /></Suspense>
   </>
 })
+
+/** Subscribes to `roomsStore` only while the phone window switcher is prewarming or open so PhoneBar ignores background room churn. */
+function PhoneSwitcherWithRooms({ rooms, roomsStore, ...props }: Omit<Parameters<typeof PhoneWindowSwitcher>[0], "status"> & { readonly rooms?: RoomsState; readonly roomsStore?: Store<RoomsState> }) {
+  const liveRooms = useSyncExternalStore(
+    roomsStore ? roomsStore.subscribe : noopSubscribe,
+    () => (roomsStore ? roomsStore.get() : rooms ?? emptyRoomsState),
+  )
+  const status = (tab: WindowTab) => tab.kind === "room" ? liveRooms[String(tab.kernel)]?.rooms.find(room => room.id === tab.roomId)?.status : undefined
+  return <PhoneWindowSwitcher {...props} status={status} />
+}
 
 export default PhoneBar
 

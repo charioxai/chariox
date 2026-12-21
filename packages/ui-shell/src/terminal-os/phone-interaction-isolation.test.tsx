@@ -10010,3 +10010,109 @@ test("1394 Wave 97: useComponentUpdates returns a memoized object and stable app
   assert.equal(seen.at(-1)!.apply, before.apply, "useComponentUpdates.apply must keep stable function identity")
   assert.equal(leafRenders, baseLeaf, "memo child receiving componentUpdates must NOT re-render on unrelated parent renders")
 })
+
+test("1394 Wave 98: MachineChip accepts narrowed focusedRoom and PhoneBar defers roomsStore subscription until switcher opens", async t => {
+  const { JSDOM } = await import("jsdom")
+  const { Profiler } = await import("react")
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevNode = globalThis.Node
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window as unknown as Window & typeof globalThis
+  globalThis.document = dom.window.document
+  globalThis.Node = dom.window.Node
+  globalThis.HTMLElement = dom.window.HTMLElement
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+  const mountNode = dom.window.document.getElementById("root") as HTMLElement
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.Node = prevNode
+    globalThis.HTMLElement = prevHTMLElement
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+    dom.window.close()
+  })
+
+  const { MachineChip, machineChipFocusedRoom } = await import("./machine-chip.js")
+  const { default: PhoneBar } = await import("./phone-bar.js")
+  const { SelectedMachineContext } = await import("./selected-machine.js")
+  const { readFileSync } = await import("node:fs")
+
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /focusedRoom=\{phoneFocusedRoom\}/, "TerminalOs must pass narrowed phoneFocusedRoom to phoneMachineChip")
+  assert.match(indexSource, /roomsStore=\{navigator\.rooms\}/, "TerminalOs must pass roomsStore to PhoneBarSlot instead of raw rooms snapshot")
+
+  const homeDesk = { id: "d1", name: "Desk 1", focusedWindowId: null, windows: [] } as never
+  const settingsDesk = {
+    id: "d1", name: "Desk 1", focusedWindowId: "w1",
+    windows: [{ id: "w1", minimized: false, activeTabId: "t1", tabs: [{ id: "t1", kind: "feature", feature: "settings", title: "Settings" }] }],
+  } as never
+  const roomDesk = {
+    id: "d1", name: "Desk 1", focusedWindowId: "w2",
+    windows: [{ id: "w2", minimized: false, activeTabId: "t2", tabs: [{ id: "t2", kind: "room", kernel: "k2", roomId: "r9", agentId: "a1", title: "Room" }] }],
+  } as never
+  assert.equal(machineChipFocusedRoom(homeDesk), null)
+  assert.equal(machineChipFocusedRoom(settingsDesk), null)
+  assert.deepEqual(machineChipFocusedRoom(roomDesk), { kernelId: "k2", roomId: "r9", agentId: "a1" })
+
+  const roomsListeners = new Set<() => void>()
+  let roomsState: Record<string, unknown> = {}
+  const roomsStore = {
+    get: () => roomsState,
+    subscribe: (fn: () => void) => { roomsListeners.add(fn); return () => { roomsListeners.delete(fn) } },
+  } as never
+  const outline = [{ id: "k1", name: "Phone", connectivity: { state: "connected", protocol: 1041 } }] as never
+  const selectedMachine = { kernel: outline[0], select: () => {}, handset: "k1" } as never
+  const fakeNav = {
+    kernels: { get: () => ({ order: ["k1"], byId: { k1: outline[0] } }), subscribe: () => () => {} },
+    agents: { get: () => ({}), subscribe: () => () => {} },
+    rooms: roomsStore,
+  } as never
+  const totals = { idle: 0, working: 0, waiting: 0, unread: 0, blocked: 0, done: 0 }
+  const noop = () => {}
+
+  let barCommits = 0
+  let chipCommits = 0
+  const chipEl = <Profiler id="chip" onRender={() => { chipCommits += 1 }}><MachineChip compact navigator={fakeNav} kernels={outline} focusedRoom={null} /></Profiler>
+  await act(async () => root.render(
+    <SelectedMachineContext.Provider value={selectedMachine}>
+      <Profiler id="phone-bar" onRender={() => { barCommits += 1 }}>
+        <PhoneBar
+          desk={homeDesk}
+          name="Desk 1"
+          usage={null}
+          machine={chipEl}
+          totals={totals}
+          onDesk={noop}
+          onDesks={noop}
+          onChoose={noop}
+          onStart={noop}
+          onClose={noop}
+          onCloseTab={noop}
+          shortcuts={noop}
+          fullscreen={false}
+          toggleFullscreen={noop}
+          outline={outline}
+          roomsStore={roomsStore}
+        />
+      </Profiler>
+    </SelectedMachineContext.Provider>,
+  ))
+
+  assert.equal(roomsListeners.size, 0, "PhoneBar must NOT subscribe to roomsStore while window switcher is closed")
+  const baseBar = barCommits
+  const baseChip = chipCommits
+
+  // Firing roomsStore while switcher is closed must cause zero PhoneBar commits.
+  await act(async () => {
+    roomsState = { k1: { rooms: [{ id: "r1", status: "working" }], phase: { state: "ready" } } }
+    for (const fn of roomsListeners) fn()
+  })
+  assert.equal(barCommits, baseBar, "PhoneBar must stay idle on roomsStore updates while switcher is closed")
+  assert.equal(chipCommits, baseChip, "MachineChip must stay idle when focusedRoom stays null")
+})
