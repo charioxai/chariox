@@ -65,7 +65,9 @@ export function collapsedTranscriptBlobPresentation(
   const stateLabel = collapsedBlobStateLabel(entry)
   const summary = cleanText(entry.blobSummary)
   const heading = stateLabel ? `${title} · ${stateLabel}` : title
-  const glyph = TOOL_DISPLAY_ICON_GLYPHS[entry.blobIcon as ToolDisplayIcon] ?? null
+  const glyph = typeof entry.blobIcon === "string" && Object.hasOwn(TOOL_DISPLAY_ICON_GLYPHS, entry.blobIcon)
+    ? TOOL_DISPLAY_ICON_GLYPHS[entry.blobIcon as ToolDisplayIcon]
+    : null
 
   const expandable = transcriptBlobExpandable(entry)
   return {
@@ -237,7 +239,8 @@ function formatToolStatusLabel(status: unknown) {
   if (typeof status !== "string" || !status.trim()) {
     return ""
   }
-  return ` · ${(TOOL_STATUS_LABELS[status] ?? status.trim().toUpperCase())}`
+  const label = Object.hasOwn(TOOL_STATUS_LABELS, status) ? TOOL_STATUS_LABELS[status]! : status.trim().toUpperCase()
+  return ` · ${label}`
 }
 
 function readCommand(input: unknown) {
@@ -266,8 +269,8 @@ function readPathInput(input: unknown) {
   if (!path) {
     return null
   }
-  const offset = typeof record.offset === "number" ? record.offset : null
-  const limit = typeof record.limit === "number" ? record.limit : null
+  const offset = typeof record.offset === "number" && Number.isFinite(record.offset) ? record.offset : null
+  const limit = typeof record.limit === "number" && Number.isFinite(record.limit) ? record.limit : null
   const window = offset !== null || limit !== null
     ? `[${[
       offset !== null ? `offset=${offset}` : "",
@@ -282,7 +285,7 @@ function readPathInput(input: unknown) {
 
 function readTodoCount(update: ToolTranscriptUpdate) {
   const todos = [update.input, update.output, update.raw]
-    .map(readTodos)
+    .map((value) => readTodos(value))
     .find((value) => value !== null)
   if (!todos) {
     return null
@@ -293,13 +296,16 @@ function readTodoCount(update: ToolTranscriptUpdate) {
   }
 }
 
-function readTodos(value: unknown): Array<{ status?: string }> | null {
+function readTodos(value: unknown, allowJsonString = true): Array<{ status?: string }> | null {
   if (value == null) {
     return null
   }
   if (typeof value === "string") {
+    if (!allowJsonString) {
+      return null
+    }
     try {
-      return readTodos(JSON.parse(value))
+      return readTodos(JSON.parse(value), false)
     } catch {
       return null
     }

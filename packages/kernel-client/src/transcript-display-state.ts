@@ -105,7 +105,10 @@ export function normalizeTranscriptTurnIds<TEntry extends TranscriptDisplayEntry
       return next as TEntry
     }
     if (entry.role === "user") {
-      activeTurnId = entry.turnId ?? nextTurnId
+      const validTurnId = typeof entry.turnId === "number" && Number.isSafeInteger(entry.turnId) && entry.turnId >= 0
+        ? entry.turnId
+        : undefined
+      activeTurnId = validTurnId ?? nextTurnId
       next.turnId = activeTurnId
       nextTurnId = Math.max(nextTurnId, activeTurnId + 1)
       return next as TEntry
@@ -165,7 +168,7 @@ export function updateCollapsedTranscriptTurnState(
   turnId: number,
   expanded: boolean,
 ) {
-  const previous = new Set(current[agentId] ?? [])
+  const previous = new Set(Object.hasOwn(current, agentId) ? current[agentId] : [])
   if (expanded) {
     previous.delete(turnId)
   } else {
@@ -181,7 +184,7 @@ export function replaceCollapsedTranscriptTurnIds(
 ) {
   const nextTurnIds = sortedTurnIds(new Set(turnIds))
   if (nextTurnIds.length === 0) {
-    if (!(agentId in current)) {
+    if (!Object.hasOwn(current, agentId)) {
       return current
     }
     const next = { ...current }
@@ -189,7 +192,7 @@ export function replaceCollapsedTranscriptTurnIds(
     return next
   }
 
-  const currentTurnIds = current[agentId] ?? []
+  const currentTurnIds = (Object.hasOwn(current, agentId) ? current[agentId] : undefined) ?? []
   if (
     currentTurnIds.length === nextTurnIds.length
     && currentTurnIds.every((value, index) => value === nextTurnIds[index])

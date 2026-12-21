@@ -545,3 +545,21 @@ test("history refresh never reassigns a turn toggle id to a later transcript ent
   }
   assert.equal(new Set(after.map((entry) => entry.id)).size, after.length)
 })
+
+test("transcript display state guards own-property collapsed maps and invalid user turn ids", () => {
+  const current = {}
+  assert.equal(replaceCollapsedTranscriptTurnIds(current, "toString", []), current)
+  assert.deepEqual(updateCollapsedTranscriptTurnState(current, "toString", 2, false), { toString: [2] })
+  assert.equal(updateCollapsedTranscriptTurnState(current, "toString", 2, true), current)
+
+  const entries = applyTranscriptDisplayState([
+    { id: 1, role: "user", text: "Bad turn", turnId: Number.NaN },
+    { id: 2, role: "assistant", text: "Reply" },
+    { id: 3, role: "user", text: "Neg turn", turnId: -5 },
+    { id: 4, role: "assistant", text: "Reply 2" },
+  ])
+  assert.deepEqual(
+    entries.filter((e) => e.role === "user").map((e) => e.turnId),
+    [1, 2],
+  )
+})
