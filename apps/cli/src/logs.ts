@@ -49,6 +49,8 @@ export async function runLogViewer(args: string[]) {
   }
 }
 
+const VALID_LOG_LEVELS = new Set<LogLevel>(["debug", "info", "warn", "error", "off"])
+
 export function parseLogViewerArgs(args: string[]): LogViewerOptions {
   const options: LogViewerOptions = {
     follow: false,
@@ -59,7 +61,7 @@ export function parseLogViewerArgs(args: string[]): LogViewerOptions {
     const arg = args[index]
     const next = () => {
       const value = args[index + 1]
-      if (!value) {
+      if (!value || !value.trim() || value.startsWith("--")) {
         throw new Error(`missing value for ${arg}`)
       }
       index += 1
@@ -85,12 +87,26 @@ export function parseLogViewerArgs(args: string[]): LogViewerOptions {
       case "--client-id":
         options.clientId = next()
         break
-      case "--level":
-        options.level = next() as LogLevel
+      case "--level": {
+        const level = next()
+        if (!VALID_LOG_LEVELS.has(level as LogLevel)) {
+          throw new Error(`invalid logs --level ${level}; expected debug, info, warn, error, or off`)
+        }
+        options.level = level as LogLevel
         break
-      case "--limit":
-        options.limit = Number.parseInt(next(), 10) || 200
+      }
+      case "--limit": {
+        const raw = next()
+        if (!/^\d+$/.test(raw)) {
+          throw new Error(`invalid logs --limit ${raw}; expected a positive integer`)
+        }
+        const parsed = Number(raw)
+        if (!Number.isSafeInteger(parsed) || parsed < 1) {
+          throw new Error(`invalid logs --limit ${raw}; expected a positive integer`)
+        }
+        options.limit = parsed
         break
+      }
       case "--bundle":
         options.bundleDir = next()
         break
@@ -111,9 +127,13 @@ export function parseLogViewerArgs(args: string[]): LogViewerOptions {
 }
 
 export function matchingLogRecords(logDir: string, options: Pick<LogViewerOptions, "component" | "processKind" | "sessionId" | "providerRunId" | "clientId" | "level" | "limit">) {
+  if (!Number.isFinite(options.limit) || options.limit <= 0) {
+    return []
+  }
+  const limit = Math.floor(options.limit)
   return readAllLogRecords(logDir)
     .filter((record) => recordMatches(record, options))
-    .slice(-options.limit)
+    .slice(-limit)
 }
 
 export function writeLogBundle(

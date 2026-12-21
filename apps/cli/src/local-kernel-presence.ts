@@ -42,44 +42,46 @@ export function isKernelOnThisMachine(
 }
 
 export function localKernelEndpoint(presence: LocalKernelPresence): string {
-  const host = presence.host.includes(":") ? `[${presence.host}]` : presence.host
+  const rawHost = presence.host.trim()
+  const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost
   return `ws://${host}:${presence.port}/kernel`
 }
 
 function readPresence(path: string, nowMs: number): LocalKernelPresence[] {
   try {
-    const record = JSON.parse(readFileSync(path, "utf8")) as {
-      readonly schema_version?: number
-      readonly kernel_id?: string
-      readonly machine_id?: string
-      readonly machine_alias?: string | null
-      readonly host?: string
-      readonly port?: number
-      readonly heartbeat_at_ms?: number
-      readonly local_daemon_protocol_version?: number
-    }
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return []
+    const record = parsed as Record<string, unknown>
+    const own = (key: string) => (Object.hasOwn(record, key) ? record[key] : undefined)
+    const schemaVersion = own("schema_version")
+    const kernelId = own("kernel_id")
+    const machineId = own("machine_id")
+    const machineAlias = own("machine_alias")
+    const host = own("host")
+    const port = own("port")
+    const heartbeatAtMs = own("heartbeat_at_ms")
+    const protocolVersion = own("local_daemon_protocol_version")
     if (
-      record.schema_version !== presenceSchemaVersion
-      || !record.kernel_id?.trim()
-      || !record.machine_id?.trim()
-      || !record.host?.trim()
-      || !Number.isInteger(record.port)
-      || (record.port ?? 0) < 1
-      || (record.port ?? 0) > 65_535
-      || !record.heartbeat_at_ms
-      || Math.abs(nowMs - record.heartbeat_at_ms) > localKernelPresenceFreshnessMs
+      schemaVersion !== presenceSchemaVersion
+      || typeof kernelId !== "string" || !kernelId.trim()
+      || typeof machineId !== "string" || !machineId.trim()
+      || typeof host !== "string" || !host.trim()
+      || typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65_535
+      || typeof heartbeatAtMs !== "number" || !Number.isFinite(heartbeatAtMs) || heartbeatAtMs <= 0
+      || !Number.isFinite(nowMs)
+      || Math.abs(nowMs - heartbeatAtMs) > localKernelPresenceFreshnessMs
     ) {
       return []
     }
     return [{
-      kernelId: record.kernel_id.trim(),
-      machineId: record.machine_id.trim(),
-      machineAlias: record.machine_alias?.trim() || null,
-      host: record.host.trim(),
-      port: record.port as number,
-      heartbeatAtMs: record.heartbeat_at_ms,
-      ...(Number.isInteger(record.local_daemon_protocol_version) && (record.local_daemon_protocol_version ?? 0) > 0
-        ? { protocolVersion: record.local_daemon_protocol_version } : {}),
+      kernelId: kernelId.trim(),
+      machineId: machineId.trim(),
+      machineAlias: typeof machineAlias === "string" && machineAlias.trim() ? machineAlias.trim() : null,
+      host: host.trim(),
+      port,
+      heartbeatAtMs,
+      ...(typeof protocolVersion === "number" && Number.isInteger(protocolVersion) && protocolVersion > 0
+        ? { protocolVersion } : {}),
     }]
   } catch {
     return []
