@@ -1580,3 +1580,102 @@ async fn cascade_two_sentence_reply_finishes_playback_once_after_both_sentences(
         "finish_turn_playback must fire exactly once after all 10 frames of both sentences, got {finishes:?}"
     );
 }
+
+/// Row 1245: `AlsaCallAudioSink::warm_playback` pre-opens `aplay` before first audio arrives,
+/// `reset_finished_playback` leaves an unused warm child intact while recycling a drained one,
+/// and `stop_playback` reaps the child cleanly with zero leaked processes.
+#[test]
+fn row1245_alsa_sink_warm_playback_reuses_clean_child_and_recycles_finished_child() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("row1245-alsa-warm-sink");
+    let pid_log = dir.path().join("aplay-pids.log");
+    let aplay = dir.path().join("fake-aplay.sh");
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\necho \"$$\" >> \"{}\"\nexec cat >/dev/null\n",
+            pid_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "1245".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams =
+        AlsaCallBridge::with_binaries("/bin/true".to_string(), aplay.to_string_lossy().to_string());
+    let sink = streams.open_sink(&handle).expect("open sink");
+
+    // 1. Pre-warm opens one child; repeated warm or idle reset before first write keeps it alive.
+    sink.warm_playback().expect("warm playback");
+    assert_eq!(sink.spawn_count(), 1);
+    sink.reset_finished_playback()
+        .expect("reset unused warm child");
+    sink.warm_playback().expect("idempotent warm");
+    assert_eq!(
+        sink.spawn_count(),
+        1,
+        "unused warm aplay must not be respawned"
+    );
+
+    // Wait for fake-aplay to record its first PID.
+    let wait_for_pids = |expected: usize| -> Vec<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let lines: Vec<String> = std::fs::read_to_string(&pid_log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            if lines.len() >= expected || std::time::Instant::now() >= deadline {
+                return lines;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let pids1 = wait_for_pids(1);
+    assert_eq!(pids1.len(), 1);
+
+    // 2. First write uses the already-warm child without spawning a new process.
+    sink.write_16khz_pcm(&speech_frame_20ms(4_000))
+        .expect("write to warm child");
+    assert_eq!(
+        sink.spawn_count(),
+        1,
+        "writing to a warm child must not spawn a second aplay"
+    );
+
+    // 3. After a finished reply, reset_finished_playback drops the drained child and warm_playback
+    // prepares a fresh clean child for the next turn.
+    sink.reset_finished_playback()
+        .expect("recycle drained child");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{}", pids1[0])).exists(),
+        "drained aplay pid {} must be reaped",
+        pids1[0]
+    );
+    sink.warm_playback().expect("warm second turn child");
+    assert_eq!(sink.spawn_count(), 2);
+    let pids2 = wait_for_pids(2);
+    assert_eq!(pids2.len(), 2);
+    assert_ne!(pids2[0], pids2[1]);
+
+    // 4. Second turn writes directly to the warmed child and stop_playback reaps it cleanly.
+    sink.write_16khz_pcm(&speech_frame_20ms(4_000))
+        .expect("write to second warm child");
+    assert_eq!(sink.spawn_count(), 2);
+    sink.stop_playback().expect("stop playback");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{}", pids2[1])).exists(),
+        "active aplay pid {} must be reaped on stop_playback",
+        pids2[1]
+    );
+}

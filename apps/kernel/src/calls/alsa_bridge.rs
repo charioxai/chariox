@@ -281,9 +281,18 @@ struct ActivePlayback {
     child: Child,
     stdin: ChildStdin,
     stderr_reader: Option<JoinHandle<()>>,
+    written: bool,
 }
 
 enum WriterCommand {
+    Warm {
+        generation: u64,
+        ack: std::sync::mpsc::SyncSender<Result<(), String>>,
+    },
+    ResetFinished {
+        generation: u64,
+        ack: std::sync::mpsc::SyncSender<()>,
+    },
     Write {
         generation: u64,
         pcm: Vec<u8>,
@@ -358,6 +367,7 @@ fn spawn_aplay_process(
         child,
         stdin,
         stderr_reader,
+        written: false,
     })
 }
 
@@ -421,8 +431,47 @@ fn run_aplay_writer(
     last_error: Arc<Mutex<Option<String>>>,
 ) {
     let mut active: Option<ActivePlayback> = None;
+    let ensure_ready = |active: &mut Option<ActivePlayback>| -> Result<(), String> {
+        if let Some(proc) = active.as_mut() {
+            if proc.child.try_wait().ok().flatten().is_some() {
+                kill_active_playback(active.take());
+            }
+        }
+        if active.is_none() {
+            match spawn_aplay_process(&config, &underruns) {
+                Ok(proc) => {
+                    *active = Some(proc);
+                    spawns.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(())
+    };
     while let Ok(cmd) = rx.recv() {
         match cmd {
+            WriterCommand::Warm {
+                generation: cmd_gen,
+                ack,
+            } => {
+                let res = if cmd_gen != generation.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    ensure_ready(&mut active)
+                };
+                let _ = ack.send(res);
+            }
+            WriterCommand::ResetFinished {
+                generation: cmd_gen,
+                ack,
+            } => {
+                if cmd_gen == generation.load(Ordering::Acquire)
+                    && active.as_ref().is_some_and(|proc| proc.written)
+                {
+                    kill_active_playback(active.take());
+                }
+                let _ = ack.send(());
+            }
             WriterCommand::Write {
                 generation: cmd_gen,
                 pcm,
@@ -431,24 +480,17 @@ fn run_aplay_writer(
                 if cmd_gen != generation.load(Ordering::Acquire) {
                     continue;
                 }
-                if active.is_none() {
-                    match spawn_aplay_process(&config, &underruns) {
-                        Ok(proc) => {
-                            active = Some(proc);
-                            spawns.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(error) => {
-                            *last_error
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                                Some(error.to_string());
-                            continue;
-                        }
-                    }
+                if let Err(message) = ensure_ready(&mut active) {
+                    *last_error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
+                    continue;
                 }
-                let write_result = active
-                    .as_mut()
-                    .map_or(Ok(()), |proc| proc.stdin.write_all(&pcm));
+                let write_result = active.as_mut().map_or(Ok(()), |proc| {
+                    proc.stdin.write_all(&pcm).map(|()| {
+                        proc.written = true;
+                    })
+                });
                 if let Err(error) = write_result {
                     kill_active_playback(active.take());
                     *last_error
@@ -543,6 +585,53 @@ impl AlsaCallAudioSink {
 }
 
 impl CallAudioSink for AlsaCallAudioSink {
+    fn warm_playback(&self) -> Result<(), DaemonError> {
+        let Some(sender) = self.tx_lock().clone() else {
+            return Err(super::refuse(
+                "calls_audio_playback_failed",
+                "Call audio playback writer thread is not running.",
+                true,
+            ));
+        };
+        let generation = self.generation.load(Ordering::Acquire);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        sender
+            .send(WriterCommand::Warm {
+                generation,
+                ack: ack_tx,
+            })
+            .map_err(|_| {
+                super::refuse(
+                    "calls_audio_playback_failed",
+                    "Call audio playback writer thread stopped unexpectedly.",
+                    true,
+                )
+            })?;
+        match ack_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(super::refuse("calls_audio_playback_failed", message, true)),
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        let Some(sender) = self.tx_lock().clone() else {
+            return Ok(());
+        };
+        let generation = self.generation.load(Ordering::Acquire);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if sender
+            .send(WriterCommand::ResetFinished {
+                generation,
+                ack: ack_tx,
+            })
+            .is_ok()
+        {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+        }
+        Ok(())
+    }
+
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
         if pcm_16khz_s16le.is_empty() {
             return Ok(());

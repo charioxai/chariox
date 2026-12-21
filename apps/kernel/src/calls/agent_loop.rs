@@ -136,6 +136,16 @@ pub trait CallAudioSink: Send + Sync {
     fn finish_turn_playback(&self) -> Result<(), DaemonError> {
         Ok(())
     }
+    /// Pre-opens the outbound audio sink while idle so the next reply's first frame writes
+    /// without a cold-spawn stall. Implementations with nothing to pre-open keep the no-op.
+    fn warm_playback(&self) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    /// Releases a drained playback handle from a completed reply while leaving an already-warm,
+    /// unused handle untouched.
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        Ok(())
+    }
     /// Number of playback underruns observed by the underlying sink (for `calls.audio`).
     fn underrun_count(&self) -> u64 {
         0
@@ -1206,6 +1216,10 @@ impl CallAgentSession {
         self.sink.spawn_count()
     }
 
+    pub(crate) fn sink_arc(&self) -> Arc<dyn CallAudioSink> {
+        Arc::clone(&self.sink)
+    }
+
     pub(crate) fn has_outbound_pcm(&self) -> bool {
         self.outbound_offset < self.outbound_pcm.len()
     }
@@ -1356,6 +1370,11 @@ pub trait DuplexConversation: Send {
     fn on_event(&mut self, event: &CallLoopEvent, agent_speaking: bool);
     /// A step of a reply's response time, as the loop reaches it (row 1334).
     fn on_stage(&mut self, _stage: LoopStage) {}
+    /// Optional wakeup signaled when new agent speech is queued so the cascade loop starts TTS
+    /// immediately instead of waiting for the next 20 ms playback tick (row 1245).
+    fn speech_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
 }
 
 /// The steps between the caller's words and the agent's reply on the line that the cascade loop sees.

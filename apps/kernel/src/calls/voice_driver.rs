@@ -1,7 +1,7 @@
 //! Keep capture and playback moving while the Phone Room agent listens or speaks.
 use super::agent_loop::{
-    CallAgentSession, CallFuture, CallLoopEvent, DuplexCallRunSummary, DuplexConversation,
-    FrameAction, LoopStage, OutboundFrameResult,
+    CallAgentSession, CallAudioSink, CallFuture, CallLoopEvent, DuplexCallRunSummary,
+    DuplexConversation, FrameAction, LoopStage, OutboundFrameResult,
 };
 use super::alsa_bridge::CallAudioCapture;
 use super::playback_pacer::PlaybackPacer;
@@ -69,11 +69,15 @@ pub(super) async fn run_call_voice_duplex_owned(
         })?;
 
     let mut in_flight_tts: Option<JoinHandle<Result<Vec<u8>, DaemonError>>> = None;
+    let mut warm_task: Option<JoinHandle<()>> = None;
     // A second utterance interrupts audio, not the preceding message. Poll
     // transcription in capture order, one recognition at a time.
     let mut turns: VecDeque<CallFuture<'static, String>> = VecDeque::new();
     let mut capture_eof = false;
     let mut pacer = PlaybackPacer::new();
+    let sink = session.sink_arc();
+    let speech_notify = conversation.speech_notify();
+    schedule_warm_sink(&mut warm_task, &sink);
 
     let run_result: Result<(), DaemonError> = async {
         if let Some(greeting) = initial_greeting.as_deref() {
@@ -110,12 +114,17 @@ pub(super) async fn run_call_voice_duplex_owned(
             let has_outbound = session.has_outbound_pcm();
             let has_tts = in_flight_tts.is_some();
             let has_turn = !turns.is_empty();
+            let wait_for_speech =
+                !session.is_agent_speaking() && !has_tts && speech_notify.is_some();
 
             if capture_eof && !has_outbound && !has_tts && !has_turn {
                 break;
             }
 
             tokio::select! {
+                () = async {
+                    speech_notify.as_ref().expect("guarded by wait_for_speech").notified().await;
+                }, if wait_for_speech => {}
                 maybe_frame = frame_rx.recv(), if !capture_eof => {
                     let Some(frame) = maybe_frame else {
                         capture_eof = true;
@@ -144,6 +153,11 @@ pub(super) async fn run_call_voice_duplex_owned(
                             if let Some(tts) = in_flight_tts.take() {
                                 tts.abort();
                             }
+                            schedule_warm_sink(&mut warm_task, &sink);
+                        }
+                        CallLoopEvent::SpeechStarted => {
+                            let _ = sink.reset_finished_playback();
+                            schedule_warm_sink(&mut warm_task, &sink);
                         }
                         _ => {}
                     }
@@ -169,19 +183,7 @@ pub(super) async fn run_call_voice_duplex_owned(
                         }
                         continue;
                     }
-                    let due = pacer.frames_due(Instant::now());
-                    for _ in 0..due {
-                        if !session.has_outbound_pcm() {
-                            break;
-                        }
-                        if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
-                            session.step_outbound_frame_with_in_flight(has_tts)?
-                        {
-                            summary.outbound_bytes_written += bytes_written;
-                            pacer.record_frame_written();
-                            conversation.on_stage(LoopStage::AudioOut);
-                        }
-                    }
+                    flush_due_outbound(&mut session, &mut pacer, &mut summary, &mut conversation, has_tts)?;
                     session.update_speaking(has_tts);
                     if !session.is_agent_speaking() {
                         pacer.reset_burst();
@@ -205,6 +207,14 @@ pub(super) async fn run_call_voice_duplex_owned(
                     })??;
                     conversation.on_stage(LoopStage::SynthFirstAudio);
                     session.enqueue_outbound_pcm(pcm);
+                    // Flush the first due pre-fill frames immediately rather than waiting up to
+                    // 20 ms for the next playback tick (row 1245).
+                    flush_due_outbound(&mut session, &mut pacer, &mut summary, &mut conversation, false)?;
+                    session.update_speaking(false);
+                    if !session.is_agent_speaking() {
+                        pacer.reset_burst();
+                        conversation.on_stage(LoopStage::ReplyFinished);
+                    }
                 }
 
                 text = async { turns.front_mut().expect("pending transcription").await }, if has_turn => {
@@ -231,6 +241,9 @@ pub(super) async fn run_call_voice_duplex_owned(
     if let Some(tts) = in_flight_tts.take() {
         tts.abort();
     }
+    if let Some(task) = warm_task.take() {
+        let _ = task.await;
+    }
     drop(turns);
     let _ = session.abort_outbound_playback();
     cancel.store(true, Ordering::Release);
@@ -251,4 +264,37 @@ pub(super) async fn run_call_voice_duplex_owned(
     summary.barge_in_count = session.barge_in_count();
     run_result?;
     Ok(summary)
+}
+
+fn schedule_warm_sink(warm_task: &mut Option<JoinHandle<()>>, sink: &Arc<dyn CallAudioSink>) {
+    if warm_task.as_ref().is_some_and(|task| !task.is_finished()) {
+        return;
+    }
+    let sink = Arc::clone(sink);
+    *warm_task = Some(tokio::task::spawn_blocking(move || {
+        let _ = sink.warm_playback();
+    }));
+}
+
+fn flush_due_outbound(
+    session: &mut CallAgentSession,
+    pacer: &mut PlaybackPacer,
+    summary: &mut DuplexCallRunSummary,
+    conversation: &mut impl DuplexConversation,
+    has_tts: bool,
+) -> Result<(), DaemonError> {
+    let due = pacer.frames_due(Instant::now());
+    for _ in 0..due {
+        if !session.has_outbound_pcm() {
+            break;
+        }
+        if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
+            session.step_outbound_frame_with_in_flight(has_tts)?
+        {
+            summary.outbound_bytes_written += bytes_written;
+            pacer.record_frame_written();
+            conversation.on_stage(LoopStage::AudioOut);
+        }
+    }
+    Ok(())
 }

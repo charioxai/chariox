@@ -683,10 +683,11 @@ fn live_voice_choice_names_only_live_voice_providers() {
     }
 }
 
-/// Row 1334: OpenAI Realtime must use semantic end-of-turn detection (`semantic_vad`,
-/// `eagerness: "auto"`) instead of a blind short `silence_duration_ms`, so finished turns reply
-/// quickly without interrupting callers during natural 400-700 ms mid-sentence pauses, while
-/// keeping `interrupt_response`, `near_field` noise reduction, and `gpt-4o-transcribe`.
+/// Row 1334 / Row 1245: OpenAI Realtime must use semantic end-of-turn detection (`semantic_vad`,
+/// `eagerness: "high"`) instead of a blind short `silence_duration_ms`, so finished turns endpoint
+/// fast enough to meet the <= 1.5 s reply target while still using semantic completion rather than
+/// a blind cutoff, and keeping `interrupt_response`, `near_field` noise reduction, and
+/// `gpt-4o-transcribe`.
 #[test]
 fn row_1334_openai_realtime_session_update_uses_semantic_vad_without_blind_silence_cutoff() {
     let update: serde_json::Value = serde_json::from_str(
@@ -696,7 +697,7 @@ fn row_1334_openai_realtime_session_update_uses_semantic_vad_without_blind_silen
     let input = &update["session"]["audio"]["input"];
     let vad = &input["turn_detection"];
     assert_eq!(vad["type"], "semantic_vad");
-    assert_eq!(vad["eagerness"], "auto");
+    assert_eq!(vad["eagerness"], "high");
     assert_eq!(vad["create_response"], true);
     assert_eq!(vad["interrupt_response"], true);
     assert!(

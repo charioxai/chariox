@@ -493,6 +493,8 @@ pub async fn run_live_voice(
         }),
     );
     let mut uplink_dropped_frames = 0u64;
+    let mut warm_task: Option<tokio::task::JoinHandle<()>> = None;
+    schedule_warm_sink(&mut warm_task, &sink);
     // Decouple uplink WebSocket audio sends from the playback tick so network stalls never starve `aplay`.
     let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(CAPTURE_CHANNEL_CAPACITY);
     let (uplink_err_tx, uplink_err_rx) = oneshot::channel::<DaemonError>();
@@ -681,6 +683,7 @@ pub async fn run_live_voice(
                 Ok(DuplexAction::StopPlayback) => {
                     // The service stops its reply whenever the caller starts; it is an interruption only when the
                     // caller talked over a reply that was still playing.
+                    let was_playing = response_active || !outbound.is_empty() || reply_playing;
                     if response_active || !outbound.is_empty() {
                         conversation.barged_in();
                     }
@@ -690,8 +693,14 @@ pub async fn run_live_voice(
                         resampler.reset();
                     }
                     outbound_hpf.reset();
-                    let _ = sink.stop_playback();
+                    if was_playing {
+                        let _ = sink.stop_playback();
+                    } else {
+                        let _ = sink.reset_finished_playback();
+                    }
+                    schedule_warm_sink(&mut warm_task, &sink);
                     response_active = false;
+                    reply_playing = false;
                 }
                 Ok(DuplexAction::Transcript { role, text }) => {
                     if role.eq_ignore_ascii_case("user") {
@@ -748,6 +757,9 @@ pub async fn run_live_voice(
 
     drop(uplink_tx);
     uplink_task.abort();
+    if let Some(task) = warm_task.take() {
+        let _ = task.await;
+    }
     let interrupted = conversation
         .voice_timing()
         .map_or(0, |timing| timing.interrupted);
@@ -791,6 +803,21 @@ pub async fn run_live_voice(
         }
         (_, None) => LiveEnd::Ended,
     }
+}
+
+/// Pre-opens `aplay` on a blocking thread while the line is quiet or the caller is talking so
+/// `SynthFirstAudio -> FirstAudioOut` avoids a 55-70 ms cold-spawn stall (row 1245).
+fn schedule_warm_sink(
+    warm_task: &mut Option<tokio::task::JoinHandle<()>>,
+    sink: &Arc<dyn CallAudioSink>,
+) {
+    if warm_task.as_ref().is_some_and(|task| !task.is_finished()) {
+        return;
+    }
+    let sink = Arc::clone(sink);
+    *warm_task = Some(tokio::task::spawn_blocking(move || {
+        let _ = sink.warm_playback();
+    }));
 }
 
 /// Writes due 20 ms frames from `outbound` to `sink`, updating `PlaybackPacer` and `TurnTimer`.
