@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Extensions program: the Apps installed on a kernel, as rows. Choosing one opens its view in a window of its own.
-import { useEffect, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { roomAppsResource, roomsOf, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import type { ShellState } from "@chariox/terminal-os-model"
 
 import { Icon } from "../icon.js"
 import { useRoomApps, type RoomApp } from "../room-apps.js"
+import { useCompact } from "../use-compact.js"
+import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { useStore } from "../use-store.js"
 import { PlaceholderView } from "./program-window.js"
 import { programRoom } from "./program-room.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 
-export function ExtensionsWindow({ navigator, shell, kernelId, title: _title, current, open, cachedKind = "extensions" }: { readonly navigator: Navigator; readonly shell: ShellState; readonly kernelId: KernelId; readonly title: string; /** The window is shown and in front: the Apps are read again when it becomes so. */ readonly current: boolean; readonly open: (app: RoomApp) => void; readonly cachedKind?: "extensions" | "settings" }) {
+export const ExtensionsWindow = memo(function ExtensionsWindow({ navigator, shell, kernelId, title: _title, current, open, cachedKind = "extensions" }: { readonly navigator: Navigator; readonly shell: ShellState; readonly kernelId: KernelId; readonly title: string; /** The window is shown and in front: the Apps are read again when it becomes so. */ readonly current: boolean; readonly open: (app: RoomApp) => void; readonly cachedKind?: "extensions" | "settings" }) {
+  const compact = useCompact()
+  const listRef = useRef<HTMLDivElement>(null)
   const rooms = useStore(navigator.rooms)
   const roomId = programRoom(shell, rooms, kernelId)
   const [, bump] = useState(0)
@@ -20,11 +24,12 @@ export function ExtensionsWindow({ navigator, shell, kernelId, title: _title, cu
   const remembered = roomId !== null ? navigator.data?.view(roomAppsResource, kernelId, { roomId }) : undefined
   const liveApps = useRoomApps(navigator, kernelId, roomId ?? "", current && roomId !== null)
   const apps = liveApps.length > 0 ? liveApps : remembered?.state === "data" ? remembered.data : []
+  useFastTouchTap(listRef, compact && current && apps.length > 0, "button[data-open-app]", cachedKind === "settings" ? ".settings-view" : ".extensions-window")
   const noRoomConfirmed = roomId === null && roomsOf(rooms, kernelId).phase.state === "ready"
   const ready = apps.length > 0 || remembered?.state === "data" || noRoomConfirmed || navigator.data === undefined
   const cached = cachedViewMarks(cachedKind, ready)
   if (apps.length === 0) return <PlaceholderView icon="extensions" title="No extensions yet" line="Extensions are Apps you can open in a Room. Ask an agent in a Room to install an App on this machine." data-extensions-window {...cached} />
-  return <div className="feature-view extensions-window" data-extensions-window {...cached} role="group" aria-label="Apps">
+  return <div ref={listRef} className="feature-view extensions-window" data-extensions-window {...cached} role="group" aria-label="Apps">
     {apps.map(app => <button key={app.installationId} type="button" className="nav-row nav-row-primary" data-open-app={app.installationId} data-tooltip={app.name} data-tooltip-overflow="span" onClick={() => open(app)}><Icon name="grid" /><span>{app.name}</span></button>)}
   </div>
-}
+})

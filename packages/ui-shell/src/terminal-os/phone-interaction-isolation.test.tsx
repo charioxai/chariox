@@ -4864,3 +4864,178 @@ test("1394 Wave 59: .shell[data-phone-window] rules use direct children only, Ph
   assert.equal(prevented, true, "New workflow card must fast-tap on clean touchend")
   assert.equal(created, 1)
 })
+
+test("1394 Wave 60: SkillsWindow, ExtensionsWindow, and ProjectWindow are memoized and fast-tap phone controls with scroll cancellation", async t => {
+  const { SkillsWindow } = await import("./programs/skills-window.js")
+  const { ExtensionsWindow } = await import("./programs/extensions-window.js")
+  const { ProjectWindow } = await import("./project-window.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  assert.equal((SkillsWindow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "SkillsWindow must be memoized")
+  assert.equal((ExtensionsWindow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "ExtensionsWindow must be memoized")
+  assert.equal((ProjectWindow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "ProjectWindow must be memoized")
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  const roomsSnapshot = { k1: { phase: { state: "ready" }, rooms: [{ id: "r1", title: "Main", projectId: "p1" }] } }
+  const agentsSnapshot = { k1: { byRoom: { r1: [] } } }
+  const kernelsSnapshot = { order: ["k1"], byId: { k1: { id: "k1", name: "Phone", link: { state: "connecting" } } } }
+  const extApp = { installationId: "inst-1", appId: "com.chariox.mail", name: "Mail", icon: null }
+  const navigator = {
+    rooms: { get: () => roomsSnapshot, subscribe: () => () => {} },
+    agents: { get: () => agentsSnapshot, subscribe: () => () => {} },
+    kernels: { get: () => kernelsSnapshot, subscribe: () => () => {} },
+    onSkillsChanged: () => () => {},
+    data: {
+      subscribe: () => () => {},
+      view: () => ({ state: "data", data: [extApp] }),
+      invalidate() {},
+    },
+    watchKernelResource: (_k: unknown, _r: unknown, _p: unknown, _a: unknown, cb: (data: unknown) => void) => {
+      cb([extApp])
+      return () => {}
+    },
+    observeResource: () => () => {},
+    requestKernel: async () => ({ ok: true }),
+  } as unknown as Parameters<typeof ExtensionsWindow>[0]["navigator"]
+  const shellState = {
+    activeDeskId: "d1",
+    desks: [{
+      id: "d1",
+      name: "Desk 1",
+      focusedWindowId: "w1",
+      windows: [{ id: "w1", activeTabId: "t1", minimized: false, maximized: false, tabs: [{ id: "t1", kind: "room", title: "Main", kernel: "k1", roomId: "r1" }] }],
+    }],
+  } as unknown as Parameters<typeof ExtensionsWindow>[0]["shell"]
+
+  // 1) ExtensionsWindow standalone: fast-taps app row and cancels when .extensions-window scrolls.
+  const openedApps: string[] = []
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <ExtensionsWindow navigator={navigator} shell={shellState} kernelId={"k1" as never} title="Extensions" current open={app => openedApps.push(app.installationId)} />
+    </DataProvider>,
+  ))
+  const extList = host.querySelector<HTMLElement>(".extensions-window")!
+  const extBtn = host.querySelector<HTMLButtonElement>('button[data-open-app="inst-1"]')!
+  assert.ok(extList && extBtn)
+  let extScrollTop = 0
+  Object.defineProperty(extList, "scrollTop", { configurable: true, get: () => extScrollTop, set: v => { extScrollTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(extBtn, "touchstart", 120, 180, 141)
+    extScrollTop = 22
+    prevented = fireTouch(extBtn, "touchend", 120, 180, 141)
+  })
+  assert.equal(prevented, false, "scrolling .extensions-window must cancel Extensions row fast tap")
+  await act(async () => {
+    fireTouch(extBtn, "touchstart", 120, 180, 142)
+    prevented = fireTouch(extBtn, "touchend", 121, 181, 142)
+  })
+  assert.equal(prevented, true, "Extensions row must fast-tap on clean touchend")
+  assert.deepEqual(openedApps, ["inst-1"])
+
+  // 2) SkillsWindow inside Settings (.settings-view scroller): fast-taps tab buttons and cancels when .settings-view scrolls.
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <div className="settings-view">
+        <SkillsWindow navigator={navigator} shell={shellState} kernelId={"k1" as never} title="Skills" current cachedKind="settings" />
+      </div>
+    </DataProvider>,
+  ))
+  const settingsView = host.querySelector<HTMLElement>(".settings-view")!
+  const projectTab = [...host.querySelectorAll<HTMLButtonElement>(".skills-tablist > .view-tab")].find(btn => btn.textContent === "Project")!
+  assert.ok(settingsView && projectTab)
+  let settingsScrollTop = 0
+  Object.defineProperty(settingsView, "scrollTop", { configurable: true, get: () => settingsScrollTop, set: v => { settingsScrollTop = v } })
+  await act(async () => {
+    fireTouch(projectTab, "touchstart", 160, 80, 143)
+    settingsScrollTop = 24
+    prevented = fireTouch(projectTab, "touchend", 160, 80, 143)
+  })
+  assert.equal(prevented, false, "scrolling .settings-view must cancel embedded Skills tab fast tap")
+  assert.equal(projectTab.getAttribute("aria-selected"), "false")
+  await act(async () => {
+    fireTouch(projectTab, "touchstart", 160, 80, 144)
+    prevented = fireTouch(projectTab, "touchend", 160, 80, 144)
+  })
+  assert.equal(prevented, true, "Skills tab must fast-tap on clean touchend")
+  assert.equal(projectTab.getAttribute("aria-selected"), "true")
+
+  // 3) ProjectWindow: fast-taps Environment and Room tiles and cancels when .project-view scrolls.
+  const projRoomsSnapshot = { k1: { phase: { state: "ready" }, projects: [{ id: "p1", name: "Core" }], rooms: [{ id: "r1", title: "Main", projectId: "p1", unreadAgentCount: 0, workflows: [] }] } }
+  const projKernelsSnapshot = {
+    order: ["k1"],
+    byId: { k1: { id: "k1", name: "Phone", availability: { listed: true, shown: true, state: "ready" }, connectivity: { state: "connected" }, projects: [{ id: "p1", name: "Core" }], link: { state: "ready" } } },
+  }
+  const projNav = {
+    ...navigator,
+    rooms: { get: () => projRoomsSnapshot, subscribe: () => () => {} },
+    kernels: { get: () => projKernelsSnapshot, subscribe: () => () => {} },
+  } as unknown as Parameters<typeof ProjectWindow>[0]["navigator"]
+  const openedEnvs: string[] = []
+  const openedProjRooms: string[] = []
+  await act(async () => root.render(
+    <ProjectWindow
+      navigator={projNav}
+      kernel={"k1" as never}
+      projectId="p1"
+      deskActive
+      openRoom={entry => openedProjRooms.push(entry.room.id)}
+      openWorkflow={() => {}}
+      openEnvironment={proj => openedEnvs.push(proj.id)}
+    />,
+  ))
+  const projView = host.querySelector<HTMLElement>(".project-view")!
+  const envTile = host.querySelector<HTMLButtonElement>('[data-action="open-environment"]')!
+  const projRoomTile = host.querySelector<HTMLButtonElement>('[data-action="open-project-room"]')!
+  assert.ok(projView && envTile && projRoomTile)
+  let projScrollTop = 0
+  Object.defineProperty(projView, "scrollTop", { configurable: true, get: () => projScrollTop, set: v => { projScrollTop = v } })
+  await act(async () => {
+    fireTouch(projRoomTile, "touchstart", 120, 200, 145)
+    projScrollTop = 26
+    prevented = fireTouch(projRoomTile, "touchend", 120, 200, 145)
+  })
+  assert.equal(prevented, false, "scrolling .project-view must cancel Project tile fast tap")
+  await act(async () => {
+    fireTouch(projRoomTile, "touchstart", 120, 200, 146)
+    prevented = fireTouch(projRoomTile, "touchend", 120, 200, 146)
+  })
+  assert.equal(prevented, true, "Project room tile must fast-tap on clean touchend")
+  assert.deepEqual(openedProjRooms, ["r1"])
+  await act(async () => {
+    fireTouch(envTile, "touchstart", 60, 200, 147)
+    prevented = fireTouch(envTile, "touchend", 60, 200, 147)
+  })
+  assert.equal(prevented, true, "Project Environment tile must fast-tap on clean touchend")
+  assert.deepEqual(openedEnvs, ["p1"])
+})

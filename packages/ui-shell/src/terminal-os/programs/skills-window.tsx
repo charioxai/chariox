@@ -2,12 +2,14 @@
 import { ServicePage } from "../service-inspector.js"
 // The Skills program: the skills of one Project on one kernel, in the scopes the kernel keeps them (Chariox, this Project) and the provider's own.
 // The kernel is the authority; every change is previewed by it, confirmed here and published at the catalog revision the person saw.
-import { useState } from "react"
+import { memo, useRef, useState } from "react"
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { agentsOfRoom, roomsOf, type KernelId, type Navigator, type SkillProjection, type SkillScope, type SkillSelection } from "@chariox/terminal-domain"
 import type { ShellState } from "@chariox/terminal-os-model"
 
 import { useSkillLoads, useSkillsCatalog, useSkillsManagement, type SkillsTarget } from "../data/use-skills.js"
+import { useCompact } from "../use-compact.js"
+import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { useStore } from "../use-store.js"
 import { vaultStyles } from "./vault-styles.js"
 import { programAgentId, programRoom } from "./program-room.js"
@@ -26,8 +28,11 @@ import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 type Tab = "chariox" | "project" | "providers"
 type Form = { readonly kind: "install" | "update"; readonly preset: InstallPreset } | { readonly kind: "repository" } | { readonly kind: "package" } | { readonly kind: "native"; readonly selection: Extract<SkillSelection, { source: "native" }> } | null
 
-export function SkillsWindow({ navigator, shell, kernelId, title, current, cachedKind = "skills" }: { readonly navigator: Navigator; readonly shell: ShellState; readonly kernelId: KernelId; readonly title: string; /** The window is showing and focused: only then does it read. */ readonly current: boolean; readonly cachedKind?: "skills" | "settings" }) {
+export const SkillsWindow = memo(function SkillsWindow({ navigator, shell, kernelId, title, current, cachedKind = "skills" }: { readonly navigator: Navigator; readonly shell: ShellState; readonly kernelId: KernelId; readonly title: string; /** The window is showing and focused: only then does it read. */ readonly current: boolean; readonly cachedKind?: "skills" | "settings" }) {
   useHeadStyle("skills-window", skillsHeadStyles)
+  const compact = useCompact()
+  const rootRef = useRef<HTMLDivElement>(null)
+  useFastTouchTap(rootRef, compact && current, ".skills-tablist > .view-tab, .skills-row-main", cachedKind === "settings" ? ".settings-view" : ".skills-page")
   const rooms = useStore(navigator.rooms)
   const agents = useStore(navigator.agents)
   const roomId = programRoom(shell, rooms, kernelId)
@@ -66,7 +71,7 @@ export function SkillsWindow({ navigator, shell, kernelId, title, current, cache
   const tabs: readonly (readonly [Tab, string])[] = [["chariox", "Chariox"], ...(projectId ? [["project", "Project"] as const] : []), ...(hasProviders ? [["providers", "Providers"] as const] : [])]
   const open = (next: Form) => { management.closeDetail(); setForm(next) }
   const detailSelection = management.detail?.kind === "provider" ? management.detail.details.entry.selection : null
-  return <div className="vault-design skills-design" data-skills-window data-skills-ready={catalog !== null} data-skills-tab={tab} {...cachedViewMarks(cachedKind, catalog !== null || runtime === "missing")} aria-label={title}>
+  return <div ref={rootRef} className="vault-design skills-design" data-skills-window data-skills-ready={catalog !== null} data-skills-tab={tab} {...cachedViewMarks(cachedKind, catalog !== null || runtime === "missing")} aria-label={title}>
     <div className="view-tabs">
       <div className="skills-tablist" role="tablist" aria-label="Skills">
         {tabs.map(([id, label]) => <button key={id} type="button" role="tab" className="view-tab" aria-selected={tab === id} onClick={() => { setTab(id); setForm(null); management.closeDetail() }}>{label}</button>)}
@@ -95,4 +100,4 @@ export function SkillsWindow({ navigator, shell, kernelId, title, current, cache
       {body}
     </div>
   </div>
-}
+})
