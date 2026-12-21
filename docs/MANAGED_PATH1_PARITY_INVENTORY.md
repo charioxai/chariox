@@ -243,7 +243,7 @@ and rejected reads after Close. The base rejects the request at both DPRs and
 fails the normal workflow at feature admission. This is a transport slice only:
 reference execution, normal App-open/Room UI, live-page revocation/update staging,
 TUI, managed parity, performance and soaks remain unproven. The test page's normal
-waiting-room shell remains Connecting. See `APP_VIEW_DELIVERY_AV2.md` and the r7
+room-list shell remains Connecting. See `APP_VIEW_DELIVERY_AV2.md` and the r7
 identity/cleanup receipts. No broader MP item or full AV2 acceptance is closed.
 ## MP-08 / MP-09 / MP-10 / MP-11 exited terminal activity
 
@@ -1210,7 +1210,7 @@ scanner remains fail-closed on unreviewed candidates and the three unavailable
 historical predicates; signed deployment and mandatory shutdown remain the
 only exceptions.
 
-MP-08/MP-11 focused verification: CLI/shared waiting-room suites 280/280,
+MP-08/MP-11 focused verification: CLI/shared room-list suites 280/280,
 Web affected suites 235/235, scanner 148/148, all zero skips; Web typecheck
 passes. The extracted production Rust socket seam passes 4/4 after its fail-first
 1260-second assertion. Final compiled supervisor suite passes 9/9 plus its explicitly spawned child
@@ -1737,7 +1737,7 @@ These observations never grant independent semantic disposition.
 | Official provider adapters, ordinary scrub and bounded probes | 4 / 60 | Common official harness planners and cwd preflight; ordinary/Path-1 branch returns the provider program unchanged after common control-env scrub. Utility capture has shared deadline/output/read budgets. Shared-host namespace internals remain outside this scoped observation. |
 | Directory discovery and exact control-state protection | 2 / 26 | Common canonical cwd/repository preflight protects kernel state and five slice-control children; slice root/development/siblings remain eligible. Explicit server repository root is a discovery input, not a provider allowlist. |
 | Bootstrap topology, verified kernel launch and Path-1 unit source | 5 / 72 | Explicit deployment topology; verified kernel uses ordinary process HOME/login PATH and no provider isolation roots. Private broker handoff is a kernel slice capability. Source units have no provider `Protect*`/`Private*`/namespace restrictions; installed units/drop-ins remain unverified. |
-| Waiting-room placement | 1 / 8 | Deployment-control projection of exact server machine/kernel readiness and revisions. Ready placement selects the ordinary canonical kernel; no prompt/session authority fork is added. |
+| Room-list placement | 1 / 8 | Deployment-control projection of exact server machine/kernel readiness and revisions. Ready placement selects the ordinary canonical kernel; no prompt/session authority fork is added. |
 | Bootstrap machine profile and persistence | 4 / 15 | Strict exchange shape has no CloudSession/operator token. Conversion clears client identity/session token/expiries; persistence replaces the profile and clears previous direct relay token/url. Worker exchange/restart validates receipt identity binding. |
 | Selected provider/Extension context export | 5 / 8 | Official provider auth-file whitelist and closed Extension/dependency payload exclude automatic daemon Cloud-profile export. SourceKernel deliberately transfers an encrypted user vault; arbitrary user-authored secret contents were not inspected or certified. |
 | Historical shared slice canonical-identity defect at 0e/a8 | 2 / 3 | Local `slice:<name>` defaults were used as account/realm-wide Cloud subjects; separate ordinary or managed machines with the same local name contended for one immutable owner. Cloud 978 changes admission; combined identity mapping and parity evidence remain pending. |

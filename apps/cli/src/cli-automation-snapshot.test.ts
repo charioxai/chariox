@@ -9,7 +9,7 @@ import {
 import type { AgentInstance, RuntimeSession, ProviderAccountProfile } from "./cli-types.js"
 
 import { DEFAULT_THEME_REGISTRY } from "./theme-registry.js"
-import { createWaitingRoomState } from "./waiting-room-state.js"
+import { createWaitingRoomState as createStartState } from "./waiting-room-state.js"
 import type { RelayStatusView } from "./relay-api.js"
 import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 
@@ -132,7 +132,7 @@ test("buildCliAutomationSnapshot projects session and interaction state for auto
     streamingAgentId: () => null,
     agentBusyLatch: () => false,
     isAttached: () => true,
-    startState: () => createWaitingRoomState([], catalog, "opencode", "default", "", "opencode", DEFAULT_THEME_REGISTRY),
+    startState: () => createStartState([], catalog, "opencode", "default", "", "opencode", DEFAULT_THEME_REGISTRY),
     availableSessions: () => [],
     providerCatalogState: () => catalog,
     waitingRoomCloudNotice: () => null,
@@ -283,7 +283,7 @@ test("buildCliAutomationSnapshot exposes external transcript and queued prompt m
     streamingAgentId: () => null,
     agentBusyLatch: () => false,
     isAttached: () => true,
-    startState: () => createWaitingRoomState([], catalog, "opencode", "default", "", "opencode", DEFAULT_THEME_REGISTRY),
+    startState: () => createStartState([], catalog, "opencode", "default", "", "opencode", DEFAULT_THEME_REGISTRY),
     availableSessions: () => [],
     providerCatalogState: () => catalog,
     waitingRoomCloudNotice: () => null,
@@ -510,7 +510,7 @@ test("buildCliAutomationSnapshot trusts projected idle runtime state over stale 
       streamingAgentId: () => null,
       agentBusyLatch: () => false,
       isAttached: () => true,
-      startState: () => createWaitingRoomState([], catalog, "opencode", "default", "", "opencode", DEFAULT_THEME_REGISTRY),
+      startState: () => createStartState([], catalog, "opencode", "default", "", "opencode", DEFAULT_THEME_REGISTRY),
       availableSessions: () => [],
       providerCatalogState: () => catalog,
       waitingRoomCloudNotice: () => null,
@@ -550,7 +550,7 @@ test("buildCliAutomationSnapshot trusts projected idle runtime state over stale 
   }
 })
 
-test("buildCliAutomationSnapshot exposes waiting room unattached agent rows", () => {
+test("buildCliAutomationSnapshot exposes room list unattached agent rows", () => {
   const catalog = testProviderCatalog()
   const snapshot = buildCliAutomationSnapshot({
     workspaceScreenMode: () => "agents",
@@ -572,7 +572,7 @@ test("buildCliAutomationSnapshot exposes waiting room unattached agent rows", ()
     streamingAgentId: () => null,
     agentBusyLatch: () => false,
     isAttached: () => false,
-    startState: () => createWaitingRoomState([], catalog, "opencode", "default", "", "opencode", DEFAULT_THEME_REGISTRY),
+    startState: () => createStartState([], catalog, "opencode", "default", "", "opencode", DEFAULT_THEME_REGISTRY),
     availableSessions: () => [],
     waitingRoomProjects: () => [{
       id: "project-1",
@@ -666,7 +666,7 @@ test("buildCliAutomationSnapshot shows the selected account and provider profile
     streamingAgentId: () => null,
     agentBusyLatch: () => false,
     isAttached: () => false,
-    startState: () => createWaitingRoomState([], catalog, "opencode", "default", "", "opencode", DEFAULT_THEME_REGISTRY),
+    startState: () => createStartState([], catalog, "opencode", "default", "", "opencode", DEFAULT_THEME_REGISTRY),
     availableSessions: () => [],
     providerCatalogState: () => catalog,
     waitingRoomCloudNotice: () => null,

@@ -8,7 +8,7 @@ import { createCliAutomationSnapshotController } from "./cli-automation-snapshot
 import type { AgentInstance, RuntimeSession } from "./cli-types.js"
 
 import { DEFAULT_THEME_REGISTRY } from "./theme-registry.js"
-import { createWaitingRoomState } from "./waiting-room-state.js"
+import { createWaitingRoomState as createStartState } from "./waiting-room-state.js"
 
 test("CLI automation snapshot controller normalizes interaction state defaults", () => {
   const catalog = testProviderCatalog()
@@ -54,7 +54,7 @@ test("CLI automation snapshot controller normalizes interaction state defaults",
     streamingAgentId: () => null,
     agentBusyLatch: () => false,
     isAttached: () => true,
-    startState: () => createWaitingRoomState([], catalog, "opencode", "default", "", "opencode", DEFAULT_THEME_REGISTRY),
+    startState: () => createStartState([], catalog, "opencode", "default", "", "opencode", DEFAULT_THEME_REGISTRY),
     availableSessions: () => [],
     providerCatalogState: () => catalog,
     waitingRoomCloudNotice: () => null,

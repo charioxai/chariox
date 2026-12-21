@@ -1,11 +1,11 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { createWaitingRoomTransitionController } from "./waiting-room-transition-controller.js"
+import { createWaitingRoomTransitionController as createRoomListTransitionController } from "./waiting-room-transition-controller.js"
 
-test("requestWaitingRoom persists draft state, detaches, and transitions", async () => {
+test("transition controller persists draft state, detaches, and transitions", async () => {
   const events: string[] = []
-  const controller = createWaitingRoomTransitionController({
+  const controller = createRoomListTransitionController({
     isClosing: () => false,
     getCreatedSession: () => true,
     getConnectedClientCount: () => 2,
@@ -60,9 +60,9 @@ test("requestWaitingRoom persists draft state, detaches, and transitions", async
   ])
 })
 
-test("requestWaitingRoom archives the session when the exit policy says to end it", async () => {
+test("transition controller archives the session when the exit policy says to end it", async () => {
   let archivedSessionId: string | null = null
-  const controller = createWaitingRoomTransitionController({
+  const controller = createRoomListTransitionController({
     isClosing: () => false,
     getCreatedSession: () => true,
     getConnectedClientCount: () => 1,
@@ -96,10 +96,10 @@ test("requestWaitingRoom archives the session when the exit policy says to end i
   assert.equal(archivedSessionId, "session-1")
 })
 
-test("requestWaitingRoom logs draft persistence failures but continues cleanup", async () => {
+test("transition controller logs draft persistence failures but continues cleanup", async () => {
   const failures: string[] = []
   let detached = false
-  const controller = createWaitingRoomTransitionController({
+  const controller = createRoomListTransitionController({
     isClosing: () => false,
     getCreatedSession: () => false,
     getConnectedClientCount: () => 1,
@@ -136,10 +136,10 @@ test("requestWaitingRoom logs draft persistence failures but continues cleanup",
   assert.equal(detached, true)
 })
 
-test("requestWaitingRoom still transitions when detach cleanup fails", async () => {
+test("transition controller still transitions when detach cleanup fails", async () => {
   let cleanupFailure: string | null = null
   let transitioned = false
-  const controller = createWaitingRoomTransitionController({
+  const controller = createRoomListTransitionController({
     isClosing: () => false,
     getCreatedSession: () => false,
     getConnectedClientCount: () => 1,
@@ -172,9 +172,9 @@ test("requestWaitingRoom still transitions when detach cleanup fails", async () 
   assert.equal(transitioned, true)
 })
 
-test("requestWaitingRoom is idle while the CLI is closing", async () => {
+test("transition controller is idle while the CLI is closing", async () => {
   let transitioned = false
-  const controller = createWaitingRoomTransitionController({
+  const controller = createRoomListTransitionController({
     isClosing: () => true,
     getCreatedSession: () => false,
     getConnectedClientCount: () => 1,

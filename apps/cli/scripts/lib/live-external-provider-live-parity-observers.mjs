@@ -328,7 +328,7 @@ export async function startWebObserver({ sessionId, webUrl, providerRoot }) {
   await waitForProductKernelReady(page, 90_000)
   await waitForWaitingRoomSessionRow(page, sessionId, 90_000)
   await waitForWaitingRoomSessionRowEnabled(page, sessionId, 30_000)
-  await captureWebScreenshot(page, path.join(providerRoot, "web-waiting-room.png"))
+  await captureWebScreenshot(page, path.join(providerRoot, "web-room-list.png"))
   await openSessionFromWaitingRoom(page, sessionId)
   await page.locator("[data-freeform-pane-grid], .freeform-workspace").first().waitFor({ timeout: 90_000 })
   await clearSessionPickerOverlay(page)
@@ -346,7 +346,7 @@ export async function waitForProductKernelReady(page, timeoutMs) {
       && Boolean(kernel)
       && !/no kernel connected|loading/i.test(kernel)
       && /Kernel waiting room ready/i.test(banner)
-  }, timeoutMs, "product waiting room did not reach connected kernel state")
+  }, timeoutMs, "product room list did not reach connected kernel state")
 }
 
 export async function waitForWaitingRoomSessionRow(page, sessionId, timeoutMs) {
@@ -360,7 +360,7 @@ export async function waitForWaitingRoomSessionRowEnabled(page, sessionId, timeo
       && !row.hasAttribute("disabled")
       && row.getAttribute("aria-disabled") !== "true"
       && !row.classList.contains("disabled")
-  }, timeoutMs, `waiting-room session row ${sessionId} did not become enabled`, sessionId)
+  }, timeoutMs, `room-list session row ${sessionId} did not become enabled`, sessionId)
 }
 
 export async function openSessionFromWaitingRoom(page, sessionId) {
