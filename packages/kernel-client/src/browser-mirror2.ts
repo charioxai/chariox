@@ -792,9 +792,15 @@ export class BrowserMirror2Renderer {
     for (const record of records) if (record.id === rootId || record.parent !== null && ids.has(record.parent)) { ids.add(record.id); out.push(record) }
     return out
   }
+  private disableScrollAnchoring(doc: Document | null | undefined): void {
+    const style = doc?.documentElement?.style
+    if (style && (typeof style.getPropertyValue !== 'function' || style.getPropertyValue('overflow-anchor') !== 'none' || style.getPropertyPriority('overflow-anchor') !== 'important')) {
+      style.setProperty('overflow-anchor', 'none', 'important')
+    }
+  }
   private csp(doc: Document): void {
     // Resource hydration must not turn scroll anchoring into user input.
-    doc.documentElement.style.setProperty('overflow-anchor', 'none', 'important')
+    this.disableScrollAnchoring(doc)
     const head = doc.head ?? doc.documentElement.insertBefore(doc.createElement('head'), doc.documentElement.firstChild)
     const meta = doc.createElement('meta'); meta.httpEquiv = 'Content-Security-Policy'; meta.content = mirror2SandboxCsp; head.prepend(meta)
   }
@@ -921,8 +927,8 @@ export class BrowserMirror2Renderer {
       const states = this.states; this.states = []
       for (const element of states) this.uaState(element)
       this.targets(packet.fragment ?? null)
-      this.doc.documentElement.style.setProperty('overflow-anchor', 'none', 'important')
-      for (const id of this.frameDocuments) { const d = this.dom.get(id) as Document | undefined; if (d?.nodeType === 9) d.documentElement.style.setProperty('overflow-anchor', 'none', 'important') }
+      this.disableScrollAnchoring(this.doc)
+      for (const id of this.frameDocuments) { const d = this.dom.get(id) as Document | undefined; if (d?.nodeType === 9) this.disableScrollAnchoring(d) }
       // The viewer owns scroll while it scrolls; the kernel's positions (the latest per
       // scroller, kept while deferred) apply on reset or once the viewer settles.
       mark('apply_state')
@@ -932,14 +938,19 @@ export class BrowserMirror2Renderer {
       // scroller positions, without laying out the growing tree per packet.
       if ((!this.navigation.holding || packet.snapshot_complete === true) && (packet.reset || !this.scrolling())) {
         const pending = this.deferred; this.deferred = new Map()
+        // Kernel-applied scroll positions must snap instantaneously even when the page sets `scroll-behavior: smooth`;
+        // otherwise Chromium starts an animation, `this.applied` records the pre-animation offset, and the animation's
+        // scroll events echo stale `scroll_to` inputs back to the kernel.
+        const instant = (left: number, top: number): ScrollToOptions => ({ left, top, behavior: 'instant' as ScrollBehavior })
         for (const [element, [x, y]] of pending as Map<Element, [number, number]>) {
           // A frame document scrolls its viewport (its root element: a quirks-mode viewer document would not).
           const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
-          if (doc) { const view = doc.defaultView; view?.scrollTo(x, y); if (view) this.applied.set(doc, [view.scrollX, view.scrollY]); continue }
-          if (element.scrollLeft !== x) element.scrollLeft = x; if (element.scrollTop !== y) element.scrollTop = y
+          if (doc) { const view = doc.defaultView; view?.scrollTo(instant(x, y)); if (view) this.applied.set(doc, [view.scrollX, view.scrollY]); continue }
+          if (typeof element.scrollTo === 'function') element.scrollTo(instant(x, y))
+          else { if (element.scrollLeft !== x) element.scrollLeft = x; if (element.scrollTop !== y) element.scrollTop = y }
           this.applied.set(element, [element.scrollLeft, element.scrollTop])
         }
-        const view = this.frame.contentWindow!, position = rootScroll ?? packet.scroll; view.scrollTo(position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY])
+        const view = this.frame.contentWindow!, position = rootScroll ?? packet.scroll; view.scrollTo(instant(position[0]!, position[1]!)); this.applied.set(this.doc, [view.scrollX, view.scrollY])
       }
       mark('apply_scroll')
       for (const entry of this.styled.values()) if (entry.kind === 'css') entry.fontStyle?.attach()
