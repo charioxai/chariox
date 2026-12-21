@@ -723,6 +723,22 @@ fn discovery_keeps_the_last_camera_list_and_never_reads_libcamera_sensors_as_raw
         .unwrap()
         .iter()
         .all(|camera| camera.name != "Back Camera (imx376)"));
+
+    // PipeWire runs but `pw-dump` is not installed: PipeWire's cameras can never be listed, so the raw v4l2
+    // devices answer instead of a "busy" that would never clear.
+    std::fs::write(temp.path().join("pipewire-0"), "").unwrap();
+    let no_tool_bin = temp.path().join("bin-without-pw-dump");
+    std::fs::create_dir_all(&no_tool_bin).unwrap();
+    let without_tool = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(no_tool_bin.into_os_string()),
+        Duration::from_secs(10),
+    )
+    .with_flash_leds(Vec::new());
+    assert!(
+        without_tool.discover_cameras().is_ok(),
+        "a machine without pw-dump must fall back to raw v4l2, not report the service busy"
+    );
 }
 
 #[test]

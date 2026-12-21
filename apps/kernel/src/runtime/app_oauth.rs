@@ -1607,7 +1607,12 @@ impl OAuthClientVaultConfig {
 /// Vault persistence bridge used by `AppOAuthFlowRegistry` when completing an
 /// interactive RFC 8252 PKCE flow.
 pub trait OAuthVaultFlowStore: Send + Sync {
-    fn load_client_config(&self, vault_key: &str) -> Option<OAuthClientVaultConfig>;
+    /// The owner's OAuth client from the Vault. `Ok(None)` when none is stored (the provider's built-in
+    /// client then applies); `Err` when the Vault holds several matching entries and cannot pick one.
+    fn load_client_config(
+        &self,
+        vault_key: &str,
+    ) -> Result<Option<OAuthClientVaultConfig>, OAuthError>;
 
     fn store_oauth_credential(
         &self,
@@ -1723,7 +1728,12 @@ impl AppOAuthFlowRegistry {
             ));
         }
 
-        let vault_client = vault.load_client_config(&provider.vault_client_config_key);
+        let vault_client = vault
+            .load_client_config(&provider.vault_client_config_key)
+            .map_err(|mut error| {
+                error.provider_id = Some(provider.provider_id.clone());
+                error
+            })?;
         let has_vault_secret = vault_client
             .as_ref()
             .and_then(|c| c.client_secret.as_ref())
@@ -2222,8 +2232,11 @@ mod tests {
     }
 
     impl OAuthVaultFlowStore for InMemoryVaultFlowStore {
-        fn load_client_config(&self, vault_key: &str) -> Option<OAuthClientVaultConfig> {
-            self.clients.lock().unwrap().get(vault_key).cloned()
+        fn load_client_config(
+            &self,
+            vault_key: &str,
+        ) -> Result<Option<OAuthClientVaultConfig>, OAuthError> {
+            Ok(self.clients.lock().unwrap().get(vault_key).cloned())
         }
 
         fn store_oauth_credential(
