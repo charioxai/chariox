@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Call audio of a generic Linux phone: the phone shell's call audio daemon (callaudiod) switches the sound card to
 //! its UCM "Voice Call" verb, mutes the microphone and turns the loudspeaker on. The person talks through the
 //! phone; the kernel has no streams of its own into the call, so an agent cannot talk on it. This is what a machine

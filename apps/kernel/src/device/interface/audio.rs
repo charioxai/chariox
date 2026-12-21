@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Call audio served by a pack program: the kernel's [`CallAudioBridge`] over device service v1, and alert
 //! feedback (sound and vibration) through the same `audio` service.
 

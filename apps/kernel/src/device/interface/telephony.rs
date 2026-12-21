@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Telephony and SMS served by a pack program: the kernel's [`ModemBackend`] and [`SmsBackend`] over device
 //! service v1.
 

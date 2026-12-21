@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The device parts that had no kernel trait before device service v1: sensors, power, display and lock. Each has
 //! a generic implementation (what the kernel did, or "unsupported" where it did nothing) and a socket client.
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Device service v1 end to end: the kernel's manifest loader and every service client against the fake pack
 //! (`chariox-device-interface`'s `fake` module) over real Unix sockets.
 

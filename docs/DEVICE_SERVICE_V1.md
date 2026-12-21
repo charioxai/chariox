@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # Device service v1
 
 Device service v1 is how a Chariox kernel talks to the device-specific parts of the machine it runs on. A

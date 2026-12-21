@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Device service v1 on the kernel side: which device pack serves which part of this machine.
 //!
 //! At start the kernel reads the manifests in `/usr/lib/chariox/devices/*.json` (`CHARIOX_DEVICE_MANIFEST_DIR`

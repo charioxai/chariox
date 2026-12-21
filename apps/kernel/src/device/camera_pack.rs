@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Cameras served by a device pack's program over device service v1.
 
 use super::camera::{CameraBackend, CaptureOutput};
