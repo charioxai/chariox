@@ -361,6 +361,7 @@ export function WifiSettingsPage({
                         <form
                           className="vault-unlock-form"
                           data-wifi-password-form={network.ssid}
+                          data-has-alert={passwordError ? "true" : undefined}
                           onSubmit={event => { void submitPassword(event) }}
                         >
                           <label className="work-editor-field">

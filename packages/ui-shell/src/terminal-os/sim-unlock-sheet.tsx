@@ -223,7 +223,7 @@ export const SimUnlockSheet = memo(function SimUnlockSheet({
   return (
     <Overlay label={isPuk ? "Unlock SIM with PUK" : "Unlock SIM"} className="app-popup sim-unlock-popup" layer="app-popup-layer" dismissible={false} onClose={handleClose}>
       <div className="app-popup-body">
-        <form className="vault-unlock-form sim-unlock-sheet" data-sim-pin-sheet data-sim-unlock-mode={isPuk ? "puk" : "pin"} onSubmit={event => { void handleSubmit(event) }}>
+        <form className="vault-unlock-form sim-unlock-sheet" data-sim-pin-sheet data-sim-unlock-mode={isPuk ? "puk" : "pin"} data-has-alert={error || mismatch ? "true" : undefined} onSubmit={event => { void handleSubmit(event) }}>
           <header className="sim-unlock-header">
             <h2 className="sim-unlock-title">{heading}</h2>
             <p className="sim-unlock-subtitle">{subtitle}</p>

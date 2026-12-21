@@ -9749,3 +9749,94 @@ test("1394 Wave 94: favoriteEntries reuses emptyFavoriteEntries and sameFavorite
   assert.equal(sameFavoriteEntries(a, b), true, "identical pinned projects/rooms across outline rebuilds must compare equal")
   assert.equal(sameFavoriteEntries(a, renamed), false, "renamed pinned room must compare unequal")
 })
+
+test("1394 Wave 95: prototypeStyles and workflowStyles replace agent-work-stack, vault-unlock-form, work-editor-actions, and workflow-stage-empty :has() selectors", async t => {
+  const { prototypeStyles } = await import("./prototype-styles.js")
+  const { workflowStyles } = await import("./workflows/workflow-styles.js")
+  assert.doesNotMatch(prototypeStyles, /\.agent-work-stack:has\(/, "prototypeStyles must not use .agent-work-stack:has()")
+  assert.doesNotMatch(prototypeStyles, /\.vault-unlock-form:has\(/, "prototypeStyles must not use .vault-unlock-form:has()")
+  assert.doesNotMatch(prototypeStyles, /\.work-editor-actions:has\(/, "prototypeStyles must not use .work-editor-actions:has()")
+  assert.doesNotMatch(workflowStyles, /:has\(/, "workflowStyles must not contain any :has() selector")
+  assert.match(prototypeStyles, /\.agent-work-stack\[data-has-work-choice="true"\]/)
+  assert.match(prototypeStyles, /\.vault-unlock-form\[data-has-alert="true"\] \.work-editor-field \.ui-input/)
+  assert.match(prototypeStyles, /\.work-editor-actions > \.work-editor-save:is\(:nth-child\(n\+3\), :nth-last-child\(n\+3\), :nth-child\(n\+2\):nth-last-child\(n\+2\)\)/)
+
+  const { JSDOM } = await import("jsdom")
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevNode = globalThis.Node
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window as unknown as Window & typeof globalThis
+  globalThis.document = dom.window.document
+  globalThis.Node = dom.window.Node
+  globalThis.HTMLElement = dom.window.HTMLElement
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+  const mountNode = dom.window.document.getElementById("root") as HTMLElement
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.Node = prevNode
+    globalThis.HTMLElement = prevHTMLElement
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+    dom.window.close()
+  })
+
+  const { VaultUnlockForm } = await import("./vault-unlock-form.js")
+  const { RoomWork } = await import("./room-work.js")
+  const { createStore } = await import("@chariox/terminal-domain")
+  const emptyStore = createStore({ order: [], byId: {} })
+  const emptyArr: readonly unknown[] = []
+  const emptySubArr = { get: () => emptyArr, subscribe: () => () => {} }
+  const fakeNav = {
+    kernels: emptyStore,
+    prompts: {
+      queueChanges: emptySubArr,
+      pending: emptySubArr,
+      failures: emptySubArr,
+      settingRefusals: emptySubArr,
+      updateQueued: async () => {},
+      cancelQueued: async () => {},
+    },
+    stops: { turns: emptySubArr, ends: emptySubArr, stop: async () => {} },
+    processes: { list: createStore({}), kill: async () => {}, cancel: async () => {} },
+    triggers: { list: createStore({}), toggle: async () => {}, remove: async () => {} },
+    watchKernelResource: () => () => {},
+  } as never
+  const workAgent = { kernelId: "k1", sessionId: "r1", agentId: "a1" } as never
+  const sampleBanner = [{ id: "b1", label: "Queued", text: "Hello", canCancel: false }] as never
+  const unlockOptions = { durations: [{ kind: "until_stop" }], default: { kind: "until_stop" } } as never
+
+  await act(async () => root.render(
+    <>
+      <VaultUnlockForm options={unlockOptions} onUnlock={() => {}} label="Passphrase" action="Unlock" busy={false} notice={null} focus={false} />
+      <VaultUnlockForm options={unlockOptions} onUnlock={() => {}} label="Passphrase" action="Unlock" busy={false} notice="Wrong passphrase" focus={false} />
+      <RoomWork navigator={fakeNav} agent={workAgent} name="Primary" banners={sampleBanner} hasWorkChoice={false} />
+      <RoomWork navigator={fakeNav} agent={workAgent} name="Primary" banners={sampleBanner} hasWorkChoice={true} />
+    </>,
+  ))
+
+  const forms = mountNode.querySelectorAll<HTMLFormElement>(".vault-unlock-form")
+  assert.equal(forms.length, 2)
+  assert.equal(forms[0]!.getAttribute("data-has-alert"), null, "clean VaultUnlockForm must not set data-has-alert")
+  assert.equal(forms[1]!.getAttribute("data-has-alert"), "true", "VaultUnlockForm with notice must set data-has-alert=true")
+  const stacks = mountNode.querySelectorAll<HTMLElement>(".agent-work-stack")
+  assert.equal(stacks.length, 2)
+  assert.equal(stacks[0]!.getAttribute("data-has-work-choice"), null, "RoomWork without choices must not set data-has-work-choice")
+  assert.equal(stacks[1]!.getAttribute("data-has-work-choice"), "true", "RoomWork with hasWorkChoice must set data-has-work-choice=true")
+
+  // Verify pure CSS nth-child/nth-last-child rule matches .work-editor-save iff container has >= 3 children.
+  const two = dom.window.document.createElement("div")
+  two.className = "work-editor-actions"
+  two.innerHTML = `<button>Cancel</button><button class="work-editor-save">Save</button>`
+  const three = dom.window.document.createElement("div")
+  three.className = "work-editor-actions"
+  three.innerHTML = `<button>Delete</button><button>Cancel</button><button class="work-editor-save">Save</button>`
+  const sel = ".work-editor-actions > .work-editor-save:is(:nth-child(n+3), :nth-last-child(n+3), :nth-child(n+2):nth-last-child(n+2))"
+  assert.equal(two.querySelector(sel), null, "2-button work-editor-actions must not span .work-editor-save full width")
+  assert.ok(three.querySelector(sel), "3-button work-editor-actions must span .work-editor-save full width")
+})

@@ -38,7 +38,7 @@ export function VaultUnlockForm({ label, action, busy, notice, focus = true, chi
     step.onUnlock(passphrase, step.options.durations.find(duration => vaultUnlockDurationKey(duration) === chosen) ?? step.options.default)
   }
   return (
-    <form className="vault-unlock-form" data-vault-unlock={step.create ? "create" : ""} onSubmit={submit}>
+    <form className="vault-unlock-form" data-vault-unlock={step.create ? "create" : ""} data-has-alert={notice || mismatch ? "true" : undefined} onSubmit={submit}>
       <label className="work-editor-field"><span>{label}</span>
         <input ref={field} className="ui-input" type="password" autoComplete="off" maxLength={512} data-autofocus={focus ? true : undefined} disabled={busy} onChange={() => setMismatch(false)} /></label>
       {step.create ? <label className="work-editor-field"><span>{step.create.confirm}</span>

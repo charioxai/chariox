@@ -274,7 +274,7 @@ export function LockSettingsPage({
           dismissible={false}
           onClose={closeSheet}
         >
-          <form className="vault-unlock-form" onSubmit={submitPinSheet} autoComplete="off" data-lock-pin-sheet={sheet}>
+          <form className="vault-unlock-form" onSubmit={submitPinSheet} autoComplete="off" data-lock-pin-sheet={sheet} data-has-alert={sheetError ? "true" : undefined}>
             {sheet !== "set" ? (
               <label className="work-editor-field">
                 <span>Current PIN</span>

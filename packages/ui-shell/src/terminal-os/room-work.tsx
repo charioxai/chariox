@@ -25,6 +25,7 @@ import { useWorkRowMotion } from "./use-work-row-motion.js"
 import { useFilteredStore } from "./use-store.js"
 import { OpenMachinesRowContext } from "./pane-turn-info.js"
 import { usePaneNow } from "./pane-tick.js"
+import { useQuarterMinuteNow } from "./minute-tick.js"
 import { useKernelUnreachable } from "./kernel-unreachable.js"
 
 /** A command waiting longer than this shows a chip that opens its row in Machines. */
@@ -38,7 +39,7 @@ function kindAndDetail(label: string): { readonly kind: string; readonly detail:
   return { kind: first, detail: more.join(" ") }
 }
 
-export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, agent, name, banners, requests = null, usageLimit = null, sudoWindows = [], passkeys = [], interactionActions, subAgents, waits, revokeSudo, readOnly = false }: { /** What the agent's waiting work yields on, as the machine lists it (its waiting events), and the Room that ends a wait. */ readonly waits?: { readonly events: readonly RoomWaitEvent[]; readonly session: RoomSession }; /** A pane the person only reads: its rows show, and none of them can be edited, sent, stopped or revoked. */ readonly readOnly?: boolean; /** The request stripes of this agent: every question or permission the pane waits on. */ readonly requests?: ReactNode; /** The stripe of a usage limit that stopped the agent. */ readonly usageLimit?: ReactNode; readonly deskActive?: boolean; readonly revokeSudo?: (id: string) => Promise<void>; readonly navigator: Navigator; readonly agent: AgentRef; readonly name: string; readonly banners: readonly RoomBanner[]; readonly sudoWindows?: readonly RoomSudoWindow[]; readonly passkeys?: readonly PasskeyPopupEntry[]; readonly interactionActions?: InteractionActions; /** The room agent's sub-agents and what a click on one does; the stripe shows only in the panel of the tree's root agent. */ readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void } }) {
+export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, agent, name, banners, requests = null, hasWorkChoice = false, usageLimit = null, sudoWindows = [], passkeys = [], interactionActions, subAgents, waits, revokeSudo, readOnly = false }: { /** What the agent's waiting work yields on, as the machine lists it (its waiting events), and the Room that ends a wait. */ readonly waits?: { readonly events: readonly RoomWaitEvent[]; readonly session: RoomSession }; /** A pane the person only reads: its rows show, and none of them can be edited, sent, stopped or revoked. */ readonly readOnly?: boolean; /** The request stripes of this agent: every question or permission the pane waits on. */ readonly requests?: ReactNode; /** Whether `requests` renders a `.work-choice` action row so the stack can drop CSS `:has(.work-choice)`. */ readonly hasWorkChoice?: boolean; /** The stripe of a usage limit that stopped the agent. */ readonly usageLimit?: ReactNode; readonly deskActive?: boolean; readonly revokeSudo?: (id: string) => Promise<void>; readonly navigator: Navigator; readonly agent: AgentRef; readonly name: string; readonly banners: readonly RoomBanner[]; readonly sudoWindows?: readonly RoomSudoWindow[]; readonly passkeys?: readonly PasskeyPopupEntry[]; readonly interactionActions?: InteractionActions; /** The room agent's sub-agents and what a click on one does; the stripe shows only in the panel of the tree's root agent. */ readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void } }) {
   const phone = useCompact()
   const [inspecting, inspect] = useState<string | null>(null)
   const notices = useAgentNotices(agent.kernelId, agent.sessionId, agent.agentId)
@@ -122,13 +123,16 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
       </div>
     )
   }
+  const sudoNow = useQuarterMinuteNow(Boolean(interactionActions) && sudoWindows.length > 0)
+  const hasLiveSudo = Boolean(interactionActions) && sudoWindows.some(window => window.expiresAtMs > sudoNow)
+  const stackHasWorkChoice = hasWorkChoice || (Boolean(interactionActions) && passkeys.length > 0) || hasLiveSudo
   const subAgentTree = subAgents && subAgents.tree.root === agent.agentId && subAgents.tree.nodes.length > 0 ? subAgents : null
   const waiting = waits && waits.events.length > 0 ? waits : null
   const hasDecisionCard = Boolean(requests) || (Boolean(interactionActions) && passkeys.length > 0)
   if (rows.length === 0 && sudoWindows.length === 0 && passkeys.length === 0 && !subAgentTree && !waiting && !requests && !usageLimit && notices.entries.length === 0) return null
   return (
     <>
-      <section ref={stack} className="agent-work-stack" data-agent-work-stack aria-label={name ? `Work for ${name}` : "Work"} tabIndex={0}>
+      <section ref={stack} className="agent-work-stack" data-agent-work-stack data-has-work-choice={stackHasWorkChoice ? "true" : undefined} aria-label={name ? `Work for ${name}` : "Work"} tabIndex={0}>
         {rows.filter(row => row.banner.processId).map(renderRow)}
         {subAgentTree ? <SubAgentsStripe navigator={navigator} room={agent} tree={subAgentTree.tree} onOpenSubAgent={subAgentTree.open} readOnly={readOnly} /> : null}
         {waiting ? <WaitsStripe navigator={navigator} agent={agent} events={waiting.events} session={waiting.session} readOnly={readOnly} /> : null}
