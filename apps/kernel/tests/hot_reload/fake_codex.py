@@ -8,6 +8,9 @@
 # CHARIOX_FAKE_CODEX_FINISH_IN_GAP the turn ends as soon as `swap` exists.
 # A JSON-RPC body the test writes as `mcp-<name>` is sent to the kernel's tools
 # as this agent, as the real Codex calls them; the answer goes to `mcp-<name>.out`.
+# An account whose CODEX_HOME holds `models.json` (a `model/list` data array)
+# answers with those models, so two accounts can offer different ones; any other
+# account answers with its one model.
 import base64, hashlib, json, os, socket, struct, sys, threading, time, urllib.request
 
 record = os.environ.get("CHARIOX_FAKE_CODEX_RECORD", "/dev/null/none")
@@ -145,9 +148,15 @@ def answer(conn, request):
     elif method == "account/read":
         result = {"account": {"type": "apiKey"}, "requiresOpenaiAuth": False}
     elif method == "model/list":
-        result = {"data": [{"id": model, "model": model, "displayName": model, "isDefault": True,
-                            "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "low"}],
-                            "defaultReasoningEffort": "low"}], "nextCursor": None}
+        listed = os.path.join(os.environ.get("CODEX_HOME", "/dev/null/none"), "models.json")
+        if os.path.exists(listed):
+            with open(listed) as f:
+                data = json.load(f)
+        else:
+            data = [{"id": model, "model": model, "displayName": model, "isDefault": True,
+                     "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "low"}],
+                     "defaultReasoningEffort": "low"}]
+        result = {"data": data, "nextCursor": None}
     elif method in ("thread/start", "thread/resume"):
         note("threads", f"{method} {os.getpid()}")
         config = params.get("config") or {}
