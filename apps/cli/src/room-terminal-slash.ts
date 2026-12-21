@@ -28,9 +28,14 @@ export async function handleRoomTerminalSlash(deps: RoomTerminalSlashDeps, args:
     deps.flashFooter("Attach to a Room session to use its terminals", "error")
     return
   }
+  const sessionId = typeof deps.sessionId() === "string" ? deps.sessionId().trim() : ""
+  if (!sessionId) {
+    deps.flashFooter("Attach to a Room session to use its terminals", "error")
+    return
+  }
   const message = await runRoomTerminalCommand({
     send: deps.send,
-    target: { sessionId: deps.sessionId() },
+    target: { sessionId },
     input: process.stdin,
     output: directTerminalOutput(),
     async withScreen(attach) {
@@ -42,6 +47,9 @@ export async function handleRoomTerminalSlash(deps: RoomTerminalSlashDeps, args:
       }
     },
   }, command)
+  if (!deps.isAttached() || deps.sessionId().trim() !== sessionId) {
+    return
+  }
   if (command.kind === "list") deps.appendNotice(message)
   else deps.flashFooter(message, "info")
 }
