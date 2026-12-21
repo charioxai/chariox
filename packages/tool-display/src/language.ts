@@ -1,8 +1,8 @@
 export function guessPathFenceLanguage(filePath: string | null | undefined): string {
-  if (!filePath) {
+  if (typeof filePath !== "string" || !filePath.trim()) {
     return "text"
   }
-  const lower = filePath.toLowerCase()
+  const lower = filePath.trim().replace(/[\\/]+$/, "").toLowerCase()
   const name = lower.split(/[\\/]/).pop() ?? lower
   if (name === ".env") return "dotenv"
   if (name === "dockerfile") return "dockerfile"

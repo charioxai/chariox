@@ -14,7 +14,11 @@ export function renderDetail(value: unknown) {
   if (typeof value === "string") {
     return value
   }
-  return JSON.stringify(value, null, 2)
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value)
+  } catch {
+    return String(value)
+  }
 }
 
 export function readString(value: unknown) {
@@ -40,23 +44,25 @@ export function normalizeJsonLike(value: unknown): unknown {
   }
 }
 
-export function normalizeToolOutputPayload(value: unknown): unknown {
+const MAX_TOOL_OUTPUT_DEPTH = 16
+
+export function normalizeToolOutputPayload(value: unknown, depth = 0): unknown {
   const normalized = normalizeJsonLike(value)
-  if (!isObjectValue(normalized)) {
+  if (!isObjectValue(normalized) || depth >= MAX_TOOL_OUTPUT_DEPTH) {
     return normalized
   }
 
-  if ("structuredContent" in normalized) {
-    return normalizeToolOutputPayload(normalized.structuredContent)
+  if (Object.hasOwn(normalized, "structuredContent")) {
+    return normalizeToolOutputPayload(normalized.structuredContent, depth + 1)
   }
 
-  const content = normalized.content
+  const content = Object.hasOwn(normalized, "content") ? normalized.content : undefined
   if (Array.isArray(content)) {
     const text = content
-      .map((entry) => isObjectValue(entry) && typeof entry.text === "string" ? entry.text : null)
+      .map((entry) => isObjectValue(entry) && Object.hasOwn(entry, "text") && typeof entry.text === "string" ? entry.text : null)
       .find((entry): entry is string => Boolean(entry?.trim()))
     if (text) {
-      return normalizeToolOutputPayload(text)
+      return normalizeToolOutputPayload(text, depth + 1)
     }
   }
 
