@@ -30,14 +30,15 @@ export async function uploadHostFiles(browser, tab, input, { uploadRoots, signal
   const candidates = input.path !== undefined ? [input.path] : input.paths;
   if (input.path !== undefined && input.paths !== undefined) throw invalid('supply path or paths, not both');
   if (!Array.isArray(candidates) || candidates.length < 1 || candidates.length > 20) throw invalid('upload requires 1 through 20 files');
-  if (typeof input.target !== 'string' || !/^backend:[1-9][0-9]{0,15}$/.test(input.target)) throw invalid('upload requires a snapshot node_ref as target');
+  if (typeof input.target !== 'string' || !/^backend:[1-9][0-9]{0,15}$/.test(input.target) || !Number.isSafeInteger(Number(input.target.slice('backend:'.length)))) throw invalid('upload requires a snapshot node_ref as target');
   let root;
   try { root = await realpath(uploadRoots[0]); }
   catch { throw invalid('Room workspace is unavailable'); }
   const files = [];
   for (const candidate of candidates) {
+    assertNotCancelled(signal);
     if (typeof candidate !== 'string' || !candidate || Buffer.byteLength(candidate) > 4096 || candidate.includes('\0')) throw invalid('upload requires bounded file paths');
-    if (candidate.split(path.sep).includes('..')) throw new UserDomainRefusal('not_granted');
+    if (candidate.split(/[\\/]/).includes('..')) throw new UserDomainRefusal('not_granted');
     const absolute = path.resolve(root, candidate);
     if (!within(root, absolute)) throw new UserDomainRefusal('not_granted');
     let resolved;
@@ -46,7 +47,9 @@ export async function uploadHostFiles(browser, tab, input, { uploadRoots, signal
     if (!within(root, resolved)) throw new UserDomainRefusal('not_granted');
     files.push(resolved);
   }
+  assertNotCancelled(signal);
   const { connection, sessionId } = await browser.resolvePageTarget(tab.target_id);
+  assertNotCancelled(signal);
   const check = async () => {
     assertNotCancelled(signal);
     await inputGuard?.();
