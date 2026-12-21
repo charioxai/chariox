@@ -1130,6 +1130,10 @@ impl KernelRuntimeState {
             return summary;
         }
         if prompt.status() == crate::session::PromptStatus::Cancelling {
+            // Row 637: retire and end any handed-over provider for this cancelling turn before
+            // releasing the prompt and promoting any queued follow-up turn.
+            #[cfg(unix)]
+            crate::hot_reload::end_cancelled_provider_run(session.id(), agent_id);
             if let Err(error) = self.withdraw_catalog_continuation_of_cancelled_loader(
                 session.id(),
                 agent_id,
