@@ -22,12 +22,13 @@ import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { submitPromptRequest } from "../../packages/kernel-client/dist/ipc-requests.js"
 import { drillFlags, startDrillKernel, until } from "./own-kernel.mjs"
+import { formatProviderChoices, isRegisteredProvider } from "../lib/provider-registry.mjs"
 
 const { flags, need } = drillFlags(process.argv)
 const evidence = need("--evidence-dir")
 const observeMs = Number(flags.get("--observe-ms") ?? 270000)
 const provider = flags.get("--provider") ?? "opencode"
-if (!["opencode", "codex"].includes(provider)) throw new Error("--provider must be opencode or codex")
+if (!isRegisteredProvider(provider)) throw new Error(`--provider must be one of ${formatProviderChoices()}`)
 const model = flags.get("--model") ?? (provider === "codex" ? "gpt-6-luna" : "opencode/big-pickle")
 const variant = provider === "codex" ? "low" : null
 const LABEL = "R619-EVERY"

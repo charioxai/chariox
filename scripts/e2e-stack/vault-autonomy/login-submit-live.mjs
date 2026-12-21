@@ -12,11 +12,14 @@ import {spawn} from 'node:child_process'
 import {pathToFileURL} from 'node:url'
 import {startGitea} from './gitea-service.mjs'
 import {signInIfRequired} from '/w/valenv/scripts/sign-in.mjs'
+import {enrollLoginSubmitProvider,readLoginSubmitNativeHistory,resolveLoginSubmitProviderConfig} from './login-submit-config.mjs'
 
-const cloudRepo=process.env.LSUB_CLOUD_REPO, profileHome=process.env.LSUB_PROFILE_HOME, giteaBinary=process.env.LSUB_GITEA
-const site=process.env.LSUB_SITE??'gitea', providerName=process.env.LSUB_PROVIDER??'codex'
-assert.ok(['gitea','public'].includes(site)&&['codex','claude'].includes(providerName))
-assert.ok([cloudRepo,process.env.LSUB_BUILD_MANIFEST,...(site==='gitea'?[giteaBinary]:[]),...(providerName==='codex'?[profileHome]:[])].every(value=>value&&path.isAbsolute(value)), 'Set absolute Cloud (playwright), Gitea binary, codex profile and build-manifest paths')
+const cloudRepo=process.env.LSUB_CLOUD_REPO, giteaBinary=process.env.LSUB_GITEA
+const site=process.env.LSUB_SITE??'gitea'
+assert.ok(['gitea','public'].includes(site),'LSUB_SITE must be gitea or public')
+const providerConfig=resolveLoginSubmitProviderConfig(process.env)
+const providerName=providerConfig.provider
+assert.ok([cloudRepo,process.env.LSUB_BUILD_MANIFEST,...(site==='gitea'?[giteaBinary]:[])].every(value=>value&&path.isAbsolute(value)), 'Set absolute Cloud (playwright), Gitea binary and build-manifest paths')
 const {chromium}=await import(pathToFileURL(path.join(cloudRepo,'node_modules/playwright-core/index.mjs')).href)
 const {startKernelFixture,waitFor}=await import(pathToFileURL(path.join(cloudRepo,'apps/web/scripts/lib/external-access-kernel-fixture.mjs')).href)
 
@@ -28,7 +31,7 @@ const dpr = Number(process.env.LSUB_DPR ?? 1)
 assert.ok([1,2].includes(dpr))
 assert.match(process.env.LSUB_CLOUD_HEAD??'',/^[a-f0-9]{40}$/, 'Pin the exact Cloud head')
 await mkdir(evidence, { recursive:true })
-await writeFile(path.join(evidence,'source.json'),JSON.stringify({MP:'MP-08 / MP-09 / MP-10 / MP-11',kernel_manifest:JSON.parse(await readFile(process.env.LSUB_BUILD_MANIFEST,'utf8')),cloud_head:process.env.LSUB_CLOUD_HEAD,origin,dpr,provider:providerName,site,model:process.env.LSUB_MODEL??(providerName==='claude'?'claude-haiku-5-5':'gpt-6-luna'),harness_sha256:createHash('sha256').update(await readFile(new URL(import.meta.url))).digest('hex'),client_shaper:process.env.SHAPE_PROXY??null,performance_claims:false},null,2)+'\n')
+await writeFile(path.join(evidence,'source.json'),JSON.stringify({MP:'MP-08 / MP-09 / MP-10 / MP-11',kernel_manifest:JSON.parse(await readFile(process.env.LSUB_BUILD_MANIFEST,'utf8')),cloud_head:process.env.LSUB_CLOUD_HEAD,origin,dpr,provider:providerName,site,model:providerConfig.model,harness_sha256:createHash('sha256').update(await readFile(new URL(import.meta.url))).digest('hex'),client_shaper:process.env.SHAPE_PROXY??null,performance_claims:false},null,2)+'\n')
 
 const marker = `LSUB${site.toUpperCase()}${providerName.toUpperCase()}_${Date.now()}_DPR${dpr}`
 const privateValues = [], checks = [], errors = []
@@ -130,47 +133,12 @@ async function navigate(url) {
 
 const publicSite={origin:'https://the-internet.herokuapp.com',user:'tomsmith',password:'SuperSecretPassword!',loginPath:'/login'}
 const pastes=[]
-// Every paste_secret call of the run, with its outcome, from the official provider transcript.
-async function transcriptPastes(files) {
- const calls=new Map(),scripts=new Map()
- for(const filename of files) {
-  for(const line of (await readFile(filename,'utf8')).split('\n').filter(Boolean)) {
-   let entry;try{entry=JSON.parse(line)}catch{continue}
-   const payload=entry.payload??entry.message??entry
-   // Codex: function_call / function_call_output pairs. Claude: tool_use / tool_result content blocks.
-   const blocks=[payload,...(Array.isArray(payload.content)?payload.content:[])]
-   for(const block of blocks) {
-    const id=block.call_id??block.id??block.tool_use_id
-    if(!id)continue
-    if(['function_call','tool_use'].includes(block.type)&&/kernel_browser_paste_secret/.test(block.name??''))calls.set(id,{id,output:null})
-    // Codex code mode: one exec script may call the tool several times; they share the script's output.
-    if(block.type==='custom_tool_call'){const count=(String(block.input??'').match(/kernel_browser_paste_secret\(/g)??[]).length;if(count)scripts.set(id,count)}
-    if(['function_call_output','tool_result'].includes(block.type)&&calls.has(id))calls.get(id).output=safe(JSON.stringify(block.output??block.content)).slice(0,600)
-    if(block.type==='custom_tool_call_output'&&scripts.has(id))for(let index=0;index<scripts.get(id);index++)calls.set(id+'#'+index,{id,output:safe(JSON.stringify(block.output)).slice(0,600)})
-   }
-  }
- }
- return [...calls.values()]
-}
 try {
- fixture=await startKernelFixture(binaryDir,providerName==='claude'?'/root/.local/bin/claude':'/usr/local/bin/codex',{kernelEnvironment:{DISPLAY:process.env.DISPLAY,CHARIOX_ROOM_AGENT_TOOLS:'1',CHARIOX_KERNEL_BROWSER_PORT:'0',CHARIOX_KERNEL_BROWSER_EXECUTABLE:process.env.LSUB_CHROME ?? '/opt/google/chrome/chrome',...(providerName==='claude'?{IS_SANDBOX:'1'}:{})}})
+ fixture=await startKernelFixture(binaryDir,providerConfig.executable,{kernelEnvironment:{DISPLAY:process.env.DISPLAY,CHARIOX_ROOM_AGENT_TOOLS:'1',CHARIOX_KERNEL_BROWSER_PORT:'0',CHARIOX_KERNEL_BROWSER_EXECUTABLE:process.env.LSUB_CHROME ?? '/opt/google/chrome/chrome',...providerConfig.kernelEnvironment}})
  privateValues.push(fixture.passkey,fixture.bootstrap.relayToken)
- let profile,enrolClaude
- if(providerName==='codex') {
-  profile=(await fixture.send({LinkProviderAccountProfile:{provider:'codex',label:'vpaste drill',path:profileHome}})).ProviderAccountProfile.profile
- } else {
-  // The #917 setup-token enrolment: the lane account's token goes to the kernel's Vault, never to a file or log.
-  const token=readFileSync(process.env.LSUB_CLAUDE_TOKEN_FILE,'utf8').trim();privateValues.push(token)
-  profile=(await fixture.send({CreateProviderAccountProfile:{provider:'claude',label:'vpaste drill'}})).ProviderAccountProfile.profile
-  // The token goes into the Vault, which the owner creates in the UI below: enrol once it is unlocked.
-  enrolClaude=async()=>{
-   await fixture.send({SetProviderAccountCredential:{session_id:null,agent_id:null,provider:'claude',account_profile:profile.profile_id,value:token,run:false,overwrite:false}})
-   const verified=(await fixture.send({RefreshProviderAccountProfile:{provider:'claude',account_profile:profile.profile_id}})).ProviderAccountProfile.profile
-   check('Claude drill profile authenticated',verified.auth_state!=='Unauthorized')
-  }
- }
+ const {profile,afterVaultUnlock}=await enrollLoginSubmitProvider(fixture,providerConfig,{readTokenFile:file=>readFileSync(file,'utf8'),privateValues,check})
  const worktrees=(await fixture.send({ListWorkspaceWorktrees:{workspace_id:fixture.workspace}})).WorkspaceWorktreesListed.worktrees
- const model=process.env.LSUB_MODEL??(providerName==='claude'?'claude-haiku-5-5':'gpt-6-luna')
+ const model=providerConfig.model
  const created=(await fixture.send({CreateSession:{workspace_id:fixture.workspace,worktree_id:worktrees[0].path,alias:'vpaste login submit',agent_defaults:{provider:providerName,model,effort:'low',account_profile:profile.profile_id}}})).SessionCreated
  const session=created.session,agent=created.agent
  sessionId=session.id;agentId=agent.id
@@ -206,7 +174,7 @@ try {
  await page.locator('[data-vault-unlock] input').fill(fixture.passkey)
  await page.locator('[data-vault-unlock] button[type=submit]').click()
  await page.locator('[data-vault-unlock]').waitFor({state:'detached'})
- await enrolClaude?.()
+ await afterVaultUnlock?.()
  await page.locator('.window-frame').filter({has:page.locator('[data-vault-window]')}).locator('[data-action=close-window]').click()
  await openRoom(session.id)
  if(!await page.locator('.kernel-browser-window').count()) {await page.locator('[data-action=open-room-view]').last().click();await page.locator('[data-open-room-view=browser]').click()}
@@ -246,18 +214,14 @@ try {
  await vaultWindow('vault-window-after-login')
  check('no browser page errors',errors.length===0)
  // The official provider's own transcript: how many pastes the agent made and what each returned.
- const transcriptRoot=providerName==='codex'?path.join(profileHome,'sessions'):path.join(fixture.scratch,'home','state','provider-accounts','local','claude')
- const files=[]
- const walk=async directory=>{for(const item of await readdir(directory,{withFileTypes:true}).catch(()=>[])){const filename=path.join(directory,item.name);if(item.isDirectory())await walk(filename);else if(item.name.endsWith('.jsonl'))files.push(filename)}}
- await walk(transcriptRoot)
- const own=[];for(const filename of files){if((await readFile(filename,'utf8')).includes(marker))own.push(filename)}
- check('official native provider history found',own.length>0)
- const calls=await transcriptPastes(own);pastes.push(...calls)
+ const history=await readLoginSubmitNativeHistory(providerConfig,{scratchDir:fixture.scratch,marker,safe})
+ check('official native provider history found',history.matchedSources.length>0)
+ const calls=history.calls;pastes.push(...calls)
  checks.push({name:'paste_secret calls in the provider transcript',count:calls.length,outputs:calls.map(call=>call.output)})
  check('agent pasted exactly once',calls.length===1)
  check('the paste result reports the submit',calls.length>=1&&/submitted/.test(calls[0].output??'')&&/navigated/.test(calls[0].output??''))
  check('no host-browser error in any paste result',calls.every(call=>!/isError\W+true|MD-2|operation failed|browser_controller_internal|tool call error/i.test(call.output??'')))
- for(const filename of own){const bytes=await readFile(filename);check('no Vault value in own official provider transcript',leaks(bytes).length===0&&!serviceSecrets.some(value=>value&&bytes.includes(Buffer.from(value))&&site==='gitea'))}
+ for(const bytes of history.rawBuffers){check('no Vault value in own official provider transcript',leaks(bytes).length===0&&!serviceSecrets.some(value=>value&&bytes.includes(Buffer.from(value))&&site==='gitea'))}
  const scanned=await scanArtifacts(fixture.scratch)
  checks.push({name:'artifact scan',files:scanned})
  await writeFile(path.join(evidence,'result.json'),JSON.stringify({MP:'MP-08 / MP-09 / MP-10 / MP-11',dpr,provider:providerName,site,checks},null,2)+'\n')

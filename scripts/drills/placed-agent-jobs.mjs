@@ -5,11 +5,12 @@ import { join } from "node:path"
 import { getSessionHistoryOutlineRequest } from "../../packages/kernel-client/dist/ipc-recall-requests.js"
 import { submitPromptRequest } from "../../packages/kernel-client/dist/ipc-requests.js"
 import { createDrill, until } from "./orchestration-acceptance-support.mjs"
+import { formatProviderChoices, isRegisteredProvider } from "../lib/provider-registry.mjs"
 
 const flags = new Map()
 for (let i = 2; i < process.argv.length; i += 2) flags.set(process.argv[i], process.argv[i + 1])
 if (!flags.has("--provider")) flags.set("--provider", "claude")
-assert(["claude", "codex"].includes(flags.get("--provider")))
+assert(isRegisteredProvider(flags.get("--provider")), `--provider must be one of ${formatProviderChoices()}`)
 const drill = await createDrill(flags, {
   captureLedgers: false,
   copyClaudeAccount: false,

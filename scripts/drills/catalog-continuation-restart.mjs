@@ -19,11 +19,12 @@ import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { submitPromptRequest } from "../../packages/kernel-client/dist/ipc-requests.js"
 import { drillFlags, startDrillKernel, until } from "./own-kernel.mjs"
+import { formatProviderChoices, isRegisteredProvider } from "../lib/provider-registry.mjs"
 
 const { flags, need } = drillFlags(process.argv)
 const binary = need("--kernel-binary"), stateRoot = need("--state-root"), evidence = need("--evidence-dir")
 const provider = flags.get("--provider") ?? "opencode"
-if (!["opencode", "codex"].includes(provider)) throw new Error("--provider must be opencode or codex")
+if (!isRegisteredProvider(provider)) throw new Error(`--provider must be one of ${formatProviderChoices()}`)
 const codexProfilePath = provider === "codex" ? need("--codex-profile-path") : null
 const mode = flags.get("--mode") ?? "cold"
 if (!["cold", "hot"].includes(mode)) throw new Error("--mode must be cold or hot")
