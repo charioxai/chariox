@@ -1691,7 +1691,12 @@ fn read_controller_responses(
                             == Some(1)
                 }) {
                     if let Some(group) = ownership.as_mut() {
+                        let at = Instant::now();
                         group.refresh();
+                        crate::transport::kernel_browser_display::timing(
+                            "frame_identity_refresh",
+                            at,
+                        );
                     }
                 }
                 if let Some(id) = response.id {
