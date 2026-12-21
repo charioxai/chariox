@@ -19,6 +19,7 @@
 import fcntl
 import glob
 import json
+import math
 import os
 import re
 import select
@@ -107,19 +108,34 @@ def earpiece_pct_to_rx0(pct):
     return int(round(60 + (pct / 100.0) * 34))
 
 
-def speaker_pct_to_digital(pct):
-    """Map 0..100% speakerphone volume to MAX98927 Digital Volume (0..64 = -16..0 dB)."""
+# MAX98927 speakerphone gain (Linux max98927 TLVs): "Speaker Volume" n is +3 + 3n dB, "Digital Volume" n is
+# -16 + n/4 dB. A call never drives the amp above +12 dB (3) or the digital stage above 0 dB (64).
+SPEAKER_CALL_AMP_MAX = 3
+SPEAKER_CALL_DIGITAL_MAX = 64
+# Row 1491: the call speaker's whole range, quietest to loudest. With the amp fixed at +12 dB the digital stage
+# alone spans only 16 dB, so 0% was still about -4 dB and Volume Down barely changed anything. Lowering the amp
+# with the level reaches -13 dB.
+SPEAKER_CALL_QUIETEST_DB = -13.0
+SPEAKER_CALL_LOUDEST_DB = 12.0
+
+
+def speaker_pct_to_controls(pct):
+    """Map 0..100% speakerphone volume to MAX98927 (Speaker Volume, Digital Volume): an even dB curve from
+    -13 dB to +12 dB, using the least amp gain that reaches each level."""
     pct = max(0, min(100, int(round(pct))))
-    if pct <= 0:
-        return 0
-    return int(round((pct / 100.0) * 64))
+    target_db = SPEAKER_CALL_QUIETEST_DB + (SPEAKER_CALL_LOUDEST_DB - SPEAKER_CALL_QUIETEST_DB) * pct / 100.0
+    amp = max(0, min(SPEAKER_CALL_AMP_MAX, math.ceil((target_db - 3) / 3)))
+    digital_db = target_db - (3 + 3 * amp)
+    digital = max(0, min(SPEAKER_CALL_DIGITAL_MAX, int(round((digital_db + 16) * 4))))
+    return amp, digital
 
 
 def apply_hardware_call_volume(route, pct):
     """Apply call volume percentage to the active OnePlus 6 codec/amplifier hardware control."""
     if route == "speaker":
-        ok_amp = set_amixer_control("Speaker Volume", 3)
-        ok_dig = set_amixer_control("Digital Volume", speaker_pct_to_digital(pct))
+        amp, digital = speaker_pct_to_controls(pct)
+        ok_amp = set_amixer_control("Speaker Volume", amp)
+        ok_dig = set_amixer_control("Digital Volume", digital)
         return ok_amp and ok_dig
     ok_pa = set_amixer_control("EAR PA Volume", EAR_PA_CALL_VOLUME)
     ok_rx = set_amixer_control("RX0 Digital Volume", earpiece_pct_to_rx0(pct))
@@ -614,6 +630,14 @@ class OsdClient:
 class CallVolumeController:
     """Coordinates volume keys, persisted call/ringer volume, wpctl (Settings -> Sound), ALSA gain, and OSD."""
 
+    # Row 1491: after a call route switch (or a new call sink), WirePlumber restores the port's saved route volume
+    # onto the call sink. The Speaker port is shared with HiFi, so that restore carries the media level. A sink
+    # change inside this window is not the person's choice: ringd puts its own saved level back.
+    ROUTE_SETTLE_S = 1.5
+    # Row 1492: the Speaker port is shared by the call and media, so WirePlumber keeps the last call level as the
+    # media level. The media level from before the call is put back once the call has ended and HiFi is back.
+    MEDIA_RESTORE_AFTER_S = 0.5
+
     def __init__(
         self,
         state_path=CALL_VOLUME_STATE_PATH,
@@ -654,6 +678,12 @@ class CallVolumeController:
         self._pending_media_restore_at = None
         self._last_wpctl_write_at = -10.0
         self._expected_call_pct = None
+        self.route_settle_until = None
+        self._media_before_call = None
+        self._media_restore_pending = False
+        # The media level last seen while no call was on: at the call's start the HiFi sink is being swapped and a
+        # fresh read can fail (live 07:20Z).
+        self._media_pct = None
 
     def _read_state(self):
         try:
@@ -671,7 +701,7 @@ class CallVolumeController:
         for key in volumes:
             val = data.get(key)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
-                floor = 0 if key == "ringer" else CALL_MIN_VOLUME_PCT
+                floor = CALL_MIN_VOLUME_PCT if key == "earpiece" else 0
                 volumes[key] = max(floor, min(100, int(round(val))))
         muted = data.get("ringer_muted")
         return volumes, muted if isinstance(muted, bool) else self.ringer_muted
@@ -697,7 +727,7 @@ class CallVolumeController:
                     ringing = route == "ringer"
                     base = 0 if ringing and muted and step > 0 else volumes[route]
                     delta = RINGER_STEP_PCT if ringing else CALL_STEP_PCT
-                    floor = 0 if ringing else CALL_MIN_VOLUME_PCT
+                    floor = CALL_MIN_VOLUME_PCT if route == "earpiece" else 0
                     percent = max(floor, min(100, base + step * delta))
                     if ringing:
                         muted = percent == 0 or (muted and step < 0)
@@ -793,6 +823,12 @@ class CallVolumeController:
             label = "Speaker volume" if route == "speaker" else "Call volume"
             self._show_osd(label, pct)
 
+    def _begin_route_settle(self):
+        now = self._clock()
+        # Re-apply once shortly after the profile switch settles so UCM/WirePlumber cannot clobber it.
+        self.pending_sync_at = now + 0.35
+        self.route_settle_until = now + self.ROUTE_SETTLE_S
+
     def on_audio_mode(self, mode):
         new_mode = int(mode)
         prev_mode = self.audio_mode
@@ -803,22 +839,34 @@ class CallVolumeController:
                 self._saved_media = None
             self.ringing = False
             self._pending_media_restore_at = None
+            if self._pending_media_restore is not None:
+                self._media_before_call = self._pending_media_restore[0]
+            else:
+                media_pct, _muted = self._read_wpctl()
+                self._media_before_call = media_pct if media_pct is not None else self._media_pct
+            self._media_restore_pending = False
+            self._log(f"chariox-ringd: call started; media volume was {self._media_before_call}%")
             self._refresh_card_route()
             route = self.active_route()
             pct = self.call_volumes[route]
             self._apply_call_pct(route, pct, unmute=False, show_osd=False)
-            # Re-apply once shortly after profile switch settles so UCM/WirePlumber cannot clobber it.
-            self.pending_sync_at = self._clock() + 0.35
+            self._begin_route_settle()
             self._log(f"chariox-ringd: restored {route} call volume ({pct}%)")
         elif new_mode == 0:
             self.card_route = None
             self.pending_sync_at = None
+            self.route_settle_until = None
             self._expected_call_pct = None
             if prev_mode == 1:
                 self._restore_hifi_hw()
                 if self._pending_media_restore is not None:
                     self._restore_media_sink(self._pending_media_restore)
                     self._pending_media_restore_at = self._clock() + 0.35
+                else:
+                    self._log(f"chariox-ringd: call ended; media volume back to {self._media_before_call}% soon")
+                    if self._media_before_call is not None:
+                        self._media_restore_pending = True
+                        self.pending_sync_at = self._clock() + self.MEDIA_RESTORE_AFTER_S
 
     def on_speaker_state(self, speaker_state):
         new_state = int(speaker_state)
@@ -830,7 +878,7 @@ class CallVolumeController:
             route = self.active_route()
             pct = self.call_volumes[route]
             self._apply_call_pct(route, pct, unmute=False, show_osd=False)
-            self.pending_sync_at = self._clock() + 0.35
+            self._begin_route_settle()
             self._log(f"chariox-ringd: switched call volume to {route} ({pct}%)")
 
     def on_card_profile_change(self):
@@ -843,15 +891,33 @@ class CallVolumeController:
             return None
         pct = self.call_volumes[detected]
         self._apply_call_pct(detected, pct, unmute=False, show_osd=False)
-        self.pending_sync_at = self._clock() + 0.35
+        self._begin_route_settle()
         self._log(f"chariox-ringd: card profile switched call volume to {detected} ({pct}%)")
         return detected
+
+    def on_sink_created(self):
+        """A new sink during a call is a profile switch: its first volume is WirePlumber's route restore."""
+        if self.audio_mode == 1:
+            self._begin_route_settle()
+
+    def remember_media_level(self):
+        """Keeps the media level while no call is on, for the call's end to put back."""
+        if self.audio_mode == 1:
+            return
+        pct, _muted = self._read_wpctl()
+        if pct is not None:
+            self._media_pct = pct
 
     def maybe_run_pending_sync(self):
         now = self._clock()
         if self.pending_sync_at is not None and now >= self.pending_sync_at:
             self.pending_sync_at = None
-            if self.audio_mode == 1:
+            if self.audio_mode != 1 and self._media_restore_pending:
+                self._media_restore_pending = False
+                self._write_wpctl(self._media_before_call, unmute=False)
+                self._media_pct = self._media_before_call
+                self._log(f"chariox-ringd: media volume back to {self._media_before_call}% after the call")
+            elif self.audio_mode == 1:
                 self._refresh_card_route()
                 route = self.active_route()
                 self._apply_call_pct(route, self.call_volumes[route], unmute=False, show_osd=False)
@@ -874,8 +940,13 @@ class CallVolumeController:
     def on_volume_key(self, direction):
         step = 1 if direction > 0 else -1
         if self.audio_mode == 1:
+            prev_route = self.active_route()
+            prev_route = self.active_route()
             self._refresh_card_route()
             route = self.active_route()
+            if route != prev_route:
+                # The key press is the first sign of a route switch: WirePlumber's restore is still to come.
+                self._begin_route_settle()
             new_pct = self._update_volume(route, step=step)
             if new_pct is None:
                 return None
@@ -901,6 +972,7 @@ class CallVolumeController:
         base = 0 if (muted and step > 0) else cur_pct
         new_pct = max(0, min(100, base + step * MEDIA_STEP_PCT))
         self._write_wpctl(new_pct, unmute=(step > 0))
+        self._media_pct = new_pct
         self._show_osd("Volume", new_pct)
         self._log(f"chariox-ringd: media volume -> {new_pct}%")
         return new_pct
@@ -908,12 +980,14 @@ class CallVolumeController:
     def on_sink_change_event(self):
         """Sync Settings -> Sound (wpctl) changes during a call to hardware ALSA gain & storage."""
         if self.audio_mode != 1:
+            self.remember_media_level()
             return None
         now = self._clock()
         if self.pending_sync_at is not None and now < self.pending_sync_at:
             return None
         # Only sync while the sound card is genuinely on a Voice Call profile so muted or
         # transient HiFi sinks can never poison call-volume.json or RX0 Digital Volume.
+        prev_route = self.active_route()
         live_route = self._refresh_card_route()
         if live_route is None:
             return None
@@ -924,6 +998,14 @@ class CallVolumeController:
         if self._expected_call_pct is not None and effective == self._expected_call_pct and (now - self._last_wpctl_write_at) < 1.0:
             return None
         route = self.active_route()
+        if route != prev_route:
+            self._begin_route_settle()
+        if self.route_settle_until is not None and now < self.route_settle_until:
+            if effective != self._expected_call_pct or route != prev_route:
+                pct = self.call_volumes[route]
+                self._apply_call_pct(route, pct, unmute=False, show_osd=False)
+                self._log(f"chariox-ringd: kept {route} call volume {pct}% over a route restore ({effective}%)")
+            return None
         if self.call_volumes[route] == effective and self._expected_call_pct == effective:
             return None
         if self._update_volume(route, percent=effective) is None:
@@ -1201,6 +1283,7 @@ def main():
         _, active_boot = list_modem_call_states()
         watchdog.ensure_healthy("startup", desired_mode=1 if (mode == 1 or active_boot) else 0)
         sync_callaudio_state()
+        vol_ctrl.remember_media_level()
     else:
         print("chariox-ringd: timed out waiting for PipeWire sound card; skipping callaudiod pre-warm", flush=True)
 
@@ -1348,6 +1431,8 @@ def main():
                     lines, eof = pa_reader.read_lines()
                     if any(("Event 'change' on card" in line or "Event 'new' on sink" in line) for line in lines):
                         vol_ctrl.on_card_profile_change()
+                    if any("Event 'new' on sink" in line for line in lines):
+                        vol_ctrl.on_sink_created()
                     if any("Event 'change' on sink" in line for line in lines):
                         vol_ctrl.on_sink_change_event()
                     if eof:
