@@ -4359,3 +4359,56 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: morph() rebinds imageNodes for loaded()/loadedCount() and resets stale scroll offsets to [0, 0]', () => mirrored(
+  `<div id="host"><img id="pic" src="/a.svg" width="20" height="20"><div id="scroller" style="overflow:auto;height:60px;width:120px"><div style="height:400px">item</div></div></div>`,
+  async ({ next, evaluate, host, subscription_id }) => {
+    const first = await next();
+    const idOf = attrId => elements(first).find(([, , attrs]) => attrs.id === attrId)?.[0];
+    const picId = idOf('pic'), scrollerId = idOf('scroller');
+    assert(picId && scrollerId, 'initial img and scroller mirrored');
+
+    // Scroll #scroller down so both Chrome and viewer hold a non-zero scrollTop.
+    await evaluate(`document.getElementById('scroller').scrollTop = 180; true`);
+    let sawScroll = false;
+    for (let i = 0; i < 15 && !sawScroll; i++) {
+      const p = await next(300).catch(() => null);
+      if (p?.ops?.some(op => op.op === 'scroll' && op.id === scrollerId && op.scroll[1] === 180)) sawScroll = true;
+    }
+    assert(sawScroll, 'initial non-zero scroll op arrived');
+
+    // Rebuild #host via innerHTML so morph() reuses both picId and scrollerId.
+    // A data: image produces no Resource Timing entry, so loaded() only sees it via imageNodes.
+    const dataSvg = 'data:image/svg+xml;base64,' + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="blue"/></svg>').toString('base64');
+    await evaluate(`(() => {
+      document.getElementById('host').innerHTML =
+        '<img id="pic" src=${JSON.stringify(dataSvg)} width="20" height="20">' +
+        '<div id="scroller" style="overflow:auto;height:60px;width:120px"><div style="height:400px">fresh</div></div>';
+      return true;
+    })()`);
+
+    let resKey = null, resetScroll = null;
+    for (let i = 0; i < 12 && (!resKey || !resetScroll); i++) {
+      const p = await next(300).catch(() => null);
+      if (!p) continue;
+      for (const op of p.ops ?? []) {
+        if (op.op === 'res' && op.id === picId && op.res) resKey = op.res;
+        if (op.op === 'scroll' && op.id === scrollerId) resetScroll = op.scroll;
+      }
+    }
+    assert(resKey, 'morphed <img> emitted a new resource key');
+    assert.deepEqual(resetScroll, [0, 0], 'morphed scroller must reset viewer scroll offset back to [0, 0]');
+
+    // Wait for morphed <img> to be complete in Chrome, then verify observer.loaded() recognizes the morphed <img>.
+    for (let i = 0; i < 30; i++) {
+      if (await evaluate(`(() => { const i = document.getElementById('pic'); return i?.complete && i.naturalWidth > 0; })()`)) break;
+      await settle(25);
+    }
+    const stream = host.mirror.streams.get(subscription_id);
+    const loadedKeys = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.loaded()`);
+    assert(loadedKeys.includes(resKey), `observer.loaded() must include morphed <img> key ${resKey} (got ${JSON.stringify(loadedKeys)})`);
+  },
+  {
+    '/a.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="red"/></svg>' },
+  },
+));
