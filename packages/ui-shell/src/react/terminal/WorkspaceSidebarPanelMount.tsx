@@ -363,7 +363,6 @@ function WorkspaceCommitMenu({ actions }: { readonly actions: readonly Workspace
         >
           <span>{action.icon}</span>
           <span>{action.label}</span>
-          <em>{action.selected ? "✓" : ""}</em>
         </Button>
       ))}
     </div>

@@ -19,7 +19,6 @@ export const notificationCenterStyles = `
 .terminal-os .center-filter-chevron { width:var(--nav-compact-icon-size); height:var(--nav-compact-icon-size); flex:0 0 auto; transform:rotate(90deg); color:var(--muted); }
 .terminal-os .center-filter-option { display:flex; align-items:center; gap:var(--density-gap); }
 .terminal-os .center-filter-option > span { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.terminal-os .center-filter-check { width:var(--nav-compact-icon-size); height:var(--nav-compact-icon-size); flex:0 0 auto; color:var(--ink); }
 .terminal-os .center-filter-pill { display:inline-flex; align-items:center; height:var(--density-row-compact); padding:0 var(--density-pad-inline); border:var(--rule); border-radius:var(--density-radius); background:var(--panel); color:var(--muted); font:inherit; white-space:nowrap; }
 .terminal-os .center-filter-pill:hover, .terminal-os .center-filter-pill:focus-visible { background:var(--surface-hover); color:var(--ink); outline:0; }
 .terminal-os .center-filter-pill.is-active { border-color:var(--ink); background:var(--surface-selected); color:var(--ink); font-weight:500; }

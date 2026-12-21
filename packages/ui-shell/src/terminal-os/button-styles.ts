@@ -51,7 +51,6 @@ export const buttonStyles = `
 .terminal-os .status-row > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); flex: none; color: var(--muted); }
 .terminal-os .status-row-actions { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); margin-left: auto; flex: none; }
 .terminal-os .command-search .icon { width: calc(var(--px) * 14); height: calc(var(--px) * 14); flex: none; color: var(--muted); }
-.terminal-os .nav-row-primary > .choice-row-check { margin-left: auto; flex: none; }
 .terminal-os .settings-inline-add { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: var(--density-gap); }
 .terminal-os .settings-inline-add .work-editor-field { margin: 0; min-width: 0; }
 .terminal-os .settings-inline-add :is(input,button) { min-height: var(--touch-target); }

@@ -35,7 +35,7 @@ export function ChoiceRow({ label, marker = label, value, options, disabled, cha
       <span className="settings-kernel-name">{label}</span><span className="nav-row-count">{options.find(option => option.value === value)?.label ?? placeholder}{note ? ` (${note})` : ""}</span><span data-menu-anchor><Icon name="chevron" className="choice-row-chevron" /></span>
     </button>
     {open && trigger.current ? <DictationMenu trigger={trigger.current} label={`${label} choices`} row close={() => setOpen(false)}>
-      {options.map(option => <button key={option.value} type="button" className={`nav-row nav-row-primary${option.value === value ? " active" : ""}`} role="menuitemradio" aria-checked={option.value === value} data-choice={option.value} disabled={option.disabled} onClick={() => { setOpen(false); trigger.current?.focus(); change(option.value) }}><span>{option.label}</span>{option.value === value && <Icon name="check" className="choice-row-check" />}</button>)}
+      {options.map(option => <button key={option.value} type="button" className={`nav-row nav-row-primary${option.value === value ? " active" : ""}`} role="menuitemradio" aria-checked={option.value === value} data-choice={option.value} disabled={option.disabled} onClick={() => { setOpen(false); trigger.current?.focus(); change(option.value) }}><span>{option.label}</span></button>)}
     </DictationMenu> : null}
   </>
 }

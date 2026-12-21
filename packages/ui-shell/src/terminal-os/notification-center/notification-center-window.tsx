@@ -420,7 +420,6 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
                 onClick={() => { setMachineFilter("all"); setOpenFilter(null); machineTriggerRef.current?.focus() }}
               >
                 <span>All machines</span>
-                {effectiveMachineFilter === "all" ? <Icon name="check" className="center-filter-check" /> : null}
               </button>
               {listedMachines.map(machine => {
                 const active = effectiveMachineFilter === machine.id
@@ -435,7 +434,6 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
                     onClick={() => { setMachineFilter(machine.id); setOpenFilter(null); machineTriggerRef.current?.focus() }}
                   >
                     <span>{machineDisplayName(machine)}</span>
-                    {active ? <Icon name="check" className="center-filter-check" /> : null}
                   </button>
                 )
               })}
@@ -457,7 +455,6 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
                   >
                     {option.icon ? <Icon name={option.icon} className="center-origin-icon" /> : null}
                     <span>{option.label}</span>
-                    {active ? <Icon name="check" className="center-filter-check" /> : null}
                   </button>
                 )
               })}
