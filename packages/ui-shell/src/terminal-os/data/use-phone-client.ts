@@ -69,6 +69,48 @@ export function useMachinePhoneClient(
   return injected ?? (managed?.kernelId === connectedId ? managed : null)
 }
 
+/**
+ * The other connected machines whose kernel reports a voice-capable modem, asked once while
+ * `enabled` (Phone on a machine without one offers them as the next step). Each probe link closes
+ * after its answer; a machine that does not answer is left out.
+ */
+export function useOtherCallingMachines(
+  openViewLink: Navigator["openViewLink"] | undefined,
+  kernels: readonly OutlineKernel[],
+  currentId: KernelId | null,
+  enabled: boolean,
+): { readonly machines: readonly OutlineKernel[]; readonly settled: boolean } {
+  const candidates = useMemo(
+    () => kernels.filter(kernel => kernel.id !== currentId && kernel.connectivity.state === "connected" && kernel.availability?.listed !== false),
+    [kernels, currentId],
+  )
+  const key = candidates.map(kernel => kernel.id).join("\n")
+  const [answer, setAnswer] = useState<{ readonly key: string; readonly ids: readonly KernelId[] } | null>(null)
+
+  useEffect(() => {
+    if (!enabled || !openViewLink || candidates.length === 0) return
+    let live = true
+    void Promise.all(candidates.map(async kernel => {
+      const link = openViewLink(kernel.id)
+      try {
+        return (await createKernelPhoneClient(kernel.id, link).status()).voice_capable ? kernel.id : null
+      } catch {
+        return null
+      } finally {
+        void link.close()
+      }
+    })).then(ids => {
+      if (live) setAnswer({ key, ids: ids.filter((id): id is KernelId => id !== null) })
+    })
+    return () => { live = false }
+    // `key` names exactly the candidates asked.
+  }, [enabled, openViewLink, key])
+
+  if (!enabled || !openViewLink || candidates.length === 0) return { machines: [], settled: true }
+  if (answer?.key !== key) return { machines: [], settled: false }
+  return { machines: candidates.filter(kernel => answer.ids.includes(kernel.id)), settled: true }
+}
+
 export interface PhoneDataState {
   readonly client: KernelPhoneClient | null
   readonly status: PhoneStatus | null

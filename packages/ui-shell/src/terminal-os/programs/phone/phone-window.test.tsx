@@ -1242,3 +1242,82 @@ test("row 1425: Assistant takes over is hidden without a configured Call Agent a
   assert.match(host2.querySelector("[data-phone-error] .phone-error-text")?.textContent ?? "", /already on another call/)
   assert.ok(host2.querySelector("[data-action='phone-hand-to-agent']"), "stays on active person call after refusal")
 })
+
+function statusLink(kernelId: KernelId, voiceCapable: boolean | "fails", asked: KernelId[], closed: KernelId[]): KernelLink {
+  return {
+    kernelId,
+    send: async request => {
+      const cmd = (request as { Call?: { command: { op: string } } }).Call?.command
+      if (cmd?.op !== "status") throw new Error("this machine only answers Call status here")
+      asked.push(kernelId)
+      if (voiceCapable === "fails") throw new Error("kernel unreachable")
+      return { Call: { result: { event: "status", status: { voice_capable: voiceCapable, open_calls: [], missed_count: 0 } } } } as never
+    },
+    onEvent: () => () => {},
+    onStatus: () => () => {},
+    status: () => ({ state: "ready", protocol: 1041 }),
+    watchRoomList: async () => {},
+    watchResources: async () => [],
+    watchSession: async () => {},
+    unwatchSession: async () => {},
+    close: async () => { closed.push(kernelId) },
+  }
+}
+
+const desk = { id: "phone-1" as KernelId, name: "Desk", machineName: "desk", connectivity: { state: "connected", protocol: 1041 }, availability: { listed: true }, projects: [] } as unknown as OutlineKernel
+const pocket = { id: "pocket-1" as KernelId, name: "Pocket", machineName: "pocket", connectivity: { state: "connected", protocol: 1041 }, availability: { listed: true }, projects: [] } as unknown as OutlineKernel
+const server = { id: "server-1" as KernelId, name: "Server", machineName: "server", connectivity: { state: "connected", protocol: 1041 }, availability: { listed: true }, projects: [] } as unknown as OutlineKernel
+const offline = { id: "offline-1" as KernelId, name: "Old phone", machineName: "old", connectivity: { state: "offline", protocol: 1041 }, availability: { listed: true }, projects: [] } as unknown as OutlineKernel
+
+async function mountDeskPhone(t: test.TestContext, others: readonly OutlineKernel[], capable: Record<string, boolean | "fails">) {
+  const client = new FakePhoneClient()
+  client.voiceCapable = false
+  const opened: KernelId[] = []
+  const closed: KernelId[] = []
+  const selected: KernelId[] = []
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+  const kernels = [desk, ...others]
+  await act(async () => {
+    root.render(
+      <SelectedMachineContext.Provider value={{ kernel: desk, handset: null, select: (id: KernelId) => { selected.push(id) } } as never}>
+        <PhoneWindow
+          client={client}
+          navigator={{ openViewLink: (id: KernelId) => statusLink(id, capable[id] ?? false, opened, closed) }}
+          initial={desk.id}
+          kernels={kernels}
+          now={() => 52_000}
+        />
+      </SelectedMachineContext.Provider>,
+    )
+  })
+  await settle()
+  await settle()
+  return { host, opened, closed, selected }
+}
+
+test("Row 1238: a machine with no modem offers the connected machine that can call as the next step", async t => {
+  const { host, opened: asked, closed, selected } = await mountDeskPhone(t, [pocket, server, offline], { "pocket-1": true, "server-1": false })
+  const unavailable = host.querySelector("[data-phone-unavailable]")
+  assert.ok(unavailable, "the no-modem state is shown")
+  assert.equal(unavailable.querySelector("p")?.textContent, "This machine has no voice-capable modem.")
+  const uses = [...unavailable.querySelectorAll<HTMLButtonElement>("button[data-phone-use-machine]")]
+  assert.deepEqual(uses.map(button => button.textContent), ["Use Pocket"], "only the machine with a modem is offered")
+  assert.deepEqual([...asked].sort(), ["pocket-1", "server-1"], "only connected other machines are asked, never this one or an offline one")
+  assert.deepEqual(closed.filter(id => id !== desk.id).sort(), ["pocket-1", "server-1"], "each probe link is closed after its answer")
+  await act(async () => { uses[0]!.click() })
+  assert.deepEqual(selected, ["pocket-1"], "Use Pocket selects that machine for Phone")
+})
+
+test("Row 1238: with no machine that can call, the no-modem state says what to connect", async t => {
+  const { host } = await mountDeskPhone(t, [server, pocket], { "server-1": false, "pocket-1": "fails" })
+  const unavailable = host.querySelector("[data-phone-unavailable]")
+  assert.ok(unavailable)
+  assert.equal(unavailable.querySelector("p")?.textContent, "This machine has no voice-capable modem. Connect a machine with a cellular modem to make calls.")
+  assert.equal(unavailable.querySelectorAll("button[data-phone-use-machine]").length, 0)
+})
