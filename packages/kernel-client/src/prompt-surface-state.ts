@@ -43,7 +43,8 @@ export function derivePromptInputMaxHeight(options: {
   attached: boolean
   terminalHeight: number
 }): number {
-  return options.attached
-    ? Math.max(6, options.terminalHeight - 11)
-    : 6
+  if (!options.attached || !Number.isFinite(options.terminalHeight)) {
+    return 6
+  }
+  return Math.max(6, Math.floor(options.terminalHeight) - 11)
 }

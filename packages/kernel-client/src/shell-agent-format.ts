@@ -52,14 +52,16 @@ export function formatAgentListSummary(
   providerRunContext: ShellAgentProviderRunContext = {},
   sessionContext: ShellAgentSessionContext = {},
 ): string {
+  const safeAgents = Array.isArray(agents) ? agents : []
+  const safeSlices = Array.isArray(slices) ? slices : []
   const prefix = formatAgentListSessionContext(sessionContext)
-  if (agents.length === 0) {
+  if (safeAgents.length === 0) {
     return prefix ? `${prefix}\nno agents in session` : "no agents in session"
   }
-  const agentList = agents
-    .map((agent) => formatAgentListEntry(agent, sliceForRemoteAgent(agent, slices), providerRunContext, sessionContext))
+  const agentList = safeAgents
+    .map((agent) => formatAgentListEntry(agent, sliceForRemoteAgent(agent, safeSlices), providerRunContext, sessionContext))
     .join(", ")
-  const summary = `${agents.length} agent${agents.length === 1 ? "" : "s"}: ${agentList}`
+  const summary = `${safeAgents.length} agent${safeAgents.length === 1 ? "" : "s"}: ${agentList}`
   return prefix ? `${prefix}\n${summary}` : summary
 }
 
@@ -287,7 +289,7 @@ export function formatAgentSubstituteSummary(
   agent: AgentInstance,
   resolveAccountLabel?: SubstituteAccountLabelResolver,
 ): string {
-  const substitutes = agent.substitutes ?? []
+  const substitutes = Array.isArray(agent.substitutes) ? agent.substitutes : []
   if (substitutes.length === 0) {
     return `${formatAgentRef(agent)} has no substitutes`
   }
@@ -295,7 +297,11 @@ export function formatAgentSubstituteSummary(
     const variant = substitute.variant ? `/${substitute.variant}` : ""
     return `- ${index}: ${substitute.provider}/${substitute.model}${variant}${formatSubstituteAccountSuffix(substitute.provider, substitute.account_profile, resolveAccountLabel)}`
   })
-  const timeout = agent.substitution_timeout_ms == null ? "default" : `${agent.substitution_timeout_ms}ms`
+  const timeout = typeof agent.substitution_timeout_ms === "number"
+    && Number.isFinite(agent.substitution_timeout_ms)
+    && agent.substitution_timeout_ms >= 0
+    ? `${agent.substitution_timeout_ms}ms`
+    : "default"
   return `${formatAgentRef(agent)} substitutes (${substitutes.length}, timeout ${timeout}):\n${lines.join("\n")}`
 }
 
@@ -463,7 +469,7 @@ function formatAgentRemoteExtensionSyncNextAction(agent: AgentInstance): string 
 }
 
 function formatAgentSubstitutesInline(agent: AgentInstance): string {
-  const substitutes = agent.substitutes ?? []
+  const substitutes = Array.isArray(agent.substitutes) ? agent.substitutes : []
   if (substitutes.length === 0) {
     return "none"
   }
@@ -474,10 +480,11 @@ function formatAgentSubstitutesInline(agent: AgentInstance): string {
 }
 
 function formatTimestamp(timestampMs: number | null | undefined): string {
-  if (!timestampMs) {
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs) || timestampMs === 0) {
     return "<none>"
   }
-  return new Date(timestampMs).toISOString()
+  const date = new Date(timestampMs)
+  return Number.isNaN(date.getTime()) ? "<none>" : date.toISOString()
 }
 
 function sliceForRemoteAgent(
@@ -485,10 +492,10 @@ function sliceForRemoteAgent(
   slices: readonly SliceRecord[],
 ): SliceRecord | null {
   const remote = agent.remote_execution
-  if (!remote) {
+  if (!remote || !Array.isArray(slices)) {
     return null
   }
-  return slices.find((slice) => slice.agent_ids?.includes(agent.id))
+  return slices.find((slice) => Array.isArray(slice.agent_ids) && slice.agent_ids.includes(agent.id))
     ?? slices.find((slice) =>
       slice.worker_kernel_id === remote.worker_kernel_id
       || slice.worker_kernel_ref === remote.worker_kernel_id
