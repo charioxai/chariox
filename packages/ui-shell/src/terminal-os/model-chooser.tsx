@@ -130,7 +130,7 @@ export function ModelChooser({
         />
       </div>
       {/* Region capture needs the shell's default scroll padding after the menu closes. */}
-      <div className="agent-option-choices model-chooser-list" style={showGroups ? { scrollPaddingTop: "calc(var(--density-row-compact) + var(--density-pad-block))" } : undefined}>
+      <div className="agent-option-choices model-chooser-list" data-has-sections={showGroups && groups.length > 0 ? "true" : undefined} style={showGroups ? { scrollPaddingTop: "calc(var(--density-row-compact) + var(--density-pad-block))" } : undefined}>
         {groups.length === 0
           ? <span className="model-chooser-empty">{choices.length === 0 ? "No models available" : "No matching models"}</span>
           : groups.map(group => (

@@ -9564,3 +9564,52 @@ test("1394 Wave 91: styles.ts, dockStyles, and settingsDeviceStyles remove all r
   assert.equal(rows[0]!.getAttribute("data-update-has-error"), "true", "failing update row must set data-update-has-error")
   assert.equal(rows[1]!.getAttribute("data-update-has-error"), null, "healthy update row must not set data-update-has-error")
 })
+
+test("1394 Wave 92: prototypeStyles replaces model-chooser-list, pane-status, and dead remote-job-policy :has() selectors with explicit attributes", async t => {
+  const { prototypeStyles } = await import("./prototype-styles.js")
+  assert.doesNotMatch(prototypeStyles, /\.model-chooser-list:not\(:has\(/, "prototypeStyles must not use .model-chooser-list:not(:has())")
+  assert.doesNotMatch(prototypeStyles, /\.pane-status:has\(/, "prototypeStyles must not use .pane-status:has()")
+  assert.doesNotMatch(prototypeStyles, /\[data-remote-job-policy\]:not\(:has\(/, "prototypeStyles must not keep dead remote-job-policy :has() selector")
+  assert.match(prototypeStyles, /\.model-chooser-list:not\(\[data-has-sections="true"\]\)/)
+  assert.match(prototypeStyles, /\.pane-status\[data-idle="true"\] \{ display: none; \}/)
+
+  const { JSDOM } = await import("jsdom")
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevNode = globalThis.Node
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window as unknown as Window & typeof globalThis
+  globalThis.document = dom.window.document
+  globalThis.Node = dom.window.Node
+  globalThis.HTMLElement = dom.window.HTMLElement
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+  const mountNode = dom.window.document.getElementById("root") as HTMLElement
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.Node = prevNode
+    globalThis.HTMLElement = prevHTMLElement
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+    dom.window.close()
+  })
+
+  const { AgentConfig, SubAgentConfig } = await import("./agent-config.js")
+  const { AgentDot } = await import("./agent-dot.js")
+  const fakeNav = {} as never
+  const target = { kernelId: "k1", sessionId: "r1", agentId: "a1" } as never
+  await act(async () => root.render(
+    <>
+      <AgentConfig navigator={fakeNav} target={target} agent={{ id: "a1", name: "Primary", provider: "codex" } as never} idle={true} status={<AgentDot status="idle" />} />
+      <SubAgentConfig name="Helper" settings={{ provider: "codex" } as never} idle={false} status={<AgentDot status="working" />} />
+    </>,
+  ))
+  const statuses = mountNode.querySelectorAll<HTMLElement>(".pane-status")
+  assert.equal(statuses.length, 2)
+  assert.equal(statuses[0]!.getAttribute("data-idle"), "true", "idle AgentConfig must mark .pane-status data-idle=true")
+  assert.equal(statuses[1]!.getAttribute("data-idle"), null, "working SubAgentConfig must not mark .pane-status data-idle")
+})

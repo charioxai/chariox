@@ -351,8 +351,8 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
         {agent.startedBy ? <span>Started by {agent.startedBy}</span> : null}
         {finding ? <PaneFind scroll={scroll} request={finding} close={closeFind} /> : null}
         {subAgent
-          ? <SubAgentConfig deskActive={deskActive} name={agent.name} settings={subAgent.settings} status={<AgentDot status={agent.status} />} />
-          : <AgentConfig ready={ready} deskActive={deskActive} navigator={navigator} target={{ kernelId, sessionId: roomId, agentId: agent.id }} agent={agent} transcripts={room.transcripts} status={<AgentDot status={requestFailed && agent.status !== "unreachable" ? "error" : agent.status} />} />}
+          ? <SubAgentConfig deskActive={deskActive} name={agent.name} settings={subAgent.settings} idle={agent.status === "idle"} status={<AgentDot status={agent.status} />} />
+          : <AgentConfig ready={ready} deskActive={deskActive} navigator={navigator} target={{ kernelId, sessionId: roomId, agentId: agent.id }} agent={agent} transcripts={room.transcripts} idle={!(requestFailed && agent.status !== "unreachable") && agent.status === "idle"} status={<AgentDot status={requestFailed && agent.status !== "unreachable" ? "error" : agent.status} />} />}
         <span className="pane-actions">
           {floating ? floating.actions : subAgent ? null : <>
           <button type="button" className={`pane-action carry-agent-action${carry?.carried?.target.agentId === agent.id && carry.carried.target.sessionId === roomId && carry.carried.target.kernelId === kernelId ? " active" : ""}`} data-pane-action="carry" data-tooltip-shortcut="carryAgent" data-tooltip="Carry agent with you" aria-label={`Carry ${agent.name} with you`} onClick={() => carry?.start({ kernelId, sessionId: roomId, agentId: agent.id }, tab, session, interactionBrowser)}><Icon name="carry" /></button>
