@@ -8,6 +8,7 @@ import { DataTable, type DataTableColumn } from "../data-table.js"
 import { testSubscription, useSubscriptionTrace, type SubscriptionEntry, type usePersonSubscriptions } from "../data/use-person-subscriptions.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { ServiceInspector } from "../service-inspector.js"
+import { useCompact } from "../use-compact.js"
 import { Icon } from "../icon.js"
 import { MachineRowMenu } from "../machines/row-menu.js"
 import { reportUiError } from "../ui-error.js"
@@ -102,7 +103,8 @@ export function SubscriptionsView({ navigator, entries, kernels, actions, select
     { key: "health", label: "Health", width: "18%", sort: { value: entry => healthWords[rowWords(entry, kernels).health] } },
     { key: "actions", label: "Actions", srOnly: true, width: "calc(var(--px) * 34)" },
   ], [kernels])
-  return <div className="center-split" data-has-inspector={inspected ? "true" : undefined} role="tabpanel">
+  const phone = useCompact()
+  return <div className="center-split" data-has-inspector={inspected && !phone ? "true" : undefined} role="tabpanel">
     <DataTable
       columns={subscriptionColumns}
       rows={entries}

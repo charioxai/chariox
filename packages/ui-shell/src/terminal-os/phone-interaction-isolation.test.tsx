@@ -8440,11 +8440,13 @@ test("1394 Wave 84: PhonePromptSettings skips kernel heartbeats, AgentPane narro
   assert.ok(phoneSettingsCommits > basePhoneSettings, "PhonePromptSettings must commit when target k1 launch state changes")
 })
 
-test("1394 Wave 85: NotificationCenter, SystemBar, and WorkflowWorkbench replace structural :has() selectors with explicit data attributes and remove dead .center-name :has() rules", async () => {
+test("1394 Wave 85: NotificationCenter, SystemBar, and WorkflowWorkbench replace structural :has() selectors with explicit data attributes and keep phone portaled inspectors out of inline layout", async t => {
   const { notificationCenterStyles } = await import("./notification-center/notification-center-styles.js")
   const { sourcesStyles } = await import("./notification-center/sources-styles.js")
   const { terminalOsStyles } = await import("./styles.js")
   const { workflowWorkbenchStyles } = await import("./workflows/workflow-workbench-styles.js")
+  const { default: WorkflowWorkbench } = await import("./workflows/workflow-workbench.js")
+  const { SubscriptionsView } = await import("./notification-center/subscriptions-view.js")
 
   assert.doesNotMatch(notificationCenterStyles, /\.center-split:has\(/, "notificationCenterStyles must not use .center-split:has()")
   assert.match(notificationCenterStyles, /\.center-split\[data-has-inspector="true"\]\s*>\s*\.inventory-table-scroll/, "notificationCenterStyles must match data-has-inspector")
@@ -8457,4 +8459,212 @@ test("1394 Wave 85: NotificationCenter, SystemBar, and WorkflowWorkbench replace
 
   assert.doesNotMatch(workflowWorkbenchStyles, /\.workflow-canvas-shell:has\(/, "workflowWorkbenchStyles must not use .workflow-canvas-shell:has()")
   assert.match(workflowWorkbenchStyles, /\.workflow-canvas-shell\[data-has-inspector="true"\]\s*>\s*\.workflow-react-flow/, "workflowWorkbenchStyles must match data-has-inspector")
+
+  // Rendered-layout regression: on phone (<= 700px), ServiceInspector portals into .shell outside .workflow-canvas-shell and .center-split,
+  // so data-has-inspector must stay unset while selecting AND after dismissing the phone inspector (when WorkflowWorkbench retains inspector state).
+  const prevMatchMedia = window.matchMedia
+  const prevResizeObserver = globalThis.ResizeObserver
+  const prevWinResizeObserver = window.ResizeObserver
+  class StubResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  globalThis.ResizeObserver = StubResizeObserver as unknown as typeof ResizeObserver
+  window.ResizeObserver = StubResizeObserver as unknown as typeof ResizeObserver
+  let compactMatches = true
+  const mediaListeners = new Set<() => void>()
+  window.matchMedia = ((query: string) => ({
+    get matches() { return query === "(max-width: 700px)" ? compactMatches : false },
+    media: query,
+    onchange: null,
+    addEventListener: (_type: string, fn: () => void) => { mediaListeners.add(fn) },
+    removeEventListener: (_type: string, fn: () => void) => { mediaListeners.delete(fn) },
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => true,
+  })) as unknown as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  const shellEl = document.createElement("div")
+  shellEl.className = "shell"
+  const mountEl = document.createElement("div")
+  host.appendChild(shellEl)
+  host.appendChild(mountEl)
+  document.body.appendChild(host)
+  const root = createRoot(mountEl)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    globalThis.ResizeObserver = prevResizeObserver
+    window.ResizeObserver = prevWinResizeObserver
+  })
+
+  const emptyArr: readonly unknown[] = []
+  const emptySubArr = { get: () => emptyArr, subscribe: () => () => {} }
+  const workflowStateVal = {
+    phase: "ready",
+    error: null,
+    bridgeLoadFailed: false,
+    creatingWorkflow: null,
+    closingWorkflow: null,
+    kernelLogs: [],
+    providerRuns: new Map(),
+    session: {
+      id: "r1",
+      agents: [{ id: "a1", alias: "Agent 1" }],
+      workflows: [{
+        id: "w1",
+        alias: "Demo Workflow",
+        revision: 1,
+        nodes: [{ id: "n1", agent_id: "a1", public_label: "Step One", position: { x: 0, y: 0 } }],
+        edges: [],
+        endpoints: [],
+      }],
+      workflow_runs: [],
+    },
+  }
+  const roomStateVal = { agents: [{ id: "a1", name: "Agent 1", status: "idle" }] }
+  const fakeController = {
+    state: { get: () => workflowStateVal, subscribe: () => () => {} },
+    refresh: async () => {},
+    move: async () => {},
+    design: async () => {},
+    request: async () => {},
+  } as unknown as Parameters<typeof WorkflowWorkbench>[0]["controller"]
+  const fakeRoom = {
+    state: { get: () => roomStateVal, subscribe: () => () => {} },
+  } as unknown as Parameters<typeof WorkflowWorkbench>[0]["room"]
+  const fakeNav = {
+    kernels: { get: () => ({ byId: { k1: { id: "k1", name: "Phone", connectivity: { state: "connected" }, link: { state: "ready", protocol: 9999 } } }, order: ["k1"] }), subscribe: () => () => {} },
+    launch: { get: () => ({ byKernel: {} }), subscribe: () => () => {} },
+    rooms: { get: () => ({ byKernel: {} }), subscribe: () => () => {} },
+    agents: { get: () => ({ k1: { r1: [] } }), subscribe: () => () => {} },
+    stops: { turns: emptySubArr, ends: emptySubArr, stop: async () => {} },
+    prompts: {
+      workflowNodes: async () => [],
+      configuration: async () => null,
+      configurationSnapshot: () => null,
+      withPendingSettings: (_a: unknown, c: unknown) => c,
+      pending: emptySubArr,
+      failures: emptySubArr,
+      settingRefusals: emptySubArr,
+      queueChanges: emptySubArr,
+      configurationChanges: { get: () => null, subscribe: () => () => {} },
+      pendingSettings: { get: () => new Map(), subscribe: () => () => {} },
+      afterTurn: { get: () => new Map(), subscribe: () => () => {} },
+    },
+    warmLaunch: () => {},
+    requestKernel: async () => ({}),
+    watchKernelResource: () => () => {},
+  } as unknown as Parameters<typeof WorkflowWorkbench>[0]["navigator"]
+  const wfTab = { id: "t-w1", kind: "workflow", title: "Demo Workflow", kernel: "k1", roomId: "r1", workflowId: "w1", workflowSurface: "canvas" } as unknown as Parameters<typeof WorkflowWorkbench>[0]["tab"]
+  const wfActions = {
+    openWorkflow: () => {},
+    workflow: () => {},
+    node: () => {},
+    run: () => {},
+    surface: () => {},
+  }
+  const fakeViewports = {
+    get: () => undefined,
+    set: () => {},
+  } as unknown as Parameters<typeof WorkflowWorkbench>[0]["viewports"]
+
+  await act(async () => root.render(
+    <WorkflowWorkbench
+      controller={fakeController}
+      navigator={fakeNav}
+      kernelId={"k1" as never}
+      roomId="r1"
+      tab={wfTab}
+      room={fakeRoom}
+      deskActive={true}
+      actions={wfActions}
+      viewports={fakeViewports}
+    />,
+  ))
+
+  const canvasShell = mountEl.querySelector<HTMLElement>(".workflow-canvas-shell")
+  assert.ok(canvasShell, "workflow-canvas-shell should render on phone")
+  assert.equal(canvasShell.getAttribute("data-has-inspector"), null, "phone canvas starts without data-has-inspector")
+
+  // Open phone picker ("Select by name") and pick node n1 -> ServiceInspector portals to .shell, never inline in .workflow-canvas-shell.
+  const pickBtn = mountEl.querySelector<HTMLButtonElement>('button[data-phone-section="pick"]')
+  assert.ok(pickBtn, "phone workflow picker button should render")
+  await act(async () => { pickBtn.click() })
+  for (let i = 0; i < 10 && !shellEl.querySelector('button[data-phone-graph-target="n1"]'); i++) {
+    await act(async () => { await new Promise(r => setTimeout(r, 10)) })
+  }
+  const targetBtn = shellEl.querySelector<HTMLButtonElement>('button[data-phone-graph-target="n1"]')
+  assert.ok(targetBtn, "phone workflow picker should list node n1")
+  await act(async () => { targetBtn.click() })
+
+  assert.ok(shellEl.querySelector(".workflow-settings-inspector"), "phone workflow inspector should portal into .shell")
+  assert.equal(canvasShell.querySelector(".workflow-settings-inspector"), null, "phone workflow inspector must not render inline inside .workflow-canvas-shell")
+  assert.equal(canvasShell.getAttribute("data-has-inspector"), null, "phone .workflow-canvas-shell must NOT set data-has-inspector when inspector is portaled")
+
+  // Dismiss phone inspector -> phone inspect(null) retains inspector state, yet .workflow-canvas-shell must remain full-width (no data-has-inspector).
+  const closeBtn = shellEl.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')
+  assert.ok(closeBtn, "portaled phone inspector close button should render")
+  await act(async () => { closeBtn.click() })
+  assert.equal(canvasShell.getAttribute("data-has-inspector"), null, "dismissing phone workflow inspector must keep data-has-inspector unset")
+
+  // Verify SubscriptionsView matches phone-portaled vs desktop-inline behavior identically.
+  const subEntry = {
+    key: "s1",
+    kernel: { id: "k1", name: "Phone", connectivity: { state: "connected" }, projects: [] },
+    roomId: "r1",
+    roomTitle: "Room 1",
+    connected: true,
+    line: {
+      kind: "subscription",
+      row: {
+        subscriptionId: "sub-1",
+        roomId: "r1",
+        subscriberName: "Agent 1",
+        target: { kind: "agent", roomId: "r1", agentId: "a1" },
+        source: { kind: "app_event", name: "Mail", kernelId: "k1" },
+        filter: [],
+        lastFiredAtMs: null,
+        fired: 0,
+        health: "ok",
+        mode: "queue",
+        once: false,
+        prompt: null,
+        responsibleFor: null,
+      },
+    },
+  } as unknown as Parameters<typeof SubscriptionsView>[0]["entries"][number]
+  const fakeSubActions = {
+    pause: { run: async () => {}, busy: () => false },
+    mode: { run: async () => {}, busy: () => false },
+    remove: { run: async () => {}, busy: () => false },
+    move: { run: async () => {}, busy: () => false },
+  } as unknown as Parameters<typeof SubscriptionsView>[0]["actions"]
+
+  await act(async () => root.render(
+    <SubscriptionsView
+      navigator={fakeNav}
+      entries={[subEntry]}
+      kernels={[]}
+      actions={fakeSubActions}
+      selected="s1"
+      select={() => {}}
+      openTurn={() => {}}
+    />,
+  ))
+  const phoneSplit = mountEl.querySelector<HTMLElement>(".center-split")
+  assert.ok(phoneSplit, "SubscriptionsView should render .center-split")
+  assert.equal(phoneSplit.getAttribute("data-has-inspector"), null, "phone .center-split must NOT set data-has-inspector when inspector portals into .shell")
+
+  // Switch viewport to desktop (> 700px) -> inspector renders inline inside .center-split and sets data-has-inspector="true".
+  await act(async () => {
+    compactMatches = false
+    for (const fn of mediaListeners) fn()
+  })
+  assert.equal(phoneSplit.getAttribute("data-has-inspector"), "true", "desktop .center-split must set data-has-inspector=\"true\" when inspector renders inline")
+  assert.ok(phoneSplit.querySelector(".center-inspector"), "desktop inspector must render inline inside .center-split")
 })
