@@ -3149,8 +3149,17 @@ export class BrowserMirror2Renderer {
       mark('apply_build')
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
-      for (const resource of complete) for (const entry of this.styled.values()) if (entry.keys.includes(resource.key)) { this.restyle(entry); this.gutterStale = true; this.gutterSheetsStale = true }
-      for (const resource of complete) for (const [id, record] of this.records) if (record.res === resource.key) { const node = this.dom.get(id); if (node?.nodeType === 1) this.image(id, node as Element, record.res) }
+      if (!packet.reset && complete.length > 0) {
+        const completeKeys = new Set(complete.map(resource => resource.key))
+        for (const entry of this.styled.values()) {
+          if (!entry.keys.some(key => completeKeys.has(key))) continue
+          this.restyle(entry); this.gutterStale = true; this.gutterSheetsStale = true
+        }
+        for (const [id, record] of this.records) {
+          if (!record.res || !completeKeys.has(record.res)) continue
+          const node = this.dom.get(id); if (node?.nodeType === 1) this.image(id, node as Element, record.res)
+        }
+      }
       for (const tile of packet.tiles) this.tile(tile)
       mark('apply_resources')
       const states = this.states; this.states = []
