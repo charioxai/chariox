@@ -5803,3 +5803,88 @@ test("1394 Wave 65: useChoiceMenu skips desktop observers on phone sheets, and A
   assert.equal(prevented, true, "AgentOptionsMenuBody Hide row must fast-tap on clean touchend")
   assert.ok(agentMenu.querySelector('[data-action="confirm-hide-agent"]'), "AgentOptionsMenuBody Hide row must enter confirm state synchronously")
 })
+
+test("1394 Wave 66: DeviceSettingsPage and device panels are memoized and fast-tap phone controls with scroll cancellation", async t => {
+  const { DeviceSettingsPage } = await import("./device-settings/device-settings-page.js")
+  const { AboutPanel } = await import("./device-settings/about-panel.js")
+  const { BluetoothPanel } = await import("./device-settings/bluetooth-panel.js")
+  const { DisplayPanel } = await import("./device-settings/display-panel.js")
+  const { MobilePanel } = await import("./device-settings/mobile-panel.js")
+  const { PowerPanel } = await import("./device-settings/power-panel.js")
+  const { SoundPanel } = await import("./device-settings/sound-panel.js")
+  for (const [label, comp] of [
+    ["DeviceSettingsPage", DeviceSettingsPage],
+    ["AboutPanel", AboutPanel],
+    ["BluetoothPanel", BluetoothPanel],
+    ["DisplayPanel", DisplayPanel],
+    ["MobilePanel", MobilePanel],
+    ["PowerPanel", PowerPanel],
+    ["SoundPanel", SoundPanel],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${label} must be memoized`)
+  }
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const hostEl = document.createElement("div")
+  hostEl.className = "settings-view"
+  document.body.appendChild(hostEl)
+  const root = createRoot(hostEl)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    hostEl.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  let refreshes = 0
+  const selected = { id: "k1" as never, name: "OnePlus 6", hardwareModel: "OnePlus 6" }
+  const makeHost = (sel: typeof selected | null) => ({
+    selected: sel,
+    areas: [{ area: "network", availability: { state: "absent", reason: "Wi-Fi off" } }],
+    refreshAreas: async () => { refreshes += 1 },
+  }) as unknown as Parameters<typeof DeviceSettingsPage>[0]["host"]
+  const fakeNav = {} as unknown as Parameters<typeof DeviceSettingsPage>[0]["navigator"]
+
+  // Mount first with selected=null, then transition to selected!=null to verify useFastTouchTap binds on late mount.
+  await act(async () => root.render(<DeviceSettingsPage section="wifi" navigator={fakeNav} host={makeHost(null)} />))
+  assert.equal(hostEl.querySelector("[data-device-settings-root]"), null)
+  await act(async () => root.render(<DeviceSettingsPage section="wifi" navigator={fakeNav} host={makeHost(selected)} />))
+
+  const retryBtn = hostEl.querySelector<HTMLButtonElement>('[data-action="device-area-retry"]')!
+  assert.ok(retryBtn)
+  let viewTop = 0
+  Object.defineProperty(hostEl, "scrollTop", { configurable: true, get: () => viewTop, set: v => { viewTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(retryBtn, "touchstart", 120, 200, 201)
+    viewTop = 28
+    prevented = fireTouch(retryBtn, "touchend", 120, 200, 201)
+  })
+  assert.equal(prevented, false, "scrolling .settings-view must cancel device settings fast tap")
+  assert.equal(refreshes, 0)
+
+  await act(async () => {
+    fireTouch(retryBtn, "touchstart", 120, 200, 202)
+    prevented = fireTouch(retryBtn, "touchend", 121, 200, 202)
+  })
+  assert.equal(prevented, true, "DeviceSettingsPage button must fast-tap on clean touchend")
+  assert.equal(refreshes, 1)
+})

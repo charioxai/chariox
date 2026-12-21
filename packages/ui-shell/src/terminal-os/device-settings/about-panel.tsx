@@ -2,10 +2,11 @@
 // Machine Settings > About (row 1041).
 // Shows only user-facing machine identity (Name, plus Model when known) using the shared SettingsRow.
 // Developer fields (Kernel ID, Protocol) and internal service status are intentionally omitted.
+import { memo } from "react"
 import type { DeviceKernelInfo } from "../data/use-device-settings.js"
 import { SettingsRow } from "../settings-row.js"
 
-export function AboutPanel({ kernel }: { readonly kernel: DeviceKernelInfo }) {
+export const AboutPanel = memo(function AboutPanel({ kernel }: { readonly kernel: DeviceKernelInfo }) {
   return (
     <div className="settings-window" data-device-panel="about">
       <h2 className="settings-window-title" data-owner-view-row>About</h2>
@@ -15,4 +16,4 @@ export function AboutPanel({ kernel }: { readonly kernel: DeviceKernelInfo }) {
       </div>
     </div>
   )
-}
+})

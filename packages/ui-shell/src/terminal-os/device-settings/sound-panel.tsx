@@ -3,7 +3,7 @@
 // Volume is an inline slider; Mute is a switch named "Mute"; single/missing devices state why plainly.
 // Per-setting "Apply to all machines" appears ONLY on a Volume or Mute row right after changing it
 // (never on Output/Input device pickers, which are hardware-specific).
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { memo, useEffect, useRef, useState, type ReactNode } from "react"
 import type { RingerState, SoundDevice, SoundTarget } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
@@ -211,7 +211,7 @@ function RingerGroup({
   )
 }
 
-export function SoundPanel({
+export const SoundPanel = memo(function SoundPanel({
   navigator,
   kernelId,
   host,
@@ -306,4 +306,4 @@ export function SoundPanel({
       )}
     </div>
   )
-}
+})

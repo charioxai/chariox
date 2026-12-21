@@ -2,12 +2,14 @@
 // Lazy-loaded Phone Settings detail dispatcher (row 1041).
 // Implements Debian / GNOME Mobile's 9 settings sections in Chariox patterns without adding bytes to the initial bundle.
 // Wi-Fi pages (including join/password/details/forget) are owned by row 1040 (c#1051) and plugged in via `renderWifi`.
-import type { ReactNode } from "react"
+import { memo, useRef, type ReactNode } from "react"
 import type { DeviceArea, DeviceAvailability } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import type { DeviceSettingsSection } from "@chariox/terminal-os-model"
 
 import { areaStatusOf, type DeviceSettingsHost } from "../data/use-device-settings.js"
+import { useCompact } from "../use-compact.js"
+import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { AboutPanel } from "./about-panel.js"
 import { BluetoothPanel } from "./bluetooth-panel.js"
 import { DisplayPanel } from "./display-panel.js"
@@ -69,7 +71,7 @@ function WifiServiceFallback({ availability, onRetry }: { readonly availability:
   )
 }
 
-export function DeviceSettingsPage({
+export const DeviceSettingsPage = memo(function DeviceSettingsPage({
   section,
   navigator,
   host,
@@ -80,7 +82,10 @@ export function DeviceSettingsPage({
   readonly host: DeviceSettingsHost
   readonly renderWifi?: ((context: WifiPageSlotContext) => ReactNode) | undefined
 }) {
+  const root = useRef<HTMLDivElement>(null)
+  const compact = useCompact()
   const selected = host.selected
+  useFastTouchTap(root, compact && Boolean(selected), 'button:not(:disabled), [role="switch"]:not(:disabled)', ".settings-view, .settings-window")
   if (!selected) return null
 
   const hardwareArea = sectionHardwareArea[section]
@@ -88,7 +93,7 @@ export function DeviceSettingsPage({
   const unavailableReason = hardwareArea && availability?.state === "absent" ? availability.reason : null
 
   return (
-    <div data-device-settings-root data-device-kernel={selected.id}>
+    <div ref={root} data-device-settings-root data-device-kernel={selected.id}>
       {section === "wifi" ? (
         renderWifi
           ? renderWifi({ navigator, kernelId: selected.id, kernelName: selected.name, availability, refreshAreas: host.refreshAreas })
@@ -112,4 +117,4 @@ export function DeviceSettingsPage({
       )}
     </div>
   )
-}
+})

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone Settings > Bluetooth (GNOME Mobile structure in Chariox patterns, row 1041).
-import { useState } from "react"
+import { memo, useState } from "react"
 import type { BluetoothDevice } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
@@ -28,7 +28,7 @@ function deviceCaption(device: BluetoothDevice): string {
   return parts.join(" · ")
 }
 
-export function BluetoothPanel({
+export const BluetoothPanel = memo(function BluetoothPanel({
   navigator,
   kernelId,
   host,
@@ -130,4 +130,4 @@ export function BluetoothPanel({
       ) : null}
     </div>
   )
-}
+})

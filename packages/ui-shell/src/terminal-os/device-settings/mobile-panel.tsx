@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone Settings > Mobile (GNOME Mobile structure in Chariox patterns, row 1041).
 // SIM lock belongs strictly here (never on Lock); unavailable data controls state why in one muted line.
-import { useState } from "react"
+import { memo, useState } from "react"
 import type { MobileState } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
@@ -43,7 +43,7 @@ function dataUnavailableReason(sim: MobileState["sim"]): string {
   }
 }
 
-export function MobilePanel({
+export const MobilePanel = memo(function MobilePanel({
   navigator,
   kernelId,
   host,
@@ -191,4 +191,4 @@ export function MobilePanel({
       ) : null}
     </div>
   )
-}
+})
