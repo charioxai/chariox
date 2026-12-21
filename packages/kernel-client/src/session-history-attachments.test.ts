@@ -94,3 +94,25 @@ test("history merging keeps byte size when the alternate adds an image preview",
   assert.equal(result[0]?.size_bytes, 3_000_000)
   assert.equal(result[0]?.preview_url, "data:image/png;base64,aGk=")
 })
+
+test("session history attachment merge deduplicates URLs and keeps the richer duplicate", () => {
+  const merged = mergeSessionHistoryPromptAttachments([
+    attachment("shared", { preview_url: null }),
+    attachment("extra-base"),
+    attachment("extra-base-2"),
+    attachment("extra-base-3"),
+    attachment("extra-base-4"),
+  ], [
+    attachment("shared", { preview_url: "data:image/png;base64,aGk=", filename: "photo.png" }),
+    attachment("shared", { preview_url: null, filename: "attachment" }),
+    attachment("dup-secondary", { preview_url: "data:image/png;base64,b2s=", filename: "second.png" }),
+    attachment("dup-secondary", { preview_url: null, filename: "attachment" }),
+  ])
+
+  assert.equal(merged.filter((item) => item.url.endsWith("/dup-secondary")).length, 1)
+  const dupSecondary = merged.find((item) => item.url.endsWith("/dup-secondary"))
+  assert.equal(dupSecondary?.preview_url, "data:image/png;base64,b2s=")
+  const shared = merged.find((item) => item.url.endsWith("/shared"))
+  assert.equal(shared?.preview_url, "data:image/png;base64,aGk=")
+  assert.equal(shared?.filename, "photo.png")
+})
