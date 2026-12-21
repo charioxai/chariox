@@ -352,10 +352,12 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
   const onTiming = options.onTiming ?? (() => {});
   // MP-08/MP-10/MP-11: crops, Chrome UI and Tab navigation previews paint into their actual canvas.
   // Avoid an intermediate media-track compositor and another rAF for interactive displays.
+  const tabDisplay = Boolean(options.tabDisplay) || binding.tab_display === true;
   const presenter = new BrowserDisplayPresenter(canvas, binding, onTiming, warmDecoder,
-    {direct:!options.desktop&&(Boolean(options.tabDisplay)||binding.source_kind==='region'||['region','browser_chrome','browser_auxiliary'].includes(options.target?.kind)),
-     // The Chrome UI band keeps its immediate draw (keyboard echo); only the page crop is paced.
-     paced:!options.desktop&&(options.target?options.target.kind==='region':binding.source_kind==='region'),
+    {direct:!options.desktop&&(tabDisplay||binding.source_kind==='region'||['region','browser_chrome','browser_auxiliary'].includes(options.target?.kind)),
+     // Interactive Tab displays and Chrome UI bands draw immediately (no 3-frame rAF FIFO queue);
+     // only embedded mirror region crops and legacy non-Tab visible page crops stay paced.
+     paced:!options.desktop&&!tabDisplay&&(options.target?options.target.kind==='region':binding.source_kind==='region'),
      skipDraw:options.skipDraw===true,
      ...(options.sinkWritable?{sinkWritable:options.sinkWritable}:{}),
      ...(options.sinkFactory?{sinkFactory:options.sinkFactory}:{})});
