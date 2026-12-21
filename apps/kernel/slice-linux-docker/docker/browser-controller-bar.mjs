@@ -20,7 +20,8 @@ export async function applyBrowserBar(connection, pages, appTargetIds, visible, 
   // Ordinary user tabs and content already placed in about:blank keep their contents.
   if (!visible && appTargetIds.size === 0 && pages.length === 1 && pages[0].url === "about:blank") {
     await quietly(async () => {
-      const { sessionId } = await connection.send("Target.attachToTarget", { targetId: pages[0].targetId, flatten: true });
+      const { sessionId } = (await connection.send("Target.attachToTarget", { targetId: pages[0].targetId, flatten: true })) ?? {};
+      if (!sessionId) return;
       try {
         await connection.send("Runtime.evaluate", { expression: `(() => {
           if (document.URL !== 'about:blank' || !document.body || !document.head || document.body.childNodes.length || document.head.childNodes.length || document.body.style.length || document.documentElement.style.length) return false;
@@ -43,10 +44,12 @@ export async function applyBrowserBar(connection, pages, appTargetIds, visible, 
     if (windowId !== null) appWindows.add(windowId);
   }
   const windows = new Set();
+  let lookupFailed = false;
   for (const page of pages) {
     if (appTargetIds.has(page.targetId)) continue;
     const windowId = await windowOf(page.targetId);
-    if (windowId === null || appWindows.has(windowId) || windows.has(windowId)) continue;
+    if (windowId === null) { lookupFailed = true; continue; }
+    if (appWindows.has(windowId) || windows.has(windowId)) continue;
     windows.add(windowId);
     if (applied.get(windowId) === visible) continue;
     const bounds = (await quietly(() => connection.send("Browser.getWindowBounds", { windowId })))?.bounds;
@@ -64,9 +67,11 @@ export async function applyBrowserBar(connection, pages, appTargetIds, visible, 
     }
     applied.set(windowId, visible);
   }
-  // Forget windows that closed.
-  for (const windowId of applied.keys()) {
-    if (!windows.has(windowId)) applied.delete(windowId);
+  // Forget windows that closed once every page lookup succeeded.
+  if (!lookupFailed) {
+    for (const windowId of applied.keys()) {
+      if (!windows.has(windowId) && !appWindows.has(windowId)) applied.delete(windowId);
+    }
   }
   return windows.size;
 }
