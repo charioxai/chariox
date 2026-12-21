@@ -582,6 +582,7 @@ response_policies! {
         HomeExtensionAuditListed,
         SliceAuditListed,
         AgentHidden,
+        SubAgentsHidden,
         AgentParentChanged,
         AgentDestroyed,
         FinishedAgentsDeleted,

@@ -52,6 +52,44 @@ pub(crate) fn catalog_changed() {
     catalog::changed();
 }
 
+fn with_on_demand_room_tools(
+    router: &CommandRouter,
+    mut tools: Vec<crate::transport::runtime_tools::RuntimeToolSpec>,
+) -> Vec<crate::transport::runtime_tools::RuntimeToolSpec> {
+    if router.runtime_state().room_agent_tools_enabled()
+        && tools
+            .iter()
+            .any(|existing| existing.name == "chariox.events.inbox")
+    {
+        for spec in crate::transport::runtime_tools::on_demand_agent_event_tool_specs() {
+            if !tools.iter().any(|existing| existing.name == spec.name) {
+                tools.push(spec);
+            }
+        }
+    }
+    tools
+}
+
+fn with_on_demand_room_listing(
+    router: &CommandRouter,
+    listing: Option<Vec<(String, String, Value)>>,
+) -> Option<Vec<(String, String, Value)>> {
+    listing.map(|mut tools| {
+        if router.runtime_state().room_agent_tools_enabled()
+            && tools
+                .iter()
+                .any(|existing| existing.0 == "chariox.events.inbox")
+        {
+            for spec in crate::transport::runtime_tools::on_demand_agent_event_tool_specs() {
+                if !tools.iter().any(|existing| existing.0 == spec.name) {
+                    tools.push((spec.name, spec.description, spec.input_schema));
+                }
+            }
+        }
+        tools
+    })
+}
+
 pub(crate) async fn bind_mcp_http_server(
     router: &CommandRouter,
 ) -> Result<TcpListener, DaemonError> {
@@ -513,7 +551,7 @@ async fn handle_json_rpc_value_with_handover(
             let claude_loading = tool_loading::ClaudeLoading::for_run(&router, auth_token);
             let tools = tool_loading::without_alias_twins(tools);
             let tools = match lean_tools::LeanListing::for_run(&router, auth_token) {
-                Some(lean) => lean.view(auth_token, tools),
+                Some(lean) => lean.view(auth_token, with_on_demand_room_tools(&router, tools)),
                 None => tools,
             };
             router
@@ -603,9 +641,13 @@ async fn handle_json_rpc_value_with_handover(
                 .unwrap_or_else(|| serde_json::json!({}));
             let lean = lean_tools::LeanListing::for_run(&router, auth_token);
             let previous_catalog = match &lean {
-                Some(lean) => {
-                    lean.view_listing(auth_token, catalog::listing(&router, auth_token).await)
-                }
+                Some(lean) => lean.view_listing(
+                    auth_token,
+                    with_on_demand_room_listing(
+                        &router,
+                        catalog::listing(&router, auth_token).await,
+                    ),
+                ),
                 None => catalog::listing(&router, auth_token).await,
             };
             let resolved_tool_name = if antigravity_names::is_antigravity_run(&router, auth_token) {
@@ -620,10 +662,13 @@ async fn handle_json_rpc_value_with_handover(
                 match resolved_from_cached {
                     Some(canonical) => canonical,
                     None => {
-                        let authoritative = router
-                            .runtime_tool_specs_for_auth_token_async(auth_token.to_owned())
-                            .await
-                            .map(tool_loading::without_alias_twins)?;
+                        let authoritative = with_on_demand_room_tools(
+                            &router,
+                            router
+                                .runtime_tool_specs_for_auth_token_async(auth_token.to_owned())
+                                .await
+                                .map(tool_loading::without_alias_twins)?,
+                        );
                         let names: Vec<&str> = authoritative
                             .iter()
                             .map(|spec| spec.name.as_str())
@@ -643,10 +688,13 @@ async fn handle_json_rpc_value_with_handover(
             let mut effective_arguments = arguments;
             let precomputed_find = match &lean {
                 Some(lean) if effective_tool_name == lean_tools::FIND_TOOL => {
-                    let catalog = router
-                        .runtime_tool_specs_for_auth_token_async(auth_token.to_owned())
-                        .await
-                        .map(tool_loading::without_alias_twins)?;
+                    let catalog = with_on_demand_room_tools(
+                        &router,
+                        router
+                            .runtime_tool_specs_for_auth_token_async(auth_token.to_owned())
+                            .await
+                            .map(tool_loading::without_alias_twins)?,
+                    );
                     match lean.handle(auth_token, &effective_arguments, &catalog) {
                         Ok(lean_tools::LeanFindAction::Response(payload)) => {
                             Some(Ok(crate::transport::runtime_tools::RuntimeToolResult {
@@ -718,8 +766,13 @@ async fn handle_json_rpc_value_with_handover(
                             .is_some()) =>
                 {
                     let after = match &lean {
-                        Some(lean) => lean
-                            .view_listing(auth_token, catalog::listing(&router, auth_token).await),
+                        Some(lean) => lean.view_listing(
+                            auth_token,
+                            with_on_demand_room_listing(
+                                &router,
+                                catalog::listing(&router, auth_token).await,
+                            ),
+                        ),
                         None => catalog::listing(&router, auth_token).await,
                     };
                     let changed = previous_catalog != after;
@@ -755,8 +808,13 @@ async fn handle_json_rpc_value_with_handover(
                     let (content, structured_content) =
                         tool_content::runtime_tool_content_ordered(result.payload, first_keys);
                     let after = match &lean {
-                        Some(lean) => lean
-                            .view_listing(auth_token, catalog::listing(&router, auth_token).await),
+                        Some(lean) => lean.view_listing(
+                            auth_token,
+                            with_on_demand_room_listing(
+                                &router,
+                                catalog::listing(&router, auth_token).await,
+                            ),
+                        ),
                         None => catalog::listing(&router, auth_token).await,
                     };
                     let changed = previous_catalog != after;

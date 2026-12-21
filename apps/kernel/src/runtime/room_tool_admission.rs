@@ -164,6 +164,18 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
         {
             Ok(())
         }
+        Some("agent")
+            if matches!(
+                (
+                    tokens.get(1).map(String::as_str),
+                    tokens.get(2).map(String::as_str),
+                ),
+                (Some("sub-agents"), Some("hide" | "show" | "unhide"))
+                    | (Some("wait"), Some("cancel" | "cancel-all"))
+            ) =>
+        {
+            Ok(())
+        }
         Some("workflow" | "workflows") if tokens.get(1).map(String::as_str) != Some("pane") => {
             Ok(())
         }

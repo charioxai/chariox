@@ -663,6 +663,12 @@ pub enum LocalDaemonResponse {
     HomeExtensionAuditListed { events: Vec<crate::durable_state::DurableStateEvent>, },
     SliceAuditListed { events: Vec<crate::durable_state::DurableStateEvent>, },
     AgentHidden { session: RuntimeSession, agent: AgentInstance, },
+    SubAgentsHidden {
+        session_id: String,
+        agent_id: String,
+        hidden: bool,
+        affected_agent_ids: Vec<String>,
+    },
     AgentParentChanged { agent: AgentInstance },
     AgentDestroyed { agent: AgentInstance, },
     FinishedAgentsDeleted {

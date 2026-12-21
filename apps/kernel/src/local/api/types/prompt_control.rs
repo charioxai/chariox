@@ -168,6 +168,7 @@ pub struct CancelAgentTaskRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelAgentWakeRequest {
     pub session_id: String,
+    #[serde(default)]
     pub attachment_id: String,
     pub wake_id: String,
 }
@@ -176,6 +177,7 @@ pub struct CancelAgentWakeRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelAgentWaitRequest {
     pub session_id: String,
+    #[serde(default)]
     pub attachment_id: String,
     #[serde(rename = "work_id")]
     pub task_id: String,

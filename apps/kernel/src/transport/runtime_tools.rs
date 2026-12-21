@@ -22,7 +22,8 @@ pub(crate) mod wifi;
 mod workflow_tools;
 mod workspace_live_sync_tools;
 pub(crate) use agent_events::{
-    agent_event_tool_specs, canonical_agent_event_tool_name, missing_agent_event_arguments,
+    agent_event_tool_specs, cancel_wait_tool_spec, canonical_agent_event_tool_name,
+    hide_sub_agents_tool_spec, missing_agent_event_arguments, on_demand_agent_event_tool_specs,
 };
 pub use agent_messaging_tools::*;
 pub use agent_peek_tools::*;

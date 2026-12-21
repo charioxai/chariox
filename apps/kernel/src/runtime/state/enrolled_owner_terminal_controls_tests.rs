@@ -73,7 +73,11 @@ fn the_enrolled_owner_terminal_cancels_a_task_of_a_room_made_before_enrollment()
         room.harness
             .block_on_test_task(room.state.cancel_owner_agent_task(&command, request))
             .err()
-            .is_some_and(|error| error.to_string().contains("only the room owner terminal"))
+            .is_some_and(|error| {
+                error.to_string().contains(
+                    "only the room owner terminal can cancel an agent's wait or timer; ask the room owner to cancel it",
+                )
+            })
     };
     assert!(!refused("kernel-owner"));
     assert!(refused("guest"));

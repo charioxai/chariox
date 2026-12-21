@@ -482,6 +482,7 @@ pub enum LocalDaemonRequest {
     SyncRemoteExtensionManifest(SyncRemoteExtensionManifestRequest),
     ListHomeExtensionAudit(ListHomeExtensionAuditRequest),
     HideAgent(HideAgentRequest),
+    HideSubAgents(HideSubAgentsRequest),
     SetAgentParent(SetAgentParentRequest),
     DestroyAgent(DestroyAgentRequest),
     DeleteFinishedAgents(DeleteFinishedAgentsRequest),
