@@ -2,7 +2,7 @@
 // Programs are windows of the shell. Opening one a second time brings the open window forward instead of making another.
 // Machine programs (Files, Terminal, Browser, Vault) belong to the machine they opened on and are put away / restored on chip switches.
 import type { KernelId } from "@chariox/terminal-domain"
-import { activeDesk, focusWindow, openWindow, revealWindow, selectWindowTab, tabsForFrame, visibleDeskWindows, visibleTabsForFrame, type Desk, type ShellState, type WindowTab } from "@chariox/terminal-os-model"
+import { activeDesk, bringTabForward, openWindow, tabsForFrame, visibleDeskWindows, visibleTabsForFrame, type Desk, type ShellState, type WindowTab } from "@chariox/terminal-os-model"
 
 /** What a Browser window tab was asked to show: either an existing kernel tab (App view) or a web URL to open in a new tab (row 1374). `nonce` tells one request from the next. It is kept on that window's own tab, so it reaches that Browser only, in whichever document shows it. */
 export type ShowRequest =
@@ -134,7 +134,7 @@ function openProgramWindow(state: ShellState, launch: ProgramLaunch): ShellState
       .map(tab => ({ windowId: frame.id, tabId: tab.id })),
   )[0]
   if (!existing) return openWindow(state, programTab(launch))
-  return focusWindow(selectWindowTab(revealWindow(state, existing.windowId), existing.windowId, existing.tabId), existing.windowId)
+  return bringTabForward(state, existing.windowId, existing.tabId)
 }
 
 /** The window tab the Desk has in front: the one a launch just opened or brought forward. */

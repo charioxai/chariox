@@ -170,6 +170,29 @@ function collectLeafIds(tree: TileNode | null | undefined, out: Set<string>): vo
   collectLeafIds(tree.second, out)
 }
 
+function allLeavesInSet(tree: TileNode | null | undefined, allowed: ReadonlySet<string>, seen: Set<string>): boolean {
+  if (!tree) return true
+  if (isLeaf(tree)) {
+    if (!allowed.has(tree.id)) return false
+    seen.add(tree.id)
+    return true
+  }
+  return allLeavesInSet(tree.first, allowed, seen) && allLeavesInSet(tree.second, allowed, seen)
+}
+
+/** True when `reconcileDesktopTiles(desk, excluded)` is guaranteed to leave `desk` completely unchanged. */
+export function desktopTilesReconciled(desk: TilingDesk, excluded: ReadonlySet<string> = new Set()): boolean {
+  if ("arrangement" in desk) return false
+  const visibleIds = new Set<string>()
+  for (const frame of desk.windows) {
+    if ("arranged" in frame) return false
+    if (!frame.minimized && !excluded.has(frame.id)) visibleIds.add(frame.id)
+  }
+  const presentIds = new Set<string>()
+  if (!allLeavesInSet(desk.tiling, visibleIds, presentIds)) return false
+  return presentIds.size === visibleIds.size
+}
+
 function insert(desk: TilingDesk, frameId: string, targetId: string | null | undefined, aspect: number): string {
   if (!desk.tiling) {
     desk.tiling = { id: frameId }

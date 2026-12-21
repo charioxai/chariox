@@ -11630,3 +11630,37 @@ test("1394 Wave 119: clearActiveDeskFocus and selectTabAssistant preserve struct
   const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
   assert.match(indexSource, /const returnToDesk = useCallback\(\(\) => change\?\.\(clearActiveDeskFocus\), \[change\]\)/)
 })
+
+test("1394 Wave 120: warm openProgram and chooseOverviewWindow use bringTabForward with 0 structuredClone calls", async () => {
+  const { openProgram } = await import("./programs/open-program.js")
+  const { clearActiveDeskFocus } = await import("./index.js")
+  const { initialShellState, openWindow } = await import("@chariox/terminal-os-model")
+  const { readFileSync } = await import("node:fs")
+
+  let state = initialShellState()
+  state = openWindow(state, { id: "t-settings", kind: "feature", feature: { id: "settings" }, title: "Settings" })
+  state = openWindow(state, { id: "t-notif", kind: "feature", feature: { id: "notifications" }, title: "Notifications" })
+  state = clearActiveDeskFocus(state)
+  const notifFrameBefore = state.desks[0]!.windows[1]!
+
+  const realClone = globalThis.structuredClone
+  let clones = 0
+  globalThis.structuredClone = ((...args: Parameters<typeof structuredClone>) => {
+    clones += 1
+    return realClone(...args)
+  }) as typeof structuredClone
+
+  try {
+    const opened = openProgram(state, { programId: "settings", kernelId: null })
+    assert.strictEqual(clones, 0, `expected 0 structuredClone calls on warm openProgram, got ${clones}`)
+    assert.strictEqual(opened.desks[0]!.focusedWindowId, state.desks[0]!.windows[0]!.id)
+    assert.strictEqual(opened.desks[0]!.windows[1], notifFrameBefore, "sibling WindowFrame must keep exact reference")
+  } finally {
+    globalThis.structuredClone = realClone
+  }
+
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  const openProgramSource = readFileSync(new URL("../../src/terminal-os/programs/open-program.ts", import.meta.url), "utf8")
+  assert.match(indexSource, /return bringTabForward\(switchDesk\(current, deskId\), windowId, tabId\)/)
+  assert.match(openProgramSource, /return bringTabForward\(state, existing\.windowId, existing\.tabId\)/)
+})

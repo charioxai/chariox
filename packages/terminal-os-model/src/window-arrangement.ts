@@ -4,9 +4,9 @@
 // a new state. Window tabs are client concepts: a tab may move to any window
 // of the Desk whatever kernel it shows.
 
-import { placeDetachedTile, reconcileDesktopTiles, resizeDesktopSplit, swapDesktopTiles, tileLeaves, tileSplits, type TileRect, type TileSplit } from "./desktop-tiling.js"
+import { desktopTilesReconciled, placeDetachedTile, reconcileDesktopTiles, resizeDesktopSplit, swapDesktopTiles, tileLeaves, tileSplits, type TileRect, type TileSplit } from "./desktop-tiling.js"
 import { excludedFromTiles, visibleDeskWindows } from "./machine-windows.js"
-import { activeDesk, closeWindow, focusDeskWindow, openWindow, selectWindowTab, switchDesk, updatedActiveDesk, type Desk, type ShellState } from "./shell-state.js"
+import { activeDesk, closeWindow, focusDeskWindow, focusWindow, openWindow, selectWindowTab, switchDesk, updatedActiveDesk, type Desk, type ShellState } from "./shell-state.js"
 import { adjacentOrderedId } from "./spatial-navigation.js"
 import { showRoomAgent } from "./room-view-state.js"
 import { activeTabForFrame, detachTab, moveTab, tabsForFrame, type UnitRect, type WindowFrame, type WindowTab } from "./window-tabs.js"
@@ -139,7 +139,12 @@ export function minimizeWindow(state: ShellState, windowId: string): ShellState 
 
 /** Brings a window back from minimized, if it was, and focuses it. */
 export function revealWindow(state: ShellState, windowId: string): ShellState {
-  if (!activeDeskFrame(state, windowId)) return state
+  const existing = activeDeskFrame(state, windowId)
+  if (!existing) return state
+  const currentDesk = activeDesk(state)
+  if (!("minimized" in existing) && desktopTilesReconciled(currentDesk, excludedFromTiles(currentDesk))) {
+    return focusWindow(state, existing.id)
+  }
   return updatedActiveDesk(state, desk => {
     const frame = desk.windows.find(candidate => candidate.id === windowId)!
     const tabId = activeTabForFrame(frame).id
@@ -162,6 +167,14 @@ export function latestWindowTab(state: ShellState, matches: (tab: WindowTab) => 
 
 /** Shows a tab: its window comes out of minimized, forward and focused, with the tab selected. */
 export function bringTabForward(state: ShellState, windowId: string, tabId: string): ShellState {
+  const desk = activeDesk(state)
+  const existing = desk.windows.find(candidate => candidate.id === windowId)
+  if (!existing) return state
+  if (!("minimized" in existing) && desktopTilesReconciled(desk, excludedFromTiles(desk))) {
+    return existing.tabs?.some(tab => tab.id === tabId)
+      ? selectWindowTab(state, windowId, tabId)
+      : focusWindow(state, windowId)
+  }
   return revealWindow(selectWindowTab(state, windowId, tabId), windowId)
 }
 

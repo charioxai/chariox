@@ -121,17 +121,51 @@ export function addWindowTab(state: ShellState, windowId: string, tab: WindowTab
   })
 }
 
+function focusActiveDeskWindow(state: ShellState, windowId: string, activeTabId?: string): ShellState {
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
+  const frameIndex = current.windows.findIndex(candidate => candidate.id === windowId)
+  const target = frameIndex === -1 ? undefined : current.windows[frameIndex]
+  const selectTab = activeTabId !== undefined
+  const canUpdateTarget = target !== undefined && (!selectTab || Boolean(target.tabs?.some(tab => tab.id === activeTabId)))
+  const nextFocusedId = canUpdateTarget ? target.id : current.focusedWindowId
+  let windows: WindowFrame[] | null = null
+  if (canUpdateTarget) {
+    let maxZ = 0
+    for (const other of current.windows) {
+      const z = other.z ?? 0
+      if (z > maxZ) maxZ = z
+    }
+    windows = [...current.windows]
+    windows[frameIndex] = selectTab
+      ? { ...target, activeTabId, z: maxZ + 1 }
+      : { ...target, z: maxZ + 1 }
+  }
+  // Revealing or focusing another frame clears maximization on other visible non-minimized frames, matching updatedActiveDesk.
+  for (let i = 0; i < current.windows.length; i++) {
+    const candidate = (windows ?? current.windows)[i]!
+    if (candidate.maximized && !candidate.minimized && candidate.id !== nextFocusedId && isFrameVisibleOnDesk(current, candidate)) {
+      if (!windows) windows = [...current.windows]
+      windows[i] = { ...candidate, maximized: false }
+    }
+  }
+  if (!windows && nextFocusedId === current.focusedWindowId) return state
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = {
+    ...current,
+    focusedWindowId: nextFocusedId,
+    ...(windows ? { windows } : {}),
+  }
+  return { ...state, desks }
+}
+
 export function selectWindowTab(state: ShellState, windowId: string, tabId: string): ShellState {
-  return updatedActiveDesk(state, desk => {
-    const frame = desk.windows.find(candidate => candidate.id === windowId)
-    if (!frame?.tabs?.some(tab => tab.id === tabId)) return
-    frame.activeTabId = tabId
-    focusDeskWindow(desk, frame.id)
-  })
+  return focusActiveDeskWindow(state, windowId, tabId)
 }
 
 export function focusWindow(state: ShellState, windowId: string): ShellState {
-  return updatedActiveDesk(state, desk => focusDeskWindow(desk, windowId))
+  return focusActiveDeskWindow(state, windowId)
 }
 
 /** Focuses a window of the Desk. The most recently focused window is the one a close falls back to, and a floating one sits on top. */
