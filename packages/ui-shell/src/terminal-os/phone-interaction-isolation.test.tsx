@@ -9155,3 +9155,187 @@ test("1394 Wave 88: NewRoomPromptSettings ignores unrelated kernel heartbeats an
   assert.ok(workCommits > baseWork, "RoomWork WaitsStripe must commit when its own wait is stopped")
   assert.equal(mountNode.querySelector("[data-waits-stripe]"), null, "stopped wait stripe must hide immediately")
 })
+
+test("1394 Wave 89: ShellToasts, ShellPasskeyPopup, and useWaitingAssistantSessions isolate root shell from roomNotice, pendingRoomDeletes, and passkey churn", async t => {
+  const { readFileSync } = await import("node:fs")
+  const { JSDOM } = await import("jsdom")
+  const { Profiler } = await import("react")
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.doesNotMatch(indexSource, /useStore\(passkeys\.state\)/, "TerminalOs must not subscribe to passkeys.state at shell root")
+  assert.doesNotMatch(indexSource, /useStore\(navigator\.roomNotice\)/, "TerminalOs must not subscribe to navigator.roomNotice at shell root")
+  assert.doesNotMatch(indexSource, /useStore\(navigator\.pendingRoomDeletes\)/, "TerminalOs must not subscribe to navigator.pendingRoomDeletes at shell root")
+
+  const dom = new JSDOM("<!doctype html><html><body><div id='host'><div class='shell'></div></div></body></html>", { url: "http://localhost/" })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevNode = globalThis.Node
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window as unknown as Window & typeof globalThis
+  globalThis.document = dom.window.document
+  globalThis.Node = dom.window.Node
+  globalThis.HTMLElement = dom.window.HTMLElement
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+  const host = dom.window.document.getElementById("host") as HTMLElement
+  const shell = host.querySelector(".shell") as HTMLElement
+  const root = createRoot(shell)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.Node = prevNode
+    globalThis.HTMLElement = prevHTMLElement
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+    dom.window.close()
+  })
+
+  const { ShellToasts } = await import("./shell-toasts.js")
+  const { ShellPasskeyPopup, useWaitingAssistantSessions } = await import("./passkey-popup-chunk.js")
+  const { PasskeyContext } = await import("./passkey-context.js")
+
+  let roomNoticeVal: string | null = null
+  const roomNoticeListeners = new Set<() => void>()
+  let roomDeletesVal: { kernelId: string; roomId: string; title: string }[] = []
+  const roomDeletesListeners = new Set<() => void>()
+  const undone: string[] = []
+  const fakeNav = {
+    roomNotice: {
+      get: () => roomNoticeVal,
+      subscribe: (fn: () => void) => { roomNoticeListeners.add(fn); return () => { roomNoticeListeners.delete(fn) } },
+      update: (fn: (cur: string | null) => string | null) => {
+        roomNoticeVal = fn(roomNoticeVal)
+        for (const listener of roomNoticeListeners) listener()
+      },
+    },
+    pendingRoomDeletes: {
+      get: () => roomDeletesVal,
+      subscribe: (fn: () => void) => { roomDeletesListeners.add(fn); return () => { roomDeletesListeners.delete(fn) } },
+    },
+    undoRoomDelete: (kernelId: string, roomId: string) => { undone.push(`${kernelId}/${roomId}`) },
+  } as never
+
+  let passkeyStateVal: {
+    entries: { key: string; origin?: string; remainingMs?: number | null; prompt: { kind: string; interactionId: string; title: string; message: string; choices: readonly { id: string; label: string }[]; sessionId?: string } }[]
+    listed?: string[]
+    focus: null
+  } = { entries: [], listed: [], focus: null }
+  const passkeyListeners = new Set<() => void>()
+  const installFailureListeners = new Set<() => void>()
+  const noInstallFailuresList: readonly never[] = []
+  const fakeHub = {
+    state: {
+      get: () => passkeyStateVal,
+      subscribe: (fn: () => void) => { passkeyListeners.add(fn); return () => { passkeyListeners.delete(fn) } },
+    },
+    installFailures: {
+      get: () => noInstallFailuresList,
+      subscribe: (fn: () => void) => { installFailureListeners.add(fn); return () => { installFailureListeners.delete(fn) } },
+    },
+  } as never
+
+  let parentRenders = 0
+  let waitingCommits = 0
+  let lastWaiting: ReadonlySet<string> = new Set()
+  const noop = () => {}
+
+  function WaitingConsumer() {
+    lastWaiting = useWaitingAssistantSessions()
+    return <span data-waiting-count={lastWaiting.size} />
+  }
+
+  function ShellHarness() {
+    parentRenders += 1
+    return (
+      <PasskeyContext.Provider value={fakeHub}>
+        <ShellToasts
+          host={host}
+          navigator={fakeNav}
+          download={undefined}
+          onDismissDownload={noop}
+          shellNotice={undefined}
+          onDismissShellNotice={noop}
+          announcement={null}
+          onDismissAnnouncement={noop}
+        />
+        <ShellPasskeyPopup machineName={() => "Phone"} />
+        <Profiler id="waiting-consumer" onRender={() => { waitingCommits += 1 }}>
+          <WaitingConsumer />
+        </Profiler>
+      </PasskeyContext.Provider>
+    )
+  }
+
+  await act(async () => root.render(<ShellHarness />))
+
+  const baseParent = parentRenders
+  const baseWaiting = waitingCommits
+  assert.equal(shell.dataset.hasToast, undefined)
+
+  // 1) Updating roomNotice and pendingRoomDeletes must NOT re-render the shell parent, and sets data-has-toast.
+  await act(async () => {
+    roomNoticeVal = "Room renamed refused"
+    for (const fn of roomNoticeListeners) fn()
+    roomDeletesVal = [{ kernelId: "k1", roomId: "r1", title: "Alpha" }]
+    for (const fn of roomDeletesListeners) fn()
+  })
+  assert.equal(parentRenders, baseParent, "roomNotice and pendingRoomDeletes must not re-render shell parent")
+  assert.equal(shell.dataset.hasToast, "true", "active toast/room delete must set shell data-has-toast")
+  assert.ok(shell.querySelector("[data-undo-room-delete='r1']"), "room delete undo toast must render")
+
+  // Clearing pendingRoomDeletes while roomNotice is still visible must keep data-has-toast="true".
+  await act(async () => {
+    roomDeletesVal = []
+    for (const fn of roomDeletesListeners) fn()
+  })
+  assert.equal(parentRenders, baseParent, "clearing roomDeletes must not re-render shell parent")
+  assert.equal(shell.dataset.hasToast, "true", "data-has-toast must remain set while roomNotice toast is visible")
+
+  // Clearing roomNotice removes data-has-toast.
+  await act(async () => {
+    roomNoticeVal = null
+    for (const fn of roomNoticeListeners) fn()
+  })
+  assert.equal(shell.dataset.hasToast, undefined, "data-has-toast must clear when all toasts disappear")
+
+  // 2) Passkey listed updates and prompts without sessionId must NOT re-render shell parent OR commit WaitingConsumer.
+  await act(async () => {
+    passkeyStateVal = {
+      entries: [{ key: "k1:install-1", origin: "k1", remainingMs: 60_000, prompt: { kind: "passkey", interactionId: "int-install-1", title: "Approve", message: "Allow?", choices: [] } }],
+      listed: ["k1"],
+      focus: null,
+    }
+    for (const fn of passkeyListeners) fn()
+  })
+  assert.equal(parentRenders, baseParent, "passkey state update must not re-render shell parent")
+  assert.equal(waitingCommits, baseWaiting, "WaitingConsumer must ignore prompts without sessionId and listed churn")
+
+  // 3) Adding a session-scoped prompt commits WaitingConsumer once; countdown ticks on remainingMs do NOT commit it again.
+  await act(async () => {
+    passkeyStateVal = {
+      entries: [
+        { key: "k1:p1", origin: "k1", remainingMs: 30_000, prompt: { kind: "passkey", interactionId: "int-p1", title: "Approve", message: "Allow?", choices: [], sessionId: "s1" } },
+      ],
+      listed: ["k1"],
+      focus: null,
+    }
+    for (const fn of passkeyListeners) fn()
+  })
+  assert.equal(parentRenders, baseParent, "session-scoped passkey prompt must not re-render shell parent")
+  assert.equal(waitingCommits, baseWaiting + 1, "WaitingConsumer must commit when a waiting session is added")
+  assert.equal(lastWaiting.has("k1\ns1"), true)
+
+  const afterAdded = waitingCommits
+  await act(async () => {
+    passkeyStateVal = {
+      entries: [
+        { key: "k1:p1", origin: "k1", remainingMs: 29_000, prompt: { kind: "passkey", interactionId: "int-p1", title: "Approve", message: "Allow?", choices: [], sessionId: "s1" } },
+      ],
+      listed: ["k1", "k2"],
+      focus: null,
+    }
+    for (const fn of passkeyListeners) fn()
+  })
+  assert.equal(waitingCommits, afterAdded, "WaitingConsumer must not commit on remainingMs countdown ticks or listed changes")
+  assert.equal(parentRenders, baseParent, "countdown ticks must not re-render shell parent")
+})

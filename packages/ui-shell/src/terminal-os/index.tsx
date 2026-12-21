@@ -26,7 +26,7 @@ import {
 import { PasskeyContext } from "./passkey-context.js"
 import { CreatingMachineContext, type CancelCreatingMachine } from "./creating-machine-context.js"
 import { createDeferredPasskeyHub } from "./passkey-hub-chunk.js"
-import { ChunkedPasskeyPopup } from "./passkey-popup-chunk.js"
+import { ShellPasskeyPopup, useWaitingAssistantSessions } from "./passkey-popup-chunk.js"
 import { CarryProvider, useCarryAgent } from "./carry-state.js"
 import { CarryLayer } from "./carry-layer.js"
 import { PanePlaceContext } from "./use-pane-place.js"
@@ -101,7 +101,7 @@ import { noPresence } from "./ui-actions/ui-presence.js"
 import type { PanelChoice } from "./ui-actions/shell-ui-actions.js"
 import { UiSurface } from "./data/ui-surface-chunk.js"
 import { Tooltip } from "./tooltip.js"
-import { Toast } from "./toast.js"
+import { ShellToasts } from "./shell-toasts.js"
 import { keepLinksInKiosk, useKioskPhone, kioskWindow, openKioskLink } from "./kiosk-links.js"
 import type { ShellNotice, ShellNoticeSource } from "./shell-notice.js"
 import { reportUiError } from "./ui-error.js"
@@ -348,7 +348,6 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   }, [needsEnvironmentBridge, fallbackEnvironment])
   const popouts = useWindowPopouts(session, href, environment.content)
   const passkeys = useMemo(() => createDeferredPasskeyHub({ openLink: navigator.openViewLink, retryPolicy: id => kernelRetryPolicy(navigator.kernels, id), userAppViews: multidomainEnabled }), [navigator])
-  const passkeyPrompts = useStore(passkeys.state)
   const signedOut = cloudSignedOut(outline)
   useEffect(() => () => passkeys.close(), [passkeys])
   // An App install waits for its owner on the kernel it was started on, wherever that owner looks: every machine that answers is followed, not only those with an open Room.
@@ -655,13 +654,6 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const desk = shown ? activeDesk(shown) : null
   const phoneFrame = compact ? desk?.windows.find(frame => frame.id === desk.focusedWindowId && !frame.minimized) : undefined
   const windowClose = useWindowClose(shown, change ? popouts.close : null)
-  const waitingAssistantSessions = useMemo(() => {
-    const keys = new Set<string>()
-    for (const entry of passkeyPrompts.entries) {
-      if (entry.origin && entry.prompt.sessionId) keys.add(`${entry.origin}\n${entry.prompt.sessionId}`)
-    }
-    return keys
-  }, [passkeyPrompts.entries])
   const floating = compact && !popouts.child
   const [phoneAssistant, setPhoneAssistant] = useState<{ key: string; sequence: number; parkSequence: number; focused: boolean } | null>(null)
   const parkPhoneAssistant = useCallback(() => {
@@ -682,8 +674,6 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         choose: setPanelChoice },
     } : null}
     snapshot={session.status === "ready" ? { state: session.state, outline, dock: { kept: dock.preferences.kept, hidden: dock.preferences.hidden }, panel: { open: agentsPanel.open, pinned: agentsPanel.controls.pinned, width: agentsPanel.controls.width }, theme: look.current().theme, compact } : null} />
-  // A Room change the kernel refused is said here; a Room delete in its Undo time offers Undo here, since its window is gone.
-  const roomNotice = useStore(navigator.roomNotice), roomDeletes = useStore(navigator.pendingRoomDeletes)
   const focusPrompt = useCallback(() => {
     // On a phone the agents panel lies over the Prompt bar, as the Sidebar drawer did; it closes first.
     if (compact && agentsPanel.open) agentsPanel.setOpen(false)
@@ -727,7 +717,8 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   }, [enforcedLock?.kernel.id, passkeys])
   const cameraBuiltIn = dockApp("camera")
   const banners = useNotificationBanners(inbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, storage, noticePrincipal)
-  const notice = announcement?.message ?? roomNotice ?? null
+  const dismissShellNotice = useCallback(() => setShellNoticeQueue(queue => queue.slice(1)), [])
+  const dismissAnnouncement = useCallback(() => recordAnnouncement(null), [])
   const cancelCreatingMachineRef = useRef<CancelCreatingMachine | null>(null)
   const cancelCreatingMachine = useCallback<CancelCreatingMachine>(creatingId => cancelCreatingMachineRef.current ? cancelCreatingMachineRef.current(creatingId) : Promise.resolve(true), [])
   const registerCancelMachine = useCallback((cancel: CancelCreatingMachine | null) => { cancelCreatingMachineRef.current = cancel }, [])
@@ -1059,13 +1050,6 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     host.dataset.phoneWindow = "true"
     return () => { delete host.dataset.phoneWindow }
   }, [host, hasPhoneWindow])
-  const hasRoomDeletes = roomDeletes.length > 0
-  useLayoutEffect(() => {
-    const shell = [...host.children].find(el => el.classList.contains("shell")) as HTMLElement | undefined
-    if (!shell) return
-    if (hasRoomDeletes) shell.dataset.hasToast = "true"
-    else if (![...shell.children].some(child => child.classList.contains("toast"))) delete shell.dataset.hasToast
-  }, [host, hasRoomDeletes])
 
   return (
     <KioskWifiContext.Provider value={phone?.localWifi && phone.machine === localKernelId ? localKernelId : null}>
@@ -1100,7 +1084,6 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
       {floating && !enforcedLock && session.status === "ready" && phoneAssistant && phoneRow &&
         <PhoneAssistantHostSlot rows={assistantRows} navigator={navigator} storage={storage}
           selectedId={phoneAssistant.key} openSequence={phoneAssistant.sequence} parkSequence={phoneAssistant.parkSequence} focused={phoneAssistant.focused}
-          waitingSessions={waitingAssistantSessions}
           roomBrowser={roomBrowser}
           onOpenBrowserTab={openAssistantBrowserTab}
           onSelect={key => setPhoneAssistant(current => current && { ...current, key, focused: true })}
@@ -1158,7 +1141,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
       {windowClose.confirmation}
       {uiSurface}
       <AgentPresenceLayer presence={uiPresence} />
-      <ChunkedPasskeyPopup state={passkeyPrompts} machineName={id => outline.find(kernel => kernel.id === id)?.name} />
+      <ShellPasskeyPopup machineName={id => outline.find(kernel => kernel.id === id)?.name} />
       {!screenLocked ? incomingCallSurface : null}
       {banners ? (
         <banners.Host
@@ -1173,15 +1156,16 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
           targets={bannerTargets}
         />
       ) : null}
-      <Toast key={download?.key ?? shellNotice?.id ?? (announcement ? `announcement-${announcement.sequence}` : notice)} message={download?.name ?? shellNotice?.message ?? notice}
+      <ShellToasts
+        host={host}
+        navigator={navigator}
         download={download}
-        onDismiss={download ? () => dismissDownload(download.key) : shellNotice ? () => setShellNoticeQueue(queue => queue.slice(1)) : announcement ? () => recordAnnouncement(null) : roomNotice ? () => navigator.roomNotice.update(() => null) : undefined} />
-      {roomDeletes.map(row => (
-        <div key={`${row.kernelId}\n${row.roomId}`} className="toast" role="status" data-undo-room-delete={row.roomId}>
-          <span>{`${row.title} deleted`}</span>
-          <button type="button" className="window-tab-action" data-action="undo-room-delete" onClick={() => navigator.undoRoomDelete(row.kernelId, row.roomId)}>Undo</button>
-        </div>
-      ))}
+        onDismissDownload={dismissDownload}
+        shellNotice={shellNotice}
+        onDismissShellNotice={dismissShellNotice}
+        announcement={announcement}
+        onDismissAnnouncement={dismissAnnouncement}
+      />
     </div>
     {screenLocked && enforcedLock ? (
       <Suspense fallback={null}>
@@ -1234,9 +1218,10 @@ const LazyDeviceLockScreen = lazy(() => import("./lock-screen.js"))
 const UninstallAppConfirm = lazy(() => import("./uninstall-app-confirm.js"))
 const phoneAssistantHost = deferredChunk("phone-assistant-host", () => import("./phone-assistant-host.js"))
 export const loadPhoneAssistantHost = phoneAssistantHost.load
-function PhoneAssistantHostSlot(props: ComponentProps<typeof import("./phone-assistant-host.js")["default"]>) {
+function PhoneAssistantHostSlot(props: Omit<ComponentProps<typeof import("./phone-assistant-host.js")["default"]>, "waitingSessions">) {
   const chunk = useDeferredChunk(phoneAssistantHost)
-  return chunk === "loading" || chunk === "failed" ? null : <chunk.default {...props} />
+  const waitingSessions = useWaitingAssistantSessions()
+  return chunk === "loading" || chunk === "failed" ? null : <chunk.default {...props} waitingSessions={waitingSessions} />
 }
 const phoneWarmup = [loadPhoneSheetControls, loadPhoneModelSheet, loadPhoneAssistantHost, loadAgentsPanelChunk, loadSettingsWindow, loadNotificationCenter]
 

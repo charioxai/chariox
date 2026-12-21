@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import { createStore, type PasskeyPopupState } from "@chariox/terminal-domain"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { withWindowDecoders } from "./data/window-decoders.js"
@@ -10,6 +10,40 @@ import { usePasskeyHub } from "./passkey-context.js"
 const popup = deferredChunk("passkey-popup", () => withWindowDecoders(import("./passkey-popup.js")))
 export const loadPasskeyPopup = popup.load
 const noInstallFailures = createStore<readonly never[]>([])
+const emptyPasskeyState: PasskeyPopupState = { entries: [], focus: null }
+const noopSubscribe = () => () => {}
+const getEmptyPasskeyState = () => emptyPasskeyState
+
+/** Subscribes to passkey state inside the popup leaf so the root shell avoids re-rendering on countdown ticks or reconnect listings. */
+export function ShellPasskeyPopup({ machineName }: { readonly machineName?: (kernelId: string) => string | undefined }) {
+  const hub = usePasskeyHub()
+  const store = hub?.state
+  const state = useSyncExternalStore(
+    store ? store.subscribe : noopSubscribe,
+    store ? store.get : getEmptyPasskeyState,
+  )
+  return <ChunkedPasskeyPopup state={state} machineName={machineName} />
+}
+
+/** Subscribes only to the sorted set of waiting `${origin}\n${sessionId}` keys, ignoring countdown ticks and listed churn. */
+export function useWaitingAssistantSessions(): ReadonlySet<string> {
+  const hub = usePasskeyHub()
+  const store = hub?.state
+  const signature = useSyncExternalStore(
+    store ? store.subscribe : noopSubscribe,
+    () => {
+      const entries = store ? store.get().entries : emptyPasskeyState.entries
+      if (entries.length === 0) return ""
+      const keys = new Set<string>()
+      for (const entry of entries) {
+        if (entry.origin && entry.prompt.sessionId) keys.add(`${entry.origin}\n${entry.prompt.sessionId}`)
+      }
+      if (keys.size === 0) return ""
+      return JSON.stringify([...keys].sort())
+    },
+  )
+  return useMemo(() => new Set(signature ? (JSON.parse(signature) as string[]) : []), [signature])
+}
 
 /** The passkey popup, its code loaded with the first prompt or failed install it shows: most pages never show one. */
 export function ChunkedPasskeyPopup({ state, machineName }: { readonly state: PasskeyPopupState; readonly machineName?: (kernelId: string) => string | undefined }) {
