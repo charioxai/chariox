@@ -76,4 +76,22 @@ class ClipboardTests(unittest.TestCase):
     def test_input_has_no_clipboard_owner_gate(self):
         self.assertFalse(hasattr(m,'input_admission'))
 
+    def test_malformed_snapshot_and_process_shapes_fail_closed(self):
+        p,t,a,o,c=self.setup()
+        for bad_snapshot in [None, 'bad', {}, {'available':'true','complete':True,'traversed':True,'nodes':[{'pid':77}]},
+                             {'available':True,'complete':'true','traversed':True,'nodes':[{'pid':77}]},
+                             {'available':True,'complete':True,'traversed':True,'nodes':'not-a-list'}]:
+            a.snapshot.return_value=bad_snapshot
+            with patch('Xlib.display.Display',return_value=c),patch.object(m.subprocess,'run') as read:
+                self.assertIsNone(m.public_clipboard([p],a))
+                read.assert_not_called()
+        self.assertIsNone(m.public_clipboard('not-a-list',a))
+        self.assertIsNone(m.clipboard_source(c,'not-a-list',t,a))
+        self.assertIsNone(m.clipboard_source(c,[p],None,a))
+        self.assertIsNone(m.clipboard_source(c,[p],{**t,'available':'yes'},a))
+        self.assertIsNone(m.clipboard_source(c,[p],{**t,'nodes':'bad'},a))
+        self.assertIsNone(m.clipboard_source(c,['bad',{'pid':77,'started':''}],t,a))
+        self.assertIsNone(m.clipboard_source(c,[{'pid':77,'started':123}],t,a))
+        self.assertEqual(m.clipboard_source(c,['bad',p],{**t,'nodes':['bad',{'pid':77}]},a),(99,77,'1'))
+
 if __name__=='__main__':unittest.main()
