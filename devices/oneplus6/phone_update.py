@@ -21,7 +21,7 @@ import time
 from dataclasses import dataclass, replace
 
 
-KIOSK_MODULES = ("kiosk_proximity.py", "kiosk_screen.py", "kiosk_toplevel.py", "kiosk_wifi.py")
+KIOSK_MODULES = ("kiosk_bootstrap.py", "kiosk_proximity.py", "kiosk_screen.py", "kiosk_toplevel.py", "kiosk_wifi.py")
 KIOSK_SQUEEKBOARD_LAYOUTS = ("us.yaml", "email/us.yaml")
 BROWSER_DESKTOP_TOOLS = (
     ("Xvfb", "xvfb"),

@@ -193,7 +193,9 @@ check "CHARIOX_KIOSK_AT_SPI=1 adds local_wifi=1 without a fragment" "[ \"\$(app_
 touch /tmp/kh/.chariox/kernels/active/kernel-4567ef01.json
 check "two installations: no machine id guessed" "[ \"\$(app_url_for 'https://a.test/?kiosk=1')\" = 'https://a.test/?kiosk=1' ]"
 check "two installations with CHARIOX_KIOSK_AT_SPI=1: no machine id or local_wifi guessed" "[ \"\$(app_url_for 'https://a.test/?kiosk=1' 1)\" = 'https://a.test/?kiosk=1' ]"
+check "kiosk_bootstrap.py installed" "[ -f /usr/local/libexec/chariox/kiosk_bootstrap.py ]"
 check "kiosk_toplevel.py installed" "[ -f /usr/local/libexec/chariox/kiosk_toplevel.py ]"
+check "kiosk loopback bootstrap offline tests pass" "python3 /src/test/kiosk-fast-startup.py --offline >/dev/null 2>&1"
 check "kiosk_toplevel unit tests pass" "python3 -m unittest /src/test/kiosk-toplevel-test.py >/dev/null 2>&1"
 check "wide-spacebar squeekboard layouts installed" "[ -f /usr/local/share/chariox/squeekboard/keyboards/us.yaml ] && [ -f /usr/local/share/chariox/squeekboard/keyboards/email/us.yaml ] && grep -q 'spaceline:' /usr/local/share/chariox/squeekboard/keyboards/us.yaml"
 check "kiosk-session omits --force-renderer-accessibility by default and enables it only with CHARIOX_KIOSK_AT_SPI=1" "grep -q 'CHARIOX_KIOSK_AT_SPI' /usr/local/libexec/chariox/kiosk-session && ! grep -q '^[^#]*--force-renderer-accessibility --ozone-platform=wayland' /usr/local/libexec/chariox/kiosk-session"
