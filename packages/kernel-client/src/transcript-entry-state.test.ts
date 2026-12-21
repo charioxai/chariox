@@ -658,6 +658,28 @@ test("transcriptRetentionSlice reports unchanged entries", () => {
   assert.deepEqual(slice.kept.map((item) => item.id), [1])
 })
 
+test("transcript entry id and turn id helpers ignore non-finite or negative values", () => {
+  assert.deepEqual(
+    reindexTranscriptEntries([entry(1, "user", "a"), entry(2, "assistant", "b")], Number.NaN).map((e) => e.id),
+    [1, 2],
+  )
+  assert.equal(computeCurrentTranscriptTurnId([
+    entry(1, "user", "ok", { turnId: 2 }),
+    entry(2, "user", "bad", { turnId: Number.NaN }),
+    entry(3, "user", "neg", { turnId: -1 }),
+  ]), 2)
+  assert.equal(computeNextTranscriptTurnId([
+    entry(1, "user", "ok", { turnId: 3 }),
+    entry(2, "user", "bad", { turnId: Number.NaN }),
+    entry(3, "user", "inf", { turnId: Number.POSITIVE_INFINITY }),
+  ]), 4)
+  assert.equal(computeMaxTranscriptEntryId([
+    entry(5, "user", "ok"),
+    entry(Number.NaN, "assistant", "bad"),
+    entry(Number.POSITIVE_INFINITY, "assistant", "inf"),
+  ]), 5)
+})
+
 function entry(
   id: number,
   role: string,

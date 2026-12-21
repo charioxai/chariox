@@ -182,6 +182,10 @@ export function resolveVisibleTranscriptAgentId(
   return splitMode ? (primaryAgentId ?? focusedAgentId) : focusedAgentId
 }
 
+function ownProp<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined
+}
+
 export function sessionRuntimeTransitionState(
   options: SessionRuntimeTransitionOptions,
 ): SessionRuntimeTransitionState {
@@ -224,11 +228,11 @@ export function sessionRuntimeTransitionState(
       legacyAgentBusy
         || agent.id === nextStreamingAgentId
         || sessionAgentHasTurnWork(options.nextSession, agent.id)
-        ? (options.currentAgentActivityLabels[agent.id] ?? null)
+        ? (ownProp(options.currentAgentActivityLabels, agent.id) ?? null)
         : null
   }
   const nextFocusedActivityLabel = nextFocusedAgentId
-    ? nextAgentActivityLabels[nextFocusedAgentId] ?? null
+    ? ownProp(nextAgentActivityLabels, nextFocusedAgentId) ?? null
     : null
 
   return {
@@ -268,7 +272,7 @@ export function readAgentBusyLatch(
   latches: Record<string, boolean>,
   agentId: string | null | undefined,
 ): boolean {
-  return agentId ? (latches[agentId] ?? false) : false
+  return agentId ? (ownProp(latches, agentId) ?? false) : false
 }
 
 export function nextAgentBusyLatches(
@@ -276,7 +280,7 @@ export function nextAgentBusyLatches(
   agentId: string | null | undefined,
   busy: boolean,
 ): Record<string, boolean> {
-  if (!agentId || (current[agentId] ?? false) === busy) {
+  if (!agentId || (ownProp(current, agentId) ?? false) === busy) {
     return current
   }
   if (busy) {
@@ -316,7 +320,7 @@ export function nextAgentActivityLabels(
   }
   return {
     ...current,
-    [agentId]: nextLabel ?? (preserveCurrent ? (current[agentId] ?? null) : null),
+    [agentId]: nextLabel ?? (preserveCurrent ? (ownProp(current, agentId) ?? null) : null),
   }
 }
 
@@ -387,7 +391,7 @@ export function deriveAllAgentsBusyState(options: {
     const isBusy = (options.submitting && options.submittingAgentId === agentId)
       || sessionAgentHasTurnWork(options.session, agentId)
       || options.streamingAgentId === agentId
-      || Boolean(options.agentActivityLabels[agentId])
+      || Boolean(ownProp(options.agentActivityLabels, agentId))
       || readAgentBusyLatch(options.agentBusyLatches, agentId)
       || (allowLegacyProcessing && agentLegacyProcessingStateIsBusy(agent))
     return { id: agentId, busy: isBusy }
@@ -422,12 +426,16 @@ export function sessionAuthoritativeIdleTransitionState(
 export function turnCompletionDelayMs(options: TurnCompletionDelayInput): number | null {
   if (
     sessionHasTurnWork(options.session)
-    || options.pendingTerminalRecordCount > 0
+    || (Number.isFinite(options.pendingTerminalRecordCount) && options.pendingTerminalRecordCount > 0)
     || options.pendingTerminalRecordFlush
   ) {
     return null
   }
-  return Math.max(0, options.quietWindowMs - Math.max(0, options.now - options.lastTurnActivityAt))
+  const quietWindowMs = Number.isFinite(options.quietWindowMs) ? Math.max(0, options.quietWindowMs) : 0
+  const elapsedMs = Number.isFinite(options.now) && Number.isFinite(options.lastTurnActivityAt)
+    ? Math.max(0, options.now - options.lastTurnActivityAt)
+    : 0
+  return Math.max(0, quietWindowMs - elapsedMs)
 }
 
 export function providerActivityRuntimeTransition(active: boolean): ProviderActivityRuntimeTransition {
