@@ -38,3 +38,19 @@ test("MP-08/MP-09/MP-10/MP-11 A03 wake list shows proof of life and receipts", (
   assert.match(fired!, /fired 12:00:01Z delivered 12:00:02Z acked 12:00:09Z \(handled\)/)
   assert.deepEqual(formatAgentWakeLines(session, "other"), ["no wakes"])
 })
+
+test("MP-08/MP-11 wake formatting and next-wake selection handle out-of-range and non-finite timestamps without throwing", () => {
+  const session = { agent_wakes: [
+    wake({ id: "bad-neg", next_due_ms: -1e16, last_fired_at_ms: -1e16, last_delivered_at_ms: Number.NEGATIVE_INFINITY }),
+    wake({ id: "bad-nan", next_due_ms: Number.NaN }),
+    wake({ id: "valid", next_due_ms: Date.UTC(2026, 9, 7, 12, 30) }),
+  ] } as RuntimeSession
+  assert.equal(sessionAgentNextWake(session, "agent")?.id, "bad-neg")
+  const sessionNaN = { agent_wakes: [
+    wake({ id: "bad-nan", next_due_ms: Number.NaN }),
+    wake({ id: "valid", next_due_ms: Date.UTC(2026, 9, 7, 12, 30) }),
+  ] } as RuntimeSession
+  assert.equal(sessionAgentNextWake(sessionNaN, "agent")?.id, "valid")
+  const [line] = formatAgentWakeLines(session, "agent")
+  assert.match(line!, /next - .*fired - delivered - acked -/)
+})

@@ -4,11 +4,15 @@ import type { AgentWake, RuntimeSession } from "./kernel-types-session.js"
 const ARMED = new Set(["scheduled", "starting", "running", "cancelling"])
 
 function clock(ms: number | null | undefined): string {
-  return ms && Number.isFinite(ms) && ms < 8.64e15 ? new Date(ms).toISOString().slice(11, 19) + "Z" : "-"
+  return typeof ms === "number" && ms !== 0 && Number.isFinite(ms) && Math.abs(ms) <= 8.64e15
+    ? new Date(ms).toISOString().slice(11, 19) + "Z"
+    : "-"
 }
 
 function instant(ms: number): string {
-  return ms < 8.64e15 ? new Date(ms).toISOString().slice(0, 19).replace("T", " ") + "Z" : "-"
+  return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15
+    ? new Date(ms).toISOString().slice(0, 19).replace("T", " ") + "Z"
+    : "-"
 }
 
 export function sessionAgentWakes(session: RuntimeSession | null | undefined, agentId: string | null): AgentWake[] {
@@ -17,7 +21,9 @@ export function sessionAgentWakes(session: RuntimeSession | null | undefined, ag
 
 export function sessionAgentNextWake(session: RuntimeSession | null | undefined, agentId: string): AgentWake | null {
   const armed = sessionAgentWakes(session, agentId).filter((wake) => ARMED.has(wake.state))
-  return armed.filter((wake) => wake.next_due_ms !== null).sort((a, b) => a.next_due_ms! - b.next_due_ms!)[0]
+  return armed
+    .filter((wake) => typeof wake.next_due_ms === "number" && Number.isFinite(wake.next_due_ms))
+    .sort((a, b) => a.next_due_ms! - b.next_due_ms!)[0]
     ?? armed[0] ?? null
 }
 
