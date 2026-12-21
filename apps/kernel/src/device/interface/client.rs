@@ -41,6 +41,11 @@ impl PackClient {
         self
     }
 
+    /// How long one request may take on this client.
+    pub fn limit(&self) -> Duration {
+        self.limit
+    }
+
     pub fn service(&self) -> Service {
         self.service
     }

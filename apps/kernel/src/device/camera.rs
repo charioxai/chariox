@@ -25,7 +25,7 @@ use tokio::sync::watch;
 
 const MAX_TIMER_SECONDS: u8 = 10;
 const MIN_VIDEO_SECONDS: u8 = 1;
-const MAX_VIDEO_SECONDS: u8 = 30;
+pub(super) const MAX_VIDEO_SECONDS: u8 = 30;
 const DEFAULT_VIDEO_SECONDS: u8 = 3;
 const DEFAULT_GALLERY_LIMIT: usize = 60;
 const MAX_GALLERY_LIMIT: usize = 200;

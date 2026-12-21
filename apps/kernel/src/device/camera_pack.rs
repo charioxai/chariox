@@ -12,9 +12,16 @@ use base64::Engine as _;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub(crate) struct SocketCameraBackend {
     client: PackClient,
+}
+
+/// A video request records for up to the longest clip the kernel accepts, then encodes and sends it: its deadline is
+/// that recording time on top of the client's normal request limit.
+fn video_limit(request_limit: Duration) -> Duration {
+    request_limit + Duration::from_secs(u64::from(super::camera::MAX_VIDEO_SECONDS))
 }
 
 impl SocketCameraBackend {
@@ -31,7 +38,17 @@ impl SocketCameraBackend {
         flash: CameraFlashMode,
         seconds: Option<u8>,
     ) -> Result<CaptureOutput, DaemonError> {
-        let capture: camera::Capture = self.client.call(
+        let video_client;
+        let client = if method == camera::VIDEO {
+            video_client = self
+                .client
+                .clone()
+                .with_limit(video_limit(self.client.limit()));
+            &video_client
+        } else {
+            &self.client
+        };
+        let capture: camera::Capture = client.call(
             method,
             camera::CaptureParams {
                 camera_id: camera.id.clone(),
@@ -176,6 +193,7 @@ mod tests {
     use super::*;
     use crate::device_interface::wire::fake::{FakePack, FAKE_JPEG};
     use crate::device_interface::Service;
+    use std::time::Duration;
 
     #[test]
     fn cameras_over_the_socket_list_capture_and_save() {
@@ -225,5 +243,58 @@ mod tests {
         assert!(clip_path.exists());
         backend.set_torch(true).unwrap();
         assert!(running.pack.state().torch);
+    }
+
+    /// A pack that takes longer than a normal request to answer a video (it records first).
+    struct SlowVideo {
+        pack: FakePack,
+        delay: Duration,
+    }
+
+    impl crate::device_interface::wire::server::Handler for SlowVideo {
+        fn handle(
+            &self,
+            service: Service,
+            method: &str,
+            params: &Value,
+        ) -> Result<Value, crate::device_interface::wire::ErrorBody> {
+            if method == camera::VIDEO {
+                std::thread::sleep(self.delay);
+            }
+            crate::device_interface::wire::server::Handler::handle(
+                &self.pack, service, method, params,
+            )
+        }
+    }
+
+    #[test]
+    fn a_longest_video_may_answer_after_the_normal_request_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("camera.sock");
+        let limit = Duration::from_millis(200);
+        let _server = crate::device_interface::wire::server::spawn(
+            &socket,
+            Arc::new(SlowVideo {
+                pack: FakePack::serving(&[Service::Camera]),
+                delay: limit * 4,
+            }),
+        )
+        .unwrap();
+        let backend =
+            SocketCameraBackend::new(PackClient::new(Service::Camera, &socket).with_limit(limit));
+        let cameras = backend.discover_cameras().unwrap();
+        let clip_path = dir.path().join("clip.mp4");
+        let clip = backend
+            .capture_video(
+                &cameras[0],
+                cameras[0].resolutions[0],
+                10,
+                CameraFlashMode::Off,
+                30, // the longest clip the kernel accepts
+                &clip_path,
+            )
+            .unwrap();
+        assert!(clip_path.exists());
+        assert!(clip.size_bytes > 0);
     }
 }
