@@ -65,11 +65,8 @@ type Result<T> = std::result::Result<T, PreparationError>;
 pub(crate) struct PreparedAppPackage {
     owner: String,
     candidate: VerifiedInstallCandidate,
-    #[allow(
-        dead_code,
-        reason = "Keep the owned release directory pinned with its verified candidate until installation"
-    )]
-    release: StagedRelease,
+    // Keep the owned release directory pinned with its verified candidate until installation.
+    _release: StagedRelease,
 }
 
 impl PreparedAppPackage {
@@ -81,12 +78,12 @@ impl PreparedAppPackage {
     #[cfg(test)]
     pub(crate) fn directory(&self, trusted_owner: &str) -> Result<&File> {
         self.require_owner(trusted_owner)?;
-        Ok(&self.release.directory)
+        Ok(&self._release.directory)
     }
 
     #[cfg(test)]
     pub(crate) fn reused(&self) -> bool {
-        self.release.reused
+        self._release.reused
     }
 
     fn require_owner(&self, owner: &str) -> Result<()> {
@@ -409,7 +406,7 @@ impl AppPackagePreparation {
         Ok(PreparedAppPackage {
             owner: owner.into(),
             candidate,
-            release,
+            _release: release,
         })
     }
 }

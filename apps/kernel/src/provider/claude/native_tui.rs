@@ -22,10 +22,6 @@ pub(crate) const CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS: u64 = 300;
 /// handler): past the longest a provider terminal holds a card, the interaction
 /// timeout and a forwarded interaction's relay buffer, so whatever the kernel
 /// settles the card with finds it waiting. The kernel always settles first.
-#[allow(
-    dead_code,
-    reason = "Retains the compile-time ordering check against the native hook timeout"
-)]
 pub(crate) const CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS: u64 =
     crate::runtime::native_interaction_bridge::PROVIDER_TERMINAL_HOLD_LIMIT_SECS
         + CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS

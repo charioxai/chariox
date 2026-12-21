@@ -34,20 +34,13 @@ pub(crate) enum AppPublisherMutation {
     BindDevIdentity {
         public_key: [u8; 32],
     },
-    #[allow(
-        dead_code,
-        reason = "Keep the existing typed writer operation or receipt payload for API and regression compatibility"
-    )]
     Enroll {
         publisher: TrustedPublisher,
         expected_revision: u64,
         decision: TrustDecision,
         now_ms: u64,
     },
-    #[allow(
-        dead_code,
-        reason = "Keep the existing typed writer operation or receipt payload for API and regression compatibility"
-    )]
+    #[cfg(test)]
     Revoke {
         publisher_id: String,
         key_id: String,
@@ -217,6 +210,7 @@ pub(super) fn execute(connection: &mut Connection, request: AppPublisherRequest)
             now_ms,
             check,
         ),
+        #[cfg(test)]
         AppPublisherMutation::Revoke {
             publisher_id,
             key_id,
