@@ -190,6 +190,41 @@ describe('Mail Settings Host OAuth UI payload and typed error guidance', () => {
     );
   });
 
+  it('a sign-in whose tab was closed ends exactly as if Cancel sign-in was tapped', async () => {
+    const endState = async (end) => {
+      let status = { flow_id: 'oauth-flow-1', status: 'awaiting_callback' };
+      let out;
+      await withSettingsForm(
+        async (method) => {
+          if (method === 'chariox.oauth.status') return status;
+          if (method === 'chariox.oauth.cancel') return { flow_id: 'oauth-flow-1', status: 'failed', error_code: 'cancelled' };
+          return undefined;
+        },
+        async ({ oauthBtn, intervals, setupPanel, calls }) => {
+          await oauthBtn.click();
+          if (end === 'tab-closed') {
+            status = { flow_id: 'oauth-flow-1', status: 'failed', error_code: 'cancelled' };
+            await [...intervals.values()][0]();
+          } else {
+            await walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Cancel sign-in')[0].click();
+          }
+          out = {
+            polling: intervals.size,
+            status: walk(setupPanel, (n) => n.className === 'setup-status')[0].textContent,
+            error: walk(setupPanel, (n) => n.className === 'setup-error')[0].textContent,
+            cancelHidden: walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Cancel sign-in')[0].classList.contains('hidden'),
+            signInEnabled: !oauthBtn.disabled,
+            registered: calls.filter((c) => c.method === 'mail_account_register').length,
+          };
+        },
+      );
+      return out;
+    };
+    const closed = await endState('tab-closed');
+    assert.deepEqual(closed, await endState('cancel-tapped'));
+    assert.deepEqual(closed, { polling: 0, status: 'Sign-in was cancelled.', error: '', cancelHidden: true, signInEnabled: true, registered: 0 });
+  });
+
   it('a failed sign-in no longer says to finish signing in', async () => {
     await withSettingsForm(
       async (method) =>

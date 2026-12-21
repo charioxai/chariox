@@ -1394,6 +1394,223 @@ mod tests {
         );
     }
 
+    struct ClientConfiguredVault;
+    impl OAuthVaultFlowStore for ClientConfiguredVault {
+        fn load_client_config(
+            &self,
+            _vault_key: &str,
+        ) -> Option<crate::runtime::app_oauth::OAuthClientVaultConfig> {
+            Some(crate::runtime::app_oauth::OAuthClientVaultConfig {
+                client_id: "row1379-test-client".into(),
+                client_secret: None,
+            })
+        }
+        fn store_oauth_credential(
+            &self,
+            _credential_id: &str,
+            _allowed_hosts: &[String],
+            _username: Option<&str>,
+            _credential: &crate::runtime::app_oauth::StoredOAuthCredential,
+        ) -> Result<(), OAuthError> {
+            Ok(())
+        }
+    }
+
+    /// Row 1379 (mobian cell 2): the person closes Google's sign-in tab while Mail waits.
+    /// (a) Mail's add ends as `cancelled`, as if Cancel sign-in was tapped;
+    /// (b) the screen goes back to Mail, the App that asked for the sign-in, not to whatever App
+    /// was open before the Browser (Files on the phone). While the tab is open nothing happens.
+    #[tokio::test]
+    async fn closing_the_sign_in_tab_cancels_the_add_and_returns_to_the_app_that_asked() {
+        let worktree = crate::test_support::TestWorktree::new("oauth-r1379-close");
+        let config = crate::config::DaemonConfig::for_tests()
+            .with_session_history_root(worktree.path().join("history"));
+        let app = crate::DaemonApp::bootstrap(config).unwrap();
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            2,
+        );
+        let state = router.runtime_state().clone();
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID.to_owned();
+        let user = state.provider_account_authority_owner_user_id(&owner);
+
+        // The person's Browser: the sign-in tab is listed until the file `closed` exists.
+        let root = worktree.path().join("browser");
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("r1379-controller.sh");
+        std::fs::write(&script, r##"set -eu
+while IFS= read -r request; do
+ printf '%s\n' "$request" >> "$1/requests.log"
+ id=${request#*:}; id=${id%%,*}
+ if test -e "$1/closed"; then tabs='[{"tab_id":"host-tab-files","document_id":"d0"}]'; else tabs='[{"tab_id":"host-tab-files","document_id":"d0"},{"tab_id":"host-tab-signin","document_id":"d1"}]'; fi
+ case "$request" in
+  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+  *'"method":"host.revoke_subscriptions"'*|*'"method":"host.downloads.cleanup"'*|*'"method":"host.protect"'*|*'"method":"host.computer.retire"'*|*'"method":"host.browser.retire_input"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+  *'"op":"state_signal"'*) sleep 0.05; printf '{"id":%s,"ok":true,"result":{"signal":1}}\n' "$id" ;;
+  *'"op":"open"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"host-tab-signin","tabs":%s}}\n' "$id" "$tabs" ;;
+  *'"op":"close"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":%s}}\n' "$id" "$tabs" ;;
+  *'"op":"popup_region"'*) printf '{"id":%s,"ok":true,"result":{"state":"unavailable","reason":"Browser restarted"}}\n' "$id" ;;
+  *'"op":"start"'*|*'"op":"state"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":%s,"_state_signal":1}}\n' "$id" "$tabs" ;;
+  *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+ esac
+done
+"##).unwrap();
+        state
+            .owned
+            .kernel_browser_host
+            .install_fixture_backend(&user, &script, &root);
+        state
+            .owned
+            .kernel_browser_host
+            .protected_request(
+                &user,
+                None,
+                "host.browser",
+                serde_json::json!({"op":"start"}),
+                serde_json::json!({"unknown":false,"values":[],"targets":[]}),
+            )
+            .unwrap();
+
+        // The phone's screen: it answers every UI action and records them.
+        let client = UiClient {
+            id: "phone-client-r1379".into(),
+            person: owner.clone(),
+        };
+        let mut stream = state
+            .ui_surfaces
+            .open_stream("sub-r1379-close", &client, "pub-key-1")
+            .expect("open ui surface stream");
+        let registrations: Vec<_> = crate::runtime::ui_surface::catalogue()
+            .iter()
+            .filter(|a| a.name == "app.open" || a.name == "app.open_installed")
+            .cloned()
+            .collect();
+        state
+            .ui_surfaces
+            .register(
+                &client,
+                crate::local::RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-r1379-close".into(),
+                    name: "Phone".into(),
+                    kind: crate::local::UiSurfaceKind::Phone,
+                    registrations,
+                    state: serde_json::json!({ "focused_at_ms": 100 }),
+                },
+            )
+            .expect("register phone ui surface");
+        let seen = Arc::new(std::sync::Mutex::new(
+            Vec::<(String, serde_json::Value)>::new(),
+        ));
+        let recorded = Arc::clone(&seen);
+        let surfaces = state.ui_surfaces.clone();
+        let answering = client.clone();
+        let responder = tokio::spawn(async move {
+            while let Some(event) = stream.events.recv().await {
+                if let crate::transport::kernel_protocol::KernelEvent::UiActionRequested {
+                    call_id,
+                    action,
+                    input,
+                    ..
+                } = event
+                {
+                    recorded.lock().unwrap().push((action, input));
+                    let _ = surfaces.answer(
+                        &answering,
+                        crate::local::AnswerUiActionRequest {
+                            call_id,
+                            ok: true,
+                            value: Some(serde_json::json!({ "opened": true })),
+                            code: None,
+                            message: None,
+                        },
+                    );
+                }
+            }
+        });
+
+        let flows = state.app_control().oauth_flows();
+        let started = flows
+            .start_flow(
+                crate::runtime::app_oauth::StartOAuthFlowParams {
+                    owner: owner.clone(),
+                    installation_id: "app_374e367c".into(),
+                    provider_id: "google".into(),
+                    vault_credential_id: "mail-oauth-google-r1379".into(),
+                    scopes: vec!["https://mail.google.com/".into()],
+                    allowed_hosts: vec!["imap.gmail.com".into()],
+                    login_hint: Some("miguel@gmail.com".into()),
+                    callback_timeout: Some(Duration::from_secs(300)),
+                },
+                Arc::new(ClientConfiguredVault),
+            )
+            .await
+            .expect("the sign-in starts");
+        let mut spec = sample_oauth_spec(Some(client.clone()));
+        spec.owner = owner.clone();
+        spec.flow_id = started.flow_id.clone();
+        spec.authorization_url = started.authorization_url.clone();
+        let presenting = {
+            let state = state.clone();
+            tokio::spawn(async move { state.run_app_oauth_presentation(spec).await })
+        };
+
+        // Browser comes forward with the page; while the tab stays open, the add keeps waiting.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("Browser is brought forward");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(
+            flows.get_flow(&owner, &started.flow_id).unwrap().state,
+            OAuthFlowState::AwaitingCallback,
+            "an open sign-in tab keeps the add waiting"
+        );
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![(
+                "app.open".to_owned(),
+                serde_json::json!({ "app": "browser" })
+            )]
+        );
+
+        // The person closes the sign-in tab.
+        std::fs::write(root.join("closed"), "closed\n").unwrap();
+        tokio::time::timeout(Duration::from_secs(15), presenting)
+            .await
+            .expect("closing the sign-in tab ends the sign-in")
+            .unwrap();
+
+        // (a) The add ends as a cancel: Mail shows its cancelled state, as after Cancel sign-in.
+        let ended = flows.get_flow(&owner, &started.flow_id).unwrap();
+        assert_eq!(ended.state, OAuthFlowState::Failed);
+        assert_eq!(ended.error_code.as_deref(), Some("cancelled"));
+        // (b) The screen goes back to Mail (its installation on this machine), not the previous App.
+        let daemon_id = state.owned.config_projection.snapshot().daemon_id;
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![
+                (
+                    "app.open".to_owned(),
+                    serde_json::json!({ "app": "browser" })
+                ),
+                (
+                    "app.open_installed".to_owned(),
+                    serde_json::json!({ "app": "app_374e367c", "machine": daemon_id }),
+                ),
+            ]
+        );
+        // The tab is already gone: the kernel does not try to close it (that would restart a stopped Browser).
+        let requests = std::fs::read_to_string(root.join("requests.log")).unwrap();
+        assert!(
+            !requests.contains(r#""op":"close""#),
+            "no close for a tab that is gone"
+        );
+        responder.abort();
+    }
+
     #[test]
     fn oauth_return_to_calling_app_skips_abandoned_callback_timeout() {
         let base_snapshot = |state: OAuthFlowState, error_code: Option<&str>| OAuthFlowSnapshot {
