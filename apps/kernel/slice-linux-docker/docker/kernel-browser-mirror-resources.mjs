@@ -9,10 +9,17 @@ function resourceType(bytes) {
   if(bytes.length>=24&&bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) {type='image/png';w=bytes.readUInt32BE(16);h=bytes.readUInt32BE(20);}
   else if(bytes.length>=10&&['GIF87a','GIF89a'].includes(bytes.toString('ascii',0,6))) {type='image/gif';w=bytes.readUInt16LE(6);h=bytes.readUInt16LE(8);}
   else if(bytes[0]===255&&bytes[1]===216&&bytes[2]===255) {
-    for(let at=2;at+4<bytes.length;) {
-      if(bytes[at++]!==255)break;const marker=bytes[at++];if(marker===217||marker===218)break;
+    for(let at=2;at<bytes.length;) {
+      if(bytes[at]!==255)break;
+      while(at<bytes.length&&bytes[at]===255)at++;
+      if(at>=bytes.length)break;
+      const marker=bytes[at++];
+      if(marker===217||marker===218)break;
+      if(marker===1||(marker>=208&&marker<=215))continue;
+      if(at+2>bytes.length)break;
       const length=bytes.readUInt16BE(at);if(length<2||at+length>bytes.length)break;
-      if([192,193,194,195,197,198,199,201,202,203,205,206,207].includes(marker)&&length>=7){type='image/jpeg';h=bytes.readUInt16BE(at+3);w=bytes.readUInt16BE(at+5);break;}at+=length;
+      if([192,193,194,195,197,198,199,201,202,203,205,206,207].includes(marker)&&length>=7){type='image/jpeg';h=bytes.readUInt16BE(at+3);w=bytes.readUInt16BE(at+5);break;}
+      at+=length;
     }
   } else if(bytes.length>=30&&bytes.toString('ascii',0,4)==='RIFF'&&bytes.toString('ascii',8,12)==='WEBP') {
     const kind=bytes.toString('ascii',12,16);
@@ -45,10 +52,12 @@ export async function materializeMirrorResources(connection,sessionId,descriptor
     const bytes=Buffer.from(body.content,'base64'),mime_type=resourceType(bytes);
     if(!mime_type || !mime_type.startsWith(item.kind==='font'?'font/':'image/')) {mapped.set(item.key,null);continue;}
     const resource_id=createHash('sha256').update(bytes).digest('hex');
-    if(!resources.has(resource_id)) {
+    let resource=resources.get(resource_id);
+    if(!resource) {
       total+=bytes.length;if(total>2*1024*1024) throw new Error('MP-11: mirror resource bytes');
-      const resource={resource_id,mime_type,data_base64:bytes.toString('base64')};resources.set(resource_id,resource);cache.set(item.url,resource);
+      resource={resource_id,mime_type,data_base64:bytes.toString('base64')};resources.set(resource_id,resource);
     }
+    cache.set(item.url,resource);
     mapped.set(item.key,resource_id);
   }
   return {mapped,resources};
