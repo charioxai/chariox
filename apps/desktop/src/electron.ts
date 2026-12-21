@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { app, BrowserWindow, dialog, Menu, session, shell, type MenuItemConstructorOptions, type WebContents } from "electron"
 import {
+  buildContextMenuSpec,
+  buildElectronMenuSpec,
   createElectronSecurityPolicy,
+  isBenignLoadAbort,
   parseElectronLaunchOptions,
+  resolveActivateMode,
   resolveElectronLaunchTarget,
+  shouldRecoverLocalReload,
+  type ElectronMenuAction,
+  type ElectronMenuItemSpec,
   type ElectronSecurityPolicy,
 } from "./electron-policy.js"
 import { machineAddress } from "./local-launch.js"
@@ -14,8 +21,23 @@ const WINDOW_WEB_PREFERENCES = {
   nodeIntegration: false,
 } as const
 
-function guardWebContents(contents: WebContents, policy: ElectronSecurityPolicy): void {
+function toElectronMenuItem(
+  item: ElectronMenuItemSpec,
+  actions?: Readonly<Record<ElectronMenuAction, () => void>>,
+): MenuItemConstructorOptions {
+  if ("type" in item) return { type: item.type }
+  if ("role" in item) return { role: item.role }
+  const click = actions?.[item.action]
+  return click ? { label: item.label, click } : { label: item.label }
+}
+
+function guardWebContents(
+  contents: WebContents,
+  policy: ElectronSecurityPolicy,
+  hooks: { readonly recoverLocalReload: (target: WebContents) => Promise<void> },
+): void {
   const guard = policy.createWebContentsGuard()
+  let retriedLocalReload = false
   // Electron never embeds a general-purpose browser or <webview>; Room browser tabs render
   // the shared kernel browser feed inside @chariox/ui identically to web and phone.
   contents.on("will-attach-webview", event => {
@@ -37,6 +59,30 @@ function guardWebContents(contents: WebContents, policy: ElectronSecurityPolicy)
   })
   contents.on("did-navigate", (_event, url) => {
     guard.onDidNavigate(url)
+  })
+  contents.on("did-finish-load", () => {
+    retriedLocalReload = false
+  })
+  contents.on("did-fail-load", (_event, errorCode, _errorDescription, validatedUrl, isMainFrame) => {
+    if (!shouldRecoverLocalReload({
+      isMainFrame,
+      errorCode,
+      validatedUrl,
+      localOrigin: policy.getLocalOrigin(),
+      alreadyRetried: retriedLocalReload,
+    })) {
+      return
+    }
+    retriedLocalReload = true
+    void hooks.recoverLocalReload(contents).catch(() => {})
+  })
+  contents.on("context-menu", (_event, params) => {
+    const spec = buildContextMenuSpec({
+      isEditable: params.isEditable,
+      selectionText: params.selectionText,
+    })
+    if (spec.length === 0) return
+    Menu.buildFromTemplate(spec.map(item => toElectronMenuItem(item))).popup()
   })
   contents.setWindowOpenHandler(({ url }) => {
     const decision = guard.onWindowOpen(url)
@@ -81,78 +127,18 @@ function createCharioxWindow(): BrowserWindow {
   })
 }
 
-function installApplicationMenu(actions: {
-  readonly openLocal: () => void
-  readonly openCloud: () => void
-}): void {
-  const isMac = process.platform === "darwin"
-  const template: MenuItemConstructorOptions[] = [
-    ...(isMac
-      ? [{
-          label: app.name,
-          submenu: [
-            { role: "about" as const },
-            { type: "separator" as const },
-            { label: "Open Local Machine", click: actions.openLocal },
-            { label: "Open Cloud Account", click: actions.openCloud },
-            { type: "separator" as const },
-            { role: "hide" as const },
-            { role: "hideOthers" as const },
-            { role: "unhide" as const },
-            { type: "separator" as const },
-            { role: "quit" as const },
-          ],
-        }]
-      : [{
-          label: "File",
-          submenu: [
-            { label: "Open Local Machine", click: actions.openLocal },
-            { label: "Open Cloud Account", click: actions.openCloud },
-            { type: "separator" as const },
-            { role: "close" as const },
-            { role: "quit" as const },
-          ],
-        }]),
-    {
-      label: "Edit",
-      submenu: [
-        { role: "undo" },
-        { role: "redo" },
-        { type: "separator" },
-        { role: "cut" },
-        { role: "copy" },
-        { role: "paste" },
-        { role: "selectAll" },
-      ],
-    },
-    {
-      label: "View",
-      submenu: [
-        { role: "reload" },
-        { role: "forceReload" },
-        { type: "separator" },
-        { role: "resetZoom" },
-        { role: "zoomIn" },
-        { role: "zoomOut" },
-        { type: "separator" },
-        { role: "togglefullscreen" },
-      ],
-    },
-    {
-      label: "Window",
-      submenu: [
-        { role: "minimize" },
-        { role: "zoom" },
-        ...(isMac ? [{ type: "separator" as const }, { role: "front" as const }] : [{ role: "close" as const }]),
-      ],
-    },
-  ]
+function installApplicationMenu(actions: Readonly<Record<ElectronMenuAction, () => void>>): void {
+  const template: MenuItemConstructorOptions[] = buildElectronMenuSpec(process.platform, app.name).map(menu => ({
+    label: menu.label,
+    submenu: menu.submenu.map(item => toElectronMenuItem(item, actions)),
+  }))
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
 async function startDesktopApp(): Promise<void> {
   const launchOptions = parseElectronLaunchOptions(process.argv.slice(1), process.env)
   const target = await resolveElectronLaunchTarget(launchOptions, machineAddress)
+  let lastSurfaceMode: "local" | "cloud" = target.mode
   const policy = createElectronSecurityPolicy({
     localOrigin: target.localOrigin,
     controlPlaneOrigin: target.controlPlaneOrigin,
@@ -160,14 +146,37 @@ async function startDesktopApp(): Promise<void> {
 
   installSessionPermissionGuards(policy)
   app.on("web-contents-created", (_event, contents) => {
-    guardWebContents(contents, policy)
+    guardWebContents(contents, policy, {
+      recoverLocalReload: async targetContents => {
+        const freshUrl = await machineAddress()
+        policy.setLocalOrigin(freshUrl.origin)
+        if (!targetContents.isDestroyed()) {
+          await targetContents.loadURL(freshUrl.href).catch(error => {
+            if (!isBenignLoadAbort(error)) throw error
+          })
+        }
+      },
+    })
   })
+
+  const revealWindow = (win: BrowserWindow): void => {
+    if (win.isMinimized()) win.restore()
+    if (!win.isVisible()) win.show()
+    win.focus()
+  }
 
   const openUrlInWindow = async (url: URL): Promise<BrowserWindow> => {
     const existing = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
     const win = existing ?? createCharioxWindow()
-    await win.loadURL(url.href)
-    if (!win.isVisible()) win.show()
+    try {
+      await win.loadURL(url.href)
+    } catch (error) {
+      if (!isBenignLoadAbort(error)) {
+        if (!existing && !win.isDestroyed()) win.destroy()
+        throw error
+      }
+    }
+    revealWindow(win)
     return win
   }
 
@@ -176,13 +185,19 @@ async function startDesktopApp(): Promise<void> {
       const localUrl = await machineAddress()
       policy.setLocalOrigin(localUrl.origin)
       await openUrlInWindow(localUrl)
+      lastSurfaceMode = "local"
     } catch {
       dialog.showErrorBox("Cannot open local machine", "Start Chariox on this machine with the local interface enabled, then try again.")
     }
   }
 
   const openCloud = async (): Promise<void> => {
-    await openUrlInWindow(launchOptions.controlPlaneUrl)
+    try {
+      await openUrlInWindow(launchOptions.controlPlaneUrl)
+      lastSurfaceMode = "cloud"
+    } catch {
+      dialog.showErrorBox("Cannot open Chariox Cloud", "Check your network connection and Chariox Cloud address, then try again.")
+    }
   }
 
   installApplicationMenu({
@@ -191,16 +206,25 @@ async function startDesktopApp(): Promise<void> {
   })
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      void resolveElectronLaunchTarget(launchOptions, machineAddress)
-        .then(next => {
-          if (next.localOrigin) policy.setLocalOrigin(next.localOrigin)
-          return openUrlInWindow(next.url)
-        })
-        .catch(() => {
-          void openUrlInWindow(launchOptions.controlPlaneUrl)
-        })
+    const existing = BrowserWindow.getAllWindows()[0]
+    if (existing) {
+      revealWindow(existing)
+      return
     }
+    const mode = resolveActivateMode(lastSurfaceMode, launchOptions.mode)
+    void resolveElectronLaunchTarget({ ...launchOptions, mode }, machineAddress)
+      .then(async next => {
+        if (next.localOrigin) policy.setLocalOrigin(next.localOrigin)
+        await openUrlInWindow(next.url)
+        lastSurfaceMode = next.mode
+      })
+      .catch(() => {
+        if (launchOptions.mode === "local") {
+          dialog.showErrorBox("Cannot open local machine", "Start Chariox on this machine with the local interface enabled, then try again.")
+        } else {
+          void openCloud()
+        }
+      })
   })
 
   await openUrlInWindow(target.url)

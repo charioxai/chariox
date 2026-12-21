@@ -18,16 +18,28 @@ export {
 } from "./chromium-launcher.js"
 export { startDesktopHost, type DesktopHostOptions, type RunningDesktopHost } from "./desktop-host.js"
 export {
+  buildContextMenuSpec,
+  buildElectronMenuSpec,
   controlPlaneLaunchUrl,
   createElectronSecurityPolicy,
   DEFAULT_CLOUD_CONTROL_PLANE_URL,
+  ELECTRON_ERR_ABORTED,
+  ELECTRON_ERR_CONNECTION_REFUSED,
+  isBenignLoadAbort,
+  MAX_AUTH_ORIGIN_HOPS,
   parseElectronLaunchOptions,
+  resolveActivateMode,
   resolveElectronLaunchTarget,
+  shouldRecoverLocalReload,
   type ElectronLaunchMode,
   type ElectronLaunchOptions,
   type ElectronLaunchTarget,
+  type ElectronMenuAction,
+  type ElectronMenuItemSpec,
+  type ElectronMenuRole,
   type ElectronNavigationDecision,
   type ElectronSecurityPolicy,
+  type ElectronTopMenuSpec,
   type ElectronWebContentsGuard,
   type ElectronWindowOpenDecision,
 } from "./electron-policy.js"

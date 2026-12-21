@@ -2,11 +2,19 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
+  buildContextMenuSpec,
+  buildElectronMenuSpec,
   controlPlaneLaunchUrl,
   createElectronSecurityPolicy,
   DEFAULT_CLOUD_CONTROL_PLANE_URL,
+  ELECTRON_ERR_ABORTED,
+  ELECTRON_ERR_CONNECTION_REFUSED,
+  isBenignLoadAbort,
+  MAX_AUTH_ORIGIN_HOPS,
   parseElectronLaunchOptions,
+  resolveActivateMode,
   resolveElectronLaunchTarget,
+  shouldRecoverLocalReload,
 } from "./electron-policy.js"
 
 test("controlPlaneLaunchUrl normalizes root to /terminal and rejects insecure or credentialed URLs", () => {
@@ -107,4 +115,133 @@ test("Electron security policy allows Connect-an-account Cloud windows and multi
   guard.onDidNavigate("https://chariox.com/terminal")
   assert.equal(guard.onWillNavigate("https://chariox.com/terminal", "https://example.org/"), "open-external")
   assert.equal(guard.onWillNavigate("https://chariox.com/terminal", "file:///tmp/x"), "deny")
+})
+
+test("Electron auth guard follows client-side /auth/ and cross-origin IdP will-navigate hops within hop budget", () => {
+  const policy = createElectronSecurityPolicy({
+    localOrigin: "http://127.0.0.1:41234",
+    controlPlaneOrigin: "https://staging.chariox.com",
+  })
+  const guard = policy.createWebContentsGuard()
+
+  // Client-side navigation (window.location / link) from /auth/login to WorkOS AuthKit stays inside Electron.
+  assert.equal(
+    guard.onWillNavigate("https://staging.chariox.com/auth/login?returnTo=%2Fterminal", "https://chariox.authkit.app/login"),
+    "allow",
+  )
+  assert.equal(guard.activeAuthOrigin, "https://chariox.authkit.app")
+
+  // Clicking "Continue with Google" via form/link (will-navigate, not 302) stays inside Electron.
+  assert.equal(
+    guard.onWillNavigate("https://chariox.authkit.app/login", "https://accounts.google.com/o/oauth2/v2/auth"),
+    "allow",
+  )
+  assert.equal(guard.activeAuthOrigin, "https://accounts.google.com")
+
+  // target="_blank" links during auth (e.g. Privacy Policy) still open in the system browser.
+  assert.equal(guard.onWindowOpen("https://policies.google.com/privacy"), "open-external")
+
+  // Bounded hop budget prevents an active auth flow from turning into general browsing.
+  for (let hop = 3; hop <= MAX_AUTH_ORIGIN_HOPS; hop += 1) {
+    assert.equal(
+      guard.onWillNavigate("https://accounts.google.com/step", `https://idp-${hop}.example.com/auth`),
+      "allow",
+    )
+  }
+  assert.equal(
+    guard.onWillNavigate(`https://idp-${MAX_AUTH_ORIGIN_HOPS}.example.com/auth`, "https://overflow.example.com/browse"),
+    "open-external",
+  )
+
+  // Returning to Cloud callback clears auth state and hop count immediately so later links open externally.
+  assert.equal(
+    guard.onWillRedirect("https://accounts.google.com/o/oauth2/v2/auth", "https://staging.chariox.com/auth/callback?code=ok"),
+    "allow",
+  )
+  assert.equal(guard.activeAuthOrigin, null)
+  guard.onDidNavigate("https://staging.chariox.com/terminal")
+  assert.equal(guard.onWillNavigate("https://staging.chariox.com/terminal", "https://accounts.google.com/"), "open-external")
+})
+
+test("buildElectronMenuSpec wires Cmd+W close, DevTools, Edit roles, and Local/Cloud switchers on macOS and Linux", () => {
+  const macMenus = buildElectronMenuSpec("darwin", "Chariox")
+  const macRoles = macMenus.flatMap(menu => menu.submenu.flatMap(item => "role" in item ? [item.role] : []))
+  const macActions = macMenus.flatMap(menu => menu.submenu.flatMap(item => "action" in item ? [item.action] : []))
+  assert.equal(macMenus[0]?.label, "Chariox")
+  assert.ok(macRoles.includes("close"), "macOS must include role: close so Cmd+W closes the Electron window")
+  assert.ok(macRoles.includes("toggleDevTools"), "macOS View menu must include toggleDevTools")
+  assert.ok(macRoles.includes("pasteAndMatchStyle"), "macOS Edit menu must include pasteAndMatchStyle")
+  assert.ok(macRoles.includes("reload"))
+  assert.deepEqual(macActions, ["openLocal", "openCloud"])
+
+  const linuxMenus = buildElectronMenuSpec("linux", "Chariox")
+  const linuxRoles = linuxMenus.flatMap(menu => menu.submenu.flatMap(item => "role" in item ? [item.role] : []))
+  const linuxActions = linuxMenus.flatMap(menu => menu.submenu.flatMap(item => "action" in item ? [item.action] : []))
+  assert.ok(linuxRoles.includes("close"))
+  assert.ok(linuxRoles.includes("toggleDevTools"))
+  assert.deepEqual(linuxActions, ["openLocal", "openCloud"])
+})
+
+test("buildContextMenuSpec exposes native Cut/Copy/Paste for editable fields and Copy for selections only", () => {
+  const editRoles = buildContextMenuSpec({ isEditable: true, selectionText: "" }).flatMap(item => "role" in item ? [item.role] : [])
+  assert.deepEqual(editRoles, ["undo", "redo", "cut", "copy", "paste", "selectAll"])
+
+  const copyRoles = buildContextMenuSpec({ isEditable: false, selectionText: "hello world" }).flatMap(item => "role" in item ? [item.role] : [])
+  assert.deepEqual(copyRoles, ["copy"])
+
+  assert.deepEqual(buildContextMenuSpec({ isEditable: false, selectionText: "   " }), [])
+})
+
+test("local reload recovery, benign abort detection, and Dock activate mode preserve clean UX", () => {
+  assert.equal(isBenignLoadAbort({ errno: ELECTRON_ERR_ABORTED }), true)
+  assert.equal(isBenignLoadAbort({ code: "ERR_ABORTED" }), true)
+  assert.equal(isBenignLoadAbort({ errno: ELECTRON_ERR_CONNECTION_REFUSED }), false)
+  assert.equal(isBenignLoadAbort(null), false)
+
+  assert.equal(
+    shouldRecoverLocalReload({
+      isMainFrame: true,
+      errorCode: ELECTRON_ERR_CONNECTION_REFUSED,
+      validatedUrl: "http://127.0.0.1:41234/terminal?local_ui=1",
+      localOrigin: "http://127.0.0.1:41234",
+      alreadyRetried: false,
+    }),
+    true,
+  )
+  assert.equal(
+    shouldRecoverLocalReload({
+      isMainFrame: true,
+      errorCode: ELECTRON_ERR_CONNECTION_REFUSED,
+      validatedUrl: "http://127.0.0.1:41234/terminal?local_ui=1",
+      localOrigin: "http://127.0.0.1:41234",
+      alreadyRetried: true,
+    }),
+    false,
+    "recovery must be one-shot so a stopped kernel cannot loop",
+  )
+  assert.equal(
+    shouldRecoverLocalReload({
+      isMainFrame: false,
+      errorCode: ELECTRON_ERR_CONNECTION_REFUSED,
+      validatedUrl: "http://127.0.0.1:41234/terminal?local_ui=1",
+      localOrigin: "http://127.0.0.1:41234",
+      alreadyRetried: false,
+    }),
+    false,
+  )
+  assert.equal(
+    shouldRecoverLocalReload({
+      isMainFrame: true,
+      errorCode: ELECTRON_ERR_CONNECTION_REFUSED,
+      validatedUrl: "https://staging.chariox.com/terminal",
+      localOrigin: "http://127.0.0.1:41234",
+      alreadyRetried: false,
+    }),
+    false,
+  )
+
+  assert.equal(resolveActivateMode("cloud", "auto"), "cloud")
+  assert.equal(resolveActivateMode("local", "auto"), "auto")
+  assert.equal(resolveActivateMode("cloud", "local"), "local")
+  assert.equal(resolveActivateMode("local", "cloud"), "cloud")
 })
