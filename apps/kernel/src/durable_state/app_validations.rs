@@ -98,10 +98,7 @@ pub(crate) enum ValidationCommand {
         now_ms: u64,
     },
     /// Single use: approved and unexpired for exactly this binding.
-    #[allow(
-        dead_code,
-        reason = "Keep the existing typed writer operation or receipt payload for API and regression compatibility"
-    )]
+    #[cfg(test)]
     Consume {
         receipt: EffectReceipt,
         now_ms: u64,
@@ -389,6 +386,7 @@ fn apply(
                 .map_err(storage)?;
             None
         }
+        #[cfg(test)]
         ValidationCommand::Consume { receipt, now_ms } => {
             receipt.consume_in(&transaction, now_ms)?;
             load(&transaction, &receipt.operation_id).map_err(storage)?

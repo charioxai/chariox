@@ -30,7 +30,6 @@ use agent_resolution::parse_prompt_agent_alias_route;
 use command_lane::{AgentCommand, AgentCommandEnvelope, PromptSubmitResponseMode};
 
 #[derive(Clone)]
-#[allow(dead_code)]
 pub(crate) struct AgentRuntime {
     store: AgentRuntimeStore,
     provider_runtime_lanes: ProviderRunOperationLanes,

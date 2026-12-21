@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 #[cfg(all(test, target_os = "linux"))]
 mod sandbox_lifetime_tests;
 mod stdio;
@@ -78,33 +76,6 @@ pub(crate) fn provider_facing_mcp_proxy_configs(
             provider_facing_mcp_proxy_config(server, runtime_mcp_url, runtime_mcp_auth_token)
         })
         .collect()
-}
-
-pub(crate) fn provider_facing_mcp_proxy_configs_with_bearer_env(
-    backing_servers: &[CharioxMcpServerConfig],
-    runtime_mcp_url: Option<&str>,
-    runtime_mcp_auth_token: Option<&str>,
-    bearer_token_env_var: &str,
-) -> Result<Vec<CharioxMcpServerConfig>, DaemonError> {
-    let mut servers = provider_facing_mcp_proxy_configs(
-        backing_servers,
-        runtime_mcp_url,
-        runtime_mcp_auth_token,
-    )?;
-    if runtime_mcp_url.is_some() && runtime_mcp_auth_token.is_some() {
-        for server in &mut servers {
-            if let CharioxMcpTransportConfig::StreamableHttp {
-                bearer_token_env_var: env_var,
-                http_headers,
-                ..
-            } = &mut server.transport
-            {
-                http_headers.remove("Authorization");
-                *env_var = Some(bearer_token_env_var.to_string());
-            }
-        }
-    }
-    Ok(servers)
 }
 
 pub(crate) fn provider_facing_mcp_proxy_url(

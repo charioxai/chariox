@@ -63,7 +63,7 @@ impl WorkspaceClaimGuard {
 }
 
 impl WorkspaceCoordinator {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn acquire_worktree_read_claim(
         &self,
         workspace_id: impl Into<String>,

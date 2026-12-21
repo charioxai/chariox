@@ -12,8 +12,6 @@ use sha2::{Digest, Sha256};
 pub(crate) const OPERATION_PREFIX: &str = "kernel-workflow-entry:";
 #[derive(Debug, Clone)]
 pub(crate) struct WorkflowDispatchIntent {
-    #[allow(dead_code)] // Retain decoded session provenance alongside the dispatch receipt.
-    pub(crate) session_id: String,
     pub(crate) run_id: String,
     pub(crate) node_id: String,
     pub(crate) agent_id: String,
@@ -57,7 +55,7 @@ pub(super) fn insert_in(
                 .map_err(|_| rusqlite::Error::InvalidQuery)?
             )
         );
-        let existing = tx.query_row("SELECT session_id,run_id,node_id,agent_id,operation_id,fingerprint,submitted,queued_json FROM durable_workflow_dispatch_intents WHERE owner_id=?1 AND session_id=?2 AND run_id=?3 AND node_id=?4",params![owner,session,run.id(),node.id()],decode).optional()?;
+        let existing = tx.query_row("SELECT run_id,node_id,agent_id,operation_id,fingerprint,submitted,queued_json FROM durable_workflow_dispatch_intents WHERE owner_id=?1 AND session_id=?2 AND run_id=?3 AND node_id=?4",params![owner,session,run.id(),node.id()],decode).optional()?;
         if let Some(existing) = existing {
             if existing.fingerprint != fingerprint
                 || existing.node_id != node.id()
@@ -82,18 +80,17 @@ fn load(
     session: &str,
     run: &str,
 ) -> rusqlite::Result<Option<WorkflowDispatchIntent>> {
-    connection.query_row("SELECT session_id,run_id,node_id,agent_id,operation_id,fingerprint,submitted,queued_json FROM durable_workflow_dispatch_intents WHERE owner_id=?1 AND session_id=?2 AND run_id=?3 ORDER BY submitted,rowid LIMIT 1",params![owner,session,run],decode).optional()
+    connection.query_row("SELECT run_id,node_id,agent_id,operation_id,fingerprint,submitted,queued_json FROM durable_workflow_dispatch_intents WHERE owner_id=?1 AND session_id=?2 AND run_id=?3 ORDER BY submitted,rowid LIMIT 1",params![owner,session,run],decode).optional()
 }
 fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowDispatchIntent> {
     Ok(WorkflowDispatchIntent {
-        session_id: row.get(0)?,
-        run_id: row.get(1)?,
-        node_id: row.get(2)?,
-        agent_id: row.get(3)?,
-        operation_id: row.get(4)?,
-        fingerprint: row.get(5)?,
-        submitted: row.get(6)?,
-        queued_prompt: serde_json::from_str(&row.get::<_, String>(7)?)
+        run_id: row.get(0)?,
+        node_id: row.get(1)?,
+        agent_id: row.get(2)?,
+        operation_id: row.get(3)?,
+        fingerprint: row.get(4)?,
+        submitted: row.get(5)?,
+        queued_prompt: serde_json::from_str(&row.get::<_, String>(6)?)
             .map_err(|_| rusqlite::Error::InvalidQuery)?,
     })
 }
@@ -114,7 +111,7 @@ impl DurableKernelStateStore {
         session: &str,
     ) -> Result<Option<WorkflowDispatchIntent>, DaemonError> {
         let connection = self.lock_connection("workflow.entry.pending")?;
-        connection.query_row("SELECT i.session_id,i.run_id,i.node_id,i.agent_id,i.operation_id,i.fingerprint,i.submitted,i.queued_json
+        connection.query_row("SELECT i.run_id,i.node_id,i.agent_id,i.operation_id,i.fingerprint,i.submitted,i.queued_json
          FROM durable_workflow_dispatch_intents i JOIN durable_workflow_runs r ON r.owner_id=i.owner_id AND r.session_id=i.session_id AND r.run_id=i.run_id
          WHERE i.owner_id=?1 AND i.session_id=?2 AND i.submitted=0 AND r.status NOT IN ('Completed','Failed','Stopped','Paused') ORDER BY r.created_at_ms,i.run_id LIMIT 1",params![owner,session],decode).optional().map_err(|error|storage_error("read pending workflow entry intent",error))
     }
