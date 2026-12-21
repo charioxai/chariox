@@ -9711,3 +9711,41 @@ test("1394 Wave 93: MachineChip and LiveKernelStatus ignore healthy kernel heart
   assert.ok(statusCommits > baseStatus, "LiveKernelStatus must commit when connectivity changes")
   assert.equal(mountNode.querySelector("[data-connectivity-state]")?.getAttribute("data-connectivity-state"), "reconnecting")
 })
+
+test("1394 Wave 94: favoriteEntries reuses emptyFavoriteEntries and sameFavoriteEntries detects unchanged vs changed pinned sets", async () => {
+  const { readFileSync } = await import("node:fs")
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /sameFavoriteEntries\(favoritesRef\.current, nextFavorites\)/, "TerminalOs must stabilize favorites by value")
+  assert.match(indexSource, /assistantMachinesRef/, "TerminalOs must stabilize assistantMachines by value")
+  assert.match(indexSource, /roomFavoritesRef/, "TerminalOs must stabilize roomFavorites by value")
+  assert.match(indexSource, /pinnedProjectsRef/, "TerminalOs must stabilize pinnedProjects by value")
+
+  const { emptyFavoriteEntries, favoriteEntries, sameFavoriteEntries } = await import("./favorite-entries.js")
+  const { favoriteRoomKey } = await import("@chariox/terminal-os-model")
+  const makeOutline = (roomTitle: string, protocol: number, pinned: boolean) => ([{
+    id: "k1",
+    name: "Phone",
+    connectivity: { state: "connected", protocol },
+    projects: [{
+      id: "p1",
+      name: "Work",
+      pinned,
+      pinnedAtMs: 100,
+      rooms: [{
+        room: { id: "r1", title: roomTitle, pinned, pinnedAtMs: 200 },
+        agents: [],
+        workflows: [],
+      }],
+    }],
+  }]) as never
+
+  assert.equal(favoriteEntries(makeOutline("Alpha", 1041, false), []), emptyFavoriteEntries, "empty favorites must return shared emptyFavoriteEntries singleton")
+  const roomKey = favoriteRoomKey("k1", "r1")
+  const a = favoriteEntries(makeOutline("Alpha", 1041, true), [roomKey])
+  const b = favoriteEntries(makeOutline("Alpha", 1041, true), [roomKey])
+  const renamed = favoriteEntries(makeOutline("Beta", 1041, true), [roomKey])
+  assert.equal(a.projects.length, 1)
+  assert.equal(a.rooms.length, 1)
+  assert.equal(sameFavoriteEntries(a, b), true, "identical pinned projects/rooms across outline rebuilds must compare equal")
+  assert.equal(sameFavoriteEntries(a, renamed), false, "renamed pinned room must compare unequal")
+})

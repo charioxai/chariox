@@ -77,7 +77,7 @@ import { loadPhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { loadPhoneSheetControls } from "./phone-sheet.js"
 import { loadNotificationCenter } from "./notification-center/notification-center-chunk.js"
 import { openDockApp, openDockApps, type DockAppId } from "./dock-apps.js"
-import { favoriteEntries, type FavoriteEntries } from "./favorite-entries.js"
+import { emptyFavoriteEntries, favoriteEntries, sameFavoriteEntries, type FavoriteEntries } from "./favorite-entries.js"
 import type { ShellOpeners } from "./shell-openers.js"
 import { DockLayer } from "./dock-layer.js"
 import { AgentsPanelHost, loadAgentsPanelChunk } from "./agents-panel/agents-panel-host.js"
@@ -248,7 +248,12 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   useEffect(() => () => ownedAssistantsController?.dispose(), [ownedAssistantsController])
   const assistantsController = providedAssistants ?? ownedAssistantsController!
   const assistantRows = useStore(assistantsController.rows)
-  const assistantMachines = useMemo(() => outline.map(kernel => ({ id: kernel.id, name: kernel.name })), [outline])
+  const assistantMachinesRef = useRef<readonly { readonly id: KernelId; readonly name: string }[]>([])
+  const nextAssistantMachines = useMemo(() => outline.map(kernel => ({ id: kernel.id, name: kernel.name })), [outline])
+  if (nextAssistantMachines.length !== assistantMachinesRef.current.length || nextAssistantMachines.some((m, i) => m.id !== assistantMachinesRef.current[i]!.id || m.name !== assistantMachinesRef.current[i]!.name)) {
+    assistantMachinesRef.current = nextAssistantMachines
+  }
+  const assistantMachines = assistantMachinesRef.current
   // Identical confirmations are new notices too: a repeat must reopen a toast that was dismissed.
   const [announcement, recordAnnouncement] = useState<{ readonly message: string; readonly sequence: number; readonly watchReinstall?: WatchReinstall } | null>(null)
   const announce = useCallback((message: string) => { recordAnnouncement(previous => ({ message, sequence: (previous?.sequence ?? 0) + 1 })) }, [])
@@ -361,14 +366,24 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   useIdleWindowsLoad(host, compact ? phoneWarmup : undefined)
   usePhoneKeyboard(host)
   const favoriteRooms = useFavoriteRooms(storage, session.status === "ready" ? session.principal : null)
-  const roomFavorites = useMemo(() => outline.flatMap(kernel => {
+  const roomFavoritesRef = useRef<readonly string[]>([])
+  const nextRoomFavorites = useMemo(() => outline.flatMap(kernel => {
     const synced = kernelPinsRooms(kernel)
     return kernel.projects.flatMap(project => project.rooms.filter(entry => synced
       ? entry.room.pinned === true
       : favoriteRooms.favorites.includes(favoriteRoomKey(kernel.id, entry.room.id)))
       .map(entry => favoriteRoomKey(kernel.id, entry.room.id)))
   }), [outline, favoriteRooms.favorites])
-  const favorites = useMemo(() => favoriteEntries(outline, roomFavorites), [outline, roomFavorites])
+  if (nextRoomFavorites.length !== roomFavoritesRef.current.length || nextRoomFavorites.some((key, i) => key !== roomFavoritesRef.current[i])) {
+    roomFavoritesRef.current = nextRoomFavorites
+  }
+  const roomFavorites = roomFavoritesRef.current
+  const favoritesRef = useRef<FavoriteEntries>(emptyFavoriteEntries)
+  const nextFavorites = useMemo(() => favoriteEntries(outline, roomFavorites), [outline, roomFavorites])
+  if (!sameFavoriteEntries(favoritesRef.current, nextFavorites)) {
+    favoritesRef.current = nextFavorites
+  }
+  const favorites = favoritesRef.current
   const [creatingWorkflow, setCreatingWorkflow] = useState(false)
   const [panelChoice, setPanelChoice] = useState<PanelChoice | null>(null)
   const [overlay, setOverlay] = useState<Overlay | null>(null)
@@ -646,10 +661,15 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const atProject = (kernelId: KernelId, projectId: string, act: (kernel: OutlineKernel, project: OutlineKernel["projects"][number]) => void) => {
     for (const kernel of outline) for (const project of kernel.projects) if (kernel.id === kernelId && project.id === projectId) { act(kernel, project); return }
   }
-  const pinnedProjects = useMemo(
+  const pinnedProjectsRef = useRef<readonly string[]>([])
+  const nextPinnedProjects = useMemo(
     () => outline.flatMap(kernel => kernel.projects.flatMap(project => project.pinned && project.id !== null ? [`${kernel.id}/${project.id}`] : [])),
     [outline],
   )
+  if (nextPinnedProjects.length !== pinnedProjectsRef.current.length || nextPinnedProjects.some((key, i) => key !== pinnedProjectsRef.current[i])) {
+    pinnedProjectsRef.current = nextPinnedProjects
+  }
+  const pinnedProjects = pinnedProjectsRef.current
   const panePlaces = useMemo(() => session.status === "ready" ? { storage, principal: session.principal } : null, [storage, session.status === "ready" ? session.principal : null])
   const shown = popouts.child ? popouts.state : session.status === "ready" ? session.state : session.status === "loading" ? session.preview : null
   const desk = shown ? activeDesk(shown) : null
