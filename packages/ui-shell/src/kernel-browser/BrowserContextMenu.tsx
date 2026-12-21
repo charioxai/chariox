@@ -85,14 +85,24 @@ export function BrowserContextMenu({
     if (shouldRestoreFocus) restoreFocus()
   }, [onClose, restoreFocus])
 
+  const hasLink = Boolean(request.linkUrl)
+  const hasSelection = request.selectionText.length > 0
+  const hasEditSection = (request.editable && hasSelection) || hasSelection || request.editable || request.canSelectAll
+  const hasOpenTab = Boolean(actions?.openTab)
+  const hasBack = Boolean(actions?.back)
+  const hasForward = Boolean(actions?.forward)
+  const hasReload = Boolean(actions?.reload)
+  const hasNavSection = hasBack || hasForward || hasReload
+
   useLayoutEffect(() => {
     const el = menuRef.current
     if (!el) return
     const rect = el.getBoundingClientRect()
     const vw = window.innerWidth || 1024
     const vh = window.innerHeight || 768
-    setPosition(clampMenuPosition(request.clientX, request.clientY, rect.width || 200, rect.height || 240, vw, vh))
-  }, [request.clientX, request.clientY])
+    const next = clampMenuPosition(request.clientX, request.clientY, rect.width || 200, rect.height || 240, vw, vh)
+    setPosition(prev => prev.left === next.left && prev.top === next.top ? prev : next)
+  }, [request.clientX, request.clientY, hasLink, hasSelection, request.editable, request.canSelectAll, hasOpenTab, hasBack, hasForward, hasReload])
 
   useEffect(() => {
     const el = menuRef.current
@@ -221,11 +231,6 @@ export function BrowserContextMenu({
       return false
     }
   }
-
-  const hasLink = Boolean(request.linkUrl)
-  const hasSelection = request.selectionText.length > 0
-  const hasEditSection = (request.editable && hasSelection) || hasSelection || request.editable || request.canSelectAll
-  const hasNavSection = Boolean(actions?.back || actions?.forward || actions?.reload)
 
   const itemProps = {
     type: "button" as const,
