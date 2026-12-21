@@ -885,7 +885,9 @@ export class KernelBrowserController {
       // Closing the panel or a user action cancelled this wait; the kernel did not fail to answer.
       if (waiting?.signal.aborted) return
       const refused = error instanceof BrowserKernelRequestError && error.code === "local_transport_error"
-        && /\b(?:browser_unavailable|browser_unavailable: user browser is stopped or unavailable)\b/.test(error.message)
+        // Only the host's fixed "stopped" refusals, with or without their "MP-11: " tracker prefix. A browser the kernel lost
+        // and is bringing back ("MP-08: the browser was lost …") is also browser_unavailable, but it is restarting, not stopped.
+        && /\b(?:MP-11: browser_unavailable|browser_unavailable: (?:MP-11: )?(?:user browser (?:controller )?is stopped or unavailable|the browser was stopped on request|explicitly start\/open the browser))\b/.test(error.message)
       if (revision === this.revision && mutations === this.mutations) {
         this.readFailures++
         const reason = browserFailureReason(error)
