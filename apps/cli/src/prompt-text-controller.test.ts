@@ -90,3 +90,25 @@ test("syncSnapshot mirrors current input text and setSnapshot updates only fallb
   assert.equal(controller.snapshot(), "fallback")
   assert.equal(controller.currentText(), "input")
 })
+
+test("nested programmatic mutations keep isProgrammaticMutation true until outermost completes", () => {
+  const input = createInput()
+  const observed: boolean[] = []
+  let nestedTriggered = false
+  const controller = createPromptTextController({
+    initialText: "",
+    getPromptInput: () => input,
+    refreshHighlights: () => {
+      if (!nestedTriggered) {
+        nestedTriggered = true
+        controller.clear()
+        observed.push(controller.isProgrammaticMutation())
+      }
+    },
+  })
+
+  controller.setText("hello")
+
+  assert.deepEqual(observed, [true])
+  assert.equal(controller.isProgrammaticMutation(), false)
+})
