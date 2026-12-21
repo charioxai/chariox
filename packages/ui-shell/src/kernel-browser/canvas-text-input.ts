@@ -69,8 +69,14 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   const start = (event: CompositionEvent) => { if (admitted(event)) {composing = true;composition = ""} }
   const update = (event: CompositionEvent) => { if (admitted(event) && composing && event.data.length <= 16384) composition = event.data }
   const end = (event: CompositionEvent) => {
-    if (!admitted(event) || !composing) return
-    composing = false; text(event.data); composition = ""; sink.value = ""
+    if (!event.isTrusted || !composing) return
+    const stillFocused = ownsFocus()
+    composing = false; composition = ""; sink.value = ""
+    if (stillFocused) text(event.data)
+  }
+  const onSinkBlur = () => {
+    if (!composing || ownsFocus()) return
+    composing = false; composition = ""; sink.value = ""
   }
   const paste = (event: ClipboardEvent) => {
     if (!admitted(event) || composing) return
@@ -87,6 +93,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     ["paste", paste as EventListener],
   ]
   canvas.addEventListener("focus", focus)
+  sink.addEventListener("blur", onSinkBlur)
   for (let i = 0; i < listeners.length; i += 1) {
     const [name, handler] = listeners[i]!
     canvas.addEventListener(name, handler)
@@ -120,6 +127,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     canvasInputs.delete(canvas)
     const ownedFocus = canvas.ownerDocument.activeElement === sink
     canvas.removeEventListener("focus", focus)
+    sink.removeEventListener("blur", onSinkBlur)
     for (let i = 0; i < listeners.length; i += 1) {
       const [name, handler] = listeners[i]!
       canvas.removeEventListener(name, handler)
