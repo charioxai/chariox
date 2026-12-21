@@ -758,11 +758,15 @@ impl Agent {
         let bus = self.bus.clone();
         let path = self.device.clone();
         let task = tokio::spawn(async move {
-            if question.await == PairingAnswer::DoNotPair {
-                asked.declined.store(true, Ordering::SeqCst);
-                if let Ok(device) = device(&bus, &path).await {
-                    let _ = device.cancel_pairing().await;
-                }
+            // A no, or the card running out of time, ends the pairing with the card: the code
+            // is no longer on screen to type.
+            match question.await {
+                PairingAnswer::Pair(_) => return,
+                PairingAnswer::DoNotPair => asked.declined.store(true, Ordering::SeqCst),
+                PairingAnswer::Unanswered => asked.unanswered.store(true, Ordering::SeqCst),
+            }
+            if let Ok(device) = device(&bus, &path).await {
+                let _ = device.cancel_pairing().await;
             }
         });
         self.asked.replace_open(Some(task.abort_handle()));

@@ -73,6 +73,8 @@ enum Link {
     EnterCode,
     /// The phone shows a code the person types on the device, which types it after a moment.
     TypeOnDevice,
+    /// The same with a PIN code shown as text (DisplayPinCode).
+    TypePinOnDevice,
 }
 
 /// The code BlueZ hands the agent; shown with its leading zeros.
@@ -346,11 +348,15 @@ impl Device {
                 )),
                 Some(Err(answer)) => Err(agent_refused(&answer)),
             },
-            Link::TypeOnDevice => {
-                match self
-                    .ask_agent(&sender, "DisplayPasskey", &(device, PASSKEY, 0u16))
-                    .await
-                {
+            Link::TypeOnDevice | Link::TypePinOnDevice => {
+                let shown = if self.link == Link::TypeOnDevice {
+                    self.ask_agent(&sender, "DisplayPasskey", &(device, PASSKEY, 0u16))
+                        .await
+                } else {
+                    self.ask_agent(&sender, "DisplayPinCode", &(device, "004321"))
+                        .await
+                };
+                match shown {
                     None => return Err(no_agent()),
                     Some(Err(answer)) => return Err(agent_refused(&answer)),
                     Some(Ok(_)) => {}
@@ -1606,4 +1612,44 @@ async fn without_anyone_to_answer_a_pairing_that_asks_does_not_happen() {
 
     assert_eq!(refusal.0, "bluetooth_pairing_failed");
     assert!(!phone.log().iter().any(|entry| entry.starts_with("Trusted")));
+}
+
+/// The card showing the code runs out of time while the device still waits for it: the
+/// pairing ends with the card, as "not confirmed in time", and nothing is trusted.
+async fn an_unanswered_code_to_type_on_the_device_ends_the_pairing(link: Link) {
+    let phone = phone(Setup {
+        link,
+        ..Setup::default()
+    })
+    .await;
+    let person = Person::default();
+    let keyboard = device_path(HCI0, KEYBOARD);
+
+    let refusal = code(
+        phone
+            .pair_asking(
+                KEYBOARD,
+                Some(person.answering(Some(PairingAnswer::Unanswered))),
+            )
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(
+        person.asked(),
+        vec![question(PairingAsk::TypeOnDevice("004321".into()))]
+    );
+    assert_eq!(refusal.0, "bluetooth_pairing_timeout");
+    assert!(phone.log().contains(&format!("CancelPairing {keyboard}")));
+    assert!(!phone.log().iter().any(|entry| entry.starts_with("Trusted")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_passkey_to_type_on_the_device_ends_the_pairing() {
+    an_unanswered_code_to_type_on_the_device_ends_the_pairing(Link::TypeOnDevice).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_pin_code_to_type_on_the_device_ends_the_pairing() {
+    an_unanswered_code_to_type_on_the_device_ends_the_pairing(Link::TypePinOnDevice).await;
 }
