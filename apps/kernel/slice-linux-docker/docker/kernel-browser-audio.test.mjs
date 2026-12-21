@@ -1,8 +1,12 @@
 // Row 1347: per-tab remote browser audio hub, host wiring, launch allowlist, and policy exemption tests.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { BrowserAudioHub, MAX_BUFFERED_AUDIO_FRAMES } from "./kernel-browser-audio.mjs";
-import { scheduleHostRequest } from "./kernel-browser-host.mjs";
+import os from "node:os";
+import path from "node:path";
+import { BrowserAudioHub, MAX_AUDIO_SUBSCRIPTIONS, MAX_BUFFERED_AUDIO_FRAMES } from "./kernel-browser-audio.mjs";
+import { KernelBrowserHost, scheduleHostRequest } from "./kernel-browser-host.mjs";
+import { hostErrorLabel, hostFailureMessage } from "./kernel-browser-error-label.mjs";
+import { BrowserActionError } from "./browser-controller-actions.mjs";
 import { launchArguments } from "./kernel-browser-process.mjs";
 import { admitComputerMutation, EXTENSIONS_REFUSED } from "./kernel-browser-policy.mjs";
 import { TAB_AUDIO_OFFSCREEN_PATH, TAB_GROUPS_EXTENSION_ID } from "./kernel-browser-tab-groups.mjs";
@@ -135,4 +139,61 @@ test("Row 1347: admitComputerMutation exempts only the kernel's pinned audio off
     new RegExp(EXTENSIONS_REFUSED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
     "foreign extension background_page must stay fenced",
   );
+});
+
+test("Row 1347: audio validation, subscription limit, and unavailable capture throw typed BrowserActionError instead of crashing UserDomainRefusal", async () => {
+  const unavailableHub = new BrowserAudioHub();
+  await assert.rejects(
+    unavailableHub.subscribe({ tab_id: "", target_id: "target-1", generation: 1 }),
+    error => error instanceof BrowserActionError && error.code === "invalid_request",
+    "invalid subscribe args must reject with BrowserActionError(invalid_request)",
+  );
+  await assert.rejects(
+    unavailableHub.subscribe({ tab_id: "tab-1", target_id: "target-1", generation: 1 }),
+    error => error instanceof BrowserActionError && error.code === "browser_audio_unavailable",
+    "missing startCapture must reject with BrowserActionError(browser_audio_unavailable)",
+  );
+  await assert.rejects(
+    unavailableHub.next({}),
+    error => error instanceof BrowserActionError && error.code === "invalid_request",
+    "missing subscription_id must reject with BrowserActionError(invalid_request)",
+  );
+
+  const hub = new BrowserAudioHub({
+    startCapture: async () => ({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 }),
+    stopCapture: async () => {},
+  });
+  for (let i = 0; i < MAX_AUDIO_SUBSCRIPTIONS; i++) {
+    await hub.subscribe({ tab_id: `tab-${i}`, target_id: `target-${i}`, generation: 1 });
+  }
+  let limitError = null;
+  await assert.rejects(
+    hub.subscribe({ tab_id: "tab-over", target_id: "target-over", generation: 1 }),
+    error => {
+      limitError = error;
+      return error instanceof BrowserActionError && error.code === "browser_audio_limit";
+    },
+    "exceeding MAX_AUDIO_SUBSCRIPTIONS must reject with BrowserActionError(browser_audio_limit)",
+  );
+  assert.match(hostErrorLabel(limitError), /browser_audio_limit kernel-browser-audio\.mjs:/);
+  assert.match(hostFailureMessage(limitError), /browser_audio_limit kernel-browser-audio\.mjs:/);
+
+  const host = new KernelBrowserHost(path.join(os.tmpdir(), "chariox-audio-refusal-unused"));
+  let hostError = null;
+  await assert.rejects(
+    host.audio.subscribe({ tab_id: "tab-1", target_id: "target-1", generation: 1 }),
+    error => {
+      hostError = error;
+      return error instanceof BrowserActionError && error.code === "browser_audio_unavailable";
+    },
+    "host audio subscribe without tab extension must reject with BrowserActionError(browser_audio_unavailable)",
+  );
+  assert.match(hostErrorLabel(hostError), /browser_audio_unavailable kernel-browser-host\.mjs:/);
+  assert.match(hostFailureMessage(hostError), /browser_audio_unavailable kernel-browser-host\.mjs:/);
+
+  const missingSubReply = await host.handle({ id: 1, method: "host.browser", params: { op: "audio_next" } });
+  assert.equal(missingSubReply.ok, false);
+  assert.equal(missingSubReply.error.code, "kernel_browser_failed");
+  assert.match(missingSubReply.error.message, /invalid_request kernel-browser-audio\.mjs:/);
+  assert.doesNotMatch(missingSubReply.error.message, /TypeError/);
 });

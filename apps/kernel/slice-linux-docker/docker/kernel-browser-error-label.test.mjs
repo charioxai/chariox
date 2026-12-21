@@ -95,6 +95,10 @@ test('MP-08/MP-10/MP-11 normalized controller failures retain declared public co
   const reply=hostFailureMessage({code,message:'private-canary',stack:'Error: private-canary\n at normalize (/private/browser-controller-cdp.mjs:72:22)'});
   assert(reply.includes(code));assert(!reply.includes('private-canary'));assert(!reply.includes('/private/'));
  }
+ for(const code of ['browser_audio_limit','browser_audio_unavailable']){
+  const reply=hostFailureMessage({code,message:'private-canary',stack:'Error: private-canary\n at subscribe (/private/kernel-browser-audio.mjs:66:13)'});
+  assert(reply.includes(code));assert(reply.includes('kernel-browser-audio.mjs:66:13'));assert(!reply.includes('private-canary'));assert(!reply.includes('/private/'));
+ }
  assert.match(hostFailureMessage({message:'MD-N2: frame changed during capture'}),/note_frame_changed/);
 });
 

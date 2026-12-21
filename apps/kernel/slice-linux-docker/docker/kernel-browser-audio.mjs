@@ -1,6 +1,7 @@
 // Row 1347: per-tab remote browser audio hub (Opus frames captured via the
 // kernel's pinned tab-groups component extension, ref-counted per target).
 import { randomUUID } from "node:crypto";
+import { BrowserActionError } from "./browser-controller-actions.mjs";
 import { UserDomainRefusal } from "./kernel-browser-refusal.mjs";
 
 export const AUDIO_CODEC = "opus";
@@ -60,13 +61,13 @@ export class BrowserAudioHub {
 
   async subscribe({ tab_id, target_id, generation }) {
     if (typeof tab_id !== "string" || !tab_id || typeof target_id !== "string" || !target_id || !Number.isSafeInteger(generation) || generation < 1) {
-      throw new UserDomainRefusal("invalid_request", "invalid browser audio subscription");
+      throw new BrowserActionError("invalid_request", "invalid browser audio subscription");
     }
     if (this.subscriptions.size >= MAX_AUDIO_SUBSCRIPTIONS) {
-      throw new UserDomainRefusal("browser_audio_limit", "too many browser audio subscriptions");
+      throw new BrowserActionError("browser_audio_limit", "too many browser audio subscriptions");
     }
     if (typeof this.startCapture !== "function") {
-      throw new UserDomainRefusal("browser_audio_unavailable", "browser audio capture unavailable");
+      throw new BrowserActionError("browser_audio_unavailable", "browser audio capture unavailable");
     }
 
     const subscription_id = `host-audio-${randomUUID()}`;
@@ -152,7 +153,7 @@ export class BrowserAudioHub {
 
   async next({ subscription_id, wait_ms = 5_000 } = {}, signal) {
     if (typeof subscription_id !== "string" || !subscription_id) {
-      throw new UserDomainRefusal("invalid_request", "missing audio subscription_id");
+      throw new BrowserActionError("invalid_request", "missing audio subscription_id");
     }
     const entry = this.subscriptions.get(subscription_id);
     if (!entry) {

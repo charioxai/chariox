@@ -238,7 +238,7 @@ export class KernelBrowserHost {
     this.audio = new BrowserAudioHub({
       startCapture: target => {
         if (typeof this.tabGroups?.startAudioCapture !== "function") {
-          throw new UserDomainRefusal("browser_audio_unavailable", "browser audio capture requires the kernel tab extension");
+          throw new BrowserActionError("browser_audio_unavailable", "browser audio capture requires the kernel tab extension");
         }
         return this.tabGroups.startAudioCapture(target);
       },
