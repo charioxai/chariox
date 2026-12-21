@@ -31,3 +31,57 @@ test('MP-08/MP-10/MP-11 keyboard startup names fixed missing dependencies withou
  assert(!hostFailureMessage(other).includes('private-canary'));
  assert.match(hostFailureMessage(new Error('MP-08: physical key readiness timeout')),/native_keyboard_readiness_timeout/);
 });
+
+test('Row 1449: NativeKeyboardChannel rejects pre-aborted send without starting, guards missing child, and single-flights concurrent start()', async () => {
+  // Case 1: pre-aborted signal rejects cancelled without calling start().
+  const preAbortedChannel = new NativeKeyboardChannel({});
+  let startCalls = 0;
+  preAbortedChannel.start = async () => { startCalls++; };
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    preAbortedChannel.send({ op: 'input', input: { kind: 'key', key: 'a' } }, ac.signal),
+    { code: 'browser_action_cancelled' },
+  );
+  assert.equal(startCalls, 0, 'pre-aborted send must not spawn keyboard helper');
+
+  // Case 2: if child becomes null before send writes, reject cleanly with zero leaked pending entries.
+  const closedChannel = new NativeKeyboardChannel({});
+  closedChannel.start = async () => { closedChannel.child = null; };
+  await assert.rejects(
+    closedChannel.send({ op: 'input', input: { kind: 'key', key: 'a' } }),
+    /physical key channel closed/,
+  );
+  assert.equal(closedChannel.pending.size, 0, 'closed send must not leak pending map entry');
+
+  // Case 3: concurrent start() calls wait for readiness together instead of returning while ready is pending.
+  const { EventEmitter } = await import('node:events');
+  const { PassThrough } = await import('node:stream');
+  const channel = new NativeKeyboardChannel({});
+  let spawns = 0;
+  let fakeStdout;
+  channel.spawnChild = () => {
+    spawns++;
+    const child = new EventEmitter();
+    child.pid = 424242;
+    child.stdin = new PassThrough();
+    child.stdout = fakeStdout = new PassThrough();
+    child.stderr = new PassThrough();
+    return child;
+  };
+  channel.resolveIdentity = async () => ({ pid: 424242, startTime: 1 });
+
+  let secondResolved = false;
+  const first = channel.start();
+  await new Promise(r => setImmediate(r));
+  const second = channel.start().then(() => { secondResolved = true; });
+  await new Promise(r => setImmediate(r));
+  assert.equal(spawns, 1, 'concurrent start() must only spawn once');
+  assert.equal(secondResolved, false, 'second concurrent start() must wait until helper emits ready');
+
+  fakeStdout.write('{"ready":true}\n');
+  await Promise.all([first, second]);
+  assert.equal(secondResolved, true);
+  // Clean up fake child cleanly.
+  channel.child.emit('close', 0);
+});
