@@ -9,6 +9,7 @@ export function topLevelNodeId(nodeRef) {
 
 // A CDP refusal for a node the page no longer holds is the agent's cue to snapshot again.
 export async function withLiveNode(operation) {
+  if (typeof operation !== 'function') throw new TypeError('node operation must be a function');
   try { return await operation(); }
   catch (error) { throw error?.code === 'browser_cdp_command_failed' ? new AgentToolRefusal('node_unavailable') : error; }
 }

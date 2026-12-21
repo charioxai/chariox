@@ -7,9 +7,10 @@ import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 export const maxDisplays=32;
 const pending=new WeakMap();
 export async function reserveDisplay(host,start){
+ if(!host||typeof host.displays?.size!=='number'||typeof start!=='function')throw new TypeError('invalid display reservation');
  const count=pending.get(host)??0;
  if(host.displays.size+count>=maxDisplays)throw new UserDomainRefusal('stale_reference');
  pending.set(host,count+1);
  try{return await start();}
- finally{const left=pending.get(host)-1;if(left)pending.set(host,left);else pending.delete(host);}
+ finally{const left=(pending.get(host)??1)-1;if(left>0)pending.set(host,left);else pending.delete(host);}
 }
