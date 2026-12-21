@@ -2,14 +2,10 @@ import { createHash } from "node:crypto"
 import { join, resolve } from "node:path"
 
 export function kernelSocketConfigRoot(environment: NodeJS.ProcessEnv = process.env): string {
-  const charioxHome = environment.CHARIOX_HOME?.trim()
-  if (charioxHome) return charioxHome
-  const xdgConfigHome = environment.XDG_CONFIG_HOME?.trim()
-  if (xdgConfigHome) return join(xdgConfigHome, "chariox")
-  const home = environment.HOME?.trim()
-  if (home) return join(home, ".chariox")
-  const tmp = environment.TMPDIR?.trim() || "/tmp"
-  return join(tmp, "chariox", "config")
+  if (environment.CHARIOX_HOME) return environment.CHARIOX_HOME
+  if (environment.XDG_CONFIG_HOME) return join(environment.XDG_CONFIG_HOME, "chariox")
+  if (environment.HOME) return join(environment.HOME, ".chariox")
+  return join(environment.TMPDIR || "/tmp", "chariox", "config")
 }
 
 /** Matches DaemonConfig: private UID directory, full SHA-256 of home and ID. */

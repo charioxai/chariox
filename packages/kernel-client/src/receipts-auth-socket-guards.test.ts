@@ -30,7 +30,7 @@ test("waitsForKernelAuthorization rejects arrays and prototype-inherited request
   assert.equal(waitsForKernelAuthorization({ SubmitPrompt: { prompt: "  /sudo status" } }), true)
 })
 
-test("KernelSocketResponsiveness rejects non-finite or negative horizons and kernelSocketConfigRoot trims whitespace", () => {
+test("KernelSocketResponsiveness rejects non-finite or negative horizons and kernelSocketConfigRoot preserves literal kernel paths", () => {
   const resp = new KernelSocketResponsiveness()
   const sock = {}
   resp.recordPong(sock)
@@ -39,7 +39,13 @@ test("KernelSocketResponsiveness rejects non-finite or negative horizons and ker
   assert.equal(resp.isResponsive(sock, -1), false)
   assert.equal(resp.isResponsive(sock, 5_000), true)
 
-  assert.equal(kernelSocketConfigRoot({ CHARIOX_HOME: "   ", XDG_CONFIG_HOME: "/tmp/cfg" }), "/tmp/cfg/chariox")
+  // Match Rust config/paths.rs: nonempty env paths (including trailing spaces) are preserved verbatim.
+  assert.equal(kernelSocketConfigRoot({ CHARIOX_HOME: "/srv/chariox ", XDG_CONFIG_HOME: "/tmp/cfg" }), "/srv/chariox ")
+  assert.equal(kernelSocketConfigRoot({ CHARIOX_HOME: "", XDG_CONFIG_HOME: "/tmp/cfg " }), "/tmp/cfg /chariox")
+  assert.notEqual(
+    defaultKernelUnixSocketPath("k1", kernelSocketConfigRoot({ CHARIOX_HOME: "/srv/chariox " }), 1000),
+    defaultKernelUnixSocketPath("k1", kernelSocketConfigRoot({ CHARIOX_HOME: "/srv/chariox" }), 1000),
+  )
   assert.throws(() => defaultKernelUnixSocketPath("  ", "/tmp/cfg", 1000), /valid kernel id/)
   assert.throws(() => defaultKernelUnixSocketPath("k1", "/tmp/cfg", -1), /Unix OS user/)
 })
