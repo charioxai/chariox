@@ -250,11 +250,14 @@ test('late rejected initialization cannot erase a replacement owner or a newer a
   });
 });
 
-test('Row 1449: roomCardRegion cancels in-flight BrowserCdpClient.snapshot on AbortSignal and save() removes orphaned tmp file', async () => {
+test('Row 1449: roomCardRegion cancels in-flight BrowserCdpClient.snapshot on AbortSignal (including attached iframe with delayed detach) and save() removes orphaned tmp file', async () => {
   await withRegistry(async state_path => {
-    // Real BrowserCdpClient + CdpConnection with a deliberately delayed DOMSnapshot.captureSnapshot reply.
+    // Real BrowserCdpClient + CdpConnection with an attached isolated iframe,
+    // a deliberately delayed DOMSnapshot.captureSnapshot reply, and a delayed Target.detachFromTarget reply.
     const listeners = new Map();
     let heldSnapshotId = null;
+    let heldDetachId = null;
+    const detachSent = Promise.withResolvers();
     const snapshotReached = Promise.withResolvers();
     const reply = (id, result) => {
       const data = JSON.stringify({ id, result });
@@ -270,10 +273,29 @@ test('Row 1449: roomCardRegion cancels in-flight BrowserCdpClient.snapshot on Ab
       send(raw) {
         const msg = JSON.parse(raw);
         queueMicrotask(() => {
-          if (msg.method === 'Target.getTargets') return reply(msg.id, { targetInfos: [{ targetId: 't1', type: 'page', url: 'https://example.com' }] });
-          if (msg.method === 'Page.getFrameTree') return reply(msg.id, { frameTree: { frame: { id: 'f1', loaderId: 'd1', url: 'https://example.com' } } });
+          if (msg.method === 'Target.getTargets') {
+            return reply(msg.id, {
+              targetInfos: [
+                { targetId: 't1', type: 'page', url: 'https://example.com' },
+                { targetId: 'iframe-1', type: 'iframe', parentFrameId: 'f1', url: 'https://frame.example' },
+              ],
+            });
+          }
+          if (msg.method === 'Target.attachToTarget') return reply(msg.id, { sessionId: 'iframe-sess-1' });
+          if (msg.method === 'Page.getFrameTree') {
+            if (msg.sessionId === 'iframe-sess-1') {
+              return reply(msg.id, { frameTree: { frame: { id: 'iframe-1', loaderId: 'iframe-d1', url: 'https://frame.example' } } });
+            }
+            return reply(msg.id, {
+              frameTree: {
+                frame: { id: 'f1', loaderId: 'd1', url: 'https://example.com' },
+                childFrames: [{ frame: { id: 'iframe-1', parentId: 'f1', loaderId: 'iframe-d1', url: 'https://frame.example' } }],
+              },
+            });
+          }
           if (msg.method === 'DOMSnapshot.captureSnapshot') { heldSnapshotId = msg.id; snapshotReached.resolve(); return; }
           if (msg.method === 'Accessibility.getFullAXTree') return;
+          if (msg.method === 'Target.detachFromTarget') { heldDetachId = msg.id; detachSent.resolve(msg.params?.sessionId); return; }
           reply(msg.id, {});
         });
       },
@@ -300,12 +322,15 @@ test('Row 1449: roomCardRegion cancels in-flight BrowserCdpClient.snapshot on Ab
     await snapshotReached.promise;
     controller.abort();
     await assert.rejects(pending, error => error.code === 'browser_action_cancelled');
-    assert.ok(performance.now() - started < 1000, 'cancellation must abort promptly instead of waiting for the 5s CDP timeout');
-    assert.equal(connection.pending.size, 0, 'cancelled CDP requests must be removed from CdpConnection.pending');
+    assert.ok(performance.now() - started < 1000, 'cancellation must abort promptly without waiting for 5s snapshot or iframe detach timeouts');
+    assert.equal(await detachSent.promise, 'iframe-sess-1', 'iframe detach must still be sent in background');
     assert.equal(browser.snapshotStateByTarget.has('t1'), false, 'aborted snapshot must roll back snapshotStateByTarget');
     assert.equal(connection.isOpen(), true, 'cancelling a snapshot must keep the shared CDP connection open');
-    // Late reply for the cancelled request must be safely ignored.
+    // Late replies for both the cancelled snapshot and the delayed iframe detach settle cleanly.
     reply(heldSnapshotId, { documents: [], strings: [] });
+    reply(heldDetachId, {});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(connection.pending.size, 0, 'all pending CDP requests must settle cleanly');
     await connection.close();
 
     const saveBrowser = noDomBrowser();

@@ -323,10 +323,13 @@ export async function withBrowserFrames(connection, sessionId, targetId, documen
     const depth = (entry) => { let count = 0; for (let up = entry.parent; up && count < entries.length; up = up.parent) count++; return count; };
     return await run(entries.sort((a, b) => depth(a) - depth(b)), info);
   } finally {
-    await Promise.all(attached.map((childSession) => {
+    const detach = Promise.all(attached.map((childSession) => {
       expectDetach(connection, childSession);
       return connection.send("Target.detachFromTarget", { sessionId: childSession }).catch(() => { connection.expectedDetaches?.delete(childSession); });
     }));
+    if (!signal?.aborted) {
+      await raceNotCancelled(detach, signal).catch(() => undefined);
+    }
   }
 }
 
