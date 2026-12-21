@@ -3,20 +3,20 @@ import test from "node:test"
 
 import type { SliceRecord } from "./cli-types.js"
 import {
-  cycleWaitingRoomSliceSelectionId,
-  formatWaitingRoomSliceLabel,
-  formatWaitingRoomSliceSelection,
-  normalizeWaitingRoomSliceSelection,
-  normalizeWaitingRoomSliceSelectionId,
-  selectedWaitingRoomSliceRef,
-  waitingRoomSelectedSlice,
-  waitingRoomSliceOptions,
-  waitingRoomSlices,
+  cycleWaitingRoomSliceSelectionId as cycleRoomListSliceSelectionId,
+  formatWaitingRoomSliceLabel as formatRoomListSliceLabel,
+  formatWaitingRoomSliceSelection as formatRoomListSliceSelection,
+  normalizeWaitingRoomSliceSelection as normalizeRoomListSliceSelection,
+  normalizeWaitingRoomSliceSelectionId as normalizeRoomListSliceSelectionId,
+  selectedWaitingRoomSliceRef as selectedRoomListSliceRef,
+  waitingRoomSelectedSlice as roomListSelectedSlice,
+  waitingRoomSliceOptions as roomListSliceOptions,
+  waitingRoomSlices as roomListSlices,
 } from "./waiting-room-slices.js"
-import { __setWaitingRoomWorktreeInventoryForTest } from "./waiting-room-worktrees.js"
+import { __setWaitingRoomWorktreeInventoryForTest as setWorktreeInventoryForTest } from "./waiting-room-worktrees.js"
 
-test("waiting room slices sort by display label and project options", () => {
-  const slices = waitingRoomSlices({
+test("room list slices sort by display label and project options", () => {
+  const slices = roomListSlices({
     slices: [
       slice({ id: "slice-z", name: "zeta" }),
       slice({ id: "slice-a", name: "" }),
@@ -24,8 +24,8 @@ test("waiting room slices sort by display label and project options", () => {
     ],
   })
 
-  assert.deepEqual(slices.map((entry) => formatWaitingRoomSliceLabel(entry)), ["beta", "slice-a", "zeta"])
-  assert.deepEqual(waitingRoomSliceOptions(slices).map((option) => option.id), [
+  assert.deepEqual(slices.map((entry) => formatRoomListSliceLabel(entry)), ["beta", "slice-a", "zeta"])
+  assert.deepEqual(roomListSliceOptions(slices).map((option) => option.id), [
     "none",
     "new:headless",
     "new:headed",
@@ -35,46 +35,46 @@ test("waiting room slices sort by display label and project options", () => {
   ])
 })
 
-test("waiting room slice selection normalizes ids and labels while preserving stale refs", () => {
-  const slices = waitingRoomSlices({ slices: [slice({ id: "slice-1", name: "linux-dev" })] })
+test("room list slice selection normalizes ids and labels while preserving stale refs", () => {
+  const slices = roomListSlices({ slices: [slice({ id: "slice-1", name: "linux-dev" })] })
 
-  assert.equal(normalizeWaitingRoomSliceSelectionId(" slice-1 ", slices), "slice-1")
-  assert.equal(normalizeWaitingRoomSliceSelectionId("linux-dev", slices), "slice-1")
-  assert.equal(normalizeWaitingRoomSliceSelectionId("deleted-slice", slices), "deleted-slice")
-  assert.equal(normalizeWaitingRoomSliceSelectionId(null, slices), "none")
-  assert.deepEqual(normalizeWaitingRoomSliceSelection("new:headed", "headless", slices), {
+  assert.equal(normalizeRoomListSliceSelectionId(" slice-1 ", slices), "slice-1")
+  assert.equal(normalizeRoomListSliceSelectionId("linux-dev", slices), "slice-1")
+  assert.equal(normalizeRoomListSliceSelectionId("deleted-slice", slices), "deleted-slice")
+  assert.equal(normalizeRoomListSliceSelectionId(null, slices), "none")
+  assert.deepEqual(normalizeRoomListSliceSelection("new:headed", "headless", slices), {
     sliceSelectionId: "new",
     sliceDisplayMode: "headed",
   })
-  assert.deepEqual(normalizeWaitingRoomSliceSelection("new:headless", "headed", slices), {
+  assert.deepEqual(normalizeRoomListSliceSelection("new:headless", "headed", slices), {
     sliceSelectionId: "new",
     sliceDisplayMode: "headless",
   })
 })
 
-test("waiting room slice selection resolves refs, labels, and cycling", () => {
-  const slices = waitingRoomSlices({
+test("room list slice selection resolves refs, labels, and cycling", () => {
+  const slices = roomListSlices({
     slices: [
       slice({ id: "slice-1", name: "linux-dev" }),
       slice({ id: "slice-2", name: "mac-dev" }),
     ],
   })
 
-  assert.equal(waitingRoomSelectedSlice("linux-dev", slices)?.id, "slice-1")
-  assert.equal(selectedWaitingRoomSliceRef("slice-2", slices), "slice-2")
-  assert.equal(formatWaitingRoomSliceSelection("slice-1", slices), "linux-dev (running, headless, 0 agents, auth missing codex)")
-  assert.equal(formatWaitingRoomSliceSelection("none", slices), "off")
-  assert.equal(formatWaitingRoomSliceSelection("new", slices), "new headless")
-  assert.equal(formatWaitingRoomSliceSelection("new", slices, "headed"), "new headed")
-  assert.equal(formatWaitingRoomSliceSelection("deleted-slice", slices), "reuse unavailable")
-  assert.equal(cycleWaitingRoomSliceSelectionId("none", slices, 1), "new:headless")
-  assert.equal(cycleWaitingRoomSliceSelectionId("new", slices, 1), "new:headed")
-  assert.equal(cycleWaitingRoomSliceSelectionId("new:headed", slices, 1), "slice-1")
-  assert.equal(cycleWaitingRoomSliceSelectionId("slice-1", slices, -1), "new:headed")
+  assert.equal(roomListSelectedSlice("linux-dev", slices)?.id, "slice-1")
+  assert.equal(selectedRoomListSliceRef("slice-2", slices), "slice-2")
+  assert.equal(formatRoomListSliceSelection("slice-1", slices), "linux-dev (running, headless, 0 agents, auth missing codex)")
+  assert.equal(formatRoomListSliceSelection("none", slices), "off")
+  assert.equal(formatRoomListSliceSelection("new", slices), "new headless")
+  assert.equal(formatRoomListSliceSelection("new", slices, "headed"), "new headed")
+  assert.equal(formatRoomListSliceSelection("deleted-slice", slices), "reuse unavailable")
+  assert.equal(cycleRoomListSliceSelectionId("none", slices, 1), "new:headless")
+  assert.equal(cycleRoomListSliceSelectionId("new", slices, 1), "new:headed")
+  assert.equal(cycleRoomListSliceSelectionId("new:headed", slices, 1), "slice-1")
+  assert.equal(cycleRoomListSliceSelectionId("slice-1", slices, -1), "new:headed")
 })
 
-test("waiting room slice labels keep aliases and extracted auth identities visible", () => {
-  const slices = waitingRoomSlices({
+test("room list slice labels keep aliases and extracted auth identities visible", () => {
+  const slices = roomListSlices({
     slices: [
       slice({
         id: "slice-1",
@@ -90,11 +90,11 @@ test("waiting room slice labels keep aliases and extracted auth identities visib
     ],
   })
 
-  assert.equal(formatWaitingRoomSliceSelection("slice-1", slices), "linux-dev (running, headed, 4 agents: agent-1, agent-2, agent-3 +1 more, relay shared, codex default (acct-1), claude default (user@example.com))")
+  assert.equal(formatRoomListSliceSelection("slice-1", slices), "linux-dev (running, headed, 4 agents: agent-1, agent-2, agent-3 +1 more, relay shared, codex default (acct-1), claude default (user@example.com))")
 })
 
-test("waiting room slice labels do not infer shared relay when private flag is missing", () => {
-  const slices = waitingRoomSlices({
+test("room list slice labels do not infer shared relay when private flag is missing", () => {
+  const slices = roomListSlices({
     slices: [
       slice({
         id: "slice-1",
@@ -104,11 +104,11 @@ test("waiting room slice labels do not infer shared relay when private flag is m
     ],
   })
 
-  assert.equal(formatWaitingRoomSliceSelection("slice-1", slices), "linux-dev (running, headless, 0 agents, relay unknown, auth missing codex)")
+  assert.equal(formatRoomListSliceSelection("slice-1", slices), "linux-dev (running, headless, 0 agents, relay unknown, auth missing codex)")
 })
 
-test("waiting room slices filter reusable slices by selected worktree", () => {
-  __setWaitingRoomWorktreeInventoryForTest({
+test("room list slices filter reusable slices by selected worktree", () => {
+  setWorktreeInventoryForTest({
     workspacePath: "/workspace",
     currentWorktreePath: "/workspace",
     options: [
@@ -119,7 +119,7 @@ test("waiting room slices filter reusable slices by selected worktree", () => {
   })
 
   try {
-    const slices = waitingRoomSlices({
+    const slices = roomListSlices({
       slices: [
         slice({ id: "main-slice", name: "main", worktree_id: "/workspace" }),
         slice({ id: "feature-slice", name: "feature", worktree_id: "/workspace-feature", agent_ids: ["agent-1"] }),
@@ -130,13 +130,13 @@ test("waiting room slices filter reusable slices by selected worktree", () => {
     })
 
     assert.deepEqual(slices.map((entry) => entry.id), ["feature-slice"])
-    assert.equal(formatWaitingRoomSliceSelection("feature-slice", slices), "feature (running, headless, 1 agent: agent-1, auth missing codex)")
+    assert.equal(formatRoomListSliceSelection("feature-slice", slices), "feature (running, headless, 1 agent: agent-1, auth missing codex)")
   } finally {
-    __setWaitingRoomWorktreeInventoryForTest(null)
+    setWorktreeInventoryForTest(null)
   }
 })
 
-test("waiting room slices require the exact selected Project repository topology", () => {
+test("room list slices require the exact selected Project repository topology", () => {
   const remote = {
     workspaceId: "/primary",
     worktreeId: "/primary-worktree",
@@ -179,7 +179,7 @@ test("waiting room slices require the exact selected Project repository topology
       slice({ id: "legacy-empty" }),
     ],
   }
-  const slices = waitingRoomSlices(remote, {
+  const slices = roomListSlices(remote, {
     workspacePath: "/primary",
     worktreePath: "/primary-worktree",
     projectSelectionId: "existing:project-1",
@@ -187,7 +187,7 @@ test("waiting room slices require the exact selected Project repository topology
   })
   assert.deepEqual(slices.map((entry) => entry.id), ["exact"])
 
-  const primaryOnlySlices = waitingRoomSlices(remote, {
+  const primaryOnlySlices = roomListSlices(remote, {
     workspacePath: "/primary",
     worktreePath: "/primary-worktree",
     projectSelectionId: "existing:project-1",
@@ -200,7 +200,7 @@ test("waiting room slices require the exact selected Project repository topology
   })
   assert.deepEqual(primaryOnlySlices.map((entry) => entry.id), ["stale"])
 
-  const emptySlices = waitingRoomSlices(remote, {
+  const emptySlices = roomListSlices(remote, {
     workspacePath: "/primary",
     worktreePath: "/primary-worktree",
     projectSelectionId: "existing:project-1",
@@ -208,7 +208,7 @@ test("waiting room slices require the exact selected Project repository topology
   })
   assert.deepEqual(emptySlices.map((entry) => entry.id), ["empty", "legacy-empty"])
 
-  const unresolvedProjectSlices = waitingRoomSlices(remote, {
+  const unresolvedProjectSlices = roomListSlices(remote, {
     workspacePath: "/primary",
     worktreePath: "/primary-worktree",
     projectSelectionId: "new",
@@ -216,7 +216,7 @@ test("waiting room slices require the exact selected Project repository topology
   })
   assert.deepEqual(unresolvedProjectSlices, [])
 
-  const missingPrimarySlices = waitingRoomSlices({
+  const missingPrimarySlices = roomListSlices({
     worktreeId: remote.worktreeId,
     projects: remote.projects,
     slices: remote.slices,
@@ -228,8 +228,8 @@ test("waiting room slices require the exact selected Project repository topology
   assert.deepEqual(missingPrimarySlices, [])
 })
 
-test("waiting room slice labels show partial and stale provider auth coverage", () => {
-  const slices = waitingRoomSlices({
+test("room list slice labels show partial and stale provider auth coverage", () => {
+  const slices = roomListSlices({
     slices: [
       slice({
         id: "slice-1",
@@ -244,7 +244,7 @@ test("waiting room slice labels show partial and stale provider auth coverage", 
   })
 
   assert.equal(
-    formatWaitingRoomSliceSelection("slice-1", slices),
+    formatRoomListSliceSelection("slice-1", slices),
     "linux-dev (running, headless, 0 agents, codex default (acct-1), claude default (auth missing)/state=not_configured, missing opencode, refresh claude)",
   )
 })

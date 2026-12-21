@@ -6,7 +6,7 @@ import { createDetachedKernelConnectController, type DetachedKernelLaunchDefault
 
 
 
-test("detached kernel connect hydrates catalogs, marks connected, and refreshes waiting room", async () => {
+test("detached kernel connect hydrates catalogs, marks connected, and refreshes room list", async () => {
   const harness = createHarness()
 
   await harness.controller.connect()
@@ -16,12 +16,12 @@ test("detached kernel connect hydrates catalogs, marks connected, and refreshes 
     "flash:info:connecting to kernel...",
     "getProviderCatalog",
     "getProviderCommandCatalogs",
-    "invalidateWaitingRoomInventory",
+    "invalidateRoomListInventory",
     "setProviderCatalog",
     "setProviderCommandCatalogs",
     "setKernelConnected:true",
     "setDaemonDisconnected:false",
-    "refreshWaitingRoomData",
+    "refreshRoomListData",
     "flash:info:connected to kernel",
   ])
 })
@@ -72,7 +72,7 @@ function createHarness(options: {
       ? { applyLaunchDefaults: options.applyLaunchDefaults }
       : {}),
     invalidateWaitingRoomInventory: () => {
-      calls.push("invalidateWaitingRoomInventory")
+      calls.push("invalidateRoomListInventory")
     },
     setProviderCatalog: () => {
       calls.push("setProviderCatalog")
@@ -87,7 +87,7 @@ function createHarness(options: {
       calls.push(`setDaemonDisconnected:${next}`)
     },
     refreshWaitingRoomData: async () => {
-      calls.push("refreshWaitingRoomData")
+      calls.push("refreshRoomListData")
     },
   })
 

@@ -313,8 +313,8 @@ test("agent spawn uses the focused agent provider with its account and model", a
   assert.equal(submitted.model, "gpt-6-luna")
 })
 
-// MP-08 / MP-10 / MP-11 A04: a spawn without --account takes the focused agent's account, not the waiting-room selection of another provider.
-test("agent spawn without --account ignores a waiting-room account of another provider", async () => {
+// MP-08 / MP-10 / MP-11 A04: a spawn without --account takes the focused agent's account, not the room-list selection of another provider.
+test("agent spawn without --account ignores a room-list account of another provider", async () => {
   const focused = makeAgent({provider: "codex", model: "gpt-6-luna", account_profile: "codex-account"})
   const session = makeSession({agents: [focused]})
   let submitted: Record<string, unknown> | undefined

@@ -102,7 +102,7 @@ function remoteMachineHarness(kernelOverrides: Record<string, unknown> = {}) {
     flashFooter: (message, tone) => { footers.push({ message, tone }) },
     appendNotice: (message) => { notices.push(message) },
     refreshWaitingRoomData: async () => {
-      throw new Error("should not refresh waiting-room inventory after remote machine mutation")
+      throw new Error("should not refresh room-list inventory after remote machine mutation")
     },
     getRemoteMachines: () => machines,
     setRemoteMachines: (next) => {

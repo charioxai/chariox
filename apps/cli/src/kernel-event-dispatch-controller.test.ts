@@ -77,7 +77,7 @@ test("kernel event dispatch clears stale embedded activity when snapshot activit
   ])
 })
 
-test("kernel event dispatch refreshes waiting-room inventory asynchronously", async () => {
+test("kernel event dispatch refreshes room-list inventory asynchronously", async () => {
   const harness = createHarness()
 
   await harness.controller.handleKernelEvent({
@@ -85,10 +85,10 @@ test("kernel event dispatch refreshes waiting-room inventory asynchronously", as
     inventory_version: "v2",
   })
 
-  assert.deepEqual(harness.calls, ["refresh-waiting-room"])
+  assert.deepEqual(harness.calls, ["refresh-room-list"])
 })
 
-test("kernel event dispatch applies waiting-room row patches without refreshing inventory", async () => {
+test("kernel event dispatch applies room-list row patches without refreshing inventory", async () => {
   const harness = createHarness()
 
   await harness.controller.handleKernelEvent({
@@ -126,7 +126,7 @@ test("kernel event dispatch applies waiting-room row patches without refreshing 
   })
 
   assert.deepEqual(harness.calls, [
-    "apply-waiting-room-rows:v2:session-1:session-2:project-1:project-2",
+    "apply-room-list-rows:v2:session-1:session-2:project-1:project-2",
   ])
 })
 
@@ -725,10 +725,10 @@ function createHarness(options: {
       calls.push(`session-unavailable:${message}`)
     },
     refreshWaitingRoomData: () => {
-      calls.push("refresh-waiting-room")
+      calls.push("refresh-room-list")
     },
     applyWaitingRoomRowsChanged: (patch) => {
-      calls.push(`apply-waiting-room-rows:${patch.inventoryVersion}:${patch.sessions.map((session) => session.id).join(",")}:${patch.removedSessionIds.join(",")}:${patch.projects.map((project) => project.id).join(",")}:${patch.removedProjectIds.join(",")}`)
+      calls.push(`apply-room-list-rows:${patch.inventoryVersion}:${patch.sessions.map((session) => session.id).join(",")}:${patch.removedSessionIds.join(",")}:${patch.projects.map((project) => project.id).join(",")}:${patch.removedProjectIds.join(",")}`)
     },
     applyRelayStatusChanged: (status) => {
       calls.push(`apply-relay-status:${status.daemon_id}:${status.connected ? "connected" : "disconnected"}`)

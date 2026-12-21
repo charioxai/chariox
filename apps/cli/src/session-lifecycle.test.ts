@@ -87,7 +87,7 @@ test("a completed detach cannot clear a newer attachment", async () => {
   assert.equal(attachment, newer)
 })
 
-test("transitionToNoSession resets session-bound state and refreshes the waiting room", async () => {
+test("transitionToNoSession resets session-bound state and refreshes the room list", async () => {
   const { deps, calls } = createBaseDeps()
   const controller = createSessionLifecycleController(deps as never)
 
@@ -268,7 +268,7 @@ test("attachBinding reattaches and hydrates the attached session before restorin
   assert.ok(events.lastIndexOf("setSessionState") > events.indexOf("hydrateAttachedSessionBinding"), "the final state follows hydration")
   assert.equal(events.at(-1), "setSessionHydratingState")})
 
-test("attachBinding patches the waiting-room session row without listing every session", async () => {
+test("attachBinding patches the room-list session row without listing every session", async () => {
   const appliedSessions: SessionListEntry[][] = []
   const attachedSession: RuntimeSession = {
     id: "session-2",
@@ -1342,6 +1342,6 @@ test("MP-08 / MP-10 OWNER-24 pending selection is hydrating and guarded before r
   const { deps } = createBaseDeps({ setSessionHydratingState: (value: boolean) => { hydrating = value } })
   const controller = createSessionLifecycleController(deps as never)
   controller.beginSessionSelection({ id: "next" })
-  assert.equal(hydrating, true, "the selected placeholder must not render a waiting room")
+  assert.equal(hydrating, true, "the selected placeholder must not render a room list")
   assert.equal(controller.isSessionSelecting(), true)
 })

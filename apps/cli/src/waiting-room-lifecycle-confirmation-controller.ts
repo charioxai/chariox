@@ -7,27 +7,27 @@ import type {
 
 const DEFAULT_CONFIRMATION_WINDOW_MS = 4_000
 
-type WaitingRoomLifecycleDecision = WaitingRoomSessionLifecycleDecision | WaitingRoomDeleteDecision
+type RoomListLifecycleDecision = WaitingRoomSessionLifecycleDecision | WaitingRoomDeleteDecision
 
-type WaitingRoomLifecycleTarget = {
+type RoomListLifecycleTarget = {
   kind: "session" | "sessions" | "project" | "machine" | "kernel" | "slice"
   id: string
   label: string
   verb: "archive" | "delete"
 }
 
-type PendingWaitingRoomLifecycleAction = {
+type PendingRoomListLifecycleAction = {
   action: WaitingRoomSessionLifecycleAction
-  targetKind: WaitingRoomLifecycleTarget["kind"]
+  targetKind: RoomListLifecycleTarget["kind"]
   targetId: string
   expiresAtMs: number
 }
 
 export type WaitingRoomLifecycleConfirmationResult =
-  | { action: "confirmed"; target: WaitingRoomLifecycleTarget }
-  | { action: "await-confirmation"; target: WaitingRoomLifecycleTarget; message: string; tone: "info" | "error" }
+  | { action: "confirmed"; target: RoomListLifecycleTarget }
+  | { action: "await-confirmation"; target: RoomListLifecycleTarget; message: string; tone: "info" | "error" }
 
-type WaitingRoomLifecycleConfirmationControllerOptions = {
+type RoomListLifecycleConfirmationControllerOptions = {
   now?: () => number
   confirmationWindowMs?: number
 }
@@ -35,22 +35,22 @@ type WaitingRoomLifecycleConfirmationControllerOptions = {
 export type WaitingRoomLifecycleConfirmationController = {
   confirm(
     action: WaitingRoomSessionLifecycleAction,
-    decision: WaitingRoomLifecycleDecision,
+    decision: RoomListLifecycleDecision,
   ): WaitingRoomLifecycleConfirmationResult
   clear(): void
-  pending(): PendingWaitingRoomLifecycleAction | null
+  pending(): PendingRoomListLifecycleAction | null
 }
 
 export function createWaitingRoomLifecycleConfirmationController(
-  options: WaitingRoomLifecycleConfirmationControllerOptions = {},
+  options: RoomListLifecycleConfirmationControllerOptions = {},
 ): WaitingRoomLifecycleConfirmationController {
   const now = options.now ?? Date.now
   const confirmationWindowMs = options.confirmationWindowMs ?? DEFAULT_CONFIRMATION_WINDOW_MS
-  let pending: PendingWaitingRoomLifecycleAction | null = null
+  let pending: PendingRoomListLifecycleAction | null = null
 
   return {
     confirm(action, decision) {
-      const target = waitingRoomLifecycleTarget(decision)
+      const target = roomListLifecycleTarget(decision)
       const currentTime = now()
       const existing = pending
       if (
@@ -87,9 +87,9 @@ export function createWaitingRoomLifecycleConfirmationController(
   }
 }
 
-function waitingRoomLifecycleTarget(
-  decision: WaitingRoomLifecycleDecision,
-): WaitingRoomLifecycleTarget {
+function roomListLifecycleTarget(
+  decision: RoomListLifecycleDecision,
+): RoomListLifecycleTarget {
   if (decision.action === "archive") {
     return {
       kind: "session",
@@ -162,5 +162,5 @@ function waitingRoomLifecycleTarget(
       verb: "delete",
     }
   }
-  throw new Error("unsupported waiting room lifecycle decision")
+  throw new Error("unsupported room list lifecycle decision")
 }

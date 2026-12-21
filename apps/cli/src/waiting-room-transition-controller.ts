@@ -1,13 +1,13 @@
-type WaitingRoomTransitionAttachment = {
+type RoomListTransitionAttachment = {
   id: string
   session_id?: string | null
 }
 
-type WaitingRoomTransitionControllerOptions = {
+type RoomListTransitionControllerOptions = {
   isClosing: () => boolean
   getCreatedSession: () => boolean
   getConnectedClientCount: () => number
-  getAttachment: () => WaitingRoomTransitionAttachment | null
+  getAttachment: () => RoomListTransitionAttachment | null
   getSessionId: () => string
   getPromptDraft: () => string
   syncPromptTextSnapshot: () => void
@@ -29,7 +29,7 @@ export type WaitingRoomTransitionController = {
 }
 
 export function createWaitingRoomTransitionController(
-  options: WaitingRoomTransitionControllerOptions,
+  options: RoomListTransitionControllerOptions,
 ): WaitingRoomTransitionController {
   return {
     async requestWaitingRoom() {

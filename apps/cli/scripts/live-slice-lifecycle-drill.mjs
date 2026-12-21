@@ -276,8 +276,8 @@ async function runSliceSlashCommandDrill(client, workspace, sliceRef, sliceName)
   log('slash-command-pass', { slice: sliceRef, name: sliceName })
 }
 
-async function runWaitingRoomSliceDeleteDrill(client, workspace, runLabel) {
-  const sliceName = `slice-waiting-room-delete-${runLabel}`
+async function runRoomListSliceDeleteDrill(client, workspace, runLabel) {
+  const sliceName = `slice-room-list-delete-${runLabel}`
   let slices = [
     variant(await client.send(createSliceRequest({
       name: sliceName,
@@ -335,15 +335,15 @@ async function runWaitingRoomSliceDeleteDrill(client, workspace, runLabel) {
   })
 
   await controller.applyAction('delete')
-  assert(footers.at(-1)?.message === `press D again to delete slice ${sliceName}`, 'waiting room delete should ask for slice confirmation')
+  assert(footers.at(-1)?.message === `press D again to delete slice ${sliceName}`, 'room list delete should ask for slice confirmation')
   await controller.applyAction('delete')
-  assert(slices.length === 0, `waiting room delete should remove the deleted slice from local inventory\n${JSON.stringify(footers)}`)
+  assert(slices.length === 0, `room list delete should remove the deleted slice from local inventory\n${JSON.stringify(footers)}`)
   assert(
     footers.some((footer) => footer.message === `deleted slice ${sliceName}`),
-    `waiting room delete should report deleting an idle slice\n${JSON.stringify(footers)}`,
+    `room list delete should report deleting an idle slice\n${JSON.stringify(footers)}`,
   )
-  assert(refreshCount === 1 && invalidateCount === 1, 'waiting room delete should refresh inventory after deletion')
-  log('waiting-room-delete-pass', { footer: footers.at(-1)?.message })
+  assert(refreshCount === 1 && invalidateCount === 1, 'room list delete should refresh inventory after deletion')
+  log('room-list-delete-pass', { footer: footers.at(-1)?.message })
 }
 
 async function main() {
@@ -454,7 +454,7 @@ async function main() {
     log('auth-removed', { provider: removedOpenCode.provider, remaining: removedOpenCode.slice.provider_auth?.map((auth) => auth.provider) ?? [] })
 
     await runSliceSlashCommandDrill(client, workspace, created.id, created.name)
-    await runWaitingRoomSliceDeleteDrill(client, workspace, runLabel)
+    await runRoomListSliceDeleteDrill(client, workspace, runLabel)
 
     const secondSlice = variant(await client.send(createSliceRequest({
       name: `slice-drill-second-account-${runLabel}`,

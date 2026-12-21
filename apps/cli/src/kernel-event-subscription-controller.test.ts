@@ -3,8 +3,8 @@ import test from "node:test"
 
 import { createKernelEventSubscriptionController } from "./kernel-event-subscription-controller.js"
 
-test("sync subscribes to waiting-room inventory once while detached", async () => {
-  let waitingRoomSubscriptions = 0
+test("sync subscribes to room-list inventory once while detached", async () => {
+  let roomListSubscriptions = 0
   const evaluations: unknown[] = []
   const controller = createKernelEventSubscriptionController({
     kernelConnected: () => true,
@@ -12,7 +12,7 @@ test("sync subscribes to waiting-room inventory once while detached", async () =
     getAttachment: () => null,
     getSessionId: () => "session-1",
     subscribeToRoomList: async () => {
-      waitingRoomSubscriptions += 1
+      roomListSubscriptions += 1
     },
     subscribeToKernelEvents: async () => {
       throw new Error("unexpected session subscription")
@@ -29,7 +29,7 @@ test("sync subscribes to waiting-room inventory once while detached", async () =
   await controller.sync()
   await controller.sync()
 
-  assert.equal(waitingRoomSubscriptions, 1)
+  assert.equal(roomListSubscriptions, 1)
   assert.deepEqual(controller.state(), {
     scope: "waiting-room",
     sessionId: null,
@@ -48,7 +48,7 @@ test("sync subscribes to session events and skips duplicate bindings", async () 
     getAttachment: () => currentAttachment,
     getSessionId: () => currentSessionId,
     subscribeToRoomList: async () => {
-      throw new Error("unexpected waiting-room subscription")
+      throw new Error("unexpected room-list subscription")
     },
     subscribeToKernelEvents: async (sessionId, attachmentId) => {
       subscriptions.push({ sessionId, attachmentId })
@@ -159,8 +159,8 @@ test("sync is idle when kernel event streams are unavailable", async () => {
   })
 })
 
-test("MP-08 overlapping syncs share one waiting-room subscription", async () => {
-  let waitingRoomSubscriptions = 0
+test("MP-08 overlapping syncs share one room-list subscription", async () => {
+  let roomListSubscriptions = 0
   const releases: (() => void)[] = []
   const controller = createKernelEventSubscriptionController({
     kernelConnected: () => true,
@@ -168,7 +168,7 @@ test("MP-08 overlapping syncs share one waiting-room subscription", async () => 
     getAttachment: () => null,
     getSessionId: () => "session-1",
     subscribeToRoomList: () => {
-      waitingRoomSubscriptions += 1
+      roomListSubscriptions += 1
       return new Promise<void>((resolve) => { releases.push(resolve) })
     },
     subscribeToKernelEvents: async () => {
@@ -187,7 +187,7 @@ test("MP-08 overlapping syncs share one waiting-room subscription", async () => 
   for (const release of releases) release()
   await Promise.all([first, second])
 
-  assert.equal(waitingRoomSubscriptions, 1)
+  assert.equal(roomListSubscriptions, 1)
   assert.equal(controller.state().scope, "waiting-room")
 })
 

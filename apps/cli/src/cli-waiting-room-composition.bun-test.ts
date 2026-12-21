@@ -1,10 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { cliWaitingRoomSliceApiOptions } from "./waiting-room-slice-api-options.js"
+import { cliWaitingRoomSliceApiOptions as cliRoomListSliceApiOptions } from "./waiting-room-slice-api-options.js"
 
-test("production Waiting Room composition forwards slice Project development setup", () => {
-  assert.deepEqual(cliWaitingRoomSliceApiOptions({
+test("production Room List composition forwards slice Project development setup", () => {
+  assert.deepEqual(cliRoomListSliceApiOptions({
     name: "project-slice",
     displayMode: "headless",
     workspaceId: "/primary",

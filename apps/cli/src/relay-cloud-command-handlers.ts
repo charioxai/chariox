@@ -166,7 +166,7 @@ async function issueRelayCloudClientToken(deps: RelayCloudCommandHandlerDeps, cl
       ...(issued.targetDaemonId ? [`target_daemon_id=${issued.targetDaemonId}`] : []),
       ...(issued.issuer ? [`issuer_endpoint=${issued.issuer.endpoint}`, `issuer_daemon_id=${issued.issuer.daemonId}`] : []),
       ...(sessionId ? [`session_id=${sessionId}`] : []),
-      "next=select the target kernel in the waiting room to attach with this CLI key",
+      "next=select the target kernel in the room list to attach with this CLI key",
     ].join("\n"),
   )
   deps.appendNotice(`cloud client token minted for ${targetDaemonAlias}`)

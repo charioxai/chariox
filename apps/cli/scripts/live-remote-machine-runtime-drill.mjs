@@ -449,7 +449,7 @@ async function main() {
     })
     const displayedKernelRow = displayRows.find((row) => row.id === `remote-kernel:${selectedKernel.kernel_id}`)
     if (!displayedKernelRow) {
-      throw new Error(`waiting room rows did not include remote kernel ${selectedKernel.kernel_id}\n${JSON.stringify(displayRows, null, 2)}`)
+      throw new Error(`room list rows did not include remote kernel ${selectedKernel.kernel_id}\n${JSON.stringify(displayRows, null, 2)}`)
     }
     cliDisplay = {
       row: displayedKernelRow,
