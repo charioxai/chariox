@@ -7848,3 +7848,141 @@ test('a size fallback unparks the same viewer\'s parked Tab display without a vi
   mirror.unparkForFallback('t', 'viewer');
   assert.equal(armed.length, 1);
 });
+
+// Row 1448: viewport-first snapshot must reject an over-budget deferred subtree immediately instead of
+// shipping a viewport snapshot + tiles packet that continuation drain() would immediately discard.
+test('viewport_first snapshot rejects deferred display:none text exceeding byte_budget immediately', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const runViewportSnapshot = ({ hiddenTextBytes = 0, hiddenTag = 'div', hiddenStyleTextBytes = 0 }) => {
+    const all = [];
+    const mkEl = (tag, opts = {}) => {
+      const attrs = opts.attrs ?? {};
+      const map = new Map(Object.entries(attrs));
+      const el = {
+        nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+        parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+        attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+        getAttribute: n => map.get(n) ?? null,
+        hasAttribute: n => map.has(n),
+        getBoundingClientRect: () => opts.rect ?? { x: 0, y: 0, width: 100, height: 20, top: 0, left: 0, right: 100, bottom: 20 },
+        matches: () => false, addEventListener() {}, removeEventListener() {},
+        scrollLeft: 0, scrollTop: 0, textContent: '',
+        _display: opts.display ?? 'block',
+        get firstChild() { return this.childNodes[0] ?? null; },
+        get nextSibling() { const list = this.parentNode?.childNodes ?? []; const i = list.indexOf(this); return i >= 0 ? list[i + 1] ?? null : null; },
+        get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null; },
+        getRootNode() { return doc; },
+        appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; },
+      };
+      all.push(el);
+      return el;
+    };
+    const mkText = data => ({
+      nodeType: 3, data, length: data.length, parentNode: null, isConnected: true,
+      get nextSibling() { const list = this.parentNode?.childNodes ?? []; const i = list.indexOf(this); return i >= 0 ? list[i + 1] ?? null : null; },
+      getRootNode() { return doc; },
+    });
+    const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+    html.appendChild(head); html.appendChild(body);
+    const visible = mkEl('p'); visible.appendChild(mkText('visible')); body.appendChild(visible);
+    if (hiddenTextBytes > 0) {
+      const hidden = mkEl(hiddenTag, { attrs: { hidden: '' }, display: 'none', rect: { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 } });
+      hidden.appendChild(mkText('x'.repeat(hiddenTextBytes)));
+      body.appendChild(hidden);
+    }
+    if (hiddenStyleTextBytes > 0) {
+      const css = 'body{color:red}' + ' '.repeat(hiddenStyleTextBytes);
+      const st = mkEl('style', { display: 'none', rect: { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 } });
+      st.sheet = { disabled: false, media: { mediaText: '' }, cssRules: [{ cssText: css }] };
+      st.appendChild(mkText(css));
+      head.appendChild(st);
+    }
+    const doc = {
+      nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'test',
+      documentElement: html, head, body, childNodes: [html],
+      fonts: { size: 0, addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+      adoptedStyleSheets: [], activeElement: body, location: { origin: 'https://example.test', hash: '' },
+      getElementsByTagName: t => t === '*' ? all : all.filter(e => e.localName === t),
+      querySelectorAll: sel => sel.includes('style') ? all.filter(e => e.localName === 'style') : [],
+      getSelection: () => null, addEventListener() {}, removeEventListener() {},
+      getRootNode() { return doc; },
+    };
+    html.parentNode = doc;
+    for (const n of all) n.ownerDocument = doc;
+    const win = {
+      document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+      AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+      CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+      CSSStyleRule: class {},
+      CSSMediaRule: class {},
+      CSSSupportsRule: class {},
+      CSSLayerBlockRule: class {},
+      CSSContainerRule: class {},
+      CSSScopeRule: class {},
+      CSSGroupingRule: class {},
+      CSSLayerStatementRule: class {},
+      devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+      performance: { now: () => 1000 },
+      getComputedStyle: el => ({ display: el._display ?? 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', position: 'static', float: 'none', boxSizing: 'content-box', marginTop: '0px', marginBottom: '0px', paddingTop: '0px', paddingBottom: '0px', borderTopWidth: '0px', borderBottomWidth: '0px' }),
+      addEventListener() {}, removeEventListener() {}, URL,
+      setTimeout: () => 1, clearTimeout() {},
+    };
+    win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+    vm.runInNewContext(mirror2ObserverExpression(), win);
+    const obs = win.__charioxMirror2.get('s1');
+    try { return obs.snapshot([], { viewport_first: true }); } finally { obs.dispose(); }
+  };
+
+  assert.throws(
+    () => runViewportSnapshot({ hiddenTextBytes: 1024 * 1024 + 64 }),
+    /mirror2:byte_budget/,
+    'deferred display:none element with > 1 MiB text node must throw mirror2:byte_budget on snapshot()',
+  );
+  // Dropped (<script>), opaque (<canvas>), and <style> elements > 1 MiB must NOT false-trigger byte_budget.
+  assert.ok(runViewportSnapshot({ hiddenTag: 'script', hiddenTextBytes: 2 * 1024 * 1024 }).nodes.length > 0);
+  assert.ok(runViewportSnapshot({ hiddenTag: 'canvas', hiddenTextBytes: 2 * 1024 * 1024 }).nodes.length > 0);
+  assert.ok(runViewportSnapshot({ hiddenStyleTextBytes: 2 * 1024 * 1024 }).nodes.length > 0);
+});
+
+// Row 1448: stale pipelined credits after a size-budget fallback must return a lightweight fallback
+// without re-running mirror2_reset fallback (snapshot + tiles) on the same over-budget document.
+test('stale pipelined credits after byte_budget fallback skip mirror2_reset re-snapshot', async () => {
+  const policy = { id: 'p1' };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const stream = {
+    tab_id: 't', scope: 'viewer', issued: 3, resetAt: 1, acked: 2, document_id: 'D1', policy,
+    fallback: 'byte_budget', header: {}, resources: new Map(), attrSequence: new Map(),
+    clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '',
+  };
+  const timings = [];
+  const host = {
+    generation: 1, pageSize: () => ({ width: 1280, height: 720 }), scales: new Map([['t', 1]]),
+    protection: policy,
+    browser: { connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) }, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false } },
+    mirrorTarget: async () => tab,
+    timing: Object.assign(name => timings.push(name), { event() {} }),
+  };
+  const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s', stream]]) });
+  const world = { connection: host.browser.connection, sessionId: 'S1', frame: { loaderId: 'D1', url: tab.url }, ref: 'obs' };
+  mirror.world = async () => world;
+  mirror.syncScriptFonts = async () => {};
+  mirror.protectTargets = async () => {};
+  mirror.prefetchSheets = () => {};
+  let snapshots = 0, tileCalls = 0;
+  mirror.snapshotOnce = async () => { snapshots++; throw Object.assign(new Error('should not re-snapshot stale credit'), { mirrorReason: 'byte_budget' }); };
+  mirror.tiles = async () => { tileCalls++; return []; };
+
+  const stale = await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 2 }, 'viewer');
+  assert.equal(stale.fallback, 'byte_budget');
+  assert.equal(stale.sequence, 4);
+  assert.equal(snapshots, 0, 'stale pipelined credit must not trigger snapshotOnce');
+  assert.equal(tileCalls, 0, 'stale pipelined credit must not capture tiles');
+  assert.ok(!timings.some(t => t.startsWith('mirror2_reset')), 'stale credit must not emit mirror2_reset fallback');
+
+  // A fresh subscription (after_sequence === 0) must still probe the document.
+  await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 0 }, 'viewer');
+  assert.equal(snapshots, 1, 'fresh subscription (after_sequence 0) must still probe via snapshotOnce');
+});
