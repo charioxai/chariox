@@ -168,6 +168,9 @@ pub(crate) enum FilesCommand {
     SyncPause(FolderSyncArgs),
     SyncResume(FolderSyncArgs),
     SyncRemove(FolderSyncArgs),
+    PathInUse {
+        path: String,
+    },
 }
 
 /// One folder sync, on this machine or another of the owner's.
