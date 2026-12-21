@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's agent settings and their choosers, shared by the pane and Prompt bar; their menu rows load with the menus (agent-setting-rows.tsx).
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, AgentLeftRoom, createWorktreeValue, formatBackendProviderLabel, formatServiceTierLabel, isKernelAwayMessage, kernelEntrySupportsServiceTier, launchCatalogScopeKey, launchOf, modelDisplayName, normalizeBackendProviderId, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration } from "@chariox/terminal-domain"
 import { ModelChooser, OptionChooser, SettingRefusalNotice, VariantChooser } from "./lazy-surfaces.js"
 import type { SettingRefusalEntry } from "./setting-refusal.js"
@@ -57,9 +57,11 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
   const [resolved, setResolved] = useState<{ readonly key: string; readonly config: PromptAgentConfiguration } | null>(null)
   const key = JSON.stringify([agent.kernelId, agent.sessionId, agent.agentId])
   const launches = useStore(navigator.launch)
-  const kernels = useStore(navigator.kernels)
   const launch = launchOf(launches, agent.kernelId)
-  const supportsServiceTier = kernelEntrySupportsServiceTier(kernels.byId[agent.kernelId])
+  const supportsServiceTier = useSyncExternalStore(
+    navigator.kernels.subscribe,
+    () => kernelEntrySupportsServiceTier(navigator.kernels.get().byId[agent.kernelId]),
+  )
   const agentKey = JSON.stringify([agent.sessionId, agent.agentId])
   const reported = given ?? (enabled ? navigator.prompts.configurationSnapshot(agent) ?? launch.agentConfigurations?.[agentKey] ?? (resolved?.key === key ? resolved.config : null) : null)
   // A setting the person chose shows at once, here and in every other view of this agent, until the kernel's answer settles it (UI-OPTIMISTIC-01).

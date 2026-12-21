@@ -5,10 +5,9 @@ import { memo, useEffect, useMemo, useRef, useState } from "react"
 import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { useAppStore, type StoreInstallTracker } from "../data/use-app-store.js"
 import { Icon } from "../icon.js"
-import { KernelStatusOf } from "../kernel-status.js"
+import { LiveKernelStatus } from "../kernel-status.js"
 import { OptionChooser } from "../lazy-surfaces.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
-import { useStore } from "../use-store.js"
 import { ensureStoreStyles } from "./store-styles.js"
 
 ensureStoreStyles()
@@ -54,7 +53,6 @@ export const StoreWindow = memo(function StoreWindow({
     setSelectedKernelId(ownKernels[0]?.id ?? null)
   }, [ownKernels, selectedKernelId])
 
-  const kernelStore = useStore(navigator.kernels)
   const targetKernel = ownKernels.find(k => k.id === selectedKernelId) ?? null
   const [machineMenu, setMachineMenu] = useState<HTMLElement | null>(null)
   const [query, setQuery] = useState("")
@@ -126,7 +124,7 @@ export const StoreWindow = memo(function StoreWindow({
               aria-expanded={machineMenu !== null}
               onClick={event => setMachineMenu(machineMenu ? null : event.currentTarget)}
             >
-              <KernelStatusOf kernels={kernelStore} id={targetKernel.id} name={targetKernel.name} />
+              <LiveKernelStatus kernelsStore={navigator.kernels} id={targetKernel.id} name={targetKernel.name} />
               <span>{targetKernel.name}</span>
               <Icon name="chevron" className="store-machine-chevron" />
             </button>
@@ -140,7 +138,7 @@ export const StoreWindow = memo(function StoreWindow({
             choices={machineChoices}
             renderLabel={choice => (
               <>
-                <KernelStatusOf kernels={kernelStore} id={choice.value} name={choice.label} />
+                <LiveKernelStatus kernelsStore={navigator.kernels} id={choice.value} name={choice.label} />
                 {choice.label}
               </>
             )}

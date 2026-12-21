@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo, useSyncExternalStore } from "react"
 import { connectivityLabel, kernelConnectivity, type KernelConnectivity, type KernelsState, type OutlineKernel } from "@chariox/terminal-domain"
 
 /** Plain-words phone connectivity status for transient reconnect and persistent offline states. */
@@ -25,7 +26,7 @@ export function machineChipPhoneStatus(kernels: KernelsState, id: string): Phone
  * Minimal phone status pill: surfaces "Offline · Check connection" once reconnect settles persistently offline,
  * or "Reconnecting…" if the machine chip itself is hidden/absent.
  */
-export function PhoneConnectivityPill({ selected, outline, chipVisible = true }: {
+export const PhoneConnectivityPill = memo(function PhoneConnectivityPill({ selected, outline, chipVisible = true }: {
   readonly selected: OutlineKernel | null
   readonly outline?: readonly OutlineKernel[]
   readonly chipVisible?: boolean
@@ -42,14 +43,14 @@ export function PhoneConnectivityPill({ selected, outline, chipVisible = true }:
           : null
   if (!pill) return null
   return <div className="phone-connectivity-notice"><span className="phone-connectivity-pill" role="status" aria-live="polite" data-phone-connectivity={pill.kind}>{pill.text}</span></div>
-}
+})
 
 /**
  * Every machine indicator renders the status already settled by the domain store. Only a link that was up and is being reopened spins;
  * an unconfirmed or still-connecting machine is grey (checking), never green, until connected. A machine certainly lost or
  * too old to open is red only in the Machines window, where it can be removed or updated; every other surface draws it settled grey. `busy` is for a thing in progress that is not a machine link (a machine starting, a copy running).
  */
-export function KernelStatus({ connectivity, name, busy = false }: { readonly connectivity: KernelConnectivity | null; readonly name?: string; readonly busy?: boolean }) {
+export const KernelStatus = memo(function KernelStatus({ connectivity, name, busy = false }: { readonly connectivity: KernelConnectivity | null; readonly name?: string; readonly busy?: boolean }) {
   const status = connectivity ?? { state: "unknown" as const }
   const waiting = busy || status.state === "reconnecting"
   const steady = status.state === "connected"
@@ -61,7 +62,7 @@ export function KernelStatus({ connectivity, name, busy = false }: { readonly co
   return <span className={`kernel-status-dot ${style}`} data-kernel-status={status.state} role="img" aria-label={name ? `Machine ${name} ${label}` : label}>
     {waiting ? <svg viewBox="0 0 16 16" aria-hidden="true">{Array.from({ length: 8 }, (_, index) => <line key={index} x1="8" y1="1" x2="8" y2="4" transform={`rotate(${index * 45} 8 8)`} />)}</svg> : null}
   </span>
-}
+})
 
 /** Renders the central status dot for a kernel id from the store without views reading connection state. */
 export function KernelStatusOf({ kernels, id, name }: { readonly kernels: { readonly byId: Readonly<Record<string, { readonly connectivity: KernelConnectivity; readonly machinePresence?: KernelsState["byId"][string]["machinePresence"]; readonly link?: KernelsState["byId"][string]["link"]; readonly failedAttempts?: number } | undefined>> }; readonly id: string; readonly name?: string }) {
@@ -69,6 +70,17 @@ export function KernelStatusOf({ kernels, id, name }: { readonly kernels: { read
   const connectivity = item ? (item.machinePresence !== undefined ? kernelConnectivity({ connectivity: item.connectivity, machinePresence: item.machinePresence, link: item.link, failedAttempts: item.failedAttempts }) : item.connectivity) : null
   return <KernelStatus connectivity={connectivity} name={name} />
 }
+
+/** Subscribes selectively to one kernel entry so parent windows (e.g. Store) skip re-renders on unrelated kernel heartbeats. */
+export const LiveKernelStatus = memo(function LiveKernelStatus({ kernelsStore, id, name }: {
+  readonly kernelsStore: { readonly subscribe: (fn: () => void) => () => void; readonly get: () => KernelsState }
+  readonly id: string
+  readonly name?: string
+}) {
+  const item = useSyncExternalStore(kernelsStore.subscribe, () => kernelsStore.get().byId[id])
+  const connectivity = item ? (item.machinePresence !== undefined ? kernelConnectivity({ connectivity: item.connectivity, machinePresence: item.machinePresence, link: item.link, failedAttempts: item.failedAttempts }) : item.connectivity) : null
+  return <KernelStatus connectivity={connectivity} name={name} />
+})
 
 /** The indicator with its words, for a row that names the kernel's state; a kernel that needs an update also says how to update it. */
 export function KernelStatusLine({ source, name, updateAdvice = "Update Chariox on that machine and restart it.", detail }: { readonly source: { readonly connectivity?: KernelConnectivity | null }; readonly name?: string; readonly updateAdvice?: string; /** Words that stay readable on hover beside the status, such as the relay's own error. */ readonly detail?: string | null }) {

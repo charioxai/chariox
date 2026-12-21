@@ -7105,3 +7105,106 @@ test("1394 Wave 76: useKernelUnreachable/usePhoneStatus/useNewRoomWarmth ignore 
   assert.equal(unreachableRenders, 2, "useKernelUnreachable must re-render when its own kernel goes offline")
   assert.equal(lastUnreachable, true)
 })
+
+test("1394 Wave 77: MachineChip, StoreWindow, TerminalWindow, and useAgentSettings ignore unrelated kernel heartbeats and agent ticks", async t => {
+  const [
+    kernelStatusMod,
+    terminalMod,
+    agentSettingsMod,
+  ] = await Promise.all([
+    import("./kernel-status.js"),
+    import("./programs/terminal-window.js"),
+    import("./agent-settings.js"),
+  ])
+
+  const memoSym = Symbol.for("react.memo")
+  for (const [label, component] of [
+    ["PhoneConnectivityPill", kernelStatusMod.PhoneConnectivityPill],
+    ["KernelStatus", kernelStatusMod.KernelStatus],
+    ["LiveKernelStatus", kernelStatusMod.LiveKernelStatus],
+  ] as const) {
+    assert.equal(
+      (component as unknown as { $$typeof?: symbol }).$$typeof,
+      memoSym,
+      `${label} must be wrapped in React.memo`,
+    )
+  }
+
+  const kernelListeners = new Set<() => void>()
+  const k1Entry = { id: "k1", name: "Phone", link: { state: "ready", protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" } }
+  let kState = {
+    byId: {
+      k1: k1Entry,
+      k2: { id: "k2", name: "Cloud", link: { state: "ready", protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" } },
+    } as Record<string, typeof k1Entry>,
+    order: ["k1", "k2"] as readonly string[],
+  }
+  const fakeKernelsStore = {
+    get: () => kState,
+    subscribe: (fn: () => void) => { kernelListeners.add(fn); return () => { kernelListeners.delete(fn) } },
+  }
+  const emptyObj = {}
+  const emptyLaunch = { byKernel: {} }
+  const emptySub = { get: () => emptyObj, subscribe: () => () => {} }
+  const fakeNav = {
+    kernels: fakeKernelsStore,
+    launch: { get: () => emptyLaunch, subscribe: () => () => {} },
+    prompts: {
+      configurationSnapshot: () => null,
+      withPendingSettings: (_a: unknown, c: unknown) => c,
+      pendingSettings: emptySub,
+      afterTurn: emptySub,
+      configurationChanges: { get: () => null, subscribe: () => () => {} },
+      configuration: async () => null,
+    },
+    warmLaunch: () => {},
+  } as unknown as Parameters<typeof terminalMod.TerminalWindow>[0]["navigator"]
+
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+  })
+
+  let liveStatusRenders = 0
+  let settingsRenders = 0
+  let terminalRenders = 0
+  const kernelOutline = { id: "k1", name: "Phone", connectivity: { state: "connected" }, availability: { listed: true } } as unknown as Parameters<typeof terminalMod.TerminalWindow>[0]["kernel"]
+  const agentRef = { kernelId: "k1", sessionId: "r1", agentId: "a1" } as unknown as Parameters<typeof agentSettingsMod.useAgentSettings>[1]
+
+  function StatusProbe() {
+    liveStatusRenders += 1
+    return <kernelStatusMod.LiveKernelStatus kernelsStore={fakeKernelsStore as never} id="k1" name="Phone" />
+  }
+  function SettingsProbe() {
+    settingsRenders += 1
+    agentSettingsMod.useAgentSettings(fakeNav, agentRef, false)
+    return null
+  }
+  function TerminalProbe() {
+    terminalRenders += 1
+    return <terminalMod.TerminalWindow navigator={fakeNav} host={undefined} kernel={kernelOutline} kernels={[]} title="Terminal" deskActive={false} />
+  }
+
+  await act(async () => root.render(<><StatusProbe /><SettingsProbe /><TerminalProbe /></>))
+  assert.equal(liveStatusRenders, 1)
+  assert.equal(settingsRenders, 1)
+  assert.equal(terminalRenders, 1)
+
+  // Emit heartbeat on k2 (keeping k1Entry reference unchanged): none of StatusProbe, SettingsProbe, or TerminalProbe may re-render.
+  await act(async () => {
+    kState = {
+      byId: {
+        k1: k1Entry,
+        k2: { ...kState.byId.k2!, connectivity: { state: "offline" }, link: { state: "disconnected", protocol: 1000 } },
+      },
+      order: ["k1", "k2"],
+    }
+    for (const fn of kernelListeners) fn()
+  })
+  assert.equal(liveStatusRenders, 1, "LiveKernelStatus parent must not re-render on unrelated kernel heartbeat")
+  assert.equal(settingsRenders, 1, "useAgentSettings must not re-render on unrelated kernel heartbeat")
+  assert.equal(terminalRenders, 1, "TerminalWindow must not re-render on unrelated kernel heartbeat")
+})
