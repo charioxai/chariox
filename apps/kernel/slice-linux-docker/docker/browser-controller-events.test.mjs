@@ -160,3 +160,24 @@ test("event journal maps page, target, download, and crash lifecycle events", ()
     error_code: null,
   });
 });
+
+test("Row 1449: event journal ignores late CDP events from retired browser generations without rewinding", () => {
+  const journal = new BrowserEventJournal({ capacity: 10 });
+  const ctx = (browserGeneration) => ({
+    browserGeneration,
+    targetIdForSession: () => "target-a",
+    documentIdForTarget: () => "loader-a",
+  });
+  const first = journal.recordCdp({ method: "Page.loadEventFired", sessionId: "s1", params: {} }, ctx(2));
+  assert.equal(first?.browser_generation, 2);
+  assert.equal(first?.event_id, 1);
+
+  const stale = journal.recordCdp({ method: "Page.loadEventFired", sessionId: "s0", params: {} }, ctx(1));
+  assert.equal(stale, null, "stale event from retired generation must be ignored");
+
+  const replay = journal.poll({ cursor: 0, limit: 10, browserGeneration: 2 });
+  assert.equal(replay.browser_generation, 2);
+  assert.equal(replay.replay_gap, false);
+  assert.equal(replay.events.length, 1);
+  assert.equal(replay.events[0].event_id, 1);
+});
