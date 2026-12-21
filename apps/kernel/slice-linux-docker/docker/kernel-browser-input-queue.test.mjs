@@ -91,3 +91,54 @@ test('MP-08/MP-10 r67 the first key after a parked wheel runs at once', async ()
  assert.deepEqual(ran, ['key', 'scroll'], 'the wheel still lands once the renderer answers');
  queue.stop();
 });
+
+test('Row 1449: fresh input immediately after retire runs at once instead of parking behind a retired sleeping queue', async () => {
+ const ran = [];
+ let busyNow = true;
+ const run = async command => {
+  ran.push(command.id);
+  if (busyNow) throw busy();
+  return { ok: true };
+ };
+ const queue = new BusyInputQueue(run, () => ({ parked: true }), { retryMs: 500 });
+ try {
+  assert.deepEqual(await queue.submit('terminal:a', { id: 'old' }), { parked: true });
+  queue.retire(key => key === 'terminal:a');
+  busyNow = false;
+  assert.equal(queue.queues.size, 0, 'emptied non-active queue must be removed immediately on retire');
+  const reply = await queue.submit('terminal:a', { id: 'fresh' });
+  assert.deepEqual(reply, { ok: true }, 'fresh input after retire must execute immediately, not park');
+  assert.deepEqual(ran, ['old', 'fresh']);
+ } finally {
+  queue.stop();
+ }
+});
+
+test('Row 1449: stop() aborts in-flight submit attempts and active draining retries', async () => {
+ const aborted = [];
+ let releaseAttempt;
+ let releaseDrain;
+ let calls = 0;
+ const run = async (command, options) => {
+  calls += 1;
+  options.signal.addEventListener('abort', () => aborted.push(command.id), { once: true });
+  if (command.id === 'parked-first' && calls === 1) throw busy();
+  if (command.id === 'parked-first') {
+   await new Promise(resolve => { releaseDrain = resolve; });
+   throw Object.assign(new Error('aborted'), { code: 'browser_action_cancelled' });
+  }
+  await new Promise(resolve => { releaseAttempt = resolve; });
+  throw busy();
+ };
+ const queue = new BusyInputQueue(run, () => ({ parked: true }), { retryMs: 5 });
+ await queue.submit('terminal:a', { id: 'parked-first' });
+ for (let i = 0; i < 40 && !releaseDrain; i++) await new Promise(resolve => setTimeout(resolve, 5));
+ assert.ok(releaseDrain, 'drain must have started running parked-first');
+ const inFlight = queue.submit('terminal:b', { id: 'live-attempt' });
+ queue.stop();
+ assert.ok(aborted.includes('parked-first'), 'stop() must abort active draining entry');
+ assert.ok(aborted.includes('live-attempt'), 'stop() must abort in-flight submit attempt');
+ releaseDrain();
+ releaseAttempt();
+ await assert.rejects(inFlight, { code: 'browser_cdp_timeout' });
+});
