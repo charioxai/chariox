@@ -23,29 +23,36 @@ export function watchElement(element: Element, options: WatchOptions = {}): Watc
   const owner = element.ownerDocument as Document | undefined
   const document = typeof owner?.addEventListener === "function" ? owner : null
   const listeners = new Set<(watched: boolean) => void>()
+  let closed = false
   let shown = !document?.hidden, inView = true
   let shownByAppStale = Boolean(document && (!shown || options.retain?.()))
   let shownByApp = shownByAppStale ? true : !(document && hiddenByApp(element))
   let value = shown && (!!options.retain?.() || inView && shownByApp)
   const refreshHiddenByApp = () => {
-    if (!shownByAppStale || !document || !shown || options.retain?.()) return
+    if (closed || !shownByAppStale || !document || !shown || options.retain?.()) return
     shownByAppStale = false
     shownByApp = !hiddenByApp(element)
   }
   const update = () => {
+    if (closed) return
     const next = shown && (!!options.retain?.() || inView && shownByApp)
     if (next === value) return
     value = next
     for (const listener of [...listeners]) listener(next)
   }
-  const visibility = () => { shown = !document!.hidden; refreshHiddenByApp(); update() }
+  const visibility = () => { if (closed) return; shown = !document!.hidden; refreshHiddenByApp(); update() }
   document?.addEventListener("visibilitychange", visibility)
   const View = document?.defaultView?.IntersectionObserver
-  const observer = View ? new View(entries => { inView = entries[entries.length - 1]!.isIntersecting; update() }) : undefined
+  const observer = View ? new View(entries => {
+    if (closed || !entries.length) return
+    inView = entries[entries.length - 1]!.isIntersecting
+    update()
+  }) : undefined
   observer?.observe(element)
   // The application hides with attributes or classes on the element or an ancestor; none of them is a viewport change.
   const Mutation = document?.defaultView?.MutationObserver
   const hiding = Mutation ? new Mutation(() => {
+    if (closed) return
     if (!shown || options.retain?.()) { shownByAppStale = true; return }
     shownByAppStale = false
     shownByApp = !hiddenByApp(element)
@@ -54,8 +61,23 @@ export function watchElement(element: Element, options: WatchOptions = {}): Watc
   if (hiding) for (let node: Element | null = element; node; node = node.parentElement) hiding.observe(node, { attributes: true })
   return {
     get value() { return value },
-    subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
-    refresh() { refreshHiddenByApp(); update() },
-    close() { document?.removeEventListener("visibilitychange", visibility); observer?.disconnect(); hiding?.disconnect(); listeners.clear() },
+    subscribe(listener) {
+      if (closed) return () => {}
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    refresh() {
+      if (closed) return
+      refreshHiddenByApp()
+      update()
+    },
+    close() {
+      if (closed) return
+      closed = true
+      document?.removeEventListener("visibilitychange", visibility)
+      observer?.disconnect()
+      hiding?.disconnect()
+      listeners.clear()
+    },
   }
 }
