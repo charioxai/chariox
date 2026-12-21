@@ -160,6 +160,48 @@ function focusActiveDeskWindow(state: ShellState, windowId: string, activeTabId?
   return { ...state, desks }
 }
 
+/** Updates one tab on the active Desk with structural sharing (0 structuredClone calls), preserving all inactive Desks, sibling frames, and sibling tabs. */
+export function updateActiveDeskTab(
+  state: ShellState,
+  windowId: string,
+  tabId: string,
+  update: (tab: WindowTab) => WindowTab | null,
+): ShellState {
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
+  const frameIndex = current.windows.findIndex(candidate => candidate.id === windowId)
+  if (frameIndex === -1) return state
+  const frame = current.windows[frameIndex]!
+  let nextFrame: WindowFrame
+  if (frame.tabs) {
+    const tabIndex = frame.tabs.findIndex(candidate => candidate.id === tabId)
+    if (tabIndex === -1) return state
+    const currentTab = frame.tabs[tabIndex]!
+    const nextTab = update(currentTab)
+    if (nextTab === null || nextTab === currentTab) return state
+    const tabs = [...frame.tabs]
+    tabs[tabIndex] = nextTab
+    nextFrame = { ...frame, tabs }
+  } else {
+    if (frame.id !== tabId) return state
+    const nextTab = update(frame)
+    if (nextTab === null || nextTab === frame) return state
+    nextFrame = nextTab as WindowFrame
+  }
+  const windows = [...current.windows]
+  windows[frameIndex] = nextFrame
+  for (let i = 0; i < windows.length; i++) {
+    const candidate = windows[i]!
+    if (candidate.maximized && !candidate.minimized && candidate.id !== current.focusedWindowId && isFrameVisibleOnDesk(current, candidate)) {
+      windows[i] = { ...candidate, maximized: false }
+    }
+  }
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = { ...current, windows }
+  return { ...state, desks }
+}
+
 export function selectWindowTab(state: ShellState, windowId: string, tabId: string): ShellState {
   return focusActiveDeskWindow(state, windowId, tabId)
 }

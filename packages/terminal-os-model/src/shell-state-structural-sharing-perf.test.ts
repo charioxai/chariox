@@ -2,7 +2,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { openRoomView, selectRoomView } from "./room-view-state.js"
+import { retitleWindowTab, selectWindowPromptTarget } from "./prompt-context.js"
+import { openRoomView, removeRoomView, requestRoomBrowserPage, selectRoomSubAgent, selectRoomView, selectRoomWorkflow, setRoomSubAgents, setWorkflowSurface, showWorkflowRun, takeRoomBrowserPage } from "./room-view-state.js"
 import { activateWindowTab, addDesk, addWindowTab, focusWindow, initialShellState, openWindow, selectWindowTab, switchDesk, updatedActiveDesk } from "./shell-state.js"
 import { bringTabForward, revealWindow, toggleWindowMaximized } from "./window-arrangement.js"
 
@@ -127,6 +128,51 @@ test("1394 Wave 120: focusWindow, selectWindowTab, revealWindow, and bringTabFor
     assert.equal(clones, 0, `expected 0 structuredClone calls when clearing sibling maximized, got ${clones}`)
     assert.equal(unmaxed.desks[0]!.windows[0]!.maximized, false)
     assert.equal(unmaxed.desks[0]!.focusedWindowId, win2)
+  } finally {
+    globalThis.structuredClone = realClone
+  }
+})
+
+test("1394 Wave 123: room-view-state and prompt-context updaters preserve sibling frames and inactive Desks with 0 structuredClone calls", () => {
+  let state = initialShellState()
+  state = openWindow(state, { id: "t-1", kind: "room", kernel: "k-1", roomId: "room-a", title: "Room A" })
+  const winRoom = state.desks[0]!.windows[0]!.id
+  state = openWindow(state, { id: "t-2", kind: "files", kernel: "k-1", title: "Files" })
+  state = addDesk(state)
+  state = openWindow(state, { id: "t-3", kind: "room", kernel: "k-1", roomId: "room-b", title: "Room B" })
+  state = switchDesk(state, state.desks[0]!.id)
+
+  const desk1Before = state.desks[1]!
+  const siblingFilesBefore = state.desks[0]!.windows[1]!
+
+  const realClone = globalThis.structuredClone
+  let clones = 0
+  globalThis.structuredClone = ((...args: Parameters<typeof structuredClone>) => {
+    clones += 1
+    return realClone(...args)
+  }) as typeof structuredClone
+
+  try {
+    let next = selectRoomView(state, winRoom, winRoom, "workflows")
+    next = openRoomView(next, winRoom, winRoom, "files")
+    next = removeRoomView(next, winRoom, winRoom, "files")
+    next = setRoomSubAgents(next, winRoom, winRoom, [{ id: "sa-1", name: "Worker", word: "running" }])
+    next = selectRoomSubAgent(next, winRoom, winRoom, "sa-1")
+    next = selectWindowPromptTarget(next, winRoom, winRoom, "promptAgentId", "agent-7")
+    next = retitleWindowTab(next, winRoom, winRoom, "Room A Renamed")
+    next = selectRoomWorkflow(next, winRoom, winRoom, "wf-1")
+    next = setWorkflowSurface(next, winRoom, winRoom, "live")
+    next = showWorkflowRun(next, winRoom, winRoom, "wf-1", "run-9")
+    next = requestRoomBrowserPage(next, "k-1", "room-a", { tabId: "bt-1", generation: 2 })
+    next = takeRoomBrowserPage(next, winRoom, winRoom)
+
+    assert.equal(clones, 0, `expected 0 structuredClone calls across Room/prompt updates, got ${clones}`)
+    assert.equal(next.desks[1] === desk1Before, true, "inactive Desk reference must be preserved")
+    assert.equal(next.desks[0]!.windows[1] === siblingFilesBefore, true, "sibling WindowFrame reference must be preserved")
+    assert.equal(next.desks[0]!.windows[0]!.title, "Room A Renamed")
+    assert.equal(next.desks[0]!.windows[0]!.promptAgentId, "agent-7")
+    assert.equal(next.desks[0]!.windows[0]!.workflowRunId, "run-9")
+    assert.equal(next.desks[0]!.windows[0]!.browserPage, undefined)
   } finally {
     globalThis.structuredClone = realClone
   }

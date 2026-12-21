@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { AgentRef, KernelId, PromptContext } from "@chariox/terminal-domain"
 import { creatingRoomOf, type CreatingRoom } from "./creating-room.js"
-import { activeDesk, updatedActiveDesk, type ShellState } from "./shell-state.js"
+import { activeDesk, updateActiveDeskTab, type ShellState } from "./shell-state.js"
 import { roomLayoutOf } from "./room-view-state.js"
 import { activeTabForFrame, tabsForFrame, type WindowFrame, type WindowTab } from "./window-tabs.js"
 
@@ -74,18 +74,12 @@ export function selectWindowPromptTarget(state: ShellState, windowId: string, ta
   // Unset and null differ (unset falls back to the tab's agentId, null clears it), so only the same stored value is no change.
   const held = findWindowTab(activeDesk(state).windows, windowId, tabId)
   if (!held || held[field] === id) return state
-  return updatedActiveDesk(state, desk => {
-    const tab = findWindowTab(desk.windows, windowId, tabId)
-    if (tab) tab[field] = id
-  })
+  return updateActiveDeskTab(state, windowId, tabId, tab => (tab[field] === id ? null : { ...tab, [field]: id }))
 }
 
 /** A Room the kernel renamed: its window follows the new name. */
 export function retitleWindowTab(state: ShellState, windowId: string, tabId: string, title: string): ShellState {
   const held = findWindowTab(activeDesk(state).windows, windowId, tabId)
   if (!held || held.title === title) return state
-  return updatedActiveDesk(state, desk => {
-    const tab = findWindowTab(desk.windows, windowId, tabId)
-    if (tab) tab.title = title
-  })
+  return updateActiveDeskTab(state, windowId, tabId, tab => (tab.title === title ? null : { ...tab, title }))
 }
