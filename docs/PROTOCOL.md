@@ -15,6 +15,12 @@ whether an older protocol shipped.
 
 `DaemonHealth.projection.process` (`KernelProcessHealthSnapshot`) adds an optional `cpu` field (`KernelCpuAttributionSnapshot`: `cpu_percent_x10`, `window_ms`, `total_cpu_ms`, `thread_count`, `tokio_worker_threads`, and `subsystems` entries for `provider_runs`, `mcp`, `history`, `relay`, `pollers`, `durable`, and `other`), also returned in the owner-agent `kernel status` command response. Minimum-client decision: because `cpu` is additive and optional (`serde(default, skip_serializing_if = "Option::is_none")`), existing web and CLI clients ignore it safely and do not require raising their minimum kernel protocol version.
 
+### Machine option architecture (local 1049 / relay peer unchanged)
+
+`MachineOption` carries optional `architecture` (for example `"x86_64"` or `"arm64"`; omitted means `"x86_64"`), and `MachineAcquisitionRequest::Options` accepts an optional `architecture` filter (normalizing `"aarch64"` to `"arm64"` and `"amd64"` to `"x86_64"`, with omitted option architecture matching `"x86_64"`). `query` matching also searches `option.architecture`.
+
+Minimum-client decision: no web or CLI minimum-protocol bump is required because both fields are optional on the wire and default to existing x86_64 behavior when omitted. Cloud gates emitting `MachineOption.architecture` on `relayTargetLocalDaemonProtocolVersion >= 1049` because older kernels deserialize `MachineOption` with `#[serde(deny_unknown_fields)]`. The shape snapshot is `apps/kernel/src/local/api/tests/protocol_shapes/machine-option-architecture-1049.json`.
+
 ### Machine resource protection (local1006 / peer445)
 
 `UserConfig.config.kernel.resource_protection` and the corresponding

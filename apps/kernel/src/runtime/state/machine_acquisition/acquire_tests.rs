@@ -99,6 +99,7 @@ async fn the_owner_lists_options_rents_reads_and_releases_one_machine() {
         MachineAcquisitionRequest::Options {
             query: None,
             region: None,
+            architecture: None,
             min_vcpu: None,
             min_ram_gb: None,
             max_rate_per_minute_micros: None,

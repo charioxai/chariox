@@ -8,11 +8,14 @@ pub enum MachineAcquisitionRequest {
     /// The machines the connected service offers now, with their stock. Each filter that is set
     /// narrows the list, so a caller can search a long catalog for the machine it needs.
     Options {
-        /// Words the option's class, region or note must all contain (case is ignored).
+        /// Words the option's class, region, architecture or note must all contain (case is ignored).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         region: Option<String>,
+        /// CPU architecture filter (e.g. `"x86_64"` or `"arm64"`, accepting `"amd64"` and `"aarch64"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        architecture: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_vcpu: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

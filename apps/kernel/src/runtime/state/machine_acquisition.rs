@@ -860,7 +860,7 @@ pub(crate) fn machine_tool_specs() -> Vec<crate::transport::runtime_tools::Runti
     use crate::transport::runtime_tools::RuntimeToolSpec;
     let schema = |properties, required| serde_json::json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     [
-        ("chariox.machines.options", "The machines you can acquire now: class_id, region, size, rate per minute and stock; an unavailable one cannot be acquired. Narrow a long list with query (words in class, region or note), region, min_vcpu, min_ram_gb, max_rate_per_minute_micros.", schema(serde_json::json!({"query":{"type":"string"},"region":{"type":"string"},"min_vcpu":{"type":"integer","minimum":1},"min_ram_gb":{"type":"integer","minimum":1},"max_rate_per_minute_micros":{"type":"integer","minimum":0}}),serde_json::json!([]))),
+        ("chariox.machines.options", "Machines you can acquire: class_id, region, size, rate, architecture, and stock. Filter by query (class, region, architecture, or note), region, architecture, min_vcpu, min_ram_gb, and max_rate_per_minute_micros.", schema(serde_json::json!({"query":{"type":"string"},"region":{"type":"string"},"architecture":{"type":"string"},"min_vcpu":{"type":"integer","minimum":1},"min_ram_gb":{"type":"integer","minimum":1},"max_rate_per_minute_micros":{"type":"integer","minimum":0}}),serde_json::json!([]))),
         ("chariox.machines.acquire", "Acquire a machine to run work elsewhere. Pass class_id (and region when the class is offered in several) from chariox.machines.options; nothing is picked for you. One out of stock is refused with those in stock. The kernel asks the owner first unless they let agents acquire without asking: then any size goes ahead with no card while the day's cost stays within their daily budget (the Room records class, rate and cost); otherwise the card says why. Unanswered after 60 s it returns waiting_for_owner and the answer (approved, denied, timed_out) reaches your inbox: call again with the same request_id. Returns allocation_ref; poll status until access is available, then reach the kernel with Room commands. timeout_s is the hard stop; release when done. Reuse request_id to retry after a lost response, timeout or refusal: it keeps the first try's option and returns the accepted allocation. Use a new one only when a refusal says the service closed the old one. Say in purpose, in one line, what it is for.", schema(serde_json::json!({"request_id":{"type":"string"},"class_id":{"type":"string"},"region":{"type":"string"},"timeout_s":{"type":"integer","minimum":1},"purpose":{"type":"string"}}),serde_json::json!([]))),
         ("chariox.machines.status", "Read an allocation by allocation_ref (state, verified target kernel, build toolchain), read a local acquire request by request_id without calling the service, or pass neither to list the owner's live allocations (ref, class, region, state, created, hard stop). Charges continue until deletion is confirmed.", schema(serde_json::json!({"allocation_ref":{"type":"string"},"request_id":{"type":"string"}}),serde_json::json!([]))),
         ("chariox.machines.release", "Delete an acquired machine when its work is finished. Returns the allocation state; poll status until deleted to confirm the allocation has ended.", schema(serde_json::json!({"allocation_ref":{"type":"string"}}),serde_json::json!(["allocation_ref"]))),
@@ -896,6 +896,7 @@ impl KernelRuntimeState {
             machines_at_once: Option<u32>,
             spend_per_day_micros: Option<u64>,
             query: Option<String>,
+            architecture: Option<String>,
             min_vcpu: Option<u32>,
             min_ram_gb: Option<u32>,
             max_rate_per_minute_micros: Option<u64>,
@@ -903,7 +904,7 @@ impl KernelRuntimeState {
         let args: Args = serde_json::from_value(args).map_err(|_| {
             acquisition_error(
                 "invalid_request",
-                "Use request_id, class_id, region, timeout_s and purpose for acquire, allocation_ref or request_id for status, allocation_ref for release, scope, machines_at_once and spend_per_day_micros for set_limits, query, region, min_vcpu, min_ram_gb and max_rate_per_minute_micros for options, and no arguments for limits",
+                "Use request_id, class_id, region, timeout_s and purpose for acquire, allocation_ref or request_id for status, allocation_ref for release, scope, machines_at_once and spend_per_day_micros for set_limits, query, region, architecture, min_vcpu, min_ram_gb and max_rate_per_minute_micros for options, and no arguments for limits",
             )
         })?;
         let runs = self
@@ -933,6 +934,7 @@ impl KernelRuntimeState {
             "chariox.machines.options" => MachineAcquisitionRequest::Options {
                 query: args.query.clone(),
                 region: args.region.clone(),
+                architecture: args.architecture.clone(),
                 min_vcpu: args.min_vcpu,
                 min_ram_gb: args.min_ram_gb,
                 max_rate_per_minute_micros: args.max_rate_per_minute_micros,
@@ -1092,6 +1094,7 @@ impl KernelRuntimeState {
             MachineAcquisitionRequest::Options {
                 query,
                 region,
+                architecture,
                 min_vcpu,
                 min_ram_gb,
                 max_rate_per_minute_micros,
@@ -1101,6 +1104,7 @@ impl KernelRuntimeState {
                     &choice::OptionFilter {
                         query,
                         region,
+                        architecture,
                         min_vcpu,
                         min_ram_gb,
                         max_rate_per_minute_micros,

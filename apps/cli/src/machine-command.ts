@@ -76,7 +76,7 @@ async function options(argv: string[]): Promise<void> {
     return Number(value)
   }
   const rate = text("--max-rate")
-  const filters = { query: text("--query"), region: text("--region"), min_vcpu: whole("--min-vcpu"), min_ram_gb: whole("--min-ram-gb"), max_rate_per_minute_micros: rate === undefined ? undefined : microsOf(rate, "--max-rate") }
+  const filters = { query: text("--query"), region: text("--region"), architecture: text("--arch"), min_vcpu: whole("--min-vcpu"), min_ram_gb: whole("--min-ram-gb"), max_rate_per_minute_micros: rate === undefined ? undefined : microsOf(rate, "--max-rate") }
   await acquisition(flags, REQUEST_SECONDS, { action: "options", ...Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== undefined)) })
 }
 

@@ -35,6 +35,29 @@ fn machine_acquire_snapshot_and_hash() {
     .is_err());
 }
 
+#[test]
+fn machine_option_architecture_snapshot_and_hash() {
+    let bytes = include_bytes!("machine-option-architecture-1049.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "e2a729d7bc96555d3f93dce6b7d7e90a14451182623aa9d23519d5d590c20152"
+    );
+    let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);
+    assert_eq!(
+        fixture["relay_peer_protocol_version"],
+        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION
+    );
+    for shape in fixture["requests"].as_array().unwrap() {
+        let request: LocalDaemonRequest = serde_json::from_value(shape.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), *shape);
+    }
+    for shape in fixture["responses"].as_array().unwrap() {
+        let response: LocalDaemonResponse = serde_json::from_value(shape.clone()).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), *shape);
+    }
+}
+
 /// A response carries exactly one of `option` (a named choice) and `offer` (the service's default);
 /// decoding keeps which one, and the quoted terms with it, even when the value is null.
 #[test]
