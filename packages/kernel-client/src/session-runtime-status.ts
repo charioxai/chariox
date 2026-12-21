@@ -26,6 +26,14 @@ export type AgentRuntimeProjectionContext = {
   readonly promptStates?: Record<string, SessionAgentPromptStateLike | null> | null | undefined
 }
 
+const MAX_DATE_MS = 8.64e15
+
+function formatUtcIso(ms: number | null | undefined): string | null {
+  return typeof ms === "number" && Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS
+    ? new Date(ms).toISOString()
+    : null
+}
+
 export const AGENT_ENDED_DEADLINE_LABEL = "Ended (deadline)"
 export type AgentRuntimeState = AgentInstance["state"] | typeof AGENT_ENDED_DEADLINE_LABEL
 export type AgentRuntimeDisplayState = AgentRuntimeState | "Done"
@@ -102,8 +110,9 @@ export function sessionFocusedStatusBadge(options: {
   if (options.taskStatus && !options.focusedBusy) {
     const task = options.taskStatus
     // MP-08/MP-09/MP-10/MP-11 G13: reserve footer space for the actual deadline.
-    const label = task.deadline_ms !== undefined
-      ? `WAITING ${agentWaitCountdown(task.deadline_ms, options.nowMs ?? Date.now())} UNTIL ${new Date(task.deadline_ms).toISOString().slice(11, 19)}Z`
+    const deadlineIso = formatUtcIso(task.deadline_ms)
+    const label = deadlineIso !== null
+      ? `WAITING ${agentWaitCountdown(task.deadline_ms!, options.nowMs ?? Date.now())} UNTIL ${deadlineIso.slice(11, 19)}Z`
       : task.label.length > 24 ? `${task.label.slice(0, 23)}…` : task.label
     return sessionStatusBadge([{ label, tone: task.tone }])
   }
@@ -207,8 +216,9 @@ export function sessionAgentPaneStatusBadgeForSession(options: {
   const task = sessionAgentLedgerStatus(options.session, agent.id)
   if (!task) return badge
   // A static deadline clock keeps the pane correct without a client timer.
-  return task.deadline_ms !== undefined
-    ? { label: `WAITING UNTIL ${new Date(task.deadline_ms).toISOString().slice(11, 19)}Z`, tone: task.tone }
+  const deadlineIso = formatUtcIso(task.deadline_ms)
+  return deadlineIso !== null
+    ? { label: `WAITING UNTIL ${deadlineIso.slice(11, 19)}Z`, tone: task.tone }
     : task
 }
 
@@ -293,14 +303,18 @@ export function agentRuntimeStateFromProjection(
   agent: AgentInstance,
   context: AgentRuntimeProjectionContext,
 ): AgentRuntimeState {
-  if (context.agentActivity && !(agent.id in context.agentActivity)) {
+  if (context.agentActivity && !Object.prototype.hasOwnProperty.call(context.agentActivity, agent.id)) {
     return agent.state === "Error" ? "Error" : "Idle"
   }
-  const projected = context.agentActivity?.[agent.id]
+  const projected = context.agentActivity && Object.prototype.hasOwnProperty.call(context.agentActivity, agent.id)
+    ? context.agentActivity[agent.id]
+    : undefined
   if (projected) {
     return runtimeStateForActivity(agentRuntimeActivityResolvedStatus(projected))
   }
-  const promptState = context.promptStates?.[agent.id]
+  const promptState = context.promptStates && Object.prototype.hasOwnProperty.call(context.promptStates, agent.id)
+    ? context.promptStates[agent.id]
+    : undefined
   if (promptState !== undefined) {
     if (agent.state === "Error") {
       return "Error"
@@ -377,15 +391,18 @@ export function sessionAgentTaskStatus(session: RuntimeSession | null | undefine
   if (task.goal) {
     const goal = task.goal
     const phase = goal.paused ? "PAUSED" : task.state === "working" && goal.evaluation?.result === null && goal.evaluation.prompt_id === (task.pending_prompt_id ?? task.prompt_id) ? "EVALUATING" : (task.state === "completed" ? "DONE" : task.state.toUpperCase())
-    const elapsed = Number.isFinite(goal.state_since_ms) ? Math.max(0, nowMs - goal.state_since_ms) : 0
-    const active = goal.active_elapsed_ms + (task.state === "working" ? elapsed : 0)
-    const waiting = goal.waiting_elapsed_ms + (task.state === "waiting" ? elapsed : 0)
+    const safeNowMs = Number.isFinite(nowMs) ? nowMs : 0
+    const elapsed = Number.isFinite(goal.state_since_ms) ? Math.max(0, safeNowMs - goal.state_since_ms) : 0
+    const active = (Number.isFinite(goal.active_elapsed_ms) ? Math.max(0, goal.active_elapsed_ms) : 0) + (task.state === "working" ? elapsed : 0)
+    const waiting = (Number.isFinite(goal.waiting_elapsed_ms) ? Math.max(0, goal.waiting_elapsed_ms) : 0) + (task.state === "waiting" ? elapsed : 0)
     const seconds = (ms: number) => `${Math.floor(ms / 1000)}s`
-    const deadline = goal.next_check_in_ms ? `${Math.max(0, Math.ceil((goal.next_check_in_ms - nowMs) / 1000))}s (${new Date(goal.next_check_in_ms).toISOString()})` : "none"
+    const nextCheckIso = goal.next_check_in_ms ? formatUtcIso(goal.next_check_in_ms) : null
+    const deadline = nextCheckIso ? `${Math.max(0, Math.ceil((goal.next_check_in_ms! - safeNowMs) / 1000))}s (${nextCheckIso})` : "none"
     const sources = task.wait?.registration_ids.length ?? 0
     const objective = [...goal.objective.replace(/\s+/g, " ").trim()]
     const title = objective.length > 160 ? objective.slice(0, 159).join("") + "…" : objective.join("")
-    return { label: `GOAL ${phase}: ${title}\nnext check ${deadline} · active ${seconds(active)} · wait ${seconds(waiting)} · ${goal.check_in_minutes}m · check ${goal.check_count}\nsources ${sources} · progress at ${task.last_progress_at_ms ? new Date(task.last_progress_at_ms).toISOString() : "none"} · ${open} obligations${task.reason ? ` · ${task.reason}` : ""}\n${goal.id} revision ${task.revision} · /goal pause | resume | cancel | interval <minutes> | edit <objective>`, tone: task.state === "blocked" ? "error" : task.state === "working" ? "working" : "idle" }
+    const lastProgressIso = task.last_progress_at_ms ? formatUtcIso(task.last_progress_at_ms) : null
+    return { label: `GOAL ${phase}: ${title}\nnext check ${deadline} · active ${seconds(active)} · wait ${seconds(waiting)} · ${goal.check_in_minutes}m · check ${goal.check_count}\nsources ${sources} · progress at ${lastProgressIso ?? "none"} · ${open} obligations${task.reason ? ` · ${task.reason}` : ""}\n${goal.id} revision ${task.revision} · /goal pause | resume | cancel | interval <minutes> | edit <objective>`, tone: task.state === "blocked" ? "error" : task.state === "working" ? "working" : "idle" }
   }
   const status = agentTaskStatus(session, agentId)
   return status ? { label: status.label, tone: status.tone, ...(status.deadline_ms !== undefined ? { deadline_ms: status.deadline_ms } : {}) } : null

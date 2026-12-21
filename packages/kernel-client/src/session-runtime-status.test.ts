@@ -46,6 +46,7 @@ import {
   sessionAgentRuntimeActivityStatus,
   sessionAgentRuntimeDisplayState,
   sessionAgentRuntimeState,
+  sessionAgentTaskStatus,
   sessionFocusedStatusBadge,
   sessionStatusLabel,
   sessionStatusMode,
@@ -525,4 +526,53 @@ test("sessionFocusedAgentId keeps only the session's focus, including none", () 
     focused_agent_id: null,
     agents: [makeAgent({ id: "copy-1", visible_in_freeform: false })],
   })), null)
+})
+
+test("session runtime status guards out-of-range dates and prototype agent IDs", () => {
+  assert.equal(
+    sessionFocusedStatusBadge({
+      attached: true,
+      daemonDisconnected: false,
+      activeStatusLabel: null,
+      focusedBusy: false,
+      taskStatus: { label: "WAITING ON REVIEW", tone: "idle", deadline_ms: 9e15 },
+    }).label,
+    "WAITING ON REVIEW",
+  )
+  assert.equal(
+    agentRuntimeStateFromProjection(
+      makeAgent({ id: "toString", state: "Idle" }),
+      { agentActivity: {}, promptStates: {} },
+    ),
+    "Idle",
+  )
+  const session = makeSession({
+    agents: [makeAgent({ id: "agent-1" })],
+    agent_work: [{
+      work_id: "w-1",
+      room_id: "session-1",
+      agent_id: "agent-1",
+      prompt_id: "p-1",
+      state: "working",
+      revision: 1,
+      obligations: [],
+      last_progress_at_ms: 9e15,
+      goal: {
+        id: "goal-1",
+        objective: "Ship fixes",
+        paused: false,
+        state_since_ms: Number.NaN,
+        active_elapsed_ms: Number.NaN,
+        waiting_elapsed_ms: 0,
+        next_check_in_ms: 9e15,
+        check_in_minutes: 5,
+        check_count: 1,
+      },
+    } as never],
+  })
+  const goalStatus = sessionAgentTaskStatus(session, "agent-1", 10_000)
+  assert.ok(goalStatus)
+  assert.match(goalStatus.label, /next check none/)
+  assert.match(goalStatus.label, /progress at none/)
+  assert.match(goalStatus.label, /active 0s/)
 })
