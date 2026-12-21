@@ -91,14 +91,26 @@ export class AppPublisherEnrollment {
         if (retry === 2) throw new Error(`Connection interrupted; publisher review ${id} is not confirmed. Check /app publisher status ${id}.`)
         await delay(200); continue
       }
-      const failure = reply.AppRequestFailed as { code?: unknown } | undefined
+      if (!reply || typeof reply !== "object" || Array.isArray(reply)) {
+        throw new Error("Kernel returned an invalid publisher review receipt")
+      }
+      const failure = reply.AppRequestFailed && typeof reply.AppRequestFailed === "object" && !Array.isArray(reply.AppRequestFailed)
+        ? reply.AppRequestFailed as { code?: unknown }
+        : undefined
       if (failure) {
         if (failure.code === "busy" && retry < 2) { await delay(200); continue }
         const messages: Record<string, string> = { unauthorized: "This connection cannot review publishers", not_found: "Publisher review is not yet found; no cancellation or enrollment is confirmed",
           conflict: "The publisher review changed; inspect its status", limit_exceeded: "The kernel's publisher review limit has been reached", storage_unavailable: "Publisher storage is unavailable", invalid_request: "The kernel rejected the public publisher material", reserved_publisher: "local_dev is the kernel's own publisher for Apps pushed from a developer Room; it cannot be enrolled" }
-        throw new Error(`${messages[String(failure.code)] ?? "Publisher request failed"}. Review ${id}.`)
+        const code = typeof failure.code === "string" ? failure.code : ""
+        const message = Object.hasOwn(messages, code) ? messages[code] : "Publisher request failed"
+        throw new Error(`${message}. Review ${id}.`)
       }
-      const value = (reply.AppPublisherEnrollmentStatus as { operation?: AppPublisherEnrollmentSummary } | undefined)?.operation
+      const statusPayload = reply.AppPublisherEnrollmentStatus && typeof reply.AppPublisherEnrollmentStatus === "object" && !Array.isArray(reply.AppPublisherEnrollmentStatus)
+        ? reply.AppPublisherEnrollmentStatus as { operation?: unknown }
+        : undefined
+      const value = statusPayload?.operation && typeof statusPayload.operation === "object" && !Array.isArray(statusPayload.operation)
+        ? statusPayload.operation as AppPublisherEnrollmentSummary
+        : undefined
       if (!value || value.request_id !== id || !["pending", ...finalPhases].includes(value.phase)) throw new Error("Kernel returned an invalid publisher review receipt")
       if (this.attempt?.requestId === id) this.attempt.terminal = finalPhases.includes(value.phase)
       return value
@@ -108,8 +120,9 @@ export class AppPublisherEnrollment {
 }
 
 export function formatPublisherReview(value: AppPublisherEnrollmentSummary): string {
-  const label = { pending: "Awaiting publisher approval in the review session", approved: "Publisher approval recorded",
-    denied: "Publisher enrollment declined", cancelled: "Publisher review cancelled", failed: "Publisher enrollment failed" }[value.phase]
+  const labels: Record<string, string> = { pending: "Awaiting publisher approval in the review session", approved: "Publisher approval recorded",
+    denied: "Publisher enrollment declined", cancelled: "Publisher review cancelled", failed: "Publisher enrollment failed" }
+  const label = typeof value.phase === "string" && Object.hasOwn(labels, value.phase) ? labels[value.phase] : "Publisher review status"
   const revision = value.approved_revision ? ` Revision ${value.approved_revision}; later revocation can supersede this approval.` : ""
   return `${label}: ${value.publisher_id}.${revision} Review ${value.request_id}.`
 }
