@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The rows Appearance and Customize share: a Settings row with its value and trailing slots, and the one
 // last-change row with its Undo. Only React: Customize's chunk imports this without reaching the rest of the shell.

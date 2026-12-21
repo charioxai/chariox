@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { listAppInstallationsRequest, listAppAutomationsRequest, disableAppAutomationRequest, createAgentNotificationTriggerRequest, listWorkflowNotificationsRequest, type AgentTriggerNotificationSource, type AppInstallationSummary, type AppAutomationSummary, type WorkflowNotificationSourceSummary, type WorkflowNotificationSubscription } from "@chariox/kernel-client/notifications"
 import { record, text } from "./room/room-state.js"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Browser side of the capture's font policy (dom-font-faces.ts holds the rules): reads the page's
 // @font-face rules and FontFaces through the saved primitives and turns them into an inline stylesheet.

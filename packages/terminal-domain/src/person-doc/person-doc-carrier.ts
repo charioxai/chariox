@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The client carries the person document between the person's kernels: kernels never talk to each other
 // about it. With every kernel whose link is ready it runs `SyncPersonDoc` on connect, a moment after a local edit and whenever that

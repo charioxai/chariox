@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /*
  * Descriptor-bound POSIX openat(2) / fdopendir(3) / fstat(2) folder reader for Chariox Desktop.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Opening an agent at a conversation line (Landing 18): the Room opens on the agent at its latest turns, and when the matching
 // line is among what the pane shows, it scrolls there and is marked for a moment. Paging the pane to any history position needs

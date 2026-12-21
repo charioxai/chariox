@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const workspaceStylesPart001 = `.workspace-panel-content {min-height: 0;overflow: auto;overscroll-behavior: contain;padding-right: var(--density-pad-block);scrollbar-gutter: stable;scrollbar-width: thin;}
 .workspace-change-list,

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Notifications (lazy-loaded chunk): per-App and per-agent-kind notification delivery switches (Allow, Banner, Sound).
 import { useMemo } from "react"

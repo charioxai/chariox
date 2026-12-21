@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createSelfHostedControlPlane, storedKernelsKey, type StoredKernel } from "@chariox/control-plane-none"
 import { DEFAULT_CONTROL_PLANE_URL } from "@chariox/kernel-client/default-control-plane"

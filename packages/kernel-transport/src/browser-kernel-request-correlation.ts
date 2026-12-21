@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 export type KernelSocketLane = "control" | "event" | "inventory_event"
 

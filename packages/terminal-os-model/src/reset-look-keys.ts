@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Reset look: each in its OS's shortcut family (shortcuts.ts: Option+Shift+Command on the Mac, Alt+Shift on

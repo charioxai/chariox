@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What a refused or lost request says to the person, a signed-out provider account in plain words. Only the surfaces that show a
 // failure use it, and they load with the first failure, so none of it is in the first paint: it is imported by path, not through the

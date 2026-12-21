@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { supportsBrowserLiveResize } from "./mirror-policy.js"
 import { roomDisplayGeometry, type RoomDisplaySize } from "../react/terminal/room-display-geometry.js"

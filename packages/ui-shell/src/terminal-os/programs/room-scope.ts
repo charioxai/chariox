@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the Extensions and Skills windows need to know about a Room: the
 // directory its extensions live in and its agents with their grants. Read

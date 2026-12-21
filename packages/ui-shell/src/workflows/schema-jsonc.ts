@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 type JsoncParseResult =
   | { readonly ok: true; readonly value: unknown; readonly json: string }

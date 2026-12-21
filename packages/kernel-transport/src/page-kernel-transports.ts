@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // early and mounted clients share the same relay identity and local carrier.
 import type { LocalLeaseIssuer } from "./local-lease.js"

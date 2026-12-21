@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { vaultUseFields, vaultUseLabel, type VaultUseFields } from "./use-binding.js"
 import { paymentCardSummary, type PaymentCardSummary } from "./payment-card.js"

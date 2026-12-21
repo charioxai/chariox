@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Built-in Camera App ID shared with the phone lock-screen camera shortcut (row 1156). */
 export const CAMERA_APP_ID = "com.chariox.camera"

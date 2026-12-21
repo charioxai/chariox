@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Dragging a window tab, as the prototype's tab-drag-layout does: over a window header it takes a place in
 // that header's strip, over another window's body it asks for a tile beside it, and away from its own

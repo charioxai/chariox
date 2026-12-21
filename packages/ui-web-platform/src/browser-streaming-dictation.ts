@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Real-time browser microphone PCM streamer for P2 Listen (streaming partials + conversation barge-in).
 // Downsamples live AudioContext input to 16 kHz mono signed 16-bit LE PCM without waiting for MediaRecorder stop.

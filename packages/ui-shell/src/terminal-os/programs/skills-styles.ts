@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Skills window's layout. It reuses the Vault page's inputs and the Environment window's buttons; only the rows, panels and forms are new.
 export const skillsStyles = `

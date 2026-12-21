@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const extensionsStyles = `.extensions-panel {min-height: 0;}
 .extensions-panel > .ds-panel-body {display: grid;grid-template-rows: auto auto auto auto minmax(0, 1fr);gap: var(--ap-gap);min-height: 0;}

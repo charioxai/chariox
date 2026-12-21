@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The provider icon in a pane header. Its menu lists the agent's settings and the Archive and Delete actions.
 import { useEffect, useRef, useState, type ReactNode } from "react"

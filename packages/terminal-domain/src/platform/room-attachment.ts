@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A watched subscription to one Room on a link. The page's shared link hands a Room's events only to the lease that
 // watches the attachment they came on, so a view that listens for a Room's changes holds an attachment of its own: made

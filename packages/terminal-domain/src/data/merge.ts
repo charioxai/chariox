@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // In-place merge: what a window shows keeps its identity and order when the authority sends the same thing again, and only what changed is replaced.
 

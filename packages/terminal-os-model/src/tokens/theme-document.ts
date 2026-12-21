@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A theme document: the values a theme gives tokens, by layer. Global tokens by their name, a service's
 // tokens by their name without the service's prefix. A value is checked against its token's type; there is no raw CSS and no `url()`.

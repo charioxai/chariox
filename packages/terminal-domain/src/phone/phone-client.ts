@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Phone window's side of phone calls and contacts (loaded with the windows that show calls): the window's typed requests and strict
 // reply reading, the pure helpers for dialing, the in-call audio controls (mute, speaker, DTMF keypad), the call log with its missed-call

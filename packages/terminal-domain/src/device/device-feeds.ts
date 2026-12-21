@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The device feeds a page reads from its first paint: which areas a machine has (Settings, the status bar) and its camera (the in-use
 // indicator). The other areas' readers load with the windows that show them (device-area-readers.ts, data/window-resources.ts).

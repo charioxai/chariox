@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Vault of a new machine: the new machine gets its own, either with the passphrase of the kernel the Project is on or with one typed for it.
 // The kernels seal and write the key themselves; this page only carries the sealed answer from one to the other.

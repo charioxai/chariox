@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Vault form every unlock and creation uses, including the agent card popup: the passphrase, how long the Vault stays open, and Unlock.
 // A machine with no Vault gets the same form with a second passphrase field and no duration. The passphrase is read once on submit and the field is cleared at once.

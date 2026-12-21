@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 interface ShownBrowser { readonly tabs: readonly { readonly tab_id: string }[]; refreshWindowAccess(): Promise<void>; showTab(tabId: string): Promise<unknown> }
 

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A diagram is drawn as an image, so it cannot read the page's colours: one palette per polarity, each slice and label checked against
 // the light and dark skins' panes (diagram-theme.test.ts). Mermaid's own palettes draw neon lime slices on light and near-black ones on dark.

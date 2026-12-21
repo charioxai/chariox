@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // This tab as a UI surface of each kernel it is linked to (UI plan part C, C0): it registers the actions it can run and its state,
 // runs the calls an agent sends it, and answers each one. The kernel decides which surface a call goes to; this side never guesses.

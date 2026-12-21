@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Whether a person can see an element: its document is shown, some part of it is inside the viewport and the
  * application has not hidden it (`visibility: hidden`, inherited from a closed window or a retained tab, which keep

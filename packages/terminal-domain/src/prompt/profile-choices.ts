@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { providerCatalogBackendOptions, providerFamilyId, isAlternateBackendProvider, formatBackendProviderLabel, formatModelServiceGroupLabel, modelOptionServiceLabel, normalizeBackendProviderId, catalogModelOptions, modelIdForBackend, modelDisplayName, modelServiceTiers, providerHostsThirdPartyModels, type BackendProviderId, type ProviderModelServiceTier } from "../launch/provider-catalog.js"
 import { providerAccountOptionLabel, providerAccountProfilesForProvider } from "../launch/account-options.js"

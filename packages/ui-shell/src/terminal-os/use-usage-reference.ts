@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useEffect, useMemo, useRef } from "react"
 import { agentUsageForNavigator, isKernelAwayMessage, providerUsageForNavigator, type AgentUsageSnapshot, type AgentRef, type ClientStorage, type KernelId, type Navigator, type ProviderUsageReading } from "@chariox/terminal-domain"

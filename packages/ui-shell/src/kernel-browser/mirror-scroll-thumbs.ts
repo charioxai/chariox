@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { hiddenViewportScrollbars } from "../kernel/browser-mirror2-scrollbar.js"
 // The mirrored page takes no room for scrollbars (the kernel's Chrome uses overlay scrollbars, so a page sized to 100vw fits).

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const INNER_PANEL_COLLAPSE_WIDTH = 455
 

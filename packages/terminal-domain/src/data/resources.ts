@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The resources of the client data layer (docs/CLIENT_DATA_PLANE.md section 5), in the order of the inventory. A slice that moves a window's data onto the layer adds its resources here.
 import type { KernelEntry, PendingKernelRemoval } from "../control-plane/control-plane.js"

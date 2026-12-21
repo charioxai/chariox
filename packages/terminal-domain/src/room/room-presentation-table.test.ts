@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room's presentation and unread state, as one table (#928 review of 2747ec92c3). A Room view tells the kernel an agent's output was
 // seen (AcknowledgeAgentOutputSeen carries the agent only), so the rules are about what the view holds against what the kernel holds:

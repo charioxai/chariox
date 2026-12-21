@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { feedsGutter, feedsGutterSheets, nativeScrollbarStyle, RelationalGutter, syncNativeScrollbarGutter } from './browser-mirror2-scrollbar.js'
 import { forwardsDrag, pageDragPoint, pointerFocusTarget, type MirrorPageDrag } from './browser-mirror2-drag.js'

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A relay that drops new connections must not be answered with a storm of new ones.
 // Every number here is counted over a simulated stretch of the Navigator's own clock.

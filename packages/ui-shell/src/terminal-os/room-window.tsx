@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useDownloadAnnouncements } from "./download-announcement.js"
 import { retireOsRoomPreview } from "../platform/os-view-cache-page.js"

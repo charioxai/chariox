@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel dictation: speech-to-text on the kernel the person is connected to.
 //!
 //! Recordings arrive as 16 kHz mono PCM and are never stored. The kernel runs

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The built-in skins as theme documents: each sets its colour roles and its panes' syntax and
 // terminal hues; every other token follows the registry default. They are compiled into the app, so the default theme never needs a download.

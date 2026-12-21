@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Sidebar's starred Rooms: read for the signed-in person, and kept when they star or unstar one.
 import { useState } from "react"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { integratedProtocolVersion } from "./integrated-protocol-version.js"
 // Staging union: only multidomain paths depend on local protocol 443.

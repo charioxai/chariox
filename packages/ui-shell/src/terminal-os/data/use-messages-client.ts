@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Data-layer hooks for the built-in Messages window (row 1039): watches the memory-only
 // `messages` kernel resource feed (zero polling), loads threads/messages/contacts strictly

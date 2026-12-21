@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // (PANE-09, browser observation protection): images in
 // rendered Markdown. A pane never fetches a third-party URL on its own:

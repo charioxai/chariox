@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { notePageFrameBytes } from "./page-network-progress.js"
 import { RelayFrameReceiver, openRelaySocket } from "./browser-relay-frame-transport.js"

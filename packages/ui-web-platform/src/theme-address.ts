@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Import from a web address: the theme file at an address the person typed, read
 // without the page's credentials. The appearance editor's chunk loads this on the first import from an address.

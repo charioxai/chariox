@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // An agent's settings as menu rows: the pane's options, a Room agent's menu, the Room contents flyout and the Prompt bar's collapsed menu
 // draw them after a click, so they load with those menus and not with the first paint (agent-settings.tsx).

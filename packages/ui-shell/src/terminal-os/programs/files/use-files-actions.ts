@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useState } from "react"
 import { FileMissing, plainFailureText, type ClipboardItem, type FileConflict, type FileEntry, type FileInfo, type FilesClipboard, type FilesRegistryApi, type KernelFiles, type KernelId, type Store, type TrashedFile } from "@chariox/terminal-domain"

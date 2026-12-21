@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import MarkdownIt from "markdown-it"
 import type { MarkdownIt as MarkdownItInstance, StateCore, StateInline, Token } from "markdown-it"

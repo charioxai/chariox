@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The two Opal palettes keep multicolour tiles. The other themes use one highlight.
 export const materialThemes = `

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { workspaceLiveSyncUiEnabled } from "./workspace-live-sync-mode.js"
 import type {

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A Project's Environment on one kernel as that kernel last answered it: the Environment window draws it on the first frame after a reload,
 // and the window's reads replace it. Only names and states are kept: the kernel never sends a Secret value.

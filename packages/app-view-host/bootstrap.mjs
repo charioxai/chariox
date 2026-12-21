@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Serialized before any publisher code, so it cannot import anything. CSP supplies the resource
 // restrictions; these constructors need an additional pre-script fence (notably WebRTC), and
 // window.chariox is the page's only service surface.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adding a kernel without Chariox Cloud: the kernels this browser was given a pairing link for, and the
 // pairing of each one that the kernel has not yet admitted. A kernel whose pairing is done reaches the

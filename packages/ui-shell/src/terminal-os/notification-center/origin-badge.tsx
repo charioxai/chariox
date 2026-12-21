@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Origin icon + name badge for every Notification Center card (Row 1225 / plan section 17.1).
 import { BUILTIN_MAIL_APP_ID, BUILTIN_MESSAGES_APP_ID, BUILTIN_PHONE_APP_ID, type OutlineKernel, type PersonInboxCardOriginInfo } from "@chariox/terminal-domain"

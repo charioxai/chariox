@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Where a prompt typed in the Prompt bar goes. Focus is client-private and is
 // sent only with the prompt: every prompt names its target agent, and the

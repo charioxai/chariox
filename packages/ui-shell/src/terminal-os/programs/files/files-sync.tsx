@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Generic plain-folder sync badge and panel for Files (desktop popover + phone sheet).
 // Targets peers strictly by machine name, never raw kernel IDs.

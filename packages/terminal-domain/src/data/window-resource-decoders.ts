@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The decoders of the window resources (window-resources.ts) behind one dynamic import: one entry point keeps the bundler from
 // splitting the first-paint chunks it shares modules with into many small ones.

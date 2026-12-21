@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1011: a Room's session carries the messages other agents queued for an agent's next turn,
 //! and the person cancels or sends one with the queued-prompt requests, by its `agent-message-<n>` id.
 //! Local 1012: a queued message shows a `preview` and `truncated` instead of its whole `prompt`.

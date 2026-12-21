@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelId, Navigator, RoomSession } from "@chariox/terminal-domain"
 import { deferredWorkflowSession } from "./data/deferred-workflow-session.js"

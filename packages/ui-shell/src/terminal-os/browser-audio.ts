@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1264: single source of truth for Room Browser audio playing across desks, windows, Dock, and System bar.
 import { useSyncExternalStore } from "react"

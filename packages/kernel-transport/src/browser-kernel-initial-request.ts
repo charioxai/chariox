@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // speculate only an attach encrypted to the last admitted key.
 export type InitialRelayBinding = {

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { notificationSourcePlace } from "../notification-source-menu.js"
 import { useMenuKeys } from "../use-choice-menu.js"

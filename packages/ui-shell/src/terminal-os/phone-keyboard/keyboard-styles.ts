@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Flat, high-contrast, GPU-composited in-app phone keyboard styles.
 // Strictly uses design-token registry tokens (0 design-tokens hits), zero font-size declarations

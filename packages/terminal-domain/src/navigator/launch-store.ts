@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What a New Room needs to know about a kernel before it can be created: where
 // the kernel creates Rooms and which provider, model and effort its owner chose

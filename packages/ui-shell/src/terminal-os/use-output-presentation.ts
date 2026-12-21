@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Only a painted, foreground pane at its latest output may clear kernel unread.
 // The tail observer also keeps scrolled-back history from acknowledging new work.

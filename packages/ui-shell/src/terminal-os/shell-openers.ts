@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The shell's openers: plain functions that open a Project, a Room (at an agent), a workflow or an app, and star a Project or
 // a Room. The dock, the Desktop and the agents panel call them, so a click, a shortcut and an agent open things the same way.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // subscription-local immutable sheet retention. Advertised
 // digests never leave this dictionary before close, including across credits

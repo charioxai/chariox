@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared desktop data table styles (Vault, Machines, Files, Notification Center).
 export const inventoryTableStyles = `

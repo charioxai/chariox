@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The machines store: which machines are online, reconnecting or offline, exactly as one connected kernel reports them.
 // The kernel owns this state (it knows who its relay lists now and when each machine was last seen); the page only renders it.

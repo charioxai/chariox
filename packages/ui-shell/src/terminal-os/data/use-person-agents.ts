@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person's agents over every machine, for the agents panel and Start's totals (TEMPORARY with the domain aggregator, until the
 // kernel's own query). Every input is what the layer already holds: each machine's Room list and Inbox, and the one

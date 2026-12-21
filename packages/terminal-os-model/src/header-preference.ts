@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Whether the window, pane and view headers are hidden to give their height to the content (headerless mode).
 // A choice of this browser, like the top bar pin; the first paint already needs it.

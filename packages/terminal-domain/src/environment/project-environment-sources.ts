@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Which machine an entry or a record comes from when one machine imports into another.
 import type { KernelId } from "../platform/kernel-link.js"

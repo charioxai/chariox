@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The agents panel's content (approved dock mock r3), drawn only with the shell's own tokens and its two type sizes: what its first paint
 // draws. The rest loads with the panel's own chunk (agents-panel-more-styles.ts).

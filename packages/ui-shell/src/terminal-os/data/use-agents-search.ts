@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The agents panel's conversation search (TEMPORARY, with the domain's agents.search, until the kernel's own query): when the text
 // settles, each connected machine is searched in the Rooms the person has there (its Room list), each Room's lines published in the

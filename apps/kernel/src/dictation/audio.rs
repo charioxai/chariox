@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Bounded in-memory holding area for recordings that arrive in chunks.
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

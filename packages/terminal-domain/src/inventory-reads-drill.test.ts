@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Inventory drill (A1): how many Room-list reads a kernel gets for the situations the polling audit measured (experiments A, B, D).
 // The Navigator is the real one, over a fake link and a virtual clock; the cache entry is the shape the web's cache stores.

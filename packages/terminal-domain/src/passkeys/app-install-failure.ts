@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Shared by the Store and the approval flow. Never display raw codes or an App's migration details. */
 export function appInstallFailureReason(code: string | null): string {

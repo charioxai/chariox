@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Registers this tab as a UI surface on every connected kernel new enough for it, keeps each kernel's copy of its state current, and
 // carries out the calls agents send it (UI plan part C, C0). A pop-out is part of its opener's screen and registers nothing.

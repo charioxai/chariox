@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // existing table, WorkEditor and workflow settings primitives.
 export const vaultStyles = `

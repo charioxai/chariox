@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Opening an App from the Extensions window or a Room's Open menu: its view opens in a window of its own, in the
 // document that owns the Desk, which is another one when the opening window is popped out.

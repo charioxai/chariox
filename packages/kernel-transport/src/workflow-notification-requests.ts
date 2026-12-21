@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 export { registerWorkflowNotificationSourceRequest, attachWorkflowNotificationRequest, listWorkflowNotificationsRequest, detachWorkflowNotificationRequest } from "@chariox/kernel-client/notifications"
 export type * from "@chariox/kernel-client/notifications"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Read-only kernel facts shared by the System and Prompt bars.
 import type { KernelLink, KernelRequest } from "./platform/kernel-link.js"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The signed-in person's copy of the person document on this client: read from the client's store, changed by local writes, by other tabs
 // of the browser and by the kernels the carrier syncs with. Every change of the copy is resolved once and handed on: into the data layer's

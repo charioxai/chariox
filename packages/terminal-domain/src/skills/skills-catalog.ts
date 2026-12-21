@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Skills catalog a window and the prompt's `$` picker show: the kernel's own list for a Project and an agent, remembered between visits.
 import { mergeValue } from "../data/merge.js"

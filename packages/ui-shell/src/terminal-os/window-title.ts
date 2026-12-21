@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { OutlineKernel } from "@chariox/terminal-domain"
 import { activeTabForFrame, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Remote job processes belong to the home kernel's Health view, while their memory and CPU belong to the remote machine.
 import type { OutlineKernel } from "@chariox/terminal-domain"

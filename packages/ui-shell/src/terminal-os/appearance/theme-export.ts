@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Export: one click writes the active theme with the person's changes as one theme
 // document, `<theme id>.chariox-theme`, the file Import reads back. Loaded on the first click of Export.

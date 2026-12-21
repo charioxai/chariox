@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1012: a running API-key provider login takes a Vault entry by handle; the answer never carries the value.
 use super::*;
 use sha2::{Digest, Sha256};

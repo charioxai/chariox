@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Unified same-machine local UI client (Mode A over `ws://127.0.0.1:<port>/v1/browser`).
 // Loaded dynamically ONLY when the page is served from the kernel's loopback UI origin

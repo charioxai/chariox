@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Software Update (row 989): each kernel reports the installs of Claude, Codex, OpenCode, Antigravity and Chariox itself on its machine,
 // the release it found for each and where an update of it stands. Several kernels on one machine can share one install, so every client

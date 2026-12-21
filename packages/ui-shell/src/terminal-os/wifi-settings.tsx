@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Wi-Fi (lazy-loaded chunk, row 1040):
 // Debian / GNOME Mobile Wi-Fi structure in Chariox's shared components on top of o#2103 (`Device` Wi-Fi)

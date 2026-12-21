@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useState, useSyncExternalStore } from "react"
 import { finishedRoomWorkResource, retryDelayAfter, withRetryJitter, type Navigator, type RoomSession } from "@chariox/terminal-domain"

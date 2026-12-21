@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** What a transcript names: the absolute path, and the line when the reference ends in `:line(:column)`; null when a relative path has no worktree to be read from. */
 export type FileReference = { readonly path: string; readonly line: number | null }

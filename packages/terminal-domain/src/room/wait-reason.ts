@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 524: what a waiting agent waits on, in plain words and its age, read from the kernel's `liveness`. The wording
 // is the OSS client's (kernel-client wait-reason.ts), cell for cell: the tree node, the pane and the CLI say the same.

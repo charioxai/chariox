@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Where the client keeps the files the person document refers to (local 1031, "Person assets"): bytes by sha256, one set per signed-in
 // person, shared by every tab of the browser profile. Only the browser adapter touches IndexedDB; the domain sees this port.

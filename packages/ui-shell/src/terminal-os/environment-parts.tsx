@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The pieces of the Environment window's sections: a row of the grid, the in-place rows that add a Secret or a file, and a text field that saves when it loses the focus.
 import { useEffect, useRef, useState, type ReactNode } from "react"

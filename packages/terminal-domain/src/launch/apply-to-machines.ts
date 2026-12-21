@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // "Apply to all machines": one change, sent once to every other machine where that setting can exist.
 // A machine without the setting is skipped without a word; a machine that fails keeps its own failure, so one never hides another.

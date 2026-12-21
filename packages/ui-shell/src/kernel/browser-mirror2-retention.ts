@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // MIRROR-P2: what a Browser view keeps across the Mirror subscriptions of its navigations. The page runtime ends a
 // subscription when its document is retired and attaches a new one, so a cache owned by the renderer died with each page.

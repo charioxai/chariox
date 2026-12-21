@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { terminalHistorySequenceIdPrefix } from "./terminal-history-identity.js"
 import { splitTerminalOutputSequences } from "./terminal-output-sequences.js"

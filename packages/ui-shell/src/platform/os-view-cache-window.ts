@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // the views the OS first-paint cache keeps whole, apart from the Room panes: the windows that are not a Room, and the shell's own chrome.
 export const cachedWindowKinds = ["environment", "files", "vault", "machines", "project", "settings", "notifications", "skills", "extensions"] as const

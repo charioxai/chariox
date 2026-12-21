@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-09/MP-10/MP-11 A02/A03: protocol 561 agent task and wake projection snapshot and hash.
 use super::*;
 use crate::durable_state::agent_lifecycle::{

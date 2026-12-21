@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person-doc client of a browser page, loaded after the first render (the engine, the copy's store and the carrier are not on the
 // first load): the signed-in person's copy in IndexedDB, synced with every kernel the page links to, each merged document handed to the

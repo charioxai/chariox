@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // bounded mirror snapshots may contain only a document's head.
 // Prepare the next script-free document without exposing that empty prefix. The

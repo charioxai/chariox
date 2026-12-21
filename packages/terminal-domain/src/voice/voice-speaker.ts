@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Prompt bar speaker with no conversation open (row 1248): the kernel reads the focused agent's replies aloud as
 // they stream, sentence by sentence, on the `voice_conversation` feed; this controller follows the focused agent,

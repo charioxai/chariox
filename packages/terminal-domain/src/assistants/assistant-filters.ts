@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The machine chip and search of the Assistants lists (the whole agents panel and the Assistants window): they load with those,
 // not with the first paint.

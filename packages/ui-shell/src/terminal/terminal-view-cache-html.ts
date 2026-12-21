@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // cache text and presentation, never executable controls.
 const tags = new Set("div span section article figure figcaption p pre code ol ul li em strong b i s del blockquote hr br table caption colgroup col thead tbody tfoot tr td th h1 h2 h3 h4 h5 h6 kbd samp sub sup details summary svg path circle rect line polyline polygon g img input".split(" "))

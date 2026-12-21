@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A startup address is cleaned before acting on its intent so reload never repeats it.
 import { useEffect, useRef, useState } from "react"

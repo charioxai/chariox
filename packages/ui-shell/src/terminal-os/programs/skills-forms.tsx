@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The forms that change the catalog: install or update from a source, import a public repository, import a provider's skill, make a package.
 import { useState } from "react"

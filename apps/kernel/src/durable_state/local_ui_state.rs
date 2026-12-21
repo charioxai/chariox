@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Durable machine-local owner UI continuity state (row 1439).
 //!
 //! Keeps one owner-scoped record (Desk order/selection and unsent composer drafts for this

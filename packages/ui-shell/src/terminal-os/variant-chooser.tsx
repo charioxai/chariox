@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Variant + Speed / Service Tier menu, shared by Room and New Room prompt footers.
 import { useMemo, useRef } from "react"

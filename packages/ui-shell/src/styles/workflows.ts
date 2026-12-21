@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { workflowStylesPart001 } from "./workflows/part-001.js"
 import { workflowStylesPart002 } from "./workflows/part-002.js"

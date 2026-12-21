@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The responsible picker's list: machines > projects > Rooms > agents, built from the stores the Sidebar reads.
 import type { KernelId } from "../platform/kernel-link.js"

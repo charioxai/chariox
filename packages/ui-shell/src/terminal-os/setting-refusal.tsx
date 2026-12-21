@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What an agent's pane says when the kernel did not take a setting: drawn with the agent's first refusal, so its code loads then (or with the
 // idle prefetch) and not with the first paint (agent-settings.tsx keeps the store read that decides it).

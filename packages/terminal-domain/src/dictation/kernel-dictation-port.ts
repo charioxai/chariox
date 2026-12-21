@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Kernel dictation behind the Prompt bar's dictation port: record, ask the kernel to transcribe, hand the words back.
 import { deviceLockRefusal } from "../device/kernel-lock.js"

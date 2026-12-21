@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // real WebCrypto regression for stale encrypted bindings.
 import test from "node:test"

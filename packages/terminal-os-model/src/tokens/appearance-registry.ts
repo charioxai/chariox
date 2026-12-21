@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The registry's copy for the kernel and iOS: one JSON document, committed in the OSS repo as
 // fixtures/appearance/registry.json, from which the kernel's appearance tools describe and check tokens. `value_checks` are values with

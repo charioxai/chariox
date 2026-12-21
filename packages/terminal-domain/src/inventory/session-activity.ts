@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the kernel's session list says about activity, read the way every client
 // reads it: which Rooms and agents are working, queued or done and not yet seen.

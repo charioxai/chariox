@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // DNS, TCP, TLS and the WebSocket upgrade (~3 RTT) do not wait for the bootstrap.
 // The authenticated document supplies the currently admitted relay hint. The

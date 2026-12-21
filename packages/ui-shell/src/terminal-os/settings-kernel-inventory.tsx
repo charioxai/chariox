@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useState } from "react"
 import { kernelManagementGroups, kernelManagementStatus, kernelRemovalActivity, needsUpdate, pendingKernelRemovalsResource, updateThenRestartHint, type KernelId, type OutlineKernel, type PendingKernelRemoval } from "@chariox/terminal-domain"

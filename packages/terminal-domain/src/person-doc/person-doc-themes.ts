@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared own-theme person-document model (PROPOSALS.md B3a rev 4): pure write-spec builders for creating, saving built-ins as new themes,
 // renaming, duplicating, deleting (+ Undo resurrection via add-wins set semantics), and importing own themes. Loaded lazily via deep import

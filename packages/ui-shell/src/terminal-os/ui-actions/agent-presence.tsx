@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the person sees while an agent uses their screen: the agent's named pointer, the ring on the control it is about to use, and the
 // pill in the top bar. Drawn from the shell UI host's presence; always on, never interactive. Loaded through agent-presence-chunk.tsx.

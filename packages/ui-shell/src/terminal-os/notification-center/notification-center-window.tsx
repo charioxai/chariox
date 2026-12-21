@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Notification center (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 4, 9 and 17): the one Inbox merging every listed machine,
 // independent of which machine is currently selected, with per-card origin icon + name, origin & machine filters, Seen tracking on

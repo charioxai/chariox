@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The agent's workspace in the Prompt bar's setting line. A click edits the path in place, as New Room's Workspace row does,
 // with the directories the kernel suggests; choosing one moves the agent there at once (UI-OPTIMISTIC-01), and a refusal is said in the

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The `$` picker of the Prompt bar: typing `$` at a word's start lists the skills the focused agent can use, and choosing one binds that exact skill to the
 // `$name` in the text (a chip), so the kernel resolves the chosen skill and not a same-named one. Chips live with the draft in memory; a reload keeps the text only.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Single-row card action layout for the Notification center (../ Row 920):
 // every card's buttons stay on one row on both desktop and phone; extra choices move into the card's overflow menu.

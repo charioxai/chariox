@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // (PANE-09): Mermaid is loaded by URL on the first ```mermaid fence and never part of the first paint.
 // It draws in strict mode with SVG text labels, so the diagram can be shown through an <img>, where it runs nothing.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export function homeExtensionAuditRecoveryAction(kind: string, payload: Record<string, unknown>): string | null {
   const status = typeof payload.status === "string" ? payload.status : ""

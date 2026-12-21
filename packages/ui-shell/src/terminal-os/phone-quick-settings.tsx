@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { IconAntennaBars5, IconBluetooth, IconMoon, IconPlane, IconSun, IconVolume, IconWifi } from "@tabler/icons-react"

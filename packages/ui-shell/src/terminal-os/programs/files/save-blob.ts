@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Hands a downloaded file to the browser under its own name. */
 export function saveBlob(blob: Blob, name: string): void {

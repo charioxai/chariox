@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The windows that are not a Room and that a cold page draws only when the shell remembers one open (about 135 KB): their own chunk
 // (programs/program-windows-chunk.tsx), loaded with the first such window or once the shell is idle.

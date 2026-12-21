@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** The assistant in the phone's floating window: its switcher, its menu and its thread. */
 export const phoneAssistantStyles = `

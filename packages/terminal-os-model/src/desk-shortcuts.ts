@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the shortcuts that change the Desks and their windows do to the state.
 // Opening an overlay or the Navigator, and making a new window, belong to the

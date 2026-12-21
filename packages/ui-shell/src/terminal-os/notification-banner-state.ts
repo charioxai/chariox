@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Notification banner eligibility, per-terminal queue, and lock-screen redaction (Row 1226 / plan §17.5).
 // Consumes the kernel's PersonInbox projection directly: once per terminal and card, hides on close/auto-hide

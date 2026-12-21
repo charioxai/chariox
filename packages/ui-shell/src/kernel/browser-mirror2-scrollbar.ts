@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Mirror2Op } from './browser-mirror2-types.js'
 // BUX-1 / elpais: a page in the kernel's Chrome takes no room for scrollbars (Emulation.setScrollbarsHidden on every page,

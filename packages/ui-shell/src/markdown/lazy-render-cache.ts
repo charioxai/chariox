@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // (PANE-09): shared machinery for content that needs a lazily
 // loaded renderer (code highlighting, math). Rendering stays a pure string

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Keeps the Room's sub-agent trees in step with the kernel while a window shows the Room (see sub-agent-feed.ts).
 import { useEffect, useRef, useState } from "react"

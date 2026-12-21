@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Where a person left an agent pane's transcript. It is private to that person and lives in client storage, next to their
 // Desks and drafts. A position in pixels means nothing until the turns above it are loaded, so the place is a turn and the

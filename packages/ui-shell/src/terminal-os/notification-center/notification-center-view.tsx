@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Notification center in its window: drawn at once when its chunk is loaded, its loading mark until then, and a chunk that failed to load says so there with Retry, while the shell around it stays.
 import { useEffect, useState, type ComponentProps } from "react"

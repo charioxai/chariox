@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /** The decision a person sends for a stop (`UpdateAgentConfig.usage_limit`). */
 export type UsageLimitAction =

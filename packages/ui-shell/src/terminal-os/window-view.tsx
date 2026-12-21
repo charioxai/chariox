@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // One window of the Desk: its header (tabs and controls) and its body, tiled
 // in the Desktop. Tabs are window tabs, a client concept; they may belong to

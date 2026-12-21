@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from "react"
 import { tileLeaves, type Desk } from "@chariox/terminal-os-model"

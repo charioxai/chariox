@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { app, BrowserWindow, dialog, shell } from "electron"
 import { machineAddress } from "./local-launch.js"

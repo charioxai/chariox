@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Kernel-feed subscription and actions for Row 1013 (Device Lock Screen).
 // Watches `device_area { area: "lock" }` only on connected protocol >= 1040 kernels — zero polling.

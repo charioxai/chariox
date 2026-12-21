@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Software Update (row 989): shows ONLY the machine selected in the desktop top-bar chip (no picker inside,
 // no all-machines list, no machine name inside).

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The carrier's kernels are the Navigator's live links: the ones whose link is ready, the requests sent on them and their resource feed.
 import { PERSON_DOC_RESOURCE } from "@chariox/kernel-client/person-doc"

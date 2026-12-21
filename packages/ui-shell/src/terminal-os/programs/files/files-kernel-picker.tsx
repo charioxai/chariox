@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The machine selector of Files and of a new notification source: the kernel chooser, as the Vault's.
 import { useState } from "react"

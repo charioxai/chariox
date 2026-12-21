@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // text selection stays local; widget drags use the existing page-input path.
 export type MirrorPageDrag = { kind: 'drag'; x: number; y: number; to_x: number; to_y: number }

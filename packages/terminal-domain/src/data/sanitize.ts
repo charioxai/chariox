@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What a record may keep. Every resource states an allowlist; on top of it, any field whose name looks like a secret is dropped wherever it
 // appears, so a value that gains such a field later is still not written to disk.

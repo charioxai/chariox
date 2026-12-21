@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Import first in a test that types into a React-controlled field: React decides at load time whether the
 // page has `input` events, so a DOM must already be the global then.

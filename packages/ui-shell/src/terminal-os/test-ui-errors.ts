@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tests read what the UI logged instead of showing; a scope is the first argument of reportUiError.
 import type { TestContext } from "node:test"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A Room window's workspace as the prototype draws it (room-views.js): the main view, and beside it the secondary
 // views as tiles whose tabs stack several views. Tiles can be dragged together or apart, resized, expanded and closed.

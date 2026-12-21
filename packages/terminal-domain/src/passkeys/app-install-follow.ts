@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded App install follower and post-approval account/outcome helpers (L2):
 // polls an approved App install to completion, raises an update's accounts,

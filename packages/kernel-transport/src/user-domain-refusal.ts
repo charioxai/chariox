@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /** Kernel-issued codes only. Unknown or generic transport errors are never refusals. */
 export const userDomainRefusalReasons = ["foreign_owner", "stale_epoch", "stale_reference", "not_granted", "sensitive_requires_focus"] as const

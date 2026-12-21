@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Standalone mount of the in-app phone keyboard for the Chariox sign-in page (/auth/login)
 // on phone kiosk. Built as a separate lazy asset (/assets/phone-keyboard/signin.js) so it adds

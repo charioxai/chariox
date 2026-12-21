@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ServiceSection } from "../service-section.js"
 // NC-13 / NC-18: making or changing a source. A utility agent in a Room of its own on the chosen machine

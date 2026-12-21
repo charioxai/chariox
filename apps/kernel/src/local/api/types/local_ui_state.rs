@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 /// Local 1042 (row 1439): maximum number of Desks stored in machine-local UI continuity state.

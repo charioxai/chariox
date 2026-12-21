@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The agents panel's markup that the first paint (agents-panel-first-paint.tsx) and the whole panel (agents-panel.tsx, its own
 // chunk) both draw, so the panel looks the same before and after its chunk is in and nothing moves when it takes over.

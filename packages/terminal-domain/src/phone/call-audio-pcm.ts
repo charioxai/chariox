@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Pure PCM16LE <-> Float32 + base64 helpers for Row 1052 remote call audio streaming over the relay.
 // Kept dependency-free so both browser WebAudio and Node tests share exact sample math.

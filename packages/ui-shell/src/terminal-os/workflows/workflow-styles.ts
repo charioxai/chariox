@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared Room and window rules from os-prototype-spec a697679c7 styles.css.
 // A workflow window waiting for its Room fills the window with its Room chip; workbench styles load lazily.

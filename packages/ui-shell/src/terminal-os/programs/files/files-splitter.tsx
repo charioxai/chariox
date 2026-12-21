@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The line between the Finder's list and its preview: drag it or use the arrow keys. Both sides keep a minimum width.
 import { useEffect, useState, type KeyboardEvent, type PointerEvent, type RefObject } from "react"

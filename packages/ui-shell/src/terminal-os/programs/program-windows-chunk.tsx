@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useRef, type ReactNode } from "react"
 import type { DataStore, FilesRegistryApi, Navigator } from "@chariox/terminal-domain"

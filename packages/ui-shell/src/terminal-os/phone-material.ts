@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Some sheets live beside the shell in the top layer. Use the same materials
 // there, keeping the transparent host clear and frosting only its panel.

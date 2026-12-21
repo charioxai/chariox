@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Universal phone text-field dictation pill (row 1360): lazy-loaded with PhonePromptLayout so it adds
 // 0 B to the initial bundle while giving any focused text field outside the Prompt bar / Messages compose

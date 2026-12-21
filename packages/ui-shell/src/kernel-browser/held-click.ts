@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // while a navigation holds the previous page on screen it is inert (its node ids die with
 // its document), so a click on it reaches nothing. Keep that click as a fingerprint of what the user aimed at

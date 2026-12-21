@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Trusted Chariox App window footer: renders validated declarative JSON items from the App
 // alongside the Chariox-owned Agent Pane toggle, strictly outside the opaque srcdoc iframe.

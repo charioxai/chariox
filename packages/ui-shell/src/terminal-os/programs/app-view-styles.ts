@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Styles for the lazy-loaded App View window (footer, Agent Pane chrome, recovery banner, Dev Mode, Folder Grants, drop overlay).
 export const appViewStyles = `

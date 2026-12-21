@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A hidden dock comes back while the pointer rests at the left screen edge, over the content, and slides away once the
 // pointer has left it; it stays while one of its menus is open or a tile is dragged.

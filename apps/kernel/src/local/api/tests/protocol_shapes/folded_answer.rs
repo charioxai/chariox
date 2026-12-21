@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A folded delivery keeps the one native answer on its own turn.
 use super::*;
 use sha2::{Digest, Sha256};

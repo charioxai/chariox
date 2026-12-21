@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { captureUiErrors } from "./test-ui-errors.js"
 import assert from "node:assert/strict"

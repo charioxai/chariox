@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-10/MP-11: allocated 720 (P1) Tab display: one page display per Tab, parked while the mirror paints.
 use super::*;
 use crate::local::{KernelBrowserCommand, KernelBrowserRequest};

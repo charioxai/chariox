@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person's subscriptions on one kernel (OSS docs/NOTIFICATION_CENTER_PLAN.md section 6): who hears about which source, what they
 // picked, how often it fired and whether it still delivers. The kernel keeps them; the center lists, pauses, tests, moves and removes them.

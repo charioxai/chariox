@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Where the agents panel sits: below the top bar, against the dock (or the screen edge while the dock is hidden). A pinned
 // panel moves the Desktop over by the compact width; expanded, it lies over the content and the Desktop stays put. An

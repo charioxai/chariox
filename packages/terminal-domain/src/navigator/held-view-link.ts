@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { linkFinished } from "../platform/shared-kernel-links.js"
 import type { KernelEventRecord, KernelEventSource, KernelId, KernelLink, KernelLinkStatus } from "../platform/kernel-link.js"

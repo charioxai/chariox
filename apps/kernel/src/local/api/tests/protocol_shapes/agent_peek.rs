@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11 Landing 10 peek (local 1006, peer 445): an agent's transcript
 //! as titled rows and one row by pages.
 use super::*;

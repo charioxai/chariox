@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded fallback substitutes dialog opened from the prompt footer (Row 722).
 // Reuses Overlay, room-setup-row pickers, and standard dialog action buttons; no dialog header/X (UI Rule 2).

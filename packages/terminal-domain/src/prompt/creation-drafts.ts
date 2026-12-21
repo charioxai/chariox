@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Random creation keys isolate concurrent pages; this principal-scoped index makes them recoverable.
 import type { ClientStorage, ClientStorageKey, ClientStorageWrite } from "../platform/client-storage.js"

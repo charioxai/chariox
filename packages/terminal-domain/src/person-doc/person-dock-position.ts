@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The default dock's position keys: an app of the default dock that a layout section keeps without a position
 // of its own sits at its default key, a lowercase letter spread over "b" to "y" so a move fits between any two (and before the first).

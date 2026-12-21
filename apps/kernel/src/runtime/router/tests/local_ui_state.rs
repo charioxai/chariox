@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Machine-local owner UI continuity state (`ReadLocalUiState` / `SaveLocalUiState`) through the
 //! router: owner authorization, revision CAS, single-kernel draft scoping, privacy, and re-pair
 //! isolation (row 1439).

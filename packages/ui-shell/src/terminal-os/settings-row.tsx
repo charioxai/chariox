@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared list-row primitive across Settings pages (row 1041 + row 989).
 // Uses the canonical `.status-row.settings-kernel` geometry with no per-row divider lines so

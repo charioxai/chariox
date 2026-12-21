@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // the Collaborators panel of a Room: who is in it, and Invite for the Room's owner.
 import { useState } from "react"

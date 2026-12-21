@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 652: what a Browser display presents, drawn by its compositor (the video frame plus an active repair overlay), keyed by
 // the display's canvas. The canvas alone is only the repair overlay, cleared while video plays.

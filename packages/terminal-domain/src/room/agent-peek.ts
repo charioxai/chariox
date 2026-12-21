@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Landing 10 peek: an agent's transcript as titled rows, then one row's content by pages, from the kernel's
 // one projection (the same rows the pane draws). Kernels before this protocol do not have it.

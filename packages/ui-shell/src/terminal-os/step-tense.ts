@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A step's own words ("Check the deploy", "Checking the docs", "Ran npm test") in the tense its group's line needs, read from the
 // first word alone: no model is asked. Words that do not start with a verb this knows are left as they were written.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import type { RoomBrowserBinding, RoomBrowserRegion } from "./room-display-types.js"
 import type { RoomEnvironmentSnapshot } from "./room-environment-requests.js"

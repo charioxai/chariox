@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Reads the machine list from one kernel and follows its changes. A read that fails is read again on a growing pause, for as long
 // as the link is up, until the kernel answers: a page that cannot tell which machines are offline must not guess.

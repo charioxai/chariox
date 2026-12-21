@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // local protocol 443; kernel remains browser authority.
 import type { KernelBrowserInput } from './kernel-types-kernel-browser.js'

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11: a Room collaborator reaches this kernel through the relay to work in
 //! that Room. A request without a session scope acts on the kernel itself (its Vault, files,
 //! machines, pairings, relay and config, its owner's browser), so a relay client that does not

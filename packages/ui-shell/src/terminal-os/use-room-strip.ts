@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A Room's strip of agent panes: the layout the person arranged, the size of the view it sits in, and the actions on it.
 // The kernel owns the agents; the layout (columns, widths, stacks, order, full screen) is the person's and is kept per Room.

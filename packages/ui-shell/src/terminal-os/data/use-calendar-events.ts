@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback } from "react"
 import type { Navigator } from "@chariox/terminal-domain"

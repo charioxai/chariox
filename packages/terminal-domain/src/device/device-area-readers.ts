@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The readers of the Settings areas a window shows (Wi-Fi, Bluetooth, Mobile, Sound, Display, Power, Airplane mode, Do Not Disturb) and
 // their decoders as window resources (data/window-resources.ts): the device client and the decoders' chunk share them, and neither is in

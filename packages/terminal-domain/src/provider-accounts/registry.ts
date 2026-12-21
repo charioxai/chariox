@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelId, KernelRequest } from "../platform/kernel-link.js"
 import type { Navigator } from "../navigator/navigator.js"

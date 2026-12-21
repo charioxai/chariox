@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The lines Software Update shows: every kernel's report merged into one line per install, machine by machine.
 import type { KernelId } from "../platform/kernel-link.js"

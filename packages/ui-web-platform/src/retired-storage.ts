@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The caches the data layer replaced (and the tab-scoped list of joined Rooms, which Cloud's directory now answers), and the browser's own
 // theme, dock and agents panel choices the person document replaced (chariox.os.v1.theme, the classic chariox-theme, chariox.os.v1.dock:,

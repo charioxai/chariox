@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Overview: the strip zoomed out so every column is one frame with its panes drawn live inside. Drag a frame to
 // reorder the columns; click a pane to zoom back into it.

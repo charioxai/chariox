@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { integratedProtocolVersion } from "./integrated-protocol-version.js"
 // coordinator-assigned Goal/compact-task contract.

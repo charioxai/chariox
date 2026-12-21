@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { RelayAccessEndedError, KernelNeedsUpdate, requireWebKernelProtocol, withRetryJitter, type KernelEventRecord, type KernelEventSource, type KernelId, type KernelLink, type KernelLinkStatus, type KernelRequest, type KernelResourceRefusal, type KernelResourceWatch, type KernelSendOptions, type RelayAccess, type RelayGrant } from "@chariox/terminal-domain"
 import type { BrowserKernelBootstrap } from "@chariox/kernel-transport/browser-kernel-client"

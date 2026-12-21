@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's Node inspector. Drafts stay local; Save sends an acknowledged kernel design op.
 import { useEffect, useRef, useState, type CSSProperties } from "react"

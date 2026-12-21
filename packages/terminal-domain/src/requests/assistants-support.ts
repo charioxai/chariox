@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Which machines speak the Row 1134 assistants protocol, and the wire shape of one assistant. The first load needs these (the
 // inventory carries assistants); the requests and their answers (assistants.ts) load with the assistant actions.

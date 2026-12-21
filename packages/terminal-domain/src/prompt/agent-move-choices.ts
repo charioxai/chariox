@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { connectivityLabel, kernelConnectivity, kernelIsListed, shownKernelIds, type KernelsState } from "../navigator/kernels-store.js"
 import type { KernelId } from "../platform/kernel-link.js"

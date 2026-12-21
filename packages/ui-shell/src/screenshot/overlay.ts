@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { captureNotice as createCaptureNotice } from "./capture-notice.js"
 import type { RegionOverlay } from "./region-overlay.js"

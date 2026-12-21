@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! GHA-2: an App routes events for itself; the owner can pause a route or an automation.
 use crate::local::*;
 use serde_json::json;

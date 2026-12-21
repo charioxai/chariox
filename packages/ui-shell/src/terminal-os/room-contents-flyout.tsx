@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { projectFlyoutStyles } from "./project-flyout-styles.js"
 import { useMenuKeys } from "./use-choice-menu.js"

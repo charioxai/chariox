@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { KioskLinkContext } from "./shell-link.js"
 import { useAction } from "./data/use-action.js"

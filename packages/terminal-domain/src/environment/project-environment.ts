@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Project Environment as the kernel answers it (local daemon protocol 1014). A client never receives a value: variables travel in the record, Secret values stay in the kernel's Vault.
 

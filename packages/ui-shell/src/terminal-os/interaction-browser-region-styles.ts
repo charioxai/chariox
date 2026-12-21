@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy styles for InteractionBrowserRegion (only loaded when an interaction embeds a live browser region).
 export const interactionBrowserRegionStyles = `

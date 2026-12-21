@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /** The pauses between attempts to reach something that is not answering: each failure waits longer, up to the last pause. */
 const growingRetryDelaysMs: readonly number[] = [1_000, 2_000, 4_000, 8_000, 15_000]

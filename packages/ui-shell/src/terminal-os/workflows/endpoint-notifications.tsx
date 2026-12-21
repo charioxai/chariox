@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useRef, useState } from "react"
 import { createWorkflowPublicationRequest, endpointNotificationBindings, notificationInventory, readRecordField, type NotificationInventory, type NotificationSource } from "@chariox/terminal-domain"

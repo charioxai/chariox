@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Layout of Settings > Appearance and Customize: only placement over the shell's own components.
 // Every row (a property, a layout field, the last change, a refused import, Customize's title line) puts its value in one column and its

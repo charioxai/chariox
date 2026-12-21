@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Option B (row 1026): machine windows belong to one machine and are put away (not closed)
 // on top-bar chip switches, then restored with their exact layout on return.

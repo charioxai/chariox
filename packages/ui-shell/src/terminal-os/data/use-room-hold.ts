@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Data-layer hook that acquires and releases a shared, visibility-aware Room lease through the Desk's RoomViewRegistry
 // (falling back to a per-navigator shared hold in isolated tests without a mounted shell registry).

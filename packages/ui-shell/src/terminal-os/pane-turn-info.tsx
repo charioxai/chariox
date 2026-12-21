@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createContext, type ReactNode } from "react"
 import { formatSentAt, formatTurnDuration, lastActivityText, liveActivityStep, type KernelId, type RoomLiveness, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"

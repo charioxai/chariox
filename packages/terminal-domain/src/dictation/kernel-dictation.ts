@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Kernel dictation: the kernel the person is connected to downloads the speech model on first use
 // and turns recorded speech into text locally or through the person's chosen speech service.

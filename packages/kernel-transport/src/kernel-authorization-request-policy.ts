@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Mirrored from OSS packages/kernel-client/src/kernel-authorization-request-policy.ts.
 // These requests wait for a human, and sudo can also wait for an idle agent.

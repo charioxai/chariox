@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Commands for a Room's pane strip, sent from outside the Room window (keyboard shortcuts) to the Room that has the focus.
 // The shell hands a command to the Room's root element; the Room runs it on its own strip.

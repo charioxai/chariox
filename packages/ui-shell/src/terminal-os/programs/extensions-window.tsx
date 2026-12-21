@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Extensions program: the Apps installed on a kernel, as rows. Choosing one opens its view in a window of its own.
 import { useEffect, useState } from "react"

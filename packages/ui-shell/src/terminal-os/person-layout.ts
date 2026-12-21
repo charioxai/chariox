@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The layout section of this client's device kind in the person document: what the dock and the agents panel
 // read, through the data layer's `person_doc` record (remembered before the first render, so they paint the person's choices in the first

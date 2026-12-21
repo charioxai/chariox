@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy styles for the single Assistants window (loaded only when the Assistants window opens).
 // Token-only: zero raw pixel/color values; reuses Room's .room-shell, .inner-panel, .agent-pane, and .room-window-footer.

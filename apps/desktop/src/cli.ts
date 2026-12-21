@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Entry point for Chariox Desktop:
 // - Accepts explicit `--open-with <path>` + `--open-with-app <installationId>` OR native OS open-document

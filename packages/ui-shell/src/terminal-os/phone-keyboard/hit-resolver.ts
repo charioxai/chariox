@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Pure touch hit resolver:
 // 1. Touch-offset correction: compensates for systematic downward thumb landing bias (~5 CSS px)

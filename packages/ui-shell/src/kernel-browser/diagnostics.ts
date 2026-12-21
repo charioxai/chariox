@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import {BrowserNetworkError,BrowserRequestError,BrowserMutationError,BrowserEdgeAuthError} from '@chariox/kernel-transport/errors'
 // public failure classes only; never page text, URLs,

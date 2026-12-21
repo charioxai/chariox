@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 534 + Row 537: clickable context-window circle dropdown showing context window, agent total usage,
 // burn rate (window % for subscriptions, currency for credit accounts), tokens/h, and person-set usage

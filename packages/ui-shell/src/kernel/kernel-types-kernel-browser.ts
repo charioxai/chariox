@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelBrowserMirrorAction } from "./browser-mirror-types.js"
 // MD-2: protocol 417; user identity comes from transport admission, never this payload.

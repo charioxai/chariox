@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { type PhoneContact } from "@chariox/terminal-domain"
 import { formatDialNumber, matchContactForNumber, normalizeDialNumber } from "@chariox/terminal-domain/phone"

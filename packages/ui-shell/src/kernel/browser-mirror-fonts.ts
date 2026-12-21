@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Native WOFFs carry fitted hhea metrics. CSS overrides apply those fractions
 // after the viewer font scaler, which otherwise rounds them at its own DPR.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the agents panel remembers of its list for the person: the filters and the grouping, in the person document's layout section of the
 // device kind (`panelFilters`, `panelGrouping`). Where the panel sits (open, pinned, its width) is the shell's; the search and the open

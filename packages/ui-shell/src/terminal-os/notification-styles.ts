@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const notificationStyles = `
 .terminal-os .notification-source-menu { position: fixed; inset: auto; width: 288px; max-width: calc(100vw - 16px); padding: var(--density-pad-block); overflow-y: auto; }

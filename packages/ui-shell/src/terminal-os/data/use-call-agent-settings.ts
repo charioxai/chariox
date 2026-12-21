@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Designated Call Agent settings hook:
 // Watches the phone kernel's `calls` resource feed (`policy.call_agent` + `call_agent` status)

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A wheel gesture over the Room canvas navigates once per gesture, not once
 // per wheel event; the nested scroll check lets inner scrollers keep their input.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The shell's rules, taken from the prototype's styles.css (webterm/os-prototype-spec) for the classes the shell uses.
 // Collapsed system-window-strip stays positioned so it keeps measuring and expands again as soon as it fits.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useAppVisibility } from "./data/use-messages-unread.js"
 // The Apps tile's sheet: everything on the selected machine, as the Desktop's tiles: the built-in apps, then the Chariox Apps

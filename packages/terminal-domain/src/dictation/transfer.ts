@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Moving dictation to another kernel: its settings, and the speech model. The pinned model is the same
 // file on every kernel, so the target downloads it itself (checked against the same SHA-256) instead of

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { NoteAnchor, NoteBox, NoteWindow } from "@chariox/kernel-client/notes"

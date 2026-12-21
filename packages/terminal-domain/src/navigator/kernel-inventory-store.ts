@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the Navigator knows about how current one kernel's Room list is, and the only place that decides when it is read.
 // A list that was just confirmed, by a read or by an event that changed it, is not read again because a link came back, a tab

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The browser's home for the client data layer's records: one IndexedDB database shared by every tab of the profile. A tab that writes
 // or deletes tells the others on a BroadcastChannel, so two tabs never show different remembered data. The person document's copy lives

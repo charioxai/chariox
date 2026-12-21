@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The stripe of an agent pane for a provider usage limit that stopped its turn. The kernel owns the stop and answers each
 // decision by updating the agent, so every client of the Room shows the same stripe and nothing here is remembered.

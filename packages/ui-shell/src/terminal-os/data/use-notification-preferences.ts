@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Per-principal notification preferences (agent/system kinds + per-App sound) backed by ClientStorage with live in-tab sync.
 import { useCallback, useEffect, useState } from "react"

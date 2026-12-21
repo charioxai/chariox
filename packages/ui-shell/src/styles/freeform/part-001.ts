@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const freeformStylesPart001 = `.freeform-agent-pane,
 .freeform-agent-pending-pane {display: grid;grid-template-rows: minmax(0, 1fr) auto auto auto;container-type: inline-size;height: 100%;min-width: 0;min-height: 0;overflow: clip;background:

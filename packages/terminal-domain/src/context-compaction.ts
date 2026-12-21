@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** What the kernel says about one compaction: the text of a `context_compacted` entry, replaced as it runs, finishes or fails. */
 export type ContextCompaction =

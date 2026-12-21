@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A Room window that is open while its Room is still being created: the window shows the Room's final
 // layout with the choices the person made, and the kernel's answer then names the Room.

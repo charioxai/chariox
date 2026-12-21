@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const workflowStylesPart001 = `.workflow-stage {display: grid;min-width: 0;height: 100%;min-height: 0;grid-template-rows: auto minmax(0, 1fr) auto auto;gap: 0;padding: 0;background:
 radial-gradient(circle, color-mix(in srgb, var(--ink) 22%, transparent) var(--px), transparent calc(var(--px)*1.3)) 0 0 / calc(var(--ui-text-small) * 2) calc(var(--ui-text-small) * 2),

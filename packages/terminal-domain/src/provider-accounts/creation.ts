@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Giving a kernel its Vault from the owner's client: with a passphrase typed for it, or with the key another machine's open Vault sealed for it.
 import { variantPayload } from "../platform/kernel-response.js"

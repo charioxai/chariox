@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const viewSurfaceStyles = `
 .device-consent { max-width: 42rem; margin: 3rem auto; padding: 1.5rem; }

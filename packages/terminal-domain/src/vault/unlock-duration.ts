@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // How long an unlocked Vault stays open. The kernel offers the durations and preselects one; the person picks on every unlock.
 export type VaultUnlockDuration =

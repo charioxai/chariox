@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-09 / MP-10 / MP-11: a payment card is typed in the owner's form and sent once as the kernel's one structured Vault value.
 // The kernel validates it again and answers in these fixed sentences, so nothing typed ever reaches a message.

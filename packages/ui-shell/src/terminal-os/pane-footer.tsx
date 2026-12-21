@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room footer's pane controls: arrows and a minimap to move the view, the keys that do it, and the buttons for the
 // Overview and for full screen.

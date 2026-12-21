@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The sub-agent trees the shell holds, one per room agent. The Room's sub-agent feed (sub-agent-feed.ts) reads the
 // kernel's `ListDescendants` projection into them and the Room window reads them back.

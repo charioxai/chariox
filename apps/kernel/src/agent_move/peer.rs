@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! This carrier is confined to authenticated, encrypted kernel peers.
 use super::{AgentMoveArtifactKind, AgentMoveCapture, AgentMoveIdentity, AgentMoveMaterialization};
 use crate::transport::relay_peer::RemoteSkillSyncContext;

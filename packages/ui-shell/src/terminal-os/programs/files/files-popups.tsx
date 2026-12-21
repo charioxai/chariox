@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The menus and popups of the Files window. None has a header, a title or a close button: a click outside or Escape closes it.
 import { useRef, useState, type ReactNode } from "react"

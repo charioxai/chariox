@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1167: Consistent clean model display names across Desktop (ModelChooser) and Phone
 // (PhoneModelSheet) with no mixed "Claude ..." prefix inside Claude groups and no raw model IDs.

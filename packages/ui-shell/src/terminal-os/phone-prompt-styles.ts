@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Where the phone prompt sits: above the Dock on the Desk, at the bottom while a window is open, above the keyboard while typing.
 // The card itself (+, settings pill, speaker, microphone, Send) is laid out by the shared prompt styles; this sheet adds only what a

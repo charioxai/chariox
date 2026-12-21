@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The `kernels` store: every kernel this client may reach, with what the
 // control plane says (presence) and what the connection says (link status).

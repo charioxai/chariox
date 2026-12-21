@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared tap-to-open navigation for Inbox cards (used by both Row 1225 Notification Center and Row 1226 banners).
 import type { KernelId } from "@chariox/terminal-domain"

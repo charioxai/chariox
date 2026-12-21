@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What a Files window remembers, and nothing else: the view, the folder, what is selected and what is open. The kernel's
 // listings are not copied here; the window asks for them again when it needs them. A window holds one MachineState per

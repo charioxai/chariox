@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** sidebar context toggles do not change the main view. Session
  * selection and actual route navigation do, even when Browser covers that view. */

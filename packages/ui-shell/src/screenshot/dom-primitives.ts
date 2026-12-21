@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Evaluated by the injected bridge before signed App code. Keep every operation
 // used to read, render, mask and encode native pixels in this private closure.

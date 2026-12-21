@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { type CallSnapshot, type CallTranscriptLine, type PhoneContact } from "@chariox/terminal-domain"
 import { formatCallDuration, formatDialNumber, matchContactForNumber } from "@chariox/terminal-domain/phone"

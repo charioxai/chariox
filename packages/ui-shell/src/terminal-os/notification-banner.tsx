@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Top-of-screen notification banner rendered over any desktop or phone screen (Row 1226 / plan §17.5).
 // The shell loads this chunk at idle or with the first Inbox change (use-notification-banners.ts); tap opens its target, close or auto-hide

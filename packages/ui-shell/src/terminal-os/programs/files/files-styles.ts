@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Files window: the Vault window's layout language (toolbar, table, kernel chooser) and the Machines tabs, with the theme's tokens only.
 // Columns share list width (Size & Modified never cut, Name takes the rest with ellipsis); split panes keep >=240px (or 50% when narrower).

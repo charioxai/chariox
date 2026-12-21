@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1040 / relay peer 463 (row 989): provider CLI install rows, their skip and their change event.
 use super::*;
 use crate::transport::kernel_protocol::KernelEvent;

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { phoneMediaQuery } from "@chariox/terminal-os-model"
 import { landscapeAssets } from "./landscape-assets.js"

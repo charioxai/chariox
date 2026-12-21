@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The owner's staging inventory as a Navigator fixture, run on a virtual clock so a minute costs milliseconds.
 import type { KernelId } from "../platform/kernel-link.js"

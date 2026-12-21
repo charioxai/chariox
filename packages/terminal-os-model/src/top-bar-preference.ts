@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Whether the top bar collapses until the pointer asks for it (the prototype's pin). A choice of this browser,
 // like the theme, and the first paint already needs it.

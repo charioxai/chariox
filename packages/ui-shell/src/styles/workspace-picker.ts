@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const workspacePickerStyles = `.workspace-picker-overlay {position: fixed;inset: 0;z-index: var(--z-dropdown);display: grid;place-items: center;padding: calc(var(--px)*24);background: color-mix(in srgb, black 58%, transparent);}
 .workspace-picker {display: grid;grid-template-rows: auto minmax(0, 1fr);width: min(calc(var(--px)*520), calc(100vw - calc(var(--px)*48)));max-height: min(calc(var(--px)*460), calc(100dvh - calc(var(--px)*72)));min-height: 0;overflow: hidden;border: var(--px) solid color-mix(in srgb, var(--accent) 54%, var(--line));border-radius: var(--agent-pane-radius);background: var(--panel);box-shadow: var(--window-shadow);font-family: var(--ui-font);}

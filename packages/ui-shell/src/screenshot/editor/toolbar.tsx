@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { IconArrowUpRight, IconLine, IconCrop, IconRectangle, IconOval, IconTypography, IconBlur, IconEraser, IconPointer, IconPencil, IconHighlight, IconSquareFilled, IconArrowBackUp, IconArrowForwardUp } from "@tabler/icons-react"
 import { Button, Tooltip } from "../../design-system/index.js"

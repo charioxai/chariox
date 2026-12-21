@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { multidomainMinimumProtocol } from "@chariox/kernel-transport/multidomain-protocol"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"

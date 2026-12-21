@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Native DOM capture only. Kernel screens use CaptureVisibleRegion instead.
 import {intersection,type Rect} from "./geometry.js"

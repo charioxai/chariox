@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const screenshotStyles = `
 .kernel-browser-window { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; margin: 0; padding: 0; border: 0; z-index: var(--z-modal);

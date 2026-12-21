@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useAppVisibility } from "./data/use-messages-unread.js"
 // The Desktop: the active Desk's windows, tiled in the split tree. A compact

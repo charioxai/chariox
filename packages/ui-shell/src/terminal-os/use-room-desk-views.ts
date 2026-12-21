@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room and workflow sessions behind the Desk's Room windows. The requested
 // Desk is drawn at once: a Room window starts from what the Navigator already

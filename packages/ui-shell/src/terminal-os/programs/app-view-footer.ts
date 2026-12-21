@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Declarative App window footer contract: validated plain JSON from the App over MessagePort,
 // rendered strictly as trusted Chariox chrome outside the opaque srcdoc iframe.

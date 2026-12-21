@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1012: a provider catalog's model lists `aliases`, the other names the provider's own tool
 //! accepts for it. The field is absent when a model has none.
 use super::*;

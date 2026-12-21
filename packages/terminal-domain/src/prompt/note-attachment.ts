@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** A note the user attaches to a prompt: selected text, their comment, and where it came from.
  * It travels as an inline prompt attachment; the kernel turns it into hidden agent context. */

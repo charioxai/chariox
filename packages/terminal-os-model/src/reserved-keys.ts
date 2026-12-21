@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The keys a browser, the operating system or an input method takes before or instead of the page, kept as data next to the shortcut table.
 // The table test refuses any shortcut that is on this list. Keys are written as `shortcutFromKey` names them: Control, Alt, Shift, Meta, then the key.

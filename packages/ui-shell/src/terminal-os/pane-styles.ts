@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Approved agent-pane proposal, using the shell tokens and existing row shapes.
 // The line a search hit reveals (`agents-found`, reveal-line.ts) is outlined here, with the transcript: whichever browser tab shows the Room

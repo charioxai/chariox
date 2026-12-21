@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useLayoutEffect, useRef, useState, type RefObject } from "react"
 import { paneScrollState, paneScrollUpdate, promptAbove, reservedTurnSpace, type PaneScrollState } from "@chariox/terminal-os-model"

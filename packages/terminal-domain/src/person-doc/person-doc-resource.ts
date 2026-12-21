@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person document as windows read it: the resolved document of this client's copy, and which of its layout
 // fields this client keeps to itself (the device-only layer). The copy itself (its entries, clock, per-kernel cursors and the layer's values)

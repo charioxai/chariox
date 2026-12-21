@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { domPrimitives } from "./dom-primitives.js"
 // Top-layer dialogs ignore ancestor boxes. Preserve their ancestor chain in a

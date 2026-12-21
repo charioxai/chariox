@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the Cloud machine launch popup shows of a Project's Environment, in the shape that popup takes: the rows under its Environment picker
 // and what its buttons do. The launch itself brings the Environment to the new machine (Update, then Setup); this only describes it.

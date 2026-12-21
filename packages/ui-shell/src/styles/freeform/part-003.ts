@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const freeformStylesPart003 = `.freeform-attachment-strip {display: flex;flex-wrap: wrap;gap: var(--density-radius);min-width: 0;}
 .freeform-attachment-strip[data-context="sent"] {margin-bottom: var(--tooltip-pad-inline);}

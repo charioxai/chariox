@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Delete agent confirmation's layout, loaded lazily into document.head when the confirmation mounts (delete-agent-confirm.tsx),
 // never on the first load. Its layer stacks above the carried panels (.carry-layer, 500) so a carried agent never covers the question.

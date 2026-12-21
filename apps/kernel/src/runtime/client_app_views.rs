@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/09/10/11: bounded asset-delivery leases (`client-app-*`) and owner-authenticated
 //! Desktop App Vault fill bound to the live native user view (`user-app-*`).
 use crate::{

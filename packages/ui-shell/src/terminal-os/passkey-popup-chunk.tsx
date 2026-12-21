@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
 import { createStore, type PasskeyPopupState } from "@chariox/terminal-domain"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Room-tile flyouts copied from the frozen prototype styles.css:1179-1406.
 // The prototype mounts detached flyouts outside .shell, so its uniform text reset does not apply.

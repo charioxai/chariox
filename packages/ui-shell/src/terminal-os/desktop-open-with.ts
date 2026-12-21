@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded Desktop OS Open With bridge helper (only imported when running inside Chariox Desktop).
 import type { ClientStorage } from "@chariox/terminal-domain"

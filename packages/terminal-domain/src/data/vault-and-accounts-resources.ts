@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-registered Vault and Provider Account resources (kept out of the cold Room bundle until Vault or Settings loads).
 import { isProfile } from "../provider-accounts/accounts.js"

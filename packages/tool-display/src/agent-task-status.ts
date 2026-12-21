@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // MP-08 / MP-09 / MP-10 / MP-11: display the kernel's durable task state.
 // Native provider inactivity never settles an unfinished task.

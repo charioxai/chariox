@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const workflowStylesPart004 = `.workflow-queue-create,
 .workflow-queue-row {display: grid;grid-template-columns: minmax(0, 1fr) calc(var(--px)*64) auto;gap: var(--density-radius);align-items: center;}

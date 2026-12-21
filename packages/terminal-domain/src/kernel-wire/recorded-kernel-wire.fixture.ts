@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { readFileSync } from "node:fs"
 import { clearProviderRegistry, readProviderRegistry, setProviderRegistry, type ProviderCatalog } from "../launch/provider-catalog.js"

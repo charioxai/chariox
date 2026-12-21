@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Both windows load on demand. Incoming conversations can appear before
 // either opens, so their full-screen material stays with the shell.

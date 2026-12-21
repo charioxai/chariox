@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // (BROWSER-UX-14): Chrome history keyboard shortcuts.
 // The kernel keeps Alt-arrow as page input (macOS Option-arrow moves the caret), so the client

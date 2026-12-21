@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1268: compact desktop/non-phone banner for an active person call on another machine (phone).
 // Shows caller, live timer, origin phone name, and direct Mute / Speaker / Hang up controls without covering the workspace;

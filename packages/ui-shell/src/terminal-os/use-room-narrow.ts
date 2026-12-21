@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Whether a Room window is narrow enough that its panel collapses by itself (until the person expands it).
 import { useLayoutEffect, useRef, useState, type RefObject } from "react"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the Skills window and the prompt may ask the kernel, and what a reply must carry before it is believed.
 import { SKILLS_V2_RUNTIME_CAPABILITY, skillsV2Request, type NativeSkillDetails, type SkillCatalogMutation, type SkillLoadRecord, type SkillReviewReceipt, type SkillSelection, type SkillsV2Request, type SkillsV2Response } from "../requests/skills-v2-requests.js"

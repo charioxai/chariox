@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { browserMirrorMinimumProtocolVersion, type MirrorPacket } from "../kernel/browser-mirror.js"
 import { browserMirror2MinimumProtocolVersion } from "../kernel/browser-mirror2.js"

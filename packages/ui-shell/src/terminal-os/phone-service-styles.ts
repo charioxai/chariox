@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Loaded with the phone's glass controls. Each program keeps its desktop layout at tablet width.
 export const phoneServiceStyles = `

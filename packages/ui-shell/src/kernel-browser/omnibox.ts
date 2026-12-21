@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // the address bar reads like a browser's omnibox. A new Tab opens
 // the home page (Google by default, owner 2026-10-14).

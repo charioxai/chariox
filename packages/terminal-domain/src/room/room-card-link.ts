@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A link to one card, `/s/<kernel>/<interaction>`, names no Room: the card is found in the Rooms of that kernel that ask
 // for the person, and then followed in the Room that holds it, as that Room shows it. The Room's own session follows every

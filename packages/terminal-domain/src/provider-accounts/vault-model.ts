@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { VaultChange } from "../vault/entries-model.js"
 import { lockCredentialVaultRequest } from "@chariox/kernel-transport/extension-requests"

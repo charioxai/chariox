@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A kernel's copy of the person document as local 1026 keeps it (OSS docs/PROTOCOL.md, "The person document"), for tests: every entry is
 // checked, an entry it already holds takes no sequence, and an answer carries the entries after `after` less the ones the request brought.

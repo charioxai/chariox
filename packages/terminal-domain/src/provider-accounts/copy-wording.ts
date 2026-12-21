@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Everything the person reads about copying a login and unlocking the Vault for it. A wording change is an edit here.
 import { providerFamilyName } from "../launch/provider-catalog.js"

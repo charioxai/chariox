@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The shared "Apply to all machines" action of a machine setting's row. The row calls `offer()` right after the person changed the value; the
 // button then shows until it is used, and sends that value once to every other machine where the setting exists (`appliesOn`). The others are

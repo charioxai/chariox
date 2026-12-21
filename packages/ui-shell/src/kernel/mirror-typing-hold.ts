@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { BrowserNetworkError } from "@chariox/kernel-transport/errors"
 import { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-kernel-errors"

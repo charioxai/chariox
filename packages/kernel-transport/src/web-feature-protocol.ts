@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // The combined layout and large-prompt carrier contract; older kernels retain
 // fitted rendering and the smaller request budget. Other feature floors differ.

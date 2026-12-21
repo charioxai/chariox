@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Where the agent working in a Tab has its pointer: the kernel's `display_actors` answer reduced to one actor and one Tab. */
 export type AgentPointerPlace = { readonly x: number; readonly y: number; readonly color: string }

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Domain action for uninstalling a non-system Chariox App via the existing UninstallApp kernel request.
 import type { Navigator } from "../navigator/navigator.js"

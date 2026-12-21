@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shell line icons from the prototype's sprite and approved proposals. All are drawn on a
 // 24-unit grid. Each icon carries its own shapes, because a region capture refuses <use> and <symbol>.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person's files in the browser (local 1031, "Person assets"): one row per principal and sha256 in a database of their own. Only the
 // person-doc client, which loads after the first render, opens it, so the first load neither carries nor waits for it; the data layer's

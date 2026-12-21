@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** MP-08 / MP-11: kernel time anchored to a monotonic client clock. */
 export type KernelClock = {

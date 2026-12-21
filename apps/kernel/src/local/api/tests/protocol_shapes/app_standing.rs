@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! GHA-5: the owner's standing permissions, the count on an installation and the preview rows of a confirmation card.
 use crate::local::*;
 use serde_json::json;

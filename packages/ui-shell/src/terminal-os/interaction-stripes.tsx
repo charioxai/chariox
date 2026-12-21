@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The stripes of an agent pane for the access it holds or is asked for: a sudo window and its
 // controls, and a passkey prompt that no request card answers. The kernel owns each one, so

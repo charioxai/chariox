@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Track disconnected targets across clients sharing this page.
 const awayRefs = new Set<string>()

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The agents panel's content (approved dock mock r3), drawn inside the shell's panel slot, in two widths that share one list, so
 // switching keeps the scroll position and the selected agent while the width animates. Its own chunk (agents-panel-chunk.ts): until

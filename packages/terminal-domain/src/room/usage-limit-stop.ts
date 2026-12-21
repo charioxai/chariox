@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export type { UsageLimitAction } from "@chariox/kernel-transport/agent-configuration"
 // An agent a provider usage limit stopped, as the kernel keeps it on the agent record (`usage_limit_stop`).

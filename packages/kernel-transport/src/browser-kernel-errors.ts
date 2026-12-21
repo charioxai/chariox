@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { pageRuntimeState } from "./page-runtime-state.js"
 import { userDomainRefusalReason } from "./user-domain-refusal.js"

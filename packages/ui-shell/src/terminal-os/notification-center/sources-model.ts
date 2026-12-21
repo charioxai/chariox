@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // NC-13 / NC-16 / NC-18: the Sources tab as data. One row per watcher, read from the kernel it runs on;
 // the person sees what it watches and how it is doing, never its script or an error text.

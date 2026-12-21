@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The kernel resource feed (OSS docs/PROTOCOL.md §4.1.1) on one kernel: the views name the resources they show and the
 // revision of the copy they hold; the kernel answers each and pushes every later change. Nothing here polls.

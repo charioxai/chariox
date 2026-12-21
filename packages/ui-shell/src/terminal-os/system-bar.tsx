@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The System bar, the full width of the screen: the dock toggle above the dock, then the Desk's windows by name (a minimized one dimmed; choosing
 // it brings it back), then the Desks overview and the shortcut list. When the

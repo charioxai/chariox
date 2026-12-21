@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The pages of a text file the viewer holds: a window of at most `maxLoadedPages` neighbouring pages, moved by the viewer's scrolling.
 // A file up to 1 MiB is one page; a larger one is read page by page and never whole.

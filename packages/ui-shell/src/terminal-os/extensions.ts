@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Generic UI extension slots for the Terminal OS shell.
 // Composition roots contribute optional items without placing

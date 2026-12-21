@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The agent presence layer (pointer, ring, pill and their rules) is not in the first paint: it loads as soon as the tab is a UI surface
 // on a kernel, before any agent call can reach it, so the first call's pointer shows with no wait. A failed load stays silent (reported).

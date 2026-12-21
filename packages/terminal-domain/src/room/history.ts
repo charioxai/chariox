@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { readTurnOutcome } from "./turn-outcome.js"
 import type { SessionHistoryOutline, SessionHistoryOutlineAgent, SessionHistoryOutlineTurn, SessionHistoryOutlineBlob, SessionHistoryOutlineCursor, SessionHistoryBlobContent } from "@chariox/kernel-transport/session-history-requests"

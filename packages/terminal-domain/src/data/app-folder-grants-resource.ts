@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-registered per-installation owner-approved kernel folder grants resource (FILES-FOLDER-01).
 import { mergeById } from "./merge.js"

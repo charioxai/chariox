@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // NC-13 / NC-18: the Notification center's Sources: the table of every watcher, the screen that makes
 // one with a utility agent, and Change / Fix, which continue that agent's conversation.

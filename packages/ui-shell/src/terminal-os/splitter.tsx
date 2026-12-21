@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The draggable, keyboard-adjustable line between two tiles.
 import type { KeyboardEvent, PointerEvent, RefObject } from "react"

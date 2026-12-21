@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Trusted local loopback asset host for Chariox Desktop (Stage 1 Plan Section 4.3.1).
 // Serves built static Web OS assets, `/assets/app-view-host/host.html`, local host bridges, and an

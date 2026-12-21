@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Presentation formatters for per-agent and per-account consumption summaries (loaded by lazy usage views).
 import { isAccountUsageStale, type AccountUsageFreshness, type AccountUsageSummary, type AgentConsumptionSummary } from "./usage-reference.js"

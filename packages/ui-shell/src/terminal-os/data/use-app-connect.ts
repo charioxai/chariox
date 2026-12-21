@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1375: reading which of an installed App's credentials have no account, and connecting one (a Vault entry chosen by name, or a pasted token saved as a new entry).
 import { useEffect, useState } from "react"

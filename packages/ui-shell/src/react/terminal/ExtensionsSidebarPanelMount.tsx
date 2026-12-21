@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, type ReactElement } from "react"
 import { IconMinus, IconPlus, IconRefresh } from "@tabler/icons-react"

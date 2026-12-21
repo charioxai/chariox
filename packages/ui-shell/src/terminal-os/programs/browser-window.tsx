@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The main Browser program (dock, side panel): shows only the person's own Tabs (row 871).
 import { useMemo, type ComponentProps } from "react"

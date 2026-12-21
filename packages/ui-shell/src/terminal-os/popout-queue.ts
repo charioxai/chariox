@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The pop-out handoff's state: what the opener asks of a window open in its own browser tab lives on that window, in the opener's shell
 // state. So it is saved by the same write as the window, restored with it, and handed to a starting pop-out with it. A request leaves the

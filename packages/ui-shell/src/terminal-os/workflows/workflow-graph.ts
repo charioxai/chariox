@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's Flow canvas, projected from kernel ids and positions rather than sample members.
 import { MarkerType, type Edge, type Node } from "@xyflow/react"

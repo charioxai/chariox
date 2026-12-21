@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The full agents, transcripts and sub-agent trees of each open Room, kept apart from the delete confirmation so the Room window publishes them without loading it.
 import { useCallback, useSyncExternalStore } from "react"

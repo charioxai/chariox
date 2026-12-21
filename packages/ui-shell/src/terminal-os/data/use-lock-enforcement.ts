@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lock enforcement stays active even before a lock screen or its controls load.
 import { useEffect, useMemo, useRef } from "react"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // one ordinary request may overlap relay admission.
 import assert from "node:assert/strict"

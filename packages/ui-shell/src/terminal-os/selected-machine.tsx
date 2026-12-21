@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The machine the person picked in the top bar, read by every machine service (Terminal, Browser, Vault, the Apps launcher, the dock openers, machine settings).
 // A Room never reads it: it follows its agent's machine.

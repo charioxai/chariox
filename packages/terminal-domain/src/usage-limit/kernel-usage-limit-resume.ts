@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The kernel owns what happens when an agent hits a provider usage limit: ask the person, or resume when usage is back.
 import type { KernelId, KernelRequest } from "../platform/kernel-link.js"

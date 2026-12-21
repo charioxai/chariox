@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Data-layer hooks for the built-in Phone window (row 1038): opens a view link on the selected
 // kernel, establishes the owner's kernel event subscription (`watchRoomList`), reads and updates

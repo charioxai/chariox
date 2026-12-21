@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared inline dictation error banner (including one-tap Unmute when muted), lazy-loaded out of the initial bundle.
 // Active listening uses the neutral bottom-row DictationWaveform instead of a top status banner. No font-size declarations (TS1).

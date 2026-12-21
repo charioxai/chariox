@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Notification center's own reads and actions on the Inbox (loaded with the window): which machines' Inboxes are not confirmed
 // current yet, and the per-App delivery rules. The shell's Inbox (banners, badges, card state) is `use-person-inbox.ts`.

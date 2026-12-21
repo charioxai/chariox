@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A path the person typed into the path bar, made into one the kernel takes. Apart from files-paths.ts, which the window
 // loads with the first paint: only the browser's own chunk needs this.

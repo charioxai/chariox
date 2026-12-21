@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The kernel's file requests carry bytes as base64 text.
 export function encodeBase64(bytes: Uint8Array): string {

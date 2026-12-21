@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Client resilience (MIRROR-ROBUST-STUCK): the page view follows the native document. A view that keeps showing a

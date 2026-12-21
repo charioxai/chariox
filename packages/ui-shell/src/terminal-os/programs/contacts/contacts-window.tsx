@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Standalone Contacts app window (row 1145): opens the shared iOS Contacts view on the kernel
 // Contacts service (`Device.Contacts`) — works on any machine with Contacts, even without a modem.

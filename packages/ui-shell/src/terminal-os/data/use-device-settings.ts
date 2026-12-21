@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Data-layer hooks for Phone Settings (row 1041): subscribe to o#2110 kernel device feeds
 // (zero polling) and send hardware changes through the typed kernel-device adapter.

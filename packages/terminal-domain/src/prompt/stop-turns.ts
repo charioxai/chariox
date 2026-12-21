@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Stops people have pressed and not yet seen through. The Navigator owns them, so a Stop keeps its outcome
 // whatever the views do: switching to another agent or closing the node inspector never drops one.

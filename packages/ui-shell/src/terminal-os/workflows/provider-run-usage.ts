@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { refusedByKernel, type KernelLink } from "@chariox/terminal-domain"
 import { reportUiError } from "../ui-error.js"

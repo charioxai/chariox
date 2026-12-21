@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Right-click (desktop) and touch long-press (phone) menu trigger for App tiles.
 // Cancels if the finger moves (so scrolling still works) and suppresses the trailing tap so releasing a long-press never opens the App.

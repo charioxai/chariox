@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { BrowserBinding } from '../kernel-browser/display.js'
 import type { KernelBrowserInput } from './kernel-types-kernel-browser.js'

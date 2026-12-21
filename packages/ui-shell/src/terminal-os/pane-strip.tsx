@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room's agent panes laid out as a strip of columns. Each pane is drawn by `renderPane`; this places it, takes the
 // pointer for moving the view and the panes, and zooms the whole strip out for the Overview.

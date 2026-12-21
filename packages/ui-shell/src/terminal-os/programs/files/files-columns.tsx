@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode, type RefObject } from "react"
 

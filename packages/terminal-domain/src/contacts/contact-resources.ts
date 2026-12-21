@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The readers of a kernel's contacts, and the decoders of the memory-only `contacts.list` and `device.contacts.mark` feeds
 // (data/window-resources.ts), which load with the Contacts, Phone and Messages windows.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export type CarrierMode = "auto" | "direct" | "relay"
 /** `none` is a link without a direct carrier (the kernel offers none, or the browser cannot use one). */

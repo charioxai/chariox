@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Mirror2RegionGeometry, Mirror2RegionSurface } from './browser-mirror2-regions.js'
 import {regionVideoWriter} from './browser-mirror2-region-video.js'

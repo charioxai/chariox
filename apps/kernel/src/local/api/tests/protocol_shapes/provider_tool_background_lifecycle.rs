@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 // MP-08 / MP-10: every ProviderTool payload carries `started_at_ms`; a command

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { allowedOriginsOf, base64, verifiedSourcePayload } from './bundle.mjs';
 import { bootstrap, assemble } from './bootstrap.mjs';
 import { readThemePayload, themeStylesheetHref } from './call-bridge.mjs';

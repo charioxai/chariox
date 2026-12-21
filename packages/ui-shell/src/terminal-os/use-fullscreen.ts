@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Full screen for the whole page: the browser owns the state, so the shell follows its fullscreenchange events
 // (Escape leaves full screen without going through the button).

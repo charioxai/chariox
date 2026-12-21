@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Reads the extension audit of a Room's agents from the kernel. One agent whose audit the
 // kernel will not give (for example an agent of another person's machine) does not hide the

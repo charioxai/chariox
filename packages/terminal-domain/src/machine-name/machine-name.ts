@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A machine's own name (row 1032): the kernel keeps what the person chose, else the OS's name, and every client and agent reads it from there.
 

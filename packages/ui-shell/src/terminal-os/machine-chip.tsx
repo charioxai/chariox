@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The machine chip: the one place that picks the machine every machine service shows. The System bar and the phone bar both draw it.
 // It shows the selected machine (central connection dot, name, chevron), opens the standard machine list menu (with per-row inline rename),

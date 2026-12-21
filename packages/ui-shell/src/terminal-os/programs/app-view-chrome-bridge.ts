@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Trusted-chrome bridge for an App view: intercepts reserved local UI/handoff calls over the
 // private MessagePort before any call reaches the kernel, validates declarative commands strictly,

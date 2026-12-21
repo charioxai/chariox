@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Dragging app tiles: from the Desktop onto the dock to keep one, along the dock to reorder, and off the dock to remove one.
 // A press that does not move is a click, so the tile still opens its app.

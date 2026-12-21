@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person's own shortcut bindings, kept in client storage under their
 // principal beside their Desks.

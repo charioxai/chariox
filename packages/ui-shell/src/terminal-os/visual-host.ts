@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The visual host: the static document a visual's frame loads from its own address. Served with the visual's own policy, it does
 // not inherit the pane's script policy as an srcdoc frame would (an enforced script-src 'self' leaves such a frame blank), and it

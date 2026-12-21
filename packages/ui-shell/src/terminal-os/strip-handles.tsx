@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The handles on a strip: one on each boundary between two columns in view (drag to trade width, snapping to a preset when
 // released near it), and one between stacked panes (drag to trade height).

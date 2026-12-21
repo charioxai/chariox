@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // One file moved over one kernel link, in local 1031's chunks (OSS docs/PROTOCOL.md, "Person assets"): an upload with WritePersonAsset that
 // continues at the bytes the kernel already has, and a read with ReadPersonAsset whose bytes must hash to the name they were asked by.

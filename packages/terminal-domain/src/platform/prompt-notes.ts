@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A person's note on a selection in a Room's browser becomes an attachment of the Prompt bar draft.
 // The platform draws the selection overlay; the domain only names what it needs.

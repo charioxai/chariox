@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import {mirrorViewportStyle,mirrorScrollbarSize,mirrorInlineBaselineOffset} from './browser-mirror-layout.js'
 import {nativeFontMetricOverrides} from './browser-mirror-fonts.js'

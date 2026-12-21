@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /** local grants and renewals use the ordinary encrypted relay. */
 import { openBrowserKernelWebSocket, type OpenBrowserKernelWebSocketInput } from "./browser-kernel-socket-connector.js"

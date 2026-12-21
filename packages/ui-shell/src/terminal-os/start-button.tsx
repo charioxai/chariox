@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Start / Agents status button: the person's agent totals with the product's own state marks
 // (working ring and waiting, blocked and done dots). Reused by both the Dock and the phone overview.

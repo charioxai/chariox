@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the person sees of the agents using their screen. The shell keeps it in its first paint, so the pill and the pointer have it to
 // read before the UI surface that fills it has loaded.

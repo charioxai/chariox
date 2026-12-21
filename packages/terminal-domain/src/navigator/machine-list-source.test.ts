@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Where the page's machine list comes from, and what a change of source does to it (follow-up A of the machines-live drill):
 // pages with the same links read the same kernel, a machine the old source listed does not vanish when the source changes,

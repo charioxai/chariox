@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { readAppWindowMode, type AppWindowMode, type KernelId } from "@chariox/terminal-domain"
 import { bringTabForward, latestWindowTab, openWindow, switchShellMachine, type ShellState, type WindowTab } from "@chariox/terminal-os-model"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 let shortDateFormatter: Intl.DateTimeFormat | undefined
 let fullDateFormatter: Intl.DateTimeFormat | undefined

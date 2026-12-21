@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The page behind a card link, `/s/<kernel>/<interaction>`: the card alone, over the owner's Cloud sign-in.
 // A Vault value request is followed among the kernel's prompts like any client and answered with the value,

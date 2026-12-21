@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // How many whole canvas tiles fit in the available size.
 export function visibleCanvasTiles(availableSize: number, step: number): number {

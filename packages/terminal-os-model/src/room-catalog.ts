@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The catalog views opened in a Room are kept once per Room: every window of the Room, on every Desk, lists the same ones,
 // including a window created after they were opened.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Whether the keyboard or a pointer was used last in a document. A text field matches :focus-visible after a click too, so the
 // Prompt's focus ring follows this instead.

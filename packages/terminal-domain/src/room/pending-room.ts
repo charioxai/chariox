@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room a window shows while the kernel is still creating it: the Room's layout with the first agent
 // the person chose, and nothing the kernel has not said. It reads nothing and holds no link.

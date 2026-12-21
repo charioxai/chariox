@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Mirror2Packet } from '../kernel/browser-mirror2.js'
 import { regionNeverBinds } from '../kernel/browser-mirror2-regions.js'

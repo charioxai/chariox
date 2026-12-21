@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone Settings > Sound (GNOME Mobile structure in Chariox patterns, row 1041).
 // Volume is an inline slider; Mute is a switch named "Mute"; single/missing devices state why plainly.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The resources only windows show (docs/CLIENT_DATA_PLANE.md 4.6). Each is registered like every other resource, with its cache policy,
 // revision source and feed, but its decoder is not in the first-paint bundle: a window that shows one awaits `decodeWindowResources()`

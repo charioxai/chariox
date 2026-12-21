@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the agents panel lists: the person's agents narrowed by the filters and the search, in sections by the chosen grouping.
 // Rows keep the aggregator's stable order inside every section; a report never moves an agent within its section.

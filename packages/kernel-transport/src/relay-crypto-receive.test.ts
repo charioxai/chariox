@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // actual WebCrypto; cache reuse cannot bypass authentication.
 import test from 'node:test'

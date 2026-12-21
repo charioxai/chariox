@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The decoder of the Phone window's call log (`phone.history`, data/window-resources.ts), on its own so that loading the window resources'
 // decoders does not bring the Phone window's client.

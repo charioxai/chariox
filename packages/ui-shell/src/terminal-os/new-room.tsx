@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The New Room popup ("Room setup"): the rows of the prototype, with the choices the classic create
 // dialog offers for each. It opens in its final layout, filled from what the Navigator already knows of

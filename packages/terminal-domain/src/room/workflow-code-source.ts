@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { readRecordField } from "../platform/kernel-response.js"
 import { bindWorkflowCodeSourceRequest, createWorkflowCodeArtifactRequest, exportWorkflowCodeSourceRequest, getWorkflowCodeArtifactRequest } from "@chariox/kernel-transport/workflow-requests"

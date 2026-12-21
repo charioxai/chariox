@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-registered Files resources (kept out of the cold Room bundle until Files loads).
 import type { FileEntry, FileFormat, FileInfo, FileTransfer, FileTransferState, FolderListing, FolderSync, FolderSyncPeer, FolderSyncState, OpenedFile } from "../files/api.js"

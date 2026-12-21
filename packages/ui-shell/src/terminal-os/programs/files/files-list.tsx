@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useMemo, useState } from "react"
 import type { FileEntry } from "@chariox/terminal-domain"

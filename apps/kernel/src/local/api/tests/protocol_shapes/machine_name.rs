@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1040 (docs/PROTOCOL.md, "Machine name and requests to several kernels"): `SetMachineName`
 //! with the status that answers it (`os_machine_name`, `machine_name_chosen`), and the gateway
 //! frame's `kernel` as one name, a list or `"all"`, answered by one `GatewayFanOut` entry per kernel.

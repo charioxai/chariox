@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A resource is one kernel- or Cloud-backed value a window shows. It is declared once (data/resources.ts) with the rules that make it safe to
 // remember: what may be stored, how new data merges into what is shown, how big a record may be.

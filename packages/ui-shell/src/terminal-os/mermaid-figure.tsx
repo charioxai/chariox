@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A ```mermaid block in a reply, drawn by the lazily loaded Mermaid chunk in the page's light or dark theme.
 // Until it is drawn, and when Mermaid cannot draw it, the block reads as its code; a failure is only logged.

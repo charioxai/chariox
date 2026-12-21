@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Shared runtime-state facade and async orchestration wiring.
 //!
 //! Domain modules own the concrete session/provider/prompt/workflow and workspace live sync mutations.

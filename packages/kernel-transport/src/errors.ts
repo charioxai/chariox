@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { pageRuntimeState } from "./page-runtime-state.js"
 export const BrowserMutationError = pageRuntimeState("mutation-error", () => class BrowserMutationError extends Error {

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person's files as the editor uses them (local 1031, "Person assets"): `put` checks a file against the kernel's limits, names it by
 // its sha256 and keeps it in this browser's store, and `url` shows the file a reference names. A file moves to the kernels once the document

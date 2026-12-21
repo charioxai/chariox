@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The page's first colours follow the person's look. A page cannot wait for the shell to mount before it paints, so this script (inlined
 // in the hosted page, a file beside the self-hosted one) reads the look copy (person-look.ts) straight from storage and leaves its desktop

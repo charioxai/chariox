@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Navigator's outline: kernel → Project → Room → agents, plus Workflows.
 // A plain readonly tree derived from the three stores; any presentation (the

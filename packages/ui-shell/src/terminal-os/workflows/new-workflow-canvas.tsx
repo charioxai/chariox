@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A workflow window opened with no Room in focus: the empty canvas, with its Room chosen on it the way New Room chooses its
 // machine. Nothing is guessed: the workflow is created only in the Room the person picks.

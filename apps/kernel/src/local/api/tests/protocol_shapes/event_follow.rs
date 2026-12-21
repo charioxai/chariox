@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1012: a grant says what it follows (`KernelAccessStatus.follows`, an empty subscription), and
 //! `SubscribeEvents.like` takes over the targets an earlier live grant of the same owner follows.
 use super::*;

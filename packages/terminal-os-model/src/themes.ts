@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The shell's themes: the built-in theme documents (themes/built-in.ts); which one is active is the person document's choice
 // (person-look.ts). What a theme paints is

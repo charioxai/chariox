@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the last page remembered, read before the first render. Never an error on screen: a browser that cannot open IndexedDB starts empty.
 import type { ResourcePersistence, StoredRecord } from "@chariox/terminal-domain"

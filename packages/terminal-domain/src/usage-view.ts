@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { providerFamilyName } from "./launch/provider-catalog.js"
 // Presentation facts shared by every renderer of the kernel usage references.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { screenSignalProtocol } from "./browser-kernel-direct-signal.js"
 import { relayResponseInProgress, relayResponseRemainingGraceMs } from './browser-relay-frame-transport.js'

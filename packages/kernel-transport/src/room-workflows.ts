@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Mirrors the OSS kernel-client room-workflows contract.
 /** Protocol 491: public room-local inventory; independent of trigger admission. */

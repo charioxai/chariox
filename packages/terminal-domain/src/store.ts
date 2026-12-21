@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The smallest store the domain needs: one value, replaced whole, with
 // subscribers. A presentation layer reads it through its own binding

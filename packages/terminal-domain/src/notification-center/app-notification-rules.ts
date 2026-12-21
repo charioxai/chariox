@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The per-App notification rules as the Notification center's settings change them (loaded with the window). The rules themselves are
 // part of the Inbox (`person-inbox.ts`), which the shell reads from its first frame.

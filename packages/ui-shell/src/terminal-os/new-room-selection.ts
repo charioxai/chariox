@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { defaultKernel, kernelEntrySupportsServiceTier, launchCatalogScopeKey, launchOf, listedKernelIds, resolveNewRoom, type KernelId, type KernelItem, type KernelLaunch, type KernelsState, type LaunchState, type LaunchWorktrees, type NewRoomForm, type NewRoomPicks, type NewRoomRowKey } from "@chariox/terminal-domain"
 

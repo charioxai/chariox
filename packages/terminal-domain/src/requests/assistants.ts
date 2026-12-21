@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1134 wire protocol for Chariox assistants (local protocol 1041, docs/ASSISTANTS.md; L20 shipped as 1040 without assistants).
 // One request `Assistants { action, ... }` answered by `Assistants { result }`.

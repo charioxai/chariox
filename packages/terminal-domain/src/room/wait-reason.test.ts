@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 524 cells W1-W7: the same words the OSS kernel-client says (kernel-client wait-reason.test.ts), read from the kernel's JSON.
 import assert from "node:assert/strict"

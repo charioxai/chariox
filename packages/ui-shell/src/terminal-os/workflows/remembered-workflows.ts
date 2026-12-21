@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { roomWorkflowsResource, type KernelId, type Navigator, type RoomWorkflowsSnapshot } from "@chariox/terminal-domain"
 

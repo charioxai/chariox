@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Client-side pre-activation draft handoff, staged generation swap checkpointing,
 // and trusted-chrome recovery state for App views (Stage 1 Plan Section 4.3.2).

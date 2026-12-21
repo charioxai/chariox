@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A machine speaks only for the kernels it lists. The shape is staging's on 2026-12-02: machine AEE8 runs two live kernels, and
 // the directory still holds six dead kernels and one slice target on it that heartbeat no more.

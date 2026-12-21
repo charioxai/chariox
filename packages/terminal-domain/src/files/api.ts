@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Files: the owner's files on a machine, as the web window uses them. The kernel owns the behaviour (listing,
 // paging, transfers, the protected state, conflicts); this layer only asks and keeps what it was told.

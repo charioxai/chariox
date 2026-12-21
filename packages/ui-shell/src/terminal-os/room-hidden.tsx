@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room panel's Hidden row: how many of the Room's agents are out of the panes, and a list of them that opens on a click.
 // A hidden agent's work goes on, so its row shows the working spinner or the done mark; the list is the Room snapshot the

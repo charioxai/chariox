@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Cellular SMS Messages on the client (row 1039), as the shell reads them from its first frame: the message types and the memory-only
 // `messages` feed's status (unread count and incoming-SMS rules) that the dock badge reads. The Messages window's client (threads,

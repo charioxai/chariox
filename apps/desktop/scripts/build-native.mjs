@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Builds the small native POSIX openat(2) dev-folder reader shipped inside `apps/desktop/dist/`.
 // On Linux, Desktop also has a pure-Node `/proc/self/fd/<dirFd>/<name>` fallback if no C compiler is present;

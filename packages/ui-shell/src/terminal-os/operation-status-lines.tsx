@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useState } from "react"
 import type { RoomInteraction } from "@chariox/terminal-domain"

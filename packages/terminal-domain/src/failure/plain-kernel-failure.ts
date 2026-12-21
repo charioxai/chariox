@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { isKernelTargetAwayMessage } from "@chariox/kernel-transport/kernel-target-away"
 export { isKernelTargetAwayMessage } from "@chariox/kernel-transport/kernel-target-away"

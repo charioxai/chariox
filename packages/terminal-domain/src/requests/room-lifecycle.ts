@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A Room's name, and ending or deleting it, are the kernel's: the client asks and waits for the kernel's own confirmation.
 export type RoomChange =

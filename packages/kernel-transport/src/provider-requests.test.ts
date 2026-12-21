@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import * as providerRequestsForSetup from "./provider-requests.js"
 import assert from "node:assert/strict"

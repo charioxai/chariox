@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export type GestureEvent = { type: string; button?: number; detail?: number; clientX?: number; clientY?: number; shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean; key?: string; target?: unknown }
 

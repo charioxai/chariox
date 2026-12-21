@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A small IndexedDB for tests: object stores keyed by a key path (one name or a list), a `principal` index, cursors, all keys, and transactions
 // that apply their requests in order and complete after them. Opening at a higher version than the database has upgrades it as a browser

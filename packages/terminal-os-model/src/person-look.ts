@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The look this browser paints: the resolved tokens of the person document's active theme with its overrides.
 // A small copy of it is kept in client storage so the boot script and the shell paint it before anything is requested or read from the

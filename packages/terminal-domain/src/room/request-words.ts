@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // How a request the kernel holds for the person reads on its stripe: what it is (a question, a stopped
 // task, a permission) and how long it has waited. The kernel owns the request; this only words it.

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
 use crate::transport::runtime_tools::{agent_event_tool_specs, agent_messaging_runtime_tool_specs};

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** DOM wheel units to the kernel's i32 pixel contract. Retain subpixel motion
  * across touchpad events; each mounted tab/generation owns its accumulator. */

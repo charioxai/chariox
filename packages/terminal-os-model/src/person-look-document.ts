@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The look of a resolved person document: its active theme (built-in, or one of the person's own themes in the document) with that theme's
 // overrides. Every value is checked against its token's type before it is painted: the document is merged from many copies, and a value

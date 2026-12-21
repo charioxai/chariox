@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The eight owner requests of the Project Environment and the answers to them.
 import { variantPayload } from "../platform/kernel-response.js"

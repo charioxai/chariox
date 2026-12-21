@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Build the same lazy renderers and isolated documents for every browser shell.
 import { createHash } from "node:crypto"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The kernel's public snapshot: the Projects and Rooms (sessions)
 // with their agents, Workflows and activity. Every client lists Rooms from it.

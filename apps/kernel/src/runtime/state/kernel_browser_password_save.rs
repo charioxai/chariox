@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1414: owner-only Browser "Save to Vault" dialog handling.
 //!
 //! When a sign-up or login form is submitted in the kernel Browser, the browser host holds the

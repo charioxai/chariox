@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The kernel owns the permission to offload jobs and use other machines without asking, and its daily budget.
 import type { KernelId, KernelRequest } from "../platform/kernel-link.js"

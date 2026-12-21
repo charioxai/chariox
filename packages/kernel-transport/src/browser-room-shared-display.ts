@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Room presentation on the shared producer/ACK/resumption path.
 // Pointer, keyboard and takeover stay in the existing Room action ledger.

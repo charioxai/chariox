@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's three typefaces, served from this build's own fonts directory so the shell
 // never asks another host for a font. Licences sit beside the files: Instrument Sans is SIL OFL 1.1,

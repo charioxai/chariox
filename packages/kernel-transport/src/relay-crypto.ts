@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { decodeDisplayEvent } from "./relay-display-event.js"
 import { decodeTerminalOutput } from "./relay-terminal-output.js"

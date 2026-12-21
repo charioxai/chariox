@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared domain model for Chariox assistants (Rows 1134 / 1135 / 1136).
 // Matches docs/ASSISTANTS.md: AssistantView, Assistants { action: list|create|ensure_default|set_default|rename|delete },

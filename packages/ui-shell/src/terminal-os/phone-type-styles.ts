@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1070: the phone type scale. A phone is read at arm's length on a ~412 CSS px wide
 // screen, so the shell's two sizes (UI rule 7) read larger there: MAIN 16px with 1.5 line height for reading text, the

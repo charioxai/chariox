@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // An empty TrueType face mapped only to the Unicode noncharacter U+10FFFF. Its valid
 // bytes keep missing-family shadows from failing and exposing viewer-only system fonts.

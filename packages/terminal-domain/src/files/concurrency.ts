@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Small helpers the file model shares: requests in flight at once, abort, and polling that rests while the page is hidden.
 

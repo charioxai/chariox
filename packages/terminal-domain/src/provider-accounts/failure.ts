@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Account failures are classified by protocol code; diagnostic messages never enter the UI. */
 export function providerAccountFailure(error: unknown, fallback = "Could not update the account. Try again.", label?: string): string {

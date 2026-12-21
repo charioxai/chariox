@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createStore, heldViewLink, type KernelId, type Navigator, type RoomSession } from "@chariox/terminal-domain"
 import { rememberedWorkflows } from "../workflows/remembered-workflows.js"

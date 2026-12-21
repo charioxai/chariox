@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 745: list signed-in sites in a kernel's browser and sign out per site in Settings.
 import type { OutlineKernel } from "../navigator/outline.js"

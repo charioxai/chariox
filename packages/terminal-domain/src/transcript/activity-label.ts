@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** The kind of item a tool title names, from its verb: "command", "read", "edit", "search", "list", "fetch", "plan", "task", "skill" or "tool". */
 export function toolActivityKind(rawTitle: string): string {

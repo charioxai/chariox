@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-10 / MP-11 — regression checks, not live acceptance.
 import assert from "node:assert/strict";

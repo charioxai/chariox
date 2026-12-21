@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createElement, type ComponentProps } from "react"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"

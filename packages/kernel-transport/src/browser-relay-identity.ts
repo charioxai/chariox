@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // the trusted local browser keeps one relay key across reloads and
 // tabs, so its kernel grant is reused. The private key is never extractable. A kernel

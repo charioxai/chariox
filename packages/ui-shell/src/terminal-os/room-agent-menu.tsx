@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The menu of a Room panel row, opened by the row's dots: Configuration (a second menu with the agent's settings), Hide and Delete.
 import { useEffect, useLayoutEffect, useRef, useState } from "react"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Fixed text for the kernel's passkey refusals (protocol 392). */
 export const PASSKEY_REQUIRED_TEXT = "Enter your Chariox passkey to approve."

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true })
 const roomTerminalOutputFields: readonly (readonly [string, "base64" | "text"])[] = [["data_base64", "base64"]]

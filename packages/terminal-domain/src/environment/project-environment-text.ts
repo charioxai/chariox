@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The words the Environment window shows for what the kernel reports.
 import type { OutlineKernel } from "../navigator/outline.js"

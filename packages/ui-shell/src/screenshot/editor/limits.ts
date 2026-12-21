@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const editableImageBytes = 4 * 1024 * 1024
 export const editableImagePixels = 16 * 1024 * 1024

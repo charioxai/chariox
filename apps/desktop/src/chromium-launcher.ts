@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Dedicated Chromium launcher for Chariox Desktop (Stage 1 Plan Section 4.3.1).
 // Supports durable private profiles (`0o700`), private `0o600` POST bootstrap files (zero credentials

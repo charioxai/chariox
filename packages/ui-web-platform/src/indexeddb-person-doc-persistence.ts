@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person document's copy in the browser: one row per principal in the `person` store of the data layer's database. An update reads
 // and writes the row in one readwrite transaction, which IndexedDB runs one at a time across every tab of the profile, so the clock a tab

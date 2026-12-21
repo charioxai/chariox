@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The kernel's sub-agent projection, `ListDescendants` (design: docs/design/sub-agents.md section 8), as the web
 // reads it after sub-agent-tree-reader.ts checked the reply. Nothing else here may depend on more than these fields.

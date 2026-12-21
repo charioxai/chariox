@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The apps of the dock and the Desktop, and what opening one does: each opens its window on the Desk. The opener is a plain
 // function, so a dock tile, a Desktop tile and a shortcut all open an app the same way.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { freeformStylesPart001 } from "./freeform/part-001.js"
 import { freeformStylesPart002 } from "./freeform/part-002.js"

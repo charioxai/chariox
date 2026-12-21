@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // SHA-256 prefixes of the full WebP and, for on-demand crops, its preview.
 const crops = new Map<string, readonly [string, string?]>([

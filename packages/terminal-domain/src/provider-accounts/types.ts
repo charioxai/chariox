@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { ProviderAccountIdentity, ProviderAccountProfile } from "@chariox/kernel-transport/provider-types"
 export type { ProviderAccountIdentity, ProviderAccountProfile } from "@chariox/kernel-transport/provider-types"

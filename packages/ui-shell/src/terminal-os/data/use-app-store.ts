@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Data-plane hook for the Store window: reads remembered catalog/details from the shared DataStore
 // (`storeCatalogResource` / `storeAppDetailResource`), refreshes live when `desktopAppsResource` changes

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copying a provider login from another of the person's kernels, and unlocking this kernel's Vault first when the copy needs it.
 import { getCredentialVaultStatusRequest } from "@chariox/kernel-transport/extension-requests"

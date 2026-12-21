@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The OS model is pure state: Desks and their windows, kept in client storage
 // and keyed to kernel content by ids only, so a Desk outlives an offline kernel.

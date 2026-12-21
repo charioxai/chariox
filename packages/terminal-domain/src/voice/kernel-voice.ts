@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Kernel voice (P1 Speak): the kernel the person is connected to owns speech synthesis,
 // model downloads, spoken-version extraction, and Vault keys. Clients stay thin audio endpoints.

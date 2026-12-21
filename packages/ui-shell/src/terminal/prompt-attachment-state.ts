@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export type TerminalPromptAttachmentKind = "image" | "pdf" | "text" | "note" | "file"
 type TerminalPromptAttachmentStatus = "loading" | "ready" | "error"

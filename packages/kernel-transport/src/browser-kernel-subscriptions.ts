@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import type { RelayKeypair } from "./relay-crypto.js"
 import type { KernelSocketLane } from "./browser-kernel-request-correlation.js"

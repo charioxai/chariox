@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What a layout choice writes to the person document: the dock and the agents panel of one device kind's
 // section. Dock order is one position key per app, so a move writes only the moved app's key and two devices moving different apps both

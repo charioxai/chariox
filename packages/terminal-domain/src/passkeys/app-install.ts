@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // An App install, update or reinstall waiting for its owner: the kernel's signed review as readable lines, and the outcome after the owner approves.
 

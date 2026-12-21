@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { ShellState } from "@chariox/terminal-os-model"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"

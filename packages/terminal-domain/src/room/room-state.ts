@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/kernel-transport/room-display-types"
 export type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/kernel-transport/room-display-types"

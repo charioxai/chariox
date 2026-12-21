@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // An in-memory kernel that answers the file requests the way the OSS kernel's wire protocol defines them. Test support only.
 import { createHash } from "node:crypto"

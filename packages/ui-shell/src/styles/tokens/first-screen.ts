@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // first-screen subset of the shared token palette and type scale.
 import { layerDeclarations, structureDeclarations, tokenByName } from "@chariox/terminal-os-model"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Keeps a New Room ready before it is asked for: the launch defaults of every
 // connected kernel are read once the shell is idle after its first paint, and

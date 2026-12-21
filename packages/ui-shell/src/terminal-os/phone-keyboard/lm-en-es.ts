@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Compact EN + ES word frequencies and character n-gram language model built lazily on first access.
 // Zero external dependencies; keeps the lazy keyboard chunk lean while powering both next-letter

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The agents panel's rules that its first paint does not use (hover and focus states, the expanded width and its columns, filter menus, Room header actions,
 // search matches, the Undo toast): they load with the panel's own chunk (agents-panel.tsx), into the shell's

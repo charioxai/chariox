@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // the API-backed subset of the whole-window Vault proposal.
 import { useEffect, useRef, useState } from "react"

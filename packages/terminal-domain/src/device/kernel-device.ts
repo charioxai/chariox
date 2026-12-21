@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Device services (local protocol 1040, kernel resource feed o#2110): the system controls of the machine a kernel runs on —
 // a phone's Wi-Fi, Mobile/SIM, Bluetooth, Sound, Display and Power. The kernel is the authority: panels watch the `device_areas`

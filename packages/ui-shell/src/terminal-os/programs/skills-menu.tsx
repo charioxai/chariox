@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { PhoneSheet } from "../phone-sheet.js"
 // The one "..." (or Add) menu of the Skills window: the shell's choice menu, opened by a button, with the Vault row menu's look.

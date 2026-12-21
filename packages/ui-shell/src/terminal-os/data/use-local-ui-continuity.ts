@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Machine-local owner UI continuity (row 1439): persists Desk order/selection and unsent composer
 // drafts scoped strictly to one kernel so switching origins (Cloud -> Mode A loopback, or loopback

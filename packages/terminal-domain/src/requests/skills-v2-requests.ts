@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Skills v2 requests and shapes, mirrored from the pinned OSS kernel client (packages/kernel-client kernel-types-skills-v2.ts, ipc-skills-v2-requests.ts).
 import type { PromptAttachmentPart } from "@chariox/kernel-transport/prompt-requests"

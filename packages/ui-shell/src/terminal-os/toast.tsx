@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Confirmations use the shell's notice. Failed background actions are logged elsewhere.
 import { useLayoutEffect, useRef, useState } from "react"

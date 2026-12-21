@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 function targetElement(document: Document, target: EventTarget | null): Element | null {
   const view = document.defaultView

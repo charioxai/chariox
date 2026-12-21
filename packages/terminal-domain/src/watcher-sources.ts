@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // NC-13 / NC-18: the watchers a kernel runs and who follows them, as the Notification center's Sources show them. The kernel owns both;
 // this reads them and sends the person's changes.

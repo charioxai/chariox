@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { browserDisplayTiming } from "@chariox/kernel-transport/browser-room-display-timing"
 import type {Mirror2RegionPresentation} from '../kernel/browser-mirror2-regions.js'

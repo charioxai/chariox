@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The dock's state: the kept apps and whether the dock is hidden, from the person document's layout section of this device kind; the tile
 // menu and a tile being dragged; and the edge reveal of a hidden dock.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy user-triggered assistant actions (Row 1135) — deferred out of the cold-Room initial bundle.
 import { defaultCatalogBackendProvider, launchOf, plainFailureText, providerAccountProfilesForProvider, type AssistantsController, type KernelId, type Navigator, type OutlineKernel, type PersonAssistantRow, type PromptDraft, type ProviderAccountProfile } from "@chariox/terminal-domain"

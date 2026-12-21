@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // prove ordinary host paint is below an opaque surface.
 // Only positive, explicit surface stacking levels qualify (a query container is a context too). Equal/unknown

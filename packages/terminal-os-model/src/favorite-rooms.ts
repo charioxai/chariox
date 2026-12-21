@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Rooms a person starred in the Sidebar. The kernel keeps no pin for a Room (it does for a Project), so
 // the stars are a choice of this browser, kept per person like the shortcut bindings.

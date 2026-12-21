@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { agentStatusOnKernel, kernelPresenceValue, type AgentStatus, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { useStore } from "./use-store.js"

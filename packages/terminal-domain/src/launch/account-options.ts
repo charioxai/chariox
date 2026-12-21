@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Which provider accounts a launch offers, how each reads (signed out, usage limit) and when a choice must wait.
 

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Data-layer action and formatting for person-set usage notification rules (row 537).
 // Loaded on demand from lazy menus so cold load pays zero bytes.

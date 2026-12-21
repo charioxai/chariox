@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { retryDelayAfter, type KernelId } from "@chariox/terminal-domain"
 import { roomLayoutOf, tabsForFrame, type ShellState } from "@chariox/terminal-os-model"

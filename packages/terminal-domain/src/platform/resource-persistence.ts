@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Where the data layer keeps its records between page loads: an async sibling of `ClientStorage`, which stays for small UI preferences.
 // Only the browser adapter touches IndexedDB; the domain sees this port.

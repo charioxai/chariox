@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared SIM PIN / PUK unlock dialog (row 1105): used both as the proactive prompt on the phone's
 // own screen (via PhoneStatusBar) and inside Settings > Mobile.

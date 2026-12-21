@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export type Rect = {x: number; y: number; width: number; height: number}
 const validRect = (rect: Rect): boolean =>

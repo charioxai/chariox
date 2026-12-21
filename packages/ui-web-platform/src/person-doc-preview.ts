@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // An agent's appearance preview (`chariox.appearance_preview`) as this page paints it. Each kernel's `person_doc` resource names the
 // preview shown on its open clients; the newest one heard is painted over the document's look until its kernel ends it, its seconds have

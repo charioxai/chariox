@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Pinning a Project is the kernel's: the client asks and waits for the kernel's own confirmation.
 

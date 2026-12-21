@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useContext, useEffect, useId, useRef, useState, type FormEvent } from "react"
 import type { OutlineKernel, VaultEntriesModel, VaultEntry, VaultActivity } from "@chariox/terminal-domain"

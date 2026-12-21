@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The rows of one scope: grouped by package, each with the state the kernel resolved and one menu of what can be done to it.
 import { useMemo } from "react"

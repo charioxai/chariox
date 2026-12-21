@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Customize's own looks, loaded with its chunk: the title line with the labelled
 // Pick from screen button, the value preview (a swatch), the font drawn in itself, the colour picker, the stepped-aside Settings rule,

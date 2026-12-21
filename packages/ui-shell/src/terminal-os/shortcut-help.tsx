@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The shortcut list: what each key does, and the person's own bindings.
 import { useState } from "react"

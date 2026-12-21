@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The canvas uses the same design subscription, reconciliation and acknowledged operations as
 // the classic editor. It owns one link; the Room transcript stays with the Room service.

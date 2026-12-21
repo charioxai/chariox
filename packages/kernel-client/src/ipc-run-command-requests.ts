@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import type { CommandTarget, RunCommandOperation, RunCommandRequest, RunCommandResult } from "./kernel-types-run-command.js"
 

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Web fonts in a DOM capture. The SVG image cannot fetch anything, so a face is drawn only when the
 // page declared it, our own origin serves it and it is fully loaded; its bytes are then inlined.

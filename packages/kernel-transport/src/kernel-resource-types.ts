@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /** One resource a window shows on the kernel resource feed, with the revision of the copy this client holds. */
 export interface KernelResourceWatch {

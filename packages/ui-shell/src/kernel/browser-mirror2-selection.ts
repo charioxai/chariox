@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // reset IDs are epoch-local. Reconcile only an unchanged
 // visible text range by structure, never by an old ID or a saved native input.

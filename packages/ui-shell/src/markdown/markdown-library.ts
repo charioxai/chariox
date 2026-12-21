@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What drawing markdown needs beyond the shell: markdown-it and DOMPurify (about 130 KB), loaded with the first markdown a
 // page draws (terminal-os/markdown-library-chunk.ts), never with the shell itself.

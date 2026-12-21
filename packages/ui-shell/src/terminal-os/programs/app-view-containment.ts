@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Client-side AV1 Desktop containment detection (Stage 1 Plan Section 4.3 items 0 and 1).
 // Untrusted App views require Chariox Desktop's dedicated restricted Chromium host

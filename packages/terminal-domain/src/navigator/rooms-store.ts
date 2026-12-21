@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The `rooms` store: per kernel, the Projects and Rooms its public snapshot
 // lists. A Room is a kernel session. Unread and working marks come from the

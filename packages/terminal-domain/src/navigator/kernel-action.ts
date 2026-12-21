@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // An action the person takes (a Lock, a prompt) while the kernel link is not up yet: it waits for the link and is sent at most once,
 // or fails clearly when the kernel is certainly out of reach. It is never sent after it has failed.

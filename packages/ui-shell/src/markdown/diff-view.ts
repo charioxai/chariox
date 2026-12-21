@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // (PANE-09, ROADMAP R16): one diff view model for tool patches
 // and ```diff fences, rendered Codex-style by every client: header verb +

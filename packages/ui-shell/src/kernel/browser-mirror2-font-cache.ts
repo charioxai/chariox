@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // MIRROR-P2: subscription-local font retention. A font the viewer already holds is named by its digest (the first 24
 // hex characters of the resource id) when a later document uses it, so the bytes of a site's fonts cross the link once.

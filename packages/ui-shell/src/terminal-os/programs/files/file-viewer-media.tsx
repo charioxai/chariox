@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // One mounted browser element per media revision. Its blob lives until the viewer discards the element.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"

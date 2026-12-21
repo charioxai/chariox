@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11: protocol 596 events and subscribe field that spare a client its re-reads.
 use super::*;
 use crate::transport::kernel_protocol::{KernelEvent, KernelIncomingFrame};

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Software Update over the person's own machines (row 989): every connected kernel new enough for it reports its installs and pushes
 // each change; the lines merge every kernel's report and stay as last reported while a kernel is away or the page reloads.

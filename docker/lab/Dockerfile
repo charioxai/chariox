@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+# SPDX-FileCopyrightText: Chariox contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 
 FROM node:22-bookworm-slim AS cli-builder

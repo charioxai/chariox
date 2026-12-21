@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The kernel's own agent activity, which the Navigator already holds, says when a
 // turn ends: an agent it listed as working is now listed as anything else.

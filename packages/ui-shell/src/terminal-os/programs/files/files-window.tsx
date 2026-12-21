@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Files window: the owner's files on the machine this window belongs to.
 // Under Option B (row 1026), each Files window belongs to its machine, shows no in-window machine label/picker,

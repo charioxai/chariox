@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // TEMPORARY (Landing 18, docs plan A.3/A.4): the person's agents over every machine, put together in the client from each kernel's
 // Room list and Inbox. Landing 19 replaces it with the kernel's own query (`ListPersonAgents`), which answers this same shape per

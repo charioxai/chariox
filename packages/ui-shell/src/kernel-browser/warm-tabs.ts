@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Row 486: recently shown Tabs stay warm, i.e. mounted and hidden
  * with their painted page kept, so switching back to one is immediate. Like Chrome's Memory Saver, which keeps

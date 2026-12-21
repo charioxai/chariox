@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Pop-outs transfer window arrangement and retained editor state; the kernel owns saved content and operations.
 // What the opener asks of a popped-out window is queued on that window in the opener's shell state (popout-queue.ts): saved, restored

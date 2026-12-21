@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The "Arrange tabs" popover of a window: pick a layout, drag tabs into its slots, apply. Nothing changes in the
 // window until Apply.

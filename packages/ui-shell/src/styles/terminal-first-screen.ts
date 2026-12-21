@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // critical presentation only; full UI styles load after first paint.
 import { firstScreenTokens } from "./tokens/first-screen.js"

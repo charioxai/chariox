@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What a person confirms for an App action, as the kernel's own card states it: the App and publisher it verified and the action's name.
 // The App's own preview of the exact input sits directly on the card when its backend serves structured rows and no browser region is

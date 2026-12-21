@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // One line per token, for the editor, the import check's messages and the agents' appearance schema tool.
 // Kept apart from registry.ts so the shell's first load does not carry them.

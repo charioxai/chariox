@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Wire helpers for machine-local owner UI continuity state (Local 1042, row 1439).
 
 export const LOCAL_UI_STATE_CONFLICT = "local_ui_state_conflict"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Apps installed on the person's machines: each machine's own list, read from its resource feed. The Desktop shows only the selected machine's.
 import { useEffect, useState } from "react"

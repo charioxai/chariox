@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { materialStyles } from "./material-styles.js"
 import { notificationStyles } from "./notification-styles.js"

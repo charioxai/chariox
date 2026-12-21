@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Environment window of a Project: what its processes need on one machine, and the button that sets that machine up.
 // The kernel is the authority; the window shows the record of the selected machine and saves every change to it at once.

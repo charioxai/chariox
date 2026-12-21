@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 652: what this viewer delivers for each Room Browser pane it shows, read only by the owner view while an agent watches.
 // It counts the viewer's own display timing events; it measures nothing new and never touches input.

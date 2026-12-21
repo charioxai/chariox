@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const tokenStylesPart002 = `.workspace-panel {grid-template-rows: auto auto minmax(0, 1fr) auto;height: 100%;min-height: 0;overflow: hidden;}
 .workspace-panel-location {display: grid;gap: var(--density-radius);border-bottom: var(--rule);border-bottom-color: color-mix(in srgb, var(--line) 58%, transparent);padding-bottom: var(--density-gap);}

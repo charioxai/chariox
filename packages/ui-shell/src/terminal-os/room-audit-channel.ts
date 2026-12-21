@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // One read of a Room's extension audit per Room per page link, shared by every window of that Room.
 // The kernel sends no event when an audit entry is appended, and an audit entry comes from a tool call

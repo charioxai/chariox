@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Prompt bar's collapsed configuration menu (prompt-settings.tsx): drawn after a click on its compact button, so its code loads then (or
 // with the idle prefetch) and not with the first paint.

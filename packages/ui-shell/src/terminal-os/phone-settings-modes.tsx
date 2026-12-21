@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { IconMoon, IconPlane } from "@tabler/icons-react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"

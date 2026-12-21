@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const terminalStylesPart002 = `.session-detail-config span,
 .session-detail-config em {min-width: 0;overflow: hidden;text-overflow: ellipsis;white-space: nowrap;}

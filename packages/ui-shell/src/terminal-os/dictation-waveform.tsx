@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared neutral bottom-row live audio waveform for active dictation (phone & desktop).
 // Renders a flat dotted line when silent and neutral vertical level bars driven strictly by real mic audio.

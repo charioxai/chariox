@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The theme-document check: what an import, the editor and an agent's appearance tool run before a theme is
 // taken. A value must be of its token's type; there is no raw CSS and no `url()`. Kept apart from theme-document.ts so the shell's first

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The sentences and sources the Skills window derives from the kernel's records.
 import { providerLabel, type SkillCatalogAction, type SkillInstallSource, type SkillLoadRecord, type SkillProjection, type SkillState } from "@chariox/terminal-domain"

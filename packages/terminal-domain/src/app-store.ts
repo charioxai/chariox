@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chariox Store protocol helpers (LocalDaemonRequest::Store) and existing UninstallApp helper.
 // Uninstall stays outside the Store: Desktop right-click Delete, Phone long-press Delete, Settings > Apps.

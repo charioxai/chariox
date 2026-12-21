@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // (PANE-09): lazy KaTeX rendering for Markdown math (see
 // lazy-render-cache.ts). The raw source, with its delimiters, is the fallback

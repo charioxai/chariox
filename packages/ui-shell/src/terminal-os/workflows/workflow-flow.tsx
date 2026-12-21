@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Ported from the approved prototype's workflow-flow.jsx. Only its sample graph is replaced.
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Device screen lock over the kernel's protocol 1040 Device request and `device_area { area: "lock" }` feed.
 import type {

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The `$` picker's list (on a phone, its "Choose a skill" button and sheet): drawn once the person types `$`, so its code loads then (or with
 // the idle prefetch) and not with the Prompt bar's first paint (skill-picker.tsx).

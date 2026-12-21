@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A live voice conversation with an agent (row 1248). The kernel runs the conversation; this device starts it, streams
 // its microphone up in 40 ms 16 kHz PCM16LE frames and plays, shows and follows what the `voice_conversation` feed

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The appearance editor's own line icons (the shell's icon set is on the first load, so these stay with Settings): drawn as the shell's.
 const shapes = {

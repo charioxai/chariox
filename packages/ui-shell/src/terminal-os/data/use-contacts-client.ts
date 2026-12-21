@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared data-layer hook for the kernel Contacts service (rows 1014, 1145): opens a view link on
 // the selected kernel, watches the `device_area` (`area: "contacts"`) mark feed (zero polling),

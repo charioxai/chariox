@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room list changes by rows: a `room_list_rows_changed` event carries the Projects and Rooms that
 // changed and the ids that went, and the kernel's reply to a rename, end, delete or pin carries the row it

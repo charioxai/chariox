@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Kernel phone calls (P4 Calls): the kernel owns ModemManager integration,
 // person-owned CallPolicy enforcement, and PipeWire audio bridging. Clients

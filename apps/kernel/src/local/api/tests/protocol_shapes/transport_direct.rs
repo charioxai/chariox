@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Transport direct r2: remote CLI WebRTC connect (`offer`), kernel-to-kernel direct
 //! connect/renew (`PeerDirectConnect`, `PeerDirectRenew`), and relay-issued TURN/STUN ICE
 //! server envelopes (`daemon_ice_servers`, `client_connected.ice_servers`).

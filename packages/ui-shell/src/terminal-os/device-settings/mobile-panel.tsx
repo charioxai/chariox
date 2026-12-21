@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone Settings > Mobile (GNOME Mobile structure in Chariox patterns, row 1041).
 // SIM lock belongs strictly here (never on Lock); unavailable data controls state why in one muted line.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Reads the kernel's `AgentTree` reply once at the wire boundary (local protocol 1000): the rest of the web trusts the
 // typed tree. A reply that is not a tree for the asked agent is refused, so the view keeps what it last showed.

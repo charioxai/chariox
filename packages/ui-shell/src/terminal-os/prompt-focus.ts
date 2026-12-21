@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The agent this person last focused in this browser. Focus is per person and browser, like the focus of any desktop:
 // closing every window leaves the Prompt bar on that agent, and New Room is the composer only before the first focus.

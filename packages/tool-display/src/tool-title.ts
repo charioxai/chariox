@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { normalizeJsonLike } from "./strings.js"
 import { compactToolName } from "./tool-names.js"

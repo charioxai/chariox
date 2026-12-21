@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Restart a kernel (row 551): the button and its confirmation, shared by every Machines list (Cloud inventory and the self-hosted paired rows).
 import { useState } from "react"

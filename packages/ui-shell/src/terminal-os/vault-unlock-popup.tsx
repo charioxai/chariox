@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Vault passphrase popup: the shared unlock form in an overlay, naming the machine whose Vault it opens. A machine with no Vault gets the creation form instead, with a button for each other open Vault to reuse its passphrase.
 // A refusal shows inside the popup and leaves the field empty and focused.

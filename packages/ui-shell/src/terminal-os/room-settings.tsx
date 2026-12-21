@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The gear at the end of a Room window's footer: Add to (or Remove from) favorites, then Edit name, Archive and Delete, as the
 // prototype's footer menu lists them.

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 552: what an agent's kernel_browser action returns about the tabs. The host answers every
 //! action with the whole tab list and each tab's favicon (about 9k tokens with 14 tabs open); an
 //! agent needs the acted tab and, only when tabs opened or closed, that change. The full list is

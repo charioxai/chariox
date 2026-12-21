@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { randomUUID } from "node:crypto";
 
 // Prompt defaults live only with the open dialog. The shared prompt shows its

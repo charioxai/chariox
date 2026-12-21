@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type {Rect} from "./geometry.js"
 export const exactCaptureError = "Couldn't capture this area exactly — try scrolling it into view"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { mountScreenshotCapture, startScreenshotCapture } from "../screenshot/overlay.js"
 import type { openScreenshotEditor } from "../screenshot/editor/dialog.js"

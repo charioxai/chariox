@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Every window the shell can show, by kind. The reload-stability drill has a scenario for each key (scripts/reload-stability/scenarios.mjs), and each
 // resource names the windows that show it (packages/terminal-domain/src/data/resources.ts), so a window cannot land without its reload case or its data.

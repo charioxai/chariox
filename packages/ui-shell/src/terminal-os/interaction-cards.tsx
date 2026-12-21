@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { runtimeCardClass, runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 // What a provider run waits on the person for, a permission prompt or a question, as a card in the agent's

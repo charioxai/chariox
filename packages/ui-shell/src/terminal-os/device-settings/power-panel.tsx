@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone Settings > Power (GNOME Mobile structure in Chariox patterns, row 1041).
 import type { PowerState } from "@chariox/kernel-client/device"

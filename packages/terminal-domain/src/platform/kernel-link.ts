@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelResourceWatch, KernelResourceRefusal } from "@chariox/kernel-transport/kernel-resource-types"
 export type { KernelResourceWatch, KernelResourceRefusal } from "@chariox/kernel-transport/kernel-resource-types"

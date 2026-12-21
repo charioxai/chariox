@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Workflow canvas rules, including styles from @xyflow/react 12.10.2. They load with the Workbench, in the shell’s Workflow style slot.
 export const workflowWorkbenchStyles = `.terminal-os .react-flow {

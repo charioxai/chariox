@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The shell's actions an agent may run (UI plan part C, C0). Each one is the function the person's button calls: the dock tile's opener,
 // the panel's pin, a window's minimize. Names, inputs and effects are the kernel's `shell-ui-actions.json`; the kernel checked the input

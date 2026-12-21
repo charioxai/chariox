@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype remembers a canvas viewport per window and workflow. It is kept across reloads, per person: a canvas that knows its
 // viewport draws its nodes in place on the first frame, where fitting them needs the canvas measured first (one empty frame). Window ids

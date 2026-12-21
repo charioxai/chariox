@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Top-of-screen notification banner styles (Row 1226 / plan §17.5).
 // Lazy-injected when a banner mounts; uses only registered design tokens so light/dark and DPR 1/2 stay crisp.

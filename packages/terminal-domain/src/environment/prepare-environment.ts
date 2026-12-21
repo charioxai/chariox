@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What a Cloud machine launch does for the Project's Environment once the new machine's kernel answers: Update from the machine it launched from, then Setup.
 // A step that cannot finish stops with the sentence the launch popup shows; launching again repeats only what is not done.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // local observation only; symbols never enter relay JSON.
 const receivedAt = Symbol.for("chariox.display.receivedAt")

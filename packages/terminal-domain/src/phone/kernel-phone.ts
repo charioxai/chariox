@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone calls on the client, as the shell reads them from its first frame: the call types, the `calls` feed's status (open calls, the call
 // agent, missed calls) that the status bar, the incoming-call surface and the agent call cards read, and the actions on an agent's call.

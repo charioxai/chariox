@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The last row of the machine menu: "Edit name of <machine>". Chosen, the row becomes the Room menu's name field in place (the menu keeps its size):
 // Enter saves, Esc cancels only the field, and a refused name leaves the field open so the person can fix it.

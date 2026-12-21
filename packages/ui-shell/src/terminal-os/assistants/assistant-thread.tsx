@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared single-assistant thread body for Desktop (Row 1135) and Phone (Row 1136).
 // Reuses Room's AgentPane directly so an assistant's thread is visually and behaviorally identical to a Room panel.

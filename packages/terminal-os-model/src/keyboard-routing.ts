@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A key pressed outside any text field goes to the Prompt bar. The platform
 // reports facts about the focused element; the model never sees the element.

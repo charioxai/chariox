@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { kernelAccessRequester } from "@chariox/terminal-domain"
 import type { RuntimeProviderLogin } from "@chariox/kernel-transport/provider-login-projection"

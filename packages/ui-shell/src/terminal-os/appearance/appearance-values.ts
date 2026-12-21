@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The active theme of a person document as the appearance editor reads it: the theme (built-in, or one of the person's own) with the
 // person's overrides over it, and what each token's row shows. Loaded with Customize, Export and Import, never on the first load.

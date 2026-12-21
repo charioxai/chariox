@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lightweight dependency-free registry bridging Kernel Browser input surfaces
 // (both Video/Canvas hidden textarea sinks and Mirror2 DOM iframe inputs) to the

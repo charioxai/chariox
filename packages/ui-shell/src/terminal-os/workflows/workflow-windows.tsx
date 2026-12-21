@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's Workflows list, using the shared window cards.
 import { useCallback, useMemo, useRef, useSyncExternalStore } from "react"

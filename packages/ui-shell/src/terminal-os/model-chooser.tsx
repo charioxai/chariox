@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Searchable unified Provider + Model menu, shared by Room and New Room prompt footers.
 import { useEffect, useMemo, useRef, useState } from "react"

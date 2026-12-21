@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { mkdir, rm, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"

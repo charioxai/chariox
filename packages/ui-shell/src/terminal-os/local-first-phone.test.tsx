@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1124: local-first Mode A phone boot without Chariox Cloud sign-in.
 // Covers: kiosk phone status bar + Lock Screen + proactive SIM PIN prompt using localKernelId even without &machine= in URL,

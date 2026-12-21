@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1414: isolated-world listener that observes sign-up/login submissions
 // without touching page prototypes or leaving any global in the main world.
 export function installPasswordCaptureShim(bindingName) {

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Machine-local owner UI continuity state (row 1439): `ReadLocalUiState` and
 //! `SaveLocalUiState`.
 //!

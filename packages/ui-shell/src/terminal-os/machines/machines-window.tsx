@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Pure OSS Machines window: one tree from each connected machine down to its kernels, Rooms, agents, terminals and processes,
 // plus offline and recently removed machines. Cloud-only tabs and actions (Images, managed machine launch, offload) are contributed

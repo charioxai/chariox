@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useRef, useState } from "react"
 import { createOptimisticResourceController, isKernelAwayMessage, plainFailureText, type DataStore, type KernelId, type OptimisticResourceController, type Resource } from "@chariox/terminal-domain"

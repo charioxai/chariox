@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Platform OS file-association manifests, native open-document launchers (macOS compiled `osacompile`
 // Mach-O `.app` droplet bundle with `CFBundleDocumentTypes` + `on open` AppleEvent handler, Linux

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A refused or lost request of one agent, said in its pane and logged. Loaded with this agent's first failure (lazy-surfaces.tsx),
 // so the failure wording and the signed-out provider parsing are not in the first paint.

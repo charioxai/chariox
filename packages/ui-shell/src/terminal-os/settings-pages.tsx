@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Fragment, lazy, Suspense, useEffect, useState, type ComponentType, type FormEvent } from "react"
 import { clientTokenPlaceholder, parseTerminalPairingLink } from "@chariox/control-plane-none"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The stripes at the bottom of an agent pane: its queued prompts, goal, /waits
 // and the other work the kernel holds for it. A queued prompt can be edited or

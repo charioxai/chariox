@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { AppNavigationRequest } from "./app-deep-links.js"
 import type { ProgramLaunch } from "./programs/open-program.js"

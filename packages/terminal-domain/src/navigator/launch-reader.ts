@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Keeps what a New Room needs from one kernel read: the owner's defaults, the provider catalog with its
 // accounts, and the worktrees of the launch workspace. Each part is read once per link, shown to the

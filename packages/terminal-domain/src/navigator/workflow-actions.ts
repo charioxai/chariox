@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the person does about a workflow's owner, from any view of its Room: one kernel request on the Room's kernel.
 import type { RoomRef } from "../prompt-target.js"

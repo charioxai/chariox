@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A tool call and its result as the providers store them: one snapshot, or a call record and a result record tied by `call_id`.
 

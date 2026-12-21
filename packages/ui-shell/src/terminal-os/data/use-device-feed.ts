@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect } from "react"
 import { deviceAreasResource, deviceCameraResource, type KernelId, type Navigator, type Resource } from "@chariox/terminal-domain"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Sortable DataTable styles for the expanded Agents panel (Row 535); loaded with the panel's lazy chunk.
 export const agentsPanelUsageStyles = `

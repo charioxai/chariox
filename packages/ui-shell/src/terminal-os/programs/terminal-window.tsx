@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Terminal program: one window that shows the terminals of the selected machine.
 import { useEffect, useState } from "react"

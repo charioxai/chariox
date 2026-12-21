@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What this screen tells its kernels about itself (UI plan part C, C0): its name and kind, and the state an agent reads with `ui_state`:
 // windows, Desks, the dock, the agents panel, the viewport and theme, and the controls the pointer can reach. No Vault value is in it.

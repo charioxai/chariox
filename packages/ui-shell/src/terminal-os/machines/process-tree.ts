@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { connectivityLabel, kernelRemovable, type KernelConnectivity, type KernelId, type KernelsState, type OutlineKernel } from "@chariox/terminal-domain"
 import type { ExecSummary } from "@chariox/kernel-client/run-command"

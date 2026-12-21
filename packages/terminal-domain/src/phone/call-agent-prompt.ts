@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Maximum Unicode scalar values permitted in person-editable call-agent prompt additions (row 1281). */
 export const CALL_AGENT_PROMPT_ADDITIONS_MAX_CHARS = 4_000

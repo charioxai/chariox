@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room a kernel program (Browser, Extensions) works in. The kernel's browser and App list are the
 // kernel's own; the Room only names the person's session on it, so a program takes the Room being worked in.

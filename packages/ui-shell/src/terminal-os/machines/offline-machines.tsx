@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { OfflineMachine } from "@chariox/terminal-domain"
 import { machineName } from "../../ui/machine-name.js"

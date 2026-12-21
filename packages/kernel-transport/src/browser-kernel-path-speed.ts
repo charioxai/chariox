@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Speed-based path selection between direct (WebRTC / TURN) and WebSocket relay.

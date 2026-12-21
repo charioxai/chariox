@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Large-key EN/ES layouts with shared normalized column geometry so the view and hit-zone resolver
 // operate on the exact same key rectangles without extra DOM measurements during typing.

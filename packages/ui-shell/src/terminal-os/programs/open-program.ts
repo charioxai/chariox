@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Programs are windows of the shell. Opening one a second time brings the open window forward instead of making another.
 // Machine programs (Files, Terminal, Browser, Vault) belong to the machine they opened on and are put away / restored on chip switches.

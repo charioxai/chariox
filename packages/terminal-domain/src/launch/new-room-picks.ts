@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What a person last picked for a New Room: the choices (provider, account, model, placement) and the machine they were made on. Kept per person in client
 // storage so people sharing a browser never see each other's picks. The machine a New Room starts on is the selected machine (`selected-machine.ts`), never

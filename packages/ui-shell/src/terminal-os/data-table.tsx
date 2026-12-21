@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared desktop data table primitive: fixed <colgroup> column widths, clickable sortable headers
 // with SVG indicators (zero textContent, zero horizontal shift), right-aligned tabular numbers,

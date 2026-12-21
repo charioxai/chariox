@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Attaching to an ended (archived) Room reopens it on the kernel, so a client that lost its attachment asks first whether the
 // Room has ended: a read of the state never reopens one.

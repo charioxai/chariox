@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { openMirror2RegionSurface, releasePatch } from './browser-mirror2-region-surface.js'
 import { compositedSize } from './browser-mirror2-region-composite.js'

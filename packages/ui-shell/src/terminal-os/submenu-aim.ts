@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The hover path into an open submenu: a pointer crossing other rows on its way there keeps the submenu.
 

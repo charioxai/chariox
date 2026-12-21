@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The shell actions an agent may run, exactly as the kernel declares them (chariox `apps/kernel/src/runtime/ui_surface/shell-ui-actions.json`).
 // The kernel refuses a registration that differs from its copy; `shell-ui-catalogue.test.ts` keeps the two the same.

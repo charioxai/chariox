@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Puts a look on the shell: its theme's own token values and overrides as custom properties on the shell's root (every other token keeps
 // the registry default the shell's stylesheet declares), and its light or dark base on the page, so the classic transcript markup inside

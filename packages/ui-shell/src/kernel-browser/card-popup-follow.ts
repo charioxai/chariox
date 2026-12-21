@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Row 545: a person card shows one tab of the kernel browser. A popup that tab opens (Google sign-in, an OAuth window)

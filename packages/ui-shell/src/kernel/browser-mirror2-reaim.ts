@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // a mirror input refused as stale (its epoch or node reference died with a snapshot or a native document
 // change) is re-aimed once at the element of the new copy that matches what the person aimed at. A target that is gone or

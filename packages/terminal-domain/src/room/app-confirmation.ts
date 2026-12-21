@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // APP-CONFIRM-01: the App and publisher a person confirms an action for, as the kernel wrote them from the verified release.
 // The App's own preview is pixels in the card's browser region, or, when no App Tab shows it, plain rows the App's backend

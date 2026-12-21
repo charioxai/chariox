@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // This client's copy of the person document: every entry it holds, numbered by its own local sequence in the
 // order they changed the copy, the hybrid logical clock its writes are stamped with, one sync cursor per kernel, and the "this device only"

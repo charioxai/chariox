@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // One prototype tooltip, including controls mounted after the shell and the person's current bindings.
 import { useEffect, useRef } from "react"

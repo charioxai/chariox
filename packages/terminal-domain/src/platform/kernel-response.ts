@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export function variantPayload<T>(value: Record<string, unknown>, variant: string): T | null {
   const payload = value[variant]

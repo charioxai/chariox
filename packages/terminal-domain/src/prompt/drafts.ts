@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { ClientStorage, ClientStorageKey, ClientStorageWrite } from "../platform/client-storage.js"
 import type { PromptTarget } from "../prompt-target.js"

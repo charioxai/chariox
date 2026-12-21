@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Polling drill (A0): what the new UI asks each kernel for, per minute, when it sits idle in a visible tab and in a hidden one.
 // The Navigator is the real one, over fake links and a fake clock; the liveness timing is the product default. The numbers it

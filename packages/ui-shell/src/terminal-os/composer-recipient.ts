@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1135: who the Prompt bar writes to. A draft owns its recipient, a full address:
 //  - `shell`: the Room agent, workflow node or New Room the shell had in front when the person chose it (`pin`);

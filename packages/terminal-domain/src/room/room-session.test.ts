@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createStore } from "../store.js"
 import { kernelRetryPolicy } from "../navigator/kernel-retry-policy.js"

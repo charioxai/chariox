@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone calls policy & modem status inside Settings -> Voice.
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"

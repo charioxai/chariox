@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { originalScreenshot, originalImage, ScreenshotVersions, type ScreenshotVersion } from "../screenshot/editor/version.js"
 import { noteFile, noteMime, readNote, type PromptNote } from "@chariox/terminal-domain"

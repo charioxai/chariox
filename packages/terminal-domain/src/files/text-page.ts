@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { TextPage } from "./api.js"
 import { concatBytes } from "./base64.js"

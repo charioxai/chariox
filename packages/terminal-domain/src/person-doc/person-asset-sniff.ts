@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Magic-byte content-type sniffing and SVG safety checking for person assets (theme images, fonts, cursors, tiles).
 // Pure and deep-importable so cold-load web chunks never pull it in; never trusts filenames or declared MIME types alone.

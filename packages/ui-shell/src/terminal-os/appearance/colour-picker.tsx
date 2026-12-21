@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The colour picker inside the shell's field popover: a saturation and brightness field,
 // a hue strip, the value as a field (Enter takes a colour of any form the token takes) and the theme's ten colours. A drag shows the colour

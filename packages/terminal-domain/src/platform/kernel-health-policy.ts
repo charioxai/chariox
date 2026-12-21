@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** A short transport interruption keeps the last good indication. */
 export const connectionGraceMs = 5_000

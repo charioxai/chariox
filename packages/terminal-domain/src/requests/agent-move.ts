@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Moving an agent's execution to another kernel, and cancelling a move that still waits, exist from protocol 639, where the kernel holds a move that waits for the turn and publishes it on the agent. */
 export const AGENT_MOVE_MINIMUM_PROTOCOL_VERSION = 639

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lightweight EN/ES last-word autocorrect with easy one-tap undo.
 // Supports QWERTY-adjacency-weighted typo fixes, unambiguous Spanish accent restoration,

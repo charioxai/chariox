@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Absolute paths as the kernel prints them. The window never reads the disk, so these are string rules only.
 

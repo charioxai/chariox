@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // shared allocations count once in parent rows.
 import type { HealthProcess } from "../health/process-feed.js"

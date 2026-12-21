@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { receivedOpaqueRelayFrame } from "./browser-relay-frame-transport.js"
 import { stampDisplayReceive } from "./browser-display-receive-timing.js"

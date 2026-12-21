@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export { readTurnOutcome } from "@chariox/kernel-transport/turn-outcome"
 import type { TurnOutcome } from "@chariox/kernel-transport/turn-outcome"

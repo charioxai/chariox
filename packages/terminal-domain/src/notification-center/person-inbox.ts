@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 // The person's Inbox on one kernel (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 4 and 17), read from the kernel resource feed: every

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { wifiSelection } from "@chariox/kernel-client/wifi-panel"
 // Data layer hooks for Settings > Wi-Fi (o#2103 Device Wi-Fi + o#2110 `device_areas` / `device_area` kernel feed).

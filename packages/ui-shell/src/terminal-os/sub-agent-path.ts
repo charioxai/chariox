@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The ancestry of a sub-agent for its pane's header: the Room agent first, the sub-agent last, one step per parent edge of the kernel's tree.
 import type { AgentTree } from "./sub-agent-tree.js"

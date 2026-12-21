@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Maximum single dictation recording length accepted by the kernel (120 s at 16 kHz mono s16le). */
 export const DICTATION_MAX_DURATION_SECONDS = 120

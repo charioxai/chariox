@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useAppVisibility } from "./data/use-messages-unread.js"
 // The dock down the left side: the apps the person keeps, as small Desktop tiles in the person's order, then the open apps

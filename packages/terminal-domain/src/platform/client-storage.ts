@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Arrangement and presentation state is private to the user and lives on the
 // client: the browser now, the desktop app's own storage later. Every value is

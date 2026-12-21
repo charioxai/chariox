@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // numbered ownership and portability request contract.
 export const kernelOwnershipMinimumProtocolVersion = 491

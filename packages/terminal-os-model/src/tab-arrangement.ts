@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A window with several tabs can show some of them side by side, in two columns of sub-windows, as the prototype's
 // "Arrange tabs" does. The arrangement is saved on the window; tabs it does not place stay in the strip.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Kernel invites grant Room access; the control plane delivers each invite to the selected person.
 import type { Collaboration } from "../control-plane/control-plane.js"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The ancestry of a sub-agent in its pane's header, from the Room agent down: "agent-1 > planner > search". Every
 // ancestor opens its own pane (including depth-2+ and finished parents); long names clip individually so no parent is

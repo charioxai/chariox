@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1375: an App installs with no account setup. When it is opened and calls a service with a credential it has no account for,
 // this card says so in plain words and connects one (a Vault entry picked by name, or a pasted token saved as a new entry).

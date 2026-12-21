@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Unified prompt area: single rounded floating card on desktop and phone, scoped to `.prompt-bar .prompt-box`
 // so Notification center's `.prompt-box.center-prompt` stays untouched. No font-size declarations (TS1).

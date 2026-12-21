@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Notification center lays out a tiled canvas of unified cards using CSS subgrid (header / title / message / actions),
 // standard prototype tokens, two type sizes inherited from prototype-styles.ts, zero red anywhere, and one-row card buttons.

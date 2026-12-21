@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // exercise the real browser client's socket-close boundary.
 // This local relay fixture is supplementary; actual hosted Room drills own acceptance.

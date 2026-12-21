@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Import: a theme file from this computer or from a web address. The file is checked as
 // the kernel's appearance tools check a theme (theme-check.ts); a file with any problem is not taken and each problem is named. A taken

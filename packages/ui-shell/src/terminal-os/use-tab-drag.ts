@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The tab drag on the Desktop: starts on a tab's pointer-down, reads where the pointer can drop from the
 // screen, and runs the move when the pointer is released over a drop.

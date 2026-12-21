@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's full setting line, folding into its provider menu when it no longer fits.
 import { KernelStatus } from "./kernel-status.js"

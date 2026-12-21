@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-09 / MP-10 / MP-11: what the owner is asked to approve for one card payment, read from the kernel's own decision.
 // `origin`, the entry and the card come from the kernel; merchant and amount are the asking agent's claim (`agent_claim`) and may be absent.

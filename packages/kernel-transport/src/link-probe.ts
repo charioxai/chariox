@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /** (BROWSER-OUTAGE-RECOVERY): while the view cannot hear the kernel it asks something cheap every `intervalMs`;
  * the first answer after a failed ask means the link is back and `resumed` runs at once, instead of waiting out a long request

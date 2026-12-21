@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the file viewer's parts share: the limits the kernel-facing reads keep to, the state a part reports, and the words for sizes.
 import { useEffect } from "react"

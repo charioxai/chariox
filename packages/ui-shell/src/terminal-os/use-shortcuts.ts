@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person's shortcut bindings, and the one key listener that runs them.
 // Every binding carries a modifier, so typing in the Prompt bar never fires one.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** the open Browser view holds its kernel client. Closing the shared client while the
  * kernel is momentarily offline would reject every key the person is typing; a held client keeps

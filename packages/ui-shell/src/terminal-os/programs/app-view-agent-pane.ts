@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chariox-owned Agent Pane layout state for an App window:
 // always rendered outside the opaque srcdoc iframe, respecting manifest defaults (ui.agentPanel / ui.agentPane)

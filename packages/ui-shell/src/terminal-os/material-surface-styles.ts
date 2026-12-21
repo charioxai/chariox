@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The frame carries the blur once. Contents tint that frame without filtering
 // each scrollable row. Menus and sheets need a stronger wash over text.

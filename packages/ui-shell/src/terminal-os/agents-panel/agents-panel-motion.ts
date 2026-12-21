@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Soft FLIP moves between status groups (Row 1073) and thin overlay scroll indicator (Row 1078);
 // loaded strictly with the lazy agents-panel and phone-start chunks.

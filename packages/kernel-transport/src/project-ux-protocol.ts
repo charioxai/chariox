@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // OWNER-13/15/19: coordinator-assigned project/workspace contract.
 export const projectUxMinimumProtocolVersion = 542

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export { FileMissing, filePathRefusal, finishedTransferStates } from "./api.js"
 export type { ClipboardItem, CreateFolderSyncInput, FileConflict, FileEntry, FileFormat, FileInfo, OpenedFile, FileKind, FilesClipboard, FilesRegistryApi, FileTransfer, FileTransferState, FolderListing, FolderSync, FolderSyncPeer, FolderSyncState, KernelFiles, PasteClash, RestoreResult, TextPage, TransferProgress, TrashedFile, TrashResult } from "./api.js"

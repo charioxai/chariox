@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded Phone Settings detail dispatcher (row 1041).
 // Implements Debian / GNOME Mobile's 9 settings sections in Chariox patterns without adding bytes to the initial bundle.

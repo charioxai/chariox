@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Files window's path bar: the folder as segments the person can go back to, or, after a click on its empty part
 // or Ctrl+L, a field in the same place for a typed or pasted path.

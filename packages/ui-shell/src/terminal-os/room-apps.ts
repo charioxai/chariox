@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The installed Apps a Room's "Open a view" menu offers, read from the kernel the way `/app list` reads them.
 // An App with an active release has one view, its signed UI entry.

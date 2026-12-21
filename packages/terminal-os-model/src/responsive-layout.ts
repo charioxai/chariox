@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Floating windows follow the viewport: scaled on resize, one full window on
 // compact screens, and always inside the viewport.

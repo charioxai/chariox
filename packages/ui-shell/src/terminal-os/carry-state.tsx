@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Carry is a view of the same kernel agent. Only its placement and prompt focus belong to this client.
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"

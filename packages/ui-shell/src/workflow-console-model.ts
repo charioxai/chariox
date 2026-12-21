@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { formatWorkflowConsolePayload } from "@chariox/terminal-domain"
 import { projectTerminalOutputRecord } from "./terminal/output-records.js"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Machines watches resource samples without opening or attaching to the Room.
 import type { KernelLinkStatus } from "@chariox/terminal-domain"

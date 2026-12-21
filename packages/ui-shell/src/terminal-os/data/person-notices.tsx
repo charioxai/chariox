@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The notices the person asked agents to send, as cards in the pane of the agent that sent them. The kernel owns the one durable
 // notice (OSS docs/NOTIFICATION_CENTER_PLAN.md section 5.1); the Notification center and the agent pane share the same Inbox

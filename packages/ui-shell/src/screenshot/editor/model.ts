@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ScreenshotRaster, editorRectangle, type Point } from "./raster.js"
 import { EditorHistory } from "./history.js"

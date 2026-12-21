@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelId } from "@chariox/terminal-domain"
 import { activeDesk, updatedActiveDesk, type ShellState } from "./shell-state.js"

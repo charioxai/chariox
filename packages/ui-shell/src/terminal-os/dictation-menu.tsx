@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The existing dictation menu and portal, shared by first-use and Settings choices.
 import { PhoneSheet } from "./phone-sheet.js"

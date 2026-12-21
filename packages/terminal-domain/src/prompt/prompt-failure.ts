@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { AgentRef } from "../prompt-target.js"
 import type { KernelConnectivity } from "../navigator/kernels-store.js"

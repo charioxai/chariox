@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Carries out an agent's call on this screen so the person sees it happen: the agent's named pointer moves to the control, a ring shows
 // on it, then the same function the control calls runs. The pill names every agent using the screen until 3 s after its last call.

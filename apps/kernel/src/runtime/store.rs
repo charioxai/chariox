@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Chariox Store client and owner-scoped request handler (`LocalDaemonRequest::Store`).
 //!

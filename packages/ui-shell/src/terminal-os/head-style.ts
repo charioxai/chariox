@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Installs a lazy surface's CSS into document.head once per document (never removed on unmount),
 // so reopening a phone sheet, floating assistant, or Settings never re-parses stylesheets or forces a full-shell style recalc.

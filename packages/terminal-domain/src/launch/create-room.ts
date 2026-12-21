@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The ordinary kernel launch sequence, shared by every New Room entry point.
 import type { KernelLink } from "../platform/kernel-link.js"

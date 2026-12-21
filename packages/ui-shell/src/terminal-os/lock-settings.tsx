@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings → Lock screen page (Row 1013 / plan 3c).
 // Lazy-loaded when a connected >= 1035 kernel exists and the person opens Lock screen.

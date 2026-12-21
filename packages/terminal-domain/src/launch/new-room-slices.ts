@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Slice selection and readiness use the kernel's ordinary slice protocol.
 import type { KernelLink } from "../platform/kernel-link.js"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Live voice conversations (row 1248): the kernel runs the conversation on its live voice engine; a client only
 // starts it, streams its microphone up and plays what the `voice_conversation` feed sends down.

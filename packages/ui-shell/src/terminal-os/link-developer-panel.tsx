@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createContext, useContext, type ComponentProps } from "react"
 import type { LinkCarriers } from "./link-developer-tool.js"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Drafts belong to an open tab, even when minimizing or selecting another tab removes its view.
 import { useEffect, useMemo, useRef, useState } from "react"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The provider marks as inline shapes, because a region capture refuses CSS masks. Each `d` is the one in
 // assets/providers/<provider>.svg (provider-icon.test.ts keeps them equal).

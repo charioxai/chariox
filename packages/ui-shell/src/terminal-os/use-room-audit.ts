@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The recent extension audit of a Room's agents, as the stripes of their work stacks: the
 // MCP tool calls an agent made and the grants and revokes of its extensions. The kernel

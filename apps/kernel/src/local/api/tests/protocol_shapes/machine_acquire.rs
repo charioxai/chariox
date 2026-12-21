@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Owner machine acquisition: the options, acquire, status and release requests and their answers.
 use super::*;
 use sha2::{Digest, Sha256};

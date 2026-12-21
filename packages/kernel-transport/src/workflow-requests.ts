@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /** What a person picks: the kernel fills in the label. */
 export type ResponsibleTarget =

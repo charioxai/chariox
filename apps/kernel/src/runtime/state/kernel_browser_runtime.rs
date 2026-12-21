@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MD-2/MD-3: routing and focused-agent MCP adapter for the host service.
 use super::*;
 use crate::local::KernelBrowserCommand;

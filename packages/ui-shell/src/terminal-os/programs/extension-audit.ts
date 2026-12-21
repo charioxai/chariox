@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The kernel's record of what happened to an agent's extensions: grants and
 // revocations, and each MCP tool call: a local agent's through the kernel's MCP

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import type { KernelBrowserMirrorAction } from "./browser-mirror-types.js"
 // MD-2: protocol 417; user identity comes from transport admission, never this payload.
 export type KernelBrowserInput =

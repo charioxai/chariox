@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelLink } from "../platform/kernel-link.js"
 import type { WorkflowNodeRef } from "../prompt-target.js"

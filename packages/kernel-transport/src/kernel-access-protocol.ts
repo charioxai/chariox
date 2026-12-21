@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 const integratedProtocolVersion = 513
 /** Mapped KA milestones; these consume the kernel contract, not new shapes. */

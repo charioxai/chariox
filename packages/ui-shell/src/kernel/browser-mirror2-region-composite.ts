@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // a region whose kernel pixels already hold their compositing (a transform beyond a translation, a
 // filter, opacity or blending on it or an ancestor, a quarter turn changing its box). The mirrored DOM carries the

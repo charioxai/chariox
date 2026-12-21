@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded sub-agent UI: popup card body (with hover-frozen ordering, state icons, and move menu),
 // Room panel inheritance tree, and sub-agent styles. Loaded only on first open of the popup or Sub-agents view.

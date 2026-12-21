@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Frozen AV1 restricted Chromium launch arguments and profile preferences, matching
 // OSS `packages/app-view-host/chromium-launch.mjs` byte-for-byte.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Navigator service: keeps the `kernels`, `rooms` and `agents` stores true to
 // what each kernel reports. It reaches kernels only through the control plane's

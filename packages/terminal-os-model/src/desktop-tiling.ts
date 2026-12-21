@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Desktop tiling as a split tree: a leaf names a window frame, a branch splits
 // its rectangle in two. Minimising, closing and opening reconcile the tree.

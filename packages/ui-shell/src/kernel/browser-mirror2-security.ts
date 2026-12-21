@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // independent client validation of a mirror v2 packet before any DOM,
 // Blob or stylesheet is created. The kernel sanitizer is not trusted alone.

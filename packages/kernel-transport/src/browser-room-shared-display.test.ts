@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // shared presenter placement, not another Room input/decoder path.
 import test from "node:test"

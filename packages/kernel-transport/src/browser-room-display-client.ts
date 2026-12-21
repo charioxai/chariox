@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { connectRoomSharedDisplay } from "./browser-room-shared-display.js"
 import type { RoomSharedDisplayBinding } from "./room-display-types.js"

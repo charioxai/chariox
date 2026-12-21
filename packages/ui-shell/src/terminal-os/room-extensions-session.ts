@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // One Room's Extensions view: the agents of the Room and what each one may use, changed one
 // agent at a time. The kernel decides; this session lists what the agent's workspace has

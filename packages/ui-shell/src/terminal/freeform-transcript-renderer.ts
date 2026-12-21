@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { promptTextWithoutAttachmentReferences } from "./prompt-attachment-display-text.js"
 import { formatSentAt, formatTurnDuration, parseContextCompaction, parseToolDisplay } from "@chariox/terminal-domain"

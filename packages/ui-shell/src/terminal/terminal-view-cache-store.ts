@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { clearBrowserCatalogCache } from "@chariox/ui-web-platform/browser-catalog-cache"
 // private view data, separate from runtime authority.

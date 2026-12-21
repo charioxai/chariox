@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { ClientStorage, ClientStorageWrite, ControlPlane, KernelId, RelayGrant } from "@chariox/terminal-domain"
 import { storedKernelsKey, type StoredKernel } from "./stored-kernels.js"

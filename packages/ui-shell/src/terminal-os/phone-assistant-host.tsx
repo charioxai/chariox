@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useState } from "react"
 import { assistantKey, assistantStatusDot, type AgentStatus, type ClientStorage, type KernelId, type Navigator, type PersonAssistantRow } from "@chariox/terminal-domain"

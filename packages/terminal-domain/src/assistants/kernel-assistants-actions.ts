@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy action RPCs for the kernel-backed AssistantsController (Row 1134, protocol 1041).
 import type { Navigator } from "../navigator/navigator.js"

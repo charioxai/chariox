@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { publicationOptions } from "../room/workflow-publication.js"
 import type { WorkflowScheduleOverlapPolicy, WorkflowScheduleTrigger } from "@chariox/kernel-transport/workflow-requests"

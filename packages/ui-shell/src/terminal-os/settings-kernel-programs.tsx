@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The machine's Extensions, Skills and Slices as Settings sections: the same views their windows had, for the machine
 // selected in the top-bar machine chip, the one machine every Settings section shows.

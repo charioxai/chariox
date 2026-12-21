@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // one page-wide answer to "are bytes still arriving?". Boot and slow-link states judge a stall by
 // silence, never by a fixed deadline: a slow link that keeps delivering is working, not failing.

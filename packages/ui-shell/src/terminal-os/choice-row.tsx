@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A settings row that opens a short menu of choices, as the Dictation settings use it.
 import { useRef, useState, type RefObject } from "react"

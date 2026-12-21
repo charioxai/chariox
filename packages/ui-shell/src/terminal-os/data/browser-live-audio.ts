@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The browser's live audio for calls and voice conversations: microphone capture with echo cancellation, noise
 // suppression and gain control, and gap-free playback of PCM frames with a small jitter lead.

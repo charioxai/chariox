@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's carried token/pane portal: nothing while no agent is carried; the pane is its own chunk (carry-pane.tsx).
 import { useCarryAgent } from "./carry-state.js"

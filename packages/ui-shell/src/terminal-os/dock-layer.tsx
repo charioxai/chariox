@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The dock with what opens from it: the edge strip that reveals a hidden dock, a tile's menu, and the tile being dragged.
 import type { PersonAgentTotals } from "@chariox/terminal-domain"

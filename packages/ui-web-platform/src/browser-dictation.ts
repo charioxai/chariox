@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The browser's microphone (L5): MediaRecorder captures, Web Audio decodes and resamples to the
 // 16 kHz mono PCM the kernel transcribes. Both batch and live capture load lazily on first use.

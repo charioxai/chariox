@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Connecting an installed App to a service it calls with a credential (row 1375): an App installs with no account setup, and the
 // shell offers to connect the first time the App is opened. Everything here is value-free; a pasted token only goes into one owner request.

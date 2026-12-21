@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // leaving a launch that created its machine asks first, so the machine never runs unnoticed.
 import { useState } from "react"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Machine Settings > About (row 1041).
 // Shows only user-facing machine identity (Name, plus Model when known) using the shared SettingsRow.

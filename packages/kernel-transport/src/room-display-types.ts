@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /** A card's browser authority, supplied by the home kernel; never selected by the viewer. */
 export interface RoomBrowserBinding {

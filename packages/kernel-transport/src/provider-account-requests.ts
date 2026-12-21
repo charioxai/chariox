@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Existing kernel account contracts, shared by classic and OS renderers.
 export const providerAccountsMinimumProtocolVersion = 267

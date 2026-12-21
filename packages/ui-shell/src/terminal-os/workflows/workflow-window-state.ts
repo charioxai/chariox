@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { activeDesk, activeTabForFrame, openWindow, revealWindow, selectWindowTab, switchDesk, tabsForFrame, type Desk, type ShellState, type WindowTab } from "@chariox/terminal-os-model"
 

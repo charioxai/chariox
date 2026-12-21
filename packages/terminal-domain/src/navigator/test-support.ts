@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Fakes for the Navigator tests: a snapshot builder and ports a test can drive.
 import type { KernelDirectory, KernelEntry } from "../control-plane/control-plane.js"

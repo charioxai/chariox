@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { type CSSProperties, type ReactElement, useLayoutEffect, useRef } from "react"
 import {

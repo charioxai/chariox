@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy styles for the TabArrangementPopover (only loaded when the user opens Arrange tabs).
 export const tabArrangementStyles = `

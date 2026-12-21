@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded streaming dictation runner (P2 Listen + conversation barge-in).
 // Kept out of the initial bundle and imported dynamically only when live PCM streaming starts.

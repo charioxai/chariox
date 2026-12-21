@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // First-use voice setup menu anchored above the Prompt bar mute control, mirroring DictationModelMenu.
 import { useEffect, useRef, useState } from "react"

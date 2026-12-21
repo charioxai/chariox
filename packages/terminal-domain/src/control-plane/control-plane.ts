@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Everything Chariox Cloud provides sits behind these ports. The Cloud adapter
 // (packages/control-plane-instance) and the no-Cloud adapter

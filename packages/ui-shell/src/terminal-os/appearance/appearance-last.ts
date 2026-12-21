@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The one last change of Settings > Appearance and Customize: the last reset with what
 // it changed and when, and its Undo. One per page, kept with the page's look host, so it stays while Settings is closed and opened again.

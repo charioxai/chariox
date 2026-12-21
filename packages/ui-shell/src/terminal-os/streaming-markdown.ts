@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A line of only markers can still become a list item, a rule, a heading or its underline, a quote, a fence or a drawing:
 // -, =, *, 1., >, #, a list item with no text yet ("- ", "- *"), or a fence or <svg being typed.

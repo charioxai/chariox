@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // CSSOM string content is paint; counters and resources need their own renderer.
 const codePoint=String.fromCodePoint,hex=Number.parseInt

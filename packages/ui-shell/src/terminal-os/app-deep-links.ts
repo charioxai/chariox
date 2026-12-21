@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Pure rich App deep-link matcher for Agent Pane transcripts (Stage 1 Plan Section 4.3.5).
 // Recognizes canonical `chariox-app://<appId>/<route>` URIs and manifest-declared HTTPS `ui.links` matchers,

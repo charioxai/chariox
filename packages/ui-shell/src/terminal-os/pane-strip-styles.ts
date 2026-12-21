@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room's strip of agent panes, its handles, the Overview and the footer controls that move the view.
 // An agent row under the pointer, focused or with its menu open hides its state for the ⋮ and stops a working spinner there: one turning while

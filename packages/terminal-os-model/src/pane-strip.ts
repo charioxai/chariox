@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room's agent panes as columns on a strip. The view shows whole columns only: the longest run that still gives every
 // column its minimum width, and those columns share the view's width exactly. A column is one pane, or up to three stacked.

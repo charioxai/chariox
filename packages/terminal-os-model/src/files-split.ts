@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Where a Files window puts the line between its list and its preview: the list's share of the width, kept on the window's tab like the rest of its arrangement, so a reload brings it back.
 import { updatedActiveDesk, type ShellState } from "./shell-state.js"

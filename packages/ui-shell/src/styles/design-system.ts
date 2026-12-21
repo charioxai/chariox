@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const designSystemStyles = `.ds-button:focus-visible,
 .ds-input:focus-visible,

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's growing Prompt box: it follows the text up to the room the Desktop leaves, then scrolls.
 import { useLayoutEffect, useRef, type RefObject } from "react"

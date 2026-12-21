@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { osViewCacheMarkup } from "./os-view-cache-markup.js"
 import { osBrowserPreview } from "./os-browser-preview.js"

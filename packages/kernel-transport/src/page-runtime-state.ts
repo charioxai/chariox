@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // addressed bundles share one page's transport owners.
 // This state is memory only; it never crosses pages, tabs or browser profiles.

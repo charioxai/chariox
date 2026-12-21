@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-registered App Developer Mode resources (kept out of the cold Room bundle until Dev Mode loads).
 import { mergeById, mergeValue } from "./merge.js"

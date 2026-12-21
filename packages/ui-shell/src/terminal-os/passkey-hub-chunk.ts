@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Loads the passkey prompt hub and its registry/App-install/kernel-access parsers out of the initial bundle.
 // Cold load holds only empty stores; the first kernel retain (or direct action) imports `./passkey-hub.js` once.

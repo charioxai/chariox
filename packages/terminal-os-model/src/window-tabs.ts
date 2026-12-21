@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A window frame holds window tabs; a frame with no `tabs` is a standalone tab.
 // Window tabs are client concepts: they may mix kernels, and browser tabs are

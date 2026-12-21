@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! GHA-1: the owner binds accounts to the credentialed destinations of an App.
 use crate::local::*;
 use serde_json::json;

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The agents panel as the first paint draws it, while its own chunk is still on its way (agents-panel-host.tsx): the same frame,
 // filter row and rows as AgentsPanel, from the remembered agents, filters and grouping. The panel is there at once, with no spinner,

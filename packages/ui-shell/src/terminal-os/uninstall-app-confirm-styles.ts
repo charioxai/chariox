@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Styles for the shared App uninstall confirmation dialog, loaded lazily with the dialog.
 // Stacks above overlays (including the Apps launcher and carried panels) using only design tokens.

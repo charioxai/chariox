@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The files on a prompt draft: one square tile each in a row above the Prompt box, with a thumbnail, the note mark or the extension, and a way to remove it.
 import { noteMime, type PromptAttachment } from "@chariox/terminal-domain"

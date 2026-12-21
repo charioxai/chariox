@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chariox-owned Agent Pane rendered strictly outside the opaque srcdoc App iframe.
 // Reads Room/transcript context only through `useResource` and submits prompts only through `useAction`.

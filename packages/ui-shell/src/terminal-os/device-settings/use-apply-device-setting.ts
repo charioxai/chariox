@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A device row's shared "Apply <setting> to all machines" action (apply-to-all-machines.tsx), sending through the device service.
 // The machine whose Settings these are is the selected one and is left out; machines without the device area are skipped without a word.

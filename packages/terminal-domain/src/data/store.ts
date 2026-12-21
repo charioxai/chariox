@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The client's memory of kernel and Cloud values: what a window shows is read from here, synchronously, and the authority's answers are merged in place.
 // Records are scoped to one principal: sign-out and account switch delete every record of another principal, in memory and on disk, in every tab.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Cards and menus the first paint does not need: an agent's interaction cards, offer notices, notice rows, the Desk overview and a
 // window's tab arrangement, the Rooms overview, the shortcut help, the carried agent's pane, the `$` skill list, the Prompt bar's collapsed

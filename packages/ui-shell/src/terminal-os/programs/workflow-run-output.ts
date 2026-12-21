@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What each node's agent answered in a workflow run, as console entries. The classic console
 // draws an agent's transcript from the terminal session runtime, which this window does not

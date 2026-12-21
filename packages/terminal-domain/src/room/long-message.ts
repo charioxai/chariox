@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { SessionHistoryOutlineTurn } from "@chariox/kernel-transport/session-history-requests"
 import type { RoomTranscript as Transcript } from "./room-session.js"

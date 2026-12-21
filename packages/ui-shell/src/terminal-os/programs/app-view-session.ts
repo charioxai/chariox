@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // An App window's view from the open to the close: the native view is opened and mounted, opened and mounted again when a restarted
 // kernel no longer holds it or an update made it stale, stages replacements across updates without blank frames or silent draft loss,

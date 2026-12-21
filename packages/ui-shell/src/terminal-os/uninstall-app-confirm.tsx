@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared confirmation dialog for uninstalling a Chariox App from Desktop, Launcher, Dock, Phone, or Settings > Apps.
 // Always calls the existing UninstallApp kernel request via terminal-domain with expected_generation and optional delete_data.

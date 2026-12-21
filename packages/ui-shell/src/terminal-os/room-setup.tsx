@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The steps the kernel runs to set a new Room up (a worktree, a repository, a publication), shown at the top of the Room's first agent's pane
 // in every client. They leave when the kernel clears them; a failure says what to do and offers the way on.

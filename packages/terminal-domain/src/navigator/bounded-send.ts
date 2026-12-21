@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A read of a kernel that stalls can lose its answer for good (the control socket is replaced while the request is out). A read
 // that waits for ever keeps its single flight taken, so nothing reads that part again; a bounded one fails and goes on the pauses.

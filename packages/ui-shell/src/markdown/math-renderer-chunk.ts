@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // (PANE-09): lazily loaded KaTeX chunk (bundled, no CDN).
 // `trust: false` disables \href, \url, \includegraphics and \html* commands;

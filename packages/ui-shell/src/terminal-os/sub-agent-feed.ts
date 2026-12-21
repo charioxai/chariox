@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The sub-agent trees of one Room, read from the kernel's `ListDescendants` projection for every Room agent and
 // published to the store the stripe, the list card and the Sub-agents view read. The kernel announces a changed tree

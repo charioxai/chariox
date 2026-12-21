@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // One kernel's Project Environment as one window shows it: the last record the kernel answered, the setup operation being watched, and every change as a Save against the revision the kernel last reported.
 import { refusedByKernel, type KernelLink, type KernelRequest } from "../platform/kernel-link.js"

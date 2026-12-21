@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The shell's one token system: every design value the shell reads is a token named here, with its type
 // and its default. The CSS defaults (`tokenDeclarations`), the theme-document check and the design-tokens lint

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // One Assistants window: left list of assistants, right single thread reusing Room's AgentPane directly.
 // Clicking any assistant switches the entire window to that assistant's thread (no multiple panels).

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Pixel geometry from the prototype's carried pane; floating windows use a separate normalized layout.
 export interface CarryRect { readonly x: number; readonly y: number; readonly width: number; readonly height: number }

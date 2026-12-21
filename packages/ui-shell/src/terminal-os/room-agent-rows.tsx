@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room panel's agent rows: each has a dots button that replaces its time on hover and opens the row's menu.
 import { memo, useCallback, useEffect, useRef, useState } from "react"

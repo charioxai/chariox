@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { MirrorPacket } from "../kernel/browser-mirror.js"
 import type { KernelBrowserCommand } from "../kernel/kernel-types-kernel-browser.js"

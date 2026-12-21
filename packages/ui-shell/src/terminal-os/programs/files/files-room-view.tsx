@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Files view of a Room: that Room's machine only, the whole machine, starting in the Room's workspace when it has one.
 import type { Dispatch } from "react"

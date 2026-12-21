@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // the Collaborators panel's Invite dialog: the access level and expiry the person picks, then the link to copy.
 import { useContext, useState } from "react"

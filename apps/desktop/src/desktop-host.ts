@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Two-process Chariox Desktop host coordinator:
 // 1) Trusted local loopback host serving built Web OS + `/assets/app-view-host/` on a durable 127.0.0.1:<port>.

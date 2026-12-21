@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Dragging a pane by its header (or anywhere with Alt held) to stack it, unstack it, or give it a column of its own.
 // The drag is drawn directly (a ghost under the pointer and a marker where the pane would land) because it lasts one gesture.

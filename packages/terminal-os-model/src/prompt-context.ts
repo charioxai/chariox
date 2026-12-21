@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { AgentRef, KernelId, PromptContext } from "@chariox/terminal-domain"
 import { creatingRoomOf, type CreatingRoom } from "./creating-room.js"

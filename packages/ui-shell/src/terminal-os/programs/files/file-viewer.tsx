@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The viewer of the Files window: opens one file of a machine and shows it as what it is. The kernel reads and detects; this
 // only draws, and says the kernel's own words when a file cannot be opened.

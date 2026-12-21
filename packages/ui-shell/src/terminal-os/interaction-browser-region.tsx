@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // /09/10/11 PCD-08: the popup shows a crop of the shared Tab display. The
 // kernel owns the crop; scroll/resize updates never resize that source Tab.

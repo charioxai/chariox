@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Pinned from OSS PR #893 d43db50e23035e5b1c65343a1b93917e6ed64634,
 // packages/kernel-client/src/browser-relay-crypto.ts (decodeDisplayEvent).

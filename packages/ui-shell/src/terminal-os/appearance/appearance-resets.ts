@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Every reset of the appearance editor (a row, a node, everything, Reset look) and its Undo): a reset
 // writes at once with no confirmation and leaves the one last-change row, whose Undo writes back exactly the values from before it.

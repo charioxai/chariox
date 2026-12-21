@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A Password is the default Kind, so a secret that is plainly an API key says so instead of being saved as browser fill.
 const tokenShaped = /^(?:(?:sk|pk|rk|re|ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat|shpat|npm|AKIA|AIza)[-_A-Za-z0-9]{12,}|eyJ[\w-]+\.[\w-]+\.[\w-]+|[A-Za-z0-9_-]{32,})$/

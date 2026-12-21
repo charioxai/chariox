@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The text of a file as pages in one scrolling element: the next page is read near the bottom, the previous one at the top, and
 // the pages the person left far behind are let go. Syntax colours come from the lazy highlighter the transcript's code uses.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Inbox over the person's machines (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 4 and 17): each listed kernel's own cards,
 // read from its resource feed, merged newest first independent of the selected machine. Cloud knows no card; no kernel knows another's.

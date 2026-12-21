@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The window switcher collapses to a menu when its tab strip overflows. The
 // platform supplies the measurements and the observers.

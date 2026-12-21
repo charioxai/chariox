@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // (PANE-09): lazily loaded Shiki chunk. The main bundles never
 // import this module statically; `code-highlight.ts` loads it by URL so the

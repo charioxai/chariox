@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // A kernel that stays down makes every lane report the same failure again and again. The console gets the first warning of
 // each kind in full; later ones are counted and summarised once per window, so a dead kernel costs a few lines, not a flood.

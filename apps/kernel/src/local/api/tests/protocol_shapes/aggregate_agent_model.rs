@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-10/MP-11: main 520/128 and agent-model 513/121 share one wire contract.
 use super::*;
 use sha2::{Digest, Sha256};

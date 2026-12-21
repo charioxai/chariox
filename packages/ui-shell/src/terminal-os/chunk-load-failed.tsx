@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * What a view whose code failed to load shows in its place. Chrome keeps a failed module import for the life of the page, and a

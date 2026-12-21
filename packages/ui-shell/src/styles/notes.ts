@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const notesStyles = `.notes-overlay { position: fixed; inset: 0; margin: 0; width: 100%; height: 100%; border: 0; padding: 0; background: transparent; color: var(--text); pointer-events: none; }
 .notes-bubble,.notes-composer { pointer-events: auto; position: fixed; background: var(--panel); color: var(--text); border: var(--rule); border-radius: var(--tooltip-radius); box-shadow: var(--window-shadow); }

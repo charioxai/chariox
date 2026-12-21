@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room terminal session against the production error type: the relay's response handler rejects a kernel failure as a BrowserKernelRequestError.
 import assert from "node:assert/strict"

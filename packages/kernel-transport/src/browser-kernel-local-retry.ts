@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /** restore direct transport after sleep or restart without a user action. */
 const busyRecheckMs = 1_000

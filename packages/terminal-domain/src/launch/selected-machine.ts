@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The machine the person picked in the top bar. One value per client and person: every machine service reads it, a Room follows its agent.
 // Kept in client storage with the person's other picks, so a reload shows the same machine; the default is never stored.

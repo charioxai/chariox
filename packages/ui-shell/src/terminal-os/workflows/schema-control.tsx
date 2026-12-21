@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { DetailsMenu } from "../details-menu.js"
 import { reportUiError } from "../ui-error.js"

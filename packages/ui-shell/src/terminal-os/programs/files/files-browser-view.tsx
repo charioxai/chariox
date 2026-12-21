@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the Files window and a Room's Files view draw: the browser itself, with its viewer and line target, is a chunk fetched when the
 // first one is drawn, so a cold load that never shows Files does not download it. Uses `useDeferredChunk` rather than `<Suspense>` so

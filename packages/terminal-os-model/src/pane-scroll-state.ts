@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export type PaneScrollState = { readonly following: boolean; readonly unread: boolean }
 type ScrollEvent = { readonly kind: "sent" | "output" | "latest" } | { readonly kind: "scroll"; readonly atEnd: boolean; readonly user: boolean }

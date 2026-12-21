@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The look host of a browser page (on the first load, so it stays small): the shell paints the look copy kept in local storage at once,
 // follows it when another tab rewrites it, and hands layout changes and Reset look to the person-doc client (Settings writes through it too), which loads after the

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Data-layer hook for FILES-FOLDER-01 owner folder grants: reads remembered grant state via `useOptionalResource`
 // and sends owner-only list/approve/decline/revoke commands strictly via `useAction` (zero polling, no browser upload chooser).

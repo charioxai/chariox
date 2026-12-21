@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // An installed App's view, in a window of its own: the kernel's signed view, verified here and mounted in the trusted static host,
 // flanked by Chariox-owned chrome (declarative footer, isolated Agent Pane, and terminal recovery actions) strictly outside the opaque iframe.

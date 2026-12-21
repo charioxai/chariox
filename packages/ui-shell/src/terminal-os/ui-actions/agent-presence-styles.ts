@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The agent's pointer and ring over the shell and its pill in the top bar; colours map the kernel's Actor names to registry tokens.
 const actorTokens = {

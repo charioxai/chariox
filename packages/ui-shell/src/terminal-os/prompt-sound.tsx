@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Prompt bar mute/unmute control (P1 Speak + P2 Conversation Barge-In): lazy-loaded so the initial bundle stays within budget.
 // Reuses the exact mobile mute button (`data-action="toggle-mute"`, exact SVG paths) from phone-prompt-sound.tsx.

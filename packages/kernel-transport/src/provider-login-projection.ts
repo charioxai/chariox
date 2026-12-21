@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /** human-only login UI. Never include these lines in traces. */
 export type RuntimeProviderLogin = {

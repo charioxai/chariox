@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // How the windows of the active Desk are arranged: tiled in the split tree or
 // floating above it, minimized, focused, and their tabs. Every function returns

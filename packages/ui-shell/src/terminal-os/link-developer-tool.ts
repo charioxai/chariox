@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Developer tool: which carrier serves each kernel link (the direct channel or the relay), and a per-browser
 // choice between Auto, Direct only and Relay only. It is opened with one function key and has no menu entry.

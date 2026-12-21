@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Reads one kernel's Software Update lines and follows its `component_updates_changed` pushes. A read that fails is read again on a growing
 // pause while the link is up; what was shown stays until a read or a push replaces it.

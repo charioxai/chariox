@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import type { DecryptableRelayPayload } from "./relay-crypto.js"
 import { decryptRelayEvent } from "./relay-crypto.js"

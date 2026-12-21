@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
 import { WheelScrollAccumulator } from "../screenshot/wheel-scroll.js"

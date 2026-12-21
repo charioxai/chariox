@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { flushSync } from "react-dom"
 import { useEffect, useLayoutEffect, type RefObject } from "react"

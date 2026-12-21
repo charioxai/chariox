@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Client-side developer folder watcher, deterministic dev-pack bundler (matching OSS `dev_bundle.rs`),
 // and signed `.cxapp` release package reader for hosted/remote kernels (Stage 1 Plan Section 4.4).

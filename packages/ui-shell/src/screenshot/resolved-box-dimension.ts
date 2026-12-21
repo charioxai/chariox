@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // CSSOM rounds used dimensions to decimal strings. Restore the
 // layout-unit value before reparsing, rather than losing a unit per text block.

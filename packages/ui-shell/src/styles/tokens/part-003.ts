@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const tokenStylesPart003 = `gap: calc(var(--px)*14);align-items: end;overflow: hidden;font-family: var(--ui-font);}
 .workspace-panel-tabs button {border: 0;border-bottom: calc(var(--px)*2) solid transparent;border-radius: 0;padding: var(--density-pad-block) 0 var(--density-pad-inline);color: var(--muted);background: transparent;font-family: inherit;font-size: var(--ui-text);cursor: pointer;}

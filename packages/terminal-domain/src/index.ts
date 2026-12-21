@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export type { ClientStorage, ClientStorageKey, ClientStorageWrite } from "./platform/client-storage.js"
 export { clientStorageChoiceKey } from "./platform/client-storage.js"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A terminal pairing link is what a kernel on a self-hosted relay hands out
 // (the TUI's pairing dialog, `CreateTerminalPairingLink`): the relay URL, the

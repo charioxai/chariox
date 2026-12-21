@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // viewer wheel scrolling presents every frame. A precise wheel step (a
 // trackpad or CDP pixel delta) scrolls natively in one jump; spaced steps (one

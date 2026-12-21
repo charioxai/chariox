@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Files window's viewer. It draws in the window's own colours (light and dark), and its code in the colours the highlighter gives
 // each token as --hl (light) and --hd (dark).

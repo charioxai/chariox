@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // independent client validation precedes DOM construction or Blob creation.
 import type { MirrorNode, MirrorPacket } from './browser-mirror-types.js'

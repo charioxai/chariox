@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The dock's and the agents panel's choices as one device kind's layout section of the person document holds them:
 // which apps the dock keeps and in which order (one position key per app, the default dock's apps at their default keys), whether

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person's look as the shell receives it from its composition root: what to paint now, every later change (a choice in Settings, the
 // merged person document after another device, tab or agent changed it, Reset look), and the changes the shell makes itself.

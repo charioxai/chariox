@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the sub-agents stripe and its list card show, selected from the kernel's projection: plain counts, one state
 // word per agent, the hierarchy ordered working -> waiting -> rest at every level with creation order as tie-breaker.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone Settings > Display (GNOME Mobile structure in Chariox patterns, row 1041).
 // Brightness is an inline slider; per-row "Apply to all machines" appears right after changing it.

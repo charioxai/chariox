@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The workflows of a Room as the kernel last described them in the Room's state: a workflow canvas draws them on the first frame after
 // a reload, and the Room's events keep them up to date in place.

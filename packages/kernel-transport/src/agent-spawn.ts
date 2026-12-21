@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * The kernel reserves `agent-<number>` and `agent-<32 hex>` for agent identities

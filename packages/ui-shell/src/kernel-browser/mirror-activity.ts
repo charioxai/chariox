@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Rows 497/489: the mirrored page is its own document inside an iframe, so a pointer or key in it never reaches the

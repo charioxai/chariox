@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What Customize lists: Everything (the registry's global tokens) and each service the registry has, every
 // token in one group of its node under a label written for people; the token's name is the row's sub text and its registry description

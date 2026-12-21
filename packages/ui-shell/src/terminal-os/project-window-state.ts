@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelId, OutlineProject } from "@chariox/terminal-domain"
 import { activeDesk, openWindow, revealWindow, selectWindowTab, tabsForFrame, type ShellState } from "@chariox/terminal-os-model"

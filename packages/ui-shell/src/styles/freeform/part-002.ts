@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const freeformStylesPart002 = `.freeform-agent-output header {display: none;min-width: 0;align-items: center;gap: var(--tooltip-pad-inline);overflow: hidden;color: var(--muted);font-size: var(--ui-text-small);line-height: 1.2;white-space: nowrap;}
 .freeform-tool-output {width: 100%;border-left: 0;padding: 0;white-space: normal;}

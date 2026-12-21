@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useRef, useState, type CSSProperties } from "react"
 import { createRoot } from "react-dom/client"

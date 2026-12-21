@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { hideCachedStatus } from "./os-view-cache-status.js"
 // retain the existing presentation without executable controls or external resources.

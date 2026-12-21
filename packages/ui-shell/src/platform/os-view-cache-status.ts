@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** An inert preview keeps the space of status indicators without claiming their old state. */
 export function hideCachedStatus(root: HTMLElement): void {

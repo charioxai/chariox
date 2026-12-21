@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the System and Prompt bars show of kernel usage. The Prompt bar's agent reads
 // when it opens and when its turn ends. The System bar's accounts read when it opens

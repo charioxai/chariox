@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What a drag of files carries from one folder, window or machine to another, and what a drop of it may do.
 import type { ClipboardItem, KernelId } from "@chariox/terminal-domain"

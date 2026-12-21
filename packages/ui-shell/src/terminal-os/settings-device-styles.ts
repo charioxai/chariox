@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const settingsDeviceStyles = `
 /* The text-button look is Software Update's own inline "on all machines" action; a setting row's Apply uses the shared secondary button (button-styles.ts). */

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Renders trusted, already-sanitized markup into a div. React 19 writes `innerHTML`
 // again whenever the `dangerouslySetInnerHTML` object is new, even when the markup is

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Workflow object aliases are kernel identifiers; node labels remain free-form.
 export function workflowAlias(value: string): string {

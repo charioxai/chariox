@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The client carries the person's files to every kernel of the person that lacks one (local 1031): after each `PersonDocSynced` it uploads
 // every hash in `missing`, from this browser's store, or first read from another of the person's kernels into it. Kernels never talk to

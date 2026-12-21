@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person's subscriptions over their machines (OSS docs/NOTIFICATION_CENTER_PLAN.md section 6): each connected kernel lists its own
 // when the tab is shown, again with each of its Inbox revisions, and answers every change with its new list.

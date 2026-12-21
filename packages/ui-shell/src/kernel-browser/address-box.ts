@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // (STAGE-BROWSER-ADDRESS-FLICKER): what the address box shows between Enter and the Tab showing the navigation.
 export type SubmittedAddress = { tabId: string | null; from: string; text: string; settled: boolean }

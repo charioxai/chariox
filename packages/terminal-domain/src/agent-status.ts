@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What an agent's state looks like to a person, derived from the activity the
 // kernel reports. Whether a finished turn was seen is kernel-managed state

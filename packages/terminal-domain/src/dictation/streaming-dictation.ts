@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Streaming dictation (P2 Listen) and conversation-mode barge-in detector.
 // Streams 16 kHz mono s16le PCM chunks to the kernel while speaking, emits

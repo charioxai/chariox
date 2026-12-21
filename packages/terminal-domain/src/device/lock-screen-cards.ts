@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The lock screen's cover-sheet cards (protocol 1041 `LockState.cards`), checked where the lock screen draws them rather than in the
 // eager lock-state parser, so a cold load does not carry this check (kernel-lock.ts keeps `cards` as the kernel sent it).

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useState } from "react"
 import type { AgentRef, ClientStorage, RoomStopTarget, StopScope } from "@chariox/terminal-domain"

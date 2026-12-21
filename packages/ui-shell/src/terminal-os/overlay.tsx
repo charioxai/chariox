@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A modal panel over the shell. It takes keyboard focus when it opens, keeps
 // Tab inside, closes on Escape, and gives focus back to what had it.

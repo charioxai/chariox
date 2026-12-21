@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Headerless owner folder-grant manager for an App window (FILES-FOLDER-01).
 // Strictly reads via `useAppFolderGrants` (`useResource` + `useAction`), closes on Esc / outside click,

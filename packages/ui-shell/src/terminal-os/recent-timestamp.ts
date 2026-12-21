@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared iOS-style relative timestamp formatter (Today / Yesterday / weekday / date + HH:MM)
 // used by Recents and Notification Center (Rows 1240 & 1408).

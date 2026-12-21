@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // MD-454: authenticate a complete frame before creating any DOM or resource.
 import {validateMirrorStyle} from './browser-mirror-security.js'

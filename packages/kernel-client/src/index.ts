@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 export * from "./ipc.js"
 export * from "./ipc-requests.js"
 export * from "./ipc-event-publication-requests.js"

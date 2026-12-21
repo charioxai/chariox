@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { navigatorProjects, type OutlineKernel, type OutlineRoom } from "@chariox/terminal-domain"
 import { favoriteRoomKey } from "@chariox/terminal-os-model"

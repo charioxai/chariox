@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Chariox passkey prompt: critical approvals, access grants and sudo. The
 // kernel sends it to every client of the person; the first answer closes it

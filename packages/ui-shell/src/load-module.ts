@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** recover a failed asset fetch before module evaluation.
  * A fresh URL avoids the browser's cached failed module-map entry. */

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared iOS-style Contacts view (row 1145): renders identically as the Contacts tab inside the
 // Phone app and as the standalone Contacts app, backed by the kernel Contacts service (`Device.Contacts`).

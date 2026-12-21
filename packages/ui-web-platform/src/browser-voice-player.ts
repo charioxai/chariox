@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Browser PCM voice player (P1 Speak): plays mono signed 16-bit little-endian PCM chunks
 // through Web Audio (AudioContext + AudioBufferSourceNode) with instant stop() for mute and barge-in.

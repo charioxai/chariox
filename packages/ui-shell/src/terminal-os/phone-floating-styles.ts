@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /* The phone's floating window (PhoneFloatingWindow): mini, full screen, or a tab on any edge. */
 // Only deduct the part of the keyboard inset the visual viewport already

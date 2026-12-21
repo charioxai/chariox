@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useContext, useEffect } from "react"
 import { remoteJobPolicyResource, readRemoteJobPolicy, type AgentRef, type KernelId, type Navigator, type OffloadPolicy, type RemoteJobScope } from "@chariox/terminal-domain"

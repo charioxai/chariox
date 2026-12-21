@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // How a person moves the strip with a pointer device: a sideways swipe or Shift + wheel steps one column (one pane in full
 // screen), a pinch opens and closes the overview. Vertical scrolling is left to the panes.

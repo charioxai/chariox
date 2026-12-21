@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The `assistants` store: per machine (kernel), the person's assistants reported by
 // RoomListSnapshot.assistants, room_list_rows_changed deltas, and confirmed Assistants mutations.

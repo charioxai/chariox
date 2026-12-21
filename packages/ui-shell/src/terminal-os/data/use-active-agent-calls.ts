@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Active agent calls across the person's own machines:
 // No outgoing-call confirmation card — when an agent places a call, the kernel's live `calls` resource feed

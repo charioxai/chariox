@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Uploads from, and downloads to, this device. They are not kernel jobs, so the registry does not list them; each Files window
 // keeps the ones it started, and each has its own abort. The window that owns the Files view holds the store, not the view: a

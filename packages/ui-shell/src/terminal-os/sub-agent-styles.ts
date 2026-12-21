@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Sub-agent popup, inheritance tree, single-pane focus highlight and reduced sub-view footer rules.
 // Kept separate from prototype-styles.ts and styles.ts; sets no font-size or capture-refused properties.

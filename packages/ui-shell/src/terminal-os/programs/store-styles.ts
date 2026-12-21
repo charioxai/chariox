@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Scoped styles for the Store window and App uninstall context menu (100% registry tokens).
 const STORE_CSS = `

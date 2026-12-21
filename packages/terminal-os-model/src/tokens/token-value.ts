@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Whether a value is of its token's type: typed values, no raw CSS and no `url()`. It imports nothing at run
 // time, so the person document's client (loaded after the first render) can check values without sharing a module with the first load.

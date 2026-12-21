@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The first microphone click offers setup once for this kernel and device. Later changes belong in Settings.
 export { DictationBanner } from "./dictation-banner.js"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Rooms overview the Rooms tile shows: every open Room window as a small picture (using the
 // Workflows list's window cards), followed by existing Rooms not yet open in a window, and a New Room card.

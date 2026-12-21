@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ShellLink } from "../shell-link.js"
 import { runtimeCardClass, runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"

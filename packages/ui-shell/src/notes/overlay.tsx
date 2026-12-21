@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { overlayParent } from "./overlay-parent.js"
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"

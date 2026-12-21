@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Per-agent consumption & burn-rate aggregation, formatting, and sorting for the expanded Agents panel (Row 535).
 // Loaded strictly with the lazy agents-panel chunk so cold Room initial bundle stays untouched.

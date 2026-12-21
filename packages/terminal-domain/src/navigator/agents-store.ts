@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The `agents` store: per kernel and Room, the agents the kernel lists with
 // their status. "Unread" is the kernel's finished-and-not-yet-seen mark; the

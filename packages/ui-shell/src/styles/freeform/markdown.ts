@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // (PANE-09): rich Markdown content in agent panes. The
 // transcript container is `white-space: pre-wrap`; rendered Markdown carries its

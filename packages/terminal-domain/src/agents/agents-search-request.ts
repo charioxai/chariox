@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // TEMPORARY (Landing 18): the agents panel's conversation search requests (agents-search.ts holds the hit and its resource). The
 // panel asks each Room the person has on a connected machine (`SearchRecall` with that Room: a kernel refuses recall without a Room

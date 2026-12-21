@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 export { respondToInteractionRequest, UNTIL_AGENT_EXITS, type AccessLifetime, type InteractionPasskeyProof } from "./interaction.js"
 export function armDeploymentCredentialEnrollmentRequest(

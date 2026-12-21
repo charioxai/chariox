@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Keyboard shortcut bindings: the one table of keys per OS, how a key press names its binding, and rebinding.
 

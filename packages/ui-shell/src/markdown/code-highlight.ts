@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // (PANE-09): lazy, cached, debounced highlighting for fenced
 // code (see lazy-render-cache.ts). The Shiki chunk is loaded by URL on the

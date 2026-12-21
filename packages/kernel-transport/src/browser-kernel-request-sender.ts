@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { waitsForKernelAuthorization } from "./kernel-authorization-request-policy.js"
 import { isRecoverableControlRequest } from "./browser-kernel-control-recovery.js"

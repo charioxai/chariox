@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { screenIceAttempts, screenSignalProtocol, signalScreen, type DirectSignal } from "./browser-kernel-direct-signal.js"
 import { acceptDirectRenewal, renewDirect, type DirectRenewal } from "./browser-kernel-direct-renew.js"

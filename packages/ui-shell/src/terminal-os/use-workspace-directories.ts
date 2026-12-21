@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The directories the kernel suggests for a typed workspace path, and whether that path is one, as New Room asks for them.
 import { useEffect, useState } from "react"

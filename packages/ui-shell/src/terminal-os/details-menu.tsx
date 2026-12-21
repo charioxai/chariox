@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useRef, useState, type ComponentProps } from "react"
 import { useMenuKeys } from "./use-choice-menu.js"

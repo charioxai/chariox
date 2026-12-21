@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // SHA-256 over bytes that arrive in pieces. `crypto.subtle.digest` takes the whole input at once, which a multi-gigabyte
 // prefix of an upload cannot afford; this one holds a single 64-byte block.

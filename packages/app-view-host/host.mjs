@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { verifyView } from './bundle.mjs';
 import { THEME, filterThemePayload, relayCalls } from './call-bridge.mjs';
 import { PERMISSIONS, SANDBOX, renderAppDocument } from './document.mjs';

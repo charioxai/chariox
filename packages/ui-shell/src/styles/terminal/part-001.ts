@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const terminalStylesPart001 = `.session-tree-chevron {width: calc(var(--px)*14);height: calc(var(--px)*20);display: inline-grid;place-items: center;border: 0;border-radius: var(--tooltip-radius);color: var(--muted);background: transparent;font-family: var(--ui-font);font-size: var(--ui-text-small);line-height: 1;cursor: pointer;}
 .session-summary-label {display: inline-flex;min-width: 0;align-items: center;gap: calc(var(--px)*3);}

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Confirmation before deleting an agent whose own work or subtree has running agents.
 // Idle agents with no running descendants keep the direct delete-with-Undo flow.

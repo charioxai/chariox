@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What a browser does with an App's offer once the kernel has handed it over. The offer is one-shot and the kernel
 // closes its card the moment it is taken, so what the browser could not carry out is kept as a notice with a control

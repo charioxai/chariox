@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { roomDisplayGeometry } from "../react/terminal/room-display-geometry.js"
 export type BrowserViewport = {width:number;height:number}

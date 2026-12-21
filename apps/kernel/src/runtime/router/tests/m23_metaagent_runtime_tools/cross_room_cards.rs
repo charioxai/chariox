@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Owner reach goes through the authenticated room command, including refusals.
 use super::subtree::{launch, room_command, world, World};
 use super::*;

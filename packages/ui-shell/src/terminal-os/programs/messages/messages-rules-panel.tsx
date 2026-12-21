@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Incoming-SMS rules editor (row 1039): default rule (off | ask_me | auto_reply + instruction),
 // optional per-contact E.164 rules, and optional default agent selection.

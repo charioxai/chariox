@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // a local browser keeps one relay identity across reloads and tabs.
 import assert from "node:assert/strict"

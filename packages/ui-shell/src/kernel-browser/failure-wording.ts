@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What a person reads when the Browser view fails: a plain sentence with the next step, never a failure code.
 // Every builder takes the public reason code from browserFailureReason(), which stays the diagnostics vocabulary.

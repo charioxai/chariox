@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Data-layer hook for the App Developer Mode panel (Stage 1 Plan Section 4.4).
 // Reads remembered Room+installation-scoped dev state via `useOptionalResource(appDevModeResource)` and performs

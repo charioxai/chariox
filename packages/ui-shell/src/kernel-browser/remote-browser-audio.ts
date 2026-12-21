@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1347: remote browser tab Opus audio playback on the kernel's `browser_audio` resource feed.
 // Deduplicates to at most one feed watch and one WebCodecs/WebAudio player per kernel across all mounted Browser views.

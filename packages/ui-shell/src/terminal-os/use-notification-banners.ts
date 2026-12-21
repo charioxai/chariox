@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The top notification banner (Row 1226): its rules, wording, queue and view are a chunk a cold load does not carry. The shell's idle
 // prefetch or the first Inbox change after a machine's Inbox loaded starts it; until it is in, each Inbox change waits here in order and

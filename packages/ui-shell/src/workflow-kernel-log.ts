@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** One line of a workflow's kernel log, as the log panels and the run output read it. */
 export type WorkflowKernelLogEntry = {

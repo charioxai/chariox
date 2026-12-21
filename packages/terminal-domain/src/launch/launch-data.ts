@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What a New Room reads from a kernel besides its Room list: the provider catalog with the
 // accounts it offers, and the worktrees of the workspace that Rooms are created in.

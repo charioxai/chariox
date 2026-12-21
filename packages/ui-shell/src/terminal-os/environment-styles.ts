@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Environment window's layout, ported from the approved mocks. It reuses the Vault page, the filled button, the choice menu and the window-action icon button; only the grid is new.
 export const environmentStyles = `

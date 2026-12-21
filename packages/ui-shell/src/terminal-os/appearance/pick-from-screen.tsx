@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Pick from screen (row 928 + phone B3a): while picking, the Settings window steps aside so the person can outline and pick any part of the UI
 // underneath on desktop or phone. Completing the pick on click (while the pick layer still owns the viewport) consumes touch tap clicks

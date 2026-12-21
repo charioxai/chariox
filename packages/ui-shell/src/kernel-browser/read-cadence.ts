@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Keep one read credit and stop scheduling while the document is hidden.
  * Gestures and visibility resume refresh immediately; unchanged paint backs off. */

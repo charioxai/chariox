@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const mobileStyles = `@media (max-width: 699px) {:root {--terminal-mobile-nav-height: calc(var(--prompt-h) + var(--density-gap) * 2);}
 body {min-width: 0;}

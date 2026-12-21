@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The kernel's file requests and how their answers are read. A refusal never gets here: the link rejects with the kernel's words.
 import type { KernelId, KernelRequest } from "../platform/kernel-link.js"

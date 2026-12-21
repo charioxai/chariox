@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { WorkflowNotificationSourceSummary, AppInstallationSummary, AppAutomationSummary } from "@chariox/kernel-client/notifications"
 // MP-08 / MP-09 / MP-10 / MP-11: fixtures match the repinned kernel's serialized replies.

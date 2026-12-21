@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Fragment, useLayoutEffect, useRef, useState } from "react"
 import PhoneSheetControls from "./phone-sheet-controls.js"

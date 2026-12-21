@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Target side of at-most-once: a state-changing request forwarded by a gateway
 //! is reserved durably BEFORE it runs and settled after. A retry of an
 //! interrupted reservation is answered "outcome unknown" and never run again.

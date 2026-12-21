@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import type { RelayEventFrame, RelayResponseFrame } from "./browser-kernel-transport.js"
 // framing is socket-local and precedes decryption/correlation.

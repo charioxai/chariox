@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the Room flyouts share to place and key a menu; a module of its own so the Sidebar's project flyout does not load the Room flyout.
 import type { KeyboardEvent as ReactKeyboardEvent } from "react"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The one stripe for every sub-agent of a room agent, at the top of the stack under its panel, and the lazy card it opens:
 // the sub-agents as a list, status only. Both reuse the other stripes and the navigator's tree rows. A decision a

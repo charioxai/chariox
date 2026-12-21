@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { BrowserKernelRenewalDeniedError } from "./browser-kernel-bootstrap-state.js"
 import { BrowserAuthenticationGenerationFence } from "./browser-authentication-generation.js"

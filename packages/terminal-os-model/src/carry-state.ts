@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Carry changes this client's view and Prompt target; the agent stays on its kernel.
 import type { AgentRef } from "@chariox/terminal-domain"

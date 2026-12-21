@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // OWNER-20: discontinued. Runtime code remains for existing state; never expose controls.
 export const workspaceLiveSyncUiEnabled = false

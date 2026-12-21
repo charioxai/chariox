@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Keeps the launch reader from asking a kernel again and again for something it keeps refusing.
 // After a failed read the next one waits 1 s, then 2 s, doubling to 30 s, plus up to a quarter more

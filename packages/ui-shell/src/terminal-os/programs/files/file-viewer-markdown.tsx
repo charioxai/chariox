@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A Markdown file up to 1 MiB: drawn by the transcript's own Markdown renderer (no HTML is let through), with its source one tab away.
 import { useEffect, useState } from "react"

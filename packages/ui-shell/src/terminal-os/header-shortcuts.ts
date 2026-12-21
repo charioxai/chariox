@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The shortcuts for what the window, pane and view headers offer. Each one presses the same control the header shows,
 // so a shortcut and a click always do the same thing, and a hidden header still works.

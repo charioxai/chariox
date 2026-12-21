@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // one owner-only preview after a painted document settles.
 import type { KernelBrowserFrame, KernelBrowserTab } from "@chariox/kernel-client/kernel-browser"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The drag and drop of one Files window: its entries are dragged to a folder of this or another window, files of the desktop are
 // dropped on it, and what is dragged is shown as a ghost of its glyph and name.

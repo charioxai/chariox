@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { retryDelayAfter } from "./retry-delays.js"
 import { isKernelTargetAwayMessage } from "./browser-kernel-errors.js"

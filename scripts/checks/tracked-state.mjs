@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Safety rule: state, logs and test data never live in a repository (they belong in ~/.chariox/dev/<task>/ or outside it).
 const STATE_DIR = /(^|\/)(evidence|\.chariox|\.playwright-mcp|\.claude|\.codex)\//
 const STATE_FILE = /\.(log|mp4|mov|webm|mkv|har|pcap|sqlite3?|db)$/i

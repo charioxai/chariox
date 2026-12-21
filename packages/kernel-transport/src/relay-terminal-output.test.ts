@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from "node:assert/strict"
 import { createCipheriv, createECDH, hkdfSync, randomBytes } from "node:crypto"

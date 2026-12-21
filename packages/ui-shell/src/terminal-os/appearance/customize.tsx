@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Appearance > Customize: the tree (Everything and the registry's services) in place of
 // Settings' section list, and the chosen node's tokens as rows: label, token name, value, Reset. A colour opens the colour picker, a font

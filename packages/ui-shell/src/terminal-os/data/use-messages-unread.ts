@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lightweight initial-bundle hook for the Messages dock badge: watches only the memory-only
 // `messages` kernel resource feed on connected SMS-capable kernels (zero polling, zero client code).

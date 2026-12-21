@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The agents panel's content as the shell's slot mounts it: the person's agents, the search, the remembered filters and grouping,
 // and what opening an agent or changing a Room does. Where the panel sits (open, pinned, width) is the slot's. The panel itself is its

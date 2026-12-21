@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Data-layer hook for FILES-OPEN-01 drag-drop, OS Open With, and registered Needs You file picker handoff
 // into an AppViewWindow. Strictly transmits sanitized basenames and base64 file bytes over `useAction` —

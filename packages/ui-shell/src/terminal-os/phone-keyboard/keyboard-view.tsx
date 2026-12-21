@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded in-app keyboard host for Chariox fields on phone kiosk.
 // Renders as a fixed GPU-composited bottom overlay, updates --phone-keyboard-inset directly on .shell

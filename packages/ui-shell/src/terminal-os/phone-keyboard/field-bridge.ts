@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chariox-only field bridge:
 // - Marks eligible Chariox <input>/<textarea> fields with inputmode="none" so Chromium does NOT

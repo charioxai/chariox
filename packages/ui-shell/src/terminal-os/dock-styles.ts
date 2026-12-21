@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The dock, its tiles and Start, and the agents panel's place, drawn only with the shell's own roles (--chrome, --ink,
 // --muted, --line, --accent, --window-shadow, --system-row-h). A dock tile is the Desktop's tile bubble (.desktop-icon-bubble)

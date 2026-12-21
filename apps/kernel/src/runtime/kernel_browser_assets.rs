@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MD-2: ship the shared controller assets with every native kernel, outside source checkouts.
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};

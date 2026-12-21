@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Which provider accounts each kernel has, as its snapshot lists them. The
 // signature changes when an account is added, removed or renamed.

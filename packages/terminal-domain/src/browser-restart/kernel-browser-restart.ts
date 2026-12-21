@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Restart a kernel's browser (row 548): Chrome and its display start again and every Tab comes back at its URL with its opener.
 import type { OutlineKernel } from "../navigator/outline.js"

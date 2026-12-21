@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { providerFamilyId, providerFamilyName } from "../launch/provider-catalog.js";
 // What a typed `$name` is: the scanner the picker and the kernel's submit agree on, the picker's rows, the chips and the package groups.

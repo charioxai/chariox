@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The two panels that ask nothing of the catalog: what a staged change will do (confirmed here), and one skill's content.
 import { providerLabel, type SkillCatalogView, type SkillLoadRecord } from "@chariox/terminal-domain"

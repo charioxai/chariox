@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A Room window shows one permanent main view and secondary views grouped into
 // tab groups. The window record is client state; kernel content is keyed by id.

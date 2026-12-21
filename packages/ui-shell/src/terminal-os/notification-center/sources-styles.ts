@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // NC-13 / NC-18: the Notification center lays out existing parts (the Machines tabs and table, the
 // prompt box, workflow settings sections); this adds only their arrangement for sources.

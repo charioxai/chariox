@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { BrowserAuthenticationGenerationFence } from "./browser-authentication-generation.js"
 import assert from "node:assert/strict"

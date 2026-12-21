@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Follows the Chariox passkey prompts of the kernels whose Rooms are open. The
 // classic terminal's registry does the kernel work (feed, clock, expiry,

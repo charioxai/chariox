@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The content of a program window tab. The prototype draws every program that has no
 // content yet as one placeholder window; a program only replaces it once the owner has

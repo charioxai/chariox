@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // An installed App's view opened natively: the kernel opens the view for its owner, this client fetches and verifies the
 // signed bytes over the same link, and the page's backend calls travel back over it. No kernel browser is involved.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // ShellStateV1: what the Web terminal keeps of the person's arrangement. It is
 // private to that person and lives in client storage, never in Cloud or a kernel.

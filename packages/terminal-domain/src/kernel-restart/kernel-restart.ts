@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Restart a kernel (row 551): a hot reload. Terminals, running agents and the Vault carry on; every client reconnects.
 import type { OutlineKernel } from "../navigator/outline.js"

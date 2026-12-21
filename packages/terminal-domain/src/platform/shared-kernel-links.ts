@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // One link per kernel for a page. The Navigator, the Prompt bar, every Room view,
 // workflow view, audit and extensions hold a lease on it, so opening a view costs

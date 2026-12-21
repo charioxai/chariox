@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { PasskeyPrompt } from "./passkey-prompts.js"
 import { readStringField } from "../platform/kernel-response.js"

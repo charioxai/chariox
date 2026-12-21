@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Host portal/layout boxes contribute no pixels of their own. Descendants
 // remain in the coverage audit, including pointer-inert foreground paint.

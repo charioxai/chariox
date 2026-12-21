@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // one shared policy for ordinary and hosted catalog reads.
 // Scope belongs to a transport/authority generation. No persisted cache, no

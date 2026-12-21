@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Kernel Contacts service client and pure iOS-style list helpers (rows 1014, 1145).
 // Powered by `Device.Contacts` (evolution-data-server on the kernel) and its `device_area`

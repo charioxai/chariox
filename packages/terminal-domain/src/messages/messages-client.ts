@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Messages window's side of cellular SMS (row 1039), loaded with the window: typed thread and message requests with strict reply
 // reading, thread and message actions, incoming-SMS rules, and memory-only contacts lookup via Device.Contacts (o#2105). What the shell

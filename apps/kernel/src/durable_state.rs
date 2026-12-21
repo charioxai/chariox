@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Durable state follows the kernel-wide `DaemonError` contract. Boxing that shared error is a
 // cross-cutting API change, so keep these storage-boundary results explicit here.
 #![allow(clippy::result_large_err)]

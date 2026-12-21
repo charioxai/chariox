@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useMemo, useState, type ReactNode } from "react"
 import { createWorkflowPublicationRequest, defaultPublicationName, parsePublicationAdvanced, publicationOptions, createWorkflowScheduleRequest, previewWorkflowScheduleRequest, removeWorkflowScheduleRequest, setWorkflowScheduleEnabledRequest, workflowScheduleTriggerFromBuilder, parseOptionalPositiveInteger, workflowSchedulesForSession, readRecordField, type HttpTriggerChoice, type NotificationSource, type WorkflowScheduleBuilderMode, type WorkflowScheduleIntervalUnit, type WorkflowScheduleOverlapPolicy, type WorkflowScheduleTrigger } from "@chariox/terminal-domain"

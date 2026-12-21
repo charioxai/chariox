@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // The oldest kernel this web can open a machine on, and what a kernel older than that looks like to the link.
 

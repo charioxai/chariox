@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The carried agent's token/pane portal (the prototype's), with the same live transcript as its source. Its own chunk: a cold page
 // carries nothing (carry-layer.tsx loads it on the first carry).

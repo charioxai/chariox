@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A link whose relay keeps refusing must not retry in a tight loop: the pauses between its
 // reconnects grow to a ceiling, and the attempts are counted over simulated time.

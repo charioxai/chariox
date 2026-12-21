@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Pure, zero-runtime-dependency claim table & persistent `{ id, acked }` receipt store for Desktop Open With
 // deliveries. Shared cleanly between lazy `desktop-open-with.ts` and `use-app-file-handoff.ts` without pulling

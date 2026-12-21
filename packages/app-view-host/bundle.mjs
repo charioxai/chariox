@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // View delivery is a projection of a kernel-verified package, not an archive verifier.
 // The trust argument must come from the authenticated kernel, never the bundle.
 const encoder = new TextEncoder();

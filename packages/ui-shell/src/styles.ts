@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { startupStyles } from "./styles/startup.js"
 import { notesStyles } from "./styles/notes.js"

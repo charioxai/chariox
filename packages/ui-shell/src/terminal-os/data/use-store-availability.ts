@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createContext, useEffect, useState } from "react"
 import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"

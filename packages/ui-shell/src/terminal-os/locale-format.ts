@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazily cached Intl formatters shared across UI surfaces so hot lists and timers never rebuild ICU formatters per row.
 

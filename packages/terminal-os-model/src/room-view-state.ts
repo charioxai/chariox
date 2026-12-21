@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A Room or Workflow window shows one permanent main view and the secondary views beside it, grouped as tabs
 // (room-views.ts). The arrangement is client state kept on the window's tab; the Room's list of opened catalog

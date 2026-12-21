@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const workspaceStylesPart002 = `display: block;overflow: hidden;text-overflow: ellipsis;white-space: nowrap;}
 .workspace-file-viewer-header strong {font-size: var(--ui-text);}

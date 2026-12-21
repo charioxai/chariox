@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Real-Chromium AV1 36-attack network egress & isolation matrix, unseeded relay connectivity,
 // argv-free POST bootstrap, server-side request observation, and quit-and-restart persistence tests.

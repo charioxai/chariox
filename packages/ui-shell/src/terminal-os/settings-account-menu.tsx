@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The options of one account, opened from its ⋮ and placed beside it: Use by default, Sign in, Usage alert, Copy to another machine, Rename and Remove.
 // Renaming, Usage alert and Copy to another machine turn the menu in place, as the Room's "Edit name" does.

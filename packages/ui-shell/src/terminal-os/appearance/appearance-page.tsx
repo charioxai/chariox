@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Appearance: the theme cards; the one last-change row; Customize (with the number of
 // changes), Export (one click, its status in the row), Import, Reset look and Keyboard shortcuts; then the layout of this device kind, each

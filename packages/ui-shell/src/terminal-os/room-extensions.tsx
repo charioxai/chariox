@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room's Extensions view: pick one of the Room's agents and tick the MCPs, Scripts and
 // Connectors it may use, in the prototype's Node-extensions panel. Skills are not here:

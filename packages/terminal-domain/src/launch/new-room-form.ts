@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The New Room popup as data: the rows the classic create dialog offers, what each one shows and
 // offers, and, once every choice is known, the request that Create sends. The popup draws this and

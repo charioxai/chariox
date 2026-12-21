@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The secondary views' rules, taken from the prototype's styles.css (webterm/os-prototype-spec): headers, tab strips, tiles, drop targets, separators and the full-screen modes.
 // Secondary views sit above agent panes (z-index: 2): a Browser capture proves their paint lies below the page from this level.

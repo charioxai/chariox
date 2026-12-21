@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Desks overview: every Desk of the person as a small picture of its
 // windows. Choosing one switches to it; a Desk is deleted after a confirmation.

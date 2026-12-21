@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useRef, useSyncExternalStore } from "react"
 import type { KernelId, Resource, ResourceView } from "@chariox/terminal-domain"

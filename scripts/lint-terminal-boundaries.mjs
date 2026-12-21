@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared models reach the browser and account services through their platform ports.
 import { readFileSync, readdirSync } from "node:fs"

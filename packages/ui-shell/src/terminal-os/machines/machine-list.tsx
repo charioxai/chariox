@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { KernelStatusLine } from "../kernel-status.js"
 import { MachineRowMenu } from "./row-menu.js"

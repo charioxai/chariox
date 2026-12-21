@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The platform supplies the timers. One dwell delay for every tooltip, including controls rendered after the shell.
 

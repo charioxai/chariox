@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // inline the product's own mask assets before SVG-image paint.
 import {providerMarkAssetUrlList} from '../ui/provider-mark-assets.js'

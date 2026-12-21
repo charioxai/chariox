@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A usage view reads the kernel over a link of its own. This keeps that link open
 // while the Navigator's link to the same kernel is ready, opens it again with

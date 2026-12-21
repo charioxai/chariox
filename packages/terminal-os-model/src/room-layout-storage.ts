@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the person arranged in a Room's Agents view (columns, widths, stacks, order, full screen), kept per person and Room
 // in this browser, so a reload or reopening the Room finds it as it was. The kernel keeps no layout: it is a choice of the

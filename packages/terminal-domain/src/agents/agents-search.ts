@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // TEMPORARY (Landing 18, with person-agents.ts): the agents panel's conversation search hit and its resource (the layer registers it
 // at start). The requests are agents-search-request.ts, which only the panel's own chunk loads. Landing 19's kernel query carries

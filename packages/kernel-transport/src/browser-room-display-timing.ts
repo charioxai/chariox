@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // ephemeral numeric phase diagnostics, never pixels or identities.
 const stages=new Set(["client_receive","client_frame_bytes","client_region_present","client_region_present_unmatched","client_decode","client_present","client_present_total","client_event_wait","client_recover_request","client_present_drop","frame_credit_round_trip"])

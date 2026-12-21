@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The responsible picker and its row in the workflow panel: the notification source menu's rows, indented by machine, project, Room and agent.
 export const responsibleStyles = `

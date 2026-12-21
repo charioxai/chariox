@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded voice capability query, filtering, and per-installation binding for voice-capable Apps (P3 Duplex).
 // Exported via `@chariox/terminal-domain/passkeys/app-install-voice` with zero static imports from
