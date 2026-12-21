@@ -48,29 +48,161 @@ function Tile({ name, subtitle, icon, enabled, change, open }: {
   </Button>
 }
 
-// Keep the thumb under the finger. Only commit the final position, so a slow
-// device cannot apply an intermediate value after the person lets go.
+const SLIDER_LOCK_PX = 10
+// Native range controls center the thumb between half-thumb insets (16px default thumb, bounded by input height).
+const NATIVE_RANGE_THUMB_PX = 16
+
+type SliderGesture = {
+  readonly pointerId: number
+  readonly pointerType: string
+  readonly startX: number
+  readonly startY: number
+  lock: "pending" | "horizontal" | "vertical"
+  candidate: number | null
+  nativeDuringHorizontal: boolean
+}
+
+function percentFromClientX(input: HTMLInputElement, clientX: number, min: number, max: number): number | null {
+  const rect = input.getBoundingClientRect()
+  if (rect.width <= 0) return null
+  const thumbInset = Math.min(rect.height > 0 ? rect.height : NATIVE_RANGE_THUMB_PX, NATIVE_RANGE_THUMB_PX) / 2
+  const travel = rect.width - thumbInset * 2
+  const ratio = travel > 0
+    ? Math.min(1, Math.max(0, (clientX - (rect.left + thumbInset)) / travel))
+    : Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+  return Math.round(min + ratio * (max - min))
+}
+
+// Keep the thumb under the finger and require horizontal intent on touch so a
+// vertical swipe-up to close Quick Settings never jumps brightness or volume.
 function Level({ name, icon, value, min, change }: {
   name: string; icon: ReactNode; value: number; min: number; change: (percent: number) => Promise<void>
 }) {
   const [draft, setDraft] = useState<number | null>(null)
   const action = useAction("phone.quick-settings.level", change)
-  const dragging = useRef(false)
+  const gesture = useRef<SliderGesture | null>(null)
+  const suppressTrailingChange = useRef(false)
+  const clearSuppressTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearSuppress = () => {
+    if (clearSuppressTimer.current !== null) {
+      clearTimeout(clearSuppressTimer.current)
+      clearSuppressTimer.current = null
+    }
+    suppressTrailingChange.current = false
+  }
+  const suppressChangeAfterPointerEnd = () => {
+    clearSuppress()
+    suppressTrailingChange.current = true
+    clearSuppressTimer.current = setTimeout(() => {
+      suppressTrailingChange.current = false
+      clearSuppressTimer.current = null
+    }, 0)
+  }
+  useEffect(() => () => {
+    if (clearSuppressTimer.current !== null) clearTimeout(clearSuppressTimer.current)
+  }, [])
   const commit = async (percent: number) => {
-    dragging.current = false
+    gesture.current = null
     if (percent !== value) await action.run(percent)
     setDraft(null)
   }
   return <label className="quick-level">{icon}
     <span>{name}</span><span>{draft ?? value}%</span>
     <input type="range" min={min} max="100" aria-label={name} value={draft ?? value} disabled={action.busy}
-      onPointerDown={event => { dragging.current = true; event.currentTarget.setPointerCapture(event.pointerId) }}
-      onPointerUp={event => void commit(event.currentTarget.valueAsNumber)}
-      onPointerCancel={() => { dragging.current = false; setDraft(null) }}
+      onKeyDown={clearSuppress}
+      onPointerDown={event => {
+        if (!event.isPrimary || (event.pointerType === "mouse" && event.button !== 0)) return
+        clearSuppress()
+        const isMouse = event.pointerType === "mouse"
+        if (isMouse) event.currentTarget.setPointerCapture(event.pointerId)
+        gesture.current = {
+          pointerId: event.pointerId,
+          pointerType: event.pointerType,
+          startX: event.clientX,
+          startY: event.clientY,
+          lock: isMouse ? "horizontal" : "pending",
+          candidate: null,
+          nativeDuringHorizontal: false,
+        }
+      }}
+      onPointerMove={event => {
+        const active = gesture.current
+        if (!active || active.pointerId !== event.pointerId) return
+        if (active.lock === "pending") {
+          const dx = Math.abs(event.clientX - active.startX)
+          const dy = Math.abs(event.clientY - active.startY)
+          if (dy >= SLIDER_LOCK_PX && dy > dx) {
+            active.lock = "vertical"
+            active.candidate = null
+            active.nativeDuringHorizontal = false
+            suppressTrailingChange.current = true
+            setDraft(null)
+            return
+          }
+          if (dx >= SLIDER_LOCK_PX && dx >= dy) {
+            active.lock = "horizontal"
+            try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* synthetic or detached pointer */ }
+            const next = active.candidate ?? percentFromClientX(event.currentTarget, event.clientX, min, 100) ?? event.currentTarget.valueAsNumber
+            active.candidate = next
+            setDraft(next)
+          }
+          return
+        }
+        if (active.lock === "horizontal" && active.pointerType !== "mouse" && !active.nativeDuringHorizontal) {
+          const next = percentFromClientX(event.currentTarget, event.clientX, min, 100)
+          if (next !== null) {
+            active.candidate = next
+            setDraft(next)
+          }
+        }
+      }}
+      onPointerUp={event => {
+        const active = gesture.current
+        if (!active || active.pointerId !== event.pointerId) return
+        gesture.current = null
+        suppressChangeAfterPointerEnd()
+        const dx = Math.abs(event.clientX - active.startX)
+        const dy = Math.abs(event.clientY - active.startY)
+        if (active.lock === "vertical" || (active.lock === "pending" && dy >= SLIDER_LOCK_PX && dy > dx)) {
+          setDraft(null)
+          return
+        }
+        if (active.lock === "horizontal") {
+          const finalPercent = active.pointerType === "mouse" || active.nativeDuringHorizontal
+            ? (active.candidate ?? event.currentTarget.valueAsNumber)
+            : (percentFromClientX(event.currentTarget, event.clientX, min, 100) ?? active.candidate ?? event.currentTarget.valueAsNumber)
+          void commit(finalPercent)
+          return
+        }
+        // Stationary touch: preserve the existing value unless the browser produced a native change (track tap away from thumb).
+        if (active.candidate !== null) void commit(active.candidate)
+        else setDraft(null)
+      }}
+      onPointerCancel={event => {
+        const active = gesture.current
+        if (!active || active.pointerId !== event.pointerId) return
+        gesture.current = null
+        suppressChangeAfterPointerEnd()
+        setDraft(null)
+      }}
       onChange={event => {
         const percent = event.currentTarget.valueAsNumber
+        const active = gesture.current
+        if (active) {
+          if (active.lock === "vertical") {
+            setDraft(null)
+            return
+          }
+          active.candidate = percent
+          if (active.lock === "horizontal") {
+            active.nativeDuringHorizontal = true
+            setDraft(percent)
+          }
+          return
+        }
+        if (suppressTrailingChange.current) return
         setDraft(percent)
-        if (!dragging.current) void commit(percent)
+        void commit(percent)
       }} />
   </label>
 }
