@@ -132,12 +132,12 @@ pub(crate) async fn projected_list_sessions_response(
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(LocalDaemonResponse::SessionsListed { sessions });
     }
-    let sessions: Vec<_> = runtime_state
-        .list_session_snapshots()
+    let all_sessions = runtime_state.list_sessions_for_read();
+    session_projection.update_list(all_sessions.clone());
+    let sessions: Vec<_> = all_sessions
         .into_iter()
         .filter(|session| runtime_state.is_room_member(session, caller_user_id))
         .collect();
-    session_projection.update_list(sessions.clone());
     Ok(LocalDaemonResponse::SessionsListed {
         sessions: sessions
             .into_iter()
@@ -485,7 +485,7 @@ pub(crate) async fn execute_list_sessions_request(
     _request: ListSessionsRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     Ok(LocalDaemonResponse::SessionsListed {
-        sessions: runtime_state.list_session_snapshots(),
+        sessions: runtime_state.list_sessions_for_read(),
     })
 }
 
@@ -494,7 +494,7 @@ pub(crate) async fn execute_resolve_session_request(
     request: ResolveSessionRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     Ok(LocalDaemonResponse::SessionResolved {
-        session: runtime_state.resolve_session_snapshot(request)?,
+        session: runtime_state.resolve_session_for_read(request)?,
     })
 }
 
@@ -678,4 +678,152 @@ fn redacted_session_resolved_response(
     Ok(LocalDaemonResponse::SessionResolved {
         session: session.redacted_for_user_with_workflow_history(caller_user_id, history)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{DaemonApp, KernelSessionService};
+    use crate::config::DaemonConfig;
+    use crate::provider::LaunchProviderRequest;
+    use crate::runtime::state::provider_launch_owned_state::owned_runtime_state;
+    use crate::session::DEFAULT_LOCAL_USER_ID;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    #[tokio::test]
+    async fn list_and_resolve_session_reads_do_not_build_full_snapshots() {
+        let worktree = crate::test_support::TestWorktree::new("session-read-no-full-snapshot");
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+        let (session, agent) = KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request().with_alias("read-path-check"))
+            .expect("session should be created");
+        let run = app
+            .launch_provider(
+                LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "default",
+                )
+                .with_agent_id(agent.id()),
+            )
+            .expect("provider run should launch");
+        let session_id = session.id().to_string();
+        let workspace_id = session.workspace_id().to_string();
+        let run_id = run.id().to_string();
+
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let cold_projection = SessionStateProjectionStore::default();
+
+        let _ = KernelRuntimeState::take_session_snapshot_builds();
+        let projected_list =
+            projected_list_sessions_response(&runtime, &cold_projection, DEFAULT_LOCAL_USER_ID)
+                .await
+                .expect("projected ListSessions should succeed");
+        assert_eq!(
+            KernelRuntimeState::take_session_snapshot_builds(),
+            0,
+            "projected ListSessions must not build full Room snapshots"
+        );
+        let LocalDaemonResponse::SessionsListed { sessions } = projected_list else {
+            panic!("expected SessionsListed, got {projected_list:?}");
+        };
+        let listed = sessions
+            .iter()
+            .find(|item| item.id() == session_id)
+            .expect("projected ListSessions should include the created Room");
+        assert_eq!(listed.agents().len(), 1);
+        assert_eq!(listed.active_provider_run_id(), Some(run_id.as_str()));
+
+        let _ = KernelRuntimeState::take_session_snapshot_builds();
+        let direct_list = execute_list_sessions_request(&runtime, ListSessionsRequest)
+            .await
+            .expect("execute ListSessions should succeed");
+        assert_eq!(
+            KernelRuntimeState::take_session_snapshot_builds(),
+            0,
+            "execute ListSessions must not build full Room snapshots"
+        );
+        let LocalDaemonResponse::SessionsListed { sessions } = direct_list else {
+            panic!("expected SessionsListed, got {direct_list:?}");
+        };
+        let listed = sessions
+            .iter()
+            .find(|item| item.id() == session_id)
+            .expect("execute ListSessions should include the created Room");
+        assert_eq!(listed.agents().len(), 1);
+        assert_eq!(listed.active_provider_run_id(), Some(run_id.as_str()));
+
+        let seq_before = runtime.room_list_change_sequence();
+        let _ = KernelRuntimeState::take_session_snapshot_builds();
+        let resolved = execute_resolve_session_request(
+            &runtime,
+            ResolveSessionRequest {
+                session_ref: "read-path-check".to_string(),
+                workspace_id: Some(workspace_id),
+            },
+        )
+        .await
+        .expect("execute ResolveSession should succeed");
+        assert_eq!(
+            KernelRuntimeState::take_session_snapshot_builds(),
+            0,
+            "execute ResolveSession must not build full Room snapshots"
+        );
+        assert_eq!(
+            runtime.room_list_change_sequence(),
+            seq_before,
+            "ResolveSession read must not republish room projections"
+        );
+        let LocalDaemonResponse::SessionResolved { session: resolved } = resolved else {
+            panic!("expected SessionResolved, got {resolved:?}");
+        };
+        assert_eq!(resolved.id(), session_id);
+        assert_eq!(resolved.agents().len(), 1);
+        assert_eq!(resolved.active_provider_run_id(), Some(run_id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn cold_projected_list_sessions_for_non_member_does_not_hide_owner_rooms_in_cache() {
+        let worktree = crate::test_support::TestWorktree::new("session-read-cold-cache-isolation");
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+        let (session, _agent) = KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        let session_id = session.id().to_string();
+
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let cold_projection = SessionStateProjectionStore::default();
+
+        let non_member =
+            projected_list_sessions_response(&runtime, &cold_projection, "remote-non-member")
+                .await
+                .expect("non-member ListSessions should succeed");
+        let LocalDaemonResponse::SessionsListed {
+            sessions: non_member_sessions,
+        } = non_member
+        else {
+            panic!("expected SessionsListed");
+        };
+        assert!(non_member_sessions.is_empty());
+
+        let owner =
+            projected_list_sessions_response(&runtime, &cold_projection, DEFAULT_LOCAL_USER_ID)
+                .await
+                .expect("owner ListSessions should succeed");
+        let LocalDaemonResponse::SessionsListed {
+            sessions: owner_sessions,
+        } = owner
+        else {
+            panic!("expected SessionsListed");
+        };
+        assert!(
+            owner_sessions.iter().any(|item| item.id() == session_id),
+            "cold non-member ListSessions must not poison session_projection and hide owner Rooms"
+        );
+    }
 }
