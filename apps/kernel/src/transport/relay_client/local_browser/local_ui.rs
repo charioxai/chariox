@@ -7,6 +7,11 @@
 //! cookie (`chariox_local_ui_session`), and upgrade `ws://127.0.0.1:<port>/v1/browser` with the
 //! exact same `LocalChallenge`/`LocalConnect`/`LocalConnected` key-proof handshake — requiring
 //! zero Cloud connectivity, zero relay tokens, and zero 30 s Cloud leases.
+//!
+//! A launcher that starts a browser never puts a secret on its command line
+//! (`/proc/<pid>/cmdline` is world-readable): it arms one single-use 30 s launch with the owner
+//! secret instead, and the page's first cookie-less `GET /v1/local-ui/session` from a loopback
+//! socket owned by the kernel's own OS user claims it (Linux).
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -28,6 +33,7 @@ pub(crate) const LOCAL_UI_DIR_ENV: &str = "CHARIOX_KERNEL_UI_DIR";
 pub(crate) const LOCAL_UI_ENDPOINT_FILE_ENV: &str = "CHARIOX_KERNEL_UI_ENDPOINT_FILE";
 
 pub(crate) const LOCAL_UI_TICKET_PATH: &str = "/v1/local-ui/ticket";
+pub(crate) const LOCAL_UI_LAUNCH_PATH: &str = "/v1/local-ui/launch";
 pub(crate) const LOCAL_UI_SESSION_PATH: &str = "/v1/local-ui/session";
 pub(crate) const LOCAL_UI_WS_NONCE_PATH: &str = "/v1/local-ui/ws-nonce";
 pub(crate) const LOCAL_UI_OWNER_HEADER: &str = "x-chariox-local-ui-owner";
@@ -64,6 +70,8 @@ pub(super) struct LocalUiState {
     endpoint_epoch: String,
     owner_secret: String,
     tickets: Mutex<BTreeMap<String, u64>>,
+    /// Expiry of the one armed browser launch (single-use, replaced by a newer launch).
+    launch: Mutex<Option<u64>>,
     sessions: Mutex<BTreeMap<String, u64>>,
     ws_nonces: Mutex<BTreeMap<String, (String, u64)>>,
 }
@@ -107,6 +115,7 @@ impl LocalUiState {
             endpoint_epoch,
             owner_secret: random_token(),
             tickets: Mutex::new(BTreeMap::new()),
+            launch: Mutex::new(None),
             sessions: Mutex::new(BTreeMap::new()),
             ws_nonces: Mutex::new(BTreeMap::new()),
         }
@@ -267,13 +276,15 @@ pub(super) fn expected_origin(port: u16) -> String {
 pub(super) async fn handle_http(
     direct: &LocalBrowserDirect,
     state: &LocalUiState,
+    peer: std::net::SocketAddr,
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     let path = req.uri().path();
     match (req.method(), path) {
         (&Method::POST, LOCAL_UI_TICKET_PATH) => handle_mint_ticket(direct, state, &req),
+        (&Method::POST, LOCAL_UI_LAUNCH_PATH) => handle_arm_launch(direct, state, &req),
         (&Method::POST, LOCAL_UI_SESSION_PATH) => handle_redeem_session(direct, state, req).await,
-        (&Method::GET, LOCAL_UI_SESSION_PATH) => handle_get_session(direct, state, &req),
+        (&Method::GET, LOCAL_UI_SESSION_PATH) => handle_get_session(direct, state, peer, &req),
         (&Method::POST, LOCAL_UI_WS_NONCE_PATH) => handle_mint_ws_nonce(direct, state, &req),
         (&Method::GET, _) | (&Method::HEAD, _) => handle_static_asset(state, &req),
         _ => plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"),
@@ -340,27 +351,44 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-fn handle_mint_ticket(
-    direct: &LocalBrowserDirect,
+/// The ticket and launch endpoints answer only the local OS user holding the endpoint file's secret.
+fn check_owner_request(
     state: &LocalUiState,
     req: &Request<Incoming>,
-) -> Response<Full<Bytes>> {
+) -> Result<(), Response<Full<Bytes>>> {
     // Browser fetches send Origin on POST; local CLI/launcher requests never do.
     if req.headers().contains_key(ORIGIN) {
-        return plain_response(
+        return Err(plain_response(
             StatusCode::FORBIDDEN,
             "browser origin refused on ticket endpoint",
-        );
+        ));
     }
     let Some(supplied) = req
         .headers()
         .get(LOCAL_UI_OWNER_HEADER)
         .and_then(|v| v.to_str().ok())
     else {
-        return plain_response(StatusCode::FORBIDDEN, "missing local ui owner secret");
+        return Err(plain_response(
+            StatusCode::FORBIDDEN,
+            "missing local ui owner secret",
+        ));
     };
     if !constant_time_eq(supplied.as_bytes(), state.owner_secret.as_bytes()) {
-        return plain_response(StatusCode::FORBIDDEN, "invalid local ui owner secret");
+        return Err(plain_response(
+            StatusCode::FORBIDDEN,
+            "invalid local ui owner secret",
+        ));
+    }
+    Ok(())
+}
+
+fn handle_mint_ticket(
+    direct: &LocalBrowserDirect,
+    state: &LocalUiState,
+    req: &Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    if let Err(refused) = check_owner_request(state, req) {
+        return refused;
     }
     let now_ms = crate::session::unix_epoch_ms();
     let ticket = random_token();
@@ -394,6 +422,129 @@ fn handle_mint_ticket(
     )
 }
 
+/// Arms one single-use launch for a browser the owner is starting. The browser's URL carries no
+/// secret; its page claims the launch with a cookie-less `GET /v1/local-ui/session`.
+fn handle_arm_launch(
+    direct: &LocalBrowserDirect,
+    state: &LocalUiState,
+    req: &Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    if let Err(refused) = check_owner_request(state, req) {
+        return refused;
+    }
+    if !cfg!(target_os = "linux") {
+        return plain_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "local ui launch needs loopback peer owners (Linux)",
+        );
+    }
+    let now_ms = crate::session::unix_epoch_ms();
+    *state.launch.lock().expect("local ui launch poisoned") =
+        Some(now_ms.saturating_add(TICKET_TTL_MS));
+    let config = direct.router.relay_config_snapshot();
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "port": state.port,
+            "url": state.origin(),
+            "kernel_id": config.daemon_id,
+            "daemon_public_key": config.relay_public_key,
+        }),
+        None,
+    )
+}
+
+/// Consumes the armed launch for a loopback peer socket owned by the kernel's own OS user.
+/// A peer of another user neither claims nor spends it.
+fn claim_launch(state: &LocalUiState, peer: std::net::SocketAddr, now_ms: u64) -> bool {
+    let mut launch = state.launch.lock().expect("local ui launch poisoned");
+    if launch.is_none_or(|exp| exp <= now_ms) {
+        *launch = None;
+        return false;
+    }
+    let local = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, state.port));
+    if loopback_peer_uid(peer, local) != Some(kernel_uid()) {
+        return false;
+    }
+    *launch = None;
+    true
+}
+
+#[cfg(unix)]
+fn kernel_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn kernel_uid() -> u32 {
+    u32::MAX
+}
+
+#[cfg(target_os = "linux")]
+fn loopback_peer_uid(peer: std::net::SocketAddr, local: std::net::SocketAddr) -> Option<u32> {
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().find_map(|file| {
+        let table = std::fs::read_to_string(file).ok()?;
+        peer_uid_in_tcp_table(&table, peer, local)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn loopback_peer_uid(_peer: std::net::SocketAddr, _local: std::net::SocketAddr) -> Option<u32> {
+    None
+}
+
+/// Finds the owner uid of the established socket `peer -> local` in a `/proc/net/tcp{,6}` table.
+#[cfg(any(target_os = "linux", test))]
+fn peer_uid_in_tcp_table(
+    table: &str,
+    peer: std::net::SocketAddr,
+    local: std::net::SocketAddr,
+) -> Option<u32> {
+    let mut found = None;
+    for line in table.lines().skip(1) {
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        // sl local_address rem_address st ... uid; 01 = ESTABLISHED.
+        if fields.len() < 8 || fields[3] != "01" {
+            continue;
+        }
+        if parse_proc_net_addr(fields[1]) != Some(peer)
+            || parse_proc_net_addr(fields[2]) != Some(local)
+        {
+            continue;
+        }
+        let uid = fields[7].parse::<u32>().ok()?;
+        // One address pair has one live socket; refuse a table that disagrees.
+        if found.is_some_and(|seen| seen != uid) {
+            return None;
+        }
+        found = Some(uid);
+    }
+    found
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_net_addr(field: &str) -> Option<std::net::SocketAddr> {
+    let (host, port) = field.split_once(':')?;
+    let port = u16::from_str_radix(port, 16).ok()?;
+    let words = (0..host.len())
+        .step_by(8)
+        .map(|offset| {
+            u32::from_str_radix(host.get(offset..offset + 8)?, 16)
+                .ok()
+                .map(u32::to_ne_bytes)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let ip = match words.as_slice() {
+        [word] => std::net::IpAddr::from(*word),
+        [a, b, c, d] => {
+            let bytes: [u8; 16] = [*a, *b, *c, *d].concat().try_into().ok()?;
+            std::net::IpAddr::from(bytes).to_canonical()
+        }
+        _ => return None,
+    };
+    Some(std::net::SocketAddr::new(ip, port))
+}
+
 async fn handle_redeem_session(
     direct: &LocalBrowserDirect,
     state: &LocalUiState,
@@ -425,6 +576,15 @@ async fn handle_redeem_session(
             "local ui boot ticket is invalid or expired",
         );
     }
+    start_session(direct, state, now_ms)
+}
+
+/// Opens a cookie session and answers its bootstrap with a first websocket nonce.
+fn start_session(
+    direct: &LocalBrowserDirect,
+    state: &LocalUiState,
+    now_ms: u64,
+) -> Response<Full<Bytes>> {
     let session_cookie = random_token();
     {
         let mut sessions = state.sessions.lock().expect("local ui sessions poisoned");
@@ -454,12 +614,17 @@ async fn handle_redeem_session(
 fn handle_get_session(
     direct: &LocalBrowserDirect,
     state: &LocalUiState,
+    peer: std::net::SocketAddr,
     req: &Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     if let Err(reason) = check_optional_same_origin(req, state.port) {
         return plain_response(StatusCode::FORBIDDEN, reason);
     }
     if state.validate_session_cookie(req).is_none() {
+        let now_ms = crate::session::unix_epoch_ms();
+        if claim_launch(state, peer, now_ms) {
+            return start_session(direct, state, now_ms);
+        }
         return plain_response(
             StatusCode::UNAUTHORIZED,
             "missing or invalid local ui session",
@@ -777,6 +942,21 @@ fn write_endpoint_file(path: &Path, record: &EndpointFileRecord) -> Result<(), S
 pub fn mint_local_ui_ticket_from_endpoint(
     endpoint_override: Option<&Path>,
 ) -> Result<serde_json::Value, String> {
+    post_owner_request(endpoint_override, LOCAL_UI_TICKET_PATH)
+}
+
+/// Arms one single-use 30 s browser launch (`--local-ui-ticket --url`): the URL it is for carries
+/// no ticket, so nothing secret reaches a browser command line.
+pub fn arm_local_ui_launch_from_endpoint(
+    endpoint_override: Option<&Path>,
+) -> Result<serde_json::Value, String> {
+    post_owner_request(endpoint_override, LOCAL_UI_LAUNCH_PATH)
+}
+
+fn post_owner_request(
+    endpoint_override: Option<&Path>,
+    request_path: &str,
+) -> Result<serde_json::Value, String> {
     let path = endpoint_override
         .map(Path::to_path_buf)
         .unwrap_or_else(default_endpoint_file_path);
@@ -798,7 +978,7 @@ pub fn mint_local_ui_ticket_from_endpoint(
         .map_err(|error| format!("failed to read local ui endpoint file: {error}"))?;
     let record: EndpointFileRecord = serde_json::from_slice(&raw)
         .map_err(|error| format!("invalid local ui endpoint file: {error}"))?;
-    let url = format!("http://127.0.0.1:{}{LOCAL_UI_TICKET_PATH}", record.port);
+    let url = format!("http://127.0.0.1:{}{request_path}", record.port);
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
         .try_proxy_from_env(false)
@@ -816,7 +996,7 @@ pub fn mint_local_ui_ticket_from_endpoint(
 }
 
 /// Runs `--local-ui-ticket [--endpoint PATH] [--kiosk] [--top-inset N] [--url]`
-/// and prints JSON or a ready launch URL.
+/// and prints a ticket as JSON, or (`--url`) arms a launch and prints its secret-free URL.
 pub fn run_local_ui_ticket_cli(args: &[String]) -> Result<(), String> {
     let mut endpoint: Option<PathBuf> = None;
     let mut top_inset: Option<String> = None;
@@ -848,31 +1028,40 @@ pub fn run_local_ui_ticket_cli(args: &[String]) -> Result<(), String> {
         }
         index += 1;
     }
-    let minted = mint_local_ui_ticket_from_endpoint(endpoint.as_deref())?;
     if print_url {
-        let base = minted["url"]
-            .as_str()
-            .ok_or_else(|| "missing url in ticket response".to_string())?;
-        let ticket = minted["ticket"]
-            .as_str()
-            .ok_or_else(|| "missing ticket in ticket response".to_string())?;
-        let kernel_id = minted["kernel_id"].as_str().unwrap_or("");
-        let mut launch = format!("{base}/terminal?local_ui=1");
-        if kiosk {
-            launch.push_str("&kiosk=1");
-        }
-        if let Some(inset) = top_inset {
-            launch.push_str(&format!("&top_inset={inset}"));
-        }
-        if !kernel_id.is_empty() {
-            launch.push_str(&format!("&machine={kernel_id}"));
-        }
-        launch.push_str(&format!("#local_ui_ticket={ticket}"));
-        println!("{launch}");
+        let armed = arm_local_ui_launch_from_endpoint(endpoint.as_deref())?;
+        println!(
+            "{}",
+            local_ui_launch_url(&armed, kiosk, top_inset.as_deref())?
+        );
     } else {
-        println!("{minted}");
+        println!(
+            "{}",
+            mint_local_ui_ticket_from_endpoint(endpoint.as_deref())?
+        );
     }
     Ok(())
+}
+
+fn local_ui_launch_url(
+    armed: &serde_json::Value,
+    kiosk: bool,
+    top_inset: Option<&str>,
+) -> Result<String, String> {
+    let base = armed["url"]
+        .as_str()
+        .ok_or_else(|| "missing url in launch response".to_string())?;
+    let mut launch = format!("{base}/terminal?local_ui=1");
+    if kiosk {
+        launch.push_str("&kiosk=1");
+    }
+    if let Some(inset) = top_inset {
+        launch.push_str(&format!("&top_inset={inset}"));
+    }
+    if let Some(kernel_id) = armed["kernel_id"].as_str().filter(|id| !id.is_empty()) {
+        launch.push_str(&format!("&machine={kernel_id}"));
+    }
+    Ok(launch)
 }
 
 #[cfg(test)]

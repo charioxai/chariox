@@ -715,3 +715,226 @@ fn unified_mode_a_rpc_and_subscription_succeed_with_self_hosted_relay_configured
         );
     });
 }
+
+async fn get_session_without_cookie(port: u16) -> String {
+    raw_http(
+        port,
+        &format!(
+            "GET {LOCAL_UI_SESSION_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await
+}
+
+async fn arm_launch(port: u16, extra_headers: &str) -> String {
+    raw_http(
+        port,
+        &format!(
+            "POST /v1/local-ui/launch HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await
+}
+
+// A browser started by the launcher gets no secret on its command line (world-readable
+// /proc/<pid>/cmdline): the owner arms one launch, and the page's cookie-less session GET claims it.
+#[cfg(target_os = "linux")]
+#[test]
+fn armed_launch_signs_in_a_same_user_page_once_with_no_secret_in_the_url() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        kernel.clear_cloud_pairing();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+        let secret = handle.owner_secret().to_owned();
+
+        // Nothing armed: a cookie-less page is refused.
+        let before = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&before), 401, "{before}");
+
+        // Only the owner (secret, no browser Origin) can arm a launch.
+        let no_secret = arm_launch(port, "").await;
+        assert_eq!(parse_http_status(&no_secret), 403, "{no_secret}");
+        let from_page = arm_launch(
+            port,
+            &format!("Origin: http://127.0.0.1:{port}\r\n{LOCAL_UI_OWNER_HEADER}: {secret}\r\n"),
+        )
+        .await;
+        assert_eq!(parse_http_status(&from_page), 403, "{from_page}");
+        let still_refused = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&still_refused), 401, "{still_refused}");
+
+        let armed = arm_launch(port, &format!("{LOCAL_UI_OWNER_HEADER}: {secret}\r\n")).await;
+        assert_eq!(parse_http_status(&armed), 200, "{armed}");
+        let armed_json: serde_json::Value =
+            serde_json::from_str(parse_http_body(&armed)).expect("launch json");
+        assert!(armed_json.get("ticket").is_none(), "{armed_json}");
+        assert_eq!(armed_json["url"], format!("http://127.0.0.1:{port}"));
+
+        // This test process is the kernel's own OS user: its cookie-less GET claims the launch.
+        let claimed = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&claimed), 200, "{claimed}");
+        assert!(
+            claimed.to_ascii_lowercase().contains("httponly")
+                && claimed.to_ascii_lowercase().contains("samesite=strict"),
+            "expected HttpOnly; SameSite=Strict cookie in:\n{claimed}"
+        );
+        let cookie = parse_cookie(&claimed);
+        let bootstrap: serde_json::Value =
+            serde_json::from_str(parse_http_body(&claimed)).expect("bootstrap json");
+        let ws_nonce = bootstrap["ws_nonce"].as_str().expect("ws_nonce").to_owned();
+        let daemon_pub = bootstrap["daemon_public_key"]
+            .as_str()
+            .expect("daemon key")
+            .to_owned();
+
+        // Single use: a second cookie-less page gets nothing.
+        let again = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&again), 401, "{again}");
+
+        // The claimed session reloads and connects like a redeemed ticket.
+        let reload = raw_http(
+            port,
+            &format!(
+                "GET {LOCAL_UI_SESSION_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(parse_http_status(&reload), 200, "{reload}");
+        let browser = Browser::new();
+        let (_socket, verdict) =
+            connect_mode_a_ws(port, &cookie, &ws_nonce, &browser, &daemon_pub).await;
+        assert_eq!(verdict["kind"], "local_connected", "{verdict}");
+
+        // A cross-site fetch never claims a launch.
+        let rearmed = arm_launch(port, &format!("{LOCAL_UI_OWNER_HEADER}: {secret}\r\n")).await;
+        assert_eq!(parse_http_status(&rearmed), 200, "{rearmed}");
+        let cross_site = raw_http(
+            port,
+            &format!(
+                "GET {LOCAL_UI_SESSION_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(parse_http_status(&cross_site), 403, "{cross_site}");
+        let same_site_after = get_session_without_cookie(port).await;
+        assert_eq!(
+            parse_http_status(&same_site_after),
+            200,
+            "{same_site_after}"
+        );
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_launch_url_carries_no_ticket_and_signs_in_once() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        kernel.clear_cloud_pairing();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let endpoint_path = endpoint_dir.path().join("local-ui.json");
+        let handle = kernel
+            .direct
+            .enable_local_ui(ui_dir.path().to_path_buf(), endpoint_path.clone())
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+
+        let endpoint_for_cli = endpoint_path.clone();
+        let armed = tokio::task::spawn_blocking(move || {
+            arm_local_ui_launch_from_endpoint(Some(&endpoint_for_cli))
+        })
+        .await
+        .expect("join")
+        .expect("arm launch from endpoint file");
+        let url = local_ui_launch_url(&armed, true, Some("32")).expect("launch url");
+        assert!(
+            url.starts_with(&format!(
+                "http://127.0.0.1:{port}/terminal?local_ui=1&kiosk=1&top_inset=32"
+            )),
+            "{url}"
+        );
+        assert!(
+            !url.contains('#') && !url.contains("ticket"),
+            "launch URL must carry no secret: {url}"
+        );
+
+        let claimed = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&claimed), 200, "{claimed}");
+        let again = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&again), 401, "{again}");
+    });
+}
+
+// Launches need loopback peer owners (/proc/net/tcp): elsewhere arming is refused and nothing is claimable.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn launch_is_refused_without_loopback_peer_owners() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        kernel.clear_cloud_pairing();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+        let secret = handle.owner_secret().to_owned();
+        let armed = arm_launch(port, &format!("{LOCAL_UI_OWNER_HEADER}: {secret}\r\n")).await;
+        assert_eq!(parse_http_status(&armed), 501, "{armed}");
+        let claimed = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&claimed), 401, "{claimed}");
+    });
+}
+
+#[test]
+fn launch_claim_expires_and_ignores_sockets_of_other_users() {
+    let state = LocalUiState::new(PathBuf::from("/nonexistent"), 9, "epoch".to_owned());
+    let now_ms = 1_000_000;
+    // A peer socket that is not in this machine's TCP tables (no owner) never claims, nor spends.
+    let unknown_peer = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
+    *state.launch.lock().unwrap() = Some(now_ms + TICKET_TTL_MS);
+    assert!(!claim_launch(&state, unknown_peer, now_ms));
+    assert!(state.launch.lock().unwrap().is_some());
+    // Expired: cleared, nothing claimed.
+    assert!(!claim_launch(&state, unknown_peer, now_ms + TICKET_TTL_MS));
+    assert!(state.launch.lock().unwrap().is_none());
+}
+
+#[test]
+fn peer_uid_is_read_from_the_peer_socket_row_only() {
+    // 127.0.0.1:50000 -> 127.0.0.1:8080 owned by uid 1000; the kernel's own accepted socket
+    // (reverse direction) is uid 0; a listener row and a different peer belong to uid 1001.
+    let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0 100 0 0 10 0\n\
+   1: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 2 1 0 20 4 30 10 -1\n\
+   2: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000     0        0 3 1 0 20 4 30 10 -1\n\
+   3: 0100007F:C351 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1001        0 4 1 0 20 4 30 10 -1\n";
+    let local = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
+    let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 50000));
+    assert_eq!(peer_uid_in_tcp_table(table, peer, local), Some(1000));
+    let other = std::net::SocketAddr::from(([127, 0, 0, 1], 50001));
+    assert_eq!(peer_uid_in_tcp_table(table, other, local), Some(1001));
+    let absent = std::net::SocketAddr::from(([127, 0, 0, 1], 50002));
+    assert_eq!(peer_uid_in_tcp_table(table, absent, local), None);
+    // A v4-mapped tcp6 row of the same pair resolves too.
+    let table6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0000000000000000FFFF00000100007F:C350 0000000000000000FFFF00000100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 5 1 0 20 4 30 10 -1\n";
+    assert_eq!(peer_uid_in_tcp_table(table6, peer, local), Some(1000));
+}

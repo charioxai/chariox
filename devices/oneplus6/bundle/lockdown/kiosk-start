@@ -164,7 +164,8 @@ def _retry_delay_secs(failures):
 
 
 def _refresh_local_ui_url(current_url, *, home=None, runner=subprocess.run):
-    """Mint a fresh single-use local-UI ticket and port from the phone's kernel on retry."""
+    """Arm a fresh single-use local-UI launch on the phone's kernel on retry, and learn its current port.
+    The URL carries no secret: every process can read the browser's command line."""
     if not _is_loopback_http_url(current_url):
         return current_url
     base_home = home if home is not None else os.environ.get("HOME", "")
@@ -221,8 +222,8 @@ def _endpoint_identity(path):
 
 
 def _kernel_replaced(launched, current):
-    """Another kernel run serves the local UI, so the page's ticket, port and session are dead (row 1478).
-    A missing file means the kernel is down: keep waiting, a relaunch could not mint a ticket yet."""
+    """Another kernel run serves the local UI, so the page's port and session are dead (row 1478).
+    A missing file means the kernel is down: keep waiting, a relaunch could not arm a launch yet."""
     return launched is not None and current is not None and current != launched
 
 
@@ -550,8 +551,8 @@ def start(command):
         return True
 
     def watch_kernel():
-        # A loaded page never reconnects to a restarted kernel: it holds the old port and ticket. kiosk-session
-        # relaunches us at once with a fresh ticket and port, so the screen is live again within seconds.
+        # A loaded page never reconnects to a restarted kernel: it holds the old port and session. kiosk-session
+        # relaunches us at once with a fresh launch and port, so the screen is live again within seconds.
         if browser is None or browser.poll() is not None:
             return False
         if _kernel_replaced(launched_kernel, _endpoint_identity(endpoint)):

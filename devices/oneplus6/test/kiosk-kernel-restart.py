@@ -85,7 +85,7 @@ try:
     first = chromium_pids()
     time.sleep(3)  # the page is up and kiosk-start is now only watching
 
-    # 1. Kernel stops: no relaunch while nothing can mint a ticket.
+    # 1. Kernel stops: no relaunch while nothing can arm a launch.
     kernel.stop()
     time.sleep(3)
     assert chromium_pids() & first, "the browser must stay while the kernel is down"
