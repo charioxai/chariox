@@ -28,9 +28,10 @@ export function newestCursor(read: (x: number, y: number) => Promise<string>, sh
 export function bindPageCursor(canvas: HTMLCanvasElement, read: (x: number, y: number) => Promise<string>, viewport: () => BrowserViewport | null): () => void {
   const newest = newestCursor(read, cursor => { canvas.style.cursor = cursor })
   const move = (event: PointerEvent) => {
-    if (event.pointerType === "touch") return
-    const page = viewport(), at = event.isTrusted && page ? browserInputPoint(canvas.getBoundingClientRect(), event.clientX, event.clientY, page) : null
+    if (event.pointerType === "touch" || !event.isTrusted) return
+    const page = viewport(), at = page ? browserInputPoint(canvas.getBoundingClientRect(), event.clientX, event.clientY, page) : null
     if (at) newest.ask(at.x, at.y)
+    else newest.clear()
   }
   const leave = (event: PointerEvent) => {
     if (event.pointerType === "touch") return

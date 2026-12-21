@@ -212,11 +212,23 @@ export class BrowserMirror2Renderer {
   frameCursor?: (x: number, y: number) => Promise<string>
   private cursorRegion: HTMLElement | null = null
   private cursorAsk?: ReturnType<typeof newestCursor>
+  private clearFrameCursor(): void {
+    this.cursorAsk?.clear()
+    this.cursorRegion?.style.setProperty('cursor', 'inherit', 'important')
+    this.cursorRegion = null
+  }
   private pointFrameCursor(region: HTMLElement | null, doc: Document, event: PointerEvent): void {
-    if (!this.frameCursor) return
-    if (region !== this.cursorRegion) { this.cursorRegion?.style.setProperty('cursor', 'inherit', 'important'); this.cursorRegion = region }
-    const at = region && event.isTrusted ? pageDragPoint(doc, this.frame, event.clientX, event.clientY) : null
-    if (at) (this.cursorAsk ??= newestCursor(this.frameCursor, cursor => this.cursorRegion?.style.setProperty('cursor', cursor, 'important'))).ask(at.x, at.y)
+    if (!this.frameCursor || event.pointerType === 'touch' || !event.isTrusted) return
+    if (region !== this.cursorRegion) {
+      this.cursorAsk?.clear()
+      this.cursorRegion?.style.setProperty('cursor', 'inherit', 'important')
+      this.cursorRegion = region
+    }
+    const at = region ? pageDragPoint(doc, this.frame, event.clientX, event.clientY) : null
+    if (at) (this.cursorAsk ??= newestCursor(this.frameCursor, cursor => {
+      if (this.cursorRegion?.isConnected) this.cursorRegion.style.setProperty('cursor', cursor || 'inherit', 'important')
+    })).ask(at.x, at.y)
+    else if (region) this.clearFrameCursor()
   }
   bindRegions(subscription: string, changed: (slots: Mirror2RegionSlot[]) => void, input: (id: string, action: Mirror2Action) => Mirror2RegionSend | false): void {
     this.regionInput = input
@@ -1941,7 +1953,9 @@ export class BrowserMirror2Renderer {
     // B3: the pointer left this document with no button held: the kernel's mouse leaves the page too (mouseleave runs, :hover
     // ends), unless a move inside the copy follows in the same input (from a nested document back to its parent).
     on('mouseleave', event => {
-      if (event.target !== doc || (event as MouseEvent).buttons || this.leaveTimer !== undefined) return
+      if (event.target !== doc || (event as MouseEvent).buttons) return
+      this.clearFrameCursor()
+      if (this.leaveTimer !== undefined) return
       this.cancelPendingMove()
       this.leaveTimer = setTimeout(() => { this.leaveTimer = undefined; if (!this.disposed) this.enqueue({ kind: 'leave' }) }, 0)
     })
@@ -3145,7 +3159,7 @@ export class BrowserMirror2Renderer {
       if (packet.reset) this.regionSlots?.retire()
       const viewport = `${packet.css_width}x${packet.css_height}`
       if (viewport !== this.gutterViewport) { this.gutterViewport = viewport; this.gutterStale = true }
-      if (packet.reset) { this.resetSerial++; this.gutterStale = true; this.gutterSheetsStale = true; this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
+      if (packet.reset) { this.resetSerial++; this.gutterStale = true; this.gutterSheetsStale = true; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
       mark('apply_build')
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
@@ -3466,7 +3480,7 @@ export class BrowserMirror2Renderer {
     this.clearAllCheckedHolds()
     this.cancelPendingMove(); if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
     this.previewUrl = undefined
-    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.disposed = true; this.clearDeferredScrollFlush(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.disposed = true; this.clearDeferredScrollFlush(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const owner = this.container.ownerDocument
     owner.removeEventListener('keydown', this.holdKeys, true)
     owner.removeEventListener('pointerdown', this.arrestWheelOnThumb, true)
