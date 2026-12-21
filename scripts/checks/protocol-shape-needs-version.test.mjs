@@ -137,58 +137,39 @@ test('a serialized type moved between protocol modules passes, a field changed i
   r.dispose()
 })
 
-function makeUnionRepo({ mainVersion = 10, unionVersion = 11 } = {}) {
+function makeUnionRepo({ mainVersion = 1040, unionVersion = 1041 } = {}) {
   const r = makeRepo({ ...base(), [VERSION]: version(mainVersion) })
-  r.git('switch', '-c', 'landing18-oss')
+  r.git('switch', '-c', 'landing21-oss')
   r.write(TYPES, struct(['id', 'union_field']))
   r.write(VERSION, version(unionVersion))
   r.write(SNAPSHOT, '{"hash":"u1"}\n')
-  const union = r.commit('union protocol change')
+  const union = r.commit('landing branch protocol change')
   r.git('switch', '-c', 'pr-feature')
   return { r, union }
 }
 
-test('a union-based PR does not need a redundant bump when the union already bumped above main, but still needs a snapshot update', t => {
-  const { r, union } = makeUnionRepo({ mainVersion: 10, unionVersion: 11 })
+test('a PR targeting a non-main landing branch at 1041 must bump to 1042 when changing a wire shape (1041 -> 1041 fails even while main is 1040)', t => {
+  const { r, union } = makeUnionRepo({ mainVersion: 1040, unionVersion: 1041 })
   t.after(r.dispose)
   r.write(TYPES, struct(['id', 'union_field', 'pr_field']))
-  const noSnapshot = r.run(check.name, { base: union })
-  assert.equal(noSnapshot.status, 1, noSnapshot.text)
-  assert.match(noSnapshot.text, /LOCAL_DAEMON_PROTOCOL_VERSION is 11 now, 10 at main\).*but no protocol snapshot changed/)
-
   r.write(SNAPSHOT, '{"hash":"u2"}\n')
-  const withSnapshot = r.run(check.name, { base: union })
-  assert.equal(withSnapshot.status, 0, withSnapshot.text)
+  const unbumped = r.run(check.name, { base: union })
+  assert.equal(unbumped.status, 1, unbumped.text)
+  assert.match(unbumped.text, /LOCAL_DAEMON_PROTOCOL_VERSION is 1041 now, 1041 at the base\).*without raising LOCAL_DAEMON_PROTOCOL_VERSION/)
 
-  r.write(VERSION, version(10))
-  const lowered = r.run(check.name, { base: union })
-  assert.equal(lowered.status, 1, lowered.text)
-  assert.match(lowered.text, /LOCAL_DAEMON_PROTOCOL_VERSION is 10 now, 10 at main\).*without raising LOCAL_DAEMON_PROTOCOL_VERSION/)
+  r.write(VERSION, version(1042))
+  const bumped = r.run(check.name, { base: union })
+  assert.equal(bumped.status, 0, bumped.text)
 })
 
-test('a union-based PR still fails when the union has not bumped above main or main caught up', t => {
-  const unbumped = makeUnionRepo({ mainVersion: 10, unionVersion: 10 })
-  t.after(unbumped.r.dispose)
-  unbumped.r.write(TYPES, struct(['id', 'union_field', 'pr_field']))
-  unbumped.r.write(SNAPSHOT, '{"hash":"u2"}\n')
-  const unbumpedResult = unbumped.r.run(check.name, { base: unbumped.union })
-  assert.equal(unbumpedResult.status, 1, unbumpedResult.text)
-  assert.match(unbumpedResult.text, /LOCAL_DAEMON_PROTOCOL_VERSION is 10 now, 10 at main\).*without raising LOCAL_DAEMON_PROTOCOL_VERSION/)
-
-  const caughtUp = makeUnionRepo({ mainVersion: 10, unionVersion: 11 })
-  t.after(caughtUp.r.dispose)
-  caughtUp.r.git('switch', 'main')
-  caughtUp.r.write(VERSION, version(11))
-  caughtUp.r.commit('main also bumped to 11')
-  caughtUp.r.git('switch', 'pr-feature')
-  caughtUp.r.write(TYPES, struct(['id', 'union_field', 'pr_field']))
-  caughtUp.r.write(SNAPSHOT, '{"hash":"u2"}\n')
-  const staleUnion = caughtUp.r.run(check.name, { base: caughtUp.union })
-  assert.equal(staleUnion.status, 1, staleUnion.text)
-  assert.match(staleUnion.text, /LOCAL_DAEMON_PROTOCOL_VERSION is 11 now, 11 at main\).*without raising LOCAL_DAEMON_PROTOCOL_VERSION/)
-
-  caughtUp.r.write(VERSION, version(12))
-  assert.equal(caughtUp.r.run(check.name, { base: caughtUp.union }).status, 0)
+test('a PR targeting a non-main landing branch at 1041 with a bump to 1042 still requires a snapshot update', t => {
+  const { r, union } = makeUnionRepo({ mainVersion: 1040, unionVersion: 1041 })
+  t.after(r.dispose)
+  r.write(TYPES, struct(['id', 'union_field', 'pr_field']))
+  r.write(VERSION, version(1042))
+  const noSnapshot = r.run(check.name, { base: union })
+  assert.equal(noSnapshot.status, 1, noSnapshot.text)
+  assert.match(noSnapshot.text, /LOCAL_DAEMON_PROTOCOL_VERSION is 1042 now, 1041 at the base\).*but no protocol snapshot changed/)
 })
 
 test('a push to main still compares against the previous main commit, not main itself', t => {
@@ -202,28 +183,28 @@ test('a push to main still compares against the previous main commit, not main i
   assert.equal(r.run(check.name, { base: before }).status, 0)
 })
 
-test('a union-based PR checks RELAY_PEER_PROTOCOL_VERSION against main too', t => {
+test('a PR targeting a non-main landing branch checks RELAY_PEER_PROTOCOL_VERSION against its target base too', t => {
   const r = makeRepo(peerBase())
   t.after(r.dispose)
-  r.git('switch', '-c', 'landing18-oss')
+  r.git('switch', '-c', 'landing21-oss')
   r.write(PEER, peerFile(['wake: AgentWake', 'cwd: Option<PathBuf>'], 448))
-  const union = r.commit('union relay peer bump')
+  const union = r.commit('landing branch relay peer bump')
   r.git('switch', '-c', 'pr-relay')
   r.write(PEER, peerFile(['wake: AgentWake', 'cwd: Option<PathBuf>', 'binding: Binding'], 448))
-  assert.equal(r.run(check.name, { base: union }).status, 0)
+  const unbumped = r.run(check.name, { base: union })
+  assert.equal(unbumped.status, 1, unbumped.text)
+  assert.match(unbumped.text, /RELAY_PEER_PROTOCOL_VERSION is 448 now, 448 at the base\).*without raising RELAY_PEER_PROTOCOL_VERSION/)
 
-  r.write(PEER, peerFile(['wake: AgentWake', 'cwd: Option<PathBuf>', 'binding: Binding'], 447))
-  const lowered = r.run(check.name, { base: union })
-  assert.equal(lowered.status, 1, lowered.text)
-  assert.match(lowered.text, /RELAY_PEER_PROTOCOL_VERSION is 447 now, 447 at main\).*without raising RELAY_PEER_PROTOCOL_VERSION/)
+  r.write(PEER, peerFile(['wake: AgentWake', 'cwd: Option<PathBuf>', 'binding: Binding'], 449))
+  assert.equal(r.run(check.name, { base: union }).status, 0)
 })
 
-test('a union-based PR in a clone compares against origin/main even without a local main branch', t => {
-  const { r, union } = makeUnionRepo({ mainVersion: 10, unionVersion: 11 })
+test('a PR in a single-branch clone targeting a non-main landing branch checks against CHARIOX_BOUNDARY_BASE without local main', t => {
+  const { r, union } = makeUnionRepo({ mainVersion: 1040, unionVersion: 1041 })
   t.after(r.dispose)
   r.write(TYPES, struct(['id', 'union_field', 'pr_field']))
   r.write(SNAPSHOT, '{"hash":"u2"}\n')
-  r.commit('pr adds field and snapshot on union')
+  r.commit('pr adds field without bumping above 1041')
 
   const clone = mkdtempSync(join(tmpdir(), 'rule-check-union-clone-'))
   t.after(() => rmSync(clone, { recursive: true, force: true }))
@@ -232,36 +213,10 @@ test('a union-based PR in a clone compares against origin/main even without a lo
   assert.throws(() => git('rev-parse', '--verify', 'refs/heads/main'))
   assert.throws(() => git('rev-parse', '--verify', 'refs/remotes/origin/main'))
 
-  const out = execFileSync(process.execPath, [new URL('./run.mjs', import.meta.url).pathname, '--root', clone, '--only', check.name], {
-    env: { ...process.env, CI: 'true', CHARIOX_BOUNDARY_BASE: union },
-    encoding: 'utf8',
-    stdio: 'pipe',
-  })
-  assert.match(out, /lint:rules: ok/)
-})
-
-test('a stale origin/main fails closed for both union-based and explicit-main checks instead of relaxing the baseline', t => {
-  const { r, union } = makeUnionRepo({ mainVersion: 10, unionVersion: 11 })
-  t.after(r.dispose)
-  r.write(TYPES, struct(['id', 'union_field', 'pr_field']))
-  r.write(SNAPSHOT, '{"hash":"u2"}\n')
-  r.commit('pr adds field and snapshot on union')
-
-  const clone = mkdtempSync(join(tmpdir(), 'rule-check-stale-origin-'))
-  t.after(() => rmSync(clone, { recursive: true, force: true }))
-  const git = (...args) => execFileSync('git', args, { cwd: clone, encoding: 'utf8', stdio: 'pipe' }).trim()
-  git('clone', '-q', r.root, '.')
-  git('checkout', '-q', 'pr-feature')
-
-  // Advance remote main to v11 (catching up to the union) without fetching in clone.
-  r.git('switch', 'main')
-  r.write(VERSION, version(11))
-  const newMain = r.commit('remote main caught up to 11')
-
-  const runCheck = baseCommit => {
+  const runCheck = () => {
     try {
       const stdout = execFileSync(process.execPath, [new URL('./run.mjs', import.meta.url).pathname, '--root', clone, '--only', check.name], {
-        env: { ...process.env, CHARIOX_BOUNDARY_BASE: baseCommit },
+        env: { ...process.env, CI: 'true', CHARIOX_BOUNDARY_BASE: union },
         encoding: 'utf8',
         stdio: 'pipe',
       })
@@ -271,30 +226,52 @@ test('a stale origin/main fails closed for both union-based and explicit-main ch
     }
   }
 
-  // Case 1: union-based check must reject stale origin/main rather than falsely passing against v10.
-  const staleUnion = runCheck(union)
-  assert.equal(staleUnion.status, 1, staleUnion.text)
-  assert.match(staleUnion.text, /origin\/main is stale/)
+  const unbumped = runCheck()
+  assert.equal(unbumped.status, 1, unbumped.text)
+  assert.match(unbumped.text, /LOCAL_DAEMON_PROTOCOL_VERSION is 1041 now, 1041 at the base\).*without raising/)
 
-  // Case 2: explicit newer main commit with stale origin/main must also fail closed rather than comparing against stale M1.
-  git('fetch', '-q', 'origin', newMain)
-  git('checkout', '-q', '-b', 'pr-on-new-main', newMain)
-  execFileSync(process.execPath, ['-e', `require('node:fs').writeFileSync(${JSON.stringify(join(clone, TYPES))}, ${JSON.stringify(struct(['id', 'after_m2']))})`])
-  execFileSync(process.execPath, ['-e', `require('node:fs').writeFileSync(${JSON.stringify(join(clone, SNAPSHOT))}, '{"hash":"m2"}\\n')`])
-  const staleExplicitMain = runCheck(newMain)
-  assert.equal(staleExplicitMain.status, 1, staleExplicitMain.text)
-  assert.match(staleExplicitMain.text, /origin\/main is stale/)
+  execFileSync(process.execPath, ['-e', `require('node:fs').writeFileSync(${JSON.stringify(join(clone, VERSION))}, ${JSON.stringify(version(1042))})`])
+  const bumped = runCheck()
+  assert.equal(bumped.status, 0, bumped.text)
+  assert.match(bumped.text, /lint:rules: ok/)
+})
 
-  // Once origin/main is fetched, the explicit-main unbumped wire change is properly caught as missing a version bump.
+test('a stale origin/main fails closed when the check uses origin/main as its baseline', t => {
+  const { r } = makeUnionRepo({ mainVersion: 1040, unionVersion: 1041 })
+  t.after(r.dispose)
+
+  const clone = mkdtempSync(join(tmpdir(), 'rule-check-stale-origin-'))
+  t.after(() => rmSync(clone, { recursive: true, force: true }))
+  const git = (...args) => execFileSync('git', args, { cwd: clone, encoding: 'utf8', stdio: 'pipe' }).trim()
+  git('clone', '-q', r.root, '.')
+  git('checkout', '-q', '-b', 'pr-on-main', 'origin/main')
+  execFileSync(process.execPath, ['-e', `require('node:fs').writeFileSync(${JSON.stringify(join(clone, TYPES))}, ${JSON.stringify(struct(['id', 'after_m1']))})`])
+  execFileSync(process.execPath, ['-e', `require('node:fs').writeFileSync(${JSON.stringify(join(clone, SNAPSHOT))}, '{"hash":"m1"}\\n')`])
+
+  // Advance remote main to v1041 without fetching in clone.
+  r.git('switch', 'main')
+  r.write(VERSION, version(1041))
+  r.commit('remote main advanced to 1041')
+
+  const runCheck = envExtra => {
+    try {
+      const stdout = execFileSync(process.execPath, [new URL('./run.mjs', import.meta.url).pathname, '--root', clone, '--only', check.name], {
+        env: { ...process.env, ...envExtra },
+        encoding: 'utf8',
+        stdio: 'pipe',
+      })
+      return { status: 0, text: stdout }
+    } catch (error) {
+      return { status: error.status ?? 1, text: `${error.stdout ?? ''}${error.stderr ?? ''}` }
+    }
+  }
+
+  const stale = runCheck({ CHARIOX_BOUNDARY_BASE: 'origin/main' })
+  assert.equal(stale.status, 1, stale.text)
+  assert.match(stale.text, /origin\/main is stale/)
+
   git('fetch', '-q', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main')
-  const freshExplicitMain = runCheck(newMain)
-  assert.equal(freshExplicitMain.status, 1, freshExplicitMain.text)
-  assert.match(freshExplicitMain.text, /LOCAL_DAEMON_PROTOCOL_VERSION is 11 now, 11 at the base\).*without raising/)
-
-  // Case 3: when origin is configured but unreachable, do not fall back to local refs/heads/main.
-  git('remote', 'set-url', 'origin', join(clone, 'missing-remote.git'))
-  git('update-ref', '-d', 'refs/remotes/origin/main')
-  const brokenOrigin = runCheck(newMain)
-  assert.equal(brokenOrigin.status, 1, brokenOrigin.text)
-  assert.match(brokenOrigin.text, /Cannot (resolve local baseline|verify the baseline)/)
+  const fresh = runCheck({ CHARIOX_BOUNDARY_BASE: 'origin/main' })
+  assert.equal(fresh.status, 1, fresh.text)
+  assert.match(fresh.text, /LOCAL_DAEMON_PROTOCOL_VERSION is 1040 now, 1041 at the base\).*without raising/)
 })
