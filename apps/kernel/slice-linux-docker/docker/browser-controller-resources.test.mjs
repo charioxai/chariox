@@ -84,3 +84,31 @@ test("joined title accepts separate profile flag without interpreting shell synt
   });
   assert.deepEqual(observed.browser_ids, ["browser-pid-101"]);
 });
+
+test("Row 1449: profile flag parsing rejects missing value before another flag and honors last --user-data-dir flag", async () => {
+  await assert.rejects(
+    observeBrowserResources({
+      procRoot: "/worker-proc",
+      fileSystem: {
+        readdir: async () => ["101"],
+        readFile: async () => "/usr/lib/chromium/chromium\0--user-data-dir\0--headless\0",
+        realpath: async () => assert.fail("must not treat --headless as a profile path"),
+        stat: async () => ({ dev: 1, ino: 1, isDirectory: () => true }),
+      },
+    }),
+    (error) => error.code === "browser_resource_inventory_invalid" && /omitted --user-data-dir/.test(error.message),
+  );
+
+  const seenPaths = [];
+  const observed = await observeBrowserResources({
+    procRoot: "/worker-proc",
+    fileSystem: {
+      readdir: async () => ["101"],
+      readFile: async () => "/usr/lib/chromium/chromium\0--user-data-dir=\0--user-data-dir=/home/slice/first\0--user-data-dir=/home/slice/final\0",
+      realpath: async (file) => { seenPaths.push(file); return file; },
+      stat: async () => ({ dev: 9, ino: 99, isDirectory: () => true }),
+    },
+  });
+  assert.deepEqual(seenPaths, ["/home/slice/final"]);
+  assert.deepEqual(observed.browser_ids, ["browser-pid-101"]);
+});
