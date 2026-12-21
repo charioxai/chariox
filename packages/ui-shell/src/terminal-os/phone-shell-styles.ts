@@ -50,7 +50,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   }
   .terminal-os .shell.variant-a[data-phone-window="true"] { background: var(--panel); }
   /* When a notice appears, keep the floating controls with the window below it. */
-  .terminal-os .shell[data-phone-window="true"][data-has-toast="true"] .phone-controls { grid-area: desktop; }
+  .terminal-os .shell[data-phone-window="true"][data-has-toast="true"] > .phone-bar-host > .phone-controls { grid-area: desktop; }
   .terminal-os .shell:not([data-phone-window="true"]) > .toast { margin-top: var(--system-row-h); }
   .terminal-os .shell[data-phone-window="true"] > .toast { margin-top: env(safe-area-inset-top); }
   .terminal-os .phone-controls { position: absolute; z-index: calc(var(--z-toast) + var(--z-modal) - 1); inset: max(calc(8 * var(--px)), env(safe-area-inset-top)) max(calc(8 * var(--px)), env(safe-area-inset-right)) auto max(calc(8 * var(--px)), env(safe-area-inset-left)); display: flex; align-items: center; gap: var(--density-pad-block); pointer-events: none; }
@@ -74,7 +74,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os :is(.phone-bar, .phone-status-group, .phone-controls[data-has-menu-trigger="true"] .phone-status-group) .machine-chip[data-connectivity-state] { max-width: calc(168 * var(--px)); }
   .terminal-os :is(.phone-bar, .phone-status-group) .machine-chip[data-connectivity-state] .machine-chip-status { color: var(--muted); font-weight: 500; }
   .terminal-os .phone-connectivity-notice { position: fixed; inset: calc(var(--system-row-h) + var(--density-gap)) var(--density-gap) auto; z-index: calc(var(--z-toast) + var(--z-modal)); display: flex; justify-content: center; pointer-events: none; }
-  .terminal-os .shell[data-phone-window="true"] .phone-connectivity-notice { top: calc(var(--touch-target) + var(--density-gap) * 2 + env(safe-area-inset-top)); }
+  .terminal-os .shell[data-phone-window="true"] > .phone-connectivity-notice { top: calc(var(--touch-target) + var(--density-gap) * 2 + env(safe-area-inset-top)); }
   .terminal-os .phone-connectivity-pill { display: inline-flex; align-items: center; gap: var(--density-gap); max-width: calc(100vw - var(--density-gap) * 3); min-height: calc(28 * var(--px)); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); border: var(--rule); border-radius: calc(999 * var(--px)); background: color-mix(in srgb, var(--panel) 94%, transparent); color: var(--ink); font-weight: 500; box-shadow: var(--window-shadow) !important; }
   .terminal-os .phone-working-count { display: grid; place-items: center; min-width: calc(var(--density-gap) * 3); height: calc(var(--density-gap) * 3); border: calc(var(--density-pad-block) / 2) solid var(--status-idle); border-radius: 50%; font-weight: 600; font-variant-numeric: tabular-nums; }
   .terminal-os .phone-controls .bar-button { width: var(--touch-target); height: var(--touch-target); }
@@ -212,8 +212,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .desktop-icon-grid[data-dense="true"] .desktop-tile { grid-template-rows: calc(60 * var(--px)) auto; }
   .terminal-os .desktop-icon-grid[data-dense="true"] .desktop-icon-bubble { width: calc(60 * var(--px)); height: calc(60 * var(--px)); }
   .terminal-os .shell .agents-panel { z-index: calc(var(--z-toast) * 2 + var(--z-dropdown)); inset: var(--system-row-h) 0 calc(var(--phone-dock-height) + env(safe-area-inset-bottom)); width: auto; }
-  .terminal-os .shell[data-phone-window="true"] .agents-panel { top: 0; bottom: env(safe-area-inset-bottom); }
-  .terminal-os .shell.variant-a[data-phone-window="true"] .agents-panel[data-phone-start-panel] { top: env(safe-area-inset-top); }
+  .terminal-os .shell[data-phone-window="true"] > .agents-panel-host > .agents-panel { top: 0; bottom: env(safe-area-inset-bottom); }
+  .terminal-os .shell.variant-a[data-phone-window="true"] > .agents-panel-host > .agents-panel[data-phone-start-panel] { top: env(safe-area-inset-top); }
   .terminal-os .shell .window-layer { --desktop-tile-gap: 0px; }
   .terminal-os .shell .window-frame { min-width: 0; min-height: 0; border: 0; border-radius: 0; }
 }

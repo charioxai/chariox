@@ -4720,3 +4720,147 @@ test("1394 Wave 58: RoomWindows, DeskOverview, and AppsLauncher defer phone prev
   await act(async () => { idles.shift()!() })
   assert.equal(mountNode.querySelector<HTMLElement>('[data-phone-card="w-second"] .phone-card-preview')?.dataset.hasPreview, "true")
 })
+
+test("1394 Wave 59: .shell[data-phone-window] rules use direct children only, PhoneSheet tracks data-phone-window-sheet, and WorkflowWindows fast-taps", async t => {
+  const { phoneShellStyles } = await import("./phone-shell-styles.js")
+  const { phoneWorkSheetStyles } = await import("./phone-work-sheet-styles.js")
+  const { customizeStyles } = await import("./appearance/customize-styles.js")
+  const { phonePromptStyles } = await import("./phone-prompt-styles.js")
+  const { phoneQuickStyles } = await import("./phone-quick-styles.js")
+  const { default: PhoneSheetControls } = await import("./phone-sheet-controls.js")
+  const { WorkflowWindows } = await import("./workflows/workflow-windows.js")
+  assert.equal((WorkflowWindows as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "WorkflowWindows must be memoized")
+
+  // 1) No descendant combinator after [data-phone-window="true"] across phone stylesheets (prevents 600+ element subtree recalc on every App <-> Home transition).
+  const descendantAfterPhoneWindow = /\.shell[^\n{]*\[data-phone-window="true"\][^\n{>]*\s+(?![>{,])/
+  for (const [label, css] of [
+    ["phoneShellStyles", phoneShellStyles],
+    ["phoneWorkSheetStyles", phoneWorkSheetStyles],
+    ["customizeStyles", customizeStyles],
+    ["phonePromptStyles", phonePromptStyles],
+    ["phoneQuickStyles", phoneQuickStyles],
+  ] as const) {
+    assert.doesNotMatch(css, descendantAfterPhoneWindow, `${label} must not attach descendant combinators to .shell[data-phone-window="true"]`)
+  }
+  assert.match(phoneWorkSheetStyles, /:is\(\.short-sheet,\.provider-menu\[role=menu\]\)\[data-phone-sheet\]\[data-phone-window-sheet="true"\]/)
+
+  // 2) PhoneSheetControls sets and dynamically tracks data-phone-window-sheet on short sheets and menus.
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const rafs: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const shellHost = document.createElement("div")
+  shellHost.className = "terminal-os"
+  shellHost.innerHTML = `<div class="shell" data-phone-window="true"><div class="shell-overlay"><div class="short-sheet"></div></div></div>`
+  document.body.appendChild(shellHost)
+  const shellEl = shellHost.querySelector<HTMLElement>(".shell")!
+  const shortSheet = shellHost.querySelector<HTMLElement>(".short-sheet")!
+  const sheetRoot = createRoot(shortSheet)
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const wfRoot = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => {
+      sheetRoot.unmount()
+      wfRoot.unmount()
+    })
+    mountNode.remove()
+    shellHost.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  })
+
+  await act(async () => sheetRoot.render(<PhoneSheetControls back={() => {}} />))
+  assert.equal(shortSheet.dataset.phoneWindowSheet, "true", "short sheet mounted inside open phone window gets data-phone-window-sheet")
+  await act(async () => {
+    delete shellEl.dataset.phoneWindow
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.equal(shortSheet.dataset.phoneWindowSheet, undefined, "leaving phone window clears data-phone-window-sheet reactively")
+  await act(async () => {
+    shellEl.dataset.phoneWindow = "true"
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.equal(shortSheet.dataset.phoneWindowSheet, "true", "re-entering phone window restores data-phone-window-sheet")
+  await act(async () => sheetRoot.unmount())
+  assert.equal(shortSheet.dataset.phoneWindowSheet, undefined, "unmounting PhoneSheetControls clears data-phone-window-sheet")
+
+  // 3) WorkflowWindows defers focus on phone, cancels fast-tap when .overview-sheet scrolls, and fast-taps cards on clean touchend.
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+  const kernelSnapshot = { order: ["k1"], byId: { k1: { id: "k1", name: "Phone" } } }
+  const navigator = {
+    kernels: { get: () => kernelSnapshot, subscribe: () => () => {} },
+    data: { subscribe: () => () => {}, view: () => undefined, invalidate() {} },
+    observeResource: () => () => {},
+  } as unknown as Parameters<typeof WorkflowWindows>[0]["navigator"]
+  const wfState = {
+    activeDeskId: "d1",
+    desks: [{
+      id: "d1",
+      name: "Desk 1",
+      focusedWindowId: "w-wf",
+      windows: [{
+        id: "w-wf",
+        activeTabId: "t-wf",
+        minimized: false,
+        maximized: false,
+        tabs: [{ id: "t-wf", kind: "workflow", title: "Deploy Flow", kernel: "k1", workflowId: "wf-1" }],
+      }],
+    }],
+  } as unknown as Parameters<typeof WorkflowWindows>[0]["state"]
+
+  const chosen: string[] = []
+  let created = 0
+  await act(async () => wfRoot.render(
+    <WorkflowWindows state={wfState} navigator={navigator} choose={(d, w, tab) => chosen.push(`${d}:${w}:${tab}`)} newWorkflow={() => { created += 1 }} close={() => {}} />,
+  ))
+  const wfSheet = shellHost.querySelector<HTMLElement>(".service-overview-sheet")!
+  const wfCard = shellHost.querySelector<HTMLElement>('[data-overview-window="w-wf"]')!
+  const newBtn = shellHost.querySelector<HTMLButtonElement>('[data-overview-new="workflow"]')!
+  assert.ok(wfSheet && wfCard && newBtn)
+  assert.equal(wfSheet.contains(document.activeElement), false, "phone WorkflowWindows defers dialog focus off Frame 1")
+  while (rafs.length > 0) { const cb = rafs.shift()!; await act(async () => cb(16)) }
+  assert.equal(wfSheet.contains(document.activeElement), true, "deferred phone WorkflowWindows focus lands on the scheduled animation frame")
+
+  let wfScrollTop = 0
+  Object.defineProperty(wfSheet, "scrollTop", { configurable: true, get: () => wfScrollTop, set: v => { wfScrollTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(wfCard, "touchstart", 120, 220, 131)
+    wfScrollTop = 26
+    prevented = fireTouch(wfCard, "touchend", 120, 220, 131)
+  })
+  assert.equal(prevented, false, "scrolling .overview-sheet must cancel Workflow card fast tap")
+  await act(async () => {
+    fireTouch(wfCard, "touchstart", 120, 220, 132)
+    prevented = fireTouch(wfCard, "touchend", 121, 221, 132)
+  })
+  assert.equal(prevented, true, "Workflow card must fast-tap on clean touchend")
+  assert.deepEqual(chosen, ["d1:w-wf:t-wf"])
+  await act(async () => {
+    fireTouch(newBtn, "touchstart", 120, 320, 133)
+    prevented = fireTouch(newBtn, "touchend", 120, 320, 133)
+  })
+  assert.equal(prevented, true, "New workflow card must fast-tap on clean touchend")
+  assert.equal(created, 1)
+})

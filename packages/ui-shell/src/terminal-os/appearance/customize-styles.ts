@@ -10,9 +10,9 @@ export const customizeStyles = `
 .terminal-os .customize-title .customize-pick-button { width: auto; flex: none; white-space: nowrap; }
 .terminal-os .customize-title .customize-pick-button[aria-pressed="true"] { background: var(--surface-selected); }
 @container (max-width: 34rem) { .terminal-os .customize-title > .appearance-value, .terminal-os .customize-title > .appearance-trail { flex: none; } }
-.terminal-os .shell[data-phone-window="true"] .customize-title > .appearance-value, .terminal-os .shell[data-phone-window="true"] .customize-title > .appearance-trail { flex: none; }
+@media (max-width: 700px) { .terminal-os .customize-title > .appearance-value, .terminal-os .customize-title > .appearance-trail { flex: none; } }
 .terminal-os .window-frame[data-pick-aside] { visibility: hidden; pointer-events: none; }
-.terminal-os[data-picking-screen] .shell[data-phone-window="true"] .prompt-bar { visibility: hidden; pointer-events: none; }
+.terminal-os[data-picking-screen] .shell[data-phone-window="true"] > .prompt-bar { visibility: hidden; pointer-events: none; }
 .terminal-os .customize-swatch { flex: none; box-sizing: border-box; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); padding: 0; border: var(--rule); border-color: color-mix(in srgb, var(--line) 70%, var(--ink)); border-radius: calc(var(--density-radius) - var(--density-pad-block)); }
 .terminal-os .customize-font { font-family: var(--ui-font); }
 .terminal-os .customize-colour { display: grid; gap: var(--density-gap); width: calc(var(--room-panel-w) * 1.5); padding: var(--density-pad-block); }

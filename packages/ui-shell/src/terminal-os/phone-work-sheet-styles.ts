@@ -32,7 +32,7 @@ export const phoneWorkSheetStyles = `
     border-bottom-left-radius: 0; border-bottom-right-radius: 0;
   }
   /* Even a one-action sheet covers a window's reply row above the floating prompt. */
-  .terminal-os .shell[data-phone-window="true"] :is(.short-sheet,.provider-menu[role=menu])[data-phone-sheet] {
+  .terminal-os :is(.short-sheet,.provider-menu[role=menu])[data-phone-sheet][data-phone-window-sheet="true"] {
     min-height: min(var(--phone-sheet-height, 100dvh), calc(var(--phone-prompt-reserve, 4.5rem) + var(--touch-target) + 3 * var(--density-gap)));
   }
   .terminal-os .shell .provider-menu[role=menu][data-phone-sheet] { box-shadow: none !important; }

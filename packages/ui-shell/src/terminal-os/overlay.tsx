@@ -79,7 +79,7 @@ export function Overlay({ label, className, layer = "", host, open = true, dismi
   return createPortal(
     <div hidden={!open} inert={prewarm || undefined} data-phone-prewarm={prewarm ? "true" : undefined} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (active && event.target === event.currentTarget) onClose() }}>
       <div ref={panel} tabIndex={-1} className={className} role={prewarm ? undefined : "dialog"} aria-modal={scoped || prewarm ? undefined : (open || undefined)} aria-hidden={prewarm || undefined} aria-label={label} onKeyDown={key}>
-        {active && !scoped && className !== "phone-switcher" && <Sheet back={dismissible ? onClose : undefined} />}
+        {active && !scoped && className !== "phone-switcher" && <Sheet back={dismissible ? onClose : undefined} deferFocus={deferFocus} />}
         {children}
       </div>
     </div>,

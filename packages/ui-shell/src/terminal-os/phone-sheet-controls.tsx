@@ -54,7 +54,7 @@ function coverBackground() {
 }
 
 /** The existing dialog or picker keeps its contents, actions and caller. Only the top sheet takes keyboard input. */
-export default function PhoneSheetControls({ back, opener }: { back?: (() => void) | undefined; opener?: HTMLElement | null }) {
+export default function PhoneSheetControls({ back, opener, deferFocus = false }: { back?: (() => void) | undefined; opener?: HTMLElement | null; deferFocus?: boolean | undefined }) {
   const grip = useRef<HTMLDivElement>(null)
   const scrimRef = useRef<HTMLDivElement | null>(null)
   const backRef = useRef(back)
@@ -100,6 +100,20 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
     sheets.push(sheet)
     coverBackground()
     sheet.dataset.phoneSheet = ""
+    const shell = sheet.closest<HTMLElement>(".shell")
+    let shellObserver: MutationObserver | null = null
+    if (shell && sheet.matches(".short-sheet, .provider-menu[role=menu]")) {
+      const syncWindowSheet = () => {
+        if (shell.dataset.phoneWindow === "true") sheet.dataset.phoneWindowSheet = "true"
+        else delete sheet.dataset.phoneWindowSheet
+      }
+      syncWindowSheet()
+      const MO = doc.defaultView?.MutationObserver
+      if (typeof MO === "function") {
+        shellObserver = new MO(syncWindowSheet)
+        shellObserver.observe(shell, { attributes: true, attributeFilter: ["data-phone-window"] })
+      }
+    }
     if (overlay) {
       overlay.dataset.hasPhoneSheet = "true"
       if (isShortSheet) overlay.dataset.hasShortPhoneSheet = "true"
@@ -151,9 +165,11 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
       scrimRef.current = null
       if (fitFrame) view?.cancelAnimationFrame(fitFrame)
       scrim?.remove()
+      shellObserver?.disconnect()
       sheets.splice(sheets.indexOf(sheet), 1)
       coverBackground()
       delete sheet.dataset.phoneSheet
+      delete sheet.dataset.phoneWindowSheet
       if (overlay) {
         delete overlay.dataset.hasPhoneSheet
         if (isShortSheet) delete overlay.dataset.hasShortPhoneSheet
@@ -170,15 +186,24 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
       if (target?.isConnected && !target.closest("[inert]")) target.focus({ preventScroll: true })
     }
   }, [opener])
-  // Defer initial sheet focus to a passive effect so mounting a phone sheet does not force synchronous UpdateLayoutTree + Layout inside click.
+  // Defer initial sheet focus to a passive effect (or rAF when deferFocus is set) so mounting a phone sheet does not force synchronous UpdateLayoutTree + Layout inside click.
   useEffect(() => {
     const sheet = grip.current?.parentElement
-    if (!sheet || sheets.at(-1) !== sheet || sheet.closest("[inert]")) return
-    const doc = sheet.ownerDocument
-    if (!sheet.contains(doc.activeElement)) {
-      ;(sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet).focus({ preventScroll: true })
+    if (!sheet) return
+    const applyFocus = () => {
+      if (!sheet.isConnected || sheets.at(-1) !== sheet || sheet.closest("[inert]")) return
+      const doc = sheet.ownerDocument
+      if (!sheet.contains(doc.activeElement)) {
+        ;(sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet).focus({ preventScroll: true })
+      }
     }
-  }, [opener])
+    const view = sheet.ownerDocument.defaultView
+    if (deferFocus && typeof view?.requestAnimationFrame === "function") {
+      const frame = view.requestAnimationFrame(applyFocus)
+      return () => view.cancelAnimationFrame(frame)
+    }
+    applyFocus()
+  }, [opener, deferFocus])
   return <div ref={grip} className="phone-sheet-controls" data-has-back={back ? "true" : undefined}
       onPointerDown={dragRef.current.onPointerDown}
       onPointerMove={dragRef.current.onPointerMove}

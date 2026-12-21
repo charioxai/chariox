@@ -7,7 +7,7 @@ import { useCompact } from "./use-compact.js"
 const controls = deferredChunk("phone-sheet-controls", () => import("./phone-sheet-controls.js"))
 export const loadPhoneSheetControls = controls.load
 
-type SheetProps = { back?: (() => void) | undefined; opener?: HTMLElement | null }
+type SheetProps = { back?: (() => void) | undefined; opener?: HTMLElement | null; deferFocus?: boolean | undefined }
 
 export function PhoneSheet(props: SheetProps) {
   const phone = useCompact()

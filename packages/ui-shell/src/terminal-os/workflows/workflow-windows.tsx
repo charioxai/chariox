@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's Workflows list, using the shared window cards.
-import { useCallback, useMemo, useRef, useSyncExternalStore } from "react"
+import { memo, useCallback, useMemo, useRef, useSyncExternalStore } from "react"
 import type { Navigator } from "@chariox/terminal-domain"
 import { deskName, type ShellState } from "@chariox/terminal-os-model"
 import { Icon } from "../icon.js"
 import { Overlay } from "../overlay.js"
 import { RoomWindow } from "../lazy-surfaces.js"
+import { useCompact } from "../use-compact.js"
+import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { awaitsWorkflowRoom, workflowWindows } from "./workflow-window-state.js"
 
 const noop = () => {}
@@ -38,15 +40,18 @@ function useWorkflowKernelNames(navigator: Navigator, entries: ReturnType<typeof
   return useSyncExternalStore(navigator.kernels.subscribe, getSnapshot)
 }
 
-export function WorkflowWindows({ state, navigator, choose, newWorkflow, close }: {
+export const WorkflowWindows = memo(function WorkflowWindows({ state, navigator, choose, newWorkflow, close }: {
   readonly state: ShellState; readonly navigator: Navigator
   readonly choose: (deskId: string, windowId: string, tabId: string) => void
   readonly newWorkflow: () => void; readonly close: () => void
 }) {
+  const compact = useCompact()
+  const grid = useRef<HTMLDivElement | null>(null)
+  useFastTouchTap(grid, compact, ".window-card", ".overview-sheet")
   const entries = useMemo(() => workflowWindows(state), [state])
   const kernelNames = useWorkflowKernelNames(navigator, entries)
-  return <Overlay label="Workflows" className="overview-sheet service-overview-sheet" layer="window-list-overlay service-window-overview" onClose={close}>
-    <div className="overview-grid">
+  return <Overlay label="Workflows" className="overview-sheet service-overview-sheet" layer="window-list-overlay service-window-overview" deferFocus={compact} onClose={close}>
+    <div ref={grid} className="overview-grid">
       {entries.length ? entries.map(({ desk, frame, tab }) => {
         const focused = desk.id === state.activeDeskId && desk.focusedWindowId === frame.id && (frame.activeTabId ?? frame.id) === tab.id
         return <div role="button" tabIndex={0} key={`${desk.id}:${frame.id}:${tab.id}`} className={`window-card${frame.minimized ? " minimized" : ""}${focused ? " focused" : ""}`} data-overview-window={frame.id} data-overview-tab={tab.id} data-overview-desk={desk.id} aria-label={`Open ${String(tab.title)} on ${deskName(state, desk)}`} onClick={() => choose(desk.id, frame.id, tab.id)} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); choose(desk.id, frame.id, tab.id) } }}>
@@ -58,4 +63,4 @@ export function WorkflowWindows({ state, navigator, choose, newWorkflow, close }
       <button type="button" className="window-card new-window-card" data-overview-new="workflow" onClick={newWorkflow}><Icon name="plus" /><strong>New workflow</strong></button>
     </div>
   </Overlay>
-}
+})
