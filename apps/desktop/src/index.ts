@@ -18,6 +18,20 @@ export {
 } from "./chromium-launcher.js"
 export { startDesktopHost, type DesktopHostOptions, type RunningDesktopHost } from "./desktop-host.js"
 export {
+  controlPlaneLaunchUrl,
+  createElectronSecurityPolicy,
+  DEFAULT_CLOUD_CONTROL_PLANE_URL,
+  parseElectronLaunchOptions,
+  resolveElectronLaunchTarget,
+  type ElectronLaunchMode,
+  type ElectronLaunchOptions,
+  type ElectronLaunchTarget,
+  type ElectronNavigationDecision,
+  type ElectronSecurityPolicy,
+  type ElectronWebContentsGuard,
+  type ElectronWindowOpenDecision,
+} from "./electron-policy.js"
+export {
   isIgnoredDevPath,
   MAX_DEV_PACK_BYTES,
   MAX_DEV_PACK_FILES,
