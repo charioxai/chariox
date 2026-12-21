@@ -125,14 +125,15 @@ test("skills-v2 guards null IPC responses and malformed Codex skill inventory en
   assert.ok(validEntry.skills.some((s) => s && s.name === "review"))
 })
 
-test("transcript-rich-markdown clamps malformed inline base64 byte sizes and strips credentialed image URLs", () => {
+test("transcript-rich-markdown clamps malformed inline base64 byte sizes and preserves clickable http(s) image links", () => {
   const tiny = prepareTranscriptMarkdown("![dot](data:image/png;base64,=)")
   assert.equal(tiny, "▣ image: dot · png 0 B (inline; open in the web app)")
 
-  const cred = prepareTranscriptMarkdown("![logo](https://alice:topsecret@cdn.example.test/logo.png)")
-  assert.equal(cred, "▣ image: logo")
-  assert.doesNotMatch(cred, /topsecret/)
-  assert.doesNotMatch(cred, /alice/)
+  const cred = prepareTranscriptMarkdown("![logo](https://alice:secret@cdn.example.test/logo.png)")
+  assert.equal(
+    cred,
+    "[▣ image: logo · logo.png · cdn.example.test · size unknown (open link)](https://alice:secret@cdn.example.test/logo.png)",
+  )
 })
 
 test("deployed-workflow-api rejects non-object 200 JSON, blank path IDs, and NaN/Infinity polling options", async () => {

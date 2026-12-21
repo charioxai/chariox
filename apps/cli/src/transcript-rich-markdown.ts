@@ -122,7 +122,7 @@ function escapeLinkText(value: string): string {
 function safeUrl(value: string): URL | null {
   try {
     const url = new URL(value)
-    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) {
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
       return null
     }
     return url
