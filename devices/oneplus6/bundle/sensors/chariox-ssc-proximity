@@ -1,0 +1,1043 @@
+#!/usr/bin/python3 -I
+"""Expose the Qualcomm SDM845 SSC proximity sensor as net.hadess.SensorProxy."""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import errno
+import os
+import signal
+import socket
+import struct
+import sys
+from typing import Callable
+
+from gi.repository import Gio, GLib
+
+# Linux AF_QIPCRTR / QRTR control protocol (<linux/qrtr.h>)
+AF_QIPCRTR = getattr(socket, "AF_QIPCRTR", 42)
+QRTR_PORT_CTRL = 0xFFFFFFFE
+QRTR_TYPE_NEW_SERVER = 4
+QRTR_TYPE_DEL_SERVER = 5
+QRTR_TYPE_NEW_LOOKUP = 10
+QRTR_TYPE_DEL_LOOKUP = 11
+QRTR_CTRL_STRUCT = struct.Struct("<IIIII")
+
+# Qualcomm Snapdragon Sensor Core (SNS_CLIENT_SVC) QMI framing
+SSC_SERVICE_ID = 0x0190  # 400
+QMI_TYPE_REQUEST = 0x00
+QMI_TYPE_RESPONSE = 0x02
+QMI_TYPE_INDICATION = 0x04
+QMI_HEADER_STRUCT = struct.Struct("<BHHH")
+
+QMI_SSC_CONTROL_MSG_ID = 0x0020
+QMI_SSC_REPORT_SMALL_MSG_ID = 0x0021
+QMI_SSC_REPORT_LARGE_MSG_ID = 0x0022
+
+QMI_SSC_CONTROL_TLV_DATA = 0x01
+QMI_SSC_CONTROL_TLV_RESULT = 0x02
+QMI_SSC_CONTROL_TLV_REPORT_TYPE = 0x10
+QMI_SSC_REPORT_TYPE_LARGE = 0x01
+QMI_SSC_REPORT_TLV_DATA = 0x02
+
+# SSC Protobuf message IDs and SUID sensor address
+SSC_SUID_UID_LOW = 0xABABABABABABABAB
+SSC_SUID_UID_HIGH = 0xABABABABABABABAB
+SSC_PROCESSOR_APPS = 1
+SSC_SUSPEND_MODE_WAKEUP = 0
+
+SSC_MSG_GET_ATTRIBUTES = 1
+SSC_MSG_DISABLE_REPORT = 10
+SSC_MSG_RESPONSE_GET_ATTRIBUTES = 128
+SSC_MSG_DISCOVER_SUID = 512
+SSC_MSG_ENABLE_CONTINUOUS = 513
+SSC_MSG_ENABLE_ON_CHANGE = 514
+SSC_MSG_RESPONSE_SUID = 768
+SSC_MSG_REPORT_PROXIMITY = 769
+SSC_MSG_REPORT_MEASUREMENT = 1025
+
+SSC_ATTR_NAME = 0
+SSC_ATTR_VENDOR = 1
+SSC_ATTR_AVAILABLE = 3
+SSC_ATTR_SAMPLE_RATE = 6
+SSC_ATTR_STREAM_TYPE = 16
+
+SSC_STREAM_CONTINUOUS = 0
+SSC_STREAM_ON_CHANGE = 1
+
+SSC_PROXIMITY_FAR = 0
+SSC_PROXIMITY_NEAR = 1
+
+SENSOR_PROXY_NAME = "net.hadess.SensorProxy"
+SENSOR_PROXY_PATH = "/net/hadess/SensorProxy"
+DBUS_PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
+DBUS_DAEMON_NAME = "org.freedesktop.DBus"
+DBUS_DAEMON_PATH = "/org/freedesktop/DBus"
+
+SENSOR_PROXY_XML = """
+<node>
+  <interface name="net.hadess.SensorProxy">
+    <method name="ClaimAccelerometer"/>
+    <method name="ReleaseAccelerometer"/>
+    <method name="ClaimLight"/>
+    <method name="ReleaseLight"/>
+    <method name="ClaimProximity"/>
+    <method name="ReleaseProximity"/>
+    <property name="HasAccelerometer" type="b" access="read"/>
+    <property name="AccelerometerOrientation" type="s" access="read"/>
+    <property name="AccelerometerTilt" type="s" access="read"/>
+    <property name="HasAmbientLight" type="b" access="read"/>
+    <property name="LightLevelUnit" type="s" access="read"/>
+    <property name="LightLevel" type="d" access="read"/>
+    <property name="HasProximity" type="b" access="read"/>
+    <property name="ProximityNear" type="b" access="read"/>
+  </interface>
+</node>
+"""
+
+
+def log(msg: str) -> None:
+    print(f"[chariox-ssc-proximity] {msg}", file=sys.stderr, flush=True)
+
+
+# --- Minimal Protobuf wire codec (proto2 subset used by SSC) ---
+
+def _encode_varint(value: int) -> bytes:
+    if value < 0:
+        value &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _decode_varint(buf: bytes, offset: int) -> tuple[int, int]:
+    shift = 0
+    result = 0
+    while offset < len(buf):
+        byte = buf[offset]
+        offset += 1
+        result |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return result, offset
+        shift += 7
+        if shift >= 70:
+            raise ValueError("varint exceeds 64 bits")
+    raise ValueError("truncated varint")
+
+
+def _pb_tag(field_number: int, wire_type: int) -> bytes:
+    return _encode_varint((field_number << 3) | wire_type)
+
+
+def _pb_varint(field_number: int, value: int) -> bytes:
+    return _pb_tag(field_number, 0) + _encode_varint(value)
+
+
+def _pb_fixed64(field_number: int, value: int) -> bytes:
+    return _pb_tag(field_number, 1) + struct.pack("<Q", value & 0xFFFFFFFFFFFFFFFF)
+
+
+def _pb_fixed32(field_number: int, value: int) -> bytes:
+    return _pb_tag(field_number, 5) + struct.pack("<I", value & 0xFFFFFFFF)
+
+
+def _pb_float(field_number: int, value: float) -> bytes:
+    return _pb_tag(field_number, 5) + struct.pack("<f", value)
+
+
+def _pb_bytes(field_number: int, data: bytes) -> bytes:
+    return _pb_tag(field_number, 2) + _encode_varint(len(data)) + data
+
+
+def pb_iter_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
+    fields: list[tuple[int, int, int | bytes]] = []
+    offset = 0
+    end = len(buf)
+    while offset < end:
+        tag, offset = _decode_varint(buf, offset)
+        field_number = tag >> 3
+        wire_type = tag & 0x07
+        if field_number == 0:
+            raise ValueError("invalid protobuf field number 0")
+        if wire_type == 0:
+            val, offset = _decode_varint(buf, offset)
+            fields.append((field_number, wire_type, val))
+        elif wire_type == 1:
+            if offset + 8 > end:
+                raise ValueError("truncated 64-bit field")
+            fields.append((field_number, wire_type, buf[offset : offset + 8]))
+            offset += 8
+        elif wire_type == 2:
+            length, offset = _decode_varint(buf, offset)
+            if offset + length > end:
+                raise ValueError("truncated length-delimited field")
+            fields.append((field_number, wire_type, buf[offset : offset + length]))
+            offset += length
+        elif wire_type == 5:
+            if offset + 4 > end:
+                raise ValueError("truncated 32-bit field")
+            fields.append((field_number, wire_type, buf[offset : offset + 4]))
+            offset += 4
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wire_type}")
+    return fields
+
+
+# --- SSC Protobuf messages ---
+
+@dataclasses.dataclass(frozen=True)
+class SscUid:
+    low: int
+    high: int
+
+
+@dataclasses.dataclass(frozen=True)
+class SscResponseEvent:
+    msg_id: int
+    timestamp: int
+    payload: bytes
+
+
+@dataclasses.dataclass(frozen=True)
+class SscClientResponse:
+    uid: SscUid
+    events: tuple[SscResponseEvent, ...]
+
+
+@dataclasses.dataclass
+class SscSensorAttributes:
+    name: str = ""
+    vendor: str = ""
+    available: bool = True
+    stream_type: int = SSC_STREAM_ON_CHANGE
+    sample_rate: float = 0.0
+
+
+@dataclasses.dataclass(frozen=True)
+class SscProximitySample:
+    near: bool
+    distance: int
+    accuracy: int
+
+
+def encode_ssc_uid(uid: SscUid) -> bytes:
+    return _pb_fixed64(1, uid.low) + _pb_fixed64(2, uid.high)
+
+
+def decode_ssc_uid(buf: bytes) -> SscUid:
+    low = None
+    high = None
+    for field, wtype, value in pb_iter_fields(buf):
+        if field == 1 and wtype == 1 and isinstance(value, bytes):
+            (low,) = struct.unpack("<Q", value)
+        elif field == 2 and wtype == 1 and isinstance(value, bytes):
+            (high,) = struct.unpack("<Q", value)
+    if low is None or high is None:
+        raise ValueError("SscUid missing low or high")
+    return SscUid(low=low, high=high)
+
+
+def encode_suid_request(data_type: str, *, enable_updates: bool = False, only_default: bool = True) -> bytes:
+    return (
+        _pb_bytes(1, data_type.encode("utf-8"))
+        + _pb_varint(2, 1 if enable_updates else 0)
+        + _pb_varint(3, 1 if only_default else 0)
+    )
+
+
+def encode_attr_request(*, enable_updates: bool = False) -> bytes:
+    return _pb_varint(2, 1 if enable_updates else 0)
+
+
+def encode_enable_continuous_request(sample_rate: float) -> bytes:
+    return _pb_float(1, sample_rate)
+
+
+def encode_ssc_client_request(uid: SscUid, msg_id: int, payload: bytes | None = None, *, is_passive: bool = False) -> bytes:
+    config = _pb_varint(1, SSC_PROCESSOR_APPS) + _pb_varint(2, SSC_SUSPEND_MODE_WAKEUP)
+    body = b""
+    if payload is not None:
+        body += _pb_bytes(2, payload)
+    body += _pb_varint(3, 1 if is_passive else 0)
+    return (
+        _pb_bytes(1, encode_ssc_uid(uid))
+        + _pb_fixed32(2, msg_id)
+        + _pb_bytes(3, config)
+        + _pb_bytes(4, body)
+    )
+
+
+def decode_ssc_client_response(buf: bytes) -> SscClientResponse:
+    uid = None
+    events: list[SscResponseEvent] = []
+    for field, wtype, value in pb_iter_fields(buf):
+        if field == 1 and wtype == 2 and isinstance(value, bytes):
+            uid = decode_ssc_uid(value)
+        elif field == 2 and wtype == 2 and isinstance(value, bytes):
+            msg_id = None
+            ts = 0
+            msg = b""
+            for sub_field, sub_wtype, sub_val in pb_iter_fields(value):
+                if sub_field == 1 and sub_wtype == 5 and isinstance(sub_val, bytes):
+                    (msg_id,) = struct.unpack("<I", sub_val)
+                elif sub_field == 2 and sub_wtype == 1 and isinstance(sub_val, bytes):
+                    (ts,) = struct.unpack("<Q", sub_val)
+                elif sub_field == 3 and sub_wtype == 2 and isinstance(sub_val, bytes):
+                    msg = sub_val
+            if msg_id is not None:
+                events.append(SscResponseEvent(msg_id=msg_id, timestamp=ts, payload=msg))
+    if uid is None:
+        raise ValueError("SscClientResponse missing uid")
+    return SscClientResponse(uid=uid, events=tuple(events))
+
+
+def decode_suid_response(buf: bytes) -> tuple[str, list[SscUid]]:
+    data_type = ""
+    uids: list[SscUid] = []
+    for field, wtype, value in pb_iter_fields(buf):
+        if field == 1 and wtype == 2 and isinstance(value, bytes):
+            data_type = value.decode("utf-8", errors="replace")
+        elif field == 2 and wtype == 2 and isinstance(value, bytes):
+            uids.append(decode_ssc_uid(value))
+    return data_type, uids
+
+
+def decode_attr_response(buf: bytes) -> SscSensorAttributes:
+    attrs = SscSensorAttributes()
+    for field, wtype, value in pb_iter_fields(buf):
+        if field != 1 or wtype != 2 or not isinstance(value, bytes):
+            continue
+        attr_id = None
+        values_blob = None
+        for af, aw, av in pb_iter_fields(value):
+            if af == 1 and aw == 0 and isinstance(av, int):
+                attr_id = av
+            elif af == 2 and aw == 2 and isinstance(av, bytes):
+                values_blob = av
+        if attr_id is None or values_blob is None:
+            continue
+        parsed_vals: list[dict[str, object]] = []
+        for vf, vw, vv in pb_iter_fields(values_blob):
+            if vf != 1 or vw != 2 or not isinstance(vv, bytes):
+                continue
+            item: dict[str, object] = {}
+            for ef, ew, ev in pb_iter_fields(vv):
+                if ef == 2 and ew == 2 and isinstance(ev, bytes):
+                    item["s"] = ev.decode("utf-8", errors="replace").rstrip("\x00")
+                elif ef == 3 and ew == 5 and isinstance(ev, bytes):
+                    (item["f"],) = struct.unpack("<f", ev)
+                elif ef == 4 and ew == 1 and isinstance(ev, bytes):
+                    (item["i"],) = struct.unpack("<Q", ev)
+                elif ef == 4 and ew == 0 and isinstance(ev, int):
+                    item["i"] = ev
+                elif ef == 5 and ew == 0 and isinstance(ev, int):
+                    item["b"] = bool(ev)
+            if item:
+                parsed_vals.append(item)
+        if not parsed_vals:
+            continue
+        first = parsed_vals[0]
+        if attr_id == SSC_ATTR_NAME and isinstance(first.get("s"), str):
+            attrs.name = str(first["s"])
+        elif attr_id == SSC_ATTR_VENDOR and isinstance(first.get("s"), str):
+            attrs.vendor = str(first["s"])
+        elif attr_id == SSC_ATTR_AVAILABLE and isinstance(first.get("b"), bool):
+            attrs.available = bool(first["b"])
+        elif attr_id == SSC_ATTR_STREAM_TYPE and isinstance(first.get("i"), int):
+            attrs.stream_type = int(first["i"])
+        elif attr_id == SSC_ATTR_SAMPLE_RATE:
+            for item in parsed_vals:
+                rate = item.get("f")
+                if isinstance(rate, float) and rate > 0.0:
+                    attrs.sample_rate = rate
+                    break
+    return attrs
+
+
+def decode_proximity_response(msg_id: int, buf: bytes) -> SscProximitySample | None:
+    if msg_id == SSC_MSG_REPORT_PROXIMITY:
+        near_raw = None
+        distance = 0
+        accuracy = 0
+        for field, wtype, value in pb_iter_fields(buf):
+            if field == 1 and wtype == 0 and isinstance(value, int):
+                near_raw = value
+            elif field == 2 and wtype == 0 and isinstance(value, int):
+                distance = value
+            elif field == 3 and wtype == 0 and isinstance(value, int):
+                accuracy = value
+        if near_raw not in (SSC_PROXIMITY_FAR, SSC_PROXIMITY_NEAR):
+            return None
+        return SscProximitySample(near=(near_raw == SSC_PROXIMITY_NEAR), distance=distance, accuracy=accuracy)
+    if msg_id == SSC_MSG_REPORT_MEASUREMENT:
+        raw_data = None
+        accuracy = 0
+        for field, wtype, value in pb_iter_fields(buf):
+            if field == 1 and wtype == 2 and isinstance(value, bytes) and raw_data is None:
+                raw_data = value
+            elif field == 2 and wtype == 0 and isinstance(value, int):
+                accuracy = value
+        if raw_data is not None and len(raw_data) >= 4:
+            (near_float,) = struct.unpack("<f", raw_data[:4])
+            near_int = int(near_float)
+            if near_int in (SSC_PROXIMITY_FAR, SSC_PROXIMITY_NEAR):
+                return SscProximitySample(near=(near_int == SSC_PROXIMITY_NEAR), distance=0, accuracy=accuracy)
+    return None
+
+
+# --- QMI message framing ---
+
+def encode_qmi_tlv(tlv_type: int, value: bytes) -> bytes:
+    return struct.pack("<BH", tlv_type, len(value)) + value
+
+
+def encode_qmi_ssc_control_request(txn_id: int, protobuf: bytes, *, report_type: int = QMI_SSC_REPORT_TYPE_LARGE) -> bytes:
+    data_tlv = encode_qmi_tlv(QMI_SSC_CONTROL_TLV_DATA, struct.pack("<H", len(protobuf)) + protobuf)
+    report_tlv = encode_qmi_tlv(QMI_SSC_CONTROL_TLV_REPORT_TYPE, struct.pack("<B", report_type))
+    payload = data_tlv + report_tlv
+    header = QMI_HEADER_STRUCT.pack(QMI_TYPE_REQUEST, txn_id & 0xFFFF, QMI_SSC_CONTROL_MSG_ID, len(payload))
+    return header + payload
+
+
+def parse_qmi_message(buf: bytes) -> tuple[int, int, int, dict[int, bytes]]:
+    if len(buf) < QMI_HEADER_STRUCT.size:
+        raise ValueError("QMI message shorter than 7-byte header")
+    msg_type, txn_id, msg_id, length = QMI_HEADER_STRUCT.unpack_from(buf, 0)
+    payload = buf[QMI_HEADER_STRUCT.size : QMI_HEADER_STRUCT.size + length]
+    if len(payload) < length:
+        raise ValueError("truncated QMI payload")
+    tlvs: dict[int, bytes] = {}
+    offset = 0
+    while offset + 3 <= len(payload):
+        tlv_type, tlv_len = struct.unpack_from("<BH", payload, offset)
+        offset += 3
+        if offset + tlv_len > len(payload):
+            raise ValueError(f"truncated QMI TLV 0x{tlv_type:02x}")
+        tlvs[tlv_type] = payload[offset : offset + tlv_len]
+        offset += tlv_len
+    return msg_type, txn_id, msg_id, tlvs
+
+
+def extract_ssc_indication_protobuf(msg_type: int, msg_id: int, tlvs: dict[int, bytes]) -> bytes | None:
+    if msg_type != QMI_TYPE_INDICATION:
+        return None
+    if msg_id not in (QMI_SSC_REPORT_SMALL_MSG_ID, QMI_SSC_REPORT_LARGE_MSG_ID):
+        return None
+    raw = tlvs.get(QMI_SSC_REPORT_TLV_DATA)
+    if not raw or len(raw) < 2:
+        return None
+    (pb_len,) = struct.unpack_from("<H", raw, 0)
+    if len(raw) < 2 + pb_len:
+        return None
+    return raw[2 : 2 + pb_len]
+
+
+# --- QRTR control helpers ---
+
+def encode_qrtr_new_lookup(service: int, instance: int = 0) -> bytes:
+    return QRTR_CTRL_STRUCT.pack(QRTR_TYPE_NEW_LOOKUP, service, instance, 0, 0)
+
+
+def parse_qrtr_ctrl_pkt(buf: bytes) -> tuple[int, int, int, int, int] | None:
+    if len(buf) < QRTR_CTRL_STRUCT.size:
+        return None
+    return QRTR_CTRL_STRUCT.unpack_from(buf, 0)
+
+
+def open_qrtr_socket() -> tuple[socket.socket, int]:
+    sock = socket.socket(AF_QIPCRTR, socket.SOCK_DGRAM, 0)
+    local_node = sock.getsockname()[0]
+    sock.bind((local_node, 0))
+    sock.setblocking(False)
+    return sock, local_node
+
+
+# --- SSC proximity client state machine ---
+
+class SscProximityClient:
+    """Async GLib-driven QRTR/QMI/Protobuf client for the SSC proximity sensor."""
+
+    def __init__(
+        self,
+        *,
+        on_availability: Callable[[bool], None],
+        on_proximity: Callable[[SscProximitySample], None],
+        socket_factory: Callable[[], tuple[socket.socket, tuple[int, int] | object]] | None = None,
+        registry_poll_ms: int = 1000,
+        discovery_retry_ms: int = 2000,
+    ) -> None:
+        self._on_availability = on_availability
+        self._on_proximity = on_proximity
+        self._socket_factory = socket_factory
+        self._registry_poll_ms = registry_poll_ms
+        self._discovery_retry_ms = discovery_retry_ms
+
+        self._sock: socket.socket | None = None
+        self._ctrl_addr: object = None
+        self._service_addr: object = None
+        self._watch_id: int = 0
+        self._timer_id: int = 0
+
+        self._txn_id: int = 0
+        self._registry_ready: bool = False
+        self._uid: SscUid | None = None
+        self._attrs: SscSensorAttributes | None = None
+        self._available: bool = False
+        self._wanted_enabled: bool = False
+        self._sensor_enabled: bool = False
+
+    @property
+    def available(self) -> bool:
+        return self._available
+
+    @property
+    def sensor_uid(self) -> SscUid | None:
+        return self._uid
+
+    @property
+    def sensor_attributes(self) -> SscSensorAttributes | None:
+        return self._attrs
+
+    def start(self) -> None:
+        if self._sock is not None:
+            return
+        if self._socket_factory is not None:
+            self._sock, self._ctrl_addr = self._socket_factory()
+        else:
+            sock, local_node = open_qrtr_socket()
+            self._sock = sock
+            self._ctrl_addr = (local_node, QRTR_PORT_CTRL)
+        self._watch_id = GLib.io_add_watch(
+            self._sock.fileno(),
+            GLib.PRIORITY_DEFAULT,
+            GLib.IOCondition.IN | GLib.IOCondition.ERR | GLib.IOCondition.HUP,
+            self._on_socket_ready,
+        )
+        self._send_lookup()
+
+    def stop(self) -> None:
+        if self._sensor_enabled and self._uid is not None and self._service_addr is not None:
+            try:
+                self._send_ssc(self._uid, SSC_MSG_DISABLE_REPORT, None)
+            except OSError:
+                pass
+        self._sensor_enabled = False
+        self._cancel_timer()
+        if self._watch_id:
+            GLib.source_remove(self._watch_id)
+            self._watch_id = 0
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        self._service_addr = None
+        self._set_available(False)
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._wanted_enabled = bool(enabled)
+        self._sync_sensor_state()
+
+    def _next_txn_id(self) -> int:
+        self._txn_id = (self._txn_id + 1) & 0xFFFF
+        if self._txn_id == 0:
+            self._txn_id = 1
+        return self._txn_id
+
+    def _cancel_timer(self) -> None:
+        if self._timer_id:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = 0
+
+    def _schedule_timer(self, delay_ms: int, fn: Callable[[], bool]) -> None:
+        self._cancel_timer()
+        self._timer_id = GLib.timeout_add(delay_ms, fn)
+
+    def _set_available(self, value: bool) -> None:
+        if self._available != value:
+            self._available = value
+            self._on_availability(value)
+
+    def _send_lookup(self) -> None:
+        if self._sock is None or self._ctrl_addr is None:
+            return
+        try:
+            self._sock.sendto(encode_qrtr_new_lookup(SSC_SERVICE_ID), self._ctrl_addr)
+        except OSError as exc:
+            log(f"QRTR lookup send failed: {exc}")
+            self._schedule_timer(self._discovery_retry_ms, self._retry_lookup)
+
+    def _retry_lookup(self) -> bool:
+        self._timer_id = 0
+        if self._service_addr is None:
+            self._send_lookup()
+        return False
+
+    def _send_ssc(self, uid: SscUid, msg_id: int, payload: bytes | None) -> None:
+        if self._sock is None or self._service_addr is None:
+            return
+        pb = encode_ssc_client_request(uid, msg_id, payload)
+        pkt = encode_qmi_ssc_control_request(self._next_txn_id(), pb)
+        self._sock.sendto(pkt, self._service_addr)
+
+    def _start_discovery(self) -> None:
+        self._registry_ready = False
+        self._uid = None
+        self._attrs = None
+        self._sensor_enabled = False
+        self._set_available(False)
+        self._poll_registry()
+
+    def _poll_registry(self) -> bool:
+        self._timer_id = 0
+        if self._service_addr is None or self._registry_ready:
+            return False
+        suid = SscUid(low=SSC_SUID_UID_LOW, high=SSC_SUID_UID_HIGH)
+        try:
+            self._send_ssc(suid, SSC_MSG_DISCOVER_SUID, encode_suid_request("registry"))
+        except OSError as exc:
+            log(f"registry poll failed: {exc}")
+        self._schedule_timer(self._registry_poll_ms, self._poll_registry)
+        return False
+
+    def _request_proximity_suid(self) -> bool:
+        self._timer_id = 0
+        if self._service_addr is None or self._uid is not None:
+            return False
+        suid = SscUid(low=SSC_SUID_UID_LOW, high=SSC_SUID_UID_HIGH)
+        try:
+            self._send_ssc(suid, SSC_MSG_DISCOVER_SUID, encode_suid_request("proximity"))
+        except OSError as exc:
+            log(f"proximity SUID discovery failed: {exc}")
+        self._schedule_timer(self._discovery_retry_ms, self._request_proximity_suid)
+        return False
+
+    def _request_attributes(self) -> bool:
+        self._timer_id = 0
+        if self._service_addr is None or self._uid is None or self._attrs is not None:
+            return False
+        try:
+            self._send_ssc(self._uid, SSC_MSG_GET_ATTRIBUTES, encode_attr_request())
+        except OSError as exc:
+            log(f"proximity attribute request failed: {exc}")
+        self._schedule_timer(self._discovery_retry_ms, self._request_attributes)
+        return False
+
+    def _sync_sensor_state(self) -> None:
+        if not self._available or self._uid is None or self._service_addr is None:
+            return
+        if self._wanted_enabled and not self._sensor_enabled:
+            stream_type = self._attrs.stream_type if self._attrs else SSC_STREAM_ON_CHANGE
+            sample_rate = self._attrs.sample_rate if self._attrs else 0.0
+            try:
+                if stream_type == SSC_STREAM_CONTINUOUS and sample_rate > 0.0:
+                    self._send_ssc(
+                        self._uid,
+                        SSC_MSG_ENABLE_CONTINUOUS,
+                        encode_enable_continuous_request(sample_rate),
+                    )
+                else:
+                    self._send_ssc(self._uid, SSC_MSG_ENABLE_ON_CHANGE, None)
+                self._sensor_enabled = True
+            except OSError as exc:
+                log(f"enable proximity failed: {exc}")
+        elif not self._wanted_enabled and self._sensor_enabled:
+            try:
+                self._send_ssc(self._uid, SSC_MSG_DISABLE_REPORT, None)
+            except OSError as exc:
+                log(f"disable proximity failed: {exc}")
+            self._sensor_enabled = False
+
+    def _on_socket_ready(self, _fd: int, condition: GLib.IOCondition) -> bool:
+        if self._sock is None:
+            return False
+        if condition & (GLib.IOCondition.ERR | GLib.IOCondition.HUP):
+            log("QRTR socket error/HUP; resetting")
+            self._reset_service()
+            return True
+        while True:
+            try:
+                data, addr = self._sock.recvfrom(65536)
+            except BlockingIOError:
+                return True
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    return True
+                log(f"QRTR recvfrom failed: {exc}")
+                self._reset_service()
+                return True
+            self._handle_packet(data, addr)
+
+    def _reset_service(self) -> None:
+        self._cancel_timer()
+        self._service_addr = None
+        self._registry_ready = False
+        self._uid = None
+        self._attrs = None
+        self._sensor_enabled = False
+        self._set_available(False)
+
+    def _handle_packet(self, data: bytes, addr: object) -> None:
+        is_ctrl = addr == self._ctrl_addr or (
+            isinstance(addr, tuple) and len(addr) == 2 and addr[1] == QRTR_PORT_CTRL
+        )
+        if is_ctrl:
+            ctrl = parse_qrtr_ctrl_pkt(data)
+            if ctrl is None:
+                return
+            cmd, service, _instance, node, port = ctrl
+            if cmd == QRTR_TYPE_NEW_SERVER and service == SSC_SERVICE_ID and port != 0:
+                new_addr = (node, port)
+                if self._service_addr != new_addr:
+                    log(f"discovered SSC service 0x{service:x} at node={node} port={port}")
+                    self._service_addr = new_addr
+                    self._start_discovery()
+            elif cmd == QRTR_TYPE_DEL_SERVER and service == SSC_SERVICE_ID:
+                if self._service_addr == (node, port) or self._service_addr is not None:
+                    log(f"lost SSC service 0x{service:x} at node={node} port={port}")
+                    self._reset_service()
+            return
+
+        try:
+            msg_type, _txn_id, msg_id, tlvs = parse_qmi_message(data)
+        except ValueError as exc:
+            log(f"ignoring malformed QMI packet: {exc}")
+            return
+
+        if msg_type == QMI_TYPE_RESPONSE and msg_id == QMI_SSC_CONTROL_MSG_ID:
+            res_blob = tlvs.get(QMI_SSC_CONTROL_TLV_RESULT)
+            if res_blob and len(res_blob) >= 4:
+                result, error = struct.unpack_from("<HH", res_blob, 0)
+                if result != 0:
+                    log(f"QMI SSC control error result={result} error={error}")
+            return
+
+        pb = extract_ssc_indication_protobuf(msg_type, msg_id, tlvs)
+        if pb is None:
+            return
+        try:
+            resp = decode_ssc_client_response(pb)
+        except ValueError as exc:
+            log(f"ignoring malformed SSC protobuf response: {exc}")
+            return
+
+        suid_uid = SscUid(low=SSC_SUID_UID_LOW, high=SSC_SUID_UID_HIGH)
+        for event in resp.events:
+            if resp.uid == suid_uid and event.msg_id == SSC_MSG_RESPONSE_SUID:
+                self._handle_suid_response(event.payload)
+            elif self._uid is not None and resp.uid == self._uid:
+                if event.msg_id == SSC_MSG_RESPONSE_GET_ATTRIBUTES:
+                    self._handle_attributes_response(event.payload)
+                elif event.msg_id in (SSC_MSG_REPORT_PROXIMITY, SSC_MSG_REPORT_MEASUREMENT):
+                    sample = decode_proximity_response(event.msg_id, event.payload)
+                    if sample is not None:
+                        self._on_proximity(sample)
+
+    def _handle_suid_response(self, payload: bytes) -> None:
+        try:
+            data_type, uids = decode_suid_response(payload)
+        except ValueError as exc:
+            log(f"invalid SUID response: {exc}")
+            return
+        if data_type == "registry":
+            if uids and not self._registry_ready:
+                self._registry_ready = True
+                self._cancel_timer()
+                log("SSC registry ready; discovering proximity sensor")
+                self._request_proximity_suid()
+            return
+        if data_type == "proximity":
+            if not uids:
+                log("SSC reported no proximity sensor yet; retrying")
+                return
+            if self._uid is None:
+                self._uid = uids[0]
+                self._cancel_timer()
+                log(f"discovered proximity UID high=0x{self._uid.high:016x} low=0x{self._uid.low:016x}")
+                self._request_attributes()
+
+    def _handle_attributes_response(self, payload: bytes) -> None:
+        try:
+            attrs = decode_attr_response(payload)
+        except ValueError as exc:
+            log(f"invalid proximity attributes: {exc}")
+            return
+        self._attrs = attrs
+        self._cancel_timer()
+        mode = "continuous" if attrs.stream_type == SSC_STREAM_CONTINUOUS else "on-change"
+        log(
+            f"proximity ready: name={attrs.name!r} vendor={attrs.vendor!r} "
+            f"available={attrs.available} stream={mode} rate={attrs.sample_rate}"
+        )
+        self._set_available(attrs.available)
+        self._sync_sensor_state()
+
+
+# --- D-Bus net.hadess.SensorProxy service ---
+
+class SensorProxyService:
+    """Export SSC proximity over net.hadess.SensorProxy for kiosk_proximity.py."""
+
+    def __init__(self, connection: Gio.DBusConnection, client: SscProximityClient | None = None) -> None:
+        self.connection = connection
+        self.client = client or SscProximityClient(
+            on_availability=self.on_availability_changed,
+            on_proximity=self.on_proximity_sample,
+        )
+        self._has_proximity = False
+        self._proximity_near = False
+        self._claimants: set[str] = set()
+        self._reg_id = 0
+        self._owner_sub_id = 0
+        self._name_own_id = 0
+
+        node_info = Gio.DBusNodeInfo.new_for_xml(SENSOR_PROXY_XML)
+        self._iface_info = node_info.interfaces[0]
+
+    @property
+    def has_proximity(self) -> bool:
+        return self._has_proximity
+
+    @property
+    def proximity_near(self) -> bool:
+        return self._proximity_near
+
+    @property
+    def claimants(self) -> frozenset[str]:
+        return frozenset(self._claimants)
+
+    def start(self, *, own_name: bool = True) -> None:
+        self._reg_id = self.connection.register_object(
+            SENSOR_PROXY_PATH,
+            self._iface_info,
+            self._handle_method_call,
+            self._handle_get_property,
+            None,
+        )
+        self._owner_sub_id = self.connection.signal_subscribe(
+            DBUS_DAEMON_NAME,
+            DBUS_DAEMON_NAME,
+            "NameOwnerChanged",
+            DBUS_DAEMON_PATH,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_name_owner_changed,
+        )
+        if own_name:
+            self._name_own_id = Gio.bus_own_name_on_connection(
+                self.connection,
+                SENSOR_PROXY_NAME,
+                Gio.BusNameOwnerFlags.NONE,
+                self._on_name_acquired,
+                self._on_name_lost,
+            )
+        self.client.start()
+
+    def stop(self) -> None:
+        self.client.stop()
+        if self._name_own_id:
+            Gio.bus_unown_name(self._name_own_id)
+            self._name_own_id = 0
+        if self._owner_sub_id:
+            self.connection.signal_unsubscribe(self._owner_sub_id)
+            self._owner_sub_id = 0
+        if self._reg_id:
+            self.connection.unregister_object(self._reg_id)
+            self._reg_id = 0
+
+    def _on_name_acquired(self, _conn: Gio.DBusConnection, name: str) -> None:
+        log(f"acquired D-Bus name {name}")
+
+    def _on_name_lost(self, _conn: Gio.DBusConnection, name: str) -> None:
+        log(f"lost D-Bus name {name} (another sensor proxy owns it)")
+        if self._claimants:
+            self._claimants.clear()
+            self.client.set_enabled(False)
+            if self._proximity_near:
+                self._proximity_near = False
+                self._emit_properties_changed({"ProximityNear": GLib.Variant("b", False)})
+
+    def _emit_properties_changed(self, changed: dict[str, GLib.Variant]) -> None:
+        if not changed:
+            return
+        self.connection.emit_signal(
+            None,
+            SENSOR_PROXY_PATH,
+            DBUS_PROPERTIES_IFACE,
+            "PropertiesChanged",
+            GLib.Variant("(sa{sv}as)", (SENSOR_PROXY_NAME, changed, [])),
+        )
+
+    def on_availability_changed(self, available: bool) -> None:
+        changed: dict[str, GLib.Variant] = {}
+        if self._has_proximity != available:
+            self._has_proximity = available
+            changed["HasProximity"] = GLib.Variant("b", available)
+        if not available and self._proximity_near:
+            self._proximity_near = False
+            changed["ProximityNear"] = GLib.Variant("b", False)
+        self._emit_properties_changed(changed)
+
+    def on_proximity_sample(self, sample: SscProximitySample) -> None:
+        if not self._claimants:
+            return
+        if self._proximity_near != sample.near:
+            self._proximity_near = sample.near
+            log(f"proximity={'NEAR' if sample.near else 'FAR'} distance={sample.distance} accuracy={sample.accuracy}")
+            self._emit_properties_changed({"ProximityNear": GLib.Variant("b", sample.near)})
+
+    def _on_name_owner_changed(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        _signal: str,
+        params: GLib.Variant,
+    ) -> None:
+        name, _old_owner, new_owner = params.unpack()
+        if not new_owner and name in self._claimants:
+            self._release_sender(name)
+
+    def _claim_sender(self, sender: str) -> None:
+        was_empty = not self._claimants
+        self._claimants.add(sender)
+        if was_empty:
+            self.client.set_enabled(True)
+
+    def _release_sender(self, sender: str) -> None:
+        if sender not in self._claimants:
+            return
+        self._claimants.discard(sender)
+        if not self._claimants:
+            self.client.set_enabled(False)
+            if self._proximity_near:
+                self._proximity_near = False
+                self._emit_properties_changed({"ProximityNear": GLib.Variant("b", False)})
+
+    def _handle_method_call(
+        self,
+        _conn: Gio.DBusConnection,
+        sender: str,
+        _path: str,
+        _iface: str,
+        method: str,
+        _params: GLib.Variant,
+        invocation: Gio.DBusMethodInvocation,
+    ) -> None:
+        if method == "ClaimProximity":
+            self._claim_sender(sender)
+            invocation.return_value(None)
+        elif method == "ReleaseProximity":
+            self._release_sender(sender)
+            invocation.return_value(None)
+        elif method in ("ClaimAccelerometer", "ReleaseAccelerometer", "ClaimLight", "ReleaseLight"):
+            invocation.return_value(None)
+        else:
+            invocation.return_dbus_error(
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                f"Unknown method: {method}",
+            )
+
+    def _handle_get_property(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        prop: str,
+    ) -> GLib.Variant:
+        values = {
+            "HasAccelerometer": GLib.Variant("b", False),
+            "AccelerometerOrientation": GLib.Variant("s", "undefined"),
+            "AccelerometerTilt": GLib.Variant("s", "undefined"),
+            "HasAmbientLight": GLib.Variant("b", False),
+            "LightLevelUnit": GLib.Variant("s", "lux"),
+            "LightLevel": GLib.Variant("d", 0.0),
+            "HasProximity": GLib.Variant("b", self._has_proximity),
+            "ProximityNear": GLib.Variant("b", self._proximity_near),
+        }
+        return values[prop]
+
+
+def run_probe(timeout_s: float) -> int:
+    loop = GLib.MainLoop()
+    result = {"available": False, "sample": None}
+
+    def on_avail(avail: bool) -> None:
+        result["available"] = avail
+        if avail:
+            client.set_enabled(True)
+
+    def on_prox(sample: SscProximitySample) -> None:
+        result["sample"] = sample
+        print(
+            f"PROXIMITY near={sample.near} distance={sample.distance} accuracy={sample.accuracy}",
+            flush=True,
+        )
+        loop.quit()
+
+    def on_timeout() -> bool:
+        loop.quit()
+        return False
+
+    client = SscProximityClient(on_availability=on_avail, on_proximity=on_prox)
+    client.start()
+    GLib.timeout_add(int(timeout_s * 1000), on_timeout)
+    try:
+        loop.run()
+    finally:
+        client.stop()
+    if result["sample"] is not None:
+        return 0
+    if result["available"]:
+        print("PROXIMITY available=True sample=timeout", file=sys.stderr, flush=True)
+        return 2
+    print("PROXIMITY unavailable", file=sys.stderr, flush=True)
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Chariox Qualcomm SSC proximity D-Bus bridge")
+    parser.add_argument("--bus", choices=("system", "session"), default="system")
+    parser.add_argument("--probe", action="store_true", help="Discover SSC proximity, read one sample, and exit")
+    parser.add_argument("--timeout", type=float, default=15.0, help="Probe timeout in seconds")
+    args = parser.parse_args(argv)
+
+    if args.probe:
+        return run_probe(args.timeout)
+
+    bus_type = Gio.BusType.SYSTEM if args.bus == "system" else Gio.BusType.SESSION
+    conn = Gio.bus_get_sync(bus_type, None)
+    service = SensorProxyService(conn)
+    loop = GLib.MainLoop()
+
+    def stop(*_args: object) -> bool:
+        loop.quit()
+        return False
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, stop)
+
+    try:
+        service.start()
+    except OSError as exc:
+        log(f"cannot start SSC proximity bridge: {exc}")
+        service.stop()
+        return 1
+    try:
+        loop.run()
+    finally:
+        service.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

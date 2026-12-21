@@ -33,7 +33,7 @@ cd /tmp/fake
 if [[ $1 == --user ]]; then shift; fi
 unit=${!#}
 case "$1" in
- show) if [[ ($unit == chariox-sim-provision.service || $unit == chariox-link-watch.service || $unit == chariox-touch-boost.service) && ! -f /etc/systemd/system/$unit ]]; then echo not-found; else echo loaded; fi;;
+ show) if [[ ($unit == chariox-sim-provision.service || $unit == chariox-link-watch.service || $unit == chariox-touch-boost.service || $unit == chariox-ssc-proximity.service) && ! -f /etc/systemd/system/$unit ]]; then echo not-found; else echo loaded; fi;;
  is-enabled) if [[ -f $unit.enabled ]]; then echo enabled; else echo disabled; exit 1; fi;;
  is-active) if [[ -f $unit.active ]]; then echo active; else echo inactive; exit 3; fi;;
  enable) touch "$unit.enabled";;
@@ -62,6 +62,8 @@ if ./provision-phone.sh --update --user mobian > /tmp/first 2>&1; then exit 1; f
 grep -F 'exit status 9' /tmp/first || { tail -20 /tmp/first; exit 1; }
 ! grep -q 'Rollback incomplete' /tmp/first || exit 1
 test ! -e /etc/systemd/system/chariox-sim-provision.service
+test ! -e /etc/systemd/system/chariox-ssc-proximity.service
+test ! -e /etc/dbus-1/system.d/50-chariox-ssc-proximity.conf
 test ! -e /etc/udev/rules.d/70-chariox-volume-keys.rules
 test "$(wc -l < /tmp/udevadm.log)" = 6
 grep -x old /home/mobian/.local/bin/chariox-kernel
@@ -83,6 +85,13 @@ test "$(stat -c %U:%a /etc/udev/rules.d/70-chariox-volume-keys.rules)" = root:64
 test "$(wc -l < /tmp/udevadm.log)" = 3
 cmp network/chariox-sim-provision /usr/local/libexec/chariox/chariox-sim-provision
 cmp network/chariox-sim-provision.service /etc/systemd/system/chariox-sim-provision.service
+cmp sensors/chariox-ssc-proximity /usr/local/libexec/chariox/chariox-ssc-proximity
+cmp sensors/chariox-ssc-proximity.service /etc/systemd/system/chariox-ssc-proximity.service
+cmp sensors/50-chariox-ssc-proximity.conf /etc/dbus-1/system.d/50-chariox-ssc-proximity.conf
+test -e /tmp/fake/chariox-ssc-proximity.service.active
+test -e /tmp/fake/chariox-ssc-proximity.service.enabled
+test "$(stat -c %U:%a /usr/local/libexec/chariox/chariox-ssc-proximity)" = root:755
+test "$(stat -c %U:%a /etc/dbus-1/system.d/50-chariox-ssc-proximity.conf)" = root:644
 test -e /tmp/fake/chariox-sim-provision.service.active
 test -e /tmp/fake/chariox-sim-provision.service.enabled
 test "$(stat -c %U:%a /usr/local/libexec/chariox/chariox-sim-provision)" = root:755

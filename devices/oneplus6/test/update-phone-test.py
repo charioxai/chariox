@@ -562,6 +562,56 @@ class PhoneUpdate(unittest.TestCase):
         self.apply()
         self.assertFalse(self.system.actions)
 
+    def test_ssc_proximity_ships_and_rolls_back_together(self):
+        sensors = self.bundle / "sensors"
+        sensors.mkdir(parents=True, exist_ok=True)
+        (sensors / "chariox-ssc-proximity").write_bytes(b"#!/usr/bin/python3 -I\n")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        with self.assertRaisesRegex(ValueError, "Missing application files.*chariox-ssc-proximity.service"):
+            self.apply()
+        self.assertFalse(self.system.actions)
+
+        (sensors / "chariox-ssc-proximity.service").write_bytes(b"[Unit]\nDescription=SSC proximity\n")
+        (sensors / "50-chariox-ssc-proximity.conf").write_bytes(b"<busconfig/>\n")
+        (sensors / "install-ssc-proximity.sh").write_bytes(b"#!/usr/bin/env bash\n")
+        self.manifest()
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+
+        program = self.helper.parent / "chariox-ssc-proximity"
+        unit = self.unit.parent / "chariox-ssc-proximity.service"
+        dbus_conf = self.phone / "etc/dbus-1/system.d/50-chariox-ssc-proximity.conf"
+        self.system.failure = ("chariox-ssc-proximity", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertFalse(program.exists())
+        self.assertFalse(unit.exists())
+        self.assertFalse(dbus_conf.exists())
+        self.assertNotIn("chariox-ssc-proximity", self.system.enabled)
+        self.assertNotIn("chariox-ssc-proximity", self.system.running)
+
+        self.apply()
+        self.assertEqual(program.read_bytes(), b"#!/usr/bin/python3 -I\n")
+        self.assertEqual(program.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(unit.read_bytes(), b"[Unit]\nDescription=SSC proximity\n")
+        self.assertEqual(unit.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(dbus_conf.read_bytes(), b"<busconfig/>\n")
+        self.assertEqual(dbus_conf.stat().st_mode & 0o777, 0o644)
+        self.assertIn("chariox-ssc-proximity", self.system.running & self.system.enabled)
+        self.system.actions.clear()
+        self.apply()
+        self.assertFalse(self.system.actions)
+
+    def test_warns_clearly_when_hexagonrpcd_is_missing_on_sdsp_device(self):
+        buf = io.StringIO()
+        self.assertFalse(update.warn_missing_sensor_daemon(has_sdsp=False, which=lambda _: None, stream=buf))
+        self.assertEqual(buf.getvalue(), "")
+        self.assertFalse(update.warn_missing_sensor_daemon(has_sdsp=True, which=lambda _: "/usr/bin/hexagonrpcd", stream=buf))
+        self.assertEqual(buf.getvalue(), "")
+        self.assertTrue(update.warn_missing_sensor_daemon(has_sdsp=True, which=lambda _: None, stream=buf))
+        self.assertIn("hexagonrpcd", buf.getvalue())
+        self.assertIn("apt-get install -y --no-install-recommends hexagonrpcd", buf.getvalue())
+
     def test_every_committed_bundle_file_is_mapped_by_verify_bundle(self):
         bundle_src = PHONE / "bundle"
         for src in sorted(bundle_src.rglob("*")):
@@ -637,9 +687,11 @@ class PhoneUpdate(unittest.TestCase):
             patch.object(update, "service_manager", return_value=self.system),
             patch.object(update, "apply") as mock_apply,
             patch.object(update, "warn_missing_browser_desktop_tools") as mock_warn,
+            patch.object(update, "warn_missing_sensor_daemon") as mock_sensor_warn,
         ):
             update.main()
         mock_warn.assert_called_once_with()
+        mock_sensor_warn.assert_called_once_with()
         mock_apply.assert_called_once()
 
 
