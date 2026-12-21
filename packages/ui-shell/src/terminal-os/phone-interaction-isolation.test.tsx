@@ -2353,3 +2353,34 @@ test("1394 Wave 38: useWindowPopouts and useWindowClose return referentially sta
   const [c1, c2] = [closeSnaps[0]!, closeSnaps[closeSnaps.length - 1]!]
   assert.equal(c1.requestClose, c2.requestClose, "windowClose.requestClose must stay stable across re-renders")
 })
+
+test("1394 Wave 39: PhoneWindow, MessagesWindow, and ContactsWindow are memoized and PhoneKeypad fires on clean touchend", async t => {
+  const { PhoneWindow } = await import("./programs/phone/phone-window.js")
+  const { MessagesWindow } = await import("./programs/messages/messages-window.js")
+  const { ContactsWindow } = await import("./programs/contacts/contacts-window.js")
+  const { PhoneKeypad } = await import("./programs/phone/phone-keypad.js")
+
+  assert.equal((PhoneWindow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.equal((MessagesWindow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.equal((ContactsWindow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  const digits: string[] = []
+  await act(async () => root.render(<PhoneKeypad mode="dial" press={digit => digits.push(digit)} />))
+  const key5 = host.querySelector<HTMLButtonElement>('[data-dial-key="5"]')!
+  assert.ok(key5, "expected dial key 5")
+  const ts = new window.Event("touchstart", { bubbles: true, cancelable: true })
+  Object.assign(ts, { touches: [{ identifier: 1, clientX: 60, clientY: 60 }], changedTouches: [{ identifier: 1, clientX: 60, clientY: 60 }] })
+  key5.dispatchEvent(ts)
+  const te = new window.Event("touchend", { bubbles: true, cancelable: true })
+  Object.assign(te, { touches: [], changedTouches: [{ identifier: 1, clientX: 60, clientY: 60 }] })
+  await act(async () => { key5.dispatchEvent(te) })
+  assert.deepEqual(digits, ["5"], "PhoneKeypad must emit digit synchronously on clean touchend")
+})

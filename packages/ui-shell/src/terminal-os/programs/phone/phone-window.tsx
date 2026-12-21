@@ -2,7 +2,7 @@
 // Built-in Phone window (rows 1038, 1145): iOS-style floating bottom pill (Calls / Contacts / Keypad
 // + Search), shared iOS Contacts view on the kernel Contacts service (`Device.Contacts`), keypad
 // dialing, call log with missed badge, and live in-call screen (mute, speaker, DTMF, hang up, take over).
-import { useContext, useEffect, useMemo, useState } from "react"
+import { memo, useContext, useEffect, useMemo, useState } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
   type CallSnapshot,
@@ -79,7 +79,7 @@ function connectionFailure(call: CallSnapshot | undefined): string | null {
   }
 }
 
-export function PhoneWindow({
+export const PhoneWindow = memo(function PhoneWindow({
   navigator,
   client: injectedClient,
   contactsClient: injectedContactsClient,
@@ -577,4 +577,4 @@ export function PhoneWindow({
       ) : null}
     </div>
   )
-}
+})

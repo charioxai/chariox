@@ -2,7 +2,7 @@
 // Built-in Messages App window (row 1039): cellular SMS threads per contact/number,
 // Contacts picker via Device.Contacts (o#2105), unread badges, inline "Sent by <Agent>"
 // attribution, failed-send inline retry, and incoming-SMS rules.
-import { Fragment, useEffect, useMemo, useRef, useState } from "react"
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
 import {
   dictationSetupKey,
   insertDictatedWords,
@@ -72,10 +72,10 @@ function threadLabel(thread: SmsThreadSummary): string {
   return thread.contact_name || formatPeer(thread.peer)
 }
 
-export function MessagesWindow(props: MessagesWindowProps) {
+export const MessagesWindow = memo(function MessagesWindow(props: MessagesWindowProps) {
   useHeadStyle("messages-program", messagesProgramStyles)
   return <KernelMessagesWindow key={props.client?.kernelId ?? props.initial} {...props} />
-}
+})
 
 function KernelMessagesWindow({
   navigator,

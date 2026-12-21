@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Standalone Contacts app window (row 1145): opens the shared iOS Contacts view on the kernel
 // Contacts service (`Device.Contacts`) — works on any machine with Contacts, even without a modem.
-import { useContext } from "react"
+import { memo, useContext } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import type { KernelContactsClient, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { useContactsData } from "../../data/use-contacts-client.js"
@@ -21,7 +21,7 @@ export interface ContactsWindowProps {
   readonly onInitialImportHandled?: () => void
 }
 
-export function ContactsWindow({
+export const ContactsWindow = memo(function ContactsWindow({
   navigator,
   client: injectedClient,
   initial,
@@ -59,4 +59,4 @@ export function ContactsWindow({
       />
     </div>
   )
-}
+})
