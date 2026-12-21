@@ -7,7 +7,14 @@ export function RoomBoundBrowser(props:RoomBrowserPageProps) {
   const outer=useRef<HTMLDivElement>(null),opened=useRef(false),[scale,setScale]=useState(0)
   useEffect(()=>{
     const element=outer.current!
-    const update=(width:number,height:number)=>setScale(Math.min(1,width/props.region.viewport_width,height/props.region.viewport_height))
+    const update=(width:number,height:number)=>{
+      if(width<=0||height<=0)return
+      setScale(Math.min(1,width/props.region.viewport_width,height/props.region.viewport_height))
+    }
+    if(typeof ResizeObserver!=="function"){
+      update(element.clientWidth,element.clientHeight)
+      return
+    }
     const observer=new ResizeObserver(entries=>{
       const entry=entries[entries.length-1]
       const box=entry?.contentBoxSize?.[0]
@@ -16,7 +23,6 @@ export function RoomBoundBrowser(props:RoomBrowserPageProps) {
       else update(element.clientWidth,element.clientHeight)
     })
     observer.observe(element)
-    update(element.clientWidth,element.clientHeight)
     return()=>observer.disconnect()
   },[props.region.viewport_width,props.region.viewport_height])
   return <div ref={outer} data-room-bound-browser style={{width:"100%",height:"100%",overflow:"hidden"}}><div style={{width:props.region.viewport_width,height:props.region.viewport_height,transform:`scale(${scale})`,transformOrigin:"top left"}}><RoomBoundBrowserPage {...props} onError={message=>reportUiError("room-browser",message)} key={JSON.stringify([props.binding,props.region.generation,props.region.document_id])} onPaint={()=>{if(opened.current||!props.focused)return;const tile=outer.current?.closest(".room-view-surface");if(tile&&!tile.classList.contains("view-focused"))return;opened.current=true;outer.current?.querySelector("canvas")?.focus({preventScroll:true})}}/></div></div>

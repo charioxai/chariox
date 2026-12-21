@@ -12836,3 +12836,60 @@ test("1394 Wave 139: CallTranscript and CallerHeading reuse one ResizeObserver a
     window.ResizeObserver = prevWinRO
   }
 })
+
+test("1394 Wave 140: RoomBoundBrowser defers mount sizing to ResizeObserver and preserves scale across hidden 0x0 resizes", async () => {
+  const { RoomBoundBrowser } = await import("./room-bound-browser.js")
+  const prevRO = globalThis.ResizeObserver
+  const prevWinRO = window.ResizeObserver
+  let callback: ResizeObserverCallback | null = null
+  class MockRO implements ResizeObserver {
+    constructor(cb: ResizeObserverCallback) { callback = cb }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  globalThis.ResizeObserver = MockRO as unknown as typeof ResizeObserver
+  window.ResizeObserver = MockRO as unknown as typeof ResizeObserver
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  let clientWidthReads = 0
+  const origDesc = Object.getOwnPropertyDescriptor(window.Element.prototype, "clientWidth")
+  Object.defineProperty(window.Element.prototype, "clientWidth", {
+    configurable: true,
+    get() {
+      if ((this as HTMLElement).hasAttribute?.("data-room-bound-browser")) clientWidthReads += 1
+      return origDesc?.get ? origDesc.get.call(this) : 0
+    },
+  })
+
+  try {
+    const props = {
+      binding: { session_id: "s1", environment_id: "e1" },
+      region: { tab_id: "t1", generation: 1, document_id: "d1", viewport_width: 800, viewport_height: 600, rect: { x: 0, y: 0, width: 800, height: 600 } },
+      focused: false,
+      context: { attachment: () => ({}), interactionId: "i1" } as never,
+      host: { openBoundRoomBrowserPage: () => new Promise(() => {}) } as never,
+      kernelId: "k1" as never,
+    } as unknown as Parameters<typeof RoomBoundBrowser>[0]
+    await act(async () => { root.render(<RoomBoundBrowser {...props} />) })
+    assert.equal(clientWidthReads, 0, "RoomBoundBrowser must defer initial sizing to ResizeObserver when available")
+    const outer = host.querySelector<HTMLElement>("[data-room-bound-browser]")!
+    const inner = outer.firstElementChild as HTMLElement
+    await act(async () => {
+      callback?.([{ target: outer, contentBoxSize: [{ inlineSize: 400, blockSize: 300 }] } as unknown as ResizeObserverEntry], {} as ResizeObserver)
+    })
+    assert.equal(inner.style.transform, "scale(0.5)")
+    await act(async () => {
+      callback?.([{ target: outer, contentBoxSize: [{ inlineSize: 0, blockSize: 0 }] } as unknown as ResizeObserverEntry], {} as ResizeObserver)
+    })
+    assert.equal(inner.style.transform, "scale(0.5)", "RoomBoundBrowser must preserve scale across hidden 0x0 ResizeObserver updates")
+  } finally {
+    if (origDesc) Object.defineProperty(window.Element.prototype, "clientWidth", origDesc)
+    await act(async () => { root.unmount() })
+    host.remove()
+    globalThis.ResizeObserver = prevRO
+    window.ResizeObserver = prevWinRO
+  }
+})

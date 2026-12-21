@@ -106,6 +106,7 @@ export function InteractionBrowserRegion({ region, roomBinding, browser, onOpenF
     const body = popup?.querySelector<HTMLElement>(".app-popup-body")
     const num = (value: string) => { const parsed = parseFloat(value); return Number.isFinite(parsed) ? parsed : 0 }
     const resize = () => {
+      if (element.ownerDocument.hidden || element.closest("[hidden]")) return
       let available = fallbackCropMax()
       if (popup) {
         const popupStyle = window.getComputedStyle(popup)
@@ -147,8 +148,18 @@ export function InteractionBrowserRegion({ region, roomBinding, browser, onOpenF
   }, [browser.host, browser.kernelId,roomBinding?.session_id,roomBinding?.environment_id])
   useEffect(() => {
     const element = host.current!
-    const resize = () => setWidth(element.clientWidth)
-    const observer = new ResizeObserver(resize); observer.observe(element); resize()
+    const apply = (next: number) => { if (next > 0) setWidth(next) }
+    if (typeof ResizeObserver !== "function") {
+      apply(element.clientWidth)
+      return
+    }
+    const observer = new ResizeObserver(entries => {
+      const entry = entries[entries.length - 1]
+      const box = entry?.contentBoxSize?.[0]
+      const next = box ? box.inlineSize : entry?.contentRect ? entry.contentRect.width : element.clientWidth
+      apply(next)
+    })
+    observer.observe(element)
     return () => observer.disconnect()
   }, [])
   useEffect(() => {

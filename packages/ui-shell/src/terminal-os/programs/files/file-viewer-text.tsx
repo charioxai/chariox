@@ -118,7 +118,7 @@ export function TextPane({ paged, info, name, language, line = null }: { readonl
   // Pages come and go at either end; the text the person is reading stays where it is on the screen.
   useLayoutEffect(() => {
     const element = scroller.current
-    if (!element || pages.length === 0) return
+    if (!element || pages.length === 0 || element.closest("[hidden]")) return
     if (error !== null) wantEnd.current = false
     const heights = heightsOf(element), before = layout.current
     layout.current = { first, heights }
