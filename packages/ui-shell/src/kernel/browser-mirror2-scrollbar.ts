@@ -516,8 +516,19 @@ function replaceAmpersand(selector: string, replacement: string): string {
   }
   return out
 }
-// A skin rule's element is what matches() can answer: `body:has(.x)::-webkit-scrollbar` -> `body:has(.x)`.
-const subject = (selector: string) => selector.replace(/::-webkit-scrollbar[\w-]*(?=\s*(,|$))/g, '')
+// A skin rule's element is what matches() can answer: `body:has(.x)::-webkit-scrollbar:vertical` -> `body:has(.x)`,
+// universal `::-webkit-scrollbar` -> `*`, and combinator-preceded `.dark > ::-webkit-scrollbar` -> `.dark > *`.
+const SCROLLBAR_PSEUDO_TAIL = /::-webkit-scrollbar[\w-]*(?::[a-zA-Z-]+(?:\([^)]*\))?)*\s*$/
+const subject = (selector: string): string => {
+  if (!selector.includes('::-webkit-scrollbar')) return selector
+  return splitList(selector).map(item => {
+    if (!SCROLLBAR_PSEUDO_TAIL.test(item)) return item
+    const stripped = item.replace(SCROLLBAR_PSEUDO_TAIL, '')
+    const trimmed = stripped.trimEnd()
+    if (!trimmed || /[>+~]$/.test(trimmed) || stripped.length > trimmed.length) return `${trimmed}${trimmed ? ' ' : ''}*`
+    return trimmed
+  }).join(', ')
+}
 function gutterRule(selector: string, style: CSSStyleDeclaration): boolean {
   if (selector.includes('-webkit-scrollbar')) return true
   // The `all` shorthand resets scrollbar-width, scrollbar-color and display too.
