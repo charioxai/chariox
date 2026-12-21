@@ -35,10 +35,20 @@ class DesktopEnvSelkiesX11GuardsTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ValueError, "private desktop binding"):
                     desktop_env.desktop_environment()
 
-            # DBus multi-address/parameter separators (',' / ';' / DEL) and invalid UTF-8 are refused.
+            # Real dbus-run-session format (`unix:path=...,guid=<32 hex>`) is accepted.
+            real_dbus = "unix:path=/tmp/dbus-AbCdEf1234,guid=0123456789abcdef0123456789abcdef"
+            addr.write_text(real_dbus)
+            addr.chmod(0o600)
+            with patch.dict(os.environ, {"CHARIOX_SLICE_PRIVATE_ROOT": str(root)}, clear=False):
+                env = desktop_env.desktop_environment()
+                self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], real_dbus)
+
+            # DBus multi-address separators, invalid/unknown params, DEL, and invalid UTF-8 are refused.
             for payload in (
                 b"unix:abstract=ok;tcp:host=evil",
-                b"unix:abstract=ok,guid=1234",
+                b"unix:path=/tmp/ok,guid=not-32-hex",
+                b"unix:path=/tmp/ok,unknown=1",
+                b"unix:path=/tmp/ok,abstract=/tmp/other",
                 b"unix:abstract=bad\x7fbus",
                 b"\xff\xfe",
             ):

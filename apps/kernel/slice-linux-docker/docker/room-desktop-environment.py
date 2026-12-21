@@ -7,6 +7,31 @@ import sys
 import time
 
 
+def _valid_unix_dbus_address(address):
+    if not isinstance(address, str) or not address.startswith('unix:') or len(address) > 480:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7f or ch == ';' for ch in address):
+        return False
+    params = {}
+    for entry in address[len('unix:'):].split(','):
+        if '=' not in entry:
+            return False
+        key, value = entry.split('=', 1)
+        if not value or key in params:
+            return False
+        params[key] = value
+    has_path = 'path' in params
+    has_abstract = 'abstract' in params
+    if has_path == has_abstract:
+        return False
+    allowed = {'path', 'abstract', 'guid'}
+    if not set(params).issubset(allowed):
+        return False
+    if 'guid' in params and not re.fullmatch(r'[0-9a-fA-F]{32}', params['guid']):
+        return False
+    return True
+
+
 def desktop_environment():
     private = os.environ.get('CHARIOX_SLICE_PRIVATE_ROOT')
     runtime = Path(private) / 'runtime' if private else Path(os.environ.get('CHARIOX_SLICE_ROOT', '/opt/chariox-slice')) / 'private'
@@ -27,7 +52,7 @@ def desktop_environment():
             address = raw.decode('utf-8')
         except UnicodeDecodeError:
             raise ValueError('invalid desktop binding') from None
-        if not re.fullmatch(r'unix:(?:path|abstract)=[^\x00-\x20\x7f,;]{1,480}', address):
+        if not _valid_unix_dbus_address(address):
             raise ValueError('invalid desktop binding')
     finally:
         os.close(fd)
