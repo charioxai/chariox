@@ -908,4 +908,15 @@ pub use workspace::*;
 /// `RevokeAppAgentPermission` -> `AppAgentPermissions` list and end the kept answers (`AppAgentPermissionSummary`).
 /// Local 1042 (row 1439): machine-local owner UI continuity state (`ReadLocalUiState` -> `LocalUiStateSnapshot`,
 /// `SaveLocalUiState` -> `LocalUiStateSaved`) carrying Desk order/selection and unsent composer drafts across origins.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1042;
+/// Local 1051 (L22 union, Relay peer 469): consolidates L22 protocol additions above L21.1 (1042):
+/// - o#2918 (MH-4): sealed screen offer WebRTC grant without relay (originally 1045 / peer 466-468).
+/// - o#2371 (row 1256): `HideSubAgents` -> `SubAgentsHidden`, `AgentTreeNode.hidden`, optional `attachment_id` on `CancelAgentWake` / `CancelAgentWait`.
+/// - o#2566 (row 1291): `CreateSessionRequest.no_default_agent` and optional `SessionCreated.agent`.
+/// - o#2691 (row 1141): `ApproveRemoteMachineRequest.forgotten_only` for local and gateway-forwarded `machines undo_forget`.
+/// - o#2749: Settings default remote-job policy (`SettingsDefaultRemoteJobPolicy`).
+/// - o#2784: `machines.status` `request_id` lookup on `MachineAcquisitionRequest::Status`.
+/// - o#2872 (row 1386): optional non-PII `LockScreenCard.origin_label`.
+/// - o#2225 (row 303): optional `KernelProcessHealthSnapshot.cpu` (`KernelCpuAttributionSnapshot`, originally 1048).
+/// - o#2245 (row 834): optional `MachineOption.architecture` and `MachineAcquisitionRequest::Options.architecture` filter (originally 1049; >=1049 satisfies Cloud gate).
+/// - o#2524 (row 1281): versioned read-only `CallServiceStatus.default_system_prompt` (`CallDefaultSystemPrompt`, originally 1050).
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1051;
