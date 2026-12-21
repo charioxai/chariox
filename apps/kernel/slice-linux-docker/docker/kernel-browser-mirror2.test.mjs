@@ -7820,3 +7820,31 @@ test('Row 1449: observer sheetChanged (CSS.enable initial flush / imports) does 
   assert.equal(d4.sheets[0].url, 'https://cdn.example.test/app-v2.css');
   obs.dispose();
 });
+
+// Row 1448: a byte_budget/node_budget refusal unparks only the refusing viewer's parked Tab display at once.
+test('a size fallback unparks the same viewer\'s parked Tab display without a viewer round trip', () => {
+  const display = (tab_id, observed_by, viewParked, tabDisplay = true) => ({
+    subscription_id: `${tab_id}:${observed_by}:${viewParked}:${tabDisplay}`, tab_id, observed_by, tabDisplay, viewParked, watchParked: false, expires: 0,
+    get parked() { return Boolean(this.viewParked || this.watchParked); },
+    park(parked) { this.viewParked = parked; },
+  });
+  const mine = display('t', 'viewer', true), otherTab = display('u', 'viewer', true), otherViewer = display('t', 'agent', true), region = display('t', 'viewer', true, false);
+  const governed = [], armed = [], timings = [];
+  const host = {
+    displays: new Map([mine, otherTab, otherViewer, region].map(d => [d.subscription_id, d])),
+    cpuGovernor: { setParked: (id, parked) => governed.push([id, parked]) },
+    armDisplayExpiry: d => armed.push(d),
+    timing: name => timings.push(name),
+  };
+  const mirror = new Mirror2({ host });
+  mirror.unparkForFallback('t', 'viewer');
+  assert.equal(mine.parked, false);
+  assert.ok(mine.expires > Date.now());
+  assert.deepEqual(governed, [[mine.subscription_id, false]]);
+  assert.deepEqual(armed, [mine]);
+  assert.deepEqual(timings, ['mirror2_fallback_unpark']);
+  for (const d of [otherTab, otherViewer, region]) assert.equal(d.parked, true);
+  // An already-unparked display is left alone.
+  mirror.unparkForFallback('t', 'viewer');
+  assert.equal(armed.length, 1);
+});
