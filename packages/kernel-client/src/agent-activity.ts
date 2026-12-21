@@ -310,7 +310,9 @@ export function agentRuntimeActiveTurnIsBusy(activeTurn: unknown): boolean {
   if (!activeTurn || typeof activeTurn !== "object" || Array.isArray(activeTurn)) {
     return false
   }
-  const rawStatus = (activeTurn as { readonly status?: unknown }).status
+  const rawStatus = Object.hasOwn(activeTurn, "status")
+    ? (activeTurn as { readonly status?: unknown }).status
+    : undefined
   const status = normalizeAgentRuntimePromptStatus(typeof rawStatus === "string" ? rawStatus : null)
   return status === null || agentRuntimePromptStatusIsActivePrompt(status)
 }
@@ -486,7 +488,13 @@ export function agentRuntimeCompletedTurnIsNewer(
   current: AgentRuntimeCompletedTurnActionProjection | null | undefined,
   incoming: AgentRuntimeCompletedTurnActionProjection,
 ): boolean {
-  return !current || incoming.completedAtMs > current.completedAtMs
+  if (!Number.isFinite(incoming.completedAtMs)) {
+    return false
+  }
+  if (!current || !Number.isFinite(current.completedAtMs)) {
+    return true
+  }
+  return incoming.completedAtMs > current.completedAtMs
 }
 
 export function agentRuntimeCompletedTurnCanRestoreUndoAvailability(
@@ -568,20 +576,23 @@ function readRecord(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-function readRecordField(value: unknown, field: string): Record<string, unknown> | null {
+function readOwnField(value: unknown, field: string): unknown {
   const record = readRecord(value)
-  return readRecord(record?.[field])
+  return record && Object.hasOwn(record, field) ? record[field] : undefined
+}
+
+function readRecordField(value: unknown, field: string): Record<string, unknown> | null {
+  return readRecord(readOwnField(value, field))
 }
 
 function readStringField(value: unknown, field: string): string | null {
-  const record = readRecord(value)
-  const candidate = record?.[field]
+  const candidate = readOwnField(value, field)
   return typeof candidate === "string" ? candidate : null
 }
 
 function readNullableStringField(value: unknown, field: string): string | null | undefined {
   const record = readRecord(value)
-  if (!record || !Object.prototype.hasOwnProperty.call(record, field)) {
+  if (!record || !Object.hasOwn(record, field)) {
     return undefined
   }
   const candidate = record[field]
@@ -589,21 +600,18 @@ function readNullableStringField(value: unknown, field: string): string | null |
 }
 
 function readBooleanField(value: unknown, field: string): boolean | null {
-  const record = readRecord(value)
-  const candidate = record?.[field]
+  const candidate = readOwnField(value, field)
   return typeof candidate === "boolean" ? candidate : null
 }
 
 function readNumberField(value: unknown, field: string): number | null {
-  const record = readRecord(value)
-  const candidate = record?.[field]
+  const candidate = readOwnField(value, field)
   return typeof candidate === "number" && Number.isFinite(candidate) ? candidate : null
 }
 
 function readNonNegativeIntegerField(value: unknown, field: string): number | null {
-  const record = readRecord(value)
-  const candidate = record?.[field]
-  return typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 0
+  const candidate = readOwnField(value, field)
+  return typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate >= 0
     ? candidate
     : null
 }
@@ -630,8 +638,7 @@ function readNonBlankStringField(value: unknown, field: string): string | null {
 }
 
 function readStringArrayField(value: unknown, field: string): string[] {
-  const record = readRecord(value)
-  const candidate = record?.[field]
+  const candidate = readOwnField(value, field)
   return Array.isArray(candidate)
     ? candidate.filter((entry): entry is string => typeof entry === "string")
     : []
