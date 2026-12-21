@@ -4359,3 +4359,78 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('row 1449: select() refuses same-root selections spanning a protected mask inside a ShadowRoot or slotted into <slot>', () => mirrored(
+  `<html><body>
+    <!-- 1) Light-DOM selection spanning across a Shadow host whose ShadowRoot holds a Vault-protected mask -->
+    <p id="lBefore">Alpha</p><div id="vaultHost"></div><p id="lAfter">Omega</p>
+
+    <!-- 2) Shadow-DOM selection spanning across <slot> where a Vault-protected mask is slotted from light DOM -->
+    <div id="slotHost"><input id="slottedSecret" type="text" value="topsecret"></div>
+
+    <!-- 3) Form host with header slot + shadow Vault mask + footer slot -->
+    <div id="formHost"><p slot="top" id="fTop">Header</p><p slot="bot" id="fBot">Footer</p></div>
+
+    <script>
+      const s1 = document.getElementById('vaultHost').attachShadow({ mode: 'open' });
+      s1.innerHTML = '<input id="shadowSecret" type="text" value="hidden">';
+      const s2 = document.getElementById('slotHost').attachShadow({ mode: 'open' });
+      s2.innerHTML = '<span id="sBefore">Start</span><slot></slot><span id="sAfter">End</span>';
+      const s3 = document.getElementById('formHost').attachShadow({ mode: 'open' });
+      s3.innerHTML = '<slot name="top"></slot><input id="formSecret" type="text" value="pw"><slot name="bot"></slot>';
+    </script>
+  </body></html>`,
+  async ({ host, next, subscription_id }) => {
+    await settle(200);
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      obs.protect.call(document.getElementById('vaultHost').shadowRoot.getElementById('shadowSecret'));
+      obs.protect.call(document.getElementById('slottedSecret'));
+      obs.protect.call(document.getElementById('formHost').shadowRoot.getElementById('formSecret'));
+      return true;
+    })()`);
+    await next();
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const s2 = document.getElementById('slotHost').shadowRoot;
+      return {
+        lBefore: obs.idOfNode.call(document.getElementById('lBefore').firstChild),
+        lAfter: obs.idOfNode.call(document.getElementById('lAfter').firstChild),
+        sBefore: obs.idOfNode.call(s2.getElementById('sBefore').firstChild),
+        sAfter: obs.idOfNode.call(s2.getElementById('sAfter').firstChild),
+        fTop: obs.idOfNode.call(document.getElementById('fTop').firstChild),
+        fBot: obs.idOfNode.call(document.getElementById('fBot').firstChild),
+      };
+    })()`);
+    for (const [k, v] of Object.entries(ids)) assert.ok(v, `missing mirrored text id for ${k}`);
+
+    const trySelect = (a, ao, b, bo) => host.mirror.v2.evaluate(stream.world, `(() => {
+      try { return { ok: ${stream.world.ref}.select({ anchor_id: ${JSON.stringify(a)}, anchor_offset: ${ao}, focus_id: ${JSON.stringify(b)}, focus_offset: ${bo} }) }; }
+      catch (e) { return { ok: false, error: String(e?.message ?? e) }; }
+    })()`);
+
+    // Protected-crossing selections must all be refused.
+    const lightSpan = await trySelect(ids.lBefore, 0, ids.lAfter, 5);
+    assert.equal(lightSpan.ok, false, `light selection spanning ShadowRoot mask must be refused, got ${JSON.stringify(lightSpan)}`);
+    assert.match(lightSpan.error, /intersects protected content/);
+
+    const shadowSpan = await trySelect(ids.sBefore, 0, ids.sAfter, 3);
+    assert.equal(shadowSpan.ok, false, `shadow selection spanning slotted mask must be refused, got ${JSON.stringify(shadowSpan)}`);
+    assert.match(shadowSpan.error, /intersects protected content/);
+
+    const slotSpan = await trySelect(ids.fTop, 0, ids.fBot, 6);
+    assert.equal(slotSpan.ok, false, `light selection spanning top->bot slots across shadow password must be refused, got ${JSON.stringify(slotSpan)}`);
+    assert.match(slotSpan.error, /intersects protected content/);
+
+    // Controls: selections not crossing any mask (including inside a sibling slot of #formHost) must succeed.
+    const safeLight = await trySelect(ids.lBefore, 0, ids.lBefore, 5);
+    assert.equal(safeLight.ok, true, `safe light selection must succeed, got ${JSON.stringify(safeLight)}`);
+    const safeShadow = await trySelect(ids.sBefore, 0, ids.sBefore, 5);
+    assert.equal(safeShadow.ok, true, `safe shadow selection must succeed, got ${JSON.stringify(safeShadow)}`);
+    const safeSlotHeader = await trySelect(ids.fTop, 0, ids.fTop, 6);
+    assert.equal(safeSlotHeader.ok, true, `safe selection inside header slot of host with sibling shadow password must succeed, got ${JSON.stringify(safeSlotHeader)}`);
+  },
+  {},
+));

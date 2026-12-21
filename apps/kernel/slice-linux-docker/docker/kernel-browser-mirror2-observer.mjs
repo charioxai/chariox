@@ -2529,51 +2529,62 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         a.setSelectionRange(Math.min(...offsets), Math.max(...offsets), offsets[0] > offsets[1] ? 'backward' : 'forward'); return true;
       }
       if (a.nodeType !== 3 || b.nodeType !== 3 || a.ownerDocument !== b.ownerDocument || !Number.isInteger(request.anchor_offset) || !Number.isInteger(request.focus_offset) || request.anchor_offset < 0 || request.anchor_offset > a.length || request.focus_offset < 0 || request.focus_offset > b.length) throw new Error('mirror2 invalid selection');
-      if (a.getRootNode() === b.getRootNode()) {
+      const composedParent = node => node.assignedSlot ?? node.parentNode ?? (node.nodeType === 11 ? node.host : null);
+      const composedContains = (ancestor, target) => {
+        for (let cur = target, depth = 0; cur && depth < 4096; cur = composedParent(cur), depth++) if (cur === ancestor) return true;
+        return false;
+      };
+      const composedPath = node => {
+        const path = [];
+        for (let cur = node, depth = 0; cur && depth < 4096; depth++) {
+          if (cur.assignedSlot) {
+            const assigned = cur.assignedSlot.assignedNodes?.() ?? [];
+            const idx = assigned.indexOf(cur);
+            path.push(idx >= 0 ? idx : 0);
+            cur = cur.assignedSlot;
+          } else if (cur.parentNode) {
+            let idx = 0;
+            for (let sib = cur.parentNode.firstChild; sib && sib !== cur; sib = sib.nextSibling) idx++;
+            path.push(idx);
+            cur = cur.parentNode;
+          } else if (cur.nodeType === 11 && cur.host) {
+            path.push(-1);
+            cur = cur.host;
+          } else break;
+        }
+        path.reverse();
+        return path;
+      };
+      const cmp = (pa, pb) => {
+        const len = Math.min(pa.length, pb.length);
+        for (let i = 0; i < len; i++) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+        return pa.length - pb.length;
+      };
+      let flatSpan = null;
+      const crossesCrossRootMask = node => {
+        if (!flatSpan) {
+          const pa = composedPath(a), pb = composedPath(b);
+          flatSpan = cmp(pa, pb) > 0 ? [b, pb, a, pa] : [a, pa, b, pb];
+        }
+        const [first, firstPath, second, secondPath] = flatSpan;
+        if (composedContains(node, first) || composedContains(node, second)) return true;
+        const pm = composedPath(node);
+        return cmp(firstPath, pm) <= 0 && cmp(pm, secondPath) <= 0;
+      };
+      const rootA = a.getRootNode();
+      if (rootA === b.getRootNode()) {
         const range = a.ownerDocument.createRange(), pa = a.ownerDocument.createRange(), pb = a.ownerDocument.createRange(); pa.setStart(a, request.anchor_offset); pa.collapse(true); pb.setStart(b, request.focus_offset); pb.collapse(true);
         if (pa.compareBoundaryPoints(Range.START_TO_START, pb) > 0) { range.setStart(b, request.focus_offset); range.setEnd(a, request.anchor_offset); } else { range.setStart(a, request.anchor_offset); range.setEnd(b, request.focus_offset); }
-        for (const [id, node] of nodes) if (node.ownerDocument === a.ownerDocument && kindOf.get(id) === 'mask' && range.intersectsNode(node)) throw new Error('mirror2 selection intersects protected content');
+        for (const [id, node] of nodes) {
+          if (node.ownerDocument !== a.ownerDocument || kindOf.get(id) !== 'mask') continue;
+          if (node.getRootNode() === rootA ? range.intersectsNode(node) : crossesCrossRootMask(node)) throw new Error('mirror2 selection intersects protected content');
+        }
       } else {
         // Cross-shadow selection: Range.compareBoundaryPoints throws WrongDocumentError across root trees;
         // compare composed flat-tree paths so mask protection still covers every light and shadow node between endpoints.
-        const composedParent = node => node.assignedSlot ?? node.parentNode ?? (node.nodeType === 11 ? node.host : null);
-        const composedContains = (ancestor, target) => {
-          for (let cur = target, depth = 0; cur && depth < 4096; cur = composedParent(cur), depth++) if (cur === ancestor) return true;
-          return false;
-        };
-        const composedPath = node => {
-          const path = [];
-          for (let cur = node, depth = 0; cur && depth < 4096; depth++) {
-            if (cur.assignedSlot) {
-              const assigned = cur.assignedSlot.assignedNodes?.() ?? [];
-              const idx = assigned.indexOf(cur);
-              path.push(idx >= 0 ? idx : 0);
-              cur = cur.assignedSlot;
-            } else if (cur.parentNode) {
-              let idx = 0;
-              for (let sib = cur.parentNode.firstChild; sib && sib !== cur; sib = sib.nextSibling) idx++;
-              path.push(idx);
-              cur = cur.parentNode;
-            } else if (cur.nodeType === 11 && cur.host) {
-              path.push(-1);
-              cur = cur.host;
-            } else break;
-          }
-          path.reverse();
-          return path;
-        };
-        const cmp = (pa, pb) => {
-          const len = Math.min(pa.length, pb.length);
-          for (let i = 0; i < len; i++) if (pa[i] !== pb[i]) return pa[i] - pb[i];
-          return pa.length - pb.length;
-        };
-        const pa = composedPath(a), pb = composedPath(b);
-        const [first, firstPath, second, secondPath] = cmp(pa, pb) > 0 ? [b, pb, a, pa] : [a, pa, b, pb];
         for (const [id, node] of nodes) {
           if (node.ownerDocument !== a.ownerDocument || kindOf.get(id) !== 'mask') continue;
-          if (composedContains(node, first) || composedContains(node, second)) throw new Error('mirror2 selection intersects protected content');
-          const pm = composedPath(node);
-          if (cmp(firstPath, pm) <= 0 && cmp(pm, secondPath) <= 0) throw new Error('mirror2 selection intersects protected content');
+          if (crossesCrossRootMask(node)) throw new Error('mirror2 selection intersects protected content');
         }
       }
       a.ownerDocument.getSelection().setBaseAndExtent(a, request.anchor_offset, b, request.focus_offset); return true;
