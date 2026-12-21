@@ -34,12 +34,27 @@ def owned_uids():
     return {0, int(uid)} if os.getuid() == 0 and uid.isdecimal() and int(uid) > 0 else {os.getuid()}
 
 
+def _strict_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def alive(process):
+    if not isinstance(process, dict):
+        return False
+    pid = process.get('pid')
+    started = process.get('started')
+    if not _strict_int(pid) or pid <= 0 or not isinstance(started, str):
+        return False
     try:
-        stat=open('/proc/'+str(process['pid'])+'/stat').read()
-        return (stat[stat.rfind(')')+2:].split()[19]==process['started'] and
-                os.stat('/proc/'+str(process['pid'])).st_uid in owned_uids())
-    except (OSError,KeyError,IndexError):return False
+        with open(f'/proc/{pid}/stat') as handle:
+            stat = handle.read()
+        rparen = stat.rfind(')')
+        if rparen == -1:
+            return False
+        return (stat[rparen + 2:].split()[19] == started and
+                os.stat(f'/proc/{pid}').st_uid in owned_uids())
+    except (OSError, KeyError, IndexError):
+        return False
 
 
 
@@ -51,7 +66,7 @@ def visible_table_children(node, bounds):
     Every covered rectangle must resolve to a showing, direct table cell; gaps,
     invalid geometry and budget exhaustion leave capture protection uncertain.
     """
-    if not bounds or any(not isinstance(value, int) for value in bounds):
+    if not isinstance(bounds, (list, tuple)) or len(bounds) != 4 or any(not _strict_int(value) for value in bounds):
         raise ValueError('table geometry unavailable')
     x, y, width, height = bounds
     if x < 0 or y < 0 or width <= 0 or height <= 0 or x+width > 16384 or y+height > 16384:
@@ -138,7 +153,8 @@ def native_frame_scale(bounds, frame, client):
     """MP-08/MP-11: GTK reports logical coordinates on a scaled X11 desktop.
     Admit only an integer scale whose entire frame matches X11 (rounding <=1
     pixel at scale 2). Browser placement keeps its independent CDP proof."""
-    if not bounds or len(bounds)!=4 or bounds[2]<=0 or bounds[3]<=0:return None
+    if not isinstance(bounds, (list, tuple)) or len(bounds) != 4 or any(not _strict_int(value) for value in bounds) or bounds[2] <= 0 or bounds[3] <= 0:
+        return None
     for scale in (1,2):
         if any(all(abs(a-b*scale)<scale for a,b in zip(rect,bounds)) for rect in (frame,client)):
             return scale
@@ -232,7 +248,9 @@ def snapshot(processes, browser_processes=None, browser_protection=None, values=
                 actions=[action.getName(i) for i in range(min(action.nActions,16))]
             except NotImplementedError:pass
         name='[protected]' if secret else (node.name or '')[:4096]
-        for value in values:name=name.replace(value,'[redacted]')
+        for value in values:
+            if isinstance(value, str) and value:
+                name = name.replace(value, '[redacted]')
         nodes.append({'pid':pid,'started':started,'path':path,'role':role,'name':name,'states':states,'bounds':bounds,'actions':actions,'protected':secret})
         if not secret:
             managed_table = (node.getRole() == pyatspi.ROLE_TABLE and
@@ -441,10 +459,18 @@ def act(request):
     expected=next((node for node in tree['nodes'] if node['pid']==request['pid'] and node['path']==request['path'] and node['started']==request['started']),None)
     if not expected or expected['protected'] or request['action'] not in expected['actions']:raise ValueError('target denied')
     desktop=pyatspi.Registry.getDesktop(0)
-    app=next((desktop.getChildAtIndex(i) for i in range(desktop.childCount) if desktop.getChildAtIndex(i).get_process_id()==request['pid']),None)
+    app=None
+    for i in range(min(desktop.childCount,64)):
+        candidate=desktop.getChildAtIndex(i)
+        if candidate is not None and candidate.get_process_id()==request['pid']:
+            app=candidate
+            break
     if app is None or not alive({'pid':request['pid'],'started':request['started']}):raise ValueError('stale app')
     node=app
-    for index in request['path']:node=node.getChildAtIndex(index)
+    for index in request['path']:
+        if not _strict_int(index) or index<0:raise ValueError('stale control')
+        node=node.getChildAtIndex(index)
+        if node is None:raise ValueError('stale control')
     if node.getRole()==pyatspi.ROLE_PASSWORD_TEXT or node.getRoleName()!=expected['role'] or node.name!=expected['name']:raise ValueError('stale control')
     interface=node.queryAction()
     index=next((i for i in range(min(interface.nActions,16)) if interface.getName(i)==request['action']),None)
