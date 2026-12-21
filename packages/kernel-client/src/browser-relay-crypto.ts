@@ -42,8 +42,11 @@ export function decodeBinaryRelayEvent(bytes: Uint8Array): {
   if (bytes.length < 8 || bytes[0] !== 0x43 || bytes[1] !== 0x58 || bytes[2] !== 0x52 || bytes[3] !== 0x31) throw new Error("invalid binary relay event")
   const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4)
   if (size < 2 || size > 4096 || bytes.length < 8 + size + 16 || bytes.length - 8 - size > 1024 * 1024) throw new Error("invalid binary relay event bounds")
-  const header = JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + size))) as Record<string, unknown>
-  if (header.kind !== "client_event" || typeof header.subscription_id !== "string" || header.subscription_id.length < 1 || header.subscription_id.length > 1024
+  let header: Record<string, unknown>
+  try { header = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(8, 8 + size))) as Record<string, unknown> }
+  catch { throw new Error("invalid binary relay event header") }
+  if (!header || typeof header !== "object" || Array.isArray(header)
+    || header.kind !== "client_event" || typeof header.subscription_id !== "string" || header.subscription_id.length < 1 || header.subscription_id.length > 1024
     || !Number.isSafeInteger(header.event_id) || (header.event_id as number) < 0
     || typeof header.sender_public_key !== "string" || header.sender_public_key.length < 1 || header.sender_public_key.length > 256
     || typeof header.nonce !== "string" || header.nonce.length !== 16) throw new Error("invalid binary relay event header")
@@ -150,16 +153,20 @@ export function decodeDisplayEvent(bytes: Uint8Array): Record<string, unknown> |
   if (bytes.length < 8 || bytes[0] !== 0x43 || bytes[1] !== 0x58 || bytes[2] !== 0x44 || bytes[3] !== 0x31) return null
   const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4)
   if (size < 2 || size > 64 * 1024 || 8 + size > bytes.length) throw new Error("invalid display event header")
-  const event = JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + size))) as Record<string, unknown>
+  let event: Record<string, unknown>
+  try { event = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(8, 8 + size))) as Record<string, unknown> }
+  catch { throw new Error("invalid display event header") }
+  if (!event || typeof event !== "object" || Array.isArray(event)) throw new Error("invalid display event")
   const frame = event.frame as Record<string, unknown> | undefined
-  if (event.event !== "kernel_browser_frame" || typeof frame !== "object" || frame === null) throw new Error("invalid display event")
+  if (event.event !== "kernel_browser_frame" || typeof frame !== "object" || frame === null || Array.isArray(frame)) throw new Error("invalid display event")
   const payload = bytes.subarray(8 + size)
   let cursor = 0
   const take = (segment: unknown) => {
-    if (typeof segment !== "object" || segment === null) throw new Error("invalid display segment")
+    if (typeof segment !== "object" || segment === null || Array.isArray(segment)) throw new Error("invalid display segment")
     const value = segment as Record<string, unknown>
     if (!("data" in value)) return
-    const [offset, length] = Array.isArray(value.data) ? value.data : []
+    if (!Array.isArray(value.data) || value.data.length !== 2) throw new Error("invalid display segment")
+    const [offset, length] = value.data
     if (offset !== cursor || !Number.isSafeInteger(length) || length < 1 || cursor + length > payload.length) {
       throw new Error("invalid display segment")
     }
@@ -169,6 +176,7 @@ export function decodeDisplayEvent(bytes: Uint8Array): Record<string, unknown> |
   take(frame)
   for (const key of ["tiles", "stripes"]) {
     const list = frame[key]
+    if (list !== undefined && !Array.isArray(list)) throw new Error("invalid display segment")
     if (Array.isArray(list)) for (const segment of list) take(segment)
   }
   if (cursor !== payload.length) throw new Error("display payload not covered")
