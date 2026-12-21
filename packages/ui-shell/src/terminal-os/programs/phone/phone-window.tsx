@@ -140,7 +140,8 @@ export const PhoneWindow = memo(function PhoneWindow({
   }, [sharedContacts, phoneContacts, phoneContactsLoading, phoneContactsUnavailable])
 
   const lookupContacts = effectiveContactsData.contacts.length > 0 ? effectiveContactsData.contacts : phoneContacts
-  useFastTouchTap(bottomDockRef, !activeCall, ".phone-pill-tab, .phone-bottom-search")
+  const showBottomDock = Boolean(client && !activeCall && !liveCallId && !serviceNotice && !(statusLoaded && !isVoiceCapableKernel(status)))
+  useFastTouchTap(bottomDockRef, showBottomDock, ".phone-pill-tab, .phone-bottom-search")
 
   const [tab, setTab] = useState<PhoneTab>(tabRequest?.tab ?? initialTab)
   const [recent, setRecent] = useState<CallSnapshot | null>(null)

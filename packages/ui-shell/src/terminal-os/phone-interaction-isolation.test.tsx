@@ -3715,24 +3715,26 @@ test("1394 Wave 52: phone SettingsWindow sections/back and PhoneWindow bottom do
   assert.equal(prevented, true, "settings back button must suppress delayed compatibility click on clean touchend")
   assert.equal(panel.hidden, false, "settings list must return synchronously on fast touch tap")
 
-  // PhoneWindow bottom dock switches tabs and opens Search synchronously on clean touchend.
-  const phoneClient = {
-    kernelId: "k1",
-    status: async () => ({ modem_present: true, voice_capable: true, sim_present: true, sim_state: "ready", registration: "home", signal: 4, operator: "Test", open_calls: [] }),
-    history: async () => [],
-    contacts: async () => [],
-    onEvent: () => () => {},
-    dial: async () => ({ ok: true }),
-    answer: async () => ({ ok: true }),
-    decline: async () => ({ ok: true }),
-    hangUp: async () => ({ ok: true }),
-    sendDtmf: async () => ({ ok: true }),
-    setAudioRoute: async () => ({ ok: true }),
-  } as unknown as Parameters<typeof PhoneWindow>[0]["client"]
+  // PhoneWindow bottom dock attaches fast-touch-tap when the navigator-managed client becomes ready after the initial placeholder render.
+  const phoneNavigator = {
+    openViewLink: () => ({
+      send: async (req: { readonly Device?: unknown; readonly Call?: { readonly command?: { readonly op?: string } } }) => {
+        if ("Device" in req) return { Device: { result: { op: "contacts", contacts: { kind: "list", contacts: [], total: 0 } } } }
+        const op = req.Call?.command?.op
+        if (op === "status") return { Call: { result: { event: "status", status: { voice_capable: true, open_calls: [], missed_count: 0 } } } }
+        if (op === "history") return { Call: { result: { event: "history", calls: [] } } }
+        return { Call: { result: { event: "status", status: { voice_capable: true, open_calls: [], missed_count: 0 } } } }
+      },
+      onEvent: () => () => {},
+      onStatus: () => () => {},
+      status: () => ({ state: "ready" as const, protocol: 1041 }),
+      close: async () => {},
+    }),
+  } as unknown as Parameters<typeof PhoneWindow>[0]["navigator"]
   await act(async () => root.render(
     <DataProvider store={store}>
       <SelectedMachineContext.Provider value={{ kernel, select() {}, handset: null }}>
-        <PhoneWindow client={phoneClient} initial={"k1" as never} kernels={[kernel]} initialTab="keypad" />
+        <PhoneWindow navigator={phoneNavigator} initial={"k1" as never} kernels={[kernel]} initialTab="keypad" />
       </SelectedMachineContext.Provider>
     </DataProvider>,
   ))
