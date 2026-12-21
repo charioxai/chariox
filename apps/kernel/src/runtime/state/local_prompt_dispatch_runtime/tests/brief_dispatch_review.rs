@@ -1121,6 +1121,23 @@ async fn a_goal_sent_to_a_busy_agent_waits_in_the_queue_without_a_working_goal()
         !kinds.iter().any(|kind| kind.starts_with("/goal")),
         "{kinds:?}"
     );
+    // Clients offer no Steer for it: steered in, its goal would never start.
+    let session = fixture
+        .runtime
+        .owned
+        .session_snapshot(&fixture.session_id)
+        .unwrap();
+    let activity = fixture.runtime.agent_activity_for_session(&session);
+    let control = &activity[&fixture.agent_id].queued_prompt_controls[fixture.queued.id()];
+    assert!(!control.can_steer, "{control:?}");
+    assert!(control.can_cancel, "{control:?}");
+    assert!(
+        control
+            .steer_disabled_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("starts with its own turn")),
+        "{control:?}"
+    );
 }
 
 /// Row 1465: when its turn starts and binds its run, the queued goal starts, Working, for that
