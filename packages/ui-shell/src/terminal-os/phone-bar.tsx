@@ -3,7 +3,7 @@ import { loadPhoneSheetControls, PhoneSheet } from "./phone-sheet.js"
 import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
-import { lazy, Suspense, useEffect, Fragment, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { lazy, Suspense, useCallback, useEffect, Fragment, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { activeTabForFrame, tabsForFrame, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 import { PhoneRoomMenu, type RoomMenuVisit } from "./phone-room-menu.js"
 import { PhoneWindowSwitcher } from "./phone-window-switcher.js"
@@ -33,12 +33,19 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
 }) {
   const { kernel: selectedMachine } = useSelectedMachine()
   const [menu, setMenu] = useState<"tabs" | "more" | "window" | null>(null)
-  const [switcher, setSwitcher] = useState(false)
+  const [switcherPhase, setSwitcherPhase] = useState<"closed" | "prewarm" | "open">("closed")
+  const switcher = switcherPhase === "open"
+  const setSwitcher = useCallback((open: boolean) => setSwitcherPhase(open ? "open" : "closed"), [])
   const switcherButton = useRef<HTMLButtonElement>(null)
   const controlsRef = useRef<HTMLDivElement>(null)
   const barRef = useRef<HTMLElement>(null)
-  useFastTouchTap(controlsRef, Boolean(frame), '[data-action="window-switcher"]')
-  useFastTouchTap(barRef, !frame, '[data-action="window-switcher"], [data-action="desk-overview"]')
+  const prewarmSwitcher = useCallback((target: HTMLElement) => {
+    if (target.dataset.action !== "window-switcher") return
+    setSwitcherPhase(current => current === "closed" ? "prewarm" : current)
+    return () => { setSwitcherPhase(current => current === "prewarm" ? "closed" : current) }
+  }, [])
+  useFastTouchTap(controlsRef, Boolean(frame), '[data-action="window-switcher"]', undefined, prewarmSwitcher)
+  useFastTouchTap(barRef, !frame, '[data-action="window-switcher"], [data-action="desk-overview"]', undefined, prewarmSwitcher)
   const returnToSwitcherButton = useRef(false)
   const gesture = useRef<number | null>(null)
   const navigation = usePhoneNavigation(frame, onChoose)
@@ -142,7 +149,7 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
         {document.fullscreenEnabled && <button className="nav-row" role="menuitem" onClick={() => choose(toggleFullscreen)}>{fullscreen ? "Exit full screen" : "Enter full screen"}</button>}
       </>}
     </div>}
-    {switcher && desk && <PhoneWindowSwitcher desk={desk} name={name} dismiss={dismissSwitcher} onDesk={() => { setSwitcher(false); onDesk() }}
+    {switcherPhase !== "closed" && desk && <PhoneWindowSwitcher prewarm={switcherPhase === "prewarm"} desk={desk} name={name} dismiss={dismissSwitcher} onDesk={() => { setSwitcher(false); onDesk() }}
       onChoose={(id, tab) => { setSwitcher(false); onChoose(id, tab) }} closeWindow={onClose} start={() => { setSwitcher(false); onStart() }} totals={totals} status={status} />}
     <Suspense fallback={null}><PhoneKeyboardHost /></Suspense>
   </>

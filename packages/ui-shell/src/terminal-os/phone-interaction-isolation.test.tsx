@@ -2102,3 +2102,51 @@ test("1394 Wave 34: useFastTouchTap reads scroll offsets before pre-warm, and Ph
   for (const item of pending) item.cb(16)
   assert.equal(document.activeElement, cardBtn, "deferred overlay focus must land on the scheduled animation frame")
 })
+
+test("1394 Wave 35: PhoneWindowSwitcher prewarm mounts inert GPU-ready layer without hiding chrome or stealing focus, then promotes cleanly on open", async t => {
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><div class="desktop"></div><div class="prompt-bar"></div><div class="dock"></div></div>`
+  document.body.appendChild(host)
+  const mountNode = document.createElement("div")
+  host.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.requestAnimationFrame = () => 1
+  window.cancelAnimationFrame = () => {}
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  })
+
+  const win = { id: "w35", title: "Settings", kind: "feature" as const, feature: { id: "settings" }, tabs: [], activeTabId: "t1" }
+  const desk = { id: "d1", name: "Desk 1", focusedWindowId: "w35", windows: [win], splits: [] } as unknown as Parameters<typeof PhoneWindowSwitcher>[0]["desk"]
+  const promptBar = host.querySelector<HTMLElement>(".prompt-bar")!
+
+  // Pre-warm phase: layer mounts inert with data-phone-prewarm="true", no dialog role, and does not touch .prompt-bar.
+  await act(async () => root.render(
+    <PhoneWindowSwitcher prewarm desk={desk} name="Desk 1" onDesk={() => {}} onChoose={() => {}} closeWindow={() => {}} dismiss={() => {}} start={() => {}} totals={{ working: 0, waiting: 0, idle: 0, unread: 0 } as never} status={() => undefined} />,
+  ))
+  const layer = host.querySelector<HTMLElement>(".phone-switcher-layer")!
+  assert.ok(layer, "prewarm must mount .phone-switcher-layer")
+  assert.equal(layer.dataset.phonePrewarm, "true")
+  assert.equal(layer.hasAttribute("inert"), true)
+  assert.equal(host.querySelector('[role="dialog"]'), null, "prewarm switcher must not expose dialog role")
+  assert.equal(promptBar.getAttribute("data-phone-switcher"), null, "prewarm must not hide or inert .prompt-bar")
+  assert.equal(Boolean(promptBar.inert), false)
+
+  // Open phase: promotes in place (same layer DOM node), removes data-phone-prewarm, exposes dialog, hides .prompt-bar.
+  await act(async () => root.render(
+    <PhoneWindowSwitcher prewarm={false} desk={desk} name="Desk 1" onDesk={() => {}} onChoose={() => {}} closeWindow={() => {}} dismiss={() => {}} start={() => {}} totals={{ working: 0, waiting: 0, idle: 0, unread: 0 } as never} status={() => undefined} />,
+  ))
+  assert.equal(host.querySelector<HTMLElement>(".phone-switcher-layer"), layer, "open must promote the pre-warmed layer in place")
+  assert.equal(layer.dataset.phonePrewarm, undefined)
+  assert.equal(layer.hasAttribute("inert"), false)
+  assert.ok(host.querySelector('[role="dialog"]'), "open switcher must expose dialog role")
+  assert.equal(promptBar.getAttribute("data-phone-switcher"), "true")
+  assert.equal(promptBar.inert, true)
+  assert.match(phoneShellStyles, /\.phone-switcher-layer\[data-phone-prewarm="true"\]\s*\{\s*z-index:\s*-1;\s*opacity:\s*0\.001;/)
+})

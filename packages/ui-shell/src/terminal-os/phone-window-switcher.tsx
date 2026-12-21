@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
 import { activeTabForFrame, visibleDeskWindows, type Desk, type WindowTab } from "@chariox/terminal-os-model"
 import { Icon } from "./icon.js"
@@ -10,11 +10,52 @@ import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 import { isDeliberateSwipeUp, isUpwardSwipeLock, SWIPE_CANCEL_X_PX, useOverviewSwipeClose } from "./use-overview-swipe-close.js"
 
-export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow, dismiss, start, totals, status }: {
-  desk: Desk; name: string; onDesk: () => void; onChoose: (id: string, tab: string) => void; closeWindow: (id: string) => void
-  dismiss: () => void; start: () => void; totals: PersonAgentTotals; status: (tab: WindowTab) => string | undefined
+function PhoneWindowSwitcherActiveEffects({ surface, track, desk, hasOpenPhoneWindow, dismiss, closeWindow, onDeskRef, swallowed }: {
+  readonly surface: RefObject<HTMLDivElement | null>
+  readonly track: RefObject<HTMLDivElement | null>
+  readonly desk: Desk
+  readonly hasOpenPhoneWindow: boolean
+  readonly dismiss: () => void
+  readonly closeWindow: (id: string) => void
+  readonly onDeskRef: RefObject<() => void>
+  readonly swallowed: RefObject<boolean>
 }) {
   usePhoneScreenBack(dismiss)
+  useWindowPreviews(track, desk, { defer: true })
+  useLayoutEffect(() => {
+    const shell = surface.current?.closest<HTMLElement>(".shell")
+    if (!shell) return
+    // Mark only the floating chrome children (not .desktop) so opening/closing the switcher avoids
+    // recalculating styles across the entire app DOM and keeps the window visible under the zoom-in exit.
+    // When a phone window is already open, .dock is off-screen with content-visibility: hidden
+    // (excluded from focus, hit-testing, and accessibility); skip mutating inert across ~98 dock nodes.
+    const hidden: HTMLElement[] = []
+    const marked: HTMLElement[] = []
+    for (const child of shell.children) {
+      const el = child as HTMLElement
+      const isChrome = el.classList.contains("prompt-bar") || (!hasOpenPhoneWindow && el.classList.contains("dock"))
+      if (isChrome) {
+        el.setAttribute("data-phone-switcher", "true")
+        hidden.push(el)
+        if (!el.inert) {
+          el.inert = true
+          marked.push(el)
+        }
+      }
+    }
+    return () => {
+      for (const el of hidden) el.removeAttribute("data-phone-switcher")
+      for (const el of marked) el.inert = false
+    }
+  }, [surface, hasOpenPhoneWindow])
+  useOverviewSwipeClose(surface, track, closeWindow, () => onDeskRef.current(), swallowed)
+  return null
+}
+
+export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow, dismiss, start, totals, status, prewarm = false }: {
+  desk: Desk; name: string; onDesk: () => void; onChoose: (id: string, tab: string) => void; closeWindow: (id: string) => void
+  dismiss: () => void; start: () => void; totals: PersonAgentTotals; status: (tab: WindowTab) => string | undefined; prewarm?: boolean
+}) {
   const surface = useRef<HTMLDivElement>(null)
   const track = useRef<HTMLDivElement>(null)
   const windows = visibleDeskWindows(desk)
@@ -79,33 +120,6 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
     return { card: best, index: bestIndex }
   }
   const hasOpenPhoneWindow = Boolean(desk.focusedWindowId && !desk.windows.find(win => win.id === desk.focusedWindowId)?.minimized)
-  useWindowPreviews(track, desk, { defer: true })
-  useLayoutEffect(() => {
-    const shell = surface.current?.closest<HTMLElement>(".shell")
-    if (!shell) return
-    // Mark only the floating chrome children (not .desktop) so opening/closing the switcher avoids
-    // recalculating styles across the entire app DOM and keeps the window visible under the zoom-in exit.
-    // When a phone window is already open, .dock is off-screen with content-visibility: hidden
-    // (excluded from focus, hit-testing, and accessibility); skip mutating inert across ~98 dock nodes.
-    const hidden: HTMLElement[] = []
-    const marked: HTMLElement[] = []
-    for (const child of shell.children) {
-      const el = child as HTMLElement
-      const isChrome = el.classList.contains("prompt-bar") || (!hasOpenPhoneWindow && el.classList.contains("dock"))
-      if (isChrome) {
-        el.setAttribute("data-phone-switcher", "true")
-        hidden.push(el)
-        if (!el.inert) {
-          el.inert = true
-          marked.push(el)
-        }
-      }
-    }
-    return () => {
-      for (const el of hidden) el.removeAttribute("data-phone-switcher")
-      for (const el of marked) el.inert = false
-    }
-  }, [hasOpenPhoneWindow])
   useLayoutEffect(() => {
     const row = track.current
     if (!row || !initial.current) return
@@ -130,6 +144,7 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
   useLayoutEffect(() => {
     const previous = prevWindowCount.current
     prevWindowCount.current = windows.length
+    if (prewarm) return
     if (previous > 0 && windows.length === 0) {
       onDeskRef.current()
       return
@@ -137,10 +152,9 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
     if (selected && !windows.some(win => win.id === selected)) {
       setSelected(centered()?.card.dataset.phoneCard ?? null)
     }
-  }, [windows, selected])
+  }, [windows, selected, prewarm])
 
   const swallowed = useRef(false)
-  useOverviewSwipeClose(surface, track, closeWindow, () => onDeskRef.current(), swallowed)
 
   // Non-touch pointer drag (mouse/pen) shares the same deliberate upward swipe rule.
   const drag = useRef<{ id: number; x: number; y: number; left: number; card: HTMLElement; axis?: "x" | "y" } | null>(null)
@@ -174,7 +188,7 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
     if (!target || target.closest("[data-phone-card], button")) return
     onDesk()
   }
-  return <Overlay label="All windows" className="phone-switcher" layer="phone-switcher-layer" deferFocus onClose={dismiss}>
+  return <Overlay label="All windows" className="phone-switcher" layer="phone-switcher-layer" deferFocus prewarm={prewarm} onClose={dismiss}>
     <div className="phone-switcher-surface" ref={surface} onClick={onSurfaceClick}>
       <button type="button" className="phone-switch-desk" onClick={onDesk}><Icon name="desktop" />{name}</button>
       <div className="phone-cards" ref={track} onScroll={() => { const id = centered()?.card.dataset.phoneCard; if (id) setSelected(prev => prev === id ? prev : id) }}
@@ -230,5 +244,6 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
       {windows.length === 0 ? <p className="phone-switcher-empty">No open windows</p> : null}
       <StartButton totals={totals} open={false} onClick={start} variant="overview" />
     </div>
+    {!prewarm && <PhoneWindowSwitcherActiveEffects surface={surface} track={track} desk={desk} hasOpenPhoneWindow={hasOpenPhoneWindow} dismiss={dismiss} closeWindow={closeWindow} onDeskRef={onDeskRef} swallowed={swallowed} />}
   </Overlay>
 }
