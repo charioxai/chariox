@@ -2,7 +2,7 @@
 // The machine chip: the one place that picks the machine every machine service shows. The System bar and the phone bar both draw it.
 // It shows the selected machine (central connection dot, name, chevron), opens the standard machine list menu (with per-row inline rename),
 // and shows a small amber warning icon when the focused agent runs on another machine; nothing switches by itself.
-import { useState } from "react"
+import { memo, useState } from "react"
 
 import type { Desk } from "@chariox/terminal-os-model"
 import { activeTabForFrame } from "@chariox/terminal-os-model"
@@ -16,7 +16,7 @@ import { KernelChooser } from "./lazy-surfaces.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useStore } from "./use-store.js"
 
-export function MachineChip({ navigator, kernels: outline, desk, updateBadge, compact = false }: { readonly navigator: Navigator; readonly kernels: readonly OutlineKernel[]; readonly desk: Desk | null; /** How many updates wait on a machine (row 989): shown beside it in the menu. */ readonly updateBadge?: ((id: KernelId) => number) | undefined; readonly compact?: boolean }) {
+export const MachineChip = memo(function MachineChip({ navigator, kernels: outline, desk, updateBadge, compact = false }: { readonly navigator: Navigator; readonly kernels: readonly OutlineKernel[]; readonly desk: Desk | null; /** How many updates wait on a machine (row 989): shown beside it in the menu. */ readonly updateBadge?: ((id: KernelId) => number) | undefined; readonly compact?: boolean }) {
   const kernels = useStore(navigator.kernels)
   const agents = useStore(navigator.agents)
   const { kernel: selected, select, handset } = useSelectedMachine()
@@ -41,4 +41,4 @@ export function MachineChip({ navigator, kernels: outline, desk, updateBadge, co
     </button> : null}
     {chooser ? <KernelChooser anchor={chooser} kernels={outline} note={id => id === handset ? "This phone" : null} selected={selected?.id ?? ""} {...(updateBadge ? { badge: updateBadge } : {})} choose={id => { setChooser(null); select(id as KernelId) }} rename={renameMachine.run} close={() => setChooser(null)} /> : null}
   </>
-}
+})

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { Fragment, useEffect, useMemo, useRef, useState } from "react"
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
 import type { ClientStorage, Navigator } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
 import { ProviderIcon } from "./provider-icon.js"
@@ -15,9 +15,9 @@ const placeholders = ["first", "second", "third"]
 const PendingSlots = () => <div className="system-providers pending" aria-hidden="true">{placeholders.map(slot => <span className="provider-slot" key={slot}><span className="bar-button provider-button" /></span>)}</div>
 
 /** The principal names whose last values are shown; until it is known the slots only keep their room. */
-export function ProviderUsage({ principal, ...rest }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string | null }) {
+export const ProviderUsage = memo(function ProviderUsage({ principal, ...rest }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string | null }) {
   return principal === null ? (rest.compact ? null : <PendingSlots />) : <KnownProviderUsage principal={principal} {...rest} />
-}
+})
 
 
 function KnownProviderUsage({ compact, navigator, storage, principal }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string }) {

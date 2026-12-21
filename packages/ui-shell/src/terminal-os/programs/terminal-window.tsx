@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Terminal program: one window that shows the terminals of the selected machine.
-import { useEffect, useState } from "react"
+import { memo, useEffect, useState } from "react"
 import { kernelTerminalsResource, type KernelLinkStatus, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
@@ -46,7 +46,7 @@ export function RememberedTerminalShell({ navigator, kernel }: { readonly naviga
 }
 
 /** Row 1026: one Terminal window that follows the machine chosen in the top bar; `kernels` are the machines whose terminals it keeps listed for a quick switch back. */
-export function TerminalWindow({ navigator, host, kernel, kernels, title, deskActive }: { readonly navigator: Navigator; readonly host: RoomBrowserHost | undefined; readonly kernel: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly title: string; readonly deskActive: boolean }) {
+export const TerminalWindow = memo(function TerminalWindow({ navigator, host, kernel, kernels, title, deskActive }: { readonly navigator: Navigator; readonly host: RoomBrowserHost | undefined; readonly kernel: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly title: string; readonly deskActive: boolean }) {
   const chunk = useDeferredChunk(roomTerminalChunk)
   const kernelStore = useStore(navigator.kernels)
   const needsUpdate = Boolean(kernel && terminalNeedsKernelUpdate(kernelStore.byId[kernel.id]?.link))
@@ -57,4 +57,4 @@ export function TerminalWindow({ navigator, host, kernel, kernels, title, deskAc
   return <section className="workspace-surface workspace-terminal-window" data-terminal-window>
     {chunk === "loading" ? <RememberedTerminalShell navigator={navigator} kernel={kernel} /> : chunk === "failed" ? <ChunkLoadFailed message="Terminal did not load." /> : <chunk.MachineTerminal navigator={navigator} host={host} selected={kernel} kernels={kernels} visible={deskActive} />}
   </section>
-}
+})

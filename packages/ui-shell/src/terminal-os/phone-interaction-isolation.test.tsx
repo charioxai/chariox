@@ -5039,3 +5039,137 @@ test("1394 Wave 60: SkillsWindow, ExtensionsWindow, and ProjectWindow are memoiz
   assert.equal(prevented, true, "Project Environment tile must fast-tap on clean touchend")
   assert.deepEqual(openedEnvs, ["p1"])
 })
+
+test("1394 Wave 61: remaining shell bar chips and program windows are memoized and EnvironmentWindow fast-taps toolbar/section actions", async t => {
+  const { MachineChip } = await import("./machine-chip.js")
+  const { ProviderUsage } = await import("./provider-usage.js")
+  const { EnvironmentWindow } = await import("./environment-window.js")
+  const { FilesWindow } = await import("./programs/files/files-window.js")
+  const { TerminalWindow } = await import("./programs/terminal-window.js")
+  const { BrowserWindow } = await import("./programs/browser-window.js")
+  const { AppViewWindow } = await import("./programs/app-view-window.js")
+  for (const [label, comp] of [
+    ["MachineChip", MachineChip],
+    ["ProviderUsage", ProviderUsage],
+    ["EnvironmentWindow", EnvironmentWindow],
+    ["FilesWindow", FilesWindow],
+    ["TerminalWindow", TerminalWindow],
+    ["BrowserWindow", BrowserWindow],
+    ["AppViewWindow", AppViewWindow],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${label} must be memoized`)
+  }
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  const runCalls: string[] = []
+  const envState = {
+    environment: {
+      exists: true,
+      setup: { script: "echo hi" },
+      variables: "",
+      secrets: [],
+      files: [],
+      mcps: [],
+      skills: [],
+      proposals: [],
+      setupState: { state: "idle" },
+    },
+    operation: null,
+    transfer: null,
+    draft: null,
+    starting: [],
+  }
+  const envModel = {
+    state: { get: () => envState, subscribe: () => () => {} },
+    refresh: async () => ({ ok: true }),
+    runSetup: async (opts: { setup?: string; script?: string }) => { runCalls.push(String(opts.script ?? opts.setup ?? "")); return { ok: true } },
+    stop: async () => ({ ok: true }),
+    check: async () => ({ ok: true }),
+  }
+  const models = new Map([["k1" as never, envModel as never]])
+  const kernel = {
+    id: "k1",
+    name: "Phone",
+    machineName: "OnePlus 6",
+    shared: false,
+    availability: { listed: true, shown: true, state: "ready" },
+    connectivity: { state: "connected", protocol: 1041 },
+    projects: [{ id: "p1", name: "Core", rooms: [] }],
+  } as unknown as Parameters<typeof EnvironmentWindow>[0]["kernels"][number]
+  const vaults = {
+    vaultForKernel: () => ({
+      state: { get: () => ({ phase: "unlocked", entries: [], unlockRequest: null }), subscribe: () => () => {} },
+      retain() {},
+      release() {},
+    }),
+  } as unknown as Parameters<typeof EnvironmentWindow>[0]["vaults"]
+  const roomsSnapshot = { k1: { phase: { state: "ready" }, projects: [], rooms: [] } }
+  const navigator = {
+    rooms: { get: () => roomsSnapshot, subscribe: () => () => {} },
+    data: { subscribe: () => () => {}, view: () => undefined, invalidate() {} },
+    observeResource: () => () => {},
+  } as unknown as Parameters<typeof EnvironmentWindow>[0]["navigator"]
+
+  await act(async () => root.render(
+    <EnvironmentWindow
+      navigator={navigator}
+      models={models}
+      vaults={vaults}
+      kernels={[kernel]}
+      machine={kernel}
+      kernelId={"k1" as never}
+      projectId="p1"
+      title="Core"
+    />,
+  ))
+  const page = host.querySelector<HTMLElement>(".vault-credentials-page")!
+  const runBtn = [...host.querySelectorAll<HTMLButtonElement>(".env-toolbar button")].find(btn => btn.textContent === "Run setup")!
+  assert.ok(page && runBtn)
+
+  let scrollTop = 0
+  Object.defineProperty(page, "scrollTop", { configurable: true, get: () => scrollTop, set: v => { scrollTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(runBtn, "touchstart", 200, 120, 151)
+    scrollTop = 28
+    prevented = fireTouch(runBtn, "touchend", 200, 120, 151)
+  })
+  assert.equal(prevented, false, "scrolling .vault-credentials-page must cancel Environment toolbar fast tap")
+  assert.deepEqual(runCalls, [])
+
+  await act(async () => {
+    fireTouch(runBtn, "touchstart", 200, 120, 152)
+    prevented = fireTouch(runBtn, "touchend", 201, 121, 152)
+  })
+  assert.equal(prevented, true, "Environment Run setup button must fast-tap on clean touchend")
+  assert.deepEqual(runCalls, ["echo hi"])
+})

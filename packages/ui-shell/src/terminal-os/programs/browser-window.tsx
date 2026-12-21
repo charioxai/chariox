@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The main Browser program (dock, side panel): shows only the person's own Tabs (row 871).
-import { useMemo, type ComponentProps } from "react"
+import { memo, useMemo, type ComponentProps } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import type { ShellState } from "@chariox/terminal-os-model"
 
@@ -25,10 +25,10 @@ function RoomBrowserSlot(props: RoomBrowserProps) {
 type BrowserWindowProps = { readonly navigator: Navigator; readonly host: RoomBrowserHost | undefined; readonly shell: ShellState; readonly title: string; readonly focused: boolean; readonly visible?: boolean; readonly compact?: boolean; readonly show: ShowRequest | null; readonly shown: (nonce: number) => void; readonly onNewRoom: () => void }
 
 /** The window follows the selected machine: `kernelId` is that machine, null while the person has none. */
-export function BrowserWindow({ kernelId, ...props }: BrowserWindowProps & { readonly kernelId: KernelId | null }) {
+export const BrowserWindow = memo(function BrowserWindow({ kernelId, ...props }: BrowserWindowProps & { readonly kernelId: KernelId | null }) {
   if (kernelId === null) return <PlaceholderView icon="browser" title={props.title} line="No machines online" data-browser-window />
   return <MachineBrowser key={kernelId} kernelId={kernelId} {...props} />
-}
+})
 
 function MachineBrowser({ navigator, host, kernelId, title, focused, visible = true, compact, show, shown }: BrowserWindowProps & { readonly kernelId: KernelId }) {
   // The request sits in the shell state, which is copied at every edit: the Browser sees one request, not one per copy.

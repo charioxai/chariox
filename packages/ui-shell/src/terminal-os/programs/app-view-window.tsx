@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // An installed App's view, in a window of its own: the kernel's signed view, verified here and mounted in the trusted static host,
 // flanked by Chariox-owned chrome (declarative footer, isolated Agent Pane, and terminal recovery actions) strictly outside the opaque iframe.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { heldViewLink, type ClientStorage, type DictationRecorder, type KernelId, type Navigator, type RoomInteraction } from "@chariox/terminal-domain"
 import type { ShellState, WindowTab } from "@chariox/terminal-os-model"
 
@@ -102,7 +102,7 @@ interface MountSlotBridge {
   agentPaneHint: AppAgentPaneConfig | null
 }
 
-export function AppViewWindow({
+export const AppViewWindow = memo(function AppViewWindow({
   navigator,
   kernelId,
   installationId,
@@ -1190,7 +1190,7 @@ export function AppViewWindow({
       )}
     </section>
   )
-}
+})
 
 function resolvePendingFilePickerInteraction(
   inbox: readonly InboxEntry[] | undefined,
