@@ -26,6 +26,7 @@ export function viewerStillPending(stream,{source,document,epoch,policy,sample})
 }
 // One display frame (the 1 MiB egress bound) with room for its envelope: a full PNG, never tiles, changes the canvas size.
 const FRAME_BYTES=1024*1024-64*1024;
+const PNG_SIGNATURE=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
 export async function viewerDensityStill({host,tab,compositor,stream}){
   // Each outcome is a display-timing event, so a live run shows why a viewer kept the page-density picture.
   const none=reason=>{host.timing?.event?.('viewer_density_still',{outcome:reason});return null;};
@@ -42,11 +43,11 @@ export async function viewerDensityStill({host,tab,compositor,stream}){
   // MP-11: the protected, masked capture. Any Vault-protected field keeps the page-density path and its masking.
   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:before.pageX,y:before.pageY,width,height,scale:viewer/page},true,'png',false,true);
   const after=await origin();
-  if(after?.pageX!==before.pageX||after?.pageY!==before.pageY)throw Object.assign(Error('MP-08: viewport moved during the viewer-density still'),{busy:true});
+  if(after?.scale!==1||after?.pageX!==before.pageX||after?.pageY!==before.pageY)throw Object.assign(Error('MP-08: viewport moved during the viewer-density still'),{busy:true});
   if(protected_regions.length)return none('protected');
   if(typeof shot.data_base64!=='string'||shot.data_base64.length>FRAME_BYTES)return none('over_frame');
   const png=Buffer.from(shot.data_base64,'base64');
-  if(png.length<24||png.readUInt32BE(16)!==width*viewer||png.readUInt32BE(20)!==height*viewer)return none('dimensions');
+  if(png.length<24||!png.subarray(0,8).equals(PNG_SIGNATURE)||png.readUInt32BE(12)!==0x49484452||png.readUInt32BE(16)!==width*viewer||png.readUInt32BE(20)!==height*viewer)return none('dimensions');
   host.timing?.event?.('viewer_density_still',{outcome:'still',width:width*viewer,height:height*viewer,bytes:png.length});
   return {...shot,width:width*viewer,height:height*viewer,viewer_density:viewer,device_scale_factor:viewer,[displayMaskRegions]:[],[displayFullMaskRegions]:[]};
 }
