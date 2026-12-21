@@ -438,6 +438,142 @@ fn cloud_enrollment_for_another_account_is_withdrawn_in_cloud() {
 }
 
 #[test]
+fn unreachable_cloud_unlink_forgets_local_link_and_allows_reenrollment() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let temp = crate::test_support::TestTempDir::new("kauth-unreachable-unlink");
+    let root = temp.path();
+    std::env::set_var("CHARIOX_HOME", root);
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "kernel-a".into();
+    config.host_machine_id = "machine-fixture".into();
+    config.user_config.state.path = Some(root.join("a/state.db").to_string_lossy().into());
+    let key = crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
+    let approval = |account: &str, credential: &str| {
+        serde_json::json!({
+            "status": "approved",
+            "kernelCredential": credential,
+            "profile": {
+                "email": "owner@example.test",
+                "accountId": account,
+                "userId": format!("owner-{account}"),
+                "accountSlug": "fixture",
+                "realmId": format!("realm-{account}"),
+                "relayUrl": "wss://relay.example.test",
+                "issuerId": "fixture",
+                "kernelId": "kernel-a",
+                "machineId": "machine-fixture",
+                "publicKeyThumbprint": key
+            }
+        })
+    };
+
+    // 1. Enroll into Cloud A, then stop Cloud A so its port is completely unreachable.
+    let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener_a.set_nonblocking(true).unwrap();
+    let url_a = format!("http://{}", listener_a.local_addr().unwrap());
+    let harness = LocalRouterTestHarness::with_config(config);
+    let fixture_a = serve_cloud(
+        listener_a,
+        vec![
+            ("/auth/device/start", "200 OK", device_start()),
+            (
+                "/auth/device/poll",
+                "200 OK",
+                approval("account-a", "synthetic-grant-a"),
+            ),
+        ],
+    );
+    harness
+        .dispatch(LocalDaemonRequest::StartCloudRelayLogin(
+            StartCloudRelayLoginRequest {
+                api_url: url_a.clone(),
+                client_id: None,
+                client_alias: None,
+                machine_id: None,
+            },
+        ))
+        .unwrap();
+    harness
+        .dispatch(LocalDaemonRequest::PollCloudRelayLogin(
+            PollCloudRelayLoginRequest {
+                api_url: url_a,
+                device_code: "synthetic-device".into(),
+                supports_access_denied: None,
+            },
+        ))
+        .unwrap();
+    fixture_a.join().unwrap();
+
+    // 2. LogoutCloudRelay while Cloud A is unreachable must succeed locally and clear the link.
+    harness
+        .dispatch(LocalDaemonRequest::LogoutCloudRelay(
+            LogoutCloudRelayRequest {
+                revoke_client: false,
+                revoke_machine: false,
+            },
+        ))
+        .expect("unreachable old Cloud must not block local unlink");
+    assert!(matches!(
+        harness
+            .dispatch(LocalDaemonRequest::CloudRelayStatus(
+                CloudRelayStatusRequest
+            ))
+            .unwrap(),
+        LocalDaemonResponse::CloudRelayStatus { profile: None }
+    ));
+
+    // 3. After dropping the unreachable link, the kernel can enroll into Cloud B cleanly.
+    let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener_b.set_nonblocking(true).unwrap();
+    let url_b = format!("http://{}", listener_b.local_addr().unwrap());
+    let fixture_b = serve_cloud(
+        listener_b,
+        vec![
+            ("/auth/device/start", "200 OK", device_start()),
+            (
+                "/auth/device/poll",
+                "200 OK",
+                approval("account-b", "synthetic-grant-b"),
+            ),
+        ],
+    );
+    harness
+        .dispatch(LocalDaemonRequest::StartCloudRelayLogin(
+            StartCloudRelayLoginRequest {
+                api_url: url_b.clone(),
+                client_id: None,
+                client_alias: None,
+                machine_id: None,
+            },
+        ))
+        .unwrap();
+    harness
+        .dispatch(LocalDaemonRequest::PollCloudRelayLogin(
+            PollCloudRelayLoginRequest {
+                api_url: url_b,
+                device_code: "synthetic-device".into(),
+                supports_access_denied: None,
+            },
+        ))
+        .unwrap();
+    let status = serde_json::to_value(
+        harness
+            .dispatch(LocalDaemonRequest::CloudRelayStatus(
+                CloudRelayStatusRequest,
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        status["CloudRelayStatus"]["profile"]["account_id"], "account-b",
+        "kernel must enroll into Cloud B after forgetting unreachable Cloud A"
+    );
+    fixture_b.join().unwrap();
+    drop(harness);
+}
+
+#[test]
 fn poll_cloud_relay_login_with_dev_stub_rejects_before_persisting_enrolling_or_notifying() {
     crate::test_support::isolated_env_test!();
     let _guard = crate::env_lock::lock();

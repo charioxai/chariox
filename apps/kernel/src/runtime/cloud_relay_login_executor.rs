@@ -6,7 +6,8 @@ use crate::local::{
 };
 use crate::runtime::cloud_api_client::{
     cloud_profile_from_persisted, normalize_cloud_api_url, post_cloud_acknowledged,
-    post_cloud_device_poll, post_cloud_json, CloudDevicePollResponse, CloudDeviceStartResponse,
+    post_cloud_acknowledged_outcome, post_cloud_device_poll, post_cloud_json,
+    CloudAcknowledgementOutcome, CloudDevicePollResponse, CloudDeviceStartResponse,
 };
 use crate::runtime::cloud_relay_logout::request_cloud_logout;
 use crate::runtime::cloud_relay_profile_store::persist_cloud_profile;
@@ -162,7 +163,7 @@ pub(crate) async fn execute_logout_cloud_relay_request(
         "/auth/logout"
     };
     request_cloud_logout(profile.as_ref(), &request, |api_url, body| {
-        post_cloud_acknowledged(api_url, path, body)
+        post_cloud_acknowledged_outcome(api_url, path, body)
     })
     .await?;
     runtime_state
@@ -295,8 +296,10 @@ pub(crate) async fn admit_enrolled_profile(
         revoke_client: false,
         revoke_machine: false,
     };
-    let withdrawn = request_cloud_logout(Some(&profile), &unlink, |api_url, body| {
+    let withdrawn = request_cloud_logout(Some(&profile), &unlink, |api_url, body| async move {
         post_cloud_acknowledged(api_url, "/kernels/unlink", body)
+            .await
+            .map(|()| CloudAcknowledgementOutcome::Acknowledged)
     })
     .await;
     let conflict = "Cloud account conflicts with this root";
