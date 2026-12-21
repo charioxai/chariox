@@ -42,7 +42,7 @@ import type { ProviderAccountsState, Store } from "@chariox/terminal-domain"
 
 export type { SettingsSection } from "@chariox/terminal-os-model"
 
-export type QuickSettingsSection = "wifi" | "bluetooth" | "mobile" | PhoneMode
+export type QuickSettingsSection = "wifi" | "bluetooth" | "mobile" | "location" | PhoneMode
 export type SettingsRequest = { readonly section: "accounts" | "dictation" | "updates" | QuickSettingsSection; readonly kernelId: KernelId | null; readonly sequence: number }
 
 type SettingsPage = SettingsSection | PhoneMode | string
@@ -94,6 +94,7 @@ const deviceSectionLooks: Readonly<Record<DeviceSettingsSection, { readonly labe
   bluetooth: { label: "Bluetooth", icon: "branch" },
   sound: { label: "Sound", icon: "mic" },
   display: { label: "Display", icon: "eye" },
+  location: { label: "Location", icon: "globe" },
   power: { label: "Power", icon: "bolt" },
   about: { label: "About", icon: "info" },
 }

@@ -7,12 +7,12 @@
 // Only windows load this module: the areas list and the camera, which a page reads from its first paint, are in device-feeds.ts, and the
 // other areas' readers in device-area-readers.ts.
 import type {
-  AirplaneState, DeviceNotificationsState, BluetoothCommand, BluetoothState, CameraAgentPolicy, CameraState, DeviceAreaStatus, DeviceCommand,
+  AirplaneState, DeviceNotificationsState, BluetoothCommand, BluetoothState, CameraAgentPolicy, CameraState, LocationState, DeviceAreaStatus, DeviceCommand,
   DeviceRequest, DisplayState, MobileCommand, MobileState, PowerState, SoundCommand, SoundState, SoundTarget, WifiCommand, WifiJoinChoice, WifiState,
 } from "@chariox/kernel-client/device"
 import { isRecord, type Read } from "../data/sanitize.js"
 import { airplaneStateOf, bluetoothStateOf, displayStateOf, mobileStateOf, notificationsStateOf, powerStateOf, soundStateOf, wifiStateOf } from "./device-area-readers.js"
-import { cameraStateOf, deviceAreasOf } from "./device-feeds.js"
+import { locationStateOf, cameraStateOf, deviceAreasOf } from "./device-feeds.js"
 import { plainFailureText } from "../failure/plain-kernel-failure.js"
 import type { OutlineKernel } from "../navigator/outline.js"
 import type { KernelId, KernelRequest } from "../platform/kernel-link.js"
@@ -23,7 +23,7 @@ export const kernelSupportsDevice = (kernel: OutlineKernel): boolean =>
   kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= deviceMinimumProtocolVersion
 
 /** System-settings areas surfaced in Phone Settings (Contacts is intentionally excluded: it stays an App). */
-export const settingsDeviceAreas = ["network", "modem", "bluetooth", "sound", "display", "power"] as const
+export const settingsDeviceAreas = ["network", "modem", "bluetooth", "sound", "display", "power", "location"] as const
 export type SettingsDeviceArea = (typeof settingsDeviceAreas)[number]
 
 /** True when at least one system-settings area (excluding Contacts) is available on this kernel. */
@@ -75,6 +75,12 @@ export interface KernelDevice {
   }
   readonly power: {
     status(kernelId: KernelId): Promise<PowerState>
+  }
+  readonly location: {
+    status(kernelId: KernelId): Promise<LocationState>
+    setEnabled(kernelId: KernelId, enabled: boolean): Promise<LocationState>
+    setAgents(kernelId: KernelId, allowed: boolean): Promise<LocationState>
+    stop(kernelId: KernelId): Promise<LocationState>
   }
   readonly camera: {
     status(kernelId: KernelId): Promise<CameraState>
@@ -159,6 +165,12 @@ export function startKernelDevice(request: Request): KernelDevice {
       setBrightness: (kernelId, percent) => ask(kernelId, { op: "display", action: "set_brightness", percent }, displayStateOf),
     },
     power: { status: kernelId => ask(kernelId, { op: "power", action: "status" }, powerStateOf) },
+    location: {
+      status: kernelId => ask(kernelId, { op: "location", action: "status" }, locationStateOf),
+      setEnabled: (kernelId, enabled) => ask(kernelId, { op: "location", action: "set_enabled", enabled }, locationStateOf),
+      setAgents: (kernelId, allowed) => ask(kernelId, { op: "location", action: "set_agents", allowed }, locationStateOf),
+      stop: kernelId => ask(kernelId, { op: "location", action: "stop" }, locationStateOf),
+    },
     camera: {
       status: kernelId => ask(kernelId, { op: "camera", action: "status" }, cameraStateOf),
       setPolicy: (kernelId, allow_agents) => ask(kernelId, { op: "camera", action: "set_policy", allow_agents }, cameraStateOf),

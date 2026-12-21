@@ -18,7 +18,7 @@ import {
   startKernelDevice,
   unmuteDefaultInput,
 } from "./kernel-device.js"
-import { deviceAreasResource, deviceCameraResource } from "./device-feeds.js"
+import { deviceAreasResource, deviceCameraResource, deviceLocationResource } from "./device-feeds.js"
 import {
   decodeWindowResources, deviceAirplaneResource, deviceBluetoothResource, deviceDisplayResource, deviceMobileResource, deviceNotificationsResource,
   devicePowerResource, deviceSoundResource, deviceWifiResource,
@@ -27,7 +27,7 @@ import {
 await decodeWindowResources()
 const deviceResources = [
   deviceAirplaneResource, deviceNotificationsResource, deviceAreasResource, deviceWifiResource, deviceBluetoothResource, deviceMobileResource,
-  deviceSoundResource, deviceDisplayResource, devicePowerResource, deviceCameraResource,
+  deviceSoundResource, deviceDisplayResource, devicePowerResource, deviceCameraResource, deviceLocationResource,
 ] as const
 
 const kernelId = "kernel-phone-1" as KernelId
@@ -52,7 +52,7 @@ test("kernelSupportsDevice gates on connected protocol >= 1040", () => {
 })
 
 test("all Phone Settings device resources use kernel-feed (zero polling) and exclude Contacts", () => {
-  assert.equal(deviceResources.length, 10)
+  assert.equal(deviceResources.length, 11)
   for (const resource of deviceResources) {
     assert.equal(resource.revision, "kernel-feed", `${resource.name} must use kernel-feed`)
     assert.ok(resource.feed === "device_areas" || resource.feed === "device_area", `${resource.name} feed`)
@@ -321,8 +321,8 @@ test("default input mute helpers read status, tolerate unavailable sound service
   assert.equal(await readDefaultInputMuted(unsupported, kernelId), false)
 })
 
-test("the device feed keeps lock alongside the other ten system areas", () => {
-  const areas = ["network", "bluetooth", "modem", "sound", "display", "power", "contacts", "lock", "airplane", "notifications", "camera"]
+test("the device feed keeps lock alongside Location and the other system areas", () => {
+  const areas = ["network", "bluetooth", "modem", "sound", "display", "power", "contacts", "lock", "airplane", "notifications", "camera", "location"]
     .map(area => ({ area, availability: { state: "available", service: area } }))
   assert.deepEqual(deviceAreasResource.sanitize({ result: { op: "areas", areas } }), areas)
 })
@@ -371,5 +371,25 @@ test("soundStateOf decodes optional ringer state strictly and startKernelDevice.
   assert.deepEqual(commands, [
     { op: "sound", action: "set_volume", target: "ringer", percent: 45 },
     { op: "sound", action: "set_muted", target: "ringer", muted: true },
+  ])
+})
+
+test("Location has two machine switches and the shared feed discards all positions", async () => {
+  const state = { enabled: true, allow_agents: false, in_use: true, tracking: true, actor: "You", interval_s: 5, issue: null }
+  const result = { op: "location", location: { ...state, points: [{ latitude_e7: 100 }], track: { point_count: 1 } } }
+  assert.deepEqual(deviceLocationResource.sanitize({ result }), state)
+  assert.equal(deviceLocationResource.sanitize({ ...state, allow_agents: "yes" }), undefined)
+  const sent: KernelRequest[] = []
+  const device = startKernelDevice(async (_, request) => {
+    sent.push(request)
+    return { Device: { result } }
+  })
+  assert.deepEqual(await device.location.setEnabled(kernelId, true), state)
+  await device.location.setAgents(kernelId, false)
+  await device.location.stop(kernelId)
+  assert.deepEqual(sent, [
+    { Device: { command: { op: "location", action: "set_enabled", enabled: true } } },
+    { Device: { command: { op: "location", action: "set_agents", allowed: false } } },
+    { Device: { command: { op: "location", action: "stop" } } },
   ])
 })

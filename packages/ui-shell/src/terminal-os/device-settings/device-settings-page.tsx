@@ -11,6 +11,7 @@ import type { DeviceSettingsSection } from "@chariox/terminal-os-model"
 import { areaStatusOf, type DeviceSettingsHost } from "../data/use-device-settings.js"
 import { AboutPanel } from "./about-panel.js"
 import { BluetoothPanel } from "./bluetooth-panel.js"
+import { LocationPanel } from "./location-panel.js"
 import { DisplayPanel } from "./display-panel.js"
 import { MobilePanel } from "./mobile-panel.js"
 import { PowerPanel } from "./power-panel.js"
@@ -23,6 +24,7 @@ const panelTitles: Readonly<Record<DeviceSettingsSection, string>> = {
   sound: "Sound",
   display: "Display",
   power: "Power",
+  location: "Location",
   about: "About",
 }
 
@@ -33,6 +35,7 @@ const sectionHardwareArea: Readonly<Partial<Record<DeviceSettingsSection, Exclud
   sound: "sound",
   display: "display",
   power: "power",
+  location: "location",
 }
 
 export type WifiPageSlotContext = {
@@ -96,6 +99,8 @@ export function DeviceSettingsPage({
           : unavailableReason !== null
             ? <AreaUnavailable title={panelTitles.wifi} reason={unavailableReason} onRetry={() => { void host.refreshAreas() }} />
             : <WifiServiceFallback availability={availability} onRetry={() => { void host.refreshAreas() }} />
+      ) : section === "location" ? (
+        <LocationPanel key={selected.id} navigator={navigator} kernelId={selected.id} unavailableReason={unavailableReason} />
       ) : unavailableReason !== null ? (
         <AreaUnavailable title={panelTitles[section]} reason={unavailableReason} onRetry={() => { void host.refreshAreas() }} />
       ) : section === "mobile" ? (

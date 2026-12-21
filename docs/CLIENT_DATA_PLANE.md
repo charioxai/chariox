@@ -26,6 +26,7 @@ The feed column names the subscription that supplies new data. A dash means the 
 | `device.airplane` | kernel | memory | kernel-feed | device_area | settings |
 | `device.areas` | kernel | persist | kernel-feed | device_areas | settings |
 | `device.bluetooth` | kernel | memory | kernel-feed | device_area | settings |
+| `device.location` | kernel | memory | kernel-feed | device_area | settings |
 | `device.camera` | kernel | memory | kernel-feed | device_area | settings, app-view |
 | `device.contacts.mark` | kernel | memory | kernel-feed | device_area | contacts, phone, messages |
 | `device.display` | kernel | memory | kernel-feed | device_area | settings |
