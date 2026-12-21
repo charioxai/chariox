@@ -1969,3 +1969,62 @@ fn mp08_unprotected_low_bitrate_idr_avoids_vbv_grey_blanking_and_reuses_encoder(
         );
     }
 }
+
+#[test]
+fn mp08_x264_capped_crf_avoids_abr_overshoot_on_sparse_page_motion_and_reconfigs_rate() {
+    let (w, h) = (1920, 1080);
+    let codec = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 8_000_000, 1, 0) });
+    assert!(!codec.0.is_null());
+    if unsafe { ffi::cx_codec_openh264(codec.0) } != 0 {
+        return;
+    }
+    let mut frame = vec![255u8; w * h * 4];
+    let mut p_sizes = Vec::new();
+    for tick in 0..12usize {
+        // Static white page with a moving 900x420 box (WP33 shape) + moving colored bars.
+        for y in 169..589 {
+            for x in 28..928 {
+                let o = (y * w + x) * 4;
+                frame[o..o + 4].copy_from_slice(&[251, 233, 220, 255]);
+            }
+        }
+        for row in 0..10 {
+            let bx = 28 + (tick * 8 + row * 71) % 750;
+            let by = 169 + row * 38;
+            let color: [u8; 4] = match row % 3 {
+                0 => [188, 77, 22, 255],
+                1 => [47, 99, 24, 255],
+                _ => [87, 34, 179, 255],
+            };
+            for dy in 0..26 {
+                for dx in 0..120 {
+                    let o = ((by + dy) * w + bx + dx) * 4;
+                    frame[o..o + 4].copy_from_slice(&color);
+                }
+            }
+        }
+        let mut rows = [RowResult::default(); 8];
+        let count = unsafe {
+            ffi::cx_codec_encode(
+                codec.0,
+                frame.as_ptr(),
+                if tick == 0 { 255 } else { 0 },
+                std::ptr::null(),
+                0,
+                rows.as_mut_ptr(),
+            )
+        };
+        assert_eq!(count, 1);
+        if tick >= 2 {
+            p_sizes.push(rows[0].length);
+        }
+        if tick == 6 {
+            assert_eq!(unsafe { ffi::cx_codec_rate(codec.0, 2_000_000) }, 0);
+        }
+    }
+    let avg = p_sizes.iter().sum::<usize>() / p_sizes.len();
+    assert!(
+        avg < 3500,
+        "capped CRF 25 must avoid 8 Mbit/s ABR low-QP overshoot on sparse box motion (got avg={avg}B, sizes={p_sizes:?})"
+    );
+}
