@@ -115,6 +115,9 @@ export function resolveProviderModelContextLimit(
   providerId: string,
   modelRef: string,
 ): number | null {
+  if (!catalog || !Array.isArray(catalog.all) || typeof modelRef !== "string") {
+    return null
+  }
   const normalizedModelRef = modelRef.trim()
   const parsed = normalizedModelRef.includes("/")
     ? splitProviderModelRef(normalizedModelRef)
@@ -123,7 +126,13 @@ export function resolveProviderModelContextLimit(
     return null
   }
 
-  return catalog.all.find((item) => item.id === parsed.providerId)?.models[parsed.modelId]?.limit?.context ?? null
+  const provider = catalog.all.find((item) => item?.id === parsed.providerId)
+  const models = provider?.models
+  if (!models || typeof models !== "object" || !Object.hasOwn(models, parsed.modelId)) {
+    return null
+  }
+  const context = models[parsed.modelId]?.limit?.context
+  return typeof context === "number" && Number.isFinite(context) && context > 0 ? context : null
 }
 
 export function splitProviderModelRef(modelRef: string): { providerId: string; modelId: string } | null {

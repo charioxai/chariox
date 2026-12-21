@@ -32,7 +32,7 @@ export function providerLoginLines(projection: RuntimeProviderLogin): string[] {
 const PROVIDER_NAMES: Record<string, string> = { claude: "Claude", codex: "ChatGPT", opencode: "OpenCode", antigravity: "Antigravity" }
 
 export function providerLoginName(provider: string): string {
-  return PROVIDER_NAMES[provider] ?? provider
+  return Object.hasOwn(PROVIDER_NAMES, provider) ? PROVIDER_NAMES[provider]! : provider
 }
 
 /** The provider-native response choice; only the setup-token flow treats it
@@ -78,6 +78,7 @@ export function providerLoginView(
  * output, e.g. a rejected code or the kernel's failure note; otherwise, when
  * `fallbackToLastLine`, its last non-empty line. */
 export function providerLoginProblem(terminalOutputBase64: string, fallbackToLastLine = false): string | null {
+  if (typeof terminalOutputBase64 !== "string" || !terminalOutputBase64) return null
   let text: string
   try {
     text = new TextDecoder().decode(Uint8Array.from(atob(terminalOutputBase64), c => c.charCodeAt(0)))
@@ -90,6 +91,11 @@ export function providerLoginProblem(terminalOutputBase64: string, fallbackToLas
 }
 
 export function safeProviderLoginUrl(value: string): string | null {
+  if (typeof value !== "string") return null
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return null
+  }
   try {
     const url = new URL(value)
     return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.href : null
