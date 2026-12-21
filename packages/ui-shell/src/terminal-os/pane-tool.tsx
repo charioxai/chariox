@@ -198,8 +198,13 @@ export function toolHasDetails(text: string): boolean {
 export const ToolBody = memo(function ToolBody({ text, part = "all" }: { readonly text: string; readonly part?: "all" | "images" | "details" }) {
   const snapshot = readToolSnapshot(text)
   if (!snapshot.display) return part === "images" ? null : <PaneCode text={text} output limit={8} />
+  // Row 763: expanding a successful browser/tool screenshot shows the picture alone without raw Input/Output JSON metadata.
+  const screenshotPictureOnly = part === "all"
+    && snapshot.row.screenshot === true
+    && snapshot.row.member.status !== "failed"
+    && (snapshot.imageBlocks.length > 0 || snapshot.inlinePictureFile !== undefined)
   const file = part === "details" ? undefined : snapshot.inlinePictureFile
-  const blocks = part === "images"
+  const blocks = part === "images" || screenshotPictureOnly
     ? snapshot.imageBlocks
     : part === "details"
       ? snapshot.detailBlocks
