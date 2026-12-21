@@ -308,6 +308,7 @@ pub(super) fn start(
                                 &permit,
                                 intent,
                                 kernel_access,
+                                launch.stdin_null,
                             )
                         } else {
                             process::spawn_command(

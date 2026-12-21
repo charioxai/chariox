@@ -100,7 +100,7 @@ pub(super) fn spawn_command(
     intent: &super::LaunchIntent,
     environment: Option<&crate::provider::ProviderCredentialEnvironment>,
 ) -> Result<Process, DaemonError> {
-    spawn_with_environment(cwd, argv, permit, intent, None, environment)
+    spawn_with_environment(cwd, argv, permit, intent, None, environment, false)
 }
 
 pub(super) fn spawn_job(
@@ -109,6 +109,7 @@ pub(super) fn spawn_job(
     permit: &crate::runtime::process_resources::LaunchPermit,
     intent: &super::LaunchIntent,
     kernel_access: std::collections::BTreeMap<String, String>,
+    stdin_null: bool,
 ) -> Result<Process, DaemonError> {
     // TMPDIR is the agent's own folder, never the kernel's (see the launch).
     let mut environment: std::collections::BTreeMap<_, _> = [
@@ -155,6 +156,7 @@ pub(super) fn spawn_job(
         intent,
         Some(&launch.pty_env),
         None,
+        stdin_null,
     )
 }
 
@@ -165,6 +167,7 @@ fn spawn_with_environment(
     intent: &super::LaunchIntent,
     environment: Option<&std::collections::BTreeMap<String, String>>,
     project_environment: Option<&crate::provider::ProviderCredentialEnvironment>,
+    stdin_null: bool,
 ) -> Result<Process, DaemonError> {
     let prepared = permit.prepare().map_err(|failure| {
         error(
@@ -183,7 +186,11 @@ fn spawn_with_environment(
     command
         .args(args)
         .current_dir(cwd)
-        .stdin(Stdio::piped())
+        .stdin(if stdin_null {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -390,7 +397,7 @@ pub(super) fn run(
     permit: crate::runtime::process_resources::LaunchPermit,
 ) {
     let mut permit = Some(permit);
-    let stdin = process.child.stdin.take().expect("piped stdin");
+    let stdin = process.child.stdin.take();
     let stdout = process.child.stdout.take().expect("piped stdout");
     let stderr = process.child.stderr.take().expect("piped stderr");
     // The leader started a session of its own, so its PID names its group.
@@ -412,29 +419,30 @@ pub(super) fn run(
         ended,
         run_group,
     ));
-    let (writer, file_input_result) = if let Some(file) = process.stdin_file.take() {
-        let (sent, result) = tokio::sync::oneshot::channel();
-        let mut stop = cancel.clone();
-        let writer = tokio::spawn(async move {
-            let mut file = tokio::fs::File::from_std(file);
-            let mut stdin = stdin;
-            let result = tokio::select! {
-                result = tokio::io::copy(&mut file, &mut stdin) => result.map(|_| ()),
-                _ = cancelled(&mut stop) => Ok(()),
-            };
-            // Publish a read failure before dropping the pipe and allowing EOF to look successful.
-            let result = result.or_else(|failure| {
-                if failure.kind() == io::ErrorKind::BrokenPipe {
-                    Ok(())
-                } else {
-                    Err(failure)
-                }
+    let (writer, file_input_result) = match (stdin, process.stdin_file.take()) {
+        (Some(mut stdin), Some(file)) => {
+            let (sent, result) = tokio::sync::oneshot::channel();
+            let mut stop = cancel.clone();
+            let writer = tokio::spawn(async move {
+                let mut file = tokio::fs::File::from_std(file);
+                let result = tokio::select! {
+                    result = tokio::io::copy(&mut file, &mut stdin) => result.map(|_| ()),
+                    _ = cancelled(&mut stop) => Ok(()),
+                };
+                // Publish a read failure before dropping the pipe and allowing EOF to look successful.
+                let result = result.or_else(|failure| {
+                    if failure.kind() == io::ErrorKind::BrokenPipe {
+                        Ok(())
+                    } else {
+                        Err(failure)
+                    }
+                });
+                let _ = sent.send(result);
             });
-            let _ = sent.send(result);
-        });
-        (writer, Some(result))
-    } else {
-        (start_input(stdin, input, cancel.clone()), None)
+            (Some(writer), Some(result))
+        }
+        (Some(stdin), None) => (Some(start_input(stdin, input, cancel.clone())), None),
+        (None, _) => (None, None),
     };
     tokio::spawn(async move {
         let deadline = record.deadline().zip(record.intent.timeout_ms);
@@ -450,8 +458,10 @@ pub(super) fn run(
         // its output ends at EOF or after the grace (`output_end`).
         record.phase.transition(ExecPhase::OutputDrain);
         end_run.send_replace(true);
-        writer.abort();
-        let _ = writer.await;
+        if let Some(writer) = writer {
+            writer.abort();
+            let _ = writer.await;
+        }
         let (out, err) = tokio::join!(out, err);
         let file_input_failure = file_input_result
             .and_then(|mut result| result.try_recv().ok())

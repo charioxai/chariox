@@ -402,6 +402,7 @@ pub(super) struct Record {
     scope: String,
     launch_command: Vec<String>,
     stdin_file: Option<PathBuf>,
+    stdin_null: bool,
     job: bool,
     minimum_memory: u64,
     state: Mutex<ExecState>,
@@ -802,6 +803,10 @@ impl RoomExecService {
         }
         let admission = self.inner.managed.admission()?;
         let mut records = self.inner.records.lock().expect("exec records poisoned");
+        let enveloped_job = job && launch_command != command;
+        // Direct (non-enveloped) kernel jobs do not stream stdin; give them `/dev/null`
+        // EOF by default so commands like `grep foo` never hang waiting on stdin (row 1283).
+        let stdin_null = job && !enveloped_job && stdin_file.is_none() && initial_input.is_none();
         let (sender, receiver) = mpsc::channel(8);
         let input = if let Some(bytes) = initial_input {
             let offset = bytes.len() as u64;
@@ -812,6 +817,13 @@ impl RoomExecService {
             Input {
                 sender: None,
                 offset,
+                last: None,
+            }
+        } else if stdin_null {
+            let _ = sender.try_send(None);
+            Input {
+                sender: None,
+                offset: 0,
                 last: None,
             }
         } else {
@@ -841,6 +853,7 @@ impl RoomExecService {
         let record = Arc::new(Record {
             scope: scope.to_owned(),
             stdin_file,
+            stdin_null,
             job,
             minimum_memory,
             launch_command: launch_command.to_vec(),
