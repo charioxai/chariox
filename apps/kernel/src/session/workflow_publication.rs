@@ -67,7 +67,7 @@ pub struct WorkflowPublicationSnapshot {
     pub endpoint: Option<WorkflowEndpointDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queues: Vec<WorkflowPromptQueueDefinition>,
-    #[serde(default, alias = "watchdogs", skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<WorkflowScheduleDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<AgentInstance>,

@@ -569,15 +569,23 @@ fn relay_peer_public_key_claim_survives_restart_and_rejects_rebinding() {
 }
 
 #[test]
-fn renamed_vault_backend_deserializes_to_the_only_supported_encrypted_backend() {
-    let config = toml::from_str::<CharioxUserConfig>(
+fn vault_backend_rejects_removed_alias_and_serializes_canonically() {
+    let err = toml::from_str::<CharioxUserConfig>(
         r#"
             [credential_vault]
             backend = "arroba_encrypted"
         "#,
     )
-    .expect("renamed config should migrate while loading");
+    .expect_err("removed vault backend alias must be rejected");
+    assert!(err.to_string().contains("arroba_encrypted"));
 
+    let config = toml::from_str::<CharioxUserConfig>(
+        r#"
+            [credential_vault]
+            backend = "chariox_encrypted"
+        "#,
+    )
+    .expect("canonical vault backend should load");
     assert_eq!(
         config.credential_vault.backend,
         CredentialVaultBackend::CharioxEncrypted
@@ -590,6 +598,40 @@ fn renamed_vault_backend_deserializes_to_the_only_supported_encrypted_backend() 
         0,
         "the removed backend name must never be written again"
     );
+}
+
+#[test]
+fn persisted_daemon_config_ignores_old_state_dir_location() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let temp_home = std::env::temp_dir().join(format!(
+        "chariox-config-no-state-fallback-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_home);
+    let old_state_config = temp_home.join("state").join("daemon").join("config.json");
+    fs::create_dir_all(old_state_config.parent().expect("parent")).expect("create state dir");
+    fs::write(
+        &old_state_config,
+        r#"{"relay_url":"wss://old-state.example/ws"}"#,
+    )
+    .expect("write old state daemon config");
+
+    let old_chariox_home = std::env::var_os("CHARIOX_HOME");
+    unsafe {
+        std::env::set_var("CHARIOX_HOME", &temp_home);
+    }
+
+    let loaded = load_persisted_daemon_config();
+    assert!(
+        loaded.relay_url.is_none(),
+        "daemon config placed only in state/daemon/config.json must not be loaded"
+    );
+
+    unsafe {
+        restore_env_var("CHARIOX_HOME", old_chariox_home);
+    }
+    let _ = fs::remove_dir_all(temp_home);
 }
 
 #[test]

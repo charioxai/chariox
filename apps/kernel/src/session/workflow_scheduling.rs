@@ -24,7 +24,6 @@ pub type WorkflowWatchdogPolicy = WorkflowScheduleOverlapPolicy;
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowQueuedPromptSource {
     Manual,
-    #[serde(alias = "watchdog")]
     Scheduled,
     Event,
 }
@@ -287,7 +286,6 @@ pub struct WorkflowQueuedPrompt {
     publication_invocation: Option<WorkflowPublicationInvocationEnvelope>,
     source: WorkflowQueuedPromptSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(alias = "watchdog_id")]
     schedule_id: Option<String>,
     status: WorkflowQueuedPromptStatus,
     created_at_ms: u64,
@@ -948,5 +946,63 @@ mod tests {
         );
         assert_eq!(schedule.max_runs(), Some(7));
         assert_eq!(schedule.runs_started(), 3);
+    }
+
+    #[test]
+    fn removed_watchdog_aliases_are_not_accepted() {
+        assert!(serde_json::from_str::<WorkflowQueuedPromptSource>(r#""watchdog""#).is_err());
+        assert_eq!(
+            serde_json::from_str::<WorkflowQueuedPromptSource>(r#""scheduled""#).unwrap(),
+            WorkflowQueuedPromptSource::Scheduled
+        );
+
+        let queued: WorkflowQueuedPrompt = serde_json::from_value(serde_json::json!({
+            "id": "q1",
+            "queue_id": "queue-1",
+            "workflow_id": "wf-1",
+            "endpoint_id": "ep-1",
+            "source": "scheduled",
+            "watchdog_id": "wd-legacy",
+            "status": "queued",
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        }))
+        .unwrap();
+        assert_eq!(queued.schedule_id(), None);
+
+        let canonical: WorkflowQueuedPrompt = serde_json::from_value(serde_json::json!({
+            "id": "q2",
+            "queue_id": "queue-1",
+            "workflow_id": "wf-1",
+            "endpoint_id": "ep-1",
+            "source": "scheduled",
+            "schedule_id": "sched-1",
+            "status": "queued",
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        }))
+        .unwrap();
+        assert_eq!(canonical.schedule_id(), Some("sched-1"));
+
+        assert!(
+            serde_json::from_value::<crate::workflow_code::WorkflowCodeDefinition>(
+                serde_json::json!({
+                    "watchdogs": [{"alias": "w1", "endpoint_alias": "ep", "every_seconds": 60}]
+                })
+            )
+            .is_err(),
+            "removed watchdogs alias on WorkflowCodeDefinition must be rejected"
+        );
+
+        let report: crate::workflow_code::WorkflowCodeApplyReport =
+            serde_json::from_value(serde_json::json!({
+                "workflow_id": "wf-1",
+                "node_ids": {},
+                "agent_ids": {},
+                "watchdog_ids": {"w1": "sched-1"},
+                "canvas_layout_applied": false
+            }))
+            .unwrap();
+        assert!(report.schedule_ids.is_empty());
     }
 }

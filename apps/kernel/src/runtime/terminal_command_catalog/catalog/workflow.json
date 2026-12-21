@@ -40,7 +40,7 @@
         "label": "notifications",
         "description": "Turn the notification of one workflow exit on or off",
         "value": "/workflow notifications ",
-        "searchAliases": [
+        "search_aliases": [
           "outbound notifications",
           "send workflow notifications"
         ],
@@ -532,7 +532,7 @@
         "label": "code",
         "description": "Validate, save, apply, run, import, or export workflow-code artifacts",
         "value": "/workflow code ",
-        "searchAliases": [
+        "search_aliases": [
           "workflow code",
           "workflow-code",
           "workflow script",
@@ -632,7 +632,7 @@
         "label": "trigger",
         "description": "Create, inspect, export, configure, or disable workflow triggers",
         "value": "/workflow trigger ",
-        "searchAliases": [
+        "search_aliases": [
           "publish workflow",
           "export publication",
           "publication package",
@@ -720,7 +720,7 @@
             "label": "event",
             "description": "Discover event generators and manage event subscriptions",
             "value": "/workflow trigger event ",
-            "searchAliases": [
+            "search_aliases": [
               "event notifications",
               "subscribe webhook",
               "notification server",
@@ -826,7 +826,7 @@
         "label": "registry",
         "description": "List, register, load, run, or delete reusable workflows",
         "value": "/workflow registry ",
-        "searchAliases": [
+        "search_aliases": [
           "registered workflow",
           "builtin workflow",
           "standard workflow",

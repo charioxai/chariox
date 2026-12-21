@@ -88,7 +88,6 @@ impl fmt::Display for AgentEndpointMode {
 #[serde(rename_all = "snake_case")]
 pub enum ProviderClientInterface {
     #[default]
-    #[serde(alias = "arroba")]
     Chariox,
     NativeTui,
 }
@@ -127,9 +126,11 @@ mod tests {
     use super::ProviderClientInterface;
 
     #[test]
-    fn renamed_provider_client_interface_restores_and_serializes_canonically() {
-        let interface: ProviderClientInterface = serde_json::from_str(r#""arroba""#)
-            .expect("renamed provider client interface should restore");
+    fn provider_client_interface_rejects_removed_alias_and_serializes_canonically() {
+        assert!(serde_json::from_str::<ProviderClientInterface>(r#""arroba""#).is_err());
+
+        let interface: ProviderClientInterface = serde_json::from_str(r#""chariox""#)
+            .expect("canonical provider client interface should decode");
 
         assert_eq!(interface, ProviderClientInterface::Chariox);
         assert_eq!(

@@ -44,7 +44,7 @@ struct RawCommandNode {
     label: String,
     description: String,
     value: String,
-    #[serde(default, alias = "searchAliases")]
+    #[serde(default)]
     search_aliases: Vec<String>,
     #[serde(default)]
     intents: Vec<String>,
@@ -535,5 +535,32 @@ mod owner20_tests {
             "discontinued help still projected"
         );
         assert!(!json.contains("/workspace sync"));
+    }
+
+    #[test]
+    fn raw_command_node_uses_canonical_search_aliases_and_ignores_camel_case_alias() {
+        let catalog = super::terminal_command_catalog().unwrap();
+        let sudo = catalog
+            .nodes
+            .iter()
+            .find(|node| node.id == "sudo")
+            .expect("sudo command present");
+        assert!(
+            sudo.search_aliases.iter().any(|alias| alias == "elevate"),
+            "canonical search_aliases must load from embedded catalog JSON"
+        );
+
+        let camel_only: super::RawCommandNode = serde_json::from_value(serde_json::json!({
+            "id": "sample",
+            "label": "/sample",
+            "description": "sample",
+            "value": "/sample ",
+            "searchAliases": ["legacy-camel"]
+        }))
+        .expect("deserialize raw command node");
+        assert!(
+            camel_only.search_aliases.is_empty(),
+            "removed camelCase searchAliases key must not populate search_aliases"
+        );
     }
 }
