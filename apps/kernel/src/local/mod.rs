@@ -430,8 +430,8 @@ pub use api::{
     PasskeyPromptClosure, PasskeyPromptClosureReason, PasskeyPromptKind, SudoRequestPresentation,
 };
 pub use api::{
-    KernelBrowserCommand, KernelBrowserDisplayTarget, KernelBrowserInput,
-    KernelBrowserMirrorAction, KernelBrowserOwnerScope, KernelBrowserRequest,
+    KernelBrowserCommand, KernelBrowserDialogAction, KernelBrowserDisplayTarget,
+    KernelBrowserInput, KernelBrowserMirrorAction, KernelBrowserOwnerScope, KernelBrowserRequest,
     KernelComputerCommand, KernelComputerInput, KernelComputerKeyState, KernelDesktopTarget,
 };
 pub use api::{

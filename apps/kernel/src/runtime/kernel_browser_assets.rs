@@ -519,6 +519,14 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../slice-linux-docker/docker/browser-page-permission-shim.mjs"),
     ),
     (
+        "browser-password-capture.mjs",
+        include_bytes!("../../slice-linux-docker/docker/browser-password-capture.mjs"),
+    ),
+    (
+        "browser-password-capture-shim.mjs",
+        include_bytes!("../../slice-linux-docker/docker/browser-password-capture-shim.mjs"),
+    ),
+    (
         "browser-page-fonts.mjs",
         include_bytes!("../../slice-linux-docker/docker/browser-page-fonts.mjs"),
     ),
