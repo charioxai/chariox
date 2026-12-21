@@ -30,6 +30,7 @@ export function mirrorProtocolRequest(request: unknown): unknown {
 export class BrowserMirrorFlow {
   private pendingRead: Promise<MirrorPacket> | undefined
   private queuedRead: Promise<MirrorPacket> | undefined
+  private readonly activeReads = new Set<Promise<MirrorPacket>>()
   private pendingWheelAdmission: Promise<void> | undefined
   private observed: MirrorPacket | undefined
   private wheelNeedsRead = false
@@ -58,9 +59,9 @@ export class BrowserMirrorFlow {
           // idle only through its protected admission/effect, so a concurrent
           // snapshot cannot retire the very geometry being checked. No click,
           // text or navigation effect is replayed by this scheduling fence.
-          while(!this.closed&&(this.pendingWheelAdmission||this.pendingRead||this.wheelNeedsRead)){
+          while(!this.closed&&(this.pendingWheelAdmission||this.activeReads.size>0||this.wheelNeedsRead)){
             if(this.pendingWheelAdmission){await this.pendingWheelAdmission;continue}
-            if(this.pendingRead){await this.pendingRead;continue}
+            if(this.activeReads.size>0){await Promise.allSettled([...this.activeReads]);continue}
             // A physical wheel ACK can precede Chromium's viewport update. The
             // prior painted credit therefore cannot admit the next relative
             // wheel: resample after that effect, with the same live geometry fence.
@@ -88,7 +89,11 @@ export class BrowserMirrorFlow {
     if(this.pendingWheelAdmission)return this.pendingWheelAdmission.then(()=>this.advance())
     if (this.pendingRead) return this.pendingRead
     this.wheelNeedsRead = false
-    const pending = this.read().finally(() => { if (this.pendingRead === pending) this.pendingRead = undefined })
+    const pending = this.read().finally(() => {
+      this.activeReads.delete(pending)
+      if (this.pendingRead === pending) this.pendingRead = undefined
+    })
+    this.activeReads.add(pending)
     this.pendingRead = pending
     return pending
   }
@@ -97,20 +102,31 @@ export class BrowserMirrorFlow {
   readBehind(): void {
     if (this.closed || !this.pendingRead || this.queuedRead || this.pendingWheelAdmission) return
     const queued: Promise<MirrorPacket> = this.read({ behind: true }).finally(() => {
+      this.activeReads.delete(queued)
       if (this.pendingRead === queued) this.pendingRead = undefined
-      this.queuedRead = undefined
+      if (this.queuedRead === queued) this.queuedRead = undefined
     })
     queued.catch(() => {})
+    this.activeReads.add(queued)
     this.queuedRead = queued
     this.pendingRead = queued
   }
   close(): void { this.closed = true }
 
+  private isStalePacket(packet: MirrorPacket): boolean {
+    const prev = this.observed
+    return !!prev
+      && packet.subscription_id === prev.subscription_id
+      && packet.tab_id === prev.tab_id
+      && packet.generation === prev.generation
+      && packet.sequence < prev.sequence
+  }
+
   private async read(options?: { behind?: boolean }): Promise<MirrorPacket> {
     if (this.closed) throw new MirrorFlowClosed(this.closedReason)
     try {
       const packet = await this.next(options) // includes validation, diff application and paint
-      this.observed = packet
+      if (!this.isStalePacket(packet)) this.observed = packet
       if (mirrorRequiresVideo(packet)) this.closed = true
       return packet
     } catch (error) { this.closed = true; this.closedReason??=error; throw error }
