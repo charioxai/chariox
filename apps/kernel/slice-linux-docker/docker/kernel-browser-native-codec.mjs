@@ -7,15 +7,32 @@ import {fileURLToPath} from 'node:url';
 const setups=new Map(),probeArgs=['--display-native-codec-probe'],probeGuardMs=20_000;
 const installer=fileURLToPath(new URL('./install-display-codec.py',import.meta.url));
 
-function run(command,args,environment,timeoutMs){
+export function runCodecCommand(command,args,environment,timeoutMs){
  return new Promise(resolve=>{
   const child=spawn(command,args,{env:environment,stdio:['ignore','pipe','pipe']});
-  let stdout='',stderr='',expired=false,spawnError;
-  const timer=setTimeout(()=>{expired=true;if(Number.isSafeInteger(child.pid)&&child.pid>1)child.kill('SIGKILL');},timeoutMs);
-  child.stdout.on('data',chunk=>{if(stdout.length<16_384)stdout+=chunk.toString();});
-  child.stderr.on('data',chunk=>{if(stderr.length<16_384)stderr+=chunk.toString();});
-  child.once('error',error=>{spawnError=error;});
-  child.once('close',code=>{clearTimeout(timer);resolve({code,stdout,stderr,expired,error:spawnError});});
+  let stdout='',stderr='',expired=false,spawnError,settled=false;
+  const finish=code=>{
+   if(settled)return;
+   settled=true;
+   clearTimeout(timer);
+   resolve({code,stdout,stderr,expired,error:spawnError});
+  };
+  const timer=setTimeout(()=>{
+   expired=true;
+   child.stdout.destroy();
+   child.stderr.destroy();
+   if(Number.isSafeInteger(child.pid)&&child.pid>1){
+    try{child.kill('SIGKILL');}catch(error){if(error?.code!=='ESRCH')throw error;}
+   }
+  },timeoutMs);
+  child.stdout.on('data',chunk=>{
+   if(stdout.length<16_384)stdout+=chunk.toString().slice(0,16_384-stdout.length);
+  });
+  child.stderr.on('data',chunk=>{
+   if(stderr.length<16_384)stderr+=chunk.toString().slice(0,16_384-stderr.length);
+  });
+  child.once('error',error=>{spawnError=error;finish(null);});
+  child.once('close',code=>finish(code));
  });
 }
 
@@ -38,7 +55,7 @@ async function prepare({worker,python,root,environment,execute,explicit}){
  return codec;
 }
 
-export async function prepareNativeCodecEnvironment({worker,environment=process.env,python=environment.CHARIOX_BROWSER_DISPLAY_PYTHON||'python3',run:execute=run}={}){
+export async function prepareNativeCodecEnvironment({worker,environment=process.env,python=environment.CHARIOX_BROWSER_DISPLAY_PYTHON||'python3',run:execute=runCodecCommand}={}){
  const explicit=Boolean(environment.CHARIOX_BROWSER_DISPLAY_OPENH264||environment.CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER);
  const root=environment.CHARIOX_BROWSER_DISPLAY_CODEC_ROOT;
  if(!path.isAbsolute(worker??'')||!explicit&&!path.isAbsolute(root??''))throw Object.assign(Error('MP-08/MP-10: native browser display codec state is unavailable; retry after kernel setup'),{nativeStage:'native_codec_unavailable'});

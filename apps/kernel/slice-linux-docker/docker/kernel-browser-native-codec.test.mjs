@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import {prepareNativeCodecEnvironment} from './kernel-browser-native-codec.mjs';
+import {prepareNativeCodecEnvironment,runCodecCommand} from './kernel-browser-native-codec.mjs';
 import {hostFailureMessage} from './kernel-browser-error-label.mjs';
 
 test('MP-08/MP-10 installs a missing default codec before retrying the native worker probe and reuses it',async()=>{
@@ -108,4 +108,19 @@ test('Row 497 a probe that timed out (status 75) is retryable and never runs the
   catch(error){assert.match(hostFailureMessage(error),/\(Error native_worker_native_codec_unavailable\)$/);}
   assert.deepEqual(calls,Array(attempt).fill('--display-native-codec-probe'),'one probe per setup, nothing else');
  }
+});
+
+test('Row 1449: runCodecCommand strictly caps stdout/stderr at 16384 chars, handles ENOENT promptly, and enforces timeout',async()=>{
+ const big=await runCodecCommand(process.execPath,['-e','process.stdout.write("a".repeat(200000));process.stderr.write("b".repeat(200000));'],process.env,5000);
+ assert.equal(big.code,0);
+ assert.equal(big.stdout.length,16_384,'stdout must be strictly capped at 16384 chars');
+ assert.equal(big.stderr.length,16_384,'stderr must be strictly capped at 16384 chars');
+
+ const missing=await runCodecCommand('/nonexistent/chariox-codec-worker-probe',[],process.env,5000);
+ assert.equal(missing.code,null);
+ assert.equal(missing.error?.code,'ENOENT');
+ assert.equal(missing.expired,false);
+
+ const timedOut=await runCodecCommand(process.execPath,['-e','setTimeout(()=>{},10000)'],process.env,80);
+ assert.equal(timedOut.expired,true);
 });
