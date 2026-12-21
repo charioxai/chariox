@@ -1906,4 +1906,8 @@ test("1394 Wave 32: Desk tile touchstart pre-warms its hidden feature WindowFram
   assert.equal(frame.dataset.phonePrewarm, undefined, "pre-warm attribute must clear after click handoff")
 
   assert.match(phoneShellStyles, /\.window-frame\[hidden\]\[data-phone-prewarm="true"\]:not\(\[data-has-app-view\]\)\s*\{\s*content-visibility:\s*visible;\s*visibility:\s*visible;\s*opacity:\s*0\.001;\s*will-change:\s*transform,\s*opacity;/)
+  const { canPrewarmPhoneFeature } = await import("./desktop.js")
+  assert.equal(canPrewarmPhoneFeature("settings"), true)
+  assert.equal(canPrewarmPhoneFeature("notifications"), false, "heavy Notification Center feed skips touchstart pre-warm to avoid overlapping touchend")
+  assert.equal(canPrewarmPhoneFeature(undefined), false)
 })

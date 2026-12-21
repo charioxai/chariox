@@ -72,6 +72,11 @@ function DesktopInstalledTile({ app, onOpen, onMenu }: {
   )
 }
 
+/** Heavy scrollable card feeds (Notification Center) exceed the ~60ms touchstart->touchend pre-warm budget on phone. */
+export function canPrewarmPhoneFeature(feature: string | undefined): boolean {
+  return Boolean(feature) && feature !== "notifications"
+}
+
 const DesktopHomeGrid = memo(function DesktopHomeGrid({ showStore, kept, badges, apps, favorites, phone, onBuiltinOpen, onBuiltinMenu, onBuiltinBeginDrag, onOpenApp, onFavoriteActions }: {
   readonly showStore: boolean
   readonly kept: readonly string[]
@@ -99,7 +104,7 @@ const DesktopHomeGrid = memo(function DesktopHomeGrid({ showStore, kept, badges,
   const gridRef = useRef<HTMLDivElement>(null)
   const prewarmTileWindow = useCallback((target: HTMLElement) => {
     const feature = target.dataset.desktopBuiltin
-    if (!feature) return
+    if (!canPrewarmPhoneFeature(feature)) return
     const desktop = target.closest<HTMLElement>(".desktop")
     if (!desktop) return
     const frames = desktop.querySelectorAll<HTMLElement>(":scope > .window-layer > .window-frame[hidden]")
