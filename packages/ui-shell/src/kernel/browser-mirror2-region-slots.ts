@@ -38,15 +38,18 @@ function regionVisible(element: Element, owner: Document): boolean {
 const SCROLL_SETTLE_MS = 120
 
 function scrollAffects(target: Node, element: Element, owner: Document): boolean {
-  let at: Node | null = element
-  for (let depth = 0; at && depth < 64; depth++) {
+  let at: Element | null = element
+  for (let depth = 0; at && depth < 512; depth++) {
     if (at === target) return true
     if (target.nodeType === 1 && typeof (target as Element).contains === 'function' && (target as Element).contains(at)) return true
     const doc: Document | null = at.ownerDocument
     if (!doc || doc === owner) return false
     if (target.nodeType === 9 && doc === target) return true
-    const root: (Node & { host?: Element }) | null = typeof (at as Element).getRootNode === 'function' ? at.getRootNode() as (Node & { host?: Element }) : null
-    if (root && root.nodeType === 11 && root.host) { at = root.host; continue }
+    const root: (Node & { host?: Element }) | null = typeof at.getRootNode === 'function' ? at.getRootNode() as (Node & { host?: Element }) : null
+    const nextInDoc: Element | null = (at as Element & { assignedSlot?: Element | null }).assignedSlot
+      ?? at.parentElement
+      ?? (root && root.nodeType === 11 ? root.host ?? null : null)
+    if (nextInDoc) { at = nextInDoc; continue }
     const frame: Element | null = doc.defaultView?.frameElement ?? null
     if (!frame || frame.ownerDocument === owner) return false
     at = frame
