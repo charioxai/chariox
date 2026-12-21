@@ -2,17 +2,16 @@
 import { ServicePage } from "../service-inspector.js"
 // The Skills program: the skills of one Project on one kernel, in the scopes the kernel keeps them (Chariox, this Project) and the provider's own.
 // The kernel is the authority; every change is previewed by it, confirmed here and published at the catalog revision the person saw.
-import { memo, useRef, useState } from "react"
+import { memo, useRef, useState, useSyncExternalStore } from "react"
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
-import { agentsOfRoom, roomsOf, type KernelId, type Navigator, type SkillProjection, type SkillScope, type SkillSelection } from "@chariox/terminal-domain"
+import { agentsOfRoom, roomsOf, type AgentSummary, type KernelId, type Navigator, type SkillProjection, type SkillScope, type SkillSelection } from "@chariox/terminal-domain"
 import type { ShellState } from "@chariox/terminal-os-model"
 
 import { useSkillLoads, useSkillsCatalog, useSkillsManagement, type SkillsTarget } from "../data/use-skills.js"
 import { useCompact } from "../use-compact.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
-import { useStore } from "../use-store.js"
 import { vaultStyles } from "./vault-styles.js"
-import { programAgentId, programRoom } from "./program-room.js"
+import { openProgramRoom, programAgentId } from "./program-room.js"
 import { Icon } from "../icon.js"
 import { LoadingMark } from "../loading-mark.js"
 import { InstallForm, NativeImport, PackageForm, RepositoryImport, type InstallPreset } from "./skills-forms.js"
@@ -25,6 +24,8 @@ const skillsHeadStyles = `${vaultStyles}${skillsStyles}`
 warmHeadStyle("skills-window", skillsHeadStyles)
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 
+const emptyAgents: readonly AgentSummary[] = []
+
 type Tab = "chariox" | "project" | "providers"
 type Form = { readonly kind: "install" | "update"; readonly preset: InstallPreset } | { readonly kind: "repository" } | { readonly kind: "package" } | { readonly kind: "native"; readonly selection: Extract<SkillSelection, { source: "native" }> } | null
 
@@ -33,13 +34,19 @@ export const SkillsWindow = memo(function SkillsWindow({ navigator, shell, kerne
   const compact = useCompact()
   const rootRef = useRef<HTMLDivElement>(null)
   useFastTouchTap(rootRef, compact && current, ".skills-tablist > .view-tab, .skills-row-main", cachedKind === "settings" ? ".settings-view" : ".skills-page")
-  const rooms = useStore(navigator.rooms)
-  const agents = useStore(navigator.agents)
-  const roomId = programRoom(shell, rooms, kernelId)
-  const projectId = roomsOf(rooms, kernelId).rooms.find(room => room.id === roomId)?.projectId ?? null
+  const kernelRooms = useSyncExternalStore(
+    navigator.rooms.subscribe,
+    () => roomsOf(navigator.rooms.get(), kernelId),
+  )
+  const roomId = openProgramRoom(shell, kernelId) ?? kernelRooms.rooms[0]?.id ?? null
+  const roomAgents = useSyncExternalStore(
+    navigator.agents.subscribe,
+    () => (roomId ? agentsOfRoom(navigator.agents.get(), kernelId, roomId) : emptyAgents),
+  )
+  const projectId = kernelRooms.rooms.find(room => room.id === roomId)?.projectId ?? null
   // The agent the person selected in the Room; with none selected, the Room's first provider agent.
   const selectedId = programAgentId(shell, kernelId)
-  const providerAgents = roomId ? agentsOfRoom(agents, kernelId, roomId).filter(candidate => candidate.provider !== null) : []
+  const providerAgents = roomId ? roomAgents.filter(candidate => candidate.provider !== null) : []
   const agent = providerAgents.find(candidate => candidate.id === selectedId) ?? providerAgents[0] ?? null
   const target: SkillsTarget = { kernelId, projectId, agentId: agent?.id ?? null, sessionId: roomId }
   const { catalog, runtime, reload } = useSkillsCatalog(navigator, target, current)

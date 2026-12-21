@@ -2,7 +2,7 @@
 import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
-import { act, memo, useRef } from "react"
+import { act, memo, Profiler, useRef } from "react"
 import { createRoot } from "react-dom/client"
 import type { ClientStorage } from "@chariox/terminal-domain"
 import { phoneKeyboardStyles } from "./phone-keyboard/keyboard-styles.js"
@@ -7335,4 +7335,202 @@ test("1394 Wave 79: useCallAgentSettings and SubstitutesDialogContent ignore unr
     for (const fn of launchListeners) fn()
   })
   assert.equal(renders, 1, "useCallAgentSettings must not re-render when another kernel's launch state updates")
+})
+
+test("1394 Wave 80: SkillsWindow, ExtensionsWindow, DeleteAgentConfirm, and React.Profiler child-commit isolation", async t => {
+  const [
+    kernelStatusMod,
+    terminalMod,
+    refusalMod,
+    extensionsMod,
+    deleteConfirmMod,
+  ] = await Promise.all([
+    import("./kernel-status.js"),
+    import("./programs/terminal-window.js"),
+    import("./setting-refusal.js"),
+    import("./programs/extensions-window.js"),
+    import("./delete-agent-confirm.js"),
+  ])
+
+  assert.equal(
+    (deleteConfirmMod.DeleteAgentConfirm as unknown as { $$typeof?: symbol }).$$typeof,
+    Symbol.for("react.memo"),
+    "DeleteAgentConfirm must be wrapped in React.memo",
+  )
+
+  const kernelListeners = new Set<() => void>()
+  const roomsListeners = new Set<() => void>()
+  const agentsListeners = new Set<() => void>()
+  const k1Entry = { id: "k1", name: "Phone", link: { state: "ready", protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" } }
+  let kState = {
+    byId: {
+      k1: k1Entry,
+      k2: { id: "k2", name: "Cloud", link: { state: "ready", protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" } },
+    } as Record<string, typeof k1Entry>,
+    order: ["k1", "k2"] as readonly string[],
+  }
+  const k1RoomsLoading = { phase: { state: "loading" as const }, projects: [], rooms: [] }
+  let roomsState: Record<string, { readonly phase: { readonly state: "loading" | "ready" }; readonly projects: readonly unknown[]; readonly rooms: readonly { readonly id: string }[] }> = {
+    k1: k1RoomsLoading,
+    k2: { phase: { state: "ready" }, projects: [], rooms: [{ id: "r2" }] },
+  }
+  const k1r1IdleAgents = [{ id: "a1", kernelId: "k1", roomId: "r1", name: "Agent1", status: "idle", working: false }]
+  let agentsState: Record<string, Record<string, readonly { readonly id: string; readonly kernelId: string; readonly roomId: string; readonly name: string; readonly status: string; readonly working: boolean }[]>> = {
+    k1: { r1: k1r1IdleAgents },
+    k2: { r2: [{ id: "a2", kernelId: "k2", roomId: "r2", name: "Agent2", status: "idle", working: false }] },
+  }
+  const emptyLaunch = { byKernel: {} }
+  const emptyPending: readonly unknown[] = []
+  const fakeKernelsStore = {
+    get: () => kState,
+    subscribe: (fn: () => void) => { kernelListeners.add(fn); return () => { kernelListeners.delete(fn) } },
+  }
+  const fakeNav = {
+    kernels: fakeKernelsStore,
+    rooms: {
+      get: () => roomsState,
+      subscribe: (fn: () => void) => { roomsListeners.add(fn); return () => { roomsListeners.delete(fn) } },
+    },
+    agents: {
+      get: () => agentsState,
+      subscribe: (fn: () => void) => { agentsListeners.add(fn); return () => { agentsListeners.delete(fn) } },
+    },
+    launch: { get: () => emptyLaunch, subscribe: () => () => {} },
+    data: { subscribe: () => () => {}, view: () => undefined },
+    prompts: {
+      pending: { get: () => emptyPending, subscribe: () => () => {} },
+      configurationSnapshot: () => null,
+    },
+    watchKernelResource: () => () => {},
+  } as unknown as Parameters<typeof extensionsMod.ExtensionsWindow>[0]["navigator"]
+
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+  })
+
+  let liveStatusCommits = 0
+  let terminalCommits = 0
+  let refusalCommits = 0
+  let extensionsCommits = 0
+  let deleteCommits = 0
+
+  const shell = {
+    activeDeskId: "d1",
+    desks: [{ id: "d1", name: "Desk 1", focusedWindowId: null, windows: [], splits: [] }],
+  } as unknown as Parameters<typeof extensionsMod.ExtensionsWindow>[0]["shell"]
+  const kernelOutline = { id: "k1", name: "Phone", connectivity: { state: "connected" }, availability: { listed: true } } as unknown as Parameters<typeof terminalMod.TerminalWindow>[0]["kernel"]
+  const agentRef = { kernelId: "k1", sessionId: "r1", agentId: "a1" } as unknown as Parameters<typeof refusalMod.SettingRefusalNotice>[0]["agent"]
+  const moveRefusal = { field: "move", stays: "k1" } as unknown as Parameters<typeof refusalMod.SettingRefusalNotice>[0]["refusal"]
+  const targetAgent = { id: "a1", name: "Agent1" } as const
+  const noop = () => {}
+
+  function DeleteProbe() {
+    const running = deleteConfirmMod.useRunningAgentsForDelete(fakeNav as never, agentRef as never, targetAgent)
+    return (
+      <deleteConfirmMod.DeleteAgentConfirm
+        agentName="Agent1"
+        targetId="a1"
+        running={running}
+        host={mountNode}
+        onCancel={noop}
+        onConfirm={noop}
+      />
+    )
+  }
+
+  await act(async () => root.render(
+    <>
+      <Profiler id="live-kernel-status" onRender={() => { liveStatusCommits += 1 }}>
+        <kernelStatusMod.LiveKernelStatus kernelsStore={fakeKernelsStore as never} id="k1" name="Phone" />
+      </Profiler>
+      <Profiler id="terminal-window" onRender={() => { terminalCommits += 1 }}>
+        <terminalMod.TerminalWindow navigator={fakeNav as never} host={undefined} kernel={kernelOutline} kernels={[]} title="Terminal" deskActive={false} />
+      </Profiler>
+      <Profiler id="setting-refusal" onRender={() => { refusalCommits += 1 }}>
+        <refusalMod.SettingRefusalNotice navigator={fakeNav as never} agent={agentRef} refusal={moveRefusal} />
+      </Profiler>
+      <Profiler id="extensions-window" onRender={() => { extensionsCommits += 1 }}>
+        <extensionsMod.ExtensionsWindow navigator={fakeNav} shell={shell} kernelId={"k1" as never} title="Extensions" current={false} open={noop} />
+      </Profiler>
+      <Profiler id="delete-agent-confirm" onRender={() => { deleteCommits += 1 }}>
+        <DeleteProbe />
+      </Profiler>
+    </>,
+  ))
+
+  assert.equal(liveStatusCommits, 1)
+  assert.equal(terminalCommits, 1)
+  assert.equal(refusalCommits, 1)
+  assert.equal(extensionsCommits, 1)
+  assert.equal(deleteCommits, 1)
+  assert.match(mountNode.textContent ?? "", /Delete Agent1\?/)
+
+  // 1) Unrelated k2 kernel heartbeat, k2 rooms update, and k2/r2 agents update must trigger ZERO child commits.
+  await act(async () => {
+    kState = {
+      byId: {
+        k1: k1Entry,
+        k2: { id: "k2", name: "Cloud-2", link: { state: "disconnected", protocol: 1000 }, availability: { listed: true }, connectivity: { state: "offline" } },
+      },
+      order: ["k1", "k2"],
+    }
+    for (const fn of kernelListeners) fn()
+
+    roomsState = {
+      k1: k1RoomsLoading,
+      k2: { phase: { state: "ready" }, projects: [], rooms: [{ id: "r2" }, { id: "r3" }] },
+    }
+    for (const fn of roomsListeners) fn()
+
+    agentsState = {
+      k1: { r1: k1r1IdleAgents, r9: [{ id: "a9", kernelId: "k1", roomId: "r9", name: "OtherRoomAgent", status: "working", working: true }] },
+      k2: { r2: [{ id: "a2", kernelId: "k2", roomId: "r2", name: "Agent2", status: "working", working: true }] },
+    }
+    for (const fn of agentsListeners) fn()
+  })
+
+  assert.equal(liveStatusCommits, 1, "LiveKernelStatus child must not commit on unrelated k2 heartbeat")
+  assert.equal(terminalCommits, 1, "TerminalWindow child must not commit on unrelated k2 heartbeat")
+  assert.equal(refusalCommits, 1, "SettingRefusalNotice child must not commit on unrelated k2 heartbeat")
+  assert.equal(extensionsCommits, 1, "ExtensionsWindow child must not commit on unrelated k2 rooms update")
+  assert.equal(deleteCommits, 1, "DeleteAgentConfirm child must not commit on unrelated room/kernel agent updates")
+
+  // 2a) Target k1/r1 agent becoming working must commit DeleteAgentConfirm and show running-work warning while k1 is connected.
+  await act(async () => {
+    agentsState = {
+      ...agentsState,
+      k1: { ...agentsState.k1, r1: [{ id: "a1", kernelId: "k1", roomId: "r1", name: "Agent1", status: "working", working: true }] },
+    }
+    for (const fn of agentsListeners) fn()
+  })
+  assert.equal(deleteCommits, 2, "DeleteAgentConfirm child must commit when target k1/r1 agents change")
+  assert.match(mountNode.textContent ?? "", /Deleting Agent1 will stop its running work/)
+
+  // 2b) Target k1 kernel/rooms updates MUST commit their subscribed child components and reflect updated DOM.
+  await act(async () => {
+    kState = {
+      byId: {
+        k1: { id: "k1", name: "Phone-Renamed", link: { state: "ready", protocol: 1000 }, availability: { listed: true }, connectivity: { state: "offline" } },
+        k2: kState.byId.k2!,
+      },
+      order: ["k1", "k2"],
+    }
+    for (const fn of kernelListeners) fn()
+
+    roomsState = {
+      k1: { phase: { state: "ready" }, projects: [], rooms: [] },
+      k2: roomsState.k2!,
+    }
+    for (const fn of roomsListeners) fn()
+  })
+
+  assert.ok(liveStatusCommits >= 2, "LiveKernelStatus child must commit when target k1 changes")
+  assert.ok(terminalCommits >= 2, "TerminalWindow child must commit when target k1 changes")
+  assert.ok(refusalCommits >= 2, "SettingRefusalNotice child must commit when target k1 name changes")
+  assert.ok(extensionsCommits >= 2, "ExtensionsWindow child must commit when target k1 rooms change")
+  assert.match(mountNode.textContent ?? "", /stays on Phone-Renamed/)
 })
