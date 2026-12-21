@@ -109,7 +109,12 @@ export async function handleAgentSpawnCommand(
       deps.flashFooter(parsed.error, "error")
       return
     }
-    const count = parseSpawnCount(parsed.positional[0])
+    const parsedCount = parseSpawnCount(parsed.positional[0])
+    if (parsedCount.kind === "invalid") {
+      deps.flashFooter(parsedCount.error, "error")
+      return
+    }
+    const count = parsedCount.kind === "valid" ? parsedCount.count : null
     if (
       count !== null
       && (parsed.positional.length > 1 || parsed.directory || parsed.machineRef || parsed.kernelRef || parsed.sliceRef || parsed.sliceDisplayMode || parsed.gitWorktree || parsed.branch || parsed.fromRef || parsed.externalSessionId)
@@ -375,12 +380,17 @@ function formatSliceWorker(slice: SliceRecord): string {
   return slice.worker_machine_id || slice.worker_kernel_id || slice.worker_kernel_ref || "unknown worker"
 }
 
-function parseSpawnCount(value: string | undefined): number | null {
+function parseSpawnCount(
+  value: string | undefined,
+): { kind: "none" } | { kind: "valid"; count: number } | { kind: "invalid"; error: string } {
   if (!value || !/^\d+$/.test(value)) {
-    return null
+    return { kind: "none" }
   }
   const count = Number(value)
-  return Number.isSafeInteger(count) && count > 0 && count <= 64 ? count : null
+  if (!Number.isSafeInteger(count) || count < 1 || count > 64) {
+    return { kind: "invalid", error: "spawn count must be between 1 and 64" }
+  }
+  return { kind: "valid", count }
 }
 
 function formatSpawnedAgentFooter(

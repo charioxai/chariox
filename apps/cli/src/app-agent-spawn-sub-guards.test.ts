@@ -60,7 +60,7 @@ function makeSession(): RuntimeSession {
   }
 }
 
-test("app-command-handler rejects non-regular FIFOs without blocking and reads zero-stat /proc files safely", async (t) => {
+test("app-command-handler rejects non-regular FIFOs without blocking", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "chx-app-file-guard-"))
   t.after(() => rm(dir, { recursive: true, force: true }))
 
@@ -87,26 +87,33 @@ test("app-command-handler rejects non-regular FIFOs without blocking and reads z
     /must be a regular file/,
   )
   assert.equal(sent, 0)
-
-  // /proc/version has stat.size === 0 on Linux yet non-empty content; bounded chunked read must deliver real bytes
-  let capturedBase64 = ""
-  const notices: string[] = []
-  await handleAppSlashCommand({
-    ...deps,
-    sendAppRequest: async (req) => {
-      const grant = req.GrantAppFile as { files?: Array<{ contents_base64?: string }> } | undefined
-      capturedBase64 = grant?.files?.[0]?.contents_base64 ?? ""
-      return { AppFileGranted: { files: 1 } }
-    },
-    appendNotice: (msg) => notices.push(msg),
-  }, {
-    kind: "app",
-    raw: '/app file grant op-2 "/proc/version"',
-    args: ["file", "grant", "op-2", "/proc/version"],
-  })
-  assert.equal(Buffer.from(capturedBase64, "base64").length > 0, true)
-  assert.match(notices[0] ?? "", /Shared 1 file/)
 })
+
+test(
+  "app-command-handler reads Linux zero-stat /proc files safely with bounded chunked reads",
+  { skip: process.platform !== "linux" },
+  async () => {
+    // /proc/version has stat.size === 0 on Linux yet non-empty content; bounded chunked read must deliver real bytes
+    let capturedBase64 = ""
+    const notices: string[] = []
+    await handleAppSlashCommand({
+      currentAppSessionId: () => "session-1",
+      sendAppRequest: async (req) => {
+        const grant = req.GrantAppFile as { files?: Array<{ contents_base64?: string }> } | undefined
+        capturedBase64 = grant?.files?.[0]?.contents_base64 ?? ""
+        return { AppFileGranted: { files: 1 } }
+      },
+      appendNotice: (msg) => notices.push(msg),
+      flashFooter: () => {},
+    }, {
+      kind: "app",
+      raw: '/app file grant op-2 "/proc/version"',
+      args: ["file", "grant", "op-2", "/proc/version"],
+    })
+    assert.equal(Buffer.from(capturedBase64, "base64").length > 0, true)
+    assert.match(notices[0] ?? "", /Shared 1 file/)
+  },
+)
 
 test("agent-substitute-command-handlers rejects malformed flags, partial-digit indices, negative indices, and timeout overflow", async () => {
   const footers: string[] = []
@@ -178,11 +185,22 @@ test("agent-spawn-command-handlers guards non-finite deadlines and rejects overs
     refreshSplitPaneFocusRepaint: () => {},
   }
 
+  // Out-of-range numeric counts must be rejected instead of falling through as an alias
+  await handleAgentSpawnCommand(deps, ["0"])
+  await handleAgentSpawnCommand(deps, ["65"])
+  await handleAgentSpawnCommand(deps, ["99999999999999999999"])
+  assert.equal(spawned, 0)
+  assert.deepEqual(footers, [
+    "error:spawn count must be between 1 and 64",
+    "error:spawn count must be between 1 and 64",
+    "error:spawn count must be between 1 and 64",
+  ])
+
   // Non-finite deadline_ms must not throw RangeError in footer formatting
   await handleAgentSpawnCommand(deps, ["worker"])
   assert.equal(spawned, 1)
-  assert.equal(footers[0]?.startsWith("info:spawned "), true)
-  assert.equal(footers[0]?.includes("deadline"), false)
+  assert.equal(footers[3]?.startsWith("info:spawned "), true)
+  assert.equal(footers[3]?.includes("deadline"), false)
 })
 
 test("AppPublisherEnrollment rejects prototype error codes and inherited status envelopes", async () => {
