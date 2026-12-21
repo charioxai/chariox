@@ -13,9 +13,10 @@ export function hex(value: unknown, field: string) {
 }
 
 export function mixHex(a: string, b: string, amount: number) {
+  const safeAmount = Number.isFinite(amount) ? Math.min(1, Math.max(0, amount)) : 0
   const left = parseRgb(a)
   const right = parseRgb(b)
-  const mixed = left.map((channel, index) => Math.round(channel + (right[index]! - channel) * amount))
+  const mixed = left.map((channel, index) => Math.min(255, Math.max(0, Math.round(channel + (right[index]! - channel) * safeAmount))))
   return `#${mixed.map((channel) => channel.toString(16).padStart(2, "0")).join("")}`
 }
 
