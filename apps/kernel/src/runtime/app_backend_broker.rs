@@ -369,6 +369,29 @@ impl Broker for BackendBroker {
                     delegate.state.dispatch(request).await
                 }
                 name if name.starts_with("http.") => delegate.http.dispatch(request).await,
+                "tcp.connect_calendar" => {
+                    let host = delegate.routing_host.get().ok_or_else(|| RemoteError {
+                        code: "CONNECTION_UNAVAILABLE".into(),
+                        message: "Open Mail and try again.".into(),
+                        retryable: Some(true),
+                    })?;
+                    authorize_calendar_setup(
+                        &request.callers,
+                        host.state.app_control().approved_operations(),
+                    )?;
+                    host.state
+                        .mail_calendar_host(
+                            delegate.publish_owner,
+                            delegate.publish_installation,
+                            request.params,
+                        )
+                        .await
+                        .map_err(|error| RemoteError {
+                            code: error.code,
+                            message: error.message,
+                            retryable: Some(false),
+                        })
+                }
                 name if name.starts_with("tcp.") || name.starts_with("dns.") => {
                     delegate.tcp.dispatch(request).await
                 }
@@ -647,4 +670,36 @@ pub(crate) fn fixture_http(
     )?;
     broker.http.fixture_network(network);
     Ok(Arc::new(broker))
+}
+
+fn authorize_calendar_setup(
+    callers: &[serde_json::Value],
+    approved: &super::app_approved_operations::ApprovedOperations,
+) -> Result<(), RemoteError> {
+    use super::state::Acting;
+    match Acting::of(callers, approved) {
+        Ok(Acting::Person | Acting::Approved(_)) => Ok(()),
+        _ => Err(RemoteError {
+            code: "APPROVAL_REQUIRED".into(),
+            message: "Confirm the CalDAV server in Mail.".into(),
+            retryable: Some(false),
+        }),
+    }
+}
+
+#[test]
+fn calendar_setup_accepts_only_live_approved_operations_or_the_person() {
+    let approved = super::app_approved_operations::ApprovedOperations::default();
+    let person = serde_json::json!({"kind":"human","id":"owner"});
+    let agent = serde_json::json!({"kind":"agent","id":"assistant","operation_id":"setup"});
+    authorize_calendar_setup(std::slice::from_ref(&person), &approved).unwrap();
+    let guard = approved.approve("setup");
+    authorize_calendar_setup(std::slice::from_ref(&agent), &approved).unwrap();
+    drop(guard);
+    assert_eq!(
+        authorize_calendar_setup(&[person, agent], &approved)
+            .unwrap_err()
+            .code,
+        "APPROVAL_REQUIRED"
+    );
 }

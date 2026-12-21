@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Calendar</title>
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./phone.css">
+</head>
+<body>
+  <main>
+    <header>
+      <button id="back"></button>
+      <nav aria-label="View">
+        <button data-mode="year">Year</button><button data-mode="month">Month</button>
+        <button data-mode="week">Week</button><button data-mode="day">Day</button><button data-mode="list">List</button>
+      </nav>
+      <button id="undo" hidden>Undo</button>
+      <button id="search" aria-label="Search events">⌕</button>
+      <button id="add" aria-label="New event">+</button>
+    </header>
+    <section class="dates">
+      <div class="period">
+        <h1 id="period"></h1>
+        <button id="previous" aria-label="Previous">‹</button><button id="next" aria-label="Next">›</button>
+      </div>
+      <div id="grid"></div>
+    </section>
+    <aside><div id="agenda"></div></aside>
+    <p id="status" role="status"></p>
+    <footer>
+      <button id="today">Today</button><button id="calendars">Calendars</button><button id="inbox">Inbox<span id="inboxCount" class="badge" hidden></span></button>
+    </footer>
+  </main>
+  <dialog id="searchDialog" aria-label="Search events">
+    <header>
+      <input id="searchInput" type="search" placeholder="Search events" aria-label="Search events" maxlength="160">
+      <button type="button" id="searchClose">Done</button>
+    </header>
+    <p id="searchStatus" role="status"></p>
+    <div id="searchResults"></div>
+  </dialog>
+  <dialog id="panel" aria-label="Calendar options">
+    <div id="choices"></div>
+    <footer><button id="sync">Sync</button><button id="done">Done</button></footer>
+    <p id="feedback" role="status"></p>
+  </dialog>
+  <dialog id="detail" aria-label="Event details">
+    <div id="summary"></div>
+    <div id="responses">
+      <button data-response="accepted">Accept</button>
+      <button data-response="tentative">Maybe</button>
+      <button data-response="declined">Decline</button>
+    </div>
+    <p role="alert"></p>
+    <footer><button id="close">Done</button><button id="edit">Edit</button></footer>
+  </dialog>
+  <dialog id="editor" aria-label="Event">
+    <form id="form">
+      <header><button type="button" id="cancel">Cancel</button><button type="button" id="save">Add</button></header>
+      <input id="title" placeholder="Title" aria-label="Event title" required maxlength="160">
+      <input id="location" placeholder="Location" aria-label="Location" maxlength="512">
+      <label>All-day<input id="allDay" type="checkbox"></label>
+      <label>Starts<input id="start" type="datetime-local" required></label>
+      <label>Ends<input id="end" type="datetime-local" required></label>
+      <label>Time zone<select id="zone"></select></label>
+      <label>Repeat<select id="repeat">
+        <option value="">Never</option><option value="DAILY">Every day</option><option value="WEEKLY">Every week</option>
+        <option value="MONTHLY">Every month</option><option value="YEARLY">Every year</option>
+      </select></label>
+      <label id="untilRow">End repeat<input id="until" type="date"></label>
+      <label>Travel time<select id="travel"><option value="0">None</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option></select></label>
+      <label>Calendar<select id="calendar"></select></label>
+      <label>Invitees<input id="guests" type="email" multiple placeholder="Email addresses"></label>
+      <label>Alert<select id="reminder">
+        <option value="-1">None</option><option value="0">At start</option><option value="5">5 minutes before</option>
+        <option value="10">10 minutes before</option><option value="15">15 minutes before</option>
+        <option value="30">30 minutes before</option><option value="60">1 hour before</option>
+        <option value="1440">1 day before</option>
+      </select></label>
+      <label>Second alert<select id="second"></select></label>
+      <label>Show as<select id="free"><option value="busy">Busy</option><option value="free">Free</option></select></label>
+      <input id="url" type="url" placeholder="URL" aria-label="URL" maxlength="512">
+      <textarea id="notes" placeholder="Notes" aria-label="Notes" rows="3" maxlength="4096"></textarea>
+      <p role="alert"></p>
+      <button type="button" id="remove">Delete Event</button>
+    </form>
+  </dialog>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

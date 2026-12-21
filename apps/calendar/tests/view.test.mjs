@@ -1,0 +1,1165 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
+import { readFileSync } from 'node:fs';
+import { createCalendar } from '../runtime/calendar.mjs';
+import { remoteCalendars } from '../runtime/sync.mjs';
+import { SANDBOX } from '../../../packages/app-view-host/document.mjs';
+import { SOURCE_PREFIX, SOURCE_SUFFIX } from '../../../packages/app-view-host/bundle.mjs';
+
+const stage = process.env.CALENDAR_STAGE;
+test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  for (const [width, height] of [
+    [360, 760],
+    [1280, 800],
+  ])
+    for (const deviceScaleFactor of [1, 2]) {
+      const members = ['team', 'project'];
+      let pending;
+      const app = createCalendar({
+        file: ':memory:',
+        now: () => Date.UTC(2030, 0, 2, 10),
+        remote: {
+          sync(store) {
+            const invitation = {
+              id: 'incoming',
+              revision: '1',
+              calendarId: 'team',
+              title: 'Review session',
+              invited: true,
+              organizer: 'host@example.org',
+              guests: ['me@example.org'],
+              startMs: Date.UTC(2030, 0, 2, 13),
+              endMs: Date.UTC(2030, 0, 2, 14),
+            };
+            for (const id of members) {
+              store.replace(
+                { id, name: id, account: 'Work' },
+                { events: id === 'team' ? [invitation] : [], full: true, cursor: null },
+              );
+            }
+          },
+          mutate(_, action, event) {
+            assert.equal(action, 'respond');
+            return { ...event, revision: '2' };
+          },
+        },
+        schedule: { set() {}, cancel() {} },
+        notifications: { clear() {}, raise() {} },
+      });
+      const page = await browser.newPage({
+        viewport: { width, height },
+        deviceScaleFactor,
+        timezoneId: 'UTC',
+      });
+      await page.clock.setFixedTime(new Date('2030-01-02T10:00:00Z'));
+      const errors = [];
+      page.on('pageerror', (err) => errors.push(err.message));
+      page.setDefaultTimeout(2500);
+      await page.exposeFunction('invoke', async (name, input) => {
+        if (pending && name === 'calendar_set_visibility') await pending.promise;
+        return app.tools[name](input);
+      });
+      async function deliver() {
+        await page.evaluate((feed) => {
+          const notify = window.notifyChange;
+          window.notifyChange = null;
+          notify(feed);
+        }, app.tools.view_changes());
+        await page.waitForFunction(() => Boolean(window.notifyChange));
+      }
+      // App windows allow scripts but do not grant native form submission.
+      await page.route('https://calendar.test/', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+          body: '<!doctype html><div id="' + source.rootId + '"></div>',
+        }),
+      );
+      await page.goto('https://calendar.test/');
+      await page.addStyleTag({
+        content:
+          ':root{--chariox-paper:white;--chariox-ink:black;--chariox-muted:dimgray;--chariox-line:lightgray;--chariox-action-fill:black;--chariox-action-label:white;--chariox-panel:whitesmoke;--chariox-surface-selected:lightgray;--chariox-status-unread:steelblue;--chariox-danger:firebrick;--chariox-button-curve:10px;--chariox-pane-curve:16px;--chariox-ui-font:system-ui}' +
+          source.style,
+      });
+      await page.evaluate(() => {
+        window.chariox = {
+          call: window.invoke,
+          changes: () =>
+            new Promise((resolve) => {
+              window.notifyChange = resolve;
+            }),
+        };
+      });
+      await page.addScriptTag({ content: source.script });
+      const click = (selector) => page.locator(selector).first().click();
+      const capture = async (name) => {
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        if (process.env.CALENDAR_EVIDENCE)
+          await page.screenshot({
+            path: process.env.CALENDAR_EVIDENCE + '/' + width + '-' + deviceScaleFactor + '-' + name + '.png',
+          });
+      };
+      async function swipe(dx) {
+        const before = await page.locator('#period').innerText();
+        await page.locator('.dates').evaluate((area, dx) => {
+          for (const [type, x] of [
+            ['touchstart', 180],
+            ['touchend', 180 + dx],
+          ]) {
+            const touch = new Touch({ identifier: 1, target: area, clientX: x, clientY: 210 });
+            area.dispatchEvent(new TouchEvent(type, { touches: [touch], changedTouches: [touch] }));
+          }
+        }, dx);
+        await page.waitForFunction(
+          (previous) => document.querySelector('#period').innerText !== previous,
+          before,
+        );
+      }
+      await click('#back');
+      await click('.mini');
+      await page.locator('#grid.month').waitFor();
+      await swipe(-120);
+      await swipe(120);
+      await click('.date:not(.outside)');
+      await page.locator('#grid.day').waitFor();
+      const expectDay = (label) =>
+        page.getByRole('heading', { name: label, exact: true, level: 1 }).waitFor();
+      await expectDay('Tuesday, Jan 1');
+      await swipe(120);
+      await expectDay('Monday, Dec 31');
+      await click('#previous');
+      await expectDay('Sunday, Dec 30');
+      await swipe(-120);
+      await expectDay('Monday, Dec 31');
+      await click('#next');
+      await expectDay('Tuesday, Jan 1');
+      await click('#today');
+      await expectDay('Wednesday, Jan 2');
+      await click('#add');
+      await click('#save');
+      assert.ok(await page.locator('#title:invalid').isVisible());
+      await page.fill('#title', 'Planning');
+      await capture('sheet');
+      await click('#save');
+      await page.locator('.event').first().waitFor();
+      const span = { startMs: 0, endMs: Date.UTC(2030, 0, 5) };
+      const [original] = app.tools.calendar_events(span).events;
+      await app.tools.calendar_edit({
+        id: original.id,
+        revision: original.revision,
+        title: 'Moved by agent',
+        startMs: original.startMs - 600000,
+        endMs: original.endMs - 600000,
+      });
+      await deliver();
+      await page.getByText('Moved by agent', { exact: false }).first().waitFor();
+      await click('#undo');
+      await page.getByText('Planning', { exact: false }).first().waitFor();
+      assert.equal(app.tools.calendar_events(span).events[0].startMs, original.startMs);
+      await click('.event');
+      await click('#edit');
+      await page.fill('#title', 'Next steps');
+      await page.press('#title', 'Enter');
+      await page.getByText('Next steps', { exact: false }).first().waitFor();
+      await capture('day');
+      await click('[data-mode=week]');
+      await page.locator('#grid.week').waitFor();
+      assert.equal(await page.locator('#grid .date').count(), 7);
+      assert.equal(await page.locator('#grid .slot').count(), 168);
+      assert.equal(await page.locator('#grid .event').count(), 1);
+      await capture('week');
+      await click('#next');
+      await page.locator('#grid .date[aria-pressed=true][aria-label="Wednesday, Jan 9"]').waitFor();
+      await click('#previous');
+      await page.locator('#grid .date[aria-pressed=true][aria-label="Wednesday, Jan 2"]').waitFor();
+      await click('#grid .slots:nth-child(2) .slot:nth-child(9)');
+      assert.equal(await page.inputValue('#start'), '2029-12-31T08:00');
+      await click('#cancel');
+      await click('#grid .date[aria-current]');
+      await page.locator('#grid.day').waitFor();
+      assert.equal(await page.locator('#grid .date').count(), 7);
+      assert.equal(await page.locator('#grid .slot').count(), 24);
+      await click('[data-mode=list]');
+      await page.getByText('Next steps', { exact: false }).first().waitFor();
+      await click(width === 360 ? '#back' : '[data-mode=month]');
+      await page.locator('.date[aria-current]').waitFor();
+      await capture('month');
+      await click('#calendars');
+      await click('#choices input');
+      await click('#done');
+      await page.locator('.event').first().waitFor({ state: 'detached' });
+      await click('#calendars');
+      await click('#choices input');
+      await click('#done');
+      await click('.event');
+      await click('#edit');
+      await click('#remove');
+      await click('#remove');
+      await page.locator('.event').first().waitFor({ state: 'detached' });
+      await click('#undo');
+      await page.locator('.event').first().waitFor();
+      await click('#calendars');
+      await click('#sync');
+      const hideAll = page.getByRole('button', { name: 'Hide all Work' });
+      const showAll = page.getByRole('button', { name: 'Show all Work' });
+      await hideAll.waitFor();
+      await app.tools.calendar_set_visibility({ calendarIds: members, visible: false });
+      members.push('travel');
+      await app.tools.calendar_sync();
+      await deliver();
+      const checks = () => page.locator('#choices input').evaluateAll((boxes) => boxes.map((b) => b.checked));
+      assert.deepEqual(await checks(), [true, false, false, true]);
+      await showAll.click();
+      await hideAll.waitFor();
+      assert.deepEqual(await checks(), [true, true, true, true]);
+      pending = Promise.withResolvers();
+      await hideAll.click();
+      await app.tools.calendar_sync();
+      await deliver();
+      assert.ok(await hideAll.isDisabled());
+      pending.resolve();
+      pending = null;
+      await page.getByRole('button', { name: 'Show all Work' }).waitFor();
+      await capture('calendars');
+      await click('#done');
+      assert.deepEqual(
+        app.tools
+          .calendar_list()
+          .calendars.filter((c) => c.hidden)
+          .map((c) => c.id),
+        ['team', 'project', 'travel'],
+      );
+      await click('#calendars');
+      await page.getByRole('button', { name: 'Show all Work' }).click();
+      await page.getByRole('button', { name: 'Hide all Work' }).waitFor();
+      await click('#done');
+      await click('#inbox');
+      await page.locator('#choices .event').waitFor();
+      await app.tools.calendar_set_visibility({ calendarIds: ['project'], visible: false });
+      await deliver();
+      assert.equal(await page.locator('#choices input').count(), 0);
+      await click('#choices .event');
+      await page.getByText('Organizer · host@example.org').waitFor();
+      await capture('invitation');
+      await click('[data-response=accepted]');
+      await page.locator('#detail').waitFor({ state: 'hidden' });
+      await click('#inbox');
+      await page.getByText('No invitations').waitFor();
+      assert.deepEqual(errors, []);
+      await page.close();
+      await app.lifecycle.shutdown();
+    }
+});
+
+test('all-day dates stay on the selected day east and west of UTC', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  for (const timezoneId of ['America/Los_Angeles', 'Pacific/Auckland']) {
+    const page = await browser.newPage({ timezoneId, viewport: { width: 1280, height: 800 } });
+    await page.clock.setFixedTime(new Date('2030-01-01T10:00:00Z'));
+    const app = createCalendar({
+      file: ':memory:',
+      schedule: { set() {}, cancel() {} },
+      notifications: { clear() {}, raise() {} },
+    });
+    const ranges = [];
+    await page.exposeFunction('invoke', (name, input) => {
+      if (name === 'calendar_events') ranges.push(input);
+      return app.tools[name](input);
+    });
+    await page.setContent('<div id="' + source.rootId + '"></div>');
+    await page.addStyleTag({ content: source.style });
+    await page.evaluate(() => {
+      window.chariox = { call: window.invoke };
+    });
+    await page.addScriptTag({ content: source.script });
+    await page.locator('.date[aria-current]').click();
+    await page.locator('#grid.day').waitFor();
+    assert.ok(ranges.at(-1).startMs <= Date.UTC(2030, 0, 1));
+    assert.ok(ranges.at(-1).endMs >= Date.UTC(2030, 0, 9));
+    await page.click('#add');
+    await page.fill('#title', 'Day off');
+    await page.check('#allDay');
+    await page.fill('#start', '2030-01-01');
+    await page.fill('#end', '2030-01-02');
+    await page.click('#save');
+    await page.locator('#undo').waitFor({ timeout: 2000 });
+    assert.match(await page.locator('#period').innerText(), /Jan 1$/);
+    await page.locator('#grid .all-day .event').waitFor();
+    await page.click('[data-mode=month]');
+    await page.locator('#grid.month').waitFor();
+    assert.deepEqual(await page.locator('.date:has-text("Day off") b').allTextContents(), ['1']);
+    await app.lifecycle.shutdown();
+    await page.close();
+  }
+});
+
+test(
+  'Day and Week skip the missing hour and preserve the second occurrence on edit',
+  { skip: !stage },
+  async (t) => {
+    const browser = await chromium.launch({
+      executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+      args: ['--no-sandbox'],
+    });
+    t.after(() => browser.close());
+    const html = readFileSync(stage + '/ui/index.html', 'utf8');
+    const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+    for (const date of ['2026-03-08', '2026-11-01']) {
+      const fall = date.endsWith('11-01');
+      const page = await browser.newPage({
+        timezoneId: 'America/New_York',
+        locale: 'en-US',
+        viewport: { width: 360, height: 760 },
+      });
+      page.setDefaultTimeout(2500);
+      await page.clock.setFixedTime(new Date(date + 'T12:00Z'));
+      const app = createCalendar({
+        file: ':memory:',
+        schedule: { set() {}, cancel() {} },
+        notifications: { clear() {}, raise() {} },
+      });
+      t.after(() => app.lifecycle.shutdown());
+      await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+      await page.setContent('<div id="' + source.rootId + '"></div>');
+      await page.addStyleTag({ content: source.style });
+      await page.evaluate(() => {
+        window.chariox = { call: window.invoke };
+      });
+      await page.addScriptTag({ content: source.script });
+      await page.locator('.date[aria-current]').click();
+      for (const mode of ['day', 'week']) {
+        if (mode === 'week') await page.click('[data-mode=week]');
+        const column = page.locator('#grid.' + mode + ' .slots').last();
+        await column.waitFor();
+        assert.equal(await column.locator('.slot:enabled').count(), fall ? 25 : 23);
+        if (fall) {
+          const repeated = column.locator('.slot[aria-label*="01:00"]');
+          assert.equal(await repeated.count(), 2);
+          assert.notEqual(
+            await repeated.first().getAttribute('aria-label'),
+            await repeated.last().getAttribute('aria-label'),
+          );
+          await repeated.last().click();
+          assert.equal(await page.inputValue('#start'), date + 'T01:00');
+          assert.equal(await page.inputValue('#end'), date + 'T02:00');
+          if (mode === 'day') await page.click('#cancel');
+        } else {
+          assert.equal(await column.locator('.slot:enabled[aria-label*="02:00"]').count(), 0);
+        }
+      }
+      if (fall) {
+        await page.fill('#title', 'Late hour');
+        await page.fill('#start', date + 'T01:15');
+        await page.click('#save');
+        await page.click('#grid .event');
+        await page.click('#edit');
+        await page.fill('#title', 'Updated');
+        await page.click('#save');
+        await page.locator('#editor').waitFor({ state: 'hidden' });
+        const [saved] = app.tools.calendar_events({
+          startMs: Date.parse(date + 'T00:00Z'),
+          endMs: Date.parse(date + 'T12:00Z'),
+        }).events;
+        assert.equal(saved.title, 'Updated');
+        assert.equal(saved.startMs, Date.parse(date + 'T01:15-05:00'));
+        assert.equal(saved.endMs, Date.parse(date + 'T02:15-05:00'));
+      }
+      await page.close();
+    }
+  },
+);
+
+test('lost response warns in packaged view and retries without duplicate', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const items = new Map();
+  const writes = [];
+  let loss = false;
+  const remote = remoteCalendars(
+    async () => [{ account: 'Work', bindingId: 'work', authKind: 'oauth2', host: 'www.googleapis.com' }],
+    async (_, url, { method, body }) => {
+      const json = (value) => ({ text: JSON.stringify(value) });
+      if (url.endsWith('calendarList'))
+        return json({ items: [{ id: 'one', summary: 'Work', accessRole: 'owner' }] });
+      if (method === 'GET') return json({ items: [...items.values()], nextSyncToken: 'cursor' });
+      const data = JSON.parse(body);
+      const id = data.id || String(writes.length);
+      writes.push(method);
+      items.set(id, { ...data, id, etag: 'v' + writes.length });
+      if (loss) {
+        loss = false;
+        throw Error('Response lost');
+      }
+      return json(items.get(id));
+    },
+  );
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.UTC(2030, 0, 2, 10),
+    remote,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
+  const remoteCal = app.tools.calendar_list().calendars.find((c) => c.account === 'Work');
+  const page = await browser.newPage({
+    viewport: { width: 360, height: 760 },
+    deviceScaleFactor: 2,
+    timezoneId: 'UTC',
+  });
+  await page.clock.setFixedTime(new Date('2030-01-02T10:00:00Z'));
+  page.setDefaultTimeout(2500);
+  await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = {
+      call: window.invoke,
+      changes: () =>
+        new Promise((resolve) => {
+          window.notifyChange = resolve;
+        }),
+    };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.waitForFunction(() => Boolean(window.notifyChange));
+  await page.click('#add');
+  await page.selectOption('#calendar', remoteCal.id);
+  await page.fill('#title', 'Standup');
+  loss = true;
+  await page.click('#save');
+  await page.locator('#editor [role=alert]').getByText('Sync Calendars', { exact: false }).waitFor();
+  await page.evaluate((feed) => {
+    const notify = window.notifyChange;
+    window.notifyChange = null;
+    notify(feed);
+  }, app.tools.view_changes());
+  await page.locator('#status').getByText('A change is unconfirmed. Sync Calendars before retrying.').waitFor();
+  await page.click('#save');
+  await page.locator('#editor').waitFor({ state: 'hidden' });
+  assert.equal(writes.length, 1);
+  assert.equal(items.size, 1);
+  assert.equal(await page.locator('#status').innerText(), '');
+  assert.equal(await page.locator('#agenda .event', { hasText: 'Standup' }).count(), 1);
+  await page.close();
+});
+
+test('navigating past one year loads remote events on demand and survives Sync', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = Date.UTC(2030, 0, 2, 10);
+  const items = new Map([
+    [
+      'far1',
+      {
+        id: 'far1',
+        '@odata.etag': 'v1',
+        subject: 'Summer 2031 Summit',
+        start: { dateTime: '2031-07-15T14:00:00.000Z' },
+        end: { dateTime: '2031-07-15T15:00:00.000Z' },
+        isOrganizer: true,
+      },
+    ],
+  ]);
+  let epoch = 1;
+  const remote = remoteCalendars(
+    async () => [{ account: 'Work', bindingId: 'ms', authKind: 'oauth2', host: 'graph.microsoft.com' }],
+    async (_, url, { method = 'GET', body } = {}) => {
+      const u = new URL(url);
+      if (method === 'GET' && u.pathname.endsWith('/calendars')) {
+        return {
+          text: JSON.stringify({
+            value: [{ id: 'sec', name: 'Secondary', canEdit: true, isDefaultCalendar: false }],
+          }),
+        };
+      }
+      if (method === 'GET') {
+        const s = Date.parse(u.searchParams.get('startDateTime'));
+        const e = Date.parse(u.searchParams.get('endDateTime'));
+        const value = [...items.values()].filter(
+          (it) => Date.parse(it.start.dateTime) < e && Date.parse(it.end.dateTime) > s,
+        );
+        return { text: JSON.stringify({ value }) };
+      }
+      epoch++;
+      const data = JSON.parse(body);
+      const saved = { ...data, id: 'created-' + epoch, '@odata.etag': 'v' + epoch, isOrganizer: true };
+      items.set(saved.id, saved);
+      return { text: JSON.stringify(saved) };
+    },
+    () => fixedNow,
+  );
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    remote,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
+  const secCal = app.tools.calendar_list().calendars.find((c) => c.account === 'Work');
+
+  const page = await browser.newPage({
+    viewport: { width: 1280, height: 800 },
+    timezoneId: 'UTC',
+  });
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(2500);
+  await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.locator('#grid.month').waitFor();
+  // Navigate to Year -> 2031 -> July (18 months ahead)
+  await page.click('#back');
+  await page.locator('#grid.year').waitFor();
+  await page.click('#next');
+  await page.getByRole('heading', { name: '2031', exact: true }).waitFor();
+  await page.locator('.mini', { hasText: 'July' }).click();
+  await page.locator('#grid.month').waitFor();
+  await page.getByText('Summer 2031 Summit', { exact: false }).first().waitFor();
+  // Click July 15 and create another event on the secondary calendar, then Sync
+  await page.locator('.date:not(.outside)', { hasText: 'Summer 2031 Summit' }).click();
+  await page.locator('#grid.day').waitFor();
+  await page.click('#add');
+  await page.selectOption('#calendar', secCal.id);
+  await page.fill('#title', 'Booked Far Ahead');
+  await page.click('#save');
+  await page.locator('#editor').waitFor({ state: 'hidden' });
+  await page.getByText('Booked Far Ahead', { exact: false }).first().waitFor();
+  await page.click('#calendars');
+  await page.click('#sync');
+  await page.locator('#sync:enabled').waitFor();
+  await page.click('#done');
+  await page.getByText('Summer 2031 Summit', { exact: false }).first().waitFor();
+  await page.getByText('Booked Far Ahead', { exact: false }).first().waitFor();
+  await page.close();
+});
+
+test('packaged view supports Search navigation, Day/Week current-time line, and Inbox count badge', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = Date.UTC(2030, 0, 2, 10, 30);
+  const remote = {
+    async sync(store) {
+      store.replace(
+        { id: 'work', account: 'Work', name: 'Work', readOnly: false },
+        {
+          full: true,
+          cursor: 'c1',
+          events: [
+            {
+              id: 'inv-1',
+              calendarId: 'work',
+              remoteId: 'inv-1',
+              revision: 'v1',
+              title: 'Design Review Invite',
+              startMs: Date.UTC(2030, 0, 15, 14, 0),
+              endMs: Date.UTC(2030, 0, 15, 15, 0),
+              location: 'Room 4B',
+              notes: '',
+              guests: ['lead@example.org'],
+              organizer: 'lead@example.org',
+              invited: true,
+              response: 'needsAction',
+              reminderMinutes: -1,
+            },
+          ],
+        },
+      );
+    },
+  };
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    remote,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Annual Eye Exam',
+    location: 'Optometry Center',
+    startMs: Date.UTC(2030, 2, 18, 9, 0),
+    endMs: Date.UTC(2030, 2, 18, 10, 0),
+  });
+
+  const page = await browser.newPage({
+    timezoneId: 'UTC',
+    locale: 'en-US',
+    viewport: { width: 360, height: 760 },
+  });
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(2500);
+  await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.locator('#grid.month').waitFor();
+
+  // Inbox badge shows 1 pending invitation
+  assert.equal(await page.locator('#inboxCount').innerText(), '1');
+  assert.equal(await page.locator('#inboxCount').isVisible(), true);
+
+  // Day view on Today renders current-time indicator line and fits 360px with Undo visible
+  await page.locator('.date[aria-current]').click();
+  await page.locator('#grid.day').waitFor();
+  await page.locator('#grid.day .now-line').waitFor();
+  await page.locator('#undo').waitFor({ state: 'visible' });
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  assert.equal(overflow, 0);
+
+  // Search finds March event by location and jumps to its day + opens detail sheet
+  await page.click('#search');
+  await page.fill('#searchInput', 'Optometry');
+  await page.locator('#searchResults .event', { hasText: 'Annual Eye Exam' }).click();
+  await page.locator('#detail').waitFor({ state: 'visible' });
+  assert.match(await page.locator('#summary').innerText(), /Annual Eye Exam/);
+  assert.match(await page.locator('#period').innerText(), /Mar 18/);
+  await page.close();
+});
+
+test('packaged view color-codes calendars and supports desktop keyboard shortcuts', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = Date.UTC(2030, 0, 2, 10, 0);
+  const remote = {
+    async sync(store) {
+      store.replace(
+        { id: 'work', account: 'Work', name: 'Work', readOnly: false },
+        {
+          full: true,
+          cursor: 'c1',
+          events: [
+            {
+              id: 'work-1',
+              calendarId: 'work',
+              remoteId: 'work-1',
+              revision: 'v1',
+              title: 'Work Standup',
+              startMs: Date.UTC(2030, 0, 2, 11, 0),
+              endMs: Date.UTC(2030, 0, 2, 11, 30),
+              location: '',
+              notes: '',
+              guests: [],
+              reminderMinutes: -1,
+            },
+          ],
+        },
+      );
+    },
+  };
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    remote,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Personal Errand',
+    startMs: Date.UTC(2030, 0, 2, 13, 0),
+    endMs: Date.UTC(2030, 0, 2, 14, 0),
+  });
+
+  const page = await browser.newPage({
+    timezoneId: 'UTC',
+    locale: 'en-US',
+    viewport: { width: 1280, height: 800 },
+  });
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(2500);
+  await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.locator('#grid.month').waitFor();
+
+  // Distinct calendar colors on Personal vs Work events in Agenda
+  const personalColor = await page
+    .locator('#agenda .event', { hasText: 'Personal Errand' })
+    .evaluate((el) => getComputedStyle(el).borderLeftColor);
+  const workColor = await page
+    .locator('#agenda .event', { hasText: 'Work Standup' })
+    .evaluate((el) => getComputedStyle(el).borderLeftColor);
+  assert.notEqual(personalColor, workColor);
+
+  // Calendar swatches appear in the Calendars drawer
+  await page.click('#calendars');
+  assert.equal(await page.locator('#choices .swatch').count(), 2);
+  await page.click('#done');
+
+  // Keyboard shortcuts: 4 -> Day, 3 -> Week, ArrowRight -> next week, t -> Today, / -> Search
+  await page.keyboard.press('4');
+  await page.locator('#grid.day').waitFor();
+  await page.keyboard.press('3');
+  await page.locator('#grid.week').waitFor();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('t');
+  await page.keyboard.press('2');
+  await page.locator('#grid.month').waitFor();
+  await page.keyboard.press('/');
+  await page.locator('#searchDialog').waitFor({ state: 'visible' });
+  await page.keyboard.type('Standup');
+  await page.locator('#searchResults .event', { hasText: 'Work Standup' }).waitFor();
+  await page.click('#searchClose');
+
+  // Keyboard 'n' opens New Event editor; typing 't' in title does NOT trigger Today shortcut
+  await page.keyboard.press('n');
+  await page.locator('#editor').waitFor({ state: 'visible' });
+  await page.keyboard.type('Tea');
+  assert.equal(await page.inputValue('#title'), 'Tea');
+  await page.click('#cancel');
+
+  // Ctrl+Z triggers Undo when visible
+  await page.locator('#undo').waitFor({ state: 'visible' });
+  await page.keyboard.press('Control+z');
+  await page.locator('#undo').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#agenda .event', { hasText: 'Personal Errand' }).count(), 0);
+  await page.close();
+});
+
+test('editor preserves event duration when moving Start, detail sheet renders safe URLs/alerts/travel, and later recurring occurrence hides Edit', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = Date.UTC(2030, 0, 2, 8, 0);
+  const remote = {
+    async sync(store) {
+      store.replace(
+        { id: 'dav', account: 'DAV', name: 'DAV', readOnly: false },
+        {
+          full: true,
+          cursor: 'c1',
+          events: [
+            {
+              id: 'dav-series#20300103',
+              calendarId: 'dav',
+              remoteId: 'dav-series',
+              seriesId: 'dav-series',
+              revision: 'v1',
+              title: 'Remote Recurring',
+              startMs: Date.UTC(2030, 0, 3, 10, 0),
+              endMs: Date.UTC(2030, 0, 3, 11, 0),
+              location: '',
+              notes: '',
+              guests: [],
+              readOnly: true,
+              reminderMinutes: -1,
+            },
+          ],
+        },
+      );
+    },
+  };
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    remote,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
+
+  // 1. Event with travel time, two alerts, free status, and https URL
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Client Sync',
+    startMs: Date.UTC(2030, 0, 2, 9, 0),
+    endMs: Date.UTC(2030, 0, 2, 9, 45),
+    travelMinutes: 30,
+    reminderMinutes: 15,
+    secondReminderMinutes: 60,
+    free: true,
+    url: 'https://meet.example.org/sync',
+  });
+  // 2. Local weekly recurring series (two occurrences: Jan 2 and Jan 9)
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Weekly Checkin',
+    startMs: Date.UTC(2030, 0, 2, 11, 0),
+    endMs: Date.UTC(2030, 0, 2, 12, 0),
+    repeat: 'WEEKLY',
+    until: '2030-01-09',
+    url: 'javascript:alert(1)',
+  });
+
+  const page = await browser.newPage({
+    timezoneId: 'UTC',
+    locale: 'en-US',
+    viewport: { width: 1280, height: 800 },
+  });
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(2500);
+  await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.locator('#grid.month').waitFor();
+
+  // Detail sheet shows travel time, alerts, Free, and plain selectable URL (no blocked anchor inside allow-scripts sandbox)
+  await page.locator('#agenda .event', { hasText: 'Client Sync' }).click();
+  await page.locator('#detail').waitFor({ state: 'visible' });
+  const summaryText = await page.locator('#summary').innerText();
+  assert.match(summaryText, /30 min travel/);
+  assert.match(summaryText, /15 minutes before/);
+  assert.match(summaryText, /1 hour before/);
+  assert.match(summaryText, /Free/);
+  assert.match(summaryText, /https:\/\/meet\.example\.org\/sync/);
+  assert.equal(await page.locator('#summary a').count(), 0);
+
+  // Edit Client Sync (45 min): changing Start from 09:00 to 14:00 auto-shifts End to 14:45
+  await page.click('#edit');
+  await page.locator('#editor').waitFor({ state: 'visible' });
+  await page.fill('#start', '2030-01-02T14:00');
+  assert.equal(await page.inputValue('#end'), '2030-01-02T14:45');
+  await page.click('#save');
+  await page.locator('#editor').waitFor({ state: 'hidden' });
+  const [moved] = app.tools.calendar_events({
+    startMs: Date.UTC(2030, 0, 2, 13, 0),
+    endMs: Date.UTC(2030, 0, 2, 16, 0),
+  }).events;
+  assert.equal(moved.startMs, Date.UTC(2030, 0, 2, 14, 0));
+  assert.equal(moved.endMs, Date.UTC(2030, 0, 2, 14, 45));
+
+  // New timed draft: moving Start earlier (09:00-10:00 -> 08:00) preserves 1-hour duration (-> 09:00)
+  await page.click('#add');
+  await page.fill('#title', 'Early Standup');
+  await page.fill('#start', '2030-01-10T09:00');
+  await page.fill('#end', '2030-01-10T10:00');
+  await page.fill('#start', '2030-01-10T08:00');
+  assert.equal(await page.inputValue('#end'), '2030-01-10T09:00');
+
+  // All-day draft duration preservation: moving earlier AND later preserves 2-day span
+  await page.check('#allDay');
+  await page.fill('#start', '2030-01-10');
+  await page.fill('#end', '2030-01-12');
+  await page.fill('#start', '2030-01-08');
+  assert.equal(await page.inputValue('#end'), '2030-01-10');
+  await page.fill('#start', '2030-01-13');
+  assert.equal(await page.inputValue('#end'), '2030-01-15');
+  await page.click('#cancel');
+
+  // Second occurrence of Weekly Checkin (Jan 9) hides Edit and shows series guidance
+  await page.locator('.date:not(.outside)', { hasText: /^9/ }).click();
+  await page.locator('#grid.day').waitFor();
+  await page.locator('#grid .event', { hasText: 'Weekly Checkin' }).click();
+  await page.locator('#detail').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#edit').isHidden(), true);
+  assert.match(await page.locator('#summary').innerText(), /Edit the first event to change this series/);
+  assert.equal(await page.locator('#summary a').count(), 0);
+  await page.click('#close');
+
+  // Remote read-only recurring occurrence shows ONLY source-calendar guidance (not local-series guidance)
+  await page.click('#back');
+  await page.locator('#grid.month').waitFor();
+  await page.getByRole('button', { name: 'Thursday, Jan 3', exact: true }).click();
+  await page.locator('#grid.day').waitFor();
+  await page.locator('#grid .event', { hasText: 'Remote Recurring' }).click();
+  await page.locator('#detail').waitFor({ state: 'visible' });
+  const remoteSummary = await page.locator('#summary').innerText();
+  assert.equal(await page.locator('#edit').isHidden(), true);
+  assert.match(remoteSummary, /Change this recurring event in its source calendar/);
+  assert.doesNotMatch(remoteSummary, /Edit the first event to change this series/);
+  await page.click('#close');
+  await page.close();
+});
+
+test('Week view renders multi-day all-day span bars, side-by-side timed overlaps with gutters, and quick Month/Year toggle at 360x780 and 1280x800 DPR 1/2', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  // 2030-01-02 is Wednesday; week is Mon Dec 31 2029 .. Sun Jan 6 2030
+  const fixedNow = Date.UTC(2030, 0, 2, 9, 0);
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+
+  // Multi-day all-day events: 3-day Conference (Mon-Wed) + overlapping 2-day Offsite (Tue-Wed) + Thu-Fri Sprint
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Winter Conference',
+    allDay: true,
+    startMs: Date.UTC(2029, 11, 31),
+    endMs: Date.UTC(2030, 0, 3),
+  });
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Design Offsite',
+    allDay: true,
+    startMs: Date.UTC(2030, 0, 1),
+    endMs: Date.UTC(2030, 0, 3),
+  });
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Release Sprint',
+    allDay: true,
+    startMs: Date.UTC(2030, 0, 3),
+    endMs: Date.UTC(2030, 0, 5),
+  });
+  // Overlapping timed events on Wednesday Jan 2 (10:00-11:30 & 10:30-12:00)
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Overlap Alpha',
+    startMs: Date.UTC(2030, 0, 2, 10, 0),
+    endMs: Date.UTC(2030, 0, 2, 11, 30),
+  });
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Overlap Beta',
+    startMs: Date.UTC(2030, 0, 2, 10, 30),
+    endMs: Date.UTC(2030, 0, 2, 12, 0),
+  });
+
+  for (const [width, height, deviceScaleFactor] of [
+    [360, 780, 1],
+    [360, 780, 2],
+    [1280, 800, 1],
+    [1280, 800, 2],
+  ]) {
+    const context = await browser.newContext({
+      timezoneId: 'UTC',
+      locale: 'en-US',
+      viewport: { width, height },
+      deviceScaleFactor,
+    });
+    const page = await context.newPage();
+    await page.clock.setFixedTime(new Date(fixedNow));
+    page.setDefaultTimeout(2500);
+    await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+    await page.route('https://calendar.test/', (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+        body: '<!doctype html><div id="' + source.rootId + '"></div>',
+      }),
+    );
+    await page.goto('https://calendar.test/');
+    await page.addStyleTag({ content: source.style });
+    await page.evaluate(() => {
+      window.chariox = { call: window.invoke };
+    });
+    await page.addScriptTag({ content: source.script });
+    await page.locator('#grid.month').waitFor();
+
+    // Quick Month <-> Year toggle via clicking #period
+    await page.click('#period');
+    await page.locator('#grid.year').waitFor();
+    await page.click('#period');
+    await page.locator('#grid.month').waitFor();
+
+    // Switch to Week view: each multi-day all-day event renders once as a span bar
+    await page.click('[data-mode=week]');
+    await page.locator('#grid.week').waitFor();
+    assert.equal(await page.locator('.all-day .event', { hasText: 'Winter Conference' }).count(), 1);
+    assert.equal(await page.locator('.all-day .event', { hasText: 'Winter Conference' }).getAttribute('data-span'), '3');
+    assert.equal(await page.locator('.all-day .event', { hasText: 'Design Offsite' }).count(), 1);
+    assert.equal(await page.locator('.all-day .event', { hasText: 'Design Offsite' }).getAttribute('data-span'), '2');
+    assert.equal(await page.locator('.all-day .event', { hasText: 'Release Sprint' }).count(), 1);
+    assert.equal(await page.locator('.all-day .event', { hasText: 'Release Sprint' }).getAttribute('data-span'), '2');
+
+    // Overlapping timed events render side-by-side without horizontal collision
+    const alphaBox = await page.locator('.slots .event', { hasText: 'Overlap Alpha' }).boundingBox();
+    const betaBox = await page.locator('.slots .event', { hasText: 'Overlap Beta' }).boundingBox();
+    assert.ok(alphaBox && betaBox);
+    assert.ok(alphaBox.x + alphaBox.width <= betaBox.x + 1, 'overlapping columns must not overlap horizontally');
+    // Zero horizontal document overflow
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.equal(overflow, 0);
+    await context.close();
+  }
+});
+
+test('Year view highlights selected month, Agenda jumps to date with empty-state CTA, and dialogs restore focus at 360x780 and 1280x800 DPR 1/2', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = Date.UTC(2030, 0, 2, 9, 0);
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+
+  // Leave Jan 2 empty (triggers empty-state CTA in Agenda), put an event on Jan 5
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Weekend Brunch',
+    startMs: Date.UTC(2030, 0, 5, 11, 0),
+    endMs: Date.UTC(2030, 0, 5, 12, 30),
+  });
+
+  for (const [width, height, deviceScaleFactor] of [
+    [360, 780, 1],
+    [360, 780, 2],
+    [1280, 800, 1],
+    [1280, 800, 2],
+  ]) {
+    const context = await browser.newContext({
+      timezoneId: 'UTC',
+      locale: 'en-US',
+      viewport: { width, height },
+      deviceScaleFactor,
+    });
+    const page = await context.newPage();
+    await page.clock.setFixedTime(new Date(fixedNow));
+    page.setDefaultTimeout(2500);
+    await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+    await page.route('https://calendar.test/', (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+        body: '<!doctype html><div id="' + source.rootId + '"></div>',
+      }),
+    );
+    await page.goto('https://calendar.test/');
+    await page.addStyleTag({ content: source.style });
+    await page.evaluate(() => {
+      window.chariox = { call: window.invoke };
+    });
+    await page.addScriptTag({ content: source.script });
+    await page.locator('#grid.month').waitFor();
+
+    // Agenda empty state for Jan 2 offers quick New Event button
+    await page.locator('#agenda .empty-add').click();
+    await page.locator('#editor').waitFor({ state: 'visible' });
+    await page.click('#cancel');
+    await page.locator('#editor').waitFor({ state: 'hidden' });
+
+    // Clicking Jan 5 heading button in Agenda jumps directly to Jan 5 Day timeline
+    await page.locator('#agenda .agenda-day', { hasText: /Jan 5/ }).click();
+    await page.locator('#grid.day').waitFor();
+    assert.match(await page.locator('#period').innerText(), /Jan 5/);
+    await page.locator('#grid.day .event', { hasText: 'Weekend Brunch' }).waitFor();
+
+    // Year view marks January as the selected month (aria-pressed="true") and jumps cleanly to March
+    await page.click('#period');
+    await page.locator('#grid.year').waitFor();
+    assert.equal(
+      await page.locator('#grid.year .mini[aria-pressed="true"] strong').innerText(),
+      'January',
+    );
+    await page.locator('#grid.year .mini[aria-label="March 2030"]').click();
+    await page.locator('#grid.month').waitFor();
+    assert.match(await page.locator('#period').innerText(), /March 2030/);
+
+    // Opening and closing Search restores focus to #search
+    await page.click('#search');
+    await page.locator('#searchDialog').waitFor({ state: 'visible' });
+    await page.click('#searchClose');
+    await page.locator('#searchDialog').waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'search');
+
+    // Zero horizontal document overflow
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.equal(overflow, 0);
+    await context.close();
+  }
+});

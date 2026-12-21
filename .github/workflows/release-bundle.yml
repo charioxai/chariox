@@ -206,13 +206,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-linux-x64
-      - name: Bundle built-in Mail and Camera (no signing secrets)
+      - name: Bundle built-in Mail, Calendar and Camera (no signing secrets)
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           npm --prefix apps/mail ci --omit=dev --ignore-scripts
           node scripts/pack-builtin-mail.mjs --bundle-only --stage-out "$RUNNER_TEMP/mail-bundle"
           node scripts/pack-builtin-camera.mjs --bundle-only --stage-out "$RUNNER_TEMP/camera-bundle"
-      - name: Pack and sign built-in Mail and Camera
+          node scripts/pack-builtin-mail.mjs --app calendar --bundle-only --stage-out "$RUNNER_TEMP/calendar-bundle"
+      - name: Pack and sign built-in Mail, Calendar and Camera
         env:
           BUILTIN_APP_KEY: ${{ secrets.CHARIOX_BUILTIN_APP_KEY }}
           BUILTIN_APP_TRUST: ${{ vars.CHARIOX_BUILTIN_APP_TRUST }}
@@ -233,6 +234,12 @@ jobs:
             --out-dir "$RUNNER_TEMP/builtin-apps"
           node scripts/pack-builtin-camera.mjs \
             --from-stage "$RUNNER_TEMP/camera-bundle" \
+            --key "$RUNNER_TEMP/builtin-app.key" \
+            --trust "$RUNNER_TEMP/builtin-app.trust.json" \
+            --pack-bin "$RUNNER_TEMP/executables/bin/chariox-app-package" \
+            --out-dir "$RUNNER_TEMP/builtin-apps"
+          node scripts/pack-builtin-mail.mjs --app calendar \
+            --from-stage "$RUNNER_TEMP/calendar-bundle" \
             --key "$RUNNER_TEMP/builtin-app.key" \
             --trust "$RUNNER_TEMP/builtin-app.trust.json" \
             --pack-bin "$RUNNER_TEMP/executables/bin/chariox-app-package" \
@@ -303,13 +310,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-linux-arm64
-      - name: Bundle built-in Mail and Camera (no signing secrets)
+      - name: Bundle built-in Mail, Calendar and Camera (no signing secrets)
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           npm --prefix apps/mail ci --omit=dev --ignore-scripts
           node scripts/pack-builtin-mail.mjs --bundle-only --stage-out "$RUNNER_TEMP/mail-bundle"
           node scripts/pack-builtin-camera.mjs --bundle-only --stage-out "$RUNNER_TEMP/camera-bundle"
-      - name: Pack and sign built-in Mail and Camera
+          node scripts/pack-builtin-mail.mjs --app calendar --bundle-only --stage-out "$RUNNER_TEMP/calendar-bundle"
+      - name: Pack and sign built-in Mail, Calendar and Camera
         env:
           BUILTIN_APP_KEY: ${{ secrets.CHARIOX_BUILTIN_APP_KEY }}
           BUILTIN_APP_TRUST: ${{ vars.CHARIOX_BUILTIN_APP_TRUST }}
@@ -330,6 +338,12 @@ jobs:
             --out-dir "$RUNNER_TEMP/builtin-apps"
           node scripts/pack-builtin-camera.mjs \
             --from-stage "$RUNNER_TEMP/camera-bundle" \
+            --key "$RUNNER_TEMP/builtin-app.key" \
+            --trust "$RUNNER_TEMP/builtin-app.trust.json" \
+            --pack-bin "$RUNNER_TEMP/executables/bin/chariox-app-package" \
+            --out-dir "$RUNNER_TEMP/builtin-apps"
+          node scripts/pack-builtin-mail.mjs --app calendar \
+            --from-stage "$RUNNER_TEMP/calendar-bundle" \
             --key "$RUNNER_TEMP/builtin-app.key" \
             --trust "$RUNNER_TEMP/builtin-app.trust.json" \
             --pack-bin "$RUNNER_TEMP/executables/bin/chariox-app-package" \
@@ -401,12 +415,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-darwin-arm64
-      - name: Bundle built-in Mail and Camera (no signing secrets, before keychain load)
+      - name: Bundle built-in Mail, Calendar and Camera (no signing secrets, before keychain load)
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           npm --prefix apps/mail ci --omit=dev --ignore-scripts
           node scripts/pack-builtin-mail.mjs --bundle-only --stage-out "$RUNNER_TEMP/mail-bundle"
           node scripts/pack-builtin-camera.mjs --bundle-only --stage-out "$RUNNER_TEMP/camera-bundle"
+          node scripts/pack-builtin-mail.mjs --app calendar --bundle-only --stage-out "$RUNNER_TEMP/calendar-bundle"
       - name: Load the Developer ID identity and notary profile into a temporary keychain
         env:
           P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
@@ -452,6 +467,12 @@ jobs:
             --out-dir "$RUNNER_TEMP/builtin-apps"
           node scripts/pack-builtin-camera.mjs \
             --from-stage "$RUNNER_TEMP/camera-bundle" \
+            --key "$RUNNER_TEMP/builtin-app.key" \
+            --trust "$RUNNER_TEMP/builtin-app.trust.json" \
+            --pack-bin "$RUNNER_TEMP/signed/bin/chariox-app-package" \
+            --out-dir "$RUNNER_TEMP/builtin-apps"
+          node scripts/pack-builtin-mail.mjs --app calendar \
+            --from-stage "$RUNNER_TEMP/calendar-bundle" \
             --key "$RUNNER_TEMP/builtin-app.key" \
             --trust "$RUNNER_TEMP/builtin-app.trust.json" \
             --pack-bin "$RUNNER_TEMP/signed/bin/chariox-app-package" \

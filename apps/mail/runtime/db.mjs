@@ -313,6 +313,13 @@ export class MailDatabase {
     return rows.map((row) => this.#hydrateAccount(row));
   }
 
+  updateCalendarBinding(accountId, previous, next) {
+    const result = this.db
+      .prepare('UPDATE accounts SET vault_binding_id = ? WHERE id = ? AND vault_binding_id = ?')
+      .run(next, accountId, previous);
+    if (!result.changes) throw new Error('The account changed. Reconnect it in Mail.');
+  }
+
   getAccount(accountId) {
     const row = this.db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId);
     return row ? this.#hydrateAccount(row) : null;

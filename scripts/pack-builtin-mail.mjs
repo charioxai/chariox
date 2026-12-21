@@ -30,6 +30,9 @@ function hasFlag(flag) {
   return process.argv.includes(flag);
 }
 
+// Mail and Calendar use the same signed v2 bundle layout and build pipeline.
+const appName = argValue('--app') || 'mail';
+if (!['mail', 'calendar'].includes(appName)) throw new Error('Expected --app mail or calendar');
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function listStageFilesSorted(dir, prefix = '') {
@@ -114,7 +117,7 @@ async function main() {
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chariox-mail-pack-'));
   try {
-    const mailSrc = path.join(repoRoot, 'apps/mail');
+    const appSrc = path.join(repoRoot, 'apps', appName);
     let stageDir;
     if (fromStageArg) {
       stageDir = path.resolve(fromStageArg);
@@ -149,7 +152,7 @@ async function main() {
 
     const trust = JSON.parse(fs.readFileSync(trustPath, 'utf8'));
     const protocolVersion = resolveKernelProtocolVersion();
-    const manifest = JSON.parse(fs.readFileSync(path.join(mailSrc, 'app.json'), 'utf8'));
+    const manifest = JSON.parse(fs.readFileSync(path.join(appSrc, 'app.json'), 'utf8'));
     manifest.publisher = {
       id: trust.publisher.id,
       keyId: trust.publisher.keyId,
@@ -160,8 +163,8 @@ async function main() {
     fs.writeFileSync(manifestOut, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
 
     fs.mkdirSync(outDir, { recursive: true });
-    const archiveOut = path.join(outDir, 'com.chariox.mail.chariox-app');
-    const pinOut = path.join(outDir, 'com.chariox.mail.publisher.json');
+    const archiveOut = path.join(outDir, manifest.appId + '.chariox-app');
+    const pinOut = path.join(outDir, manifest.appId + '.publisher.json');
 
     const packJson = JSON.parse(
       execFileSync(
@@ -227,7 +230,7 @@ function resolveKernelProtocolVersion() {
 
 async function loadEsbuild() {
   for (const root of [
-    path.join(repoRoot, 'apps/mail'),
+    path.join(repoRoot, 'apps', appName),
     repoRoot,
     path.join(repoRoot, 'node_modules/.pnpm'),
   ]) {
@@ -242,20 +245,20 @@ async function loadEsbuild() {
     const mod = await import(pathToFileURL(pnpmDirect).href);
     return mod.default ?? mod;
   }
-  throw new Error('Could not resolve esbuild from apps/mail or repository root');
+  throw new Error('Could not resolve esbuild from App directory or repository root');
 }
 
-async function buildSelfContainedMailView(mailSrc, esbuild) {
-  const html = fs.readFileSync(path.join(mailSrc, 'ui/index.html'), 'utf8');
+async function buildSelfContainedView(appSrc, esbuild) {
+  const html = fs.readFileSync(path.join(appSrc, 'ui/index.html'), 'utf8');
   const bodyMatch = /<body[^>]*>([\s\S]*?)<\/body>/i.exec(html);
   if (!bodyMatch) {
-    throw new Error('apps/mail/ui/index.html is missing a <body> element');
+    throw new Error('App ui/index.html is missing a <body> element');
   }
   const bodyMarkup = bodyMatch[1]
     .replace(/<script\b[^>]*src=["']\.\/app\.mjs["'][^>]*>\s*<\/script>/gi, '')
     .trim();
   const bundledUi = await esbuild.build({
-    entryPoints: [path.join(mailSrc, 'ui/app.mjs')],
+    entryPoints: [path.join(appSrc, 'ui/app.mjs')],
     bundle: true,
     minify: true,
     legalComments: 'none',
@@ -266,10 +269,10 @@ async function buildSelfContainedMailView(mailSrc, esbuild) {
   });
   const uiJs = bundledUi.outputFiles?.[0]?.text;
   if (!uiJs) {
-    throw new Error('esbuild produced no bundled Mail UI script');
+    throw new Error('esbuild produced no bundled App UI script');
   }
-  const stylesCss = fs.readFileSync(path.join(mailSrc, 'ui/styles.css'), 'utf8');
-  const phoneCss = fs.readFileSync(path.join(mailSrc, 'ui/phone.css'), 'utf8');
+  const stylesCss = fs.readFileSync(path.join(appSrc, 'ui/styles.css'), 'utf8');
+  const phoneCss = fs.readFileSync(path.join(appSrc, 'ui/phone.css'), 'utf8');
   const minifiedCss = await esbuild.transform(`${stylesCss}\n${phoneCss}`, {
     loader: 'css',
     minify: true,
@@ -277,32 +280,32 @@ async function buildSelfContainedMailView(mailSrc, esbuild) {
   });
   const style = minifiedCss.code;
   const script =
-    `(function(){var r=document.getElementById('mail-root');if(r){r.innerHTML=${JSON.stringify(bodyMarkup)};}})();\n` +
+    `(function(){var r=document.getElementById('${appName}-root');if(r){r.innerHTML=${JSON.stringify(bodyMarkup)};}})();\n` +
     uiJs;
   return encodeView({
     schema: 'chariox.app-view-source.v1',
-    rootId: 'mail-root',
+    rootId: appName + '-root',
     script,
     style,
   });
 }
 
 async function buildBundleStage(stageDir) {
-  const mailSrc = path.join(repoRoot, 'apps/mail');
+  const appSrc = path.join(repoRoot, 'apps', appName);
   fs.rmSync(stageDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(stageDir, 'runtime'), { recursive: true });
   fs.mkdirSync(path.join(stageDir, 'ui'), { recursive: true });
-  fs.copyFileSync(path.join(mailSrc, 'ui/icon.svg'), path.join(stageDir, 'ui/icon.svg'));
-  fs.cpSync(path.join(mailSrc, 'schemas'), path.join(stageDir, 'schemas'), { recursive: true });
+  fs.copyFileSync(path.join(appSrc, 'ui/icon.svg'), path.join(stageDir, 'ui/icon.svg'));
+  fs.cpSync(path.join(appSrc, 'schemas'), path.join(stageDir, 'schemas'), { recursive: true });
 
   const esbuild = await loadEsbuild();
   fs.writeFileSync(
     path.join(stageDir, 'ui/index.html'),
-    await buildSelfContainedMailView(mailSrc, esbuild),
+    await buildSelfContainedView(appSrc, esbuild),
   );
 
   await esbuild.build({
-    entryPoints: [path.join(mailSrc, 'runtime/index.mjs')],
+    entryPoints: [path.join(appSrc, 'runtime/index.mjs')],
     outfile: path.join(stageDir, 'runtime/index.mjs'),
     bundle: true,
     // Keep syntax/identifiers intact so V8's fast preparser skips giant
@@ -313,7 +316,7 @@ async function buildBundleStage(stageDir) {
     format: 'esm',
     target: 'node24',
     external: ['chariox:*', 'node:*'],
-    nodePaths: [path.join(mailSrc, 'node_modules'), path.join(repoRoot, 'node_modules')],
+    nodePaths: [path.join(appSrc, 'node_modules'), path.join(repoRoot, 'node_modules')],
     banner: {
       js: 'import { createRequire as __charioxCreateRequire } from "node:module"; const require = __charioxCreateRequire(import.meta.url);',
     },

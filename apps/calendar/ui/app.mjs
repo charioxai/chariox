@@ -1,0 +1,469 @@
+import { timeline } from './timeline.mjs';
+import { eventSheet } from './sheet.mjs';
+const el = (id) => document.getElementById(id);
+const invoke = (name, input = {}) => window.chariox.call('calendar_' + name, input);
+const day = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+const plus = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+// A DATE value names a civil day, independent of the display zone.
+const dateBoundary = (d) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+function displayDay({ startMs, allDay }) {
+  const instant = new Date(startMs);
+  return allDay
+    ? new Date(instant.getUTCFullYear(), instant.getUTCMonth(), instant.getUTCDate())
+    : day(instant);
+}
+const same = (d, v) => +day(v) === +day(d);
+const format = (d, options) => d.toLocaleDateString(undefined, options);
+const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+const dateLabel = (d) => format(d, { weekday: 'long', month: 'short', day: 'numeric' });
+const grid = el('grid'),
+  panel = el('panel');
+let selected = day(new Date()),
+  mode = 'month',
+  calendars = [],
+  sequence = 0;
+const sheet = eventSheet(invoke, async (event) => {
+  if (event.startMs != null) selected = displayDay(event);
+  await render();
+});
+const visible = () => calendars.filter((c) => !c.hidden);
+function calendarColor(calendarId) {
+  const index = calendars.findIndex((c) => c.id === calendarId);
+  return 'var(--cal-' + (index >= 0 ? index % 6 : 0) + ')';
+}
+function element(tag, text, cls) {
+  const item = document.createElement(tag);
+  item.textContent = text;
+  if (cls) item.className = cls;
+  return item;
+}
+function showError(error) {
+  (panel.open ? el('feedback') : el('status')).textContent =
+    error.message || 'Unable to update Calendar. Try again.';
+}
+function openDate(date, view = mode) {
+  selected = day(date);
+  mode = view;
+  render().catch(showError);
+}
+function move(step) {
+  if (mode === 'year') return openDate(new Date(selected.getFullYear() + step, selected.getMonth(), 1));
+  if (mode !== 'month') return openDate(plus(selected, step * { day: 1, week: 7, list: 31 }[mode]));
+  const last = new Date(selected.getFullYear(), selected.getMonth() + step + 1, 0);
+  last.setDate(Math.min(selected.getDate(), last.getDate()));
+  openDate(last);
+}
+function defaultStart(d) {
+  const start = day(d);
+  start.setHours(same(d, new Date()) ? Math.min(new Date().getHours() + 1, 23) : 9);
+  return start;
+}
+function add(start) {
+  sheet.editor(start ?? defaultStart(selected), visible().some((c) => !c.readOnly) ? visible() : calendars);
+}
+function eventRow(entry) {
+  const row = element('button', entry.title, 'event');
+  row.style.setProperty('--cal-color', calendarColor(entry.calendarId));
+  const times = entry.allDay ? 'All day' : clock(entry.startMs) + ' – ' + clock(entry.endMs);
+  row.append(
+    element('small', [times, entry.location, entry.invited && entry.response].filter(Boolean).join(' · ')),
+  );
+  row.title = entry.title + ' · ' + times;
+  row.onclick = () => {
+    panel.close();
+    sheet.show(entry, calendars);
+  };
+  return row;
+}
+function onDay(d, events) {
+  const tomorrow = plus(d, 1);
+  return events.filter((e) =>
+    e.allDay
+      ? e.endMs > dateBoundary(d) && e.startMs < dateBoundary(tomorrow)
+      : e.endMs > +d && e.startMs < +tomorrow,
+  );
+}
+function agenda(container, days, events, showEmpty = false) {
+  for (const d of days) {
+    const entries = onDay(d, events);
+    if (!entries.length && !showEmpty) continue;
+    const heading = element('h2', '');
+    const jump = element('button', dateLabel(d), 'agenda-day');
+    jump.type = 'button';
+    jump.setAttribute('aria-label', 'Open ' + dateLabel(d));
+    jump.onclick = () => openDate(d, 'day');
+    heading.append(jump);
+    container.append(heading);
+    if (!entries.length) {
+      container.append(element('p', 'No events'));
+      const create = element('button', 'New event', 'empty-add');
+      create.type = 'button';
+      create.onclick = () => add(defaultStart(d));
+      container.append(create);
+    }
+    for (const entry of entries) container.append(eventRow(entry));
+  }
+}
+function yearGrid() {
+  for (let i = 0; i < 12; i++) {
+    const date = new Date(selected.getFullYear(), i, 1);
+    const button = element('button', '', 'mini');
+    button.setAttribute('aria-label', format(date, { month: 'long', year: 'numeric' }));
+    button.setAttribute('aria-pressed', String(i === selected.getMonth()));
+    button.append(element('strong', format(date, { month: 'long' })));
+    button.onclick = () => openDate(date, 'month');
+    for (let d = date; d.getMonth() === i; d = plus(d, 1)) {
+      const label = element('span', d.getDate());
+      if (d.getDate() === 1) label.style.gridColumn = String(((d.getDay() + 6) % 7) + 1);
+      if (same(d, new Date())) label.className = 'current';
+      button.append(label);
+    }
+    grid.append(button);
+  }
+}
+function dateButton(d) {
+  const button = element('button', '', 'date');
+  button.append(element('b', d.getDate()));
+  button.setAttribute('aria-label', dateLabel(d));
+  button.setAttribute('aria-pressed', String(same(d, selected)));
+  if (same(d, new Date())) button.setAttribute('aria-current', 'date');
+  button.onclick = () => openDate(d, 'day');
+  return button;
+}
+function monthGrid(days, events) {
+  for (const d of days.slice(0, 7)) grid.append(element('div', format(d, { weekday: 'short' }), 'weekday'));
+  for (const d of days) {
+    const button = dateButton(d);
+    button.classList.toggle('outside', d.getMonth() !== selected.getMonth());
+    for (const entry of onDay(d, events).slice(0, 2)) {
+      const chip = element('span', entry.title);
+      chip.style.setProperty('--cal-color', calendarColor(entry.calendarId));
+      button.append(chip);
+    }
+    grid.append(button);
+  }
+}
+function schedule(days, events, scroll) {
+  const strip = element('div', '', 'strip');
+  for (const d of days) {
+    const button = dateButton(d);
+    button.prepend(element('small', format(d, { weekday: 'short' }), 'weekday'));
+    strip.append(button);
+  }
+  grid.append(strip);
+  const columns = (mode === 'week' ? days : [selected]).map((date) => ({
+    date,
+    entries: onDay(date, events),
+  }));
+  const hours = timeline(grid, columns, { element, dateLabel, eventRow, add, now: new Date() });
+  const focus =
+    hours.querySelector('.now-line') ?? hours.querySelector('.event') ?? hours.querySelector('.axis').children[8];
+  hours.scrollTop = scroll ?? Math.max(0, focus.offsetTop - 80);
+}
+async function render() {
+  const current = ++sequence;
+  const first = mode === 'month' ? new Date(selected.getFullYear(), selected.getMonth(), 1) : selected;
+  const timed = mode === 'day' || mode === 'week';
+  const begin = mode === 'month' || timed ? plus(first, -((first.getDay() + 6) % 7)) : first;
+  const count = { day: 7, week: 7, month: 42, year: 1, list: 31 }[mode];
+  const days = Array.from({ length: count }, (_, i) => plus(begin, i));
+  const end = new Date(Math.max(+plus(begin, count), +plus(selected, 8)));
+  const [list, result] = await Promise.all([
+    invoke('list'),
+    invoke('events', {
+      startMs: Math.min(+begin, dateBoundary(begin)),
+      endMs: Math.max(+end, dateBoundary(end)),
+    }),
+  ]);
+  if (current !== sequence) return;
+  calendars = list.calendars;
+  if (showingCalendars() && !visibilityPending) renderChoices();
+  el('undo').hidden = !list.undo;
+  const inboxCount = el('inboxCount');
+  inboxCount.textContent = list.pendingInvitations ? String(list.pendingInvitations) : '';
+  inboxCount.hidden = !list.pendingInvitations;
+  if (list.undo) {
+    const { changeId, title, action } = list.undo;
+    el('undo').title = 'Undo ' + action + ' · ' + title;
+    el('undo').setAttribute('aria-label', el('undo').title);
+    el('undo').onclick = async () => {
+      try {
+        await invoke('undo', { changeId });
+        await render();
+      } catch (error) {
+        showError(error);
+      }
+    };
+  }
+  const shown = new Set(visible().map((c) => c.id));
+  const events = result.events.filter((e) => shown.has(e.calendarId));
+  el('back').textContent =
+    mode === 'year'
+      ? 'Calendar'
+      : mode === 'month'
+        ? '‹ ' + selected.getFullYear()
+        : '‹ ' + format(selected, { month: 'short' });
+  el('back').disabled = mode === 'year';
+  for (const button of document.querySelectorAll('[data-mode]'))
+    button.setAttribute('aria-pressed', String(mode === button.dataset.mode));
+  el('period').textContent =
+    mode === 'year'
+      ? selected.getFullYear()
+      : mode === 'day'
+        ? dateLabel(selected)
+        : format(selected, { month: 'long', year: 'numeric' });
+  const viewKey = mode + '-' + +selected;
+  const scroll = grid.dataset.view === viewKey ? grid.querySelector('.hours')?.scrollTop : null;
+  grid.dataset.view = viewKey;
+  grid.replaceChildren();
+  grid.className = mode;
+  if (mode === 'year') yearGrid();
+  else if (timed) schedule(days, events, scroll);
+  else if (mode === 'list') {
+    agenda(grid, days, events);
+    if (!grid.children.length) {
+      grid.append(element('p', 'No events in the next 31 days'));
+      const create = element('button', 'New event', 'empty-add');
+      create.type = 'button';
+      create.onclick = () => add();
+      grid.append(create);
+    }
+  } else monthGrid(days, events);
+  const pane = el('agenda');
+  pane.replaceChildren();
+  agenda(pane, [selected], events, true);
+  agenda(
+    pane,
+    Array.from({ length: 7 }, (_, i) => plus(selected, i + 1)),
+    events,
+  );
+  el('status').textContent = list.uncertain ? 'A change is unconfirmed. Sync Calendars before retrying.' : '';
+}
+const showingCalendars = () => panel.open && !el('sync').hidden;
+let visibilityPending = false;
+function disableChoices() {
+  for (const control of el('choices').querySelectorAll('button, input')) control.disabled = true;
+}
+async function setVisibility(group, visible) {
+  visibilityPending = true;
+  disableChoices();
+  el('feedback').textContent = '';
+  try {
+    await invoke('set_visibility', { calendarIds: group.map((c) => c.id), visible });
+    visibilityPending = false;
+    await render();
+  } catch (error) {
+    visibilityPending = false;
+    if (showingCalendars()) {
+      renderChoices();
+      showError(error);
+    } else el('status').textContent = error.message;
+  }
+}
+function renderChoices() {
+  const choices = el('choices');
+  choices.replaceChildren();
+  const accounts = new Set(calendars.map((c) => c.account));
+  for (const account of accounts) {
+    const group = calendars.filter((c) => c.account === account);
+    const heading = element('header', '');
+    heading.append(element('h2', account || 'On this device'));
+    if (group.length > 1) {
+      const show = group.some((c) => c.hidden);
+      const toggle = element('button', show ? 'Show all' : 'Hide all');
+      toggle.setAttribute('aria-label', toggle.textContent + ' ' + account);
+      toggle.onclick = () => setVisibility(group, show);
+      heading.append(toggle);
+    }
+    choices.append(heading);
+    for (const c of group) {
+      const label = element('label', '');
+      const name = element('span', '', 'cal-name');
+      const swatch = element('span', '', 'swatch');
+      swatch.setAttribute('aria-hidden', 'true');
+      swatch.style.setProperty('--cal-color', calendarColor(c.id));
+      name.append(swatch, document.createTextNode(c.name));
+      const box = element('input', '');
+      box.type = 'checkbox';
+      box.checked = !c.hidden;
+      box.onchange = () => setVisibility([c], box.checked);
+      label.append(name, box);
+      choices.append(label);
+    }
+  }
+  if (visibilityPending) disableChoices();
+}
+let panelReturnFocus = null;
+el('calendars').onclick = () => {
+  panelReturnFocus = el('calendars');
+  renderChoices();
+  el('feedback').textContent = '';
+  el('sync').hidden = false;
+  panel.showModal();
+};
+el('inbox').onclick = async () => {
+  panelReturnFocus = el('inbox');
+  try {
+    const { events } = await invoke('inbox');
+    el('choices').replaceChildren(...events.map(eventRow));
+    el('feedback').textContent = events.length ? '' : 'No invitations';
+    el('sync').hidden = true;
+    panel.showModal();
+  } catch (error) {
+    showError(error);
+  }
+};
+panel.addEventListener('close', () => {
+  if (!document.querySelector('dialog[open]') && panelReturnFocus?.isConnected) panelReturnFocus.focus();
+  panelReturnFocus = null;
+});
+el('done').onclick = () => panel.close();
+el('sync').onclick = async () => {
+  el('feedback').textContent = '';
+  el('sync').disabled = true;
+  try {
+    await invoke('sync');
+    await render();
+    if (showingCalendars() && calendars.length === 1)
+      el('feedback').textContent = 'Choose “Also connect Calendar” when signing in to Mail.';
+  } catch (error) {
+    showError(error);
+  } finally {
+    el('sync').disabled = false;
+  }
+};
+el('add').onclick = () => add();
+const searchDialog = el('searchDialog');
+const searchInput = el('searchInput');
+const searchResults = el('searchResults');
+const searchStatus = el('searchStatus');
+let searchSeq = 0;
+async function runSearch() {
+  const token = ++searchSeq;
+  const query = searchInput.value.trim();
+  searchResults.replaceChildren();
+  if (!query) {
+    searchStatus.textContent = '';
+    return;
+  }
+  try {
+    const { events } = await invoke('search', { query, includeHidden: false });
+    if (token !== searchSeq) return;
+    searchStatus.textContent = events.length ? '' : 'No matching events';
+    for (const entry of events) {
+      const row = eventRow(entry);
+      const dayText = dateLabel(displayDay(entry));
+      const detail = row.querySelector('small');
+      if (detail) detail.textContent = [dayText, detail.textContent].filter(Boolean).join(' · ');
+      row.onclick = () => {
+        searchDialog.close();
+        openDate(displayDay(entry), 'day');
+        sheet.show(entry, calendars);
+      };
+      searchResults.append(row);
+    }
+  } catch (error) {
+    if (token === searchSeq) searchStatus.textContent = error.message || 'Unable to search Calendar.';
+  }
+}
+let searchReturnFocus = null;
+el('search').onclick = () => {
+  searchReturnFocus = el('search');
+  ++searchSeq;
+  searchInput.value = '';
+  searchResults.replaceChildren();
+  searchStatus.textContent = '';
+  searchDialog.showModal();
+  searchInput.focus();
+};
+searchDialog.addEventListener('close', () => {
+  ++searchSeq;
+  if (!document.querySelector('dialog[open]') && searchReturnFocus?.isConnected) searchReturnFocus.focus();
+  searchReturnFocus = null;
+});
+el('searchClose').onclick = () => searchDialog.close();
+searchInput.oninput = () => {
+  runSearch();
+};
+const viewModes = ['year', 'month', 'week', 'day', 'list'];
+document.addEventListener('keydown', (event) => {
+  if (event.isComposing || document.querySelector('dialog[open]')) return;
+  if (event.target?.closest?.('input, textarea, select, [contenteditable]')) return;
+  const mod = event.metaKey || event.ctrlKey;
+  const lower = event.key.toLowerCase();
+  if ((mod && lower === 'k') || (!mod && !event.altKey && event.key === '/')) {
+    event.preventDefault();
+    el('search').click();
+    return;
+  }
+  if (mod && !event.shiftKey && lower === 'z') {
+    if (!el('undo').hidden) {
+      event.preventDefault();
+      el('undo').click();
+    }
+    return;
+  }
+  if (mod || event.altKey) return;
+  if (lower === 't') {
+    event.preventDefault();
+    el('today').click();
+  } else if (lower === 'n') {
+    event.preventDefault();
+    el('add').click();
+  } else if (event.key === 'ArrowLeft') {
+    event.preventDefault();
+    move(-1);
+  } else if (event.key === 'ArrowRight') {
+    event.preventDefault();
+    move(1);
+  } else if (event.key >= '1' && event.key <= '5') {
+    event.preventDefault();
+    openDate(selected, viewModes[Number(event.key) - 1]);
+  }
+});
+el('previous').onclick = () => move(-1);
+el('next').onclick = () => move(1);
+el('back').onclick = () => openDate(selected, mode === 'month' ? 'year' : 'month');
+el('period').onclick = () => openDate(selected, mode === 'year' ? 'month' : 'year');
+el('today').onclick = () => openDate(new Date(), mode === 'year' ? 'month' : mode);
+for (const button of document.querySelectorAll('[data-mode]'))
+  button.onclick = () => openDate(selected, button.dataset.mode);
+for (const dialog of document.querySelectorAll('dialog'))
+  dialog.onclick = (e) => {
+    if (e.target !== dialog) return;
+    const r = dialog.getBoundingClientRect();
+    if (e.clientY < r.top || e.clientY > r.bottom || e.clientX < r.left || e.clientX > r.right)
+      dialog.close();
+  };
+const dates = document.querySelector('.dates');
+let touch;
+dates.addEventListener(
+  'touchstart',
+  (e) => {
+    touch = e.touches.length === 1 ? e.touches[0] : null;
+  },
+  { passive: true },
+);
+dates.addEventListener('touchend', (e) => {
+  if (!touch) return;
+  const target = e.changedTouches[0],
+    dx = target.clientX - touch.clientX;
+  if (Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(target.clientY - touch.clientY)) move(dx > 0 ? -1 : 1);
+  touch = null;
+});
+window.chariox.onNavigate?.(({ params }) => {
+  if (params?.startMs) openDate(displayDay(params), 'day');
+});
+async function follow() {
+  let revision = 0;
+  while (window.chariox.changes) {
+    try {
+      const feed = await window.chariox.changes(revision, 25000);
+      if (feed.latest !== revision || feed.dropped) await render();
+      revision = feed.latest;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+    }
+  }
+}
+render().then(follow).catch(showError);

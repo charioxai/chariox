@@ -52,6 +52,7 @@
     "mail_account_remove_preview",
     "mail_accounts",
     "mail_activity_log",
+    "mail_connect_caldav_preview",
     "mail_delete_permanent_preview",
     "mail_draft_get",
     "mail_folders",

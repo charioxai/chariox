@@ -1,0 +1,243 @@
+import { instant, wall, systemZone } from './time.mjs';
+const el = (id) => document.getElementById(id);
+const dialog = el('editor');
+const detail = el('detail');
+const zones = new Set([systemZone, 'UTC', ...Intl.supportedValuesOf('timeZone')]);
+for (const zone of zones) el('zone').add(new Option(zone.replaceAll('_', ' '), zone));
+for (const option of el('reminder').options) el('second').add(option.cloneNode(true));
+
+let durationMs = 3600000;
+function alertLabel(minutes) {
+  if (minutes == null || minutes < 0) return '';
+  if (minutes === 0) return 'At start';
+  if (minutes === 60) return '1 hour before';
+  if (minutes === 1440) return '1 day before';
+  return minutes + ' minutes before';
+}
+
+function dateInputs() {
+  const all = el('allDay').checked;
+  for (const name of ['start', 'end']) {
+    const input = el(name);
+    const value = input.value;
+    input.type = all ? 'date' : 'datetime-local';
+    input.value = all
+      ? value.slice(0, 10)
+      : value.length === 10
+        ? value + (name === 'start' ? 'T09:00' : 'T10:00')
+        : value;
+  }
+  el('zone').parentElement.hidden = all;
+  durationMs = all ? 86400000 : 3600000;
+}
+function options() {
+  const remote = el('calendar').value !== 'local';
+  for (const name of ['travel', 'repeat', 'second', 'url']) {
+    const input = el(name);
+    (input.closest('label') || input).hidden = remote;
+  }
+  el('untilRow').hidden = remote || !el('repeat').value;
+  el('until').required = !el('untilRow').hidden;
+}
+el('allDay').onchange = dateInputs;
+el('calendar').onchange = options;
+el('repeat').onchange = options;
+
+export function eventSheet(invoke, refresh) {
+  const original = {};
+  let editing,
+    saving = false;
+  function parseField(id) {
+    const raw = el(id).value;
+    if (!raw) return NaN;
+    try {
+      return el('allDay').checked ? Date.parse(raw) : instant(raw, el('zone').value, original[id]);
+    } catch {
+      return NaN;
+    }
+  }
+  function formatField(ms) {
+    return el('allDay').checked ? new Date(ms).toISOString().slice(0, 10) : wall(ms, el('zone').value);
+  }
+  function shiftEnd() {
+    const startMs = parseField('start');
+    if (!Number.isFinite(startMs) || durationMs <= 0) return;
+    const nextEnd = startMs + durationMs;
+    el('end').value = formatField(nextEnd);
+    original.start = startMs;
+    original.end = nextEnd;
+  }
+  function trackDuration() {
+    const startMs = parseField('start');
+    const endMs = parseField('end');
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+      durationMs = endMs - startMs;
+      original.end = endMs;
+    }
+  }
+  el('start').addEventListener('change', shiftEnd);
+  el('start').addEventListener('input', shiftEnd);
+  el('end').addEventListener('change', trackDuration);
+  el('end').addEventListener('input', trackDuration);
+  async function submit(action, fields = {}) {
+    if (saving) return;
+    saving = true;
+    const identity = editing ? { id: editing.id, revision: editing.revision } : {};
+    const active = document.querySelector('dialog[open]');
+    try {
+      const meeting = fields.guests?.length || editing?.guests.length;
+      const methods = {
+        create: 'invite',
+        edit: 'update_meeting',
+        delete: 'cancel_meeting',
+        respond: 'respond',
+      };
+      const result = await invoke(meeting ? methods[action] : action, { ...identity, ...fields });
+      active.close();
+      await refresh(result);
+    } catch (error) {
+      active.querySelector('[role=alert]').textContent = error.message;
+    } finally {
+      saving = false;
+    }
+  }
+  function editor(start, calendars, event) {
+    editing = event;
+    const locked = Boolean(event);
+    const zone = event?.timeZone || systemZone;
+    el('zone').value = zone;
+    el('allDay').checked = Boolean(event?.allDay);
+    dateInputs();
+    for (const [id, ms] of [
+      ['start', event?.startMs ?? +start],
+      ['end', event?.endMs ?? +start + 3600000],
+    ]) {
+      original[id] = ms;
+      el(id).value = event?.allDay ? new Date(ms).toISOString().slice(0, 10) : wall(ms, zone);
+    }
+    durationMs = Math.max(event?.allDay ? 86400000 : 60000, original.end - original.start);
+    for (const field of ['title', 'location', 'notes', 'url', 'repeat'])
+      el(field).value = event?.[field] ?? '';
+    el('until').value = event?.until || '';
+    el('travel').value = event?.travelMinutes ?? 0;
+    el('free').value = event?.free ? 'free' : 'busy';
+    el('guests').value = event?.guests.join(', ') ?? '';
+    const choices = calendars.filter((c) => !c.readOnly);
+    el('calendar').replaceChildren(
+      ...choices.map((c) => new Option([c.account, c.name].filter(Boolean).join(' · '), c.id)),
+    );
+    el('calendar').value = event?.calendarId ?? choices[0]?.id;
+    el('calendar').disabled = locked;
+    const reminder = String(event?.reminderMinutes ?? 10);
+    if (![...el('reminder').options].some((o) => o.value === reminder))
+      el('reminder').add(new Option(reminder + ' minutes before', reminder));
+    el('reminder').value = reminder;
+    el('second').value = event?.secondReminderMinutes ?? -1;
+    el('save').textContent = locked ? 'Done' : 'Add';
+    el('remove').hidden = !locked;
+    el('remove').textContent = 'Delete Event';
+    dialog.querySelector('[role=alert]').textContent = '';
+    options();
+    dialog.showModal();
+    dialog.scrollTop = 0;
+    el('title').focus();
+  }
+  function show(event, calendars) {
+    editing = event;
+    const summary = el('summary');
+    const calendar = calendars.find((c) => c.id === event.calendarId);
+    summary.replaceChildren();
+    const date = (ms) =>
+      event.allDay ? new Date(ms).toISOString().slice(0, 10) : new Date(ms).toLocaleString();
+    const laterSeries = Boolean(!event.readOnly && event.seriesId && event.seriesId !== event.id);
+    const alerts = [alertLabel(event.reminderMinutes), alertLabel(event.secondReminderMinutes)].filter(Boolean);
+    for (const text of [
+      event.title,
+      event.location,
+      date(event.startMs) + ' – ' + date(event.endMs - (event.allDay ? 86400000 : 0)),
+      calendar?.name,
+      event.travelMinutes > 0 && event.travelMinutes + ' min travel',
+      alerts.length && 'Alert · ' + alerts.join(', '),
+      event.free && 'Show as · Free',
+      event.organizer && 'Organizer · ' + event.organizer,
+      event.guests.join(', '),
+      event.response,
+      event.repeat,
+      event.readOnly && 'Change this recurring event in its source calendar.',
+      laterSeries && 'Edit the first event to change this series.',
+      event.url,
+      event.notes,
+    ]) {
+      if (!text) continue;
+      const line = document.createElement(summary.children.length ? 'p' : 'h2');
+      line.textContent = text;
+      summary.append(line);
+    }
+    el('responses').hidden = !event.invited || event.readOnly || calendar?.readOnly;
+    el('edit').hidden = event.invited || event.readOnly || laterSeries || calendar?.readOnly;
+    el('edit').onclick = () => {
+      detail.close();
+      editor(null, calendars, event);
+    };
+    detail.querySelector('[role=alert]').textContent = '';
+    detail.showModal();
+  }
+  // Native submission is blocked in the App sandbox. Keep HTML field validation.
+  el('form').onkeydown = (event) => {
+    if (
+      event.key !== 'Enter' ||
+      event.isComposing ||
+      !event.target.matches('input:not([type]), input[type=email], input[type=url]')
+    )
+      return;
+    event.preventDefault();
+    el('save').click();
+  };
+  el('save').onclick = () => {
+    if (!el('form').reportValidity()) return;
+    const allDay = el('allDay').checked;
+    const timeZone = el('zone').value;
+    const read = (id) => (allDay ? Date.parse(el(id).value) : instant(el(id).value, timeZone, original[id]));
+    const calendarId = el('calendar').value;
+    try {
+      const startMs = read('start');
+      const endMs = Math.max(read('end'), allDay ? startMs + 86400000 : 0);
+      submit(editing ? 'edit' : 'create', {
+        calendarId,
+        title: el('title').value,
+        location: el('location').value,
+        notes: el('notes').value,
+        startMs,
+        endMs,
+        timeZone,
+        allDay,
+        free: el('free').value === 'free',
+        guests: el('guests')
+          .value.split(',')
+          .map((g) => g.trim())
+          .filter(Boolean),
+        reminderMinutes: Number(el('reminder').value),
+        ...(calendarId === 'local'
+          ? {
+              url: el('url').value,
+              repeat: el('repeat').value,
+              until: el('repeat').value ? el('until').value : '',
+              travelMinutes: Number(el('travel').value),
+              secondReminderMinutes: Number(el('second').value),
+            }
+          : {}),
+      });
+    } catch (error) {
+      dialog.querySelector('[role=alert]').textContent = error.message;
+    }
+  };
+  el('remove').onclick = () => {
+    if (el('remove').textContent === 'Delete Event') el('remove').textContent = 'Confirm delete';
+    else submit('delete');
+  };
+  el('cancel').onclick = () => dialog.close();
+  el('close').onclick = () => detail.close();
+  for (const button of document.querySelectorAll('[data-response]'))
+    button.onclick = () => submit('respond', { response: button.dataset.response });
+  return { editor, show };
+}

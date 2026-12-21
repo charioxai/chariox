@@ -1,6 +1,32 @@
 {
   "uiActions": [
     {
+      "name": "mail_connect_caldav",
+      "description": "Connect a Mail app password account to a Vault-approved CalDAV server.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "account",
+          "host"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32
+          },
+          "host": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          }
+        }
+      },
+      "effect": "person_confirmed",
+      "confirmationView": "mail_connect_caldav_preview"
+    },
+    {
       "name": "mail_accounts",
       "description": "List configured mail accounts and their sync status",
       "effect": "read",

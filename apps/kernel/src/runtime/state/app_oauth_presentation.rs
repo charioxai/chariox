@@ -671,11 +671,17 @@ impl KernelRuntimeState {
 
         let bind_card_id = format!("app-oauth-bind-{}", spec.flow_id);
         let provider_label = provider_display_name(&spec.provider_id);
+        let calendar = bind.credential == "mail-calendar"
+            && spec.app_id.as_deref() == Some(crate::local::BUILTIN_MAIL_APP_ID);
         let (bind_title, bind_body) = format_oauth_binding_card(
-            &spec.app_display_name,
+            if calendar {
+                "Mail and Calendar"
+            } else {
+                &spec.app_display_name
+            },
             &provider_label,
             spec.login_hint.as_deref(),
-            is_mail_oauth(spec.app_id.as_deref(), &spec.tcp_endpoints),
+            !calendar && is_mail_oauth(spec.app_id.as_deref(), &spec.tcp_endpoints),
         );
         let bind_interaction = RuntimeInteraction::for_kernel_operation(
             bind_card_id.clone(),
