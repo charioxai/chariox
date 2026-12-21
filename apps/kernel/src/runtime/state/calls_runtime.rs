@@ -633,6 +633,11 @@ impl KernelRuntimeState {
 
     /// Only the private binding identifies the phone's Room. Its name can change, and an
     /// unrelated Room (including one belonging to a previous owner) may have the same name.
+    pub(crate) fn owner_call_agent_ref(&self) -> Option<crate::calls::CallAgentRef> {
+        let owner = self.owned.config_projection.local_owner_user_id();
+        self.phone_room_binding(&owner).ok()
+    }
+
     pub(super) fn phone_room_binding(
         &self,
         owner: &str,

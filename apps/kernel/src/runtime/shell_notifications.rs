@@ -24,6 +24,7 @@ const LOG_COMPONENT: &str = "daemon.shell_notifications";
 const SETTLE: Duration = Duration::from_millis(500);
 const SUMMARY_MAX_CHARS: usize = 200;
 const BODY_MAX_CHARS: usize = 1000;
+const LOCK_ORIGIN_LABEL_MAX_CHARS: usize = 80;
 
 /// What a card says on the shell: its own words as plain text, cut to size.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +223,53 @@ fn lock_screen_text(kind: LockScreenCardKind) -> (&'static str, &'static str) {
     }
 }
 
+/// Non-PII source label for a lock-screen card (row 1386), preserving row 1156 privacy:
+/// - App cards (Phone, Messages, Mail, ToDo, ...) carry the App display name (`origin.app_name`),
+///   stripped of control characters and capped to 80 chars.
+/// - Assistant cards carry the fixed label `"Assistant"` (never a user-chosen assistant name).
+/// - Cards from the owner's bound Call agent carry the fixed label `"Call agent"` (never the
+///   Room title).
+/// - All other RoomAgent and Chariox cards omit `origin_label` (`None`) so private Room titles,
+///   agent aliases, and asker names never appear on a locked screen.
+fn lock_screen_origin_label(
+    card: &PersonInboxCard,
+    call_agent: Option<&crate::calls::CallAgentRef>,
+) -> Option<String> {
+    match card.origin.kind {
+        crate::local::PersonInboxCardOriginKind::App => {
+            sanitize_lock_origin_label(card.origin.app_name.as_deref()?)
+        }
+        crate::local::PersonInboxCardOriginKind::Assistant => Some("Assistant".to_owned()),
+        crate::local::PersonInboxCardOriginKind::RoomAgent => {
+            let agent_id = card
+                .origin
+                .agent_id
+                .as_deref()
+                .or_else(|| match &card.body {
+                    PersonInboxCardBody::Notice(notice) => Some(notice.agent_id.as_str()),
+                    PersonInboxCardBody::NeedsYou { interaction } => interaction
+                        .agent_id()
+                        .or_else(|| interaction.related_agent_id()),
+                });
+            let is_call_agent = call_agent.is_some_and(|bound| {
+                bound.session_id == card.session_id && agent_id == Some(bound.agent_id.as_str())
+            });
+            is_call_agent.then(|| "Call agent".to_owned())
+        }
+        crate::local::PersonInboxCardOriginKind::Chariox => None,
+    }
+}
+
+fn sanitize_lock_origin_label(raw: &str) -> Option<String> {
+    let redacted = crate::secret_redaction::redact_secrets(raw);
+    let cleaned: String = redacted.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(LOCK_ORIGIN_LABEL_MAX_CHARS).collect())
+}
+
 fn opaque_lock_card_id(raw_card_id: &str) -> String {
     let digest = Sha256::digest(format!("lock-card:{raw_card_id}").as_bytes());
     digest
@@ -318,6 +366,7 @@ impl KernelRuntimeState {
             lock.cards.clear();
             return;
         };
+        let call_agent = self.owner_call_agent_ref();
         let mut projected: Vec<LockScreenCard> = cards
             .iter()
             .filter(|card| is_banner_worthy(card))
@@ -327,6 +376,7 @@ impl KernelRuntimeState {
                 LockScreenCard {
                     card_id: opaque_lock_card_id(&card.card_id),
                     kind,
+                    origin_label: lock_screen_origin_label(card, call_agent.as_ref()),
                     title: title.to_owned(),
                     body: body.to_owned(),
                     created_at_ms: card_created_at_ms(card),
@@ -1057,6 +1107,175 @@ mod tests {
                 card_id: "todo-loud".to_owned(),
                 id: Some(42),
             }]
+        );
+    }
+
+    #[test]
+    fn lock_screen_origin_label_exposes_non_pii_sources_and_omits_private_room_or_custom_names() {
+        let mk_card = |session_id: &str,
+                       origin: crate::local::PersonInboxCardOriginInfo|
+         -> PersonInboxCard {
+            PersonInboxCard {
+                card_id: "card-1".into(),
+                session_id: session_id.into(),
+                snoozed_until_ms: None,
+                origin,
+                delivery: crate::local::PersonInboxDelivery::BannerAndSound,
+                body: PersonInboxCardBody::Notice(crate::local::PersonInboxNotice {
+                    card_type: "agent_notice".into(),
+                    agent_id: "agent-1".into(),
+                    agent_name: Some("Private Alias".into()),
+                    title: "Secret title".into(),
+                    body: Some("Secret body".into()),
+                    link: None,
+                    origin: crate::local::PersonInboxNoticeOrigin::Agent,
+                    action: None,
+                    priority: PersonInboxPriority::High,
+                    created_at_ms: 1,
+                    read: false,
+                    seen_at_ms: None,
+                    folded: 0,
+                }),
+            }
+        };
+
+        let call_agent = crate::calls::CallAgentRef {
+            session_id: "sess-phone".into(),
+            agent_id: "agent-call".into(),
+        };
+
+        // Installed App card carries sanitized App display name (control chars stripped, capped at 80 chars).
+        let app_card = mk_card(
+            "",
+            crate::local::PersonInboxCardOriginInfo {
+                kind: crate::local::PersonInboxCardOriginKind::App,
+                label: "Mail".into(),
+                app_id: Some(crate::local::BUILTIN_MAIL_APP_ID.into()),
+                app_name: Some("  Mail\n\x07 ".into()),
+                agent_id: None,
+                agent_name: None,
+                room_title: None,
+                item_target: None,
+            },
+        );
+        assert_eq!(
+            lock_screen_origin_label(&app_card, Some(&call_agent)).as_deref(),
+            Some("Mail")
+        );
+
+        let long_app_card = mk_card(
+            "",
+            crate::local::PersonInboxCardOriginInfo {
+                kind: crate::local::PersonInboxCardOriginKind::App,
+                label: "LongApp".into(),
+                app_id: Some("com.example.long".into()),
+                app_name: Some("A".repeat(120)),
+                agent_id: None,
+                agent_name: None,
+                room_title: None,
+                item_target: None,
+            },
+        );
+        assert_eq!(
+            lock_screen_origin_label(&long_app_card, Some(&call_agent))
+                .as_deref()
+                .map(|s| s.chars().count()),
+            Some(80)
+        );
+
+        // Blank App display name omits origin_label.
+        let blank_app_card = mk_card(
+            "",
+            crate::local::PersonInboxCardOriginInfo {
+                kind: crate::local::PersonInboxCardOriginKind::App,
+                label: "Blank".into(),
+                app_id: Some("com.example.blank".into()),
+                app_name: Some(" \t\n ".into()),
+                agent_id: None,
+                agent_name: None,
+                room_title: None,
+                item_target: None,
+            },
+        );
+        assert_eq!(
+            lock_screen_origin_label(&blank_app_card, Some(&call_agent)),
+            None
+        );
+
+        // Custom-named Assistant always uses fixed non-PII "Assistant".
+        let assistant_card = mk_card(
+            "sess-assistant",
+            crate::local::PersonInboxCardOriginInfo {
+                kind: crate::local::PersonInboxCardOriginKind::Assistant,
+                label: "Dr. Smith Divorce Counsel".into(),
+                app_id: None,
+                app_name: None,
+                agent_id: Some("agent-asst".into()),
+                agent_name: Some("Dr. Smith Divorce Counsel".into()),
+                room_title: Some("Private Thread".into()),
+                item_target: None,
+            },
+        );
+        assert_eq!(
+            lock_screen_origin_label(&assistant_card, Some(&call_agent)).as_deref(),
+            Some("Assistant")
+        );
+
+        // Bound Call agent uses fixed non-PII "Call agent" (never its Room title).
+        let bound_call_card = mk_card(
+            "sess-phone",
+            crate::local::PersonInboxCardOriginInfo {
+                kind: crate::local::PersonInboxCardOriginKind::RoomAgent,
+                label: "Call agent · phone-room-secret".into(),
+                app_id: None,
+                app_name: None,
+                agent_id: Some("agent-call".into()),
+                agent_name: Some("Call agent".into()),
+                room_title: Some("phone-room-secret".into()),
+                item_target: None,
+            },
+        );
+        assert_eq!(
+            lock_screen_origin_label(&bound_call_card, Some(&call_agent)).as_deref(),
+            Some("Call agent")
+        );
+
+        // Unrelated RoomAgent (even if its alias is "Call agent") omits origin_label.
+        let spoofed_room_card = mk_card(
+            "sess-other",
+            crate::local::PersonInboxCardOriginInfo {
+                kind: crate::local::PersonInboxCardOriginKind::RoomAgent,
+                label: "Call agent · Divorce Room".into(),
+                app_id: None,
+                app_name: None,
+                agent_id: Some("agent-call".into()),
+                agent_name: Some("Call agent".into()),
+                room_title: Some("Divorce Room".into()),
+                item_target: None,
+            },
+        );
+        assert_eq!(
+            lock_screen_origin_label(&spoofed_room_card, Some(&call_agent)),
+            None
+        );
+
+        // Chariox cards omit origin_label even if origin.label has an asker name.
+        let chariox_card = mk_card(
+            "",
+            crate::local::PersonInboxCardOriginInfo {
+                kind: crate::local::PersonInboxCardOriginKind::Chariox,
+                label: "Alice Private Asker".into(),
+                app_id: None,
+                app_name: None,
+                agent_id: None,
+                agent_name: Some("Alice Private Asker".into()),
+                room_title: None,
+                item_target: None,
+            },
+        );
+        assert_eq!(
+            lock_screen_origin_label(&chariox_card, Some(&call_agent)),
+            None
         );
     }
 }

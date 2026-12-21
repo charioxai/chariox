@@ -196,6 +196,25 @@ fn device_1041_lock_notifications_snapshot() {
 }
 
 #[test]
+fn device_1042_lock_screen_cards_origin_label_snapshot() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1042);
+    };
+    let bytes = include_bytes!("device-lock-1042.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "893080b4ec51db8e8a80c18b9a50bd2610695d16426ff310eafb935613712b72"
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let response: LocalDaemonResponse =
+        serde_json::from_value(snapshot["lock_state_locked_with_origin_labels"].clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        snapshot["lock_state_locked_with_origin_labels"]
+    );
+}
+
+#[test]
 fn device_1040_sim_puk_snapshot() {
     const {
         assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1040);

@@ -761,3 +761,262 @@ async fn assistant_notify_person_and_request_popup_reach_inbox_while_other_hidde
     };
     assert!(mutes.is_empty(), "assistant origin can be unmuted");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locked_device_lock_cards_expose_non_pii_origin_label_without_leaking_private_text() {
+    let env = TestMetaRuntimeEnv::new("lock-origin-label");
+    let regular_workspace = env.root.join("secret-divorce-room");
+    let phone_workspace = env.root.join("secret-phone-room");
+    std::fs::create_dir_all(&regular_workspace).unwrap();
+    std::fs::create_dir_all(&phone_workspace).unwrap();
+
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = env.root.join("config.toml");
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+
+    let (regular_session, regular_actor) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(
+            CreateSessionRequest::new(
+                regular_workspace.to_string_lossy(),
+                regular_workspace.to_string_lossy(),
+            )
+            .with_alias("Secret Divorce Room"),
+        )
+        .unwrap();
+    let regular_run = launch_test_provider(
+        &mut app,
+        regular_session.id(),
+        regular_actor.id(),
+        "dev-stub",
+        "dev-stub",
+        "room-model",
+    );
+    let regular_auth = regular_run.runtime_mcp_auth_token().unwrap().to_string();
+
+    let (phone_session, call_actor) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(
+            CreateSessionRequest::new(
+                phone_workspace.to_string_lossy(),
+                phone_workspace.to_string_lossy(),
+            )
+            .with_alias("Secret Phone Room"),
+        )
+        .unwrap();
+    let call_run = launch_test_provider(
+        &mut app,
+        phone_session.id(),
+        call_actor.id(),
+        "dev-stub",
+        "dev-stub",
+        "call-model",
+    );
+    let call_auth = call_run.runtime_mcp_auth_token().unwrap().to_string();
+
+    let app = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = router.runtime_state.kernel_owner_user_id();
+
+    // Give the regular agent a custom alias that must never appear on a locked screen.
+    router
+        .runtime_state
+        .alias_agent(
+            regular_session.id(),
+            regular_actor.id(),
+            &owner,
+            Some("Secret Agent".to_owned()),
+        )
+        .await
+        .unwrap();
+
+    // Bind the Call agent via the private phone room binding.
+    router
+        .runtime_state
+        .calls()
+        .update_policy_and_call_agent(
+            crate::calls::CallPolicy::default(),
+            Some(crate::calls::CallAgentRef {
+                session_id: phone_session.id().to_owned(),
+                agent_id: call_actor.id().to_owned(),
+            }),
+        )
+        .unwrap();
+
+    // Create a custom-named Assistant whose private name must never leak on the lock screen.
+    let create_req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+        "Assistants": {
+            "action": "create",
+            "name": "Secret Private Lawyer",
+            "provider": "managed-dev-stub",
+            "model": "default",
+        }
+    }))
+    .unwrap();
+    let mut create_cmd =
+        KernelCommand::from_local_request("create-assistant", None, None, &create_req);
+    create_cmd.caller = router
+        .local_terminal_caller(KernelCommandSource::LocalIpc, "assistants")
+        .await;
+    let assistant = match router.dispatch(create_cmd, create_req).await.unwrap() {
+        LocalDaemonResponse::Assistants {
+            result: crate::local::AssistantsResult::Created { assistant },
+        } => assistant,
+        other => panic!("expected created assistant, got {other:?}"),
+    };
+    let assistant_session_id = assistant.thread.session_id.clone();
+    let assistant_agent_id = assistant.thread.agent_id.clone();
+    let assistant_auth = {
+        let mut locked = app.lock().await;
+        let run = launch_test_provider(
+            &mut locked,
+            &assistant_session_id,
+            &assistant_agent_id,
+            "dev-stub",
+            "dev-stub",
+            "assistant-model",
+        );
+        run.runtime_mcp_auth_token().unwrap().to_string()
+    };
+
+    // Emit banner-worthy notices from all four sources: regular RoomAgent, Call agent, Assistant, and Mail App.
+    for (auth, title, body) in [
+        (
+            regular_auth.as_str(),
+            "LOCK_SECRET_ROOM_TITLE",
+            "LOCK_SECRET_ROOM_BODY",
+        ),
+        (
+            call_auth.as_str(),
+            "LOCK_SECRET_CALL_TITLE",
+            "LOCK_SECRET_CALL_BODY",
+        ),
+        (
+            assistant_auth.as_str(),
+            "LOCK_SECRET_ASSISTANT_TITLE",
+            "LOCK_SECRET_ASSISTANT_BODY",
+        ),
+    ] {
+        let res = router
+            .runtime_state
+            .dispatch_authenticated_runtime_tool_call(
+                auth,
+                "mcp__chariox__chariox_notify_person",
+                serde_json::json!({
+                    "title": title,
+                    "body": body,
+                    "priority": "high",
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(res.ok, "{res:?}");
+    }
+
+    let kernel_id = router.runtime_state.config_snapshot().await.daemon_id;
+    let authority_owner = router
+        .runtime_state
+        .provider_account_authority_owner_user_id(&owner);
+    crate::runtime::person_inbox::app::raise_app_notification_in_store(
+        router.runtime_state.durable_state_store(),
+        crate::runtime::person_inbox::app::AppNotificationInput {
+            owner_user_id: &owner,
+            authority_owner: &authority_owner,
+            kernel_id: &kernel_id,
+            app_id: crate::local::BUILTIN_MAIL_APP_ID,
+            display_name: "Mail",
+            item_id: "mail-secret-1",
+            title: "LOCK_SECRET_MAIL_SUBJECT",
+            body: Some("LOCK_SECRET_MAIL_BODY".to_owned()),
+            item_data: None,
+        },
+    )
+    .unwrap();
+
+    for lock_cmd in [
+        crate::local::LockCommand::SetPin {
+            current_pin: None,
+            new_pin: crate::local::DevicePin::new("2580"),
+        },
+        crate::local::LockCommand::Lock,
+    ] {
+        let req = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Lock(lock_cmd),
+        });
+        let cmd = KernelCommand::from_local_request("lock-origin-test", None, None, &req);
+        let resp = router.dispatch(cmd, req).await.unwrap();
+        if let LocalDaemonResponse::Device {
+            result: crate::local::DeviceResult::Lock { lock },
+        } = resp
+        {
+            if lock.locked {
+                let raw = serde_json::to_string(&lock).unwrap();
+                for forbidden in [
+                    "LOCK_SECRET",
+                    "Secret Divorce",
+                    "Secret Agent",
+                    "Secret Private Lawyer",
+                    "Secret Phone Room",
+                    "secret-divorce-room",
+                    "secret-phone-room",
+                    "mail-secret-1",
+                ] {
+                    assert!(
+                        !raw.contains(forbidden),
+                        "locked LockState leaked forbidden text {forbidden:?}: {raw}"
+                    );
+                }
+
+                let val = serde_json::to_value(&lock).unwrap();
+                let cards = val["cards"].as_array().expect("cards array");
+                let mut shown: Vec<(String, Option<String>, String, String)> = cards
+                    .iter()
+                    .map(|card| {
+                        (
+                            card["kind"].as_str().unwrap().to_owned(),
+                            card.get("origin_label")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned),
+                            card["title"].as_str().unwrap().to_owned(),
+                            card["body"].as_str().unwrap().to_owned(),
+                        )
+                    })
+                    .collect();
+                shown.sort();
+                assert_eq!(
+                    shown,
+                    vec![
+                        (
+                            "notice".to_owned(),
+                            None,
+                            "Notification".to_owned(),
+                            "Unlock to view".to_owned(),
+                        ),
+                        (
+                            "notice".to_owned(),
+                            Some("Assistant".to_owned()),
+                            "Notification".to_owned(),
+                            "Unlock to view".to_owned(),
+                        ),
+                        (
+                            "notice".to_owned(),
+                            Some("Call agent".to_owned()),
+                            "Notification".to_owned(),
+                            "Unlock to view".to_owned(),
+                        ),
+                        (
+                            "notice".to_owned(),
+                            Some("Mail".to_owned()),
+                            "Notification".to_owned(),
+                            "Unlock to view".to_owned(),
+                        ),
+                    ],
+                    "expected non-PII origin_label on Assistant, Call agent, and Mail cards, and None on regular RoomAgent: {raw}"
+                );
+                return;
+            }
+        } else {
+            panic!("expected lock response");
+        }
+    }
+    panic!("lock command did not return locked=true");
+}
