@@ -1,4 +1,5 @@
-import { readFile, writeFile } from "node:fs/promises"
+import { randomBytes } from "node:crypto"
+import { readFile, rename, rm, writeFile } from "node:fs/promises"
 import { createInterface } from "node:readline/promises"
 import process from "node:process"
 
@@ -71,7 +72,14 @@ export async function resolvePublicationProviderModelBindings(
     changed = true
   }
   if (changed) {
-    await writeFile(bindingsPath, `${JSON.stringify(bindings, null, 2)}\n`)
+    const tmpPath = `${bindingsPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`
+    try {
+      await writeFile(tmpPath, `${JSON.stringify(bindings, null, 2)}\n`)
+      await rename(tmpPath, bindingsPath)
+    } catch (error) {
+      await rm(tmpPath, { force: true }).catch(() => { /* Best-effort temp file cleanup on atomic write failure. */ })
+      throw error
+    }
   }
   return { snapshot, bindings, changed }
 }
@@ -126,9 +134,16 @@ async function loadPublicationBindings(
   snapshot: WorkflowPublicationSnapshot,
 ): Promise<WorkflowPublicationBindings> {
   try {
-    const bindings = JSON.parse(await readFile(bindingsPath, "utf8")) as WorkflowPublicationBindings
+    const parsed = JSON.parse(await readFile(bindingsPath, "utf8")) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("publication bindings file must be a JSON object")
+    }
+    const bindings = parsed as WorkflowPublicationBindings
     if (bindings.schema_version !== 1) {
       throw new Error(`unsupported publication bindings schema_version ${bindings.schema_version}`)
+    }
+    if (bindings.provider_model_overrides !== undefined && !Array.isArray(bindings.provider_model_overrides)) {
+      throw new Error("publication bindings provider_model_overrides must be an array")
     }
     return bindings
   } catch (error) {

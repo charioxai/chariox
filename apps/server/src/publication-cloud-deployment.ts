@@ -77,10 +77,11 @@ export async function registerCloudPublicationDeploymentBackend(
 }
 
 function localRuntimeBackendTarget(publication: WorkflowPublicationConfig, localUrl: string, updatedAtMs: number, operationalStatus?: unknown): Record<string, unknown> {
+  const safeUpdatedAtMs = Number.isFinite(updatedAtMs) ? updatedAtMs : Date.now()
   const base = {
     kind: "local_runtime",
     url: localUrl,
-    updated_at_ms: updatedAtMs,
+    updated_at_ms: safeUpdatedAtMs,
     ...publicationCloudOperationalFields(operationalStatus),
   }
   if (publication.agent_app?.enabled !== true) return base
@@ -130,6 +131,7 @@ export async function appendCloudPublicationDeploymentLogs(
       `${normalizeApiUrl(apiUrl)}/runner/publication-deployments/${encodeURIComponent(deploymentId)}/logs`,
       {
         method: "POST",
+        signal: AbortSignal.timeout(5_000),
         headers: {
           accept: "application/json",
           "content-type": "application/json",
@@ -151,6 +153,7 @@ export async function appendCloudPublicationDeploymentLogs(
     `${normalizeApiUrl(profile.apiUrl)}/publication-deployments/${encodeURIComponent(deploymentId)}/logs`,
     {
       method: "POST",
+      signal: AbortSignal.timeout(5_000),
       headers: {
         accept: "application/json",
         "content-type": "application/json",
@@ -171,19 +174,31 @@ export async function appendCloudPublicationDeploymentLogs(
 async function loadCloudPublicationProfile(): Promise<PublicationCloudProfile | null> {
   const envProfile = loadCloudPublicationProfileFromEnv()
   if (envProfile) return envProfile
-  const config = JSON.parse(await readFile(cloudProfilePath(), "utf8").catch(() => "{}")) as {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(await readFile(cloudProfilePath(), "utf8"))
+  } catch {
+    // Missing or unreadable daemon config simply means no Cloud publication profile is configured.
+    return null
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+  const config = parsed as {
     cloud_relay?: {
-      api_url?: string
-      account_id?: string
-      cloud_session_token?: string
+      api_url?: unknown
+      account_id?: unknown
+      cloud_session_token?: unknown
     } | null
   }
   const cloud = config.cloud_relay
-  if (!cloud?.api_url || !cloud.account_id) return null
+  if (!cloud || typeof cloud !== "object" || typeof cloud.api_url !== "string" || !cloud.api_url.trim() || typeof cloud.account_id !== "string" || !cloud.account_id.trim()) {
+    return null
+  }
   return {
-    apiUrl: cloud.api_url,
-    accountId: cloud.account_id,
-    ...(cloud.cloud_session_token ? { cloudSessionToken: cloud.cloud_session_token } : {}),
+    apiUrl: cloud.api_url.trim(),
+    accountId: cloud.account_id.trim(),
+    ...(typeof cloud.cloud_session_token === "string" && cloud.cloud_session_token.trim()
+      ? { cloudSessionToken: cloud.cloud_session_token.trim() }
+      : {}),
   }
 }
 
@@ -208,5 +223,15 @@ function cloudProfilePath(): string {
 }
 
 function normalizeApiUrl(apiUrl: string): string {
-  return apiUrl.trim().replace(/\/+$/, "")
+  const trimmed = apiUrl.trim()
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error(`Invalid Cloud publication apiUrl: ${apiUrl}`)
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Cloud publication apiUrl must use http:// or https://: ${apiUrl}`)
+  }
+  return trimmed.replace(/\/+$/, "")
 }
