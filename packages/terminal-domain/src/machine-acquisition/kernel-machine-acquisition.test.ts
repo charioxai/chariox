@@ -4,9 +4,9 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { KernelId, KernelRequest } from "../platform/kernel-link.js"
 import type { OutlineKernel } from "../navigator/outline.js"
-import { OffloadSettingError, kernelSupportsOffloadLimits, offloadLimitsShown, offloadWithoutAskingPath, offloadWithoutAskingResource, startKernelMachineAcquisition } from "./kernel-machine-acquisition.js"
+import { OffloadSettingError, kernelSupportsOffloadDefaultPolicy, kernelSupportsOffloadLimits, offloadDefaultPolicyMinimumProtocolVersion, offloadDefaultPolicyPath, offloadDefaultPolicyShown, offloadLimitsShown, offloadWithoutAskingPath, offloadWithoutAskingResource, startKernelMachineAcquisition } from "./kernel-machine-acquisition.js"
 const kernel = "kernel-a" as KernelId
-const defaults = { dailyCapMicros: null }
+const defaults = { dailyCapMicros: null, defaultPolicy: "off" as const }
 const ready = async () => {}
 
 test("OF-50 the combined permission is Off until the kernel reports it On", async () => {
@@ -47,8 +47,8 @@ test("the budget is one key: set writes it, null unsets it back to the account's
     if ("UnsetUserConfigValue" in request) { delete agents[(request.UnsetUserConfigValue as { path: string }).path.slice("agents.".length)]; return { UserConfigUpdated: {} } }
     return { UserConfig: { config: { agents: { ...agents } } } }
   }, ready)
-  assert.deepEqual(await acquisition.changeOffload(kernel, { key: "dailyCapMicros", value: 5_000_000 }), { enabled: true, dailyCapMicros: 5_000_000 }, "what an older kernel still answers about classes or a count is not part of the setting")
-  assert.deepEqual(await acquisition.changeOffload(kernel, { key: "dailyCapMicros", value: null }), { enabled: true, dailyCapMicros: null })
+  assert.deepEqual(await acquisition.changeOffload(kernel, { key: "dailyCapMicros", value: 5_000_000 }), { enabled: true, dailyCapMicros: 5_000_000, defaultPolicy: "off" }, "what an older kernel still answers about classes or a count is not part of the setting")
+  assert.deepEqual(await acquisition.changeOffload(kernel, { key: "dailyCapMicros", value: null }), { enabled: true, dailyCapMicros: null, defaultPolicy: "off" })
   assert.deepEqual(sent.filter(request => !("GetUserConfig" in request)), [
     { SetUserConfigValue: { path: "agents.offload_daily_cap_micros", value: "5000000" } },
     { UnsetUserConfigValue: { path: "agents.offload_daily_cap_micros" } },
@@ -66,7 +66,7 @@ test("only a connected kernel of protocol 1015 or later shows the limits", () =>
 
 test("a kernel being reached again shows the limits only if it took them when it last answered", () => {
   const at = (state: string, protocol?: number) => ({ connectivity: { state, protocol } }) as unknown as OutlineKernel
-  const confirmed = (limits: boolean, enabled = true) => ({ enabled, dailyCapMicros: null, limits })
+  const confirmed = (limits: boolean, enabled = true) => ({ enabled, dailyCapMicros: null, defaultPolicy: "off" as const, limits, defaultPolicySupported: true })
   assert.equal(offloadLimitsShown(at("connected", 1015), confirmed(false)), true)
   assert.equal(offloadLimitsShown(at("connected", 1014), confirmed(true)), false)
   assert.equal(offloadLimitsShown(at("reconnecting"), confirmed(true)), true)
@@ -95,10 +95,37 @@ test("a change made while the kernel is being reached again is sent once when it
 })
 
 test("a remembered setting keeps only its own fields", () => {
-  assert.deepEqual(offloadWithoutAskingResource.sanitize({ enabled: true, classes: ["small"], maxMachines: 2, dailyCapMicros: 5_000_000, limits: true, token: "x" }), { enabled: true, dailyCapMicros: 5_000_000, limits: true })
+  assert.deepEqual(offloadWithoutAskingResource.sanitize({ enabled: true, classes: ["small"], maxMachines: 2, dailyCapMicros: 5_000_000, defaultPolicy: "when_busy", limits: true, defaultPolicySupported: true, token: "x" }), { enabled: true, dailyCapMicros: 5_000_000, defaultPolicy: "when_busy", limits: true, defaultPolicySupported: true })
   assert.equal(offloadWithoutAskingResource.sanitize(true), undefined)
-  assert.equal(offloadWithoutAskingResource.sanitize({ enabled: true, dailyCapMicros: -1, limits: true }), undefined)
+  assert.equal(offloadWithoutAskingResource.sanitize({ enabled: true, dailyCapMicros: -1, defaultPolicy: "off", limits: true, defaultPolicySupported: true }), undefined)
   assert.equal(offloadWithoutAskingResource.sanitize({ enabled: true, dailyCapMicros: null }), undefined, "a setting remembered without whether its kernel takes the limits is read again")
+})
+
+test("Row 672 Settings default remote-job policy requires protocol 1042 and persists agents.offload_default_policy", async () => {
+  const at = (protocol: number | undefined, state = "connected") => ({ connectivity: { state, protocol } }) as unknown as OutlineKernel
+  assert.equal(kernelSupportsOffloadDefaultPolicy(at(offloadDefaultPolicyMinimumProtocolVersion)), true)
+  assert.equal(kernelSupportsOffloadDefaultPolicy(at(offloadDefaultPolicyMinimumProtocolVersion - 1)), false)
+  assert.equal(kernelSupportsOffloadDefaultPolicy(at(offloadDefaultPolicyMinimumProtocolVersion, "offline")), false)
+  const confirmed = (defaultPolicySupported: boolean) => ({ enabled: false, dailyCapMicros: null, defaultPolicy: "when_busy" as const, limits: true, defaultPolicySupported })
+  assert.equal(offloadDefaultPolicyShown(at(1042), confirmed(false)), true)
+  assert.equal(offloadDefaultPolicyShown(at(1041), confirmed(true)), false)
+  assert.equal(offloadDefaultPolicyShown(at(undefined, "reconnecting"), confirmed(true)), true)
+  assert.equal(offloadDefaultPolicyShown(at(undefined, "offline"), confirmed(false)), false)
+  const sent: KernelRequest[] = []
+  let defaultPolicy = "off"
+  const acquisition = startKernelMachineAcquisition(async (_kernel, request) => {
+    sent.push(request)
+    if ("SetUserConfigValue" in request) {
+      defaultPolicy = (request.SetUserConfigValue as { value: string }).value
+      return { UserConfigUpdated: {} }
+    }
+    return { UserConfig: { config: { agents: { offload_default_policy: defaultPolicy } } } }
+  }, ready)
+  assert.deepEqual(await acquisition.changeOffload(kernel, { key: "defaultPolicy", value: "when_busy" }), { enabled: false, dailyCapMicros: null, defaultPolicy: "when_busy" })
+  assert.deepEqual(sent, [
+    { SetUserConfigValue: { path: offloadDefaultPolicyPath, value: "when_busy" } },
+    { GetUserConfig: null },
+  ])
 })
 
 test("a kernel that does not answer with its settings, or does not confirm, is an error", async () => {

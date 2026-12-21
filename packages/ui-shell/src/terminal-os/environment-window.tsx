@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
 import {
-  offloadPolicyLabel,
+  kernelSupportsOffloadDefaultPolicy, offloadPolicyLabel,
   type EnvironmentChange, type EnvironmentEntryRef, type EnvironmentExtensionRow, type EnvironmentProposalField, type KernelId, type MachineEnvironment, type Navigator, type OffloadPolicy, type OutlineKernel, type ProjectEnvironmentModel, type ProviderAccountsRegistry,
 } from "@chariox/terminal-domain"
 import {
@@ -196,7 +196,7 @@ function EnvironmentPage({ navigator, typed, setTyped, machine, machines, model,
       </EnvironmentSection>
       {extensionSection("MCPs", "mcp", environment?.mcps ?? [], name => void model.removeMcp(name).then(settle("mcp")))}
       {extensionSection("Skills", "skill", environment?.skills ?? [], name => void model.removeSkill(name).then(settle("skill")))}
-      {projectRoom ? <ProjectRemoteJobPolicy navigator={navigator} kernelId={machine.id} roomId={projectRoom} /> : null}
+      {projectRoom ? <ProjectRemoteJobPolicy navigator={navigator} kernelId={machine.id} roomId={projectRoom} supportsSettingsDefault={kernelSupportsOffloadDefaultPolicy(machine)} /> : null}
     </section>}
     {vaultPopup}
   </>
@@ -204,10 +204,15 @@ function EnvironmentPage({ navigator, typed, setTyped, machine, machines, model,
 
 const projectChoices = (["off", "when_busy", "always_heavy"] as const).map(value => ({ value, label: offloadPolicyLabel(value) }))
 
-function ProjectRemoteJobPolicy({ navigator, kernelId, roomId }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string }) {
+function ProjectRemoteJobPolicy({ navigator, kernelId, roomId, supportsSettingsDefault }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly supportsSettingsDefault: boolean }) {
   const setting = useRemoteJobPolicy(navigator, kernelId, { sessionId: roomId, project: true })
   if (!setting.available || !setting.value) return null
-  return <EnvironmentSection label="Remote jobs"><ChoiceRow label="For every Room in this project" value={setting.value.effective_policy} options={projectChoices} disabled={false} change={next => { void setting.run(next as OffloadPolicy) }} /></EnvironmentSection>
+  const withInherit = supportsSettingsDefault || setting.value.source === "settings"
+  const options = withInherit
+    ? [{ value: "inherit", label: `As Settings · ${offloadPolicyLabel(setting.value.inherited_policy)}` }, ...projectChoices]
+    : projectChoices
+  const selected = withInherit ? (setting.value.policy ?? "inherit") : setting.value.effective_policy
+  return <EnvironmentSection label="Remote jobs"><ChoiceRow label="For every Room in this project" value={selected} options={options} disabled={false} change={next => { void setting.run(next === "inherit" ? null : next as OffloadPolicy) }} /></EnvironmentSection>
 }
 
 function MachineToolbar({ connected, stateText, running, updating, stoppable, updatable, update, runnable, run, stop }: {

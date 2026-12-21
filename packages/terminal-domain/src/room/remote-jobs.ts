@@ -8,7 +8,7 @@ export interface RemoteJobPolicy {
   readonly policy: OffloadPolicy | null
   readonly effective_policy: OffloadPolicy
   readonly inherited_policy: OffloadPolicy
-  readonly source: "project" | "session" | "agent"
+  readonly source: "settings" | "project" | "session" | "agent"
 }
 /** A Room or one of its agents; or, with `project`, the project of that Room (the kernel finds the project from the Room). */
 export type RemoteJobScope =
@@ -28,7 +28,7 @@ export const isOffloadPolicy = (value: unknown): value is OffloadPolicy => value
 
 export function readRemoteJobPolicy(value: unknown): RemoteJobPolicy | undefined {
   const row = object(value)
-  if (!row || !(row.policy === null || isOffloadPolicy(row.policy)) || !isOffloadPolicy(row.effective_policy) || !isOffloadPolicy(row.inherited_policy) || !(row.source === "project" || row.source === "session" || row.source === "agent")) return undefined
+  if (!row || !(row.policy === null || isOffloadPolicy(row.policy)) || !isOffloadPolicy(row.effective_policy) || !isOffloadPolicy(row.inherited_policy) || !(row.source === "settings" || row.source === "project" || row.source === "session" || row.source === "agent")) return undefined
   return { policy: row.policy, effective_policy: row.effective_policy, inherited_policy: row.inherited_policy, source: row.source }
 }
 

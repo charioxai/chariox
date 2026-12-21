@@ -1,26 +1,34 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// The kernel owns the permission to offload jobs and use other machines without asking, and its daily budget.
+// The kernel owns the permission to offload jobs and use other machines without asking, its daily budget, and the Settings default remote-job policy.
 import type { KernelId, KernelRequest } from "../platform/kernel-link.js"
 import { defineResource, noParams } from "../data/resource.js"
 import { mergeValue } from "../data/merge.js"
 import type { OutlineKernel } from "../navigator/outline.js"
+import { isOffloadPolicy, type OffloadPolicy } from "../room/remote-jobs.js"
 
 export const offloadWithoutAskingPath = "agents.offload_without_asking"
+export const offloadDefaultPolicyPath = "agents.offload_default_policy"
 /** The first local protocol whose kernel takes the limits (Landing 14); an older one refuses their keys. */
 export const offloadLimitsMinimumProtocolVersion = 1015
+/** The first local protocol whose kernel supports the Settings-level default remote-job policy. */
+export const offloadDefaultPolicyMinimumProtocolVersion = 1042
 export const kernelSupportsOffloadLimits = (kernel: OutlineKernel): boolean => kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= offloadLimitsMinimumProtocolVersion
+export const kernelSupportsOffloadDefaultPolicy = (kernel: OutlineKernel): boolean => kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= offloadDefaultPolicyMinimumProtocolVersion
 
 /** The owner's setting as the kernel holds it. Any machine size and number fit while the day's cost stays within the budget. */
 export interface OffloadSetting {
   readonly enabled: boolean
   /** What they may cost per UTC day, in millionths of the account's currency; null is the account's own daily limit. */
   readonly dailyCapMicros: number | null
+  /** Default remote-job policy inherited by projects, Rooms, and agents without an explicit override. */
+  readonly defaultPolicy: OffloadPolicy
 }
 
-/** The setting as a kernel last confirmed it, and whether that kernel takes the limits. */
+/** The setting as a kernel last confirmed it, and which optional keys that kernel supports. */
 export interface ConfirmedOffloadSetting extends OffloadSetting {
   readonly limits: boolean
+  readonly defaultPolicySupported: boolean
 }
 
 /**
@@ -31,10 +39,19 @@ export function offloadLimitsShown(kernel: OutlineKernel, setting: ConfirmedOffl
   return setting.enabled && (kernel.connectivity.state === "connected" ? kernelSupportsOffloadLimits(kernel) : setting.limits)
 }
 
+/**
+ * Whether Settings shows the Settings-level default remote-job policy row. While the kernel is being reached again,
+ * the last confirmed answer decides.
+ */
+export function offloadDefaultPolicyShown(kernel: OutlineKernel, setting: ConfirmedOffloadSetting): boolean {
+  return kernel.connectivity.state === "connected" ? kernelSupportsOffloadDefaultPolicy(kernel) : setting.defaultPolicySupported
+}
+
 /** One change to the setting; a null budget goes back to the account's daily limit. */
 export type OffloadChange =
   | { readonly key: "enabled"; readonly value: boolean }
   | { readonly key: "dailyCapMicros"; readonly value: number | null }
+  | { readonly key: "defaultPolicy"; readonly value: OffloadPolicy }
 
 /** A client-observed save phase. This is not a kernel error code or a durability receipt. */
 export class OffloadSettingError extends Error {
@@ -47,24 +64,39 @@ export class OffloadSettingError extends Error {
 const paths: Readonly<Record<OffloadChange["key"], string>> = {
   enabled: offloadWithoutAskingPath,
   dailyCapMicros: "agents.offload_daily_cap_micros",
+  defaultPolicy: offloadDefaultPolicyPath,
 }
 
 const count = (value: unknown): number | null => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null
 
 function settingOf(agents: Record<string, unknown>): OffloadSetting {
-  return { enabled: agents.offload_without_asking === true, dailyCapMicros: count(agents.offload_daily_cap_micros) }
+  return {
+    enabled: agents.offload_without_asking === true,
+    dailyCapMicros: count(agents.offload_daily_cap_micros),
+    defaultPolicy: isOffloadPolicy(agents.offload_default_policy) ? agents.offload_default_policy : "off",
+  }
 }
 
 function isConfirmedSetting(value: unknown): value is ConfirmedOffloadSetting {
   if (value === null || typeof value !== "object") return false
   const setting = value as Record<string, unknown>
-  return typeof setting.enabled === "boolean" && typeof setting.limits === "boolean" && (setting.dailyCapMicros === null || count(setting.dailyCapMicros) !== null)
+  return typeof setting.enabled === "boolean"
+    && typeof setting.limits === "boolean"
+    && typeof setting.defaultPolicySupported === "boolean"
+    && isOffloadPolicy(setting.defaultPolicy)
+    && (setting.dailyCapMicros === null || count(setting.dailyCapMicros) !== null)
 }
 
 export const offloadWithoutAskingResource = defineResource<ConfirmedOffloadSetting, undefined>({
   name: "agents.offload_without_asking", scope: "kernel", params: noParams,
-  cache: "persist", maxBytes: 4096, schema: 4, revision: "kernel-poll", feed: null, owners: ["settings"],
-  sanitize: value => isConfirmedSetting(value) ? { enabled: value.enabled, dailyCapMicros: value.dailyCapMicros, limits: value.limits } : undefined,
+  cache: "persist", maxBytes: 4096, schema: 5, revision: "kernel-poll", feed: null, owners: ["settings"],
+  sanitize: value => isConfirmedSetting(value) ? {
+    enabled: value.enabled,
+    dailyCapMicros: value.dailyCapMicros,
+    defaultPolicy: value.defaultPolicy,
+    limits: value.limits,
+    defaultPolicySupported: value.defaultPolicySupported,
+  } : undefined,
   merge: mergeValue,
 })
 
