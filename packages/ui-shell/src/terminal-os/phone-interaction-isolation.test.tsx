@@ -2,7 +2,7 @@
 import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
-import { act, useRef } from "react"
+import { act, memo, useRef } from "react"
 import { createRoot } from "react-dom/client"
 import type { ClientStorage } from "@chariox/terminal-domain"
 import { phoneKeyboardStyles } from "./phone-keyboard/keyboard-styles.js"
@@ -2032,7 +2032,9 @@ test("1394 Wave 33: phone NotificationCenterWindow progressively mounts first vi
   assert.equal(roObserved, 6)
   assert.equal(host.querySelector<HTMLButtonElement>('[data-action="read-all"]')?.disabled, false, "Mark all read uses full unread list")
 
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  for (const ms of [220, 45, 45, 45]) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
+  }
   assert.equal(host.querySelectorAll(".center-card").length, 24, "remaining off-screen cards flush after open transition settles")
   assert.equal(roConstructed, 1, "flushed cards continue sharing the single ResizeObserver")
 })
@@ -2544,7 +2546,9 @@ test("1394 Wave 41: phone NotificationCenterWindow trims off-screen cards when h
   await act(async () => root.render(renderWindow(true)))
   assert.equal(host.querySelectorAll(".center-card").length, 6, "cold active open mounts only the initial 6 phone cards")
 
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  for (const ms of [220, 45, 45, 45]) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
+  }
   assert.equal(host.querySelectorAll(".center-card").length, 24, "progressive flush expands to all 24 cards once settled")
 
   // Hiding while scrolled at top trims off-screen cards back to 6 so warm reveal stays fast.
@@ -2555,7 +2559,9 @@ test("1394 Wave 41: phone NotificationCenterWindow trims off-screen cards when h
   // Revealing starts with 6 cards on Frame 1, then expands back to 24.
   await act(async () => root.render(renderWindow(true)))
   assert.equal(host.querySelectorAll(".center-card").length, 6, "warm reveal starts with 6 cards on Frame 1")
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  for (const ms of [220, 45, 45, 45]) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
+  }
   assert.equal(host.querySelectorAll(".center-card").length, 24, "warm reveal expands back to 24 cards after settle")
 
   // Hiding while the real .window-body scroll container is scrolled down preserves all 24 cards,
@@ -2983,4 +2989,144 @@ test("1394 Wave 45: PhoneWindowSwitcher skips offsetHeight on tap, coalesces scr
   const pendingScrollId = [...rafs.keys()].at(-1)!
   await act(async () => root.render(null))
   assert.ok(cancelled.includes(pendingScrollId), "unmounting PhoneWindowSwitcher must cancel pending scroll rAF")
+})
+
+test("1394 Wave 46: NotificationCenterWindow paces 5-card batches and SettingsWindowSlot keeps programs referentially stable", async t => {
+  const { NotificationCenterWindow } = await import("./notification-center/notification-center-window.js")
+  const { SettingsWindowSlot } = await import("./index.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const rafs: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  })
+
+  // 1) NotificationCenterWindow flushes at most 5 cards in its first progressive chunk (6 -> 11, not 6 -> 18)
+  //    and paces subsequent chunks with a timer instead of firing immediately in the next rAF.
+  const kernel = {
+    id: "k1",
+    name: "Phone",
+    machineName: "OnePlus 6",
+    shared: false,
+    availability: { listed: true, state: "ready" as const },
+    connectivity: { state: "connected", protocol: 1041 },
+    projects: [],
+  } as unknown as Parameters<typeof NotificationCenterWindow>[0]["kernels"][number]
+  const navigator = {
+    data: { subscribe: () => () => {}, view: () => undefined, invalidate() {} },
+    observeResource: () => () => {},
+    requestKernel: async () => ({ ok: true }),
+    watchKernelResource: () => () => {},
+  } as unknown as Parameters<typeof NotificationCenterWindow>[0]["navigator"]
+  const entries = Array.from({ length: 24 }, (_, idx) => ({
+    key: `k1:n-${idx}`,
+    kernel,
+    reconnecting: false,
+    answerable: true,
+    muted: false,
+    roomTitle: `Room ${idx}`,
+    card: {
+      kind: "notice" as const,
+      cardId: `n-${idx}`,
+      roomId: `r-${idx}`,
+      origin: { kind: "room_agent" as const, label: `Agent ${idx}`, appId: null, appName: null, agentId: `a-${idx}`, agentName: `Agent ${idx}`, roomTitle: `Room ${idx}`, itemTarget: null },
+      notice: {
+        cardType: "notify_person_notice_origin_agent",
+        title: `Notice ${idx}`,
+        body: `Body ${idx}`,
+        agentId: `a-${idx}`,
+        agentName: `Agent ${idx}`,
+        origin: "agent" as const,
+        folded: 0,
+        createdAtMs: 1_700_000_000_000 - idx * 1000,
+        read: false,
+        seenAtMs: 1_700_000_000_000,
+        link: null,
+        action: null,
+      },
+    },
+  })) as unknown as Parameters<typeof NotificationCenterWindow>[0]["entries"]
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <NotificationCenterWindow
+        navigator={navigator}
+        kernels={[kernel]}
+        machines={undefined}
+        entries={entries}
+        active
+        openRoom={() => {}}
+        openPage={() => {}}
+        openTurn={() => {}}
+        roomBrowser={undefined}
+        notify={() => {}}
+      />
+    </DataProvider>,
+  ))
+  assert.equal(host.querySelectorAll(".center-card").length, 6, "initial paint renders 6 cards")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
+  assert.equal(rafs.length, 1, "first progressive batch schedules one rAF after settle delay")
+  await act(async () => { rafs.shift()!(16) })
+  assert.equal(host.querySelectorAll(".center-card").length, 11, "first progressive batch adds 5 cards (6 -> 11)")
+  assert.equal(rafs.length, 0, "second progressive batch must wait for pacing interval instead of firing immediately")
+
+  // 2) SettingsWindowSlot keeps programs referentially stable and skips SettingsWindow re-renders on unrelated parent renders.
+  let renders = 0
+  const seenPrograms: unknown[] = []
+  const FakeSettingsWindow = memo(function FakeSettingsWindow({ programs }: { readonly programs: unknown }) {
+    renders += 1
+    seenPrograms.push(programs)
+    return <div data-fake-settings />
+  })
+  const fakeRegistry = {} as never
+  const fakeEntry = {
+    SettingsWindow: FakeSettingsWindow as never,
+    accountRegistryFor: () => fakeRegistry,
+    closeAccountRegistry() {},
+  } as unknown as Parameters<typeof SettingsWindowSlot>[0]["entry"]
+  const fakeServices = {} as never
+  const settingsFor = () => fakeServices
+  const shellState = { activeDeskId: "d1", desks: [] } as never
+  const openAppView = () => {}
+  const renderSlot = (tick: number) => (
+    <div data-tick={tick}>
+      <SettingsWindowSlot
+        entry={fakeEntry}
+        settingsFor={settingsFor}
+        navigator={navigator}
+        state={shellState}
+        current
+        openAppView={openAppView}
+        request={null}
+        section="appearance"
+      />
+    </div>
+  )
+  await act(async () => root.render(renderSlot(1)))
+  await act(async () => root.render(renderSlot(2)))
+  assert.equal(renders, 1, "SettingsWindowSlot must bail out when props are unchanged across parent renders")
+  assert.equal(seenPrograms.length, 1)
 })

@@ -68,7 +68,7 @@ import { RoomViewRegistry } from "./room-view-registry.js"
 import { useRoomDeskViews } from "./use-room-desk-views.js"
 import { appNavigationOf } from "./app-view-window-state.js"
 import { syncRoomBrowsers } from "./room-browser-chunk.js"
-import type { SettingsRequest, SettingsServices } from "./settings-window.js"
+import type { SettingsRequest, SettingsSection, SettingsServices } from "./settings-window.js"
 import { ChunkedWindow, loadSettingsWindow, SettingsChunkedWindow, useCloseShellRegistries, useIdleWindowsLoad, useShellFilesRegistry } from "./programs/program-windows-chunk.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import { phoneBarChunk } from "./phone-bar-chunk.js"
@@ -1316,6 +1316,25 @@ type Change = (update: (state: ShellState) => ShellState) => void
 // Nothing is changed or saved until the session confirms whose Desk the preview is.
 const previewChange: Change = () => {}
 
+export const SettingsWindowSlot = memo(function SettingsWindowSlot({ entry, settingsFor, navigator, state, current, openAppView, request, section }: {
+  readonly entry: Parameters<Parameters<typeof SettingsChunkedWindow>[0]["render"]>[0]
+  readonly settingsFor: (accountRegistry: ProviderAccountsRegistry) => SettingsServices
+  readonly navigator: Navigator
+  readonly state: ShellState
+  readonly current: boolean
+  readonly openAppView: (kernelId: KernelId, installationId: string, name: string) => void
+  readonly request: SettingsRequest | null
+  readonly section: SettingsSection
+}) {
+  const openApp = useCallback(
+    (kernelId: KernelId, app: { readonly installationId: string; readonly name: string }) => openAppView(kernelId, app.installationId, app.name),
+    [openAppView],
+  )
+  const programs = useMemo(() => ({ navigator, shell: state, current, openApp }), [navigator, state, current, openApp])
+  const services = settingsFor(entry.accountRegistryFor(navigator))
+  return <entry.SettingsWindow services={services} programs={programs} request={request} section={section} />
+})
+
 const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrincipal, environment, machines, machinesFocus, extensions, viewerUserId, focusPopout, changeWindows, popOutWindow, returnWindow, favorites, favoriteActions, builtins, machineApps, roomViews, openRoom, onPrepared, onCloseWindow, state, change, compact, sidePanelOpen, navigator, data, outline, roomBrowser, storage, look, principal, settingsRequest, hasEnrollment, settingsFor, files, inbox, onNewRoom, onOpenMachineUpdate, onClaimRemoteCall, onReleaseRemoteCall, notify, dictationRecorder, openDictationSettings, tabAudio, assistants, onCreateAssistant, onSetDefaultAssistant, onRenameAssistant, onDeleteAssistant, onOpenAssistantBrowserTab, registerOpenApp }: { /** Whose saved Room layouts the Desks draw until the session confirms the person. */ readonly rememberedPrincipal: string | null; readonly directoryReady: boolean; readonly files: FilesRegistryApi | undefined; readonly inbox: readonly InboxEntry[]; readonly environment: EnvironmentPopoutsState; readonly machines?: MachineContributions; readonly machinesFocus: MachinesFocus | null; readonly extensions?: TerminalOsExtensions; readonly viewerUserId: string | null; readonly focusPopout: (frameId: string) => boolean; readonly changeWindows: (action: WindowPopoutAction) => void; readonly popOutWindow: (deskId: string, frameId: string) => void; readonly returnWindow?: () => void; readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly builtins: DesktopBuiltins; readonly machineApps: readonly MachineAppEntry[]; readonly roomViews: RoomViewRegistry; readonly openRoom: (room: RoomLaunch) => Promise<void>; readonly onPrepared: () => void; readonly onCloseWindow: (windowId: string) => void; readonly outline: readonly OutlineKernel[]; readonly storage: ClientStorage; readonly look: SettingsServices["look"]; readonly principal: string | null; readonly settingsRequest: SettingsRequest | null; readonly hasEnrollment: boolean; readonly settingsFor: (accountRegistry: ProviderAccountsRegistry) => SettingsServices; readonly state: ShellState; readonly change: Change; readonly compact: boolean; readonly sidePanelOpen: boolean; readonly navigator: Navigator; readonly data: DataStore; readonly roomBrowser: RoomBrowserHost | undefined; readonly onNewRoom: () => void; readonly onOpenMachineUpdate?: (kernelId: KernelId) => void; readonly onClaimRemoteCall: (claim: { readonly kernelId: KernelId; readonly callId: string; readonly streamId?: string }) => void; readonly onReleaseRemoteCall: (kernelId: KernelId, callId: string) => void; readonly notify: (message: string) => void; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined; readonly assistants: readonly PersonAssistantRow[]; readonly onCreateAssistant: (machineId: KernelId | null) => void; readonly onSetDefaultAssistant: (key: string) => void; readonly onRenameAssistant: (key: string, name: string) => void; readonly onDeleteAssistant: (key: string) => void; readonly onOpenAssistantBrowserTab?: ((kernelId: KernelId, tabId: string) => void) | undefined; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly registerOpenApp?: (fn: ((kernelId: KernelId, appId: string, item?: { readonly itemId?: string | null; readonly itemData?: unknown }) => boolean) | null) => void }) {
   const { drafts: environmentDrafts, models: environmentModels } = environment
   const openAppView = useAppViews(changeWindows)
@@ -1436,7 +1455,7 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     : key === "assistants" ? <ChunkedWindow key={tab.id} render={windows => <windows.AssistantsWindow tab={tab} navigator={navigator} kernels={outline} assistants={assistants} selectedKey={selectedAssistantKey(tab)} focused={deskActive && focused} deskActive={deskActive} sidePanelOpen={sidePanelOpen} roomBrowser={roomBrowser} onOpenBrowserTab={onOpenAssistantBrowserTab} onSelect={assistant => change(current => windows.selectTabAssistant(current, windowId, tab.id, assistant))} onCreate={onCreateAssistant} onSetDefault={onSetDefaultAssistant} onRename={onRenameAssistant} onDelete={onDeleteAssistant} />} />
     : key === "contacts" ? <ChunkedWindow key={tab.id} render={windows => <windows.ContactsWindow navigator={navigator} initial={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} initialImportPath={contactsImportPath(tab)} kernels={outline} />} />
     : key === "store" ? <ChunkedWindow key={tab.id} render={windows => <windows.StoreWindow navigator={navigator} kernels={outline} initialKernelId={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} compact={compact} openApp={(kernelId, installationId, name) => openAppView(kernelId, installationId, name)} />} />
-    : key === "settings" ? <SettingsChunkedWindow key={tab.id} cached="settings" render={entry => <entry.SettingsWindow services={settingsFor(entry.accountRegistryFor(navigator))} programs={{ navigator, shell: state, current: deskActive && focused, openApp: (kernelId, app) => openAppView(kernelId, app.installationId, app.name) }} request={deskActive && focused ? settingsRequest : null} section={(hasEnrollment && outline.length === 0 ? "machines" : "appearance")} />} /> : renderProgramTab(tab)
+    : key === "settings" ? <SettingsChunkedWindow key={tab.id} cached="settings" render={entry => <SettingsWindowSlot entry={entry} settingsFor={settingsFor} navigator={navigator} state={state} current={deskActive && focused} openAppView={openAppView} request={deskActive && focused ? settingsRequest : null} section={(hasEnrollment && outline.length === 0 ? "machines" : "appearance")} />} /> : renderProgramTab(tab)
   }
   const openAppForNotification = useCallback((kernelId: KernelId, appId: string, item?: { readonly itemId?: string | null; readonly itemData?: unknown }): boolean => {
     const found = resolveNotificationAppEntry(machineApps, kernelId, appId)

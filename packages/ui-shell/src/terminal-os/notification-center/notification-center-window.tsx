@@ -82,7 +82,8 @@ function machineDisplayName(machine: OutlineKernel): string {
 
 const INITIAL_PHONE_CARDS = 6
 const PHONE_CARD_BATCH_DELAY_MS = 180
-const PHONE_CARD_BATCH_STEP = 12
+const PHONE_CARD_BATCH_INTERVAL_MS = 24
+const PHONE_CARD_BATCH_STEP = 5
 const PHONE_HIDDEN_TRIM_DELAY_MS = 220
 
 export const NotificationCenterWindow = memo(function NotificationCenterWindow({ navigator, kernels, machines, entries, openRoom, openPage, openTurn, roomBrowser, notify, storage, principal = null, active = true }: {
@@ -224,6 +225,13 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   useEffect(() => {
     if (!active || !progressivePending) return
     let frame = 0
+    const view = listRef.current?.ownerDocument.defaultView
+    const raf = typeof view?.requestAnimationFrame === "function"
+      ? (cb: FrameRequestCallback) => view.requestAnimationFrame(cb)
+      : typeof requestAnimationFrame === "function" ? requestAnimationFrame : null
+    const caf = typeof view?.cancelAnimationFrame === "function"
+      ? (id: number) => view.cancelAnimationFrame(id)
+      : typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : null
     const step = () => {
       setPhoneRenderLimit(current => {
         const next = current + PHONE_CARD_BATCH_STEP
@@ -231,15 +239,14 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
       })
     }
     const scheduleFrame = () => {
-      if (typeof requestAnimationFrame === "function") frame = requestAnimationFrame(step)
+      if (raf) frame = raf(step)
       else step()
     }
-    let timer: ReturnType<typeof setTimeout> | null = null
-    if (phoneRenderLimit === INITIAL_PHONE_CARDS) timer = setTimeout(scheduleFrame, PHONE_CARD_BATCH_DELAY_MS)
-    else scheduleFrame()
+    const delay = phoneRenderLimit === INITIAL_PHONE_CARDS ? PHONE_CARD_BATCH_DELAY_MS : PHONE_CARD_BATCH_INTERVAL_MS
+    const timer = setTimeout(scheduleFrame, delay)
     return () => {
-      if (timer !== null) clearTimeout(timer)
-      if (frame && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame)
+      clearTimeout(timer)
+      if (frame && caf) caf(frame)
     }
   }, [active, progressivePending, phoneRenderLimit, totalSectionCards])
 
