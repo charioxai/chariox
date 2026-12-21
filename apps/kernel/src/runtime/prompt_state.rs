@@ -2518,6 +2518,7 @@ impl PromptStateOwner {
         agent_id: &str,
         prompt_id: &str,
         prompt: impl Into<String>,
+        pending_goal: Option<crate::session::PendingGoal>,
         editor: &crate::attachment::RuntimeAttachment,
     ) -> Option<PromptQueueItem> {
         let mut owner =
@@ -2536,6 +2537,10 @@ impl PromptStateOwner {
         // MP-08/MP-11 R1: text and acquisition provenance change under one
         // queue lock. An automated edit cannot keep a human owner's request.
         *queued = queued.clone().with_source_attachment(editor);
+        // Row 1465: a queued `/goal` keeps its goal in step with its edited text.
+        if let Some(goal) = pending_goal {
+            queued.set_pending_goal(goal);
+        }
         Some(queued.clone())
     }
 

@@ -1203,6 +1203,86 @@ async fn a_queued_goal_starts_when_its_turn_binds_its_run() {
     assert!(!kinds.iter().any(|kind| kind == "Queued"), "{kinds:?}");
 }
 
+/// Row 1465: editing a queued `/goal` edits the goal it starts: a new `/goal --interval` is
+/// parsed, plain text replaces the objective, and the started goal is the edited one.
+#[tokio::test]
+async fn an_edited_queued_goal_starts_with_the_edited_objective() {
+    let fixture = QueuedGoal::new().await;
+    let edit = |text: &'static str| {
+        fixture.runtime.update_queued_prompt(
+            &fixture.session_id,
+            &fixture.agent_id,
+            &fixture.attachment_id,
+            fixture.queued.id(),
+            text,
+        )
+    };
+    let edited = edit("/goal --interval 5 ship C").await.unwrap().prompt;
+    assert_eq!(edited.prompt(), "ship C");
+    assert_eq!(
+        edited.pending_goal(),
+        Some(&crate::session::PendingGoal {
+            objective: "ship C".into(),
+            minutes: 5,
+        })
+    );
+    let edited = edit("ship B").await.unwrap().prompt;
+    assert_eq!(edited.prompt(), "ship B");
+    assert_eq!(
+        edited.pending_goal(),
+        Some(&crate::session::PendingGoal {
+            objective: "ship B".into(),
+            minutes: 5,
+        })
+    );
+    assert!(edit("   ").await.is_err(), "an empty objective is refused");
+    assert!(fixture.goals().is_empty());
+    let completion = fixture
+        .runtime
+        .owned
+        .complete_local_prompt_with_queued_advance(
+            &fixture.session_id,
+            &fixture.agent_id,
+            Some(&fixture.provider_run_id),
+            &edited,
+        )
+        .unwrap()
+        .expect("the busy turn completes");
+    let started = completion
+        .completion
+        .started_next
+        .expect("the edited goal prompt starts");
+    assert_eq!(started.prompt(), "ship B");
+    fixture
+        .runtime
+        .owned
+        .mark_active_prompt_delivery(
+            &fixture.session_id,
+            &fixture.agent_id,
+            started.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(fixture.provider_run_id.clone()),
+            None,
+        )
+        .unwrap();
+    fixture
+        .runtime
+        .owned
+        .bind_agent_task_run(
+            &fixture.session_id,
+            &fixture.agent_id,
+            started.id(),
+            &fixture.provider_run_id,
+        )
+        .unwrap();
+    let goals = fixture.goals();
+    assert_eq!(goals.len(), 1, "{goals:?}");
+    let goal = goals[0].goal.as_ref().unwrap();
+    assert_eq!(goal.objective, "ship B");
+    assert_eq!(goal.check_in_minutes, 5);
+    assert_eq!(goal.original_prompt_id, fixture.queued.id());
+}
+
 /// Row 1465: a queued goal also starts when the app path sends its turn, as it does after the
 /// running turn failed because its provider stopped.
 #[tokio::test]

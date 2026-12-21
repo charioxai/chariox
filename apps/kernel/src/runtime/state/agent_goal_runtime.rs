@@ -40,6 +40,35 @@ pub(crate) fn parse_goal_prompt(text: &str) -> Result<Option<GoalPrompt>, Daemon
     }))
 }
 
+/// Row 1465: the text and goal of an edited queued `/goal`. Plain text is the new objective with
+/// the same check-in interval; a new `/goal [--interval N] <objective>` is parsed and validated as
+/// at admission, and its objective becomes the text.
+pub(super) fn edited_queued_goal(
+    text: &str,
+    current: &crate::session::PendingGoal,
+) -> Result<(String, crate::session::PendingGoal), DaemonError> {
+    if let Some(goal) = parse_goal_prompt(text)? {
+        return Ok((
+            goal.objective.clone(),
+            crate::session::PendingGoal {
+                objective: goal.objective,
+                minutes: goal.minutes,
+            },
+        ));
+    }
+    let objective = text.trim();
+    if objective.is_empty() || objective.len() > ledger::goals::RESULT_LIMIT {
+        return Err(ledger::error("usage: /goal [--interval 1–60] <objective>"));
+    }
+    Ok((
+        objective.to_string(),
+        crate::session::PendingGoal {
+            objective: objective.to_string(),
+            minutes: current.minutes,
+        },
+    ))
+}
+
 pub(super) fn goal_resume_has_unsettled_turn(
     task: &AgentTaskExecution,
     active: Option<&str>,
