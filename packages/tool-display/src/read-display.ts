@@ -59,7 +59,7 @@ export function readToolDisplayReadBlock(update: ToolTranscriptUpdate): ToolDisp
 }
 
 export function readReadInput(input: unknown) {
-  if (!input || typeof input !== "object") {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
     return null
   }
 
@@ -74,10 +74,10 @@ export function readReadInput(input: unknown) {
   }
 
   const result: { filePath: string; offset?: number; limit?: number } = { filePath }
-  if (typeof value.offset === "number") {
+  if (typeof value.offset === "number" && Number.isFinite(value.offset)) {
     result.offset = value.offset
   }
-  if (typeof value.limit === "number") {
+  if (typeof value.limit === "number" && Number.isFinite(value.limit)) {
     result.limit = value.limit
   }
 
@@ -86,10 +86,10 @@ export function readReadInput(input: unknown) {
 
 export function formatReadWindow(input: { offset?: number; limit?: number }) {
   const parts: string[] = []
-  if (input.offset !== undefined) {
+  if (typeof input.offset === "number" && Number.isFinite(input.offset)) {
     parts.push(`offset=${input.offset}`)
   }
-  if (input.limit !== undefined) {
+  if (typeof input.limit === "number" && Number.isFinite(input.limit)) {
     parts.push(`limit=${input.limit}`)
   }
   return parts.length > 0 ? ` [${parts.join(", ")}]` : ""
