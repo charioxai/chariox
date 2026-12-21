@@ -42,10 +42,23 @@ export function cardPopupFollow(opener: string): (state: CardTabs) => string {
 export type CardPopup = { readonly tab_id: string; readonly document_id: string; readonly url: string }
 type StateReader = { send<T>(request: unknown, options?: { timeoutMs?: number; retryOnTimeout?: boolean }): Promise<T> }
 
-/** Reads the kernel browser's tab list every 2 s and reports the popup the card should show (null: the card's own tab). */
+function samePopup(a: CardPopup | null, b: CardPopup | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.tab_id === b.tab_id && a.document_id === b.document_id && a.url === b.url
+}
+
+/** Reads the kernel browser's tab list every 2 s (single-flight) and reports popup changes (null: the card's own tab). */
 export function watchCardPopups(client: StateReader, tab: string, generation: number, shown: (popup: CardPopup | null) => void): () => void {
   const follow = cardPopupFollow(tab)
   let stopped = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let emitted = false
+  let last: CardPopup | null = null
+  const schedule = () => {
+    if (stopped) return
+    timer = setTimeout(() => { timer = undefined; void read() }, 2000)
+  }
   const read = async () => {
     try {
       const reply = await client.send<{ KernelBrowser?: { result?: CardTabs & { generation?: number; tabs: readonly { tab_id: string; document_id?: string; url?: string }[] } } }>({ KernelBrowser: { command: { op: "state" } } }, { timeoutMs: 8000, retryOnTimeout: false })
@@ -60,9 +73,15 @@ export function watchCardPopups(client: StateReader, tab: string, generation: nu
           if (item.tab_id === id) { found = item; break }
         }
       }
-      shown(!found ? null : { tab_id: id, document_id: found.document_id ?? "", url: found.url ?? "" })
+      const next: CardPopup | null = !found ? null : { tab_id: id, document_id: found.document_id ?? "", url: found.url ?? "" }
+      if (!emitted || !samePopup(last, next)) {
+        emitted = true
+        last = next
+        shown(next)
+      }
     } catch { /* the next read tries again; the page view reports its own failure */ }
+    finally { schedule() }
   }
-  void read(); const timer = setInterval(() => void read(), 2000)
-  return () => { stopped = true; clearInterval(timer) }
+  void read()
+  return () => { stopped = true; clearTimeout(timer); timer = undefined }
 }
