@@ -4359,3 +4359,31 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10 Row 1449: detaching a sibling cross-origin iframe does not break Mirror2.regionBoxes for a live cross-origin iframe', () => mirrored(
+  `<style>body{margin:0}iframe{border:0;display:block}</style>
+   <iframe id="ad" src="http://localhost:PORT/ad" width="200" height="120"></iframe>
+   <iframe id="player" src="http://localhost:PORT/player" width="320" height="180"></iframe>`,
+  async ({ host, next, evaluate, subscription_id, tab_id }) => {
+    for (let i = 0; i < 40 && host.mirror.streams.get(subscription_id)?.frames?.size < 2; i++) {
+      await next(150);
+    }
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = host.tabs.get(tab_id);
+    assert.equal(stream.frames.size, 2, 'fixture: both cross-origin iframes must be attached');
+    const before = await host.mirror.v2.regionBoxes(stream, tab);
+    assert.equal(before.length, 2, 'both cross-origin iframes initially report their canvas regions');
+
+    // Remove the first cross-origin iframe so Chrome detaches its OOPIF session BEFORE the next mirror drain forgets it.
+    await evaluate('document.getElementById("ad").remove(); true');
+    await settle(150);
+    const after = await host.mirror.v2.regionBoxes(stream, tab);
+    assert.equal(after.length, 1, 'remaining live cross-origin iframe region must still be returned after sibling OOPIF detaches');
+    assert.equal(Math.round(after[0].box[2]), 240);
+    assert.equal(Math.round(after[0].box[3]), 120);
+  },
+  {
+    '/ad': { type: 'text/html', body: '<!doctype html><body style="margin:0"><canvas id="c1" width="160" height="90"></canvas><script>const g=c1.getContext("2d");g.fillStyle="#c33";g.fillRect(0,0,160,90);</script></body>' },
+    '/player': { type: 'text/html', body: '<!doctype html><body style="margin:0"><canvas id="c2" width="240" height="120"></canvas><script>const g=c2.getContext("2d");g.fillStyle="#28a";g.fillRect(0,0,240,120);</script></body>' },
+  },
+));

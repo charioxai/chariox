@@ -5075,3 +5075,109 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('MP-08/MP-10/MP-11 Row 1449: MirrorFrames.regionBoxes skips detached/navigated child frames without breaking sibling frames while preserving live protectTargets errors', async () => {
+  const { MirrorFrames } = await import('./kernel-browser-mirror2-frames.mjs');
+  const topWorld = { ref: 'top', frame: { id: 'F0', loaderId: 'D0' } };
+  const tab = { tab_id: 'tab-1', target_id: 'T', document_id: 'D0' };
+  const policy = { unknown: false, targets: [], values: [] };
+
+  // 1. Detached OOPIF (loaderId throws), mid-eval navigated child (evaluate throws then loaderId changes),
+  //    nested child whose intermediate host disappears, plus a healthy sibling child frame.
+  {
+    const loaders = new Map([['F-nav', 'D-nav-1'], ['F-host', 'D-host-1'], ['F-nested', 'D-nested-1'], ['F-ok', 'D-ok']]);
+    const deadChild = { slot: 1, owner: 'n2', hostSlot: 0, loaderId: 'D-dead', child: { ref: 'c1', frame: { id: 'F-dead' } } };
+    const navChild = { slot: 2, owner: 'n3', hostSlot: 0, loaderId: 'D-nav-1', child: { ref: 'c2', frame: { id: 'F-nav' } } };
+    const hostChild = { slot: 3, owner: 'n4', hostSlot: 0, loaderId: 'D-host-1', child: { ref: 'c3', frame: { id: 'F-host' } } };
+    const nestedChild = { slot: 4, owner: 'n3000000009', hostSlot: 3, loaderId: 'D-nested-1', child: { ref: 'c4', frame: { id: 'F-nested' } } };
+    const okChild = { slot: 5, owner: 'n5', hostSlot: 0, loaderId: 'D-ok', child: { ref: 'c5', frame: { id: 'F-ok' } } };
+    const stream = {
+      frames: new Map([
+        ['n2', deadChild],
+        ['n3', navChild],
+        ['n4', hostChild],
+        ['n3000000009', nestedChild],
+        ['n5', okChild],
+      ]),
+      frameSlots: new Map([[1, deadChild], [2, navChild], [3, hostChild], [4, nestedChild], [5, okChild]]),
+    };
+    const frames = new MirrorFrames({
+      parentWorld: () => topWorld,
+      protectTargets: async () => {},
+      evaluate: async (world, expr) => {
+        if (expr.includes('.regionShape("n3")')) return { contentBox: [0, 0, 200, 150], clip: [0, 0, 200, 150], moved: false, distorted: false };
+        if (expr.includes('.regionShape("n4")')) return { contentBox: [10, 10, 300, 200], clip: [10, 10, 300, 200], moved: false, distorted: false };
+        if (expr.includes('.regionShape("n9")')) {
+          // Intermediate host frame detaches and is forgotten while querying nested owner shape.
+          loaders.delete('F-host');
+          stream.frameSlots.delete(3);
+          throw Object.assign(new Error('Runtime.evaluate: Cannot find context with specified id'), { code: 'browser_cdp_command_failed' });
+        }
+        if (expr.includes('.regionShape("n5")')) return { contentBox: [50, 40, 320, 180], clip: [50, 40, 320, 180], moved: false, distorted: false };
+        if (world.ref === 'c2' && expr.includes('.regionBoxes()')) {
+          loaders.set('F-nav', 'D-nav-2');
+          throw Object.assign(new Error('Runtime.evaluate: uniqueContextId not found'), { code: 'browser_cdp_command_failed' });
+        }
+        if (world.ref === 'c3' && expr.includes('.regionBoxes()')) return [];
+        if (world.ref === 'c5' && expr.includes('.regionBoxes()')) {
+          return [{ id: 'n8', box: [0, 0, 320, 180], clip: [0, 0, 320, 180], distorted: false, media: true }];
+        }
+        throw new Error(`unexpected evaluate: ${world.ref} ${expr}`);
+      },
+    });
+    frames.loaderId = async (child) => {
+      if (child.frame.id === 'F-dead') throw Object.assign(new Error('Page.getFrameTree: Session with given id not found'), { code: 'browser_cdp_command_failed' });
+      return loaders.get(child.frame.id) ?? null;
+    };
+
+    const boxes = await frames.regionBoxes(stream, topWorld, tab, policy);
+    assert.equal(boxes.length, 1, 'healthy sibling iframe region box must survive detached/navigated sibling iframes');
+    assert.equal(boxes[0].id, 'n5000000008');
+    assert.deepEqual(boxes[0].box, [50, 40, 320, 180]);
+    assert.equal(boxes[0].media, true);
+  }
+
+  // 2. Post-evaluate navigation of a parent child frame must NOT publish its boxes or stale placed entry to nested children.
+  {
+    let hostChecks = 0;
+    const hostChild = { slot: 1, owner: 'n4', hostSlot: 0, loaderId: 'D-host-1', child: { ref: 'c1', frame: { id: 'F-host' } } };
+    const nestedChild = { slot: 2, owner: 'n1000000009', hostSlot: 1, loaderId: 'D-nested-1', child: { ref: 'c2', frame: { id: 'F-nested' } } };
+    const stream = {
+      frames: new Map([['n4', hostChild], ['n1000000009', nestedChild]]),
+      frameSlots: new Map([[1, hostChild], [2, nestedChild]]),
+    };
+    let nestedVisited = false;
+    const frames = new MirrorFrames({
+      parentWorld: () => topWorld,
+      protectTargets: async () => {},
+      evaluate: async (world, expr) => {
+        if (world.ref === 'c2') nestedVisited = true;
+        if (expr.includes('.regionShape(')) return { contentBox: [0, 0, 200, 150], clip: [0, 0, 200, 150], moved: false, distorted: false };
+        return [{ id: 'n8', box: [0, 0, 100, 100], clip: [0, 0, 100, 100], distorted: false, media: true }];
+      },
+    });
+    frames.loaderId = async (child) => {
+      if (child.frame.id === 'F-host') return ++hostChecks === 1 ? 'D-host-1' : 'D-host-2';
+      return 'D-nested-1';
+    };
+    const boxes = await frames.regionBoxes(stream, topWorld, tab, policy);
+    assert.deepEqual(boxes, []);
+    assert.equal(nestedVisited, false, 'nested child must not inherit stale placed coordinates from a navigated host child');
+  }
+
+  // 3. MP-11 security invariant: a live child frame whose protectTargets fails MUST still throw.
+  {
+    const liveChild = { slot: 1, owner: 'n5', hostSlot: 0, loaderId: 'D-live', child: { ref: 'c1', frame: { id: 'F-live' } } };
+    const stream = { frames: new Map([['n5', liveChild]]), frameSlots: new Map([[1, liveChild]]) };
+    const frames = new MirrorFrames({
+      parentWorld: () => topWorld,
+      protectTargets: async () => { throw new Error('MP-11: protected target unavailable'); },
+      evaluate: async () => [],
+    });
+    frames.loaderId = async () => 'D-live';
+    await assert.rejects(
+      frames.regionBoxes(stream, topWorld, tab, policy),
+      /MP-11: protected target unavailable/,
+    );
+  }
+});
