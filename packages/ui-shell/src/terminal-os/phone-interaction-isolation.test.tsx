@@ -9613,3 +9613,101 @@ test("1394 Wave 92: prototypeStyles replaces model-chooser-list, pane-status, an
   assert.equal(statuses[0]!.getAttribute("data-idle"), "true", "idle AgentConfig must mark .pane-status data-idle=true")
   assert.equal(statuses[1]!.getAttribute("data-idle"), null, "working SubAgentConfig must not mark .pane-status data-idle")
 })
+
+test("1394 Wave 93: MachineChip and LiveKernelStatus ignore healthy kernel heartbeats and skip agents subscriptions when not on a remote Room", async t => {
+  const { JSDOM } = await import("jsdom")
+  const { Profiler } = await import("react")
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevNode = globalThis.Node
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window as unknown as Window & typeof globalThis
+  globalThis.document = dom.window.document
+  globalThis.Node = dom.window.Node
+  globalThis.HTMLElement = dom.window.HTMLElement
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+  const mountNode = dom.window.document.getElementById("root") as HTMLElement
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.Node = prevNode
+    globalThis.HTMLElement = prevHTMLElement
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+    dom.window.close()
+  })
+
+  const { LiveKernelStatus } = await import("./kernel-status.js")
+  const { MachineChip } = await import("./machine-chip.js")
+  const { SelectedMachineContext } = await import("./selected-machine.js")
+
+  const kernelListeners = new Set<() => void>()
+  const agentListeners = new Set<() => void>()
+  let kernelsState = {
+    order: ["k1"],
+    byId: {
+      k1: { id: "k1", name: "Phone", connectivity: { state: "connected" as const, protocol: 1041 }, lastSeenAt: 1000, droppedAt: null },
+    },
+  }
+  const kernelsStore = {
+    get: () => kernelsState,
+    subscribe: (fn: () => void) => { kernelListeners.add(fn); return () => { kernelListeners.delete(fn) } },
+  }
+  const fakeNav = {
+    kernels: kernelsStore,
+    agents: {
+      get: () => ({}),
+      subscribe: (fn: () => void) => { agentListeners.add(fn); return () => { agentListeners.delete(fn) } },
+    },
+  } as never
+  const outline = [{ id: "k1", name: "Phone", connectivity: { state: "connected", protocol: 1041 } }] as never
+  const selectedMachine = { kernel: outline[0], select: () => {}, handset: "k1" } as never
+
+  let chipCommits = 0
+  let statusCommits = 0
+  await act(async () => root.render(
+    <SelectedMachineContext.Provider value={selectedMachine}>
+      <Profiler id="machine-chip" onRender={() => { chipCommits += 1 }}>
+        <MachineChip navigator={fakeNav} kernels={outline} desk={null} compact />
+      </Profiler>
+      <Profiler id="live-kernel-status" onRender={() => { statusCommits += 1 }}>
+        <LiveKernelStatus kernelsStore={kernelsStore as never} id="k1" name="Phone" />
+      </Profiler>
+    </SelectedMachineContext.Provider>,
+  ))
+
+  assert.equal(agentListeners.size, 0, "MachineChip must not subscribe to navigator.agents when not on a remote Room")
+  const baseChip = chipCommits
+  const baseStatus = statusCommits
+
+  // 1) Healthy heartbeat creating a new kernel entry with identical connectivity must NOT commit MachineChip or LiveKernelStatus.
+  await act(async () => {
+    kernelsState = {
+      order: ["k1"],
+      byId: {
+        k1: { id: "k1", name: "Phone", connectivity: { state: "connected" as const, protocol: 1041 }, lastSeenAt: 2000, droppedAt: null },
+      },
+    }
+    for (const fn of kernelListeners) fn()
+  })
+  assert.equal(chipCommits, baseChip, "MachineChip must not commit on healthy kernel heartbeats")
+  assert.equal(statusCommits, baseStatus, "LiveKernelStatus must not commit on healthy kernel heartbeats")
+
+  // 2) Transitioning to reconnecting MUST commit both MachineChip and LiveKernelStatus immediately.
+  await act(async () => {
+    kernelsState = {
+      order: ["k1"],
+      byId: {
+        k1: { id: "k1", name: "Phone", connectivity: { state: "reconnecting" as const, reason: "lost", since: 3000 } as never, lastSeenAt: 2000, droppedAt: 3000 as never },
+      },
+    }
+    for (const fn of kernelListeners) fn()
+  })
+  assert.ok(chipCommits > baseChip, "MachineChip must commit when connectivity changes")
+  assert.ok(statusCommits > baseStatus, "LiveKernelStatus must commit when connectivity changes")
+  assert.equal(mountNode.querySelector("[data-connectivity-state]")?.getAttribute("data-connectivity-state"), "reconnecting")
+})

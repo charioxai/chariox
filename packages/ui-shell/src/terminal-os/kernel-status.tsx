@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useSyncExternalStore } from "react"
+import { memo, useRef, useSyncExternalStore } from "react"
 import { connectivityLabel, kernelConnectivity, type KernelConnectivity, type KernelsState, type OutlineKernel } from "@chariox/terminal-domain"
 
 /** Plain-words phone connectivity status for transient reconnect and persistent offline states. */
@@ -71,14 +71,41 @@ export function KernelStatusOf({ kernels, id, name }: { readonly kernels: { read
   return <KernelStatus connectivity={connectivity} name={name} />
 }
 
-/** Subscribes selectively to one kernel entry so parent windows (e.g. Store) skip re-renders on unrelated kernel heartbeats. */
+/** Primitive signature for KernelConnectivity so stores ignore healthy heartbeat churn that leaves connectivity unchanged. */
+export function kernelConnectivitySignature(connectivity: KernelConnectivity | null): string {
+  if (!connectivity) return ""
+  switch (connectivity.state) {
+    case "unknown":
+    case "offline":
+    case "connecting":
+      return connectivity.state
+    case "connected":
+    case "needs-update":
+      return `${connectivity.state}\0${connectivity.protocol ?? ""}`
+    case "reconnecting":
+      return `${connectivity.state}\0${connectivity.reason}\0${connectivity.since ?? ""}`
+    case "unreachable":
+      return `${connectivity.state}\0${connectivity.reason}`
+    case "access-expired":
+      return `${connectivity.state}\0${connectivity.issuer}`
+  }
+}
+
+/** Subscribes selectively to one kernel's derived connectivity so heartbeats with unchanged connectivity do not re-render. */
 export const LiveKernelStatus = memo(function LiveKernelStatus({ kernelsStore, id, name }: {
   readonly kernelsStore: { readonly subscribe: (fn: () => void) => () => void; readonly get: () => KernelsState }
   readonly id: string
   readonly name?: string
 }) {
-  const item = useSyncExternalStore(kernelsStore.subscribe, () => kernelsStore.get().byId[id])
-  const connectivity = item ? (item.machinePresence !== undefined ? kernelConnectivity({ connectivity: item.connectivity, machinePresence: item.machinePresence, link: item.link, failedAttempts: item.failedAttempts }) : item.connectivity) : null
+  const cached = useRef<{ sig: string; value: KernelConnectivity | null }>({ sig: "", value: null })
+  const connectivity = useSyncExternalStore(kernelsStore.subscribe, () => {
+    const item = kernelsStore.get().byId[id]
+    const value = item ? (item.machinePresence !== undefined ? kernelConnectivity({ connectivity: item.connectivity, machinePresence: item.machinePresence, link: item.link, failedAttempts: item.failedAttempts }) : item.connectivity) : null
+    const sig = kernelConnectivitySignature(value)
+    if (sig === cached.current.sig) return cached.current.value
+    cached.current = { sig, value }
+    return value
+  })
   return <KernelStatus connectivity={connectivity} name={name} />
 })
 
