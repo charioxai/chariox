@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A kernel enrolled under one machine id and started on a computer that derives
 //! another (Landing 8) must never register with a pair the relay refuses.
 //! Real connector, relay and sockets; a local Cloud stands in for the hosted one.
@@ -41,7 +42,7 @@ fn relay_token(config: &DaemonConfig, machine_id: &str) -> String {
     static EXPIRES_AT_SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let claims = serde_json::json!({
         "exp": *EXPIRES_AT_SECS.get_or_init(|| crate::session::unix_epoch_ms() / 1_000 + 3_600),
-        "machine_id": machine_id,
+        "machine_id": machine_id, "realm_id": "realm", "aud": config.relay_url,
         "public_key_thumbprint":
             crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key),
     });
@@ -201,7 +202,10 @@ fn upgraded_kernel_rebinds_then_stays_registered_with_a_matching_token() {
     run_async_with_large_test_stack("machine-rebind-accepted", || async {
         let _guard = relay_client_test_guard().await;
         let _home = RelayTestHome::new();
-        let base = DaemonConfig::for_tests();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("ws://{}/", listener.local_addr().unwrap());
+        let mut base = DaemonConfig::for_tests();
+        base.relay_url = Some(relay_url.clone());
         let token_claims = |machine: &str| RelayTokenClaims {
             issuer: "machrebind-test".into(),
             subject: base.daemon_id.clone(),
@@ -242,8 +246,6 @@ fn upgraded_kernel_rebinds_then_stays_registered_with_a_matching_token() {
                 None,
             )),
         );
-        let listener = server.bind_listener().await.unwrap();
-        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
         let registry = server.registry();
         let (stop_server, stopped) = oneshot::channel();
         let relay_task = tokio::spawn(async move {
