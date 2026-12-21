@@ -75,10 +75,16 @@ export function createKernelResyncController(options: KernelResyncControllerOpti
         await options.catchUpAttachedSession(sessionId, attachment.id, options.getSessionStateSnapshot())
         if (!bindingStillCurrent()) return
         const previousSession = options.getSessionStateSnapshot()
+        const preFetchRun = options.getProviderRunState()
         const nextSession = await options.getSessionState(sessionId)
         if (!bindingStillCurrent()) {
           return
         }
+
+        const liveProviderRunChanged = (currentRun: RuntimeProviderRun | null) =>
+          preFetchRun === null
+            ? currentRun !== null
+            : (currentRun === null || !options.sameProviderRun(preFetchRun, currentRun))
 
         const projectedSession = options.projectSession(nextSession, options.getProviderRunState())
         const refreshTransition = sessionSnapshotRefreshTransition({
@@ -94,7 +100,7 @@ export function createKernelResyncController(options: KernelResyncControllerOpti
         const nextProviderRunId = options.getActiveProviderRunId(nextSession)
         if (!nextProviderRunId) {
           const activeRun = options.getProviderRunState()
-          if (activeRun) {
+          if (activeRun && !liveProviderRunChanged(activeRun)) {
             options.onProviderRunCleared(activeRun, sessionId, reason)
             options.applyProviderRun(null)
           }
@@ -102,7 +108,10 @@ export function createKernelResyncController(options: KernelResyncControllerOpti
           const fetchedRun = await options.tryGetProviderRun(nextProviderRunId)
           if (!bindingStillCurrent()) return
           const activeRun = options.getProviderRunState()
-          if (fetchedRun && (!activeRun || !options.sameProviderRun(activeRun, fetchedRun))) {
+          // Preserve any live provider-run update that landed after the resync snapshot began.
+          if (!liveProviderRunChanged(activeRun)
+            && fetchedRun
+            && (!activeRun || !options.sameProviderRun(activeRun, fetchedRun))) {
             options.onProviderRunRefreshed(
               fetchedRun,
               sessionId,

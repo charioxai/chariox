@@ -302,3 +302,67 @@ test("kernel resync controller starts a fresh resync after a Room switch instead
   assert.deepEqual(refreshed, [])
   assert.equal(controller.isInFlight(), false)
 })
+
+test("kernel resync preserves newer stopped or replacement provider-run updates that arrive during deferred fetch", async () => {
+  for (const scenario of ["stopped", "replaced"] as const) {
+    let providerRun: RuntimeProviderRun | null = makeProviderRun("run-1")
+    let resolveFetch!: (run: RuntimeProviderRun | null) => void
+    let fetchStarted!: () => void
+    const fetchStartedPromise = new Promise<void>((resolve) => { fetchStarted = resolve })
+    const fetchPromise = new Promise<RuntimeProviderRun | null>((resolve) => { resolveFetch = resolve })
+    const appliedRuns: Array<RuntimeProviderRun | null> = []
+    const refreshed: string[] = []
+
+    const controller = createKernelResyncController({
+      getAttachment: () => ({ id: "att-1" }),
+      isAttached: () => true,
+      getSessionId: () => "session-1",
+      getSessionStateSnapshot: () => makeSession("session-1", { active_provider_run_id: "run-1" }),
+      catchUpAttachedSession: async () => {},
+      getSessionState: async () => makeSession("session-1", { active_provider_run_id: "run-1" }),
+      getActiveProviderRunId: (session) => session.active_provider_run_id ?? null,
+      getProviderRunState: () => providerRun,
+      tryGetProviderRun: async () => {
+        fetchStarted()
+        return fetchPromise
+      },
+      sameProviderRun: (a, b) => a.id === b.id && a.state === b.state,
+      projectSession: (session) => session,
+      shouldRefreshAgentPanesForSessionChange: () => false,
+      applySession: () => {},
+      applyProviderRun: (run) => {
+        appliedRuns.push(run)
+        providerRun = run
+      },
+      refreshAgentPanes: async () => {},
+      clearLocalBusyStateForAuthoritativeIdle: () => {},
+      onProviderRunCleared: () => {},
+      onProviderRunRefreshed: (run) => refreshed.push(run.id),
+      onResyncStart: () => {},
+      onResyncComplete: () => {},
+      onResyncFailed: (_reason, error) => { throw error },
+    })
+
+    const resyncPromise = controller.resync("replay_gap")
+    await fetchStartedPromise
+
+    // Live provider_run_changed arrives while tryGetProviderRun is still in flight
+    providerRun = scenario === "stopped"
+      ? { ...makeProviderRun("run-1"), state: "Ended" }
+      : makeProviderRun("run-2")
+
+    // Older tryGetProviderRun response resolves with stale Running run-1
+    resolveFetch(makeProviderRun("run-1"))
+    await resyncPromise
+
+    assert.deepEqual(appliedRuns, [])
+    assert.deepEqual(refreshed, [])
+    if (scenario === "stopped") {
+      assert.equal(providerRun?.id, "run-1")
+      assert.equal(providerRun?.state, "Ended")
+    } else {
+      assert.equal(providerRun?.id, "run-2")
+      assert.equal(providerRun?.state, "Running")
+    }
+  }
+})
