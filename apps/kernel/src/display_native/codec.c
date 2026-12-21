@@ -438,6 +438,7 @@ struct Codec *cx_codec_open(int width,int height,int bitrate,int row_count,int r
  * protected region; any other state (unknown, stale, protected) leaves it 0. */
 void cx_codec_unprotected(struct Codec *c,int unprotected) {c->unprotected=unprotected!=0;}
 uint64_t cx_codec_guard_decodes(struct Codec *c) {return c->guard_decodes;}
+int cx_codec_row_y(int height,int count,int index);
 int cx_codec_recon_luma(const struct Codec *c,int x,int y) {
     if (!c||x<0||y<0||x>=c->width||y>=c->height) return -1;
     int r=0;while (r+1<c->row_count && y>=cx_codec_row_y(c->height,c->row_count,r+1))r++;
@@ -532,10 +533,14 @@ int cx_codec_row_y(int height,int count,int index) {
     int block=height>=16*count?16:2;
     return block*((height*index/count)/block);
 }
+/* MP-08/MP-10: Selkies/pixelflux capped-VBV CRF rate control (settings.py
+ * default video_crf=25, VBV of 1.5 frames at 60 fps, no filler): caps easy
+ * web-page P-frames instead of letting 8 Mbit/s ABR drop to QP 1..10 and
+ * saturate lossy TCP links, while complex motion still uses the full rate. */
 static int row_rate(struct Codec *c,int h) {int rate=(int)((double)c->bitrate*h/c->height/1000);return rate<16?16:rate;}
 static int row_vbv(int rate) {int vbv=rate*3/120;return vbv<16?16:vbv;}
 static void row_rate_control(x264_param_t *p,int rate) {
-    p->rc.i_rc_method=X264_RC_ABR;p->rc.i_bitrate=rate;p->rc.i_vbv_max_bitrate=rate;
+    p->rc.i_rc_method=X264_RC_CRF;p->rc.f_rf_constant=25.0f;p->rc.i_vbv_max_bitrate=rate;
     p->rc.i_vbv_buffer_size=row_vbv(rate);p->rc.b_filler=0;
 }
 static int row_open(struct Codec *c,struct Row *row,int h,int protected) {
