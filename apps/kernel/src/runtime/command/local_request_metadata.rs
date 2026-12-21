@@ -849,6 +849,8 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GrantAppStanding(_) => "app.standing.grant",
         LocalDaemonRequest::RevokeAppStanding(_) => "app.standing.revoke",
         LocalDaemonRequest::ListAppStanding(_) => "app.standing.list",
+        LocalDaemonRequest::ListAppAgentPermissions(_) => "app.agent_permission.list",
+        LocalDaemonRequest::RevokeAppAgentPermission(_) => "app.agent_permission.revoke",
         LocalDaemonRequest::TestAppInboxRoute(_) => "app.inbox.route.test",
         LocalDaemonRequest::GrantAppFile(_) => "app.file.grant",
         LocalDaemonRequest::OpenAppExternalFiles(_) => "app.file.open_external",

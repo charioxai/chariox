@@ -1,0 +1,37 @@
+{
+  "local_protocol": 1042,
+  "requests": [
+    {
+      "ListAppAgentPermissions": {
+        "installation_id": "todo"
+      }
+    },
+    {
+      "RevokeAppAgentPermission": {
+        "installation_id": "todo",
+        "agent_id": "agent-planner"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "AppAgentPermissions": {
+        "installation_id": "todo",
+        "permissions": [
+          {
+            "agent_id": "agent-planner",
+            "agent_name": "Planner in Ops Room",
+            "decision": "always",
+            "decided_at_ms": 5
+          },
+          {
+            "agent_id": "agent-gone",
+            "agent_name": "",
+            "decision": "deny",
+            "decided_at_ms": 7
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -648,6 +648,32 @@ pub struct RevokeAppStandingRequest {
     pub standing_id: String,
 }
 
+/// Row 1473 (local 1042): ends what the person kept on an App's first-use card for one agent
+/// (Always or Deny); the App's next message to that agent asks again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeAppAgentPermissionRequest {
+    pub installation_id: String,
+    pub agent_id: String,
+}
+
+/// What the person decided once about an App messaging one of their agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAgentPromptDecision {
+    Always,
+    Deny,
+}
+
+/// One kept answer: the agent by id and by the name a person knows it by (empty when the agent is gone).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppAgentPermissionSummary {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub decision: AppAgentPromptDecision,
+    pub decided_at_ms: u64,
+}
+
 /// A standing permission the owner gave. `uses` and `last_used_ms` say how often the card was
 /// skipped under it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

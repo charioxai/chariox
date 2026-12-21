@@ -6,7 +6,7 @@
 use chariox_app_package::{
     v2::{
         self, Build, ManifestV2, RequiredFeature, RuntimeV2, BROKER_CONTRACT_1_0,
-        BROKER_CONTRACT_1_1,
+        BROKER_CONTRACT_1_1, BROKER_CONTRACT_1_2,
     },
     verify_app, Capabilities, CredentialRoute, EventRouting, HttpMethod, Limits as PackageLimits,
     Publisher, RouteSafety, TrustedPublisher, Ui, VerificationPolicy, WorkspaceAccess,
@@ -528,6 +528,11 @@ impl Broker for MockBroker {
             "workspace.changes" => Ok(json!({ "files": ["README.md"] })),
             "workspace.commit" => Ok(json!({ "sha": "abc1234" })),
             "workspace.push" => Ok(json!({ "pushed": true })),
+            // Row 1473: the kernel holds a prompt for the person's first-use answer.
+            "agents.prompt" if params["text"] == "held" => {
+                Ok(json!({ "ok": true, "promptId": null, "awaiting": "person" }))
+            }
+            "agents.prompt" => Ok(json!({ "ok": true, "promptId": "prompt-7" })),
             other => Err(RemoteError {
                 code: "METHOD_NOT_FOUND".into(),
                 message: format!("unknown mock broker method {other}"),
@@ -1122,6 +1127,76 @@ export default {
             "expected broker call {expected}, saw {seen:?}"
         );
     }
+
+    peer.close();
+    let _ = peer_task.join().await;
+    let _ = tokio::task::spawn_blocking(move || process.shutdown_blocking()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_prompt_tells_the_app_when_the_person_is_asked_first() {
+    let guest = r#"
+import { prompt } from 'chariox:app/agents@1.2.0';
+
+export default {
+  tools: {
+    prompt_twice: async () => ({
+      sent: await prompt({ targetId: 'agent-1', text: 'sent' }),
+      held: await prompt({ targetId: 'agent-1', text: 'held' }),
+    }),
+  },
+};
+"#;
+    let tools_json = json!({
+        "tools": [
+            { "name": "prompt_twice", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } }
+        ]
+    });
+    let app = InstalledNodeApp::new(
+        "com.example.nodeprompt",
+        BROKER_CONTRACT_1_2,
+        guest,
+        tools_json,
+        vec![],
+        false,
+    );
+    let prepared = app.prepare(256 * 1024 * 1024);
+    let mut process = tokio::task::spawn_blocking(move || {
+        WorkerProcess::spawn_blocking(prepared, WorkerLimits::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let channel = process.take_sdk_channel().unwrap();
+    let broker = MockBroker::new();
+    let (peer, _events, peer_task) =
+        WorkerPeer::start(channel, broker.clone(), PeerLimits::default()).unwrap();
+    if tokio::time::timeout(Duration::from_secs(5), broker.wait_ready())
+        .await
+        .is_err()
+    {
+        peer.close();
+        let _ = peer_task.join().await;
+        let exit = tokio::task::spawn_blocking(move || process.shutdown_blocking())
+            .await
+            .unwrap()
+            .unwrap();
+        panic!(
+            "worker.ready timed out; exit={:?}, stdout={}, stderr={}",
+            exit.code,
+            String::from_utf8_lossy(&exit.stdout_tail),
+            String::from_utf8_lossy(&exit.stderr_tail),
+        );
+    }
+
+    let res = invoke_tool(&peer, "prompt_twice", json!({}), Duration::from_secs(5)).await;
+    assert!(
+        matches!(res, Outcome::Success(ref s) if s.result == json!({
+            "sent": { "ok": true, "promptId": "prompt-7" },
+            "held": { "ok": true, "promptId": "", "awaiting": "person" }
+        })),
+        "unexpected agents.prompt results: {res:?}"
+    );
 
     peer.close();
     let _ = peer_task.join().await;

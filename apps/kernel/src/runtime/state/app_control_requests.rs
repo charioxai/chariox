@@ -53,6 +53,8 @@ impl KernelRuntimeState {
             | LocalDaemonRequest::GrantAppStanding(_)
             | LocalDaemonRequest::RevokeAppStanding(_)
             | LocalDaemonRequest::ListAppStanding(_)
+            | LocalDaemonRequest::ListAppAgentPermissions(_)
+            | LocalDaemonRequest::RevokeAppAgentPermission(_)
             | LocalDaemonRequest::InspectAppConfirmationInput(_)
             | LocalDaemonRequest::RevokeAppFileGrants(_)
             | LocalDaemonRequest::OpenAppExternalFiles(_)
@@ -267,6 +269,8 @@ impl KernelRuntimeState {
             LocalDaemonRequest::GrantAppStanding(request) => &request.installation_id,
             LocalDaemonRequest::RevokeAppStanding(request) => &request.installation_id,
             LocalDaemonRequest::ListAppStanding(request) => &request.installation_id,
+            LocalDaemonRequest::ListAppAgentPermissions(request) => &request.installation_id,
+            LocalDaemonRequest::RevokeAppAgentPermission(request) => &request.installation_id,
             LocalDaemonRequest::RevokeAppFileGrants(request) => &request.installation_id,
             LocalDaemonRequest::OpenAppExternalFiles(request) => &request.installation_id,
             LocalDaemonRequest::ListAppFolderGrants(request) => &request.installation_id,
@@ -599,6 +603,12 @@ impl KernelRuntimeState {
                     .app_standing_request(owner, installation, request)
                     .await;
             }
+            request @ (LocalDaemonRequest::ListAppAgentPermissions(_)
+            | LocalDaemonRequest::RevokeAppAgentPermission(_)) => {
+                return self
+                    .app_agent_permission_request(owner, installation, request)
+                    .await;
+            }
             LocalDaemonRequest::UninstallApp(request) => {
                 return self
                     .uninstall_app(
@@ -676,6 +686,8 @@ impl KernelRuntimeState {
         })?;
         self.refresh_uninstalled_app_bindings(&view_owner, &view_installation)
             .await;
+        // Row 1473: a first-use card still open for this App closes; a late answer applies to nothing.
+        self.retire_app_agent_prompt_cards(&view_owner, &view_installation);
         {
             let folder_grants = self.app_control().folder_grants().clone();
             let fg_owner = view_owner.clone();

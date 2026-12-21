@@ -62,6 +62,7 @@ use context_handoff::PendingAgentContextHandoff;
 pub(crate) use context_handoff::PendingAgentContextHandoffStore;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_account_runtime;
+pub(crate) mod app_agent_prompt_card;
 mod app_automation_owned_state;
 mod app_connection_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -301,6 +302,8 @@ pub(crate) struct KernelRuntimeState {
     kernel_resource_changes: crate::transport::kernel_resource_feed::KernelResourceChanges,
     /// Protocol 1025: the person's open UI surfaces and the agent calls on them.
     ui_surfaces: crate::runtime::ui_surface::UiSurfaces,
+    /// Row 1473: App prompts to an agent waiting on the person's first-use card.
+    app_agent_prompts: app_agent_prompt_card::HeldAppPrompts,
     peer_file_watches: Arc<file_watch_runtime::PeerFileWatches>,
     /// One pass at a time deletes the peers whose creator ended.
     created_peer_release: Arc<tokio::sync::Mutex<()>>,
@@ -1411,6 +1414,7 @@ impl KernelRuntimeState {
             account_copy_waits: Default::default(),
             kernel_resource_changes,
             ui_surfaces,
+            app_agent_prompts: Default::default(),
             peer_file_watches: Default::default(),
             created_peer_release: Default::default(),
             unlinked_kernels: Default::default(),

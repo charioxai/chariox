@@ -316,6 +316,7 @@ response_policies! {
         AppConnections,
         AppAccounts,
         AppStanding,
+        AppAgentPermissions,
         AppSet,
         DeploymentAppsPreview,
         DeploymentAppsConsent,

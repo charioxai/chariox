@@ -343,6 +343,7 @@ pub(crate) fn request_is_cacheable(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::RevokeAppAccount(_)
             | LocalDaemonRequest::GrantAppStanding(_)
             | LocalDaemonRequest::RevokeAppStanding(_)
+            | LocalDaemonRequest::RevokeAppAgentPermission(_)
             | LocalDaemonRequest::GrantAppFile(_)
             | LocalDaemonRequest::OpenAppExternalFiles(_)
             | LocalDaemonRequest::SaveAppFileExport(_)

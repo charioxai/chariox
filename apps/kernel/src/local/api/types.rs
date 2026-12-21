@@ -898,4 +898,8 @@ pub use workspace::*;
 /// Local 1041 (row 1246, relay peer unchanged): dictation `set_languages {languages, auto_detect}` replaces
 /// `set_language`, and status reports `languages`, `auto_detect` and `languages_chosen`.
 /// Local 1041 (row 1399): `PowerState.not_charging_reason` (`NotChargingReason`) explaining why a plugged-in battery is not charging.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
+/// Local 1042 (row 1473, relay peer unchanged): the first time an App asks to message one of the person's
+/// agents, a person-only `app_agent_prompt` card (Allow once / Always / Deny); `agents.prompt` answers
+/// `{promptId: null, awaiting: "person"}` while it is open. `ListAppAgentPermissions` and
+/// `RevokeAppAgentPermission` -> `AppAgentPermissions` list and end the kept answers (`AppAgentPermissionSummary`).
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1042;

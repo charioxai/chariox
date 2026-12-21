@@ -183,6 +183,12 @@ impl PendingInteraction {
             // A remote assistant's App action waits on the person here (row 1182).
             Some("it decides an assistant's App action")
         } else if interaction
+            .kernel_operation_id()
+            .is_some_and(super::app_agent_prompt_card::is_app_agent_prompt_operation)
+        {
+            // What an App may tell the person's agents is the person's to decide (row 1473).
+            Some("it lets an App message an agent")
+        } else if interaction
             .choices()
             .iter()
             .any(RuntimeInteractionChoice::requires_passkey)

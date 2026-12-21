@@ -236,6 +236,16 @@ export function listAppStandingRequest(installationId: string) {
   return { ListAppStanding: { installation_id: installationId } }
 }
 
+/** Row 1473 (local 1042): what the person kept on an App's first-use card for each of their agents. */
+export function listAppAgentPermissionsRequest(installationId: string) {
+  return { ListAppAgentPermissions: { installation_id: installationId } }
+}
+
+/** Ends a kept Always or Deny; the App's next message to that agent asks the person again. */
+export function revokeAppAgentPermissionRequest(installationId: string, agentId: string) {
+  return { RevokeAppAgentPermission: { installation_id: installationId, agent_id: agentId } }
+}
+
 export function removeAppInboxRouteRequest(installationId: string, routeId: string) {
   return { RemoveAppInboxRoute: { installation_id: installationId, route_id: routeId } }
 }

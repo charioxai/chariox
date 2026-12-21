@@ -298,6 +298,24 @@
     }
   },
   {
+    "type": "app_agent_prompt",
+    "class": "person action or answer",
+    "copy": {
+      "title": "Let {app} message {agent}?",
+      "message": "{app} wants to send {agent} this message:\n{text}\nYou can change this in Settings > Apps.",
+      "allow_once": "Allow once",
+      "allow_once_description": "Send this message",
+      "always": "Always",
+      "always_description": "Let this App message this agent from now on",
+      "deny": "Deny",
+      "deny_description": "Don't send it, and refuse this App's messages to this agent",
+      "settings_heading": "Can message your agents",
+      "settings_always": "Always allowed",
+      "settings_deny": "Denied",
+      "settings_revoke": "Revoke"
+    }
+  },
+  {
     "type": "owner_handoff_click",
     "class": "live browser card"
   },

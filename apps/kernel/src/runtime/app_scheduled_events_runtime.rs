@@ -1561,7 +1561,7 @@ fn map_active_release_error(err: ActiveReleaseError) -> AppScheduledEventError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::{Arc, OnceLock};
@@ -1979,7 +1979,7 @@ mod tests {
         );
     }
 
-    fn install_scheduled_test_app(
+    pub(crate) fn install_scheduled_test_app(
         store: &DurableKernelStateStore,
         owner: &str,
         installation_id: &str,
@@ -1995,7 +1995,11 @@ mod tests {
         );
     }
 
-    fn owner_command(owner: &str, id: &str, request: &LocalDaemonRequest) -> KernelCommand {
+    pub(crate) fn owner_command(
+        owner: &str,
+        id: &str,
+        request: &LocalDaemonRequest,
+    ) -> KernelCommand {
         let mut cmd = KernelCommand::from_local_request(id, None, None, request);
         cmd.caller.user_id = Some(owner.into());
         cmd
