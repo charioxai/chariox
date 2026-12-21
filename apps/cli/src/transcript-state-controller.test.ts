@@ -321,3 +321,80 @@ test("disclosure retains the pre-update render snapshot with in-place stores", (
   assert.equal(harness.reconciled[1]?.current[0]?.blobCollapsed, false)
   assert.equal(harness.reconciled[1]?.next[0]?.blobCollapsed, true)
 })
+
+test("transcript state controller ignores non-finite turn ids and drops stale cross-agent blob load completions", async () => {
+  let visibleAgentId = "agent-1"
+  let entries: TranscriptEntry[] = [
+    entry(1, "tool", "loading", {
+      historyBlobId: "blob-1",
+      historyBlobAgentId: "agent-1",
+      historyBlobLoaded: false,
+      blobCollapsible: true,
+      blobCollapsed: true,
+    }),
+  ]
+  const persisted: TranscriptEntry[][] = []
+  const reconciled: unknown[] = []
+  const resolvers: Array<(content: SessionHistoryBlobContent) => void> = []
+  const controller = createTranscriptStateController({
+    entries: () => entries,
+    setEntries: (next) => { entries = next },
+    entryCounter: () => 1,
+    setEntryCounter: () => {},
+    currentTurnId: () => 1,
+    visibleTranscriptAgentId: () => visibleAgentId,
+    collapsedTurnIdsForAgent: () => [],
+    setExpandedTurnState: () => {},
+    persistVisibleTranscriptEntries: (next) => { persisted.push(next) },
+    reconcileMountedTranscript: (current, next) => { reconciled.push({ current, next }) },
+    retainPromptFocus: () => {},
+    enforceTranscriptRetention: () => {},
+    loadHistoryBlobContent: () => new Promise<SessionHistoryBlobContent>((resolve) => {
+      resolvers.push(resolve)
+    }),
+  })
+
+  controller.toggleTurn(Number.NaN)
+  assert.equal(reconciled.length, 0)
+
+  controller.toggleBlob(1, false)
+  assert.equal(reconciled.length, 1)
+  visibleAgentId = "agent-2"
+  entries = [entry(9, "assistant", "other agent")]
+  resolvers[0]?.({ blob_id: "blob-1", entries: [] } as never)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(reconciled.length, 1)
+  assert.equal(persisted.length, 1)
+  assert.deepEqual(entries.map((item) => item.id), [9])
+
+  let syncEntries: TranscriptEntry[] = [
+    entry(1, "tool", "loading", {
+      historyBlobId: "blob-2",
+      historyBlobAgentId: "agent-1",
+      historyBlobLoaded: false,
+      blobCollapsible: true,
+      blobCollapsed: true,
+    }),
+  ]
+  const syncController = createTranscriptStateController({
+    entries: () => syncEntries,
+    setEntries: (next) => { syncEntries = next },
+    entryCounter: () => 1,
+    setEntryCounter: () => {},
+    currentTurnId: () => 1,
+    visibleTranscriptAgentId: () => "agent-1",
+    collapsedTurnIdsForAgent: () => [],
+    setExpandedTurnState: () => {},
+    persistVisibleTranscriptEntries: () => {},
+    reconcileMountedTranscript: () => {},
+    retainPromptFocus: () => {},
+    enforceTranscriptRetention: () => {},
+    loadHistoryBlobContent: () => {
+      throw new Error("sync blob load boom")
+    },
+  })
+  syncController.toggleBlob(1, false)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(syncEntries[0]?.historyBlobLoading, false)
+  assert.match(syncEntries[0]?.historyBlobError ?? "", /sync blob load boom/)
+})

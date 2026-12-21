@@ -50,7 +50,7 @@ export function createTranscriptStateController(deps: TranscriptStateControllerD
   }
 
   const toggleTurn = (turnId: number | null | undefined, toggleEntryId?: number) => {
-    if (turnId === null || turnId === undefined) {
+    if (turnId === null || turnId === undefined || !Number.isFinite(turnId)) {
       return
     }
     const currentEntries = cloneCompactTranscriptDisplayEntries(deps.entries())
@@ -83,14 +83,24 @@ export function createTranscriptStateController(deps: TranscriptStateControllerD
       deps.persistVisibleTranscriptEntries(loadingEntries)
       deps.reconcileMountedTranscript(currentEntries, loadingEntries)
       deps.retainPromptFocus()
-      void deps.loadHistoryBlobContent(loadTarget.agentId, loadTarget.blobId)
+      const startedAgentId = agentId
+      let pendingLoad: Promise<SessionHistoryBlobContent>
+      try {
+        pendingLoad = Promise.resolve(deps.loadHistoryBlobContent(loadTarget.agentId, loadTarget.blobId))
+      } catch (error) {
+        pendingLoad = Promise.reject(error)
+      }
+      void pendingLoad
         .then((content) => {
+          if (deps.visibleTranscriptAgentId() !== startedAgentId) {
+            return
+          }
           const latestEntries = cloneCompactTranscriptDisplayEntries(deps.entries())
           const nextEntries = replaceSessionHistoryBlobPlaceholder(
             latestEntries,
             loadTarget.blobId,
             content,
-            deps.collapsedTurnIdsForAgent(agentId),
+            deps.collapsedTurnIdsForAgent(startedAgentId),
           ) as TranscriptEntry[]
           deps.setEntries(nextEntries)
           deps.setEntryCounter(computeMaxTranscriptEntryId(nextEntries))
@@ -99,6 +109,9 @@ export function createTranscriptStateController(deps: TranscriptStateControllerD
           deps.retainPromptFocus()
         })
         .catch((error) => {
+          if (deps.visibleTranscriptAgentId() !== startedAgentId) {
+            return
+          }
           const latestEntries = cloneCompactTranscriptDisplayEntries(deps.entries())
           const nextEntries = markSessionHistoryBlobLoading(
             latestEntries,
