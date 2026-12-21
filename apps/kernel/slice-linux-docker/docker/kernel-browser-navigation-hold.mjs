@@ -3,11 +3,16 @@
 // first paint plus DOMContentLoaded). The owner's window display keeps its last good frame for that interval; it never
 // waits longer than `maxMs` (a document that never paints) and `load` always ends it.
 export class NavigationHold {
- constructor({active,release=()=>{},maxMs=4000}){Object.assign(this,{activeTarget:active,onRelease:release,maxMs});this.holds=new Map();}
+ constructor({active,release=()=>{},maxMs=4000}){Object.assign(this,{activeTarget:active,onRelease:release,maxMs});this.holds=new Map();this.closed=false;}
  // The browser connection carries every attached page session; `frameId` is the Tab target for a main frame.
  event(message){
-  if(message?.method!=='Page.lifecycleEvent')return;
-  const {frameId,loaderId,name}=message.params??{};
+  if(this.closed)return;
+  const method=message?.method,params=message?.params??{};
+  if(method==='Chariox.browserDisconnected'){this.releaseAll();return;}
+  if(method==='Target.targetDestroyed'||method==='Target.targetCrashed'){if(typeof params.targetId==='string')this.end(params.targetId);return;}
+  if(method==='Page.frameDetached'){if(typeof params.frameId==='string')this.end(params.frameId);return;}
+  if(method!=='Page.lifecycleEvent')return;
+  const {frameId,loaderId,name}=params;
   if(typeof frameId!=='string')return;
   if(name==='init'){
    clearTimeout(this.holds.get(frameId)?.timer);
@@ -26,10 +31,15 @@ export class NavigationHold {
   const hold=this.holds.get(frameId);if(!hold)return;
   clearTimeout(hold.timer);this.holds.delete(frameId);this.onRelease();
  }
+ releaseAll(){
+  if(!this.holds.size)return;
+  for(const {timer} of this.holds.values())clearTimeout(timer);
+  this.holds.clear();this.onRelease();
+ }
  // Only the Tab the person is looking at holds the window display.
  async holding(){
-  if(!this.holds.size)return false;
+  if(this.closed||!this.holds.size)return false;
   return this.holds.has(await this.activeTarget());
  }
- close(){for(const {timer} of this.holds.values())clearTimeout(timer);this.holds.clear();}
+ close(){this.closed=true;for(const {timer} of this.holds.values())clearTimeout(timer);this.holds.clear();}
 }

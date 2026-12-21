@@ -62,3 +62,36 @@ test('the first paint wakes the source so a still page is not left on the old fr
 test('a window display not yet attested is never held by a navigation',async()=>{
  const {c}=capture();c.attested=false;c.onCdp(life('init'));assert.equal(await c.occluded(),false);await c.close();
 });
+test('Row 1449: target destroy/crash, frame detach, and browser disconnect release navigation holds immediately',async()=>{
+ for(const [label,ev] of [
+  ['targetDestroyed',{method:'Target.targetDestroyed',params:{targetId:'tab-a'}}],
+  ['targetCrashed',{method:'Target.targetCrashed',params:{targetId:'tab-a'}}],
+  ['frameDetached',{method:'Page.frameDetached',params:{frameId:'tab-a'}}],
+ ]){
+  const {h,released}=hold({maxMs:4000});
+  h.event(life('init','tab-a','L1'));
+  assert.equal(await h.holding(),true,label);
+  h.event(ev);
+  assert.equal(await h.holding(),false,`${label} releases active hold immediately`);
+  assert.equal(released(),1,`${label} notifies release once`);
+  assert.equal(h.holds.size,0,`${label} clears hold map`);
+  h.close();
+ }
+ const {h,released}=hold({maxMs:4000});
+ h.event(life('init','tab-a','L1'));
+ h.event(life('init','tab-b','L2'));
+ h.event({method:'Chariox.browserDisconnected',params:{}});
+ assert.equal(await h.holding(),false,'browser disconnect releases all holds');
+ assert.equal(h.holds.size,0,'browser disconnect clears hold map');
+ assert.equal(released(),1,'browser disconnect notifies release once');
+ h.close();
+});
+test('Row 1449: late lifecycle events after close() never re-arm holds or leak timers',async()=>{
+ const {h,released}=hold({maxMs:25});
+ h.close();
+ h.event(life('init','tab-a','L1'));
+ assert.equal(h.holds.size,0,'closed hold ignores late init');
+ assert.equal(await h.holding(),false,'closed hold never reports holding');
+ await new Promise(r=>setTimeout(r,50));
+ assert.equal(released(),0,'closed hold fires no timer release');
+});
