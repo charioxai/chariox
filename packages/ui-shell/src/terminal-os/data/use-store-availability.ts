@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { createContext, useEffect, useState } from "react"
+import { createContext, useEffect, useRef, useState } from "react"
 import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { pollWhileVisible } from "../visible-poll.js"
+
+const EMPTY_STORES: readonly OutlineKernel[] = []
 
 export const StoreAvailable = createContext(false)
 
@@ -14,7 +16,11 @@ export function useReachableStores(navigator: Pick<Navigator, "requestKernel">, 
   useEffect(() => {
     let closed = false
     const ids = eligible.split("\n").filter(Boolean) as KernelId[]
-    setAvailable(previous => previous.size ? new Set([...previous].filter(id => ids.includes(id))) : previous)
+    setAvailable(previous => {
+      if (previous.size === 0) return previous
+      const filtered = [...previous].filter(id => ids.includes(id))
+      return filtered.length === previous.size ? previous : new Set(filtered)
+    })
     const stops = ids.map(id => pollWhileVisible(async () => {
       let reachable = false
       try {
@@ -34,5 +40,10 @@ export function useReachableStores(navigator: Pick<Navigator, "requestKernel">, 
     }, { intervalMs: 60_000 }))
     return () => { closed = true; for (const stop of stops) stop() }
   }, [navigator, eligible])
-  return machines.filter(machine => !machine.shared && machine.connectivity.state === "connected" && available.has(machine.id))
+  const storesRef = useRef<readonly OutlineKernel[]>(EMPTY_STORES)
+  const next = available.size === 0 ? EMPTY_STORES : machines.filter(machine => !machine.shared && machine.connectivity.state === "connected" && available.has(machine.id))
+  if (storesRef.current.length !== next.length || next.some((machine, index) => storesRef.current[index] !== machine)) {
+    storesRef.current = next.length === 0 ? EMPTY_STORES : next
+  }
+  return storesRef.current
 }

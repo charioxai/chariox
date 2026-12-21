@@ -9840,3 +9840,109 @@ test("1394 Wave 95: prototypeStyles and workflowStyles replace agent-work-stack,
   assert.equal(two.querySelector(sel), null, "2-button work-editor-actions must not span .work-editor-save full width")
   assert.ok(three.querySelector(sel), "3-button work-editor-actions must span .work-editor-save full width")
 })
+
+test("1394 Wave 96: useMessagesUnread, useReachableStores, and useInboxCardState/usePersonNotices keep root context references stable across unrelated renders", async t => {
+  const { JSDOM } = await import("jsdom")
+  const { memo, useCallback, useState } = await import("react")
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevNode = globalThis.Node
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window as unknown as Window & typeof globalThis
+  globalThis.document = dom.window.document
+  globalThis.Node = dom.window.Node
+  globalThis.HTMLElement = dom.window.HTMLElement
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+  const mountNode = dom.window.document.getElementById("root") as HTMLElement
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.Node = prevNode
+    globalThis.HTMLElement = prevHTMLElement
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+    dom.window.close()
+  })
+
+  const { NonSmsKernels, SmsKernels, useAppVisibility, useMessagesUnread } = await import("./data/use-messages-unread.js")
+  const { useInboxCardState } = await import("./data/use-person-inbox.js")
+  const { PersonNoticesContext, useAgentNotices, usePersonNotices } = await import("./data/person-notices.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+
+  let pushStatus: ((status: { sms_capable: boolean; unread_count: number }) => void) | null = null
+  const fakeNav = {
+    watchKernelResource: (_kernelId: string, _resource: unknown, _params: unknown, _opts: unknown, cb: (status: { sms_capable: boolean; unread_count: number }) => void) => {
+      pushStatus = cb
+      return () => { pushStatus = null }
+    },
+    requestKernel: async () => ({ PersonInbox: { cards: [] } }),
+    kernels: { get: () => ({ byId: {} }), subscribe: () => () => {} },
+  } as never
+  const dataStore = createDataStore({ requestKernel: async () => ({}), watchKernelResource: () => () => {} } as never)
+  const outline = [{ id: "k1", name: "Phone", connectivity: { state: "connected", protocol: 1041 }, projects: [] }] as never
+  const emptyInbox: readonly never[] = []
+
+  let visibilityLeafRenders = 0
+  let noticesLeafRenders = 0
+  const VisibilityLeaf = memo(function VisibilityLeaf() {
+    visibilityLeafRenders += 1
+    const visible = useAppVisibility()
+    return <span data-msg-visible={String(visible({ id: "messages" }))} />
+  })
+  const NoticesLeaf = memo(function NoticesLeaf() {
+    noticesLeafRenders += 1
+    const notices = useAgentNotices("k1", "r1", "a1")
+    return <span data-notice-count={String(notices.entries.length)} />
+  })
+
+  let bumpParent: (() => void) | null = null
+  const seenCapable: ReadonlySet<string>[] = []
+  const seenNonSms: ReadonlySet<string>[] = []
+  const seenPersonNotices: unknown[] = []
+
+  function Harness() {
+    const [, setTick] = useState(0)
+    bumpParent = () => setTick(n => n + 1)
+    const { capable, nonSms } = useMessagesUnread(fakeNav, outline)
+    const { change } = useInboxCardState(fakeNav)
+    const dismissNotice = useCallback((entry: Parameters<typeof change.run>[0][number]) => change.run([entry], { dismiss: true }), [change])
+    const personNotices = usePersonNotices(emptyInbox, dismissNotice)
+    seenCapable.push(capable)
+    seenNonSms.push(nonSms)
+    seenPersonNotices.push(personNotices)
+    return (
+      <SmsKernels.Provider value={capable}>
+        <NonSmsKernels.Provider value={nonSms}>
+          <PersonNoticesContext.Provider value={personNotices}>
+            <VisibilityLeaf />
+            <NoticesLeaf />
+          </PersonNoticesContext.Provider>
+        </NonSmsKernels.Provider>
+      </SmsKernels.Provider>
+    )
+  }
+
+  await act(async () => root.render(<DataProvider store={dataStore}><Harness /></DataProvider>))
+  // Deliver an SMS status update so capable becomes non-empty, then re-render Harness with unrelated state.
+  await act(async () => { pushStatus?.({ sms_capable: true, unread_count: 2 }) })
+  const baseVis = visibilityLeafRenders
+  const baseNot = noticesLeafRenders
+  const capBefore = seenCapable.at(-1)
+  const nonBefore = seenNonSms.at(-1)
+  const pnBefore = seenPersonNotices.at(-1)
+  assert.equal(mountNode.querySelector("[data-msg-visible]")?.getAttribute("data-msg-visible"), "true")
+
+  await act(async () => { bumpParent?.() })
+  await act(async () => { bumpParent?.() })
+
+  assert.equal(seenCapable.at(-1), capBefore, "SmsKernels Set reference must stay stable across unrelated renders")
+  assert.equal(seenNonSms.at(-1), nonBefore, "NonSmsKernels Set reference must stay stable across unrelated renders")
+  assert.equal(seenPersonNotices.at(-1), pnBefore, "PersonNoticesContext object must stay stable across unrelated renders")
+  assert.equal(visibilityLeafRenders, baseVis, "memo child reading useAppVisibility must NOT re-render on unrelated parent renders")
+  assert.equal(noticesLeafRenders, baseNot, "memo child reading useAgentNotices must NOT re-render on unrelated parent renders")
+})

@@ -275,7 +275,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   )
   const { capable, nonSms, total: messagesUnread } = useMessagesUnread(navigator, outline)
   const stores = useReachableStores(navigator, outline)
-  const smsKernels = outline.filter(k => capable.has(k.id))
+  const smsKernels = useMemo(() => capable.size === 0 ? [] : outline.filter(k => capable.has(k.id)), [outline, capable])
   const componentUpdates = useComponentUpdates(navigator, outline, storage)
   // The Notification center tile counts what waits for the person, as its Inbox tab does; Settings counts the updates waiting on the selected machine.
   const noticePrincipal = session.status === "ready" ? session.principal : null

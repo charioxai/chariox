@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Inbox over the person's machines (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 4 and 17): each listed kernel's own cards,
 // read from its resource feed, merged newest first independent of the selected machine. Cloud knows no card; no kernel knows another's.
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import {
   desktopAppsResource,
   personInboxResource,
@@ -298,6 +298,8 @@ export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNo
     failureDetails: (_previous, kernelId) => ({ machineName: navigator.kernels?.get().byId[kernelId]?.name }),
     ...(notify ? { notify } : {}),
   })
+  const runKernelRef = useRef(changeKernel.run)
+  runKernelRef.current = changeKernel.run
   const change = useMemo(() => ({
     run: async (entries: readonly InboxEntry[], update: InboxCardChange): Promise<boolean> => {
       const byKernel = new Map<KernelId, string[]>()
@@ -305,9 +307,9 @@ export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNo
         const ids = [entry.card.cardId, ...(entry.duplicateCardIds ?? [])]
         byKernel.set(entry.kernel.id, [...(byKernel.get(entry.kernel.id) ?? []), ...ids])
       }
-      const results = await Promise.all([...byKernel].map(([kernelId, cardIds]) => changeKernel.run(kernelId, cardIds, update)))
+      const results = await Promise.all([...byKernel].map(([kernelId, cardIds]) => runKernelRef.current(kernelId, cardIds, update)))
       return results.every(Boolean)
     },
-  }), [changeKernel])
+  }), [])
   return { change }
 }
