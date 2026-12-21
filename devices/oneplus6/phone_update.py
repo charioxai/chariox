@@ -57,7 +57,7 @@ def warn_missing_browser_desktop_tools(*, which=None, stream=None):
 class File:
     source: str
     path: Path
-    service: str
+    service: str | None
     mode: int = 0o644
     user: bool = False
     substitutions: tuple[tuple[bytes, bytes], ...] = ()
@@ -91,6 +91,17 @@ def release_files(user, home, root, *, kiosk, bundle):
     if (bundle / touch_boost).is_file() or (bundle / (touch_boost + ".service")).is_file():
         files.append(File(touch_boost, lib / "chariox-touch-boost", "chariox-touch-boost", 0o755))
         files.append(File(touch_boost + ".service", units / "chariox-touch-boost.service", "chariox-touch-boost"))
+    charger_sources = (
+        ("power/chariox-charger", lib / "chariox-charger", 0o755),
+        ("power/chariox-charger-generator", root / "etc/systemd/system-generators/chariox-charger-generator", 0o755),
+        ("power/chariox-charger.service", units / "chariox-charger.service", 0o644),
+        ("power/chariox-charger.target", units / "chariox-charger.target", 0o644),
+    )
+    if any((bundle / src).is_file() for src, _, _ in charger_sources):
+        for src, dest, mode in charger_sources:
+            # Boot-only offline charging target/generator: install and daemon-reload without
+            # enabling or starting chariox-charger.service during normal phone operation.
+            files.append(File(src, dest, None, mode))
     for name in ("chariox-ringd", "chariox-volume-osd"):
         files.append(File("audio/" + name, lib / name, "chariox-ringd", 0o755))
     files.append(File("audio/chariox-ringd.service", root / "etc/systemd/user/chariox-ringd.service", "chariox-ringd"))
@@ -190,7 +201,7 @@ def verify_bundle(bundle, items):
         "BUILD_INFO", "provision-phone.sh", "lockdown.sh", "autologin.sh", "phone_update.py",
         "call-audio/call-audio-modules.sh", "lib/chariox/call-audio/SHA256SUMS", "lib/chariox/call-audio/MANIFEST",
         "polkit/50-chariox-device.rules", "ucm2/OnePlus/enchilada/VoiceCall.conf",
-        "camera/camera-access.sh", "power/install-touch-boost.sh",
+        "camera/camera-access.sh", "power/install-touch-boost.sh", "power/install-charger-mode.sh",
     })
     known.add("lockdown/cx-monogram.png")
     known.update("lockdown/" + name for name in KIOSK_MODULES)
@@ -278,7 +289,7 @@ def stage(bundle, item, owner, checksum):
 def apply(bundle, items, service, *, owner):
     checksums = verify_bundle(bundle, items)
     retain = False
-    units = list(dict.fromkeys(item.service for item in items))
+    units = list(dict.fromkeys(item.service for item in items if item.service))
     initial = {u: (service(u, "is-enabled"), service(u, "is-active")) for u in units}
     staged, expected, installed, touched = {}, {}, [], []
     try:
@@ -291,7 +302,7 @@ def apply(bundle, items, service, *, owner):
             tmp, expected[item] = stage(bundle, item, owner if item.user else None, checksums[item.source])
             if tmp:
                 staged[item] = tmp
-        changed = {item.service for item in staged}
+        changed = {item.service for item in staged if item.service}
         udev_changed = any(item.source.startswith("udev/") for item in staged)
         if udev_changed:
             # Input udev rules grant seat uaccess to ringd (volume keys), kiosk (power/touch) and kernel (power key).
@@ -303,7 +314,7 @@ def apply(bundle, items, service, *, owner):
                 finally:
                     if not (tmp / "new").exists():
                         installed.append(item)
-        if changed:
+        if staged:
             service(None, "daemon-reload")
         if udev_changed:
             service(None, "udev-reload")

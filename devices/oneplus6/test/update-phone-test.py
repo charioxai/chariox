@@ -446,6 +446,48 @@ class PhoneUpdate(unittest.TestCase):
             ],
         )
 
+    def test_charger_mode_files_ship_with_daemon_reload_without_starting_charger_service(self):
+        power_dir = self.bundle / "power"
+        power_dir.mkdir(parents=True, exist_ok=True)
+        for name in (
+            "chariox-charger",
+            "chariox-charger-generator",
+            "chariox-charger.service",
+            "chariox-charger.target",
+            "install-charger-mode.sh",
+        ):
+            (power_dir / name).write_bytes((PHONE / "bundle/power" / name).read_bytes())
+        self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+        self.manifest()
+
+        self.apply()
+        self.assertTrue((self.phone / "usr/local/libexec/chariox/chariox-charger").is_file())
+        self.assertEqual(
+            (self.phone / "etc/systemd/system-generators/chariox-charger-generator").stat().st_mode & 0o777,
+            0o755,
+        )
+        self.assertTrue((self.phone / "etc/systemd/system/chariox-charger.service").is_file())
+        self.assertTrue((self.phone / "etc/systemd/system/chariox-charger.target").is_file())
+        # Must NEVER enable or start chariox-charger during normal phone updates.
+        self.assertFalse(any(unit == "chariox-charger" for unit, _ in self.system.actions))
+
+        # Updating only a charger-mode file runs daemon-reload without restarting running services.
+        updated_target = (power_dir / "chariox-charger.target").read_bytes() + b"# updated\n"
+        (power_dir / "chariox-charger.target").write_bytes(updated_target)
+        self.manifest()
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(self.system.actions, [(None, "daemon-reload")])
+        self.assertEqual(
+            (self.phone / "etc/systemd/system/chariox-charger.target").read_bytes(),
+            updated_target,
+        )
+
+        # Second apply is a no-op.
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(self.system.actions, [])
+
     def test_kiosk_screen_toplevel_and_squeekboard_layouts_install_and_roll_back(self):
         lockdown = self.bundle / "lockdown"
         (lockdown / "kiosk-start").write_text("import kiosk_screen\nimport kiosk_toplevel\n")
