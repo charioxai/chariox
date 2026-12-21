@@ -53,7 +53,7 @@ export function roomListSessionStatusLabel(
   } | null | undefined,
   fallback = "-",
 ): string {
-  if ((session?.activity?.pending_interaction_count ?? 0) > 0) return "Needs you"
+  if (positiveFiniteNumber(session?.activity?.pending_interaction_count) > 0) return "Needs you"
   return roomListActivityBadgeLabel(roomListSessionActivityBadgeState(session?.activity))
     ?? roomListLifecycleStatusLabel(session?.status, fallback)
 }
@@ -73,16 +73,22 @@ export function roomListTimestampLabel(
   if (Number.isNaN(date.getTime())) {
     return options.missingLabel ?? "-"
   }
-  const parts = new Intl.DateTimeFormat("en-CA", {
+  const formatOptions: Intl.DateTimeFormatOptions = {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23",
-    timeZone: options.timeZone,
     timeZoneName: options.includeTimeZone === false ? undefined : "short",
-  }).formatToParts(date)
+  }
+  let formatter: Intl.DateTimeFormat
+  try {
+    formatter = new Intl.DateTimeFormat("en-CA", { ...formatOptions, timeZone: options.timeZone })
+  } catch {
+    formatter = new Intl.DateTimeFormat("en-CA", { ...formatOptions, timeZone: "UTC" })
+  }
+  const parts = formatter.formatToParts(date)
   const values = new Map(parts.map((part) => [part.type, part.value]))
   const label = `${values.get("year")}-${values.get("month")}-${values.get("day")} ${values.get("hour")}:${values.get("minute")}`
   const zone = values.get("timeZoneName")
@@ -106,15 +112,15 @@ export function roomListSessionActivityHasWork(
     "active_prompt_count" | "queued_prompt_count" | "working_agent_count"
   > | null | undefined,
 ): boolean {
-  return (activity?.working_agent_count ?? 0) > 0
-    || (activity?.active_prompt_count ?? 0) > 0
-    || (activity?.queued_prompt_count ?? 0) > 0
+  return positiveFiniteNumber(activity?.working_agent_count) > 0
+    || positiveFiniteNumber(activity?.active_prompt_count) > 0
+    || positiveFiniteNumber(activity?.queued_prompt_count) > 0
 }
 
 export function roomListSessionActivityHasUnreadIdleOutput(
   activity: Pick<RoomListSessionActivitySummary, "unread_idle_agent_count"> | null | undefined,
 ): boolean {
-  return (activity?.unread_idle_agent_count ?? 0) > 0
+  return positiveFiniteNumber(activity?.unread_idle_agent_count) > 0
 }
 
 export function roomListSessionActivityBadgeState(
@@ -124,7 +130,7 @@ export function roomListSessionActivityBadgeState(
   > | null | undefined,
 ): RoomListActivityBadgeState {
   const activeWork = roomListSessionActivityHasActiveWork(activity)
-  const queued = (activity?.queued_prompt_count ?? 0) > 0
+  const queued = positiveFiniteNumber(activity?.queued_prompt_count) > 0
   const done = roomListSessionActivityHasUnreadIdleOutput(activity)
   if (activeWork && done) {
     return "mixedWorkingDone"
@@ -148,9 +154,9 @@ export function roomListSessionActivityWorkLabel(
   > | null | undefined,
   fallback = "-",
 ): string {
-  const workingAgents = activity?.working_agent_count ?? 0
-  const activePrompts = activity?.active_prompt_count ?? 0
-  const queuedPrompts = activity?.queued_prompt_count ?? 0
+  const workingAgents = positiveFiniteNumber(activity?.working_agent_count)
+  const activePrompts = positiveFiniteNumber(activity?.active_prompt_count)
+  const queuedPrompts = positiveFiniteNumber(activity?.queued_prompt_count)
   return [
     workingAgents > 0 ? `${workingAgents} top-level ${workingAgents === 1 ? "agent" : "agents"} working` : "",
     activePrompts > 0 ? `${activePrompts} active prompt${activePrompts === 1 ? "" : "s"}` : "",
@@ -170,11 +176,11 @@ export function roomListSessionActivityNextAction(
   if (!activity) {
     return null
   }
-  if ((activity.pending_interaction_count ?? 0) > 0) return "Attach to this session to review the pending request"
-  if ((activity.missing_worker_provider_run_count ?? 0) > 0) {
+  if (positiveFiniteNumber(activity.pending_interaction_count) > 0) return "Attach to this session to review the pending request"
+  if (positiveFiniteNumber(activity.missing_worker_provider_run_count) > 0) {
     return remoteWorkerProviderRunRecoveryAction(null, null)
   }
-  if ((activity.remote_extension_sync_issue_count ?? 0) > 0) {
+  if (positiveFiniteNumber(activity.remote_extension_sync_issue_count) > 0) {
     return remoteExtensionAggregateNextAction(activity)
   }
   return null
@@ -191,11 +197,11 @@ export function roomListSessionRemoteActivityLabel(
   > | null | undefined,
   fallback = "",
 ): string {
-  const remoteAgents = activity?.remote_agent_count ?? 0
-  const workerRunGaps = activity?.missing_worker_provider_run_count ?? 0
-  const homeProxyAgents = activity?.home_proxy_agent_count ?? 0
-  const remoteExtensionSyncIssues = activity?.remote_extension_sync_issue_count ?? 0
-  const pendingRevokes = activity?.remote_extension_pending_revoke_count ?? 0
+  const remoteAgents = positiveFiniteNumber(activity?.remote_agent_count)
+  const workerRunGaps = positiveFiniteNumber(activity?.missing_worker_provider_run_count)
+  const homeProxyAgents = positiveFiniteNumber(activity?.home_proxy_agent_count)
+  const remoteExtensionSyncIssues = positiveFiniteNumber(activity?.remote_extension_sync_issue_count)
+  const pendingRevokes = positiveFiniteNumber(activity?.remote_extension_pending_revoke_count)
   return [
     remoteAgents > 0 ? `${remoteAgents} remote/slice ${remoteAgents === 1 ? "agent" : "agents"}` : "",
     workerRunGaps > 0 ? `${workerRunGaps} worker run ${workerRunGaps === 1 ? "gap" : "gaps"}` : "",
@@ -214,8 +220,8 @@ export function roomListItemActivityHasWork(
   > | null | undefined,
 ): boolean {
   return activity?.working === true
-    || (activity?.active_prompt_count ?? 0) > 0
-    || (activity?.queued_prompt_count ?? 0) > 0
+    || positiveFiniteNumber(activity?.active_prompt_count) > 0
+    || positiveFiniteNumber(activity?.queued_prompt_count) > 0
 }
 
 export function roomListItemActivityHasUnreadIdleOutput(
@@ -231,7 +237,7 @@ export function roomListItemActivityBadgeState(
   > | null | undefined,
 ): RoomListActivityBadgeState {
   const activeWork = roomListItemActivityHasActiveWork(activity)
-  const queued = (activity?.queued_prompt_count ?? 0) > 0
+  const queued = positiveFiniteNumber(activity?.queued_prompt_count) > 0
   const done = roomListItemActivityHasUnreadIdleOutput(activity)
   if (activeWork && done) {
     return "mixedWorkingDone"
@@ -255,8 +261,8 @@ export function roomListItemActivityWorkLabel(
   > | null | undefined,
   fallback = "active work",
 ): string {
-  const activePrompts = activity?.active_prompt_count ?? 0
-  const queuedPrompts = activity?.queued_prompt_count ?? 0
+  const activePrompts = positiveFiniteNumber(activity?.active_prompt_count)
+  const queuedPrompts = positiveFiniteNumber(activity?.queued_prompt_count)
   return [
     activity?.working === true ? "working" : "",
     activePrompts > 0 ? `${activePrompts} active prompt${activePrompts === 1 ? "" : "s"}` : "",
@@ -268,14 +274,18 @@ function numberOrZero(value: number | null | undefined): number {
   return isFiniteNumber(value) ? value : 0
 }
 
+function positiveFiniteNumber(value: number | null | undefined): number {
+  return isFiniteNumber(value) && value > 0 ? value : 0
+}
+
 function roomListSessionActivityHasActiveWork(
   activity: Pick<
     RoomListSessionActivitySummary,
     "active_prompt_count" | "working_agent_count"
   > | null | undefined,
 ): boolean {
-  return (activity?.working_agent_count ?? 0) > 0
-    || (activity?.active_prompt_count ?? 0) > 0
+  return positiveFiniteNumber(activity?.working_agent_count) > 0
+    || positiveFiniteNumber(activity?.active_prompt_count) > 0
 }
 
 function roomListItemActivityHasActiveWork(
@@ -285,7 +295,7 @@ function roomListItemActivityHasActiveWork(
   > | null | undefined,
 ): boolean {
   return activity?.working === true
-    || (activity?.active_prompt_count ?? 0) > 0
+    || positiveFiniteNumber(activity?.active_prompt_count) > 0
 }
 
 function isFiniteNumber(value: number | null | undefined): value is number {

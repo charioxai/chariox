@@ -249,3 +249,36 @@ test("pending review names the existing attachment path without declaring provid
   assert.equal(roomListSessionActivityHasWork(session.activity), false);
   assert.equal(roomListSessionActivityNextAction(session), "Attach to this session to review the pending request");
 });
+
+test("Room list timestamp falls back to UTC on invalid timeZone and ignores non-finite activity counts", () => {
+  const timestamp = Date.UTC(2026, 0, 2, 10, 30)
+  assert.equal(roomListTimestampLabel(timestamp, { timeZone: "Not/A_Zone" }), "2026-01-02 10:30 UTC")
+  const nonFinite = {
+    working_agent_count: Number.POSITIVE_INFINITY,
+    active_prompt_count: Number.POSITIVE_INFINITY,
+    queued_prompt_count: Number.POSITIVE_INFINITY,
+    unread_idle_agent_count: Number.POSITIVE_INFINITY,
+    pending_interaction_count: Number.POSITIVE_INFINITY,
+    remote_agent_count: Number.POSITIVE_INFINITY,
+    missing_worker_provider_run_count: Number.POSITIVE_INFINITY,
+    home_proxy_agent_count: Number.POSITIVE_INFINITY,
+    remote_extension_sync_issue_count: Number.POSITIVE_INFINITY,
+    remote_extension_pending_revoke_count: Number.POSITIVE_INFINITY,
+  }
+  assert.equal(roomListSessionActivityHasWork(nonFinite), false)
+  assert.equal(roomListSessionActivityHasUnreadIdleOutput(nonFinite), false)
+  assert.equal(roomListSessionActivityBadgeState(nonFinite), "none")
+  assert.equal(roomListSessionActivityWorkLabel(nonFinite), "-")
+  assert.equal(roomListSessionRemoteActivityLabel(nonFinite), "")
+  assert.equal(roomListSessionActivityNextAction({ activity: nonFinite }), null)
+  assert.equal(roomListSessionStatusLabel({ status: "active", activity: nonFinite }), "Active")
+  const itemNonFinite = {
+    working: false,
+    active_prompt_count: Number.POSITIVE_INFINITY,
+    queued_prompt_count: Number.POSITIVE_INFINITY,
+    unread_idle_output: false,
+  }
+  assert.equal(roomListItemActivityHasWork(itemNonFinite), false)
+  assert.equal(roomListItemActivityBadgeState(itemNonFinite), "none")
+  assert.equal(roomListItemActivityWorkLabel(itemNonFinite), "active work")
+})

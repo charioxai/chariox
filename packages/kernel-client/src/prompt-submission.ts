@@ -99,6 +99,10 @@ function quotedAliasEnd(route: string): number | null {
   return null
 }
 
+function hasPendingAttachments(count: number): boolean {
+  return Number.isFinite(count) && count > 0
+}
+
 export function promptSubmitPreparationDecision(options: {
   readonly rawPrompt: string
   readonly pendingAttachmentCount: number
@@ -108,7 +112,7 @@ export function promptSubmitPreparationDecision(options: {
   readonly workflowCommandInput: boolean
 }): PromptSubmitPreparationDecision {
   const trimmedPrompt = options.rawPrompt.trim()
-  if (!trimmedPrompt && options.pendingAttachmentCount === 0) {
+  if (!trimmedPrompt && !hasPendingAttachments(options.pendingAttachmentCount)) {
     return { action: "clear_empty" }
   }
   if (options.workflowScreenShowing && options.workspaceShellCommand) {
@@ -133,7 +137,7 @@ export function detachedPromptSubmitDecision(options: {
   if (options.trimmedPrompt.startsWith("/")) {
     return { action: "flash_start_or_join_session" }
   }
-  if (options.pendingAttachmentCount > 0) {
+  if (hasPendingAttachments(options.pendingAttachmentCount)) {
     return { action: "flash_attachments_require_session" }
   }
   if (!options.bootstrapResult) {
@@ -186,7 +190,11 @@ export function expectPromptSubmittedPayload(response: Record<string, unknown>):
 }
 
 export function promptSubmissionOutcomeName(payload: { readonly outcome?: Record<string, unknown> | null }): string {
-  return Object.keys(payload.outcome ?? {})[0] ?? "unknown"
+  const outcome = payload?.outcome
+  if (!outcome || typeof outcome !== "object" || Array.isArray(outcome)) {
+    return "unknown"
+  }
+  return Object.keys(outcome)[0] ?? "unknown"
 }
 
 export function promptSubmittedPromptIdFromResponse(
@@ -213,10 +221,26 @@ export function promptSubmissionPrompt(
   payload: { readonly outcome?: Record<string, unknown> | null },
   targetAgentId?: string | null,
 ): PromptReceipt | null {
-  const variant = payload.outcome?.Started ?? payload.outcome?.Queued
-  if (!variant || typeof variant !== "object") return null
+  const outcome = payload?.outcome
+  if (!outcome || typeof outcome !== "object" || Array.isArray(outcome)) return null
+  const variant = Object.hasOwn(outcome, "Started")
+    ? outcome.Started
+    : Object.hasOwn(outcome, "Queued")
+      ? outcome.Queued
+      : undefined
+  if (!variant || typeof variant !== "object" || Array.isArray(variant)) return null
   const prompt = (variant as { prompt?: Partial<PromptReceipt> }).prompt
-  if (!prompt || typeof prompt.id !== "string" || typeof prompt.target_agent_id !== "string") return null
+  if (
+    !prompt
+    || typeof prompt !== "object"
+    || Array.isArray(prompt)
+    || typeof prompt.id !== "string"
+    || !prompt.id.trim()
+    || typeof prompt.target_agent_id !== "string"
+    || !prompt.target_agent_id.trim()
+  ) {
+    return null
+  }
   return targetAgentId && prompt.target_agent_id !== targetAgentId ? null : prompt as PromptReceipt
 }
 
