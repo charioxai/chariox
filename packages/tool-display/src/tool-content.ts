@@ -47,8 +47,14 @@ function prettyInput(input: unknown): string | null {
   const value = normalizeJsonLike(input)
   if (value == null) return null
   if (typeof value === "string") return value.trim() ? value : null
-  if (Array.isArray(value)) return value.length > 0 ? JSON.stringify(value, null, 2) : null
-  if (isObjectValue(value)) return Object.keys(value).length > 0 ? JSON.stringify(value, null, 2) : null
+  if (Array.isArray(value)) {
+    if (value.length === 0) return null
+    try { return JSON.stringify(value, null, 2) } catch { return String(value) }
+  }
+  if (isObjectValue(value)) {
+    if (Object.keys(value).length === 0) return null
+    try { return JSON.stringify(value, null, 2) } catch { return String(value) }
+  }
   return String(value)
 }
 
@@ -112,16 +118,35 @@ const decoded = (quoted: string) => {
 
 const TRUNCATION_NOTICE = /\[chariox: output truncated[^\]]*\]/
 
-// A result the kernel cut short: its excerpts are the quoted strings after `"excerpts": [`, the last one possibly unterminated.
+// A result the kernel cut short: its excerpts are the quoted strings inside `"excerpts": [...]`, the last one possibly unterminated.
 function cutExcerpts(segment: string): string[] {
   const start = segment.search(/"excerpts":\s*\[/)
   if (start < 0) return []
   const strings: string[] = []
-  const quoted = /"((?:[^"\\]|\\.)*)("?)/g
-  quoted.lastIndex = segment.indexOf("[", start) + 1
-  for (let match = quoted.exec(segment); match && match[1] !== undefined; match = quoted.exec(segment)) {
-    strings.push(decoded(match[1]))
-    if (!match[2]) break
+  let index = segment.indexOf("[", start) + 1
+  while (index < segment.length) {
+    while (index < segment.length && /[\s,]/.test(segment[index]!)) index += 1
+    if (index >= segment.length || segment[index] === "]") break
+    if (segment[index] !== '"') break
+    index += 1
+    const contentStart = index
+    let escaped = false
+    let terminated = false
+    while (index < segment.length) {
+      const ch = segment[index]!
+      if (escaped) {
+        escaped = false
+      } else if (ch === "\\") {
+        escaped = true
+      } else if (ch === '"') {
+        terminated = true
+        break
+      }
+      index += 1
+    }
+    strings.push(decoded(segment.slice(contentStart, index)))
+    if (!terminated) break
+    index += 1
   }
   return strings
 }

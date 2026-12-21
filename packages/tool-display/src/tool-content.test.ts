@@ -119,3 +119,16 @@ test("a failed command whose error duplicates its output renders the output only
   const markdownMatches = formatToolTranscriptUpdate(update).match(/failed at step 3/g) ?? []
   assert.equal(markdownMatches.length, 1, "markdown also prints identical error/output once")
 })
+
+test("cutExcerpts stops at closing bracket and prettyInput tolerates circular objects", () => {
+  const output = '{"search_id":"s","results":[{"url":"https://example.com/a","title":"Alhambra","excerpts":["real excerpt"],"publish_date":"2025-01-01","score":"0.99"},{"url":"https://example.com/b","title":"Cordoba","excerpts":["cut off\n\n[chariox: output truncated, omitted 100 bytes]'
+  const shown = textOf(formatToolDisplay({ id: "c", tool: "websearch", status: "completed", input: { query: "a" }, output }).blocks)
+  assert.match(shown, /real excerpt/)
+  assert.doesNotMatch(shown, /0\.99/)
+  assert.doesNotMatch(shown, /publish_date/)
+
+  const circular: Record<string, unknown> = { a: 1 }
+  circular.self = circular
+  const display = formatToolDisplay({ id: "c2", tool: "future_kind_9", status: "completed", input: circular })
+  assert.ok(display.blocks.length > 0)
+})

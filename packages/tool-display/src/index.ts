@@ -291,7 +291,11 @@ function renderInput(input: unknown) {
   if (!Array.isArray(input) && Object.keys(input).length === 0) {
     return null
   }
-  return JSON.stringify(input, null, 2)
+  try {
+    return JSON.stringify(input, null, 2)
+  } catch {
+    return String(input)
+  }
 }
 
 type TodoItem = {
@@ -327,13 +331,16 @@ function formatTodoTranscriptUpdate(update: ToolTranscriptUpdate) {
   return lines.join("\n")
 }
 
-function readTodos(value: unknown) {
+function readTodos(value: unknown, allowJsonString = true): TodoItem[] | null {
   if (value == null) {
     return null
   }
   if (typeof value === "string") {
+    if (!allowJsonString) {
+      return null
+    }
     try {
-      return readTodos(JSON.parse(value))
+      return readTodos(JSON.parse(value), false)
     } catch {
       return null
     }

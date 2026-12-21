@@ -46,7 +46,10 @@ export function readEditToolFiles(update: ToolTranscriptUpdate): ApplyPatchFile[
     // Chariox's write_artifact holds text in `content_text` and a binary file in `content_base64`.
     const binary = stringField(input.content_base64)
     if (binary !== null) {
-      return [{ kind: "update", filePath, title: `Wrote ${filePath}`, diff: null, note: `Binary file · ${formatBytes(Math.floor(binary.length * 3 / 4))}` }]
+      const compact = binary.replace(/\s+/g, "")
+      const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0
+      const bytes = Math.max(0, Math.floor(compact.length * 3 / 4) - padding)
+      return [{ kind: "update", filePath, title: `Wrote ${filePath}`, diff: null, note: `Binary file · ${formatBytes(bytes)}` }]
     }
     const content = stringField(input.content) ?? stringField(input.content_text) ?? stringField(input.new_text)
     if (content === null) return []
@@ -76,7 +79,7 @@ export function readNamedEditFile(update: ToolTranscriptUpdate): ApplyPatchFile 
   const tool = editToolName(update.tool)
   if (tool !== "edit" && tool !== "multiedit" && tool !== "write" && tool !== "delete" && tool !== "move") return null
   const input = isObjectValue(update.input) ? update.input as Record<string, unknown> : null
-  const filePath = input ? readString(input.filePath) ?? readString(input.file_path) ?? readString(input.path) ?? readString(input.from_path) : null
+  const filePath = input ? readString(input.filePath) ?? readString(input.file_path) ?? readString(input.path) ?? readString(input.from_path) ?? readString(input.fromPath) : null
   if (!filePath) return null
   const verb = tool === "write" ? "Wrote" : tool === "delete" ? "Deleted" : tool === "move" ? "Moved" : "Edited"
   return { kind: tool === "delete" ? "delete" : tool === "move" ? "move" : "update", filePath, title: `${verb} ${filePath}`, diff: null }
