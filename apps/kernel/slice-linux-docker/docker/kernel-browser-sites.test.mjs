@@ -153,3 +153,41 @@ test("Row 745: signOutSite fails instead of reporting cookies cleared when they 
   const unreachable = chromiumCookieJar([{ name: "sid", value: "secret-1", domain: ".github.com", path: "/", expires: -1 }]);
   await assert.rejects(signOutSite(unreachable, "github.com"), /could not be removed/);
 });
+
+test("Row 1449: signOutSite clears nameless cookies, canonicalizes partitionKey order, and rejects malformed IPv6", async () => {
+  const jar = chromiumCookieJar([
+    { name: "", value: "nameless-secret", domain: ".github.com", path: "/", expires: -1 },
+  ]);
+  const res = await signOutSite(jar, "github.com", { keepaliveSession: "keepalive-session" });
+  assert.equal(res.cleared_cookies, 1);
+  assert.equal(jar.cookies.length, 0);
+
+  // Different object key order on partitionKey in remaining vs initial snapshot must still detect an unremoved cookie.
+  let gets = 0;
+  const reorderedConn = {
+    async send(method) {
+      if (method === "Storage.getCookies") {
+        gets++;
+        return {
+          cookies: [{
+            name: "sid",
+            domain: ".github.com",
+            path: "/",
+            partitionKey: gets === 1
+              ? { topLevelSite: "https://a.test", hasCrossSiteAncestor: true }
+              : { hasCrossSiteAncestor: true, topLevelSite: "https://a.test" },
+          }],
+        };
+      }
+      return {};
+    },
+  };
+  await assert.rejects(signOutSite(reorderedConn, "github.com", { keepaliveSession: "s" }), /1 of 1 cookies/);
+
+  // Malformed IPv6 hosts must be rejected while valid IPv6 hosts remain accepted.
+  assert.equal(normalizeSignOutSite("[::1]"), "::1");
+  assert.equal(normalizeSignOutSite("2001:db8::1"), "2001:db8::1");
+  for (const bad of [":::", "1:2::3::4", "[:::1]"]) {
+    assert.throws(() => normalizeSignOutSite(bad), /valid domain or host name/, bad);
+  }
+});

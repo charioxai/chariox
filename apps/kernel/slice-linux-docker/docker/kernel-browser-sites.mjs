@@ -28,7 +28,12 @@ function isIpv4(host) {
 
 function isIpv6(host) {
   const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  return bare.includes(":") && /^[0-9a-f:.]+$/i.test(bare);
+  if (!bare.includes(":") || !/^[0-9a-f:.]+$/i.test(bare)) return false;
+  try {
+    return new URL(`http://[${bare}]/`).hostname.startsWith("[");
+  } catch {
+    return false;
+  }
 }
 
 export function normalizeSiteHost(raw) {
@@ -93,9 +98,19 @@ function cookiePath(cookie) {
   return typeof cookie.path === "string" && cookie.path ? cookie.path : "/";
 }
 
+function canonicalPartitionKey(partitionKey) {
+  if (partitionKey == null) return null;
+  if (typeof partitionKey === "object" && !Array.isArray(partitionKey)) {
+    return Object.fromEntries(
+      Object.keys(partitionKey).sort().map(key => [key, canonicalPartitionKey(partitionKey[key])]),
+    );
+  }
+  return partitionKey;
+}
+
 // A cookie is one (name, domain, path, partition); the same name in another partition is a different cookie.
 function cookieIdentity(cookie) {
-  return JSON.stringify([cookie.name, cookie.domain, cookiePath(cookie), cookie.partitionKey ?? null]);
+  return JSON.stringify([cookie.name, cookie.domain, cookiePath(cookie), canonicalPartitionKey(cookie.partitionKey)]);
 }
 
 function originForHost(scheme, host) {
@@ -143,7 +158,7 @@ export async function signOutSite(connection, rawSite, { keepaliveSession = null
   // A CHIPS cookie lives in its top-level site's partition; without its partitionKey Chromium deletes only the unpartitioned one.
   if (keepaliveSession) {
     for (const cookie of matching) {
-      if (typeof cookie.name !== "string" || !cookie.name) continue;
+      if (typeof cookie.name !== "string") continue;
       await connection.send("Network.deleteCookies", {
         name: cookie.name,
         domain: cookie.domain,
