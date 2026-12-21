@@ -5,15 +5,27 @@ import {constants} from 'node:fs';
 import {NativeAccessibility} from './native-accessibility.mjs';
 import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 
+export function parseProcStat(text) {
+  if(typeof text!=='string')return null;
+  const close=text.lastIndexOf(')');
+  if(close<0 || text[close+1]!==' ')return null;
+  const fields=text.slice(close+2).split(' ');
+  const ppid=fields[1];
+  const started=fields[19];
+  if(!/^\d+$/.test(ppid ?? '') || !/^\d+$/.test(started ?? ''))return null;
+  const parent=Number(ppid);
+  if(!Number.isSafeInteger(parent))return null;
+  return {parent,started};
+}
 async function sliceProcesses() {
   const uid=process.getuid();
   return (await Promise.all((await readdir('/proc')).filter(name=>/^\d+$/.test(name) && Number(name)>1).map(async name=>{
     try {
       if((await stat(`/proc/${name}`)).uid!==uid)return null;
-      const text=await readFile(`/proc/${name}/stat`,'utf8');
-      const fields=text.slice(text.lastIndexOf(')')+2).split(' ');
+      const parsed=parseProcStat(await readFile(`/proc/${name}/stat`,'utf8'));
+      if(!parsed)return null;
       const executable=await readlink(`/proc/${name}/exe`);
-      return {pid:Number(name),parent:Number(fields[1]),started:fields[19],browser:/(?:chromium|chrome)(?:-headless-shell)?$/.test(executable)};
+      return {pid:Number(name),parent:parsed.parent,started:parsed.started,browser:/(?:chromium|chrome)(?:-headless-shell)?$/.test(executable)};
     } catch(error) {if(['ENOENT','ESRCH','EACCES'].includes(error.code))return null;throw error;}
   }))).filter(Boolean);
 }
@@ -58,8 +70,11 @@ export class RoomNativeAccessibility {
     return surface;
   }
   async browserPageGeometry(page,viewport,browser,{signal}={}) {
+    if(signal?.aborted)throw new UserDomainRefusal('stale_reference');
     const binding=await this.displayBinding(viewport,browser);
+    if(signal?.aborted || this.surface!==binding)throw new UserDomainRefusal('stale_reference');
     const processes=await sliceProcesses();
+    if(signal?.aborted || this.surface!==binding)throw new UserDomainRefusal('stale_reference');
     const result=await this.native.execute({op:'browser_page_geometry',processes,
       browser_pid:page.browser_pid,window:page.window,css_width:page.css_width,css_height:page.css_height,dpr:page.dpr},binding.environment,signal);
     await this.prepare();

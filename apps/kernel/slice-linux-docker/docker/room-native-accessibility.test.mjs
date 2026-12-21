@@ -63,3 +63,34 @@ test('MP-11 Room slice binding forwards CHARIOX_BROWSER_DISPLAY_CODEC_DIR',()=>{
   if(prevCodecDir===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_CODEC_DIR;else process.env.CHARIOX_BROWSER_DISPLAY_CODEC_DIR=prevCodecDir;
  }
 });
+import {parseProcStat} from './room-native-accessibility.mjs';
+test('MP-11 parseProcStat rejects truncated or malformed /proc stat lines and preserves parenthesized comm names',()=>{
+ const valid='4242 (Web Content (1)) S 100 4242 4242 0 -1 4194304 1 0 0 0 1 1 0 0 20 0 1 0 987654 0 0';
+ assert.deepEqual(parseProcStat(valid),{parent:100,started:'987654'});
+ assert.equal(parseProcStat('4242 (missing-close S 100 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 987654'),null);
+ assert.equal(parseProcStat('4242 (short) S 100 1 1'),null);
+ assert.equal(parseProcStat('4242 (bad-ppid) S nope 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 987654'),null);
+ assert.equal(parseProcStat('4242 (empty-ppid) S  1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 987654'),null);
+ assert.equal(parseProcStat('4242 (bad-start) S 100 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 notnum'),null);
+});
+test('MP-11 browserPageGeometry refuses before native execute when signal is already aborted',async()=>{
+ const prevUid=process.getuid;
+ const prevSliceId=process.env.CHARIOX_SLICE_ID;
+ try {
+  process.getuid=()=>1001;
+  process.env.CHARIOX_SLICE_ID='slice-abort-test';
+  let executed=0;
+  const native=new RoomNativeAccessibility({execute:async()=>{executed++;return {ok:true};}});
+  native.runtime=null;
+  const abort=new AbortController();
+  abort.abort();
+  await assert.rejects(
+   native.browserPageGeometry({browser_pid:42,window:{x:0,y:0,width:100,height:100},css_width:1280,css_height:800,dpr:1},{desktop_pixel_width:1280,desktop_pixel_height:800},{},{signal:abort.signal}),
+   e=>e.code==='user_domain_stale_reference'
+  );
+  assert.equal(executed,0,'aborted browserPageGeometry must not invoke native execute');
+ } finally {
+  process.getuid=prevUid;
+  if(prevSliceId===undefined)delete process.env.CHARIOX_SLICE_ID;else process.env.CHARIOX_SLICE_ID=prevSliceId;
+ }
+});
