@@ -13,7 +13,12 @@ export function useEdgeSwipe(ref: RefObject<HTMLElement | null>, zone: "top" | "
       const touch = event.touches[0]
       // Chrome may adjust a nearby contact onto the strip. Only claim starts inside the bottom edge.
       if (zone === "bottom" && touch && touch.clientY < element.getBoundingClientRect().top) return cancel()
-      start = event.touches.length === 1 && touch && !(event.target as Element).closest("input,textarea,[contenteditable=true]") ? touch : null
+      // Quick Settings ("panel") allows vertical swipe-up starting on brightness/volume range sliders;
+      // horizontal drags cancel in move() so the slider keeps horizontal control.
+      const excluded = zone === "panel"
+        ? "input:not([type=range]),textarea,[contenteditable=true]"
+        : "input,textarea,[contenteditable=true]"
+      start = event.touches.length === 1 && touch && !(event.target as Element).closest(excluded) ? touch : null
       if (start && event.cancelable && zone !== "panel") event.preventDefault()
     }
     function move(event: TouchEvent) {
