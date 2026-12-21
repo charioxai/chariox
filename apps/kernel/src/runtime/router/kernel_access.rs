@@ -854,3 +854,85 @@ mod user_domain_admission_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod voice_settings_admission_tests {
+    use super::*;
+    use crate::local::{DictationCommand, DictationRequest, VoiceCommand, VoiceRequest};
+
+    /// Rows 1142–1143: the owner-agent exception covers only the non-secret settings commands, and
+    /// every Dictation/Voice request stays a human frontend request, so relay peers and any caller
+    /// other than the owner's own agent keep the same refusal.
+    #[test]
+    fn only_voice_settings_are_open_to_the_owners_agent_and_all_stay_human_frontend() {
+        let dictation = |command| LocalDaemonRequest::Dictation(DictationRequest { command });
+        let voice = |command| LocalDaemonRequest::Voice(VoiceRequest { command });
+        let settings = [
+            dictation(DictationCommand::Status),
+            dictation(DictationCommand::DownloadModel),
+            dictation(DictationCommand::SetService {
+                service: crate::local::DictationProvider::Openai,
+            }),
+            dictation(DictationCommand::ClearService),
+            dictation(DictationCommand::SetLanguages {
+                languages: vec!["es".into()],
+                auto_detect: false,
+            }),
+            voice(VoiceCommand::Status),
+            voice(VoiceCommand::DownloadModel),
+            voice(VoiceCommand::SetService {
+                service: crate::voice::VoiceProvider::Openai,
+            }),
+            voice(VoiceCommand::ClearService),
+            voice(VoiceCommand::SetVoice {
+                voice: Some("alloy".into()),
+            }),
+            voice(VoiceCommand::SetLanguage {
+                language: Some("es".into()),
+            }),
+        ];
+        let person_only = [
+            dictation(DictationCommand::AppendAudio {
+                upload_id: "u".into(),
+                offset: 0,
+                pcm_base64: String::new(),
+            }),
+            dictation(DictationCommand::TranscribePartial {
+                upload_id: "u".into(),
+                context: None,
+            }),
+            dictation(DictationCommand::Transcribe {
+                upload_id: "u".into(),
+                context: None,
+            }),
+            voice(VoiceCommand::SpeakText {
+                text: "hi".into(),
+                raw: false,
+                context: None,
+            }),
+            voice(VoiceCommand::SpeakAgentAnswer {
+                session_id: "s".into(),
+                agent_id: "a".into(),
+                prompt_id: None,
+            }),
+            voice(VoiceCommand::ReadAudioChunk {
+                utterance_id: "u".into(),
+                offset: 0,
+            }),
+            voice(VoiceCommand::CancelSpeak { utterance_id: None }),
+            voice(VoiceCommand::Capabilities),
+            voice(VoiceCommand::BindAppProvider {
+                installation_id: "i".into(),
+                provider_id: "p".into(),
+            }),
+        ];
+        for request in &settings {
+            assert!(is_human_frontend_request(request), "{request:?}");
+            assert!(voice_settings_open_to_agents(request), "{request:?}");
+        }
+        for request in &person_only {
+            assert!(is_human_frontend_request(request), "{request:?}");
+            assert!(!voice_settings_open_to_agents(request), "{request:?}");
+        }
+    }
+}
