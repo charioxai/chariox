@@ -61,6 +61,7 @@ export function useDockDrag(list: RefObject<HTMLUListElement | null>, dock: () =
     const startX = down.clientX, startY = down.clientY, pointer = down.pointerId
     let last: DockDrag | null = null
     let tiles: ReturnType<typeof restingTiles> = []
+    let blockingTouch = false
     // A mouse or pen drags at once; a finger first holds the tile, so a swipe across the tiles scrolls the dock (touch-action: pan-y).
     let held = down.pointerType !== "touch"
     const hold = held ? 0 : view.setTimeout(() => { held = true }, touchHoldMs)
@@ -73,7 +74,14 @@ export function useDockDrag(list: RefObject<HTMLUListElement | null>, dock: () =
       if (event.pointerId !== pointer) return
       if (!last && Math.hypot(event.clientX - startX, event.clientY - startY) < dragThreshold) return
       if (!held) { stop.current?.(); return }
-      if (!last) { view.getSelection()?.removeAllRanges(); tiles = restingTiles(list.current, app.id) }
+      if (!last) {
+        view.getSelection()?.removeAllRanges()
+        tiles = restingTiles(list.current, app.id)
+        if (down.pointerType === "touch" && !blockingTouch) {
+          blockingTouch = true
+          view.addEventListener("touchmove", keepStill, { capture: true, passive: false })
+        }
+      }
       const overDock = event.clientX <= dockRight() + dockReach
       last = { app, from, x: event.clientX, y: event.clientY, overDock, index: overDock ? dropIndex(tiles, event.clientY) : -1 }
       setDrag(last)
@@ -98,11 +106,14 @@ export function useDockDrag(list: RefObject<HTMLUListElement | null>, dock: () =
     }
     stop.current = () => {
       view.clearTimeout(hold)
-      view.removeEventListener("pointermove", move, true); view.removeEventListener("pointerup", end, true); view.removeEventListener("pointercancel", cancel, true); view.removeEventListener("touchmove", keepStill, true)
+      view.removeEventListener("pointermove", move, true); view.removeEventListener("pointerup", end, true); view.removeEventListener("pointercancel", cancel, true)
+      if (blockingTouch) {
+        blockingTouch = false
+        view.removeEventListener("touchmove", keepStill, true)
+      }
       stop.current = null
     }
     view.addEventListener("pointermove", move, true); view.addEventListener("pointerup", end, true); view.addEventListener("pointercancel", cancel, true)
-    view.addEventListener("touchmove", keepStill, { capture: true, passive: false })
   }, [list, dock, drop])
   return { drag, begin }
 }

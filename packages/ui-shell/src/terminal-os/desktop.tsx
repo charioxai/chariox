@@ -128,7 +128,7 @@ const DesktopHomeGrid = memo(function DesktopHomeGrid({ showStore, kept, badges,
       {tilesForDesktop.map(app => <div key={app.id} className="desktop-tile desktop-app-tile desktop-builtin-tile" data-desktop-builtin={app.id} data-kept={app.id === settingsApp.id || kept.includes(app.id)} role="button" tabIndex={0} aria-label={`Open ${tileLabel(app, badges[app.id] ?? 0, false, app.shortLabel ?? app.label)}`}
         onClick={() => onBuiltinOpen(app)}
         onKeyDown={event => { if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); onBuiltinOpen(app) } }}
-        onPointerDown={event => { if (app.id !== settingsApp.id) onBuiltinBeginDrag(app, "desktop", event) }}
+        onPointerDown={event => { if (!phone && app.id !== settingsApp.id) onBuiltinBeginDrag(app, "desktop", event) }}
         onContextMenu={event => { event.preventDefault(); onBuiltinMenu({ app, x: event.clientX, y: event.clientY, anchor: event.currentTarget, place: "desktop" }) }}>
         <AppTile app={app} />
         <TileBadge count={badges[app.id] ?? 0} />

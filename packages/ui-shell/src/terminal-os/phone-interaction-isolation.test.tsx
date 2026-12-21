@@ -2237,3 +2237,79 @@ test("1394 Wave 36: useEdgeSwipe measures frame height before mutating data-home
   await act(async () => tapButton(".phone-switcher-start", 3))
   assert.equal(startClicks, 1, "Switcher Start button must fire synchronously on clean touchend")
 })
+
+test("1394 Wave 37: phone Desktop tiles skip dock beginDrag and useDockDrag defers non-passive touchmove listener until drag starts", async t => {
+  const { Desktop } = await import("./desktop.js")
+  const { useDockDrag, touchHoldMs } = await import("./use-dock-drag.js")
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  const origAdd = window.addEventListener.bind(window)
+  const origRemove = window.removeEventListener.bind(window)
+  let nonPassiveTouchMoves = 0
+  let removedTouchMoves = 0
+  window.addEventListener = function (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) {
+    if (type === "touchmove" && typeof options === "object" && options?.passive === false) nonPassiveTouchMoves += 1
+    return origAdd(type, listener, options)
+  } as typeof window.addEventListener
+  window.removeEventListener = function (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) {
+    if (type === "touchmove") removedTouchMoves += 1
+    return origRemove(type, listener, options)
+  } as typeof window.removeEventListener
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.addEventListener = origAdd
+    window.removeEventListener = origRemove
+  })
+
+  // 1) Compact phone Desktop must not invoke builtins.beginDrag on pointerdown for non-Settings built-in tiles.
+  let dragStarts = 0
+  const desk = { id: "d1", name: "Desk 1", focusedWindowId: null, windows: [], splits: [] } as unknown as Parameters<typeof Desktop>[0]["desk"]
+  await act(async () => root.render(
+    <Desktop
+      favorites={{ projects: [], rooms: [], ordered: [] }}
+      favoriteActions={{} as never}
+      apps={[]}
+      openApp={() => {}}
+      builtins={{ kept: [], badges: {}, open: () => {}, menu: () => {}, beginDrag: () => { dragStarts += 1 } }}
+      desk={desk}
+      active
+      compact
+      actions={{} as never}
+      renderTab={() => null}
+      tabStatus={() => null}
+      tabLabel={() => ""}
+    />,
+  ))
+  const notifTile = host.querySelector<HTMLElement>('[data-desktop-builtin="notifications"]')!
+  assert.ok(notifTile, "expected notifications built-in tile")
+  const pd = new window.Event("pointerdown", { bubbles: true, cancelable: true })
+  Object.assign(pd, { button: 0, pointerId: 1, pointerType: "touch", clientX: 300, clientY: 350 })
+  notifTile.dispatchEvent(pd)
+  assert.equal(dragStarts, 0, "phone Desktop built-in tiles must not start dock drag on pointerdown")
+
+  // 2) useDockDrag must not register a non-passive touchmove listener on pointerdown; only after hold + drag threshold.
+  let beginFn: ((app: never, from: "desktop" | "dock", event: never) => void) | null = null
+  function DragHarness() {
+    const list = useRef<HTMLUListElement | null>(null)
+    const { begin } = useDockDrag(list, () => null, () => {})
+    beginFn = begin as typeof beginFn
+    return null
+  }
+  await act(async () => root.render(<DragHarness />))
+  const btn = document.createElement("button")
+  host.appendChild(btn)
+  beginFn!({ id: "notifications", label: "Notifications" } as never, "desktop", { button: 0, pointerId: 9, pointerType: "touch", clientX: 100, clientY: 100, currentTarget: btn } as never)
+  assert.equal(nonPassiveTouchMoves, 0, "pointerdown alone must not register a non-passive touchmove listener")
+  await new Promise(resolve => setTimeout(resolve, touchHoldMs + 25))
+  const pm = new window.Event("pointermove", { bubbles: true, cancelable: true })
+  Object.assign(pm, { pointerId: 9, clientX: 120, clientY: 120 })
+  await act(async () => { window.dispatchEvent(pm) })
+  assert.equal(nonPassiveTouchMoves, 1, "active touch drag registers the non-passive touchmove listener once drag engages")
+  const pu = new window.Event("pointerup", { bubbles: true, cancelable: true })
+  Object.assign(pu, { pointerId: 9, clientX: 120, clientY: 120 })
+  await act(async () => { window.dispatchEvent(pu) })
+  assert.equal(removedTouchMoves, 1, "ending touch drag removes the non-passive touchmove listener")
+})
