@@ -3941,6 +3941,15 @@ test('row 1106: mirror2 detects subtree non-passive wheel listeners, emits chari
   const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
 
   // 1. Verify observer DENY_ATTR strips untrusted page-supplied chariox-wheel attribute.
+
+test('Row 1320: font stacks re-scan timer keeps armed long poll parked when absent fonts are unchanged and wakes when absent fonts change', async () => {
+  const vm = await import('node:vm');
+  const { installMirror2 } = await import('./kernel-browser-mirror2-observer.mjs');
+  const observers = [], timers = [];
+  let now = 1000;
+  let currentAbsent = [];
+  class FakeMutationObserver { constructor(cb) { this.cb = cb; observers.push(this); } observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
   const mkEl = (tag, attrs = {}) => {
     const map = new Map(Object.entries(attrs));
     const el = {
@@ -5074,4 +5083,90 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     service.clear();
     clearInterval(service.expiry);
   }
+});
+
+      style: { cssText: '' },
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 100, top: 0, left: 0, right: 100, bottom: 100 }),
+    };
+    return el;
+  };
+  const html = mkEl('html'), body = mkEl('body'), p = mkEl('p', { class: 'a' });
+  html.childNodes.push(body); body.parentNode = html;
+  body.childNodes.push(p); p.parentNode = body;
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'Stacks Test', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getAnimations: () => [], getSelection: () => null, getElementsByTagName: () => [html, body, p],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc; body.ownerDocument = doc; p.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => now },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', getPropertyValue: () => '' }),
+    addEventListener() {}, removeEventListener() {}, URL, TextEncoder,
+    setTimeout: (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
+    clearTimeout: id => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; },
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  const runObserver = `(${installMirror2.toString()})(css => css, () => [], () => __getAbsent(), () => [])`;
+  win.__getAbsent = () => [...currentAbsent];
+  vm.runInNewContext(runObserver, win);
+  const obs = win.__charioxMirror2.get('s-r1320');
+
+  // 1. Initial snapshot defers absent-font scan and schedules the 400 ms stacks timer.
+  obs.snapshot([], {});
+  const stacksTimer1 = timers.find(t => t.ms === 400 && !t.cleared);
+  assert.ok(stacksTimer1, 'snapshot schedules 400 ms stacks timer');
+
+  // Arm waitDrain; when the 400 ms timer fires with unchanged absent fonts ([]), it must NOT wake waitDrain.
+  let settled1 = false;
+  const wait1 = obs.waitDrain(1500, false).then(d => { settled1 = true; return d; });
+  now += 450;
+  stacksTimer1.fn();
+  await new Promise(setImmediate);
+  assert.equal(settled1, false, 'unchanged absent fonts must not wake an armed long poll');
+
+  // 2. A class mutation introducing a new absent font schedules another 400 ms stacks scan;
+  // after draining the class mutation, the 400 ms scan DOES wake the armed long poll with the absent font op.
+  observers[0].cb([{ type: 'attributes', target: p, attributeName: 'class' }]);
+  const dMut = await wait1;
+  assert.equal(settled1, true);
+  assert.ok(dMut);
+
+  currentAbsent = ['MissingFont1320'];
+  const stacksTimer2 = timers.filter(t => t.ms === 400 && !t.cleared).at(-1);
+  assert.ok(stacksTimer2, 'class mutation schedules 400 ms stacks timer');
+  let settled2 = false;
+  const wait2 = obs.waitDrain(1500, false).then(d => { settled2 = true; return d; });
+  now += 450;
+  stacksTimer2.fn();
+  const dAbsent = await wait2;
+  assert.equal(settled2, true, 'changed absent fonts must wake the armed long poll');
+  const fontOp = dAbsent.ops.find(op => op.op === 'fonts');
+  assert.deepEqual(fontOp?.absent, ['MissingFont1320']);
+
+  // 3. Another class mutation with the SAME absent font list does NOT wake an armed long poll at 400 ms.
+  observers[0].cb([{ type: 'attributes', target: p, attributeName: 'class' }]);
+  obs.drain(false);
+  const stacksTimer3 = timers.filter(t => t.ms === 400 && !t.cleared).at(-1);
+  assert.ok(stacksTimer3);
+  let settled3 = false;
+  const wait3 = obs.waitDrain(1500, false).then(d => { settled3 = true; return d; });
+  now += 450;
+  stacksTimer3.fn();
+  await new Promise(setImmediate);
+  assert.equal(settled3, false, 'steady absent font list must not wake an armed long poll');
+
+  // Clean up wait3 via dispose.
+  obs.dispose();
+  await wait3;
 });

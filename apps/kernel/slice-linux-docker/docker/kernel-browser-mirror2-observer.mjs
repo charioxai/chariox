@@ -320,7 +320,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // content marks the scan stale, and the next drain after a short settle sweeps again (never per keystroke or click).
     let stacksDirty = false, stacksScannedAt = -Infinity, stacksMarkedAt = -Infinity, stacksTimer = 0;
     const stacksDue = () => stacksDirty && performance.now() - stacksScannedAt >= 400 && performance.now() - stacksMarkedAt >= 400;
-    const armStacks = () => { stacksTimer ||= setTimeout(() => { stacksTimer = 0; if (!stacksDirty) return; if (stacksDue()) wake(); else armStacks(); }, 400); };
+    const armStacks = () => { stacksTimer ||= setTimeout(() => { stacksTimer = 0; if (!stacksDirty) return; if (stacksDue()) { if (scanStacks()) wake(); } else armStacks(); }, 400); };
     const observer = new MutationObserver(list => {
       revision++;
       if (list.some(record => record.type === 'attributes' ? ['class', 'style', 'lang', 'face'].includes(record.attributeName) : record.type === 'childList' && record.addedNodes.length)) {
@@ -555,7 +555,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
+    const dispose = () => { continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -616,7 +616,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const forget = id => {
       const node = nodes.get(id);
       for (const child of kids.get(id) ?? []) forget(child);
-      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); stateNodes.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); reportedRequirements.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
+      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); stateNodes.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); reportedRequirements.delete(id); pendingAbsentRoots.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
       if (node) ids.delete(node);
     };
     // Mirrored form controls: property writes (value, checked, selectedIndex) make no mutation record.
@@ -1419,7 +1419,28 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // The viewer keeps such a Tab warm. A video or audio is an opaque tile, so only those are looked at.
     let reportedPlaying = false;
     const mediaPlaying = () => { for (const id of opaque) { const node = nodes.get(id); if (node?.isConnected && node.namespaceURI === HTML && (node.localName === 'video' || node.localName === 'audio') && !node.paused && !node.ended && node.readyState > 2) return true; } return false; };
-    const reportedRequirements = new Map(), absentKeys = new Map(), absentOf = new Map(), installedFamilies = new Map();
+    const reportedRequirements = new Map(), absentKeys = new Map(), absentOf = new Map(), installedFamilies = new Map(), pendingAbsentRoots = new Set();
+    const updateAbsentRoot = (id, root, key) => {
+      absentKeys.set(id, key);
+      const absent = absentFonts(root, installedFamilies);
+      const changed = JSON.stringify(absent) !== JSON.stringify(absentOf.get(id) ?? []);
+      absentOf.set(id, absent);
+      if (changed) pendingAbsentRoots.add(id);
+      return changed;
+    };
+    // Row 1320: run the deferred stacks scan before waking an armed long poll so an unchanged
+    // absent-font list does not trigger an empty delta round trip.
+    const scanStacks = () => {
+      stacksDirty = false; stacksScannedAt = performance.now();
+      let anyChanged = false;
+      for (const [id, root] of roots) {
+        if (root.nodeType !== 9) continue;
+        const required = fontRequirements(root, fontDescriptor, sha256), signature = JSON.stringify(required);
+        const key = `${signature}|${complete()}`;
+        if (updateAbsentRoot(id, root, key)) anyChanged = true;
+      }
+      return anyChanged;
+    };
     const fontOps = (ops, force = false, scanAbsent = true) => {
       const due = scanAbsent && stacksDue();
       if (due || (force && scanAbsent)) { stacksDirty = false; stacksScannedAt = performance.now(); }
@@ -1428,9 +1449,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (root.nodeType !== 9) continue;
         const required = fontRequirements(root, fontDescriptor, sha256), signature = JSON.stringify(required);
         // The stacks in use only settle with the document: sweep again when the requirements or completeness change.
-        const key = `${signature}|${complete()}`; let changed = false;
-        if (scanAbsent && (force || due || absentKeys.get(id) !== key)) { absentKeys.set(id, key); const absent = absentFonts(root, installedFamilies); changed = JSON.stringify(absent) !== JSON.stringify(absentOf.get(id) ?? []); absentOf.set(id, absent); }
-        if (force || changed || reportedRequirements.get(id) !== signature) { reportedRequirements.set(id, signature); const absent = absentOf.get(id) ?? []; ops.push(absent.length ? { op: 'fonts', id, required, absent } : { op: 'fonts', id, required }); }
+        const key = `${signature}|${complete()}`;
+        if (scanAbsent && (force || due || absentKeys.get(id) !== key)) updateAbsentRoot(id, root, key);
+        const absentChanged = pendingAbsentRoots.delete(id);
+        if (force || absentChanged || reportedRequirements.get(id) !== signature) { reportedRequirements.set(id, signature); const absent = absentOf.get(id) ?? []; ops.push(absent.length ? { op: 'fonts', id, required, absent } : { op: 'fonts', id, required }); }
       }
       return ops;
     };
@@ -1453,7 +1475,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const snapshot = (known = [], options = {}) => {
       retained = new Set(known); viewportFirst = options.viewport_first === true; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
       observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
-      clearTimeout(focusCheckTimer); focusCheckTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
+      clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // The producer fences the old epoch before calling snapshot. Reclaim the
@@ -2691,7 +2713,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       wake(); return true;
     };
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = (holdBulk = false) => fontsChanged() || stacksDue() || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuation !== null) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuation !== null) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. A change flagged

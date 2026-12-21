@@ -2016,6 +2016,16 @@ test("MP-08/MP-10: a focus event that leaves the reported focus unchanged keeps 
     } finally { connection.send = send; }
   }));
 
+test("Row 1320: deferred font stacks scan still wakes an armed long poll when a page actually has an absent font", () => mirrored(
+  '<p style="font-family: \'Row1320MissingFont\', sans-serif">hello</p>', async ({ next }) => {
+    const snap = await next();
+    assert.equal(snap.reset, true);
+    const packet = await next(1500);
+    const fontOp = packet.ops.find(op => op.op === "fonts" && Array.isArray(op.absent) && op.absent.length > 0);
+    assert.ok(fontOp, `Row 1320: expected deferred absent font op, got ${JSON.stringify(packet.ops).slice(0, 300)}`);
+    assert.ok(fontOp.absent.some(f => /Row1320MissingFont/i.test(JSON.stringify(f))), `Row 1320: missing font named in absent list: ${JSON.stringify(fontOp.absent)}`);
+  }, {}, { font_requirements: true, font_absent: true }));
+
 // Round 10 drop drill (DPR1, 3.3 s after reconnect): the web transport replays the credit that was in flight when the
 // socket dropped; the kernel answers the replay with the original run, which was still long-polling.
 test("MP-10: a credit replayed after a reconnect ends the original credit's long poll (answered now, not after its wait)", () => mirrored('<p id="x">one</p>', async ({ next, host, subscription_id, generation }) => {
