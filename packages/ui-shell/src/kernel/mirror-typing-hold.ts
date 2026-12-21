@@ -47,6 +47,7 @@ export class MirrorTypingHold {
   /** Typing is ordered by when it was typed, never by when it failed: tickets are taken in send order. */
   private ticket = 0
   private readonly inflight = new Set<number>()
+  private readonly slowTimers = new Set<ReturnType<typeof setTimeout>>()
   private readonly awaited = new WeakSet<Promise<void>>()
   private timer: ReturnType<typeof setTimeout> | null = null
   private flushing = false
@@ -106,25 +107,48 @@ export class MirrorTypingHold {
     if (isFocusChange(action) && !this.held.length) {
       const pin = issuedPin ?? this.options.pin?.(action), ticket = ++this.ticket
       this.inflight.add(ticket)
+      let queued = false
       try { return await send() } catch (error) {
-        if (!isTypingLinkFailure(error) && !unappliedMirrorInput(error)) throw error
+        if (!isTypingLinkFailure(error) && !unappliedMirrorInput(error)) {
+          if (!this.closed) this.dropDependentsOf(ticket, error)
+          throw error
+        }
         // One the link may have taken keeps its request: the replay reconciles that command's receipt and never clicks twice.
+        queued = true
         this.add(action, ticket, unappliedMirrorInput(error) || send.written?.() === false ? undefined : send, pin)
         return held
-      } finally { this.inflight.delete(ticket) }
+      } finally {
+        this.inflight.delete(ticket)
+        if (!queued && !this.closed) this.poke()
+      }
     }
     const ticket = ++this.ticket, pin = issuedPin ?? this.options.pin?.(action)
     if (this.held.length) { this.add(action, ticket, undefined, pin); return held }
     this.inflight.add(ticket)
-    let slowTimer: ReturnType<typeof setTimeout> | null = this.options.slowMs ? setTimeout(() => { slowTimer = null; this.slow++; this.report() }, this.options.slowMs) : null
+    let queued = false
+    let countedSlow = false
+    let slowTimer: ReturnType<typeof setTimeout> | null = this.options.slowMs ? setTimeout(() => {
+      if (slowTimer) this.slowTimers.delete(slowTimer)
+      slowTimer = null
+      if (this.closed) return
+      countedSlow = true
+      this.slow++
+      this.report()
+    }, this.options.slowMs) : null
+    if (slowTimer) this.slowTimers.add(slowTimer)
     try { return await send() } catch (error) {
-      if (error instanceof BrowserKernelRequestError && !unappliedMirrorInput(error) && !isTypingLinkFailure(error)) throw error
+      if (error instanceof BrowserKernelRequestError && !unappliedMirrorInput(error) && !isTypingLinkFailure(error)) {
+        if (!this.closed && action.kind === 'selection') this.dropDependentsOf(ticket, error)
+        throw error
+      }
+      queued = true
       this.add(action, ticket, unappliedMirrorInput(error) || send.written?.() === false ? undefined : send, pin)
       return held
     } finally {
       this.inflight.delete(ticket)
-      if (slowTimer) clearTimeout(slowTimer)
-      else if (this.options.slowMs) { this.slow--; this.report() }
+      if (slowTimer) { clearTimeout(slowTimer); this.slowTimers.delete(slowTimer) }
+      else if (countedSlow && !this.closed) { this.slow = Math.max(0, this.slow - 1); this.report() }
+      if (!queued && !this.closed) this.poke()
     }
   }
 
@@ -157,6 +181,9 @@ export class MirrorTypingHold {
   close(): void {
     this.closed = true
     this.held = []
+    this.slow = 0
+    for (const timer of this.slowTimers) clearTimeout(timer)
+    this.slowTimers.clear()
     this.report()
     for (const waiter of this.waiters.splice(0)) waiter.fail()
     if (this.timer) clearTimeout(this.timer)
