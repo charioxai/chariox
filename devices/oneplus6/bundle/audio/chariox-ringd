@@ -651,6 +651,9 @@ class CallVolumeController:
         self.route_settle_until = None
         self._media_before_call = None
         self._media_restore_pending = False
+        # The media level last seen while no call was on: at the call's start the HiFi sink is being swapped and a
+        # fresh read can fail (live 07:20Z).
+        self._media_pct = None
 
     def _load_state(self):
         defaults = {"earpiece": DEFAULT_CALL_VOLUME_PCT, "speaker": DEFAULT_CALL_VOLUME_PCT}
@@ -715,9 +718,9 @@ class CallVolumeController:
         self.audio_mode = new_mode
         if new_mode == 1 and prev_mode != 1:
             media_pct, _muted = self._read_wpctl()
-            self._media_before_call = media_pct
+            self._media_before_call = media_pct if media_pct is not None else self._media_pct
             self._media_restore_pending = False
-            self._log(f"chariox-ringd: call started; media volume was {media_pct}%")
+            self._log(f"chariox-ringd: call started; media volume was {self._media_before_call}%")
             self._refresh_card_route()
             route = self.active_route()
             pct = self.call_volumes[route]
@@ -768,6 +771,14 @@ class CallVolumeController:
         if self.audio_mode == 1:
             self._begin_route_settle()
 
+    def remember_media_level(self):
+        """Keeps the media level while no call is on, for the call's end to put back."""
+        if self.audio_mode == 1:
+            return
+        pct, _muted = self._read_wpctl()
+        if pct is not None:
+            self._media_pct = pct
+
     def maybe_run_pending_sync(self):
         if self.pending_sync_at is None:
             return
@@ -777,6 +788,7 @@ class CallVolumeController:
         if self.audio_mode != 1 and self._media_restore_pending:
             self._media_restore_pending = False
             self._write_wpctl(self._media_before_call, unmute=False)
+            self._media_pct = self._media_before_call
             self._log(f"chariox-ringd: media volume back to {self._media_before_call}% after the call")
             return
         if self.audio_mode == 1:
@@ -815,6 +827,7 @@ class CallVolumeController:
         base = 0 if (muted and step > 0) else cur_pct
         new_pct = max(0, min(100, base + step * MEDIA_STEP_PCT))
         self._write_wpctl(new_pct, unmute=(step > 0))
+        self._media_pct = new_pct
         self._show_osd("Volume", new_pct)
         self._log(f"chariox-ringd: media/ringer volume -> {new_pct}%")
         return new_pct
@@ -822,6 +835,7 @@ class CallVolumeController:
     def on_sink_change_event(self):
         """Sync Settings -> Sound (wpctl) changes during a call to hardware ALSA gain & storage."""
         if self.audio_mode != 1:
+            self.remember_media_level()
             return None
         now = self._clock()
         if self.pending_sync_at is not None and now < self.pending_sync_at:
@@ -1107,6 +1121,7 @@ def main():
         _, active_boot = list_modem_call_states()
         watchdog.ensure_healthy("startup", desired_mode=1 if (mode == 1 or active_boot) else 0)
         sync_callaudio_state()
+        vol_ctrl.remember_media_level()
     else:
         print("chariox-ringd: timed out waiting for PipeWire sound card; skipping callaudiod pre-warm", flush=True)
 

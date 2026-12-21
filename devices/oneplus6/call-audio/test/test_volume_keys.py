@@ -226,6 +226,41 @@ class VolumeKeysTest(unittest.TestCase):
         self.assertEqual(self.wpctl_pct, 65, "media is back at its level from before the call")
         self.assertEqual(ctrl.call_volumes["speaker"], 0, "the call level stays saved for the next call")
 
+    def test_row_1492_the_media_level_comes_back_even_when_the_call_start_read_fails(self):
+        # Live 07:20Z: at the call's AudioMode 1 the HiFi sink is being swapped, so `wpctl get-volume` reads nothing.
+        # The media level ringd last saw while idle is the one put back.
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"earpiece": 30, "speaker": 15}, f)
+        self.wpctl_pct = 65
+        ctrl = self.make_ctrl()
+        self.assertIsNone(ctrl.on_sink_change_event(), "an idle sink change is not a call level")
+        self.wpctl_pct = None  # the read at the call's start fails
+        self.card_route = "speaker"
+        ctrl.on_audio_mode(1)
+        self.wpctl_pct = 15
+        self.now += 2.0
+        ctrl.maybe_run_pending_sync()
+        ctrl.on_volume_key(-1)
+        self.card_route = None
+        ctrl.on_audio_mode(0)
+        self.now += 0.6
+        ctrl.maybe_run_pending_sync()
+        self.assertEqual(self.wpctl_pct, 65, "media is back at the level ringd last saw before the call")
+
+    def test_row_1492_a_media_volume_key_outside_a_call_is_the_level_kept(self):
+        self.wpctl_pct = 40
+        ctrl = self.make_ctrl()
+        ctrl.on_volume_key(-1)  # media 40 -> 35
+        self.wpctl_pct = None
+        self.card_route = "earpiece"
+        ctrl.on_audio_mode(1)
+        self.wpctl_pct = 30
+        self.card_route = None
+        ctrl.on_audio_mode(0)
+        self.now += 0.6
+        ctrl.maybe_run_pending_sync()
+        self.assertEqual(self.wpctl_pct, 35)
+
     def test_row_1491_speaker_route_opens_at_the_quietest_level(self):
         with open(VOICECALL_UCM_PATH, "r", encoding="utf-8") as f:
             ucm = f.read()
