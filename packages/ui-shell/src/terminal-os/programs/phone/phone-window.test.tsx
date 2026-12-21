@@ -1124,14 +1124,19 @@ test("Recents call detail hides raw agent-<hex> IDs in Instructions and docks bo
   const instructionText = detail.querySelector("[data-call-detail-instruction]")?.textContent ?? ""
   assert.doesNotMatch(instructionText, /agent-795369cf/i, "raw kernel agent-<hex> ID is hidden from call detail Instructions")
   assert.match(instructionText, /^An agent asks you to call \+491705550101: Listen carefully\./, "raw Agent agent-<hex> prefix reads naturally")
+  assert.equal(
+    host.querySelector(".phone-body")?.getAttribute("data-phone-view"),
+    "recent-detail",
+    "phone-body marks recent-detail view with data-phone-view",
+  )
   assert.match(
     phoneProgramStyles,
-    /\.phone-body:has\(> \.phone-recent-detail\) \+ \.phone-bottom-dock\s*\{[^}]*position:\s*static;/,
+    /\.phone-body\[data-phone-view="recent-detail"\] \+ \.phone-bottom-dock\s*\{[^}]*position:\s*static;/,
     "bottom nav dock flows statically below Recents call detail instead of floating over transcript/instructions",
   )
   assert.match(
     phoneProgramStyles,
-    /\.phone-body:has\(> \.phone-recent-detail\)\s*\{[^}]*scroll-padding-bottom:/,
+    /\.phone-body\[data-phone-view="recent-detail"\]\s*\{[^}]*scroll-padding-bottom:/,
     "Recents call detail body keeps explicit bottom scroll padding",
   )
 })

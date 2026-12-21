@@ -59,7 +59,7 @@ export function PhoneInCall({
   const isAgentHandled = call.handler.kind === "agent" || call.handler.kind === "message_taker"
 
   return (
-    <div className="phone-incall" data-phone-incall={call.call_id} data-call-state={call.state}>
+    <div className="phone-incall" data-phone-incall={call.call_id} data-call-state={call.state} data-has-keypad={keypadOpen && !isRingingIn ? "true" : undefined}>
       <CallerAvatar name={name} photo={photo} />
       <div className="phone-incall-head">
         <CallerHeading name={displayName} number={call.number} />

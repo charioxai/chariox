@@ -878,3 +878,10 @@ test("1365 Wave 17: RoomTerminalList.pause stops background polling and start re
     list.stop()
   }
 })
+
+test("1365 Wave 18: phoneProgramStyles replaces all :has() selectors with explicit data-phone-view and data-has-keypad attributes", () => {
+  assert.doesNotMatch(phoneProgramStyles, /:has\(/)
+  assert.match(phoneProgramStyles, /\.phone-body\[data-phone-view="recent-detail"\]/)
+  assert.match(phoneProgramStyles, /\.phone-body\[data-phone-view="incall"\]/)
+  assert.match(phoneProgramStyles, /\.phone-incall\[data-has-keypad="true"\]/)
+})

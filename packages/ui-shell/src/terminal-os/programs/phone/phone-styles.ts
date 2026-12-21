@@ -31,7 +31,7 @@ export const phoneProgramStyles = `
   pointer-events: none;
 }
 .terminal-os .phone-body-contacts + .phone-bottom-dock,
-.terminal-os .phone-body:has(> .phone-recent-detail) + .phone-bottom-dock {
+.terminal-os .phone-body[data-phone-view="recent-detail"] + .phone-bottom-dock {
   position: static;
   flex: none;
   margin-block: calc(var(--px) * 8) calc(var(--px) * 12);
@@ -162,11 +162,11 @@ export const phoneProgramStyles = `
 .terminal-os .phone-detail-section { display: grid; gap: calc(var(--px) * 4); min-width: 0; }
 .terminal-os .phone-detail-label { color: var(--muted); font-weight: 600; }
 .terminal-os .phone-detail-text { margin: 0; color: var(--ink); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
-.terminal-os .phone-body:has(> .phone-recent-detail) { padding-bottom: calc(var(--density-gap) * 3); scroll-padding-bottom: calc(var(--density-gap) * 3); }
+.terminal-os .phone-body[data-phone-view="recent-detail"] { padding-bottom: calc(var(--density-gap) * 3); scroll-padding-bottom: calc(var(--density-gap) * 3); }
 .terminal-os .phone-recent-detail .phone-transcript { max-height: none; }
-.terminal-os .phone-body:has(> .phone-incall) { padding-bottom: calc(24 * var(--px)); }
-.terminal-os .phone-body:has(> .phone-incall)::before { content: ""; flex: 1 0 0; }
-.terminal-os .phone-body:has(> .phone-incall)::after { content: ""; flex: 2 0 0; }
+.terminal-os .phone-body[data-phone-view="incall"] { padding-bottom: calc(24 * var(--px)); }
+.terminal-os .phone-body[data-phone-view="incall"]::before { content: ""; flex: 1 0 0; }
+.terminal-os .phone-body[data-phone-view="incall"]::after { content: ""; flex: 2 0 0; }
 .terminal-os .phone-incall { width: 100%; max-width: calc(var(--px) * 420); display: grid; grid-template-columns: minmax(0, 1fr); gap: calc(var(--density-gap) * 2); align-content: start; }
 .terminal-os .phone-incall-head { display: grid; min-width: 0; gap: var(--density-gap); text-align: center; padding-bottom: calc(var(--px) * 12); }
 .terminal-os .phone-incall-state { color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -192,19 +192,19 @@ export const phoneProgramStyles = `
   /* Scope to the Phone window so the shared button classes cannot shrink touch targets to a desktop row. */
   .terminal-os .phone-window :is(.phone-pill-tab, .phone-bottom-search, .phone-error-dismiss, .phone-error-action, .phone-dial-display button, .phone-list-toolbar button, .phone-row button, input:not([type="checkbox"])) { min-width: calc(var(--px) * 44); min-height: calc(var(--px) * 44); }
   .terminal-os .phone-body { padding: calc(var(--px) * 12) calc(var(--density-gap) * 2) calc(var(--px) * 116 + var(--prompt-h)); scroll-padding-bottom: calc(var(--px) * 116 + var(--prompt-h)); }
-  .terminal-os .phone-body:has(> .phone-recent-detail) { padding: calc(var(--px) * 12) calc(var(--density-gap) * 2) calc(var(--density-gap) * 3); scroll-padding-bottom: calc(var(--density-gap) * 3); }
+  .terminal-os .phone-body[data-phone-view="recent-detail"] { padding: calc(var(--px) * 12) calc(var(--density-gap) * 2) calc(var(--density-gap) * 3); scroll-padding-bottom: calc(var(--density-gap) * 3); }
   .terminal-os .phone-body-contacts + .phone-bottom-dock,
-  .terminal-os .phone-body:has(> .phone-recent-detail) + .phone-bottom-dock { margin-bottom: calc(var(--px) * 12 + max(var(--phone-prompt-reserve, var(--prompt-h)), var(--prompt-h))); }
+  .terminal-os .phone-body[data-phone-view="recent-detail"] + .phone-bottom-dock { margin-bottom: calc(var(--px) * 12 + max(var(--phone-prompt-reserve, var(--prompt-h)), var(--prompt-h))); }
   .terminal-os .phone-row { min-height: calc(var(--px) * 56); content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 56); }
   .terminal-os .phone-control-btn .icon { width: calc(28 * var(--px)); height: calc(28 * var(--px)); }
   /* The visual viewport can shrink independently of the page when the keyboard
      opens or the user zooms. Measure the space left below any audio notice. */
-  .terminal-os .call-layer .phone-body:has(> .phone-incall) { container: conversation / size; }
-  .terminal-os .phone-incall:has([data-incall-keypad]) { gap: var(--density-gap); }
-  .terminal-os .phone-incall:has([data-incall-keypad]) .contacts-avatar { width: calc(56 * var(--px)); height: calc(56 * var(--px)); }
+  .terminal-os .call-layer .phone-body[data-phone-view="incall"] { container: conversation / size; }
+  .terminal-os .phone-incall[data-has-keypad="true"] { gap: var(--density-gap); }
+  .terminal-os .phone-incall[data-has-keypad="true"] .contacts-avatar { width: calc(56 * var(--px)); height: calc(56 * var(--px)); }
 }
 @container conversation (max-height: 700px) {
-  .terminal-os .phone-incall:has([data-incall-keypad]) { gap: calc(4 * var(--px)); }
+  .terminal-os .phone-incall[data-has-keypad="true"] { gap: calc(4 * var(--px)); }
   .terminal-os .phone-incall-head { padding-bottom: 0; gap: calc(4 * var(--px)); }
   .terminal-os .phone-control-btn { width: calc(56 * var(--px)); }
   .terminal-os [data-incall-keypad] .phone-keypad { gap: calc(4 * var(--px)); }

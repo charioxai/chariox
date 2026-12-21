@@ -418,7 +418,10 @@ export function PhoneWindow({
         </div>
       ) : null}
 
-      <div className={`phone-body${isContactsTab ? " phone-body-contacts" : ""}`}>
+      <div
+        className={`phone-body${isContactsTab ? " phone-body-contacts" : ""}`}
+        data-phone-view={activeCall ? "incall" : tab !== "keypad" && recentEntry && !showRecentContact ? "recent-detail" : undefined}
+      >
         {activeCall ? (
           <PhoneInCall
             call={activeCall}
