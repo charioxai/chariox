@@ -788,13 +788,9 @@ impl KernelRuntimeState {
             .collect();
         let target_task = if approval_ids.is_empty() {
             None
-        } else if let Some(target_prompt) = target_prompt {
-            self.owned
-                .durable_state_store
-                .agent_turn_task(room, agent, target_prompt)?
-                .map(|task| task.task_id)
         } else {
-            Some(prompt_id.to_owned())
+            self.owned
+                .resolved_delivery_task_id(room, agent, target_prompt, prompt_id)?
         };
         let Some(target_task) = target_task else {
             return Ok(self

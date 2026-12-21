@@ -1918,6 +1918,213 @@ async fn row1062_outlived_payment_approval_rollback_and_inbox_read_bind_once() {
     f.state.shutdown_cleanup().await.unwrap();
 }
 
+#[tokio::test]
+async fn row1062_batched_outlived_payment_approval_binds_to_resumed_waiting_task() {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation, Registration};
+    crate::test_support::isolated_env_test!();
+    let login = card_room(SITE).await;
+    let f = &login.f;
+    unlock(f);
+    let _turn = running(f);
+    saved_card(f);
+    let payment = payment();
+    let agent = f.request.target_agent_id.clone().unwrap();
+    let first_task = asking_task(f);
+
+    // T1 asks to fill the card and ends while the payment card stays open (Row 1216).
+    assert!(call(f, PASTE, card_fill("number", Some(&payment)))
+        .await
+        .is_err());
+    let decision = card_decision(f).await;
+    let now = crate::session::unix_epoch_ms();
+    f.state
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Settle {
+            room: f.request.session_id.clone(),
+            agent: agent.clone(),
+            prompt: first_task.clone(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: true,
+            now,
+        })
+        .unwrap();
+
+    // T2 starts, registers a live source, yields on it, and settles into Waiting.
+    next_turn(f, "waiting-timer-task");
+    let second_task = asking_task(f);
+    assert_ne!(second_task, first_task);
+    f.state
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::RegisterObligation {
+            owner: "local".into(),
+            room: f.request.session_id.clone(),
+            agent: agent.clone(),
+            prompt: second_task.clone(),
+            run: Some(f.run.id().into()),
+            id: "timer-wake".into(),
+            kind: "timer".into(),
+            resource: Some("timer-wake".into()),
+            now: now + 1,
+        })
+        .unwrap();
+    f.state
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Subscribe {
+            task: second_task.clone(),
+            prompt: second_task.clone(),
+            registration: Registration {
+                id: "completion-timer-wake".into(),
+                task_id: second_task.clone(),
+                source_id: "timer-wake".into(),
+                obligation_id: Some("timer-wake".into()),
+                source_cursor: 0,
+                live: true,
+                peer: false,
+            },
+        })
+        .unwrap();
+    f.state
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Yield {
+            task: second_task.clone(),
+            prompt: second_task.clone(),
+            registrations: vec!["completion-timer-wake".into()],
+            cursor: 0,
+            deadline: Some(now + 60_000),
+            reason: "wait for timer".into(),
+            now: now + 2,
+        })
+        .unwrap();
+    f.state
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Settle {
+            room: f.request.session_id.clone(),
+            agent: agent.clone(),
+            prompt: second_task.clone(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now: now + 3,
+        })
+        .unwrap();
+    let session = f
+        .state
+        .owned
+        .session_store
+        .get_session(&f.request.session_id)
+        .unwrap();
+    f.state
+        .owned
+        .prompt_state_owner
+        .cancel_active_prompt_only(&session, &agent)
+        .unwrap();
+    let waiting = f
+        .state
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&f.request.session_id), Some(&agent))
+        .unwrap()
+        .into_iter()
+        .find(|t| t.task_id == second_task)
+        .unwrap();
+    assert_eq!(waiting.state, ExecutionState::Waiting);
+
+    // Timer completes (for T2) and owner approves T1's outlived payment card before delivery,
+    // so both inbox rows batch into one idle wake whose transport prompt resumes T2.
+    f.state
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::SourceOutcome {
+            room: f.request.session_id.clone(),
+            source: "timer-wake".into(),
+            occurrence: "timer-wake-fired".into(),
+            success: true,
+            public_answer: Some(json!({"label": "timer"})),
+            now: now + 4,
+        })
+        .unwrap();
+    answer_card(f, decision.id(), "allow", Some(PASSKEY))
+        .await
+        .unwrap();
+    f.state
+        .deliver_agent_inbox(&f.request.session_id, &agent)
+        .await
+        .unwrap();
+
+    let inbox = f
+        .state
+        .owned
+        .durable_state_store
+        .agent_inbox(&f.request.session_id, &agent, 0)
+        .unwrap();
+    let timer_row = inbox
+        .iter()
+        .find(|e| e.source_id == "timer-wake")
+        .expect("timer outcome in inbox");
+    let card_row = inbox
+        .iter()
+        .find(|e| e.source_id == decision.id())
+        .expect("payment card approval in inbox");
+    let batch_prompt = timer_row
+        .prompt_id
+        .clone()
+        .expect("batched delivery admits a transport prompt");
+    assert_eq!(
+        card_row.prompt_id.as_deref(),
+        Some(batch_prompt.as_str()),
+        "timer outcome and outlived payment approval must share one batched delivery prompt"
+    );
+    assert_ne!(
+        batch_prompt, second_task,
+        "delivery transport prompt differs from the resumed waiting task id"
+    );
+
+    // Starting the delivered prompt resumes T2 (keeping task_id == second_task, NOT batch_prompt).
+    let resumed_task = asking_task(f);
+    assert_eq!(
+        resumed_task, second_task,
+        "Operation::Begin resumes the waiting task T2 rather than creating a task named batch_prompt"
+    );
+
+    // T2 fills all card fields under the single approval without re-asking.
+    for (field, expected) in [
+        ("number", CARD_NUMBER),
+        ("expiry", "12/99"),
+        ("security_code", CARD_CODE),
+        ("name", "Ada Lovelace"),
+    ] {
+        let filled = call(f, PASTE, card_fill(field, Some(&payment))).await;
+        assert!(
+            filled.is_ok(),
+            "resumed waiting task T2 must fill {field} without asking again: {filled:?}"
+        );
+        no_card_data(&filled.unwrap().to_string());
+        assert_eq!(inserted(&login).as_deref(), Some(expected));
+        assert!(!card_pending(f));
+    }
+    let approvals = f.state.vault_browser_payment_approvals(&agent);
+    assert!(
+        approvals.iter().any(|a| a["id"] == decision.id()),
+        "resumed waiting task T2 must carry browser payment authority: {approvals:?}"
+    );
+
+    // A later unrelated turn T3 must still ask the owner again.
+    let _ = std::fs::remove_file(login.root.path().join("echo"));
+    next_turn(f, "after-batched-waiting-task");
+    let (asked_again, late_result) = card_use(f, "cancel", None, || {
+        call(f, PASTE, card_fill("number", Some(&payment)))
+    })
+    .await;
+    assert!(asked_again.is_some() && late_result.is_err() && inserted(&login).is_none());
+    f.state.shutdown_cleanup().await.unwrap();
+}
+
 // MP-08 / MP-09 / MP-10 / MP-11: one card pays at any site. The decision names the origin the
 // kernel observed, and a payment approved at one site fills nothing at another.
 #[tokio::test]

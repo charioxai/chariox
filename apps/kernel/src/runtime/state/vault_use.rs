@@ -716,28 +716,38 @@ impl KernelRuntimeOwnedState {
                     )
                 });
             // If a concurrent sweep already admitted the `after_turn` inbox row between
-            // `WakeOccurred` and `settle_vault_payment`, bind directly to that admitted turn.
+            // `WakeOccurred` and `settle_vault_payment`, bind directly to the task that
+            // actually runs that admitted delivery (including a waiting task resumed by batch).
             if awaiting_wake_delivery {
                 if let (Some(room), Some(agent)) = (session_id, agent_id) {
-                    if let Ok(events) = self.durable_state_store.agent_inbox(room, agent, 0) {
-                        if let Some(admitted) = events.into_iter().rev().find(|row| {
+                    let admitted = self
+                        .durable_state_store
+                        .agent_wake(interaction.id())
+                        .ok()
+                        .flatten()
+                        .and_then(|wake| wake.last_sequence)
+                        .and_then(|seq| {
+                            self.durable_state_store
+                                .agent_work_inbox_event(room, agent, seq, None)
+                                .ok()
+                                .flatten()
+                        })
+                        .filter(|row| {
                             row.source_id == interaction.id()
                                 && row.payload["after_turn"] == true
                                 && matches!(
                                     row.state.as_str(),
                                     "submitting" | "accepted" | "uncertain"
                                 )
-                        }) {
-                            let resolved_task = match admitted.target_prompt_id.as_deref() {
-                                Some(target_prompt) => self
-                                    .durable_state_store
-                                    .agent_turn_task(room, agent, target_prompt)
-                                    .ok()
-                                    .flatten()
-                                    .map(|task| task.task_id),
-                                None => admitted.prompt_id,
-                            };
-                            if let Some(resolved_task) = resolved_task {
+                        });
+                    if let Some(admitted) = admitted {
+                        if let Some(admitted_prompt) = admitted.prompt_id.as_deref() {
+                            if let Ok(Some(resolved_task)) = self.resolved_delivery_task_id(
+                                room,
+                                agent,
+                                admitted.target_prompt_id.as_deref(),
+                                admitted_prompt,
+                            ) {
                                 bound_task_id = resolved_task;
                                 awaiting_wake_delivery = false;
                             }
@@ -753,6 +763,35 @@ impl KernelRuntimeOwnedState {
                 expires_at: std::time::Instant::now() + VAULT_PAYMENT_APPROVAL_WINDOW,
             });
         }
+    }
+
+    /// Resolves the task id that runs an admitted inbox delivery:
+    /// - for a steer (`target_prompt`), the steered turn's task;
+    /// - for an idle delivery (`prompt_id`), any waiting task resumed by the batch
+    ///   (`pending_prompt_id == prompt_id` or already running `prompt_id`), else `prompt_id`
+    ///   itself (the new task `Operation::Begin` creates).
+    pub(super) fn resolved_delivery_task_id(
+        &self,
+        room: &str,
+        agent: &str,
+        target_prompt: Option<&str>,
+        prompt_id: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        if let Some(target_prompt) = target_prompt {
+            return Ok(self
+                .durable_state_store
+                .agent_turn_task(room, agent, target_prompt)?
+                .map(|task| task.task_id));
+        }
+        let tasks = self
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))?;
+        if let Some(resumed) = tasks.iter().find(|task| {
+            task.pending_prompt_id.as_deref() == Some(prompt_id) || task.prompt_id == prompt_id
+        }) {
+            return Ok(Some(resumed.task_id.clone()));
+        }
+        Ok(Some(prompt_id.to_owned()))
     }
 
     /// Binds outlived payment approvals (`awaiting_wake_delivery`) once to the task delivering or
