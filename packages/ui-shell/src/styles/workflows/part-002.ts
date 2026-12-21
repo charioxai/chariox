@@ -6,7 +6,7 @@ export const workflowStylesPart002 = `
 
 .workflow-trigger-row {
   gap: var(--tooltip-pad-inline);
-  cursor: default;
+  cursor: var(--cursor-default);
 }
 
 .workflow-empty-copy,

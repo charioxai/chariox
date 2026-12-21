@@ -9,7 +9,7 @@ export const workspacePickerStyles = `.workspace-picker-overlay {position: fixed
 .workspace-picker-option-list::-webkit-scrollbar-track {background: transparent;}
 .workspace-picker-option-list::-webkit-scrollbar-thumb {border-radius: calc(var(--px)*594);background: color-mix(in srgb, var(--accent) 42%, transparent);}
 .workspace-picker-option-list::-webkit-scrollbar-thumb:hover {background: color-mix(in srgb, var(--accent) 62%, transparent);}
-.workspace-picker-option-row {display: grid;min-width: 0;min-height: calc(var(--px)*24);grid-template-columns: calc(var(--px)*18) minmax(0, 1fr) minmax(0, 0.7fr);gap: var(--ap-kind);align-items: baseline;border: 0;border-radius: var(--tooltip-radius);padding: var(--px) var(--density-gap);color: var(--text);background: transparent;font: inherit;font-size: var(--ui-text);text-align: left;cursor: pointer;}
+.workspace-picker-option-row {display: grid;min-width: 0;min-height: calc(var(--px)*24);grid-template-columns: calc(var(--px)*18) minmax(0, 1fr) minmax(0, 0.7fr);gap: var(--ap-kind);align-items: baseline;border: 0;border-radius: var(--tooltip-radius);padding: var(--px) var(--density-gap);color: var(--text);background: transparent;font: inherit;font-size: var(--ui-text);text-align: left;cursor: var(--cursor-pointer);}
 .workspace-picker-option-marker {display: inline-grid;place-items: center;color: var(--accent);}
 .workspace-picker-option-label,
 .workspace-picker-option-detail {min-width: 0;overflow: hidden;text-overflow: ellipsis;white-space: nowrap;}

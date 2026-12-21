@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Whether the screen is narrow enough that the Desktop shows one window at a time.
 import { useEffect, useState } from "react"
+import { phoneMediaQuery } from "@chariox/terminal-os-model"
 
-export const compactScreen = "(max-width: 700px)"
+export const compactScreen = phoneMediaQuery
 const OVERLAY_PANEL_MAX_WIDTH = 960
 export const overlayPanelScreen = `(max-width: ${OVERLAY_PANEL_MAX_WIDTH}px)`
 

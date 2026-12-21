@@ -54,7 +54,7 @@ gap: var(--density-pad-block);
 padding: 0 var(--density-pad-inline);
 border-bottom: var(--rule);
 background: var(--panel);
-cursor: default;
+cursor: var(--cursor-default);
 user-select: none;
 touch-action: none;
 }
@@ -101,18 +101,18 @@ display: none;
 }
 .terminal-os .room-view-tabs .window-tab {
 flex: 0 1 auto;
-min-width: 72px;
+min-width: calc(var(--px)*72);
 gap: var(--density-pad-block);
 padding: 0 var(--density-pad-inline);
 height: 100%;
 border: 0;
-border-bottom: 2px solid transparent;
+border-bottom: calc(var(--px)*2) solid transparent;
 margin-bottom: 0;
 border-radius: 0;
 background: transparent;
 color: var(--muted);
 font-weight: 500;
-cursor: pointer;
+cursor: var(--cursor-pointer);
 transition: color 120ms ease, border-color 120ms ease;
 }
 .terminal-os .room-view-tabs .window-tab::before,
@@ -152,10 +152,10 @@ background: transparent;
 }
 .terminal-os .room-view-surface.view-dragging > .room-view-header {
 color: var(--muted);
-cursor: default;
+cursor: var(--cursor-default);
 }
 .terminal-os [data-view-tile].view-drop-target {
-outline: 2px solid var(--accent);
+outline: calc(var(--px)*2) solid var(--accent);
 outline-offset: -2px;
 }
 .terminal-os .room-view-surface.view-drop-target > .room-view-header {
@@ -168,7 +168,7 @@ z-index: 20;
 inset: 0;
 display: grid;
 place-items: center;
-border: 2px solid var(--accent);
+border: calc(var(--px)*2) solid var(--accent);
 background: color-mix(in srgb, var(--chrome) 85%, transparent);
 color: var(--ink);
 pointer-events: none;
@@ -201,34 +201,34 @@ align-self: stretch;
 border: 0;
 outline: none;
 background: transparent;
-cursor: row-resize;
+cursor: var(--cursor-row-resize);
 touch-action: none;
 }
 .terminal-os .room-view-separator[aria-orientation="vertical"] {
 background:
-linear-gradient(var(--line), var(--line)) no-repeat 50% 0 / 1px 100%,
+linear-gradient(var(--line), var(--line)) no-repeat 50% 0 / calc(var(--px)*1) 100%,
 linear-gradient(var(--line), var(--line)) no-repeat 0 calc(var(--density-row) + var(--density-pad-block) - 1px) / 100% 1px,
 var(--panel);
 }
 .terminal-os .room-view-separator[aria-orientation="vertical"]:hover,
 .terminal-os .room-view-separator[aria-orientation="vertical"]:active {
 background:
-linear-gradient(var(--accent), var(--accent)) no-repeat 50% 0 / 2px 100%,
+linear-gradient(var(--accent), var(--accent)) no-repeat 50% 0 / calc(var(--px)*2) 100%,
 linear-gradient(var(--line), var(--line)) no-repeat 0 calc(var(--density-row) + var(--density-pad-block) - 1px) / 100% 1px,
 var(--panel);
 }
 .terminal-os .shell.headers-hidden .room-view-separator[aria-orientation="vertical"] {
-background: linear-gradient(var(--line), var(--line)) no-repeat 50% 0 / 1px 100%, var(--panel);
+background: linear-gradient(var(--line), var(--line)) no-repeat 50% 0 / calc(var(--px)*1) 100%, var(--panel);
 }
 .terminal-os .room-view-separator[aria-orientation="horizontal"] {
-background: linear-gradient(var(--line), var(--line)) no-repeat 0 50% / 100% 1px;
+background: linear-gradient(var(--line), var(--line)) no-repeat 0 50% / 100% calc(var(--px)*1);
 }
 .terminal-os .room-view-separator[aria-orientation="horizontal"]:hover,
 .terminal-os .room-view-separator[aria-orientation="horizontal"]:active {
-background: linear-gradient(var(--accent), var(--accent)) no-repeat 0 50% / 100% 2px;
+background: linear-gradient(var(--accent), var(--accent)) no-repeat 0 50% / 100% calc(var(--px)*2);
 }
 .terminal-os .room-view-separator[data-room-view-split="main"] {
-cursor: col-resize;
+cursor: var(--cursor-col-resize);
 }
 .terminal-os .views-resizing {
 user-select: none;
@@ -269,11 +269,11 @@ gap: 0;
 min-width: 0;
 min-height: 0;
 }.terminal-os .multi-column > .room-view-separator {
-cursor: col-resize;
+cursor: var(--cursor-col-resize);
 }
 }
 .terminal-os .inner-panel-tabs .view-visible {
-border-left: 2px solid var(--accent);
+border-left: calc(var(--px)*2) solid var(--accent);
 }
 .terminal-os .room-collaborators-actions {
 display: flex;
@@ -316,7 +316,7 @@ height: var(--density-row-compact);
 line-height: 1.1;
 }
 .terminal-os .workspace-terminal .room-view-tabs .kernel-browser-tab-agent {
-gap: 3px;
+gap: calc(var(--px)*3);
 }
 @media (max-width: 700px) {
 .terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen):has(.secondary-view.view-focused .workspace-terminal) > :is(.main-view, .room-view-separator),

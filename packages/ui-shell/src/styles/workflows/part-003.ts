@@ -20,7 +20,7 @@ export const workflowStylesPart003 = `
   gap: var(--density-gap);
   align-items: start;
   padding: var(--density-pad-block) 0;
-  cursor: pointer;
+  cursor: var(--cursor-pointer);
 }
 
 .workflow-extension-toggle input {
