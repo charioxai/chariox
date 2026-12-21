@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Account grants are signed by the account service. The relay has only
 //! verification keys and a local policy for its public address and realms.
@@ -22,9 +23,16 @@ pub struct AccountIssuer {
 impl AccountIssuer {
     /// Clients and relays use the same address rules for an account grant.
     pub fn parse_audience(audience: &str) -> Result<url::Url, String> {
+        let has_explicit_authority = audience
+            .strip_prefix("wss://")
+            .or_else(|| audience.strip_prefix("ws://"))
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with(['/', '\\']));
         let url = url::Url::parse(audience).map_err(|_| "Invalid relay public URL")?;
         let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        if !(url.scheme() == "wss" || (loopback && url.scheme() == "ws"))
+        if !has_explicit_authority
+            || !(url.scheme() == "wss" || (loopback && url.scheme() == "ws"))
+            || url.cannot_be_a_base()
+            || url.host_str().is_none()
             || !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -229,8 +237,13 @@ mod tests {
             "wss://user@relay.example.test",
             "https://example.test",
             "wss://example.test?test",
+            "wss:relay.example.test",
+            "wss:///ws",
         ] {
-            assert!(AccountIssuer::parse(ISSUER, &public, url, "realm-1").is_err());
+            assert!(
+                AccountIssuer::parse(ISSUER, &public, url, "realm-1").is_err(),
+                "expected invalid relay URL to be refused: {url}"
+            );
         }
         assert!(AccountIssuer::parse(ISSUER, "", URL, "realm-1").is_err());
         assert!(AccountIssuer::parse(ISSUER, &public, URL, "").is_err());
