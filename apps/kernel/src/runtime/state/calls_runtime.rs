@@ -1197,7 +1197,7 @@ impl KernelRuntimeState {
         let who = call_peer_label(call);
         let notice = crate::runtime::person_inbox::PersonNotice {
             title: format!("Call with {who}: live voice couldn't start"),
-            body: Some(failure),
+            body: Some(live_voice_failure_notice_body(&failure)),
             link: None,
             priority: Default::default(),
         };
@@ -1222,7 +1222,24 @@ impl KernelRuntimeState {
             );
         }
     }
+}
 
+fn live_voice_failure_notice_body(failure: &str) -> String {
+    let trimmed = failure.trim();
+    if trimmed.is_empty() {
+        return "Live voice was unavailable, so the phone's voice was used. Fix in Settings → Voice."
+            .to_owned();
+    }
+    if trimmed.contains("Settings → Voice") || trimmed.contains("Settings -> Voice") {
+        trimmed.to_owned()
+    } else if trimmed.ends_with(['.', '!', '?']) {
+        format!("{trimmed} Fix in Settings → Voice.")
+    } else {
+        format!("{trimmed}. Fix in Settings → Voice.")
+    }
+}
+
+impl KernelRuntimeState {
     /// Stores a call's audit row and transcript; a failed write is logged (the call goes on).
     pub(super) fn store_call(&self, call: &CallSnapshot, lines: &[CallTranscriptLine]) {
         if let Err(error) = self.owned.durable_state_store.save_call(call, lines) {
@@ -1861,5 +1878,19 @@ mod card_copy_tests {
             "+4930"
         );
         assert_eq!(card_copy(CALL_CARD_TYPE, "message", &[]), "Incoming call");
+    }
+
+    #[test]
+    fn row1364_live_voice_failure_notice_preserves_reason_and_points_to_voice_settings() {
+        let connection_failure = "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used.";
+        assert_eq!(
+            live_voice_failure_notice_body(connection_failure),
+            "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used. Fix in Settings → Voice."
+        );
+        let already_points = "Live voice was unavailable: Save your OpenAI API key in Settings → Voice to use its live voice. The phone's voice was used.";
+        assert_eq!(
+            live_voice_failure_notice_body(already_points),
+            already_points
+        );
     }
 }

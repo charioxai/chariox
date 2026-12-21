@@ -765,9 +765,10 @@ pub(super) fn reason(error: &DaemonError) -> String {
     }
 }
 
-/// True when a live-voice failure reason is already plain-word account/key guidance the person can act on.
-/// Network, transport, and raw service errors stay in logs only.
-fn is_actionable_account_reason(reason: &str) -> bool {
+/// True when a live-voice failure reason is already plain-word guidance the person can read and act on
+/// (account/key problems as well as plain connection or service failure summaries from `voice_capabilities::duplex`).
+/// Raw transport errors, socket URLs, and internal jargon stay in logs only.
+fn is_person_facing_reason(reason: &str) -> bool {
     let trimmed = reason.trim();
     if trimmed.is_empty() {
         return false;
@@ -781,6 +782,15 @@ fn is_actionable_account_reason(reason: &str) -> bool {
         "bounded recovery",
         "ws://",
         "wss://",
+        "http://",
+        "https://",
+        "127.0.0.1",
+        "localhost",
+        "os error",
+        "connection refused",
+        "broken pipe",
+        "tungstenite",
+        "tokio",
     ] {
         if lower.contains(forbidden) {
             return false;
@@ -790,18 +800,36 @@ fn is_actionable_account_reason(reason: &str) -> bool {
         || trimmed.starts_with("OpenAI refused the saved API key.")
         || trimmed.starts_with("OpenAI is limiting requests from this account.")
         || trimmed.starts_with("This OpenAI account cannot use the live voice model.")
+        || trimmed.starts_with("OpenAI ended the live voice:")
         || trimmed.starts_with("The speech service rejected the API key.")
         || trimmed.starts_with("The speech service refused the call:")
         || trimmed.starts_with("The speech service API key")
+        || trimmed.starts_with("Could not connect to live voice.")
+        || trimmed.starts_with("Could not prepare the live voice connection.")
+        || trimmed.starts_with("Could not send audio to live voice.")
+        || trimmed.starts_with("Could not send call guidance to live voice.")
+        || trimmed.starts_with("Could not send the reply to live voice.")
+        || trimmed.starts_with("Could not interrupt live voice.")
+        || trimmed.starts_with("The live voice address is invalid.")
+        || trimmed.starts_with("The live voice ")
         || trimmed.contains("Settings → Voice")
+}
+
+fn ensure_sentence_punct(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.ends_with(['.', '!', '?']) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.")
+    }
 }
 
 /// Person-facing note when live voice could not start before the call began.
 pub(super) fn fallback_on_start_note(reason: &str) -> String {
-    if is_actionable_account_reason(reason) {
+    if is_person_facing_reason(reason) {
         format!(
             "Live voice was unavailable: {} The phone's voice was used.",
-            reason.trim()
+            ensure_sentence_punct(reason)
         )
     } else {
         "Live voice was unavailable, so the phone's voice was used.".to_owned()
@@ -810,10 +838,10 @@ pub(super) fn fallback_on_start_note(reason: &str) -> String {
 
 /// Person-facing note when live voice stopped during an active call and the phone's voice took over.
 pub(super) fn fallback_mid_call_note(reason: &str) -> String {
-    if is_actionable_account_reason(reason) {
+    if is_person_facing_reason(reason) {
         format!(
             "Live voice stopped: {} The phone's voice took over.",
-            reason.trim()
+            ensure_sentence_punct(reason)
         )
     } else {
         "Live voice stopped, so the phone's voice took over.".to_owned()

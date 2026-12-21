@@ -1265,7 +1265,7 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
     let fallback = open.audit.voice_fallback.as_deref().unwrap_or_default();
     assert_eq!(
         fallback,
-        "Live voice was unavailable, so the phone's voice was used."
+        "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used."
     );
     let lines = phone.service.lines(&call_id, 0);
     let note = lines
@@ -1274,9 +1274,15 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
         .expect("transcript fallback note");
     assert_eq!(
         note.text,
-        "Live voice was unavailable, so the phone's voice was used."
+        "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used."
     );
-    for forbidden in ["kernel", "duplex speech", "voice_duplex", "ws://"] {
+    for forbidden in [
+        "kernel",
+        "duplex speech",
+        "voice_duplex",
+        "ws://",
+        "127.0.0.1",
+    ] {
         assert!(
             !fallback.to_ascii_lowercase().contains(forbidden),
             "fallback leaked {forbidden:?}: {fallback:?}"
@@ -1308,10 +1314,51 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
         fallback2,
         "Live voice stopped, so the phone's voice took over."
     );
-    for forbidden in ["kernel", "duplex speech", "voice_duplex", "ws://"] {
+    for forbidden in [
+        "kernel",
+        "duplex speech",
+        "voice_duplex",
+        "ws://",
+        "127.0.0.1",
+    ] {
         assert!(
             !fallback2.to_ascii_lowercase().contains(forbidden),
             "mid-call fallback leaked {forbidden:?}: {fallback2:?}"
+        );
+    }
+}
+
+#[test]
+fn row1364_fallback_notes_preserve_plain_connection_reasons_and_hide_internal_jargon() {
+    assert_eq!(
+        super::live_voice::fallback_on_start_note(
+            "Could not connect to live voice. Check your connection and API key."
+        ),
+        "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used."
+    );
+    assert_eq!(
+        super::live_voice::fallback_on_start_note("Could not prepare the live voice connection."),
+        "Live voice was unavailable: Could not prepare the live voice connection. The phone's voice was used."
+    );
+    assert_eq!(
+        super::live_voice::fallback_mid_call_note("OpenAI ended the live voice: session expired"),
+        "Live voice stopped: OpenAI ended the live voice: session expired. The phone's voice took over."
+    );
+    for raw in [
+        "",
+        "ws://127.0.0.1:9999/v1/realtime failed: Connection refused (os error 111)",
+        "kernel duplex speech error: voice_duplex_closed",
+        "unexpected tungstenite frame",
+    ] {
+        assert_eq!(
+            super::live_voice::fallback_on_start_note(raw),
+            "Live voice was unavailable, so the phone's voice was used.",
+            "raw start reason must collapse: {raw:?}"
+        );
+        assert_eq!(
+            super::live_voice::fallback_mid_call_note(raw),
+            "Live voice stopped, so the phone's voice took over.",
+            "raw mid-call reason must collapse: {raw:?}"
         );
     }
 }
