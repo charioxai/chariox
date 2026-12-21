@@ -90,7 +90,7 @@ export function HttpTriggerFields({ records, publication, add, disabled = false,
   </>
 }
 
-const modes = [["every-minute", "Every minute"], ["every-5-minutes", "Every 5 minutes"], ["hourly", "Hourly"], ["daily", "Daily"], ["weekdays", "Weekdays"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["custom-interval", "Custom interval"], ["advanced-cron", "Advanced cron"]] as const
+const modes = [["every-minute", "Every minute"], ["every-5-minutes", "Every 5 minutes"], ["every-hour", "Every hour"], ["daily", "Daily"], ["weekdays", "Weekdays"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["custom-interval", "Custom interval"], ["advanced-cron", "Advanced cron"]] as const
 const days = [["1", "Mon"], ["2", "Tue"], ["3", "Wed"], ["4", "Thu"], ["5", "Fri"], ["6", "Sat"], ["0", "Sun"]] as const
 
 /** The schedule fields of a workflow entry point and of an agent. */
