@@ -20,7 +20,7 @@ pub(super) fn read_state(root: &Path) -> Result<PersistedTransferState, DaemonEr
             .map_err(|_| transfer_error("parse managed context transfer state"))?,
         None => PersistedTransferState::default(),
     };
-    if !matches!(state.schema_version, 1..=6) {
+    if !matches!(state.schema_version, 3..=6) {
         return Err(transfer_error(format!(
             "unsupported managed context transfer state version {}",
             state.schema_version

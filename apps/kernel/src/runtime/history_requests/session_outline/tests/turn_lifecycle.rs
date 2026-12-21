@@ -1192,7 +1192,7 @@ fn outline_turn_uses_transcript_admission_for_provider_status() {
 }
 
 #[test]
-fn outline_turn_suppresses_sparse_legacy_reimport_of_keyed_delta() {
+fn outline_turn_concatenates_attributed_keyed_deltas() {
     let context = HistoryEventTurnContext {
         session_id: Some("session-1".to_string()),
         agent_id: Some("agent-1".to_string()),
@@ -1216,7 +1216,6 @@ fn outline_turn_suppresses_sparse_legacy_reimport_of_keyed_delta() {
         "TED",
     ];
     let mut events = vec![prompt.clone()];
-    let mut final_entry = None;
     for (index, text) in chunks.iter().enumerate() {
         let mut entry = SessionHistoryEntry::provider_output(
             "session-1",
@@ -1227,20 +1226,12 @@ fn outline_turn_suppresses_sparse_legacy_reimport_of_keyed_delta() {
             *text,
         );
         entry.timestamp_ms = 42;
-        if index == chunks.len() - 1 {
-            final_entry = Some(entry.clone());
-        }
         events.push(HistoryEvent::transcript(
             index as u64 + 2,
             &entry,
             context.clone(),
         ));
     }
-    events.push(HistoryEvent::transcript(
-        chunks.len() as u64 + 2,
-        &final_entry.expect("final chunk should exist"),
-        HistoryEventTurnContext::default(),
-    ));
 
     let turn = outline_turn_from_events(&prompt, events, false).expect("turn should be outlined");
     let output = turn

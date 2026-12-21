@@ -194,3 +194,104 @@ async fn leased_archived_rooms_scenario() {
 
     fixture.stop().await;
 }
+
+#[test]
+fn leased_agent_forwards_room_history_read_with_event_ref_home() {
+    run_test(leased_room_history_read_scenario);
+}
+
+async fn leased_room_history_read_scenario() {
+    std::env::set_var("CHARIOX_ROOM_AGENT_TOOLS", "1");
+    let mut fixture = LiveWorker::start().await;
+    let (_worker_state, worker) = start_agent_worker(&mut fixture).await;
+    std::env::remove_var("CHARIOX_ROOM_AGENT_TOOLS");
+    wait_for_agent_worker(&fixture).await;
+    let marker = "wave3-leased-history-read-marker-9241";
+    let leased = launch_leased_room_provider(&fixture, &worker, marker).await;
+    let auth_token = worker
+        .runtime_state
+        .runtime_mcp_auth_token_for_provider_run(&leased.worker_provider_run_id)
+        .expect("leased worker run auth token");
+
+    let search = worker
+        .dispatch_authenticated_runtime_tool_call(
+            &auth_token,
+            "chariox.history.search",
+            json!({ "query": marker }),
+        )
+        .await
+        .expect("leased provider history search must forward home");
+    assert!(search.ok, "search payload: {:?}", search.payload);
+    let event_ref = search.payload["hits"]
+        .as_array()
+        .and_then(|hits| hits.first())
+        .and_then(|hit| hit["event_ref"].as_str())
+        .expect("leased search must return an event_ref for the prompt")
+        .to_string();
+
+    // Provider -> worker -> live relay -> home using the advertised chariox.history.read event_ref contract.
+    let read = worker
+        .dispatch_authenticated_runtime_tool_call(
+            &auth_token,
+            "chariox.history.read",
+            json!({ "event_ref": &event_ref }),
+        )
+        .await
+        .expect("leased provider chariox.history.read must preserve event_ref across forwarding");
+    assert!(read.ok, "history read payload: {:?}", read.payload);
+    assert_eq!(read.payload["event"]["event_ref"], event_ref);
+    assert!(
+        read.payload["event"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(marker)),
+        "history read must return the prompt text: {:?}",
+        read.payload
+    );
+
+    // Home forwarding also accepts canonical META_TURN_BLOB_TOOL with event_ref when room tools are enabled.
+    let worker_run = worker
+        .app
+        .lock()
+        .await
+        .providers()
+        .get_run(&leased.worker_provider_run_id)
+        .expect("leased worker run")
+        .clone();
+    let context = worker
+        .runtime_state
+        .leased_forward_context(&worker_run)
+        .await
+        .expect("leased forward context lookup")
+        .expect("worker run must have a live leased forward context");
+    let home_for_leased = fixture.home.with_relay_peer_authority(
+        crate::runtime::relay_peer_authority::test_peer_authority("agent-worker"),
+    );
+    let forwarded_canonical = Box::pin(home_for_leased.dispatch_forwarded_meta_runtime_tool_call(
+        context,
+        crate::transport::runtime_tools::META_TURN_BLOB_TOOL.into(),
+        json!({ "event_ref": &event_ref }),
+    ))
+    .await
+    .expect("forwarded canonical turn_blob from leased provider must resolve RoomHistoryReadArgs");
+    assert!(
+        forwarded_canonical.ok,
+        "forwarded canonical payload: {:?}",
+        forwarded_canonical.payload
+    );
+    assert_eq!(forwarded_canonical.payload["event"]["event_ref"], event_ref);
+
+    // The removed blob_id/event_ref alias stays gone: chariox.history.read strictly rejects blob_id.
+    let rejected = worker
+        .dispatch_authenticated_runtime_tool_call(
+            &auth_token,
+            "chariox.history.read",
+            json!({ "blob_id": &event_ref }),
+        )
+        .await;
+    assert!(
+        rejected.is_err(),
+        "chariox.history.read must reject blob_id without restoring the removed alias: {rejected:?}"
+    );
+
+    fixture.stop().await;
+}

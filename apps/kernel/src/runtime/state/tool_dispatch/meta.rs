@@ -21,25 +21,25 @@ use crate::transport::runtime_tools::{
     MetaWorkflowCodeUpdateArgs, MetaWorkflowCodeValidateArgs, MetaWorkflowRegistryAddArgs,
     MetaWorkflowRegistryAddFromWorkflowArgs, MetaWorkflowRegistryDeleteArgs,
     MetaWorkflowRegistryGetArgs, MetaWorkflowRegistryListArgs, MetaWorkflowRegistryLoadArgs,
-    MetaWorkflowRegistryRunArgs, RuntimeToolResult, META_ACK_EVENT_TOOL, META_COMMAND_DOCS_TOOL,
-    META_COMPLETE_TASK_TOOL, META_EVENT_KINDS, META_LIST_COMMANDS_TOOL, META_LIST_EVENTS_TOOL,
-    META_LIST_GUIDES_TOOL, META_LIST_SUBSCRIPTIONS_TOOL, META_MARK_BLOCKED_TOOL,
-    META_POLL_TRACE_TOOL, META_READ_EVENT_TOOL, META_READ_GUIDE_TOOL, META_READ_PLAN_TOOL,
-    META_READ_TASK_TOOL, META_RUN_COMMAND_TOOL, META_SEARCH_COMMANDS_TOOL, META_SEARCH_GUIDES_TOOL,
-    META_SESSION_OVERVIEW_TOOL, META_SUBSCRIBE_EVENTS_TOOL, META_SUBSCRIBE_TRACE_TOOL,
-    META_TURN_BLOB_TOOL, META_TURN_OVERVIEW_TOOL, META_UNSUBSCRIBE_EVENTS_TOOL,
-    META_UNSUBSCRIBE_TRACE_TOOL, META_UPDATE_PLAN_TOOL, META_UPDATE_TASK_TOOL,
-    META_WAIT_TRACE_TOOL, META_WORKFLOW_CODE_APPLY_TOOL, META_WORKFLOW_CODE_CANVAS_CONTRACT_TOOL,
-    META_WORKFLOW_CODE_CREATE_TOOL, META_WORKFLOW_CODE_DELETE_TOOL, META_WORKFLOW_CODE_EXPORT_TOOL,
-    META_WORKFLOW_CODE_IMPORT_TOOL, META_WORKFLOW_CODE_LIST_TOOL,
-    META_WORKFLOW_CODE_PACKAGE_EXPORT_TOOL, META_WORKFLOW_CODE_PACKAGE_IMPORT_TOOL,
-    META_WORKFLOW_CODE_READ_TOOL, META_WORKFLOW_CODE_RUN_TOOL,
-    META_WORKFLOW_CODE_SOURCE_EXPORT_DIRECTORY_TOOL, META_WORKFLOW_CODE_SOURCE_EXPORT_TOOL,
-    META_WORKFLOW_CODE_UPDATE_TOOL, META_WORKFLOW_CODE_VALIDATE_TOOL,
-    META_WORKFLOW_REGISTRY_ADD_FROM_WORKFLOW_TOOL, META_WORKFLOW_REGISTRY_ADD_TOOL,
-    META_WORKFLOW_REGISTRY_DELETE_TOOL, META_WORKFLOW_REGISTRY_GET_TOOL,
-    META_WORKFLOW_REGISTRY_LIST_TOOL, META_WORKFLOW_REGISTRY_LOAD_TOOL,
-    META_WORKFLOW_REGISTRY_RUN_TOOL,
+    MetaWorkflowRegistryRunArgs, RoomHistoryReadArgs, RuntimeToolResult, META_ACK_EVENT_TOOL,
+    META_COMMAND_DOCS_TOOL, META_COMPLETE_TASK_TOOL, META_EVENT_KINDS, META_LIST_COMMANDS_TOOL,
+    META_LIST_EVENTS_TOOL, META_LIST_GUIDES_TOOL, META_LIST_SUBSCRIPTIONS_TOOL,
+    META_MARK_BLOCKED_TOOL, META_POLL_TRACE_TOOL, META_READ_EVENT_TOOL, META_READ_GUIDE_TOOL,
+    META_READ_PLAN_TOOL, META_READ_TASK_TOOL, META_RUN_COMMAND_TOOL, META_SEARCH_COMMANDS_TOOL,
+    META_SEARCH_GUIDES_TOOL, META_SESSION_OVERVIEW_TOOL, META_SUBSCRIBE_EVENTS_TOOL,
+    META_SUBSCRIBE_TRACE_TOOL, META_TURN_BLOB_TOOL, META_TURN_OVERVIEW_TOOL,
+    META_UNSUBSCRIBE_EVENTS_TOOL, META_UNSUBSCRIBE_TRACE_TOOL, META_UPDATE_PLAN_TOOL,
+    META_UPDATE_TASK_TOOL, META_WAIT_TRACE_TOOL, META_WORKFLOW_CODE_APPLY_TOOL,
+    META_WORKFLOW_CODE_CANVAS_CONTRACT_TOOL, META_WORKFLOW_CODE_CREATE_TOOL,
+    META_WORKFLOW_CODE_DELETE_TOOL, META_WORKFLOW_CODE_EXPORT_TOOL, META_WORKFLOW_CODE_IMPORT_TOOL,
+    META_WORKFLOW_CODE_LIST_TOOL, META_WORKFLOW_CODE_PACKAGE_EXPORT_TOOL,
+    META_WORKFLOW_CODE_PACKAGE_IMPORT_TOOL, META_WORKFLOW_CODE_READ_TOOL,
+    META_WORKFLOW_CODE_RUN_TOOL, META_WORKFLOW_CODE_SOURCE_EXPORT_DIRECTORY_TOOL,
+    META_WORKFLOW_CODE_SOURCE_EXPORT_TOOL, META_WORKFLOW_CODE_UPDATE_TOOL,
+    META_WORKFLOW_CODE_VALIDATE_TOOL, META_WORKFLOW_REGISTRY_ADD_FROM_WORKFLOW_TOOL,
+    META_WORKFLOW_REGISTRY_ADD_TOOL, META_WORKFLOW_REGISTRY_DELETE_TOOL,
+    META_WORKFLOW_REGISTRY_GET_TOOL, META_WORKFLOW_REGISTRY_LIST_TOOL,
+    META_WORKFLOW_REGISTRY_LOAD_TOOL, META_WORKFLOW_REGISTRY_RUN_TOOL,
 };
 
 impl KernelRuntimeState {
@@ -107,7 +107,7 @@ impl KernelRuntimeState {
         let (session, agent) = self.metaagent_for_provider_run(provider_run)?;
         self.with_room_provider_origin(provider_run.agent_instance_id(), Some(provider_run.id()))
             .dispatch_meta_runtime_tool_call_for_session_agent(
-                &session, &agent, tool_name, arguments,
+                &session, &agent, tool_name, arguments, true,
             )
             .await
     }
@@ -129,7 +129,29 @@ impl KernelRuntimeState {
             ));
         }
         self.dispatch_meta_runtime_tool_call_for_session_agent(
-            &session, &agent, tool_name, arguments,
+            &session, &agent, tool_name, arguments, false,
+        )
+        .await
+    }
+
+    pub(super) async fn dispatch_forwarded_meta_runtime_tool_call_for_agent(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<RuntimeToolResult, DaemonError> {
+        let session = self.owned.session_store.get_session(session_id)?;
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
+        if agent.session_id() != session.id()
+            || (!agent.is_metaagent() && !self.room_agent_tools_enabled())
+        {
+            return Err(crate::runtime::room_tool_admission::denied(
+                "Meta mode runtime tools are only available to agents currently in Meta mode",
+            ));
+        }
+        self.dispatch_meta_runtime_tool_call_for_session_agent(
+            &session, &agent, tool_name, arguments, true,
         )
         .await
     }
@@ -140,6 +162,7 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         tool_name: &str,
         arguments: serde_json::Value,
+        from_provider_mcp: bool,
     ) -> Result<RuntimeToolResult, DaemonError> {
         if !agent.is_metaagent()
             && crate::transport::runtime_tools::canonical_meta_tool_name(tool_name)
@@ -150,6 +173,7 @@ impl KernelRuntimeState {
                 "tool is outside the regular room surface",
             ));
         }
+        let raw_tool_name = tool_name;
         let tool_name = crate::transport::runtime_tools::canonical_meta_tool_name(tool_name)
             .unwrap_or(tool_name);
         if crate::transport::runtime_tools::is_notification_tool(tool_name) {
@@ -371,8 +395,21 @@ impl KernelRuntimeState {
                 self.meta_turn_overview(session, agent, args).await
             }
             META_TURN_BLOB_TOOL => {
-                let args = serde_json::from_value::<MetaTurnBlobArgs>(arguments)
-                    .map_err(invalid_meta_args)?;
+                let args =
+                    if crate::transport::runtime_tools::canonical_room_tool_name(raw_tool_name)
+                        == Some(META_TURN_BLOB_TOOL)
+                        || (from_provider_mcp && self.room_agent_tools_enabled())
+                    {
+                        let room_args = serde_json::from_value::<RoomHistoryReadArgs>(arguments)
+                            .map_err(invalid_meta_args)?;
+                        MetaTurnBlobArgs {
+                            blob_id: room_args.event_ref,
+                            session_id: room_args.session_id,
+                        }
+                    } else {
+                        serde_json::from_value::<MetaTurnBlobArgs>(arguments)
+                            .map_err(invalid_meta_args)?
+                    };
                 self.meta_turn_blob(session, agent, args).await
             }
             META_SUBSCRIBE_TRACE_TOOL => {
