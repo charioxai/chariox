@@ -5075,3 +5075,31 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('MP-08/MP-10 Row 1449: sanitizeMirrorCss strips @import without corrupting comments/strings/semicolon-URLs and rewrites :target/:defined after escaped colons', () => {
+  const { resource } = keys();
+  const base = 'https://example.test/';
+
+  // 1. @import mention inside a CSS comment must NOT eat the closing */ or the following rule.
+  const commentCss = sanitizeMirrorCss('/* do not use @import here */\n.hero { color: rgb(1, 2, 3); }', base, resource);
+  assert.ok(!/@import/i.test(commentCss), 'residual @import must still be neutralized for viewer CSS validator');
+  assert.match(commentCss, /\/\*[\s\S]*?\*\/\s*\.hero\s*\{\s*color:\s*rgb\(1,\s*2,\s*3\);\s*\}/, 'comment must stay closed and .hero rule intact');
+
+  // 2. @import inside a quoted string must NOT delete the closing quote or corrupt later rules.
+  const stringCss = sanitizeMirrorCss('.badge::after { content: "use @import for css"; color: green; } .next { display: grid; }', base, resource);
+  assert.ok(!/@import/i.test(stringCss));
+  assert.match(stringCss, /content:\s*"use @x-import for css";\s*color:\s*green;/, 'string quote and declaration must stay intact');
+  assert.match(stringCss, /\.next\s*\{\s*display:\s*grid;\s*\}/);
+
+  // 3. Real top-level @import with a semicolon inside its quoted URL string or comment must strip cleanly without leaving a dangling quote.
+  const semiUrlCss = sanitizeMirrorCss('@import "https://cdn.test/a;b.css" layer(base); @import /* a;b */ "https://cdn.test/c.css"; .after { color: blue; }', base, resource);
+  assert.ok(!/@import/i.test(semiUrlCss));
+  assert.equal(semiUrlCss.trim(), '.after { color: blue; }');
+
+  // 4. :target and :defined immediately after an escaped colon (\:) must be rewritten, while ::target and .d\\::target stay untouched.
+  const pseudoCss = sanitizeMirrorCss('.icon\\::target { color: red; } .tag\\::defined { display: block; } .d\\\\::target { color: gray; } ::target { color: black; }', base, resource);
+  assert.match(pseudoCss, /\.icon\\:\[chariox-target\]\s*\{\s*color:\s*red;\s*\}/, 'escaped colon followed by :target must rewrite');
+  assert.match(pseudoCss, /\.tag\\::not\(\[chariox-undefined\]\)\s*\{\s*display:\s*block;\s*\}/, 'escaped colon followed by :defined must rewrite');
+  assert.match(pseudoCss, /\.d\\\\::target\s*\{\s*color:\s*gray;\s*\}/, 'escaped backslash followed by ::target pseudo-element must stay untouched');
+  assert.match(pseudoCss, /(?:^|\s)::target\s*\{\s*color:\s*black;\s*\}/, 'pseudo-element ::target must stay untouched');
+});

@@ -148,20 +148,24 @@ export function sanitizeMirrorCss(text, base, resource) {
   // Keep candidate replacements until an opening block proves this segment is a selector.
   if (/:(?:target|defined)/i.test(out)) {
     const pseudo = /:(target|defined)(?![\w-])/iy, changes = [];
-    let pending = [], brackets = 0;
+    let pending = [], brackets = 0, prevColon = false;
     for (let i = 0; i < out.length; i++) {
       const c = out[i];
-      if (c === '\\') i++;
-      else if (c === '"' || c === "'") { for (i++; i < out.length && out[i] !== c && out[i] !== '\n'; i++) if (out[i] === '\\') i++; }
-      else if (c === '/' && out[i + 1] === '*') { const end = out.indexOf('*/', i + 2); i = end < 0 ? out.length : end + 1; }
-      else if (c === '[') brackets++;
-      else if (c === ']') brackets = Math.max(0, brackets - 1);
-      else if (c === ':' && !brackets && out[i - 1] !== ':') {
-        pseudo.lastIndex = i;
-        const match = pseudo.exec(out);
-        if (match) pending.push({ at: i, length: match[0].length, value: match[1].toLowerCase() === 'target' ? '[chariox-target]' : ':not([chariox-undefined])' });
-      } else if (c === '{') { changes.push(...pending); pending = []; }
-      else if (c === ';' || c === '}') pending = [];
+      if (c === '\\') { i++; prevColon = false; }
+      else if (c === '"' || c === "'") { prevColon = false; for (i++; i < out.length && out[i] !== c && out[i] !== '\n'; i++) if (out[i] === '\\') i++; }
+      else if (c === '/' && out[i + 1] === '*') { prevColon = false; const end = out.indexOf('*/', i + 2); i = end < 0 ? out.length : end + 1; }
+      else if (c === '[') { brackets++; prevColon = false; }
+      else if (c === ']') { brackets = Math.max(0, brackets - 1); prevColon = false; }
+      else if (c === ':') {
+        if (!brackets && !prevColon) {
+          pseudo.lastIndex = i;
+          const match = pseudo.exec(out);
+          if (match) pending.push({ at: i, length: match[0].length, value: match[1].toLowerCase() === 'target' ? '[chariox-target]' : ':not([chariox-undefined])' });
+        }
+        prevColon = true;
+      } else if (c === '{') { changes.push(...pending); pending = []; prevColon = false; }
+      else if (c === ';' || c === '}') { pending = []; prevColon = false; }
+      else prevColon = false;
     }
     let from = 0; const parts = [];
     for (const change of changes) { parts.push(out.slice(from, change.at), change.value); from = change.at + change.length; }
@@ -200,7 +204,36 @@ export function sanitizeMirrorCss(text, base, resource) {
   if (out.includes('\\')) out = decodeEscapedFns(out);
   // Invalidates (never rewrites) legacy executable/binding constructs.
   if (/expression|behavior|-moz-binding|javascript/i.test(out)) out = out.replace(/expression\s*\(/gi, 'x-expr(').replace(/(^|[;{\s])behavior\s*:/gi, '$1x-behavior:').replace(/-moz-binding/gi, 'x-binding').replace(/javascript\s*:/gi, 'x-js:');
-  if (/@import/i.test(out)) out = out.replace(/@import[^;]*;/gi, '');
+  if (/@import/i.test(out)) {
+    const atImport = /@import(?![a-z0-9_-]|\\)/iy, parts = [];
+    let from = 0, braceDepth = 0;
+    for (let i = 0; i < out.length; i++) {
+      const c = out[i];
+      if (c === '\\') { i++; continue; }
+      if (c === '"' || c === "'") { for (i++; i < out.length && out[i] !== c && out[i] !== '\n'; i++) if (out[i] === '\\') i++; continue; }
+      if (c === '/' && out[i + 1] === '*') { const end = out.indexOf('*/', i + 2); i = end < 0 ? out.length : end + 1; continue; }
+      if (c === '{') { braceDepth++; continue; }
+      if (c === '}') { braceDepth = Math.max(0, braceDepth - 1); continue; }
+      if (c === '@' && braceDepth === 0) {
+        atImport.lastIndex = i;
+        if (!atImport.test(out)) continue;
+        let j = i + 7, parens = 0, closed = false;
+        for (; j < out.length; j++) {
+          const ch = out[j];
+          if (ch === '\\') { j++; continue; }
+          if (ch === '"' || ch === "'") { for (j++; j < out.length && out[j] !== ch && out[j] !== '\n'; j++) if (out[j] === '\\') j++; continue; }
+          if (ch === '/' && out[j + 1] === '*') { const end = out.indexOf('*/', j + 2); j = end < 0 ? out.length : end + 1; continue; }
+          if (ch === '(') parens++;
+          else if (ch === ')') parens = Math.max(0, parens - 1);
+          else if (parens === 0 && ch === ';') { closed = true; break; }
+          else if (parens === 0 && (ch === '{' || ch === '}')) break;
+        }
+        if (closed) { parts.push(out.slice(from, i)); from = j + 1; i = j; }
+      }
+    }
+    parts.push(out.slice(from));
+    out = parts.join('');
+  }
   // Residual spellings the rewrites cannot parse (an unterminated url( inside a
   // string, a bare @import) are neutralized; the client refuses any that remain.
   if (/url\s*\(|@import/i.test(out)) out = out.replace(/url(\s*)\((?!"(?:mr:r[0-9]{1,9}|#[\w-]*)"\))/gi, 'urlx$1(').replace(/@import/gi, '@x-import');

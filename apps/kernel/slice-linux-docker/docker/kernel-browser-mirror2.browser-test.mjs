@@ -4359,3 +4359,37 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10 Row 1449: mirrored cross-origin CSS preserves rules after @import comments/strings/semicolon-URLs and rewrites escaped-colon :target', () => mirrored(
+  `<link rel="stylesheet" href="http://localhost:PORT/sheet.css">
+   <div id="hero" class="hero">Hero</div>
+   <div id="badge" class="badge">Badge</div>
+   <div id="icon" class="icon:">Icon</div>`,
+  async ({ next }) => {
+    let css = '';
+    for (let i = 0; i < 12; i++) {
+      const pkt = await next(250);
+      for (const op of pkt.ops) if (op.op === 'css' && typeof op.css === 'string') css += op.css;
+      for (const val of Object.values(pkt.sheets ?? {})) if (typeof val === 'string') css += val;
+      if (css.includes('rgb(1, 2, 3)') && css.includes('chariox-target')) break;
+    }
+    assert.ok(!/@import/i.test(css), 'sanitized CSS must not retain raw @import');
+    assert.match(css, /\.hero\s*\{\s*color:\s*rgb\(1,\s*2,\s*3\);/, 'rule after @import comment must survive');
+    assert.match(css, /\.next\s*\{\s*display:\s*grid;/, 'rule after @import string must survive');
+    assert.match(css, /\.icon\\:\[chariox-target\]\s*\{\s*color:\s*rgb\(4,\s*5,\s*6\);/, 'escaped colon + :target must rewrite');
+  },
+  {
+    '/sheet.css': {
+      type: 'text/css',
+      body: [
+        '@import "http://localhost:PORT/a;b.css";',
+        '/* note: avoid @import in production */',
+        '.hero { color: rgb(1, 2, 3); }',
+        '.badge::after { content: "use @import safely"; color: green; }',
+        '.next { display: grid; }',
+        '.icon\\::target { color: rgb(4, 5, 6); }',
+      ].join('\n'),
+    },
+    '/a;b.css': { type: 'text/css', body: '.imported { opacity: 1; }' },
+  },
+));
