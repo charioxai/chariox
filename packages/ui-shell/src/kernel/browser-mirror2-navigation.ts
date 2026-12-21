@@ -9,11 +9,43 @@ const CONTENT_TAGS = new Set(['input', 'textarea', 'select', 'button', 'img', 's
 const SAMPLE_Y = [8, 24, 64, 160, 320, 600] as const
 const SAMPLE_X = [8, 64, 160, 320, 640, 960, 1200] as const
 
-function hasNonEmptyTextChild(element: Element): boolean {
-  const children = element.childNodes
+function hasNonEmptyTextChild(container: Element | ShadowRoot | null | undefined): boolean {
+  const children = container?.childNodes
+  if (!children) return false
   for (let i = 0; i < children.length; i += 1) {
     const child = children[i]!
     if (child.nodeType === 3 && child.textContent!.trim()) return true
+  }
+  return false
+}
+
+const composedParent = (el: Element): Element | null => {
+  const root = el.getRootNode?.() as (Node & { host?: Element }) | undefined
+  return el.assignedSlot ?? el.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null)
+}
+
+function composedContains(ancestor: Element, descendant: Element | null): boolean {
+  for (let cur = descendant, depth = 0; cur && depth < 512; cur = composedParent(cur), depth++) {
+    if (cur === ancestor) return true
+  }
+  return false
+}
+
+function deepElementFromPoint(doc: Document, x: number, y: number): Element | null {
+  let hit = doc.elementFromPoint(x, y)
+  for (let depth = 0; hit && depth < 64; depth++) {
+    const sr = hit.shadowRoot as (ShadowRoot & { elementFromPoint?: (x: number, y: number) => Element | null }) | null | undefined
+    if (!sr || typeof sr.elementFromPoint !== 'function') break
+    const inner = sr.elementFromPoint(x, y)
+    if (!inner || inner === hit) break
+    hit = inner
+  }
+  return hit
+}
+
+function hasZeroOpacityAncestor(view: Window, element: Element): boolean {
+  for (let ancestor: Element | null = composedParent(element), depth = 0; ancestor && depth < 512; ancestor = composedParent(ancestor), depth++) {
+    if (Number(view.getComputedStyle(ancestor).opacity) === 0) return true
   }
   return false
 }
@@ -29,10 +61,9 @@ export function hasVisibleMirrorContent(doc: Document): boolean {
     if (style.visibility !== 'visible' || style.display === 'none' || Number(style.opacity) === 0) return false
     const x = Math.max(0, Math.min(view.innerWidth - 1, (Math.max(0, rect.left) + Math.min(view.innerWidth, rect.right)) / 2))
     const y = Math.max(0, Math.min(view.innerHeight - 1, (Math.max(0, rect.top) + Math.min(view.innerHeight, rect.bottom)) / 2))
-    for (let ancestor: Element | null = element.parentElement; ancestor; ancestor = ancestor.parentElement) if (Number(view.getComputedStyle(ancestor).opacity) === 0) return false
-    const root = element.getRootNode() as Document | ShadowRoot
-    const hit = 'elementFromPoint' in root ? root.elementFromPoint(x, y) : doc.elementFromPoint(x, y)
-    return !!hit && (element === hit || element.contains(hit))
+    if (hasZeroOpacityAncestor(view, element)) return false
+    const hit = deepElementFromPoint(doc, x, y)
+    return !!hit && composedContains(element, hit)
   }
   const content = (element: Element): boolean => {
     const style = view.getComputedStyle(element)
@@ -41,7 +72,7 @@ export function hasVisibleMirrorContent(doc: Document): boolean {
       || opaque || style.backgroundImage !== 'none' || element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) && visible(element, element.getBoundingClientRect())
   }
   const text = (node: Node): boolean => {
-    const parent = node.parentElement
+    const parent = node.parentElement ?? (node.parentNode?.nodeType === 11 ? (node.parentNode as ShadowRoot).host : null)
     if (!parent || parent.localName === 'style' || parent.localName === 'script' || !node.textContent?.trim()) return false
     const range = doc.createRange(); range.selectNodeContents(node)
     return visible(parent, range.getBoundingClientRect())
@@ -65,15 +96,17 @@ export function hasVisibleMirrorContent(doc: Document): boolean {
     const y = SAMPLE_Y[yi]!
     for (let xi = 0; xi < SAMPLE_X.length; xi += 1) {
       const x = SAMPLE_X[xi]!
-      const element = doc.elementFromPoint(Math.min(x, view.innerWidth - 1), Math.min(y, view.innerHeight - 1))
+      const element = deepElementFromPoint(doc, Math.min(x, view.innerWidth - 1), Math.min(y, view.innerHeight - 1))
       if (!element || element === doc.body || element === doc.documentElement) continue
       if (content(element)) return true
       let count = 0
-      const children = element.childNodes
-      for (let ci = 0; ci < children.length; ci += 1) {
-        if (++count > 32) break
-        const child = children[ci]!
-        if (child.nodeType === 3 && text(child)) return true
+      const lists = element.shadowRoot ? [element.shadowRoot.childNodes, element.childNodes] : [element.childNodes]
+      for (const children of lists) {
+        for (let ci = 0; ci < children.length; ci += 1) {
+          if (++count > 32) break
+          const child = children[ci]!
+          if (child.nodeType === 3 && text(child)) return true
+        }
       }
     }
   }
@@ -87,12 +120,13 @@ export function mirrorContentCoverage(doc: Document): number {
   if (!doc.body || !view) return 0
   let hits = 0
   for (let row = 0; row < 10; row++) for (let column = 0; column < 16; column++) {
-    const element = doc.elementFromPoint((column + 0.5) * view.innerWidth / 16, (row + 0.5) * view.innerHeight / 10)
+    const element = deepElementFromPoint(doc, (column + 0.5) * view.innerWidth / 16, (row + 0.5) * view.innerHeight / 10)
     if (!element || element === doc.body || element === doc.documentElement) continue
     const style = view.getComputedStyle(element)
+    if (style.visibility !== 'visible' || style.display === 'none' || Number(style.opacity) === 0 || hasZeroOpacityAncestor(view, element)) continue
     if (CONTENT_TAGS.has(element.localName) || style.backgroundImage !== 'none'
       || style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'rgb(255, 255, 255)'
-      || hasNonEmptyTextChild(element)) hits++
+      || hasNonEmptyTextChild(element) || hasNonEmptyTextChild(element.shadowRoot)) hits++
   }
   return hits / 160
 }
