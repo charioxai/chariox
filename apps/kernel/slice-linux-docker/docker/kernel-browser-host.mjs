@@ -389,9 +389,16 @@ export class KernelBrowserHost {
       this.pendingCrashExit = this.chromium.lastExit;
     }
     await this.desktopDisplay.close();
-    await Promise.all([...this.displays.values()].map(stream=>this.removeDisplay(stream)));
-    await Promise.all(this.displayTeardowns);
-    await this.closeCompositors();
+    this.stopping = true;
+    try {
+      await Promise.all([...this.displays.values()].map(stream=>this.removeDisplay(stream)));
+      await Promise.all(this.displayTeardowns);
+      await this.closeCompositors();
+      await this.closeRegionScreencasts();
+      await this.closeSpareRegionEncoder();
+    } finally {
+      this.stopping = false;
+    }
     this.foreground.reset();
     this.sampleLanes.clear();this.inputChangedAt.clear();this.scrolling.clear();
 
@@ -905,6 +912,13 @@ export class KernelBrowserHost {
     }
     if (pending.length) await Promise.all(pending);
   }
+  async closeSpareRegionEncoder() {
+    const spare = this.spareRegionEncoder;
+    if (!spare) return;
+    this.spareRegionEncoder = null;
+    clearTimeout(spare.timer);
+    await spare.encoder?.close?.().catch(() => {});
+  }
   // MP-08/MP-10: one fixed-label diagnostic per change of native refusal scope.
   nativeScope(reason){if(this.nativeScopeReason!==reason){this.nativeScopeReason=reason;if(reason)this.timing('native_unavailable_scope '+reason,timestamp());}}
   // R1: a region of a browser without its own display is a crop of its Tab's raw region screencast (orch14 decision 11-22 under
@@ -1109,59 +1123,67 @@ export class KernelBrowserHost {
   async stopNow({ recovering = false, preserveDesktop = false } = {}) {
     if (this.stopped && !this.browser && !this.chromium?.child && !this.chromium?.desktop?.isLive?.()
         && !this.displays.size && !this.displayTeardowns.size && !this.compositors.size
+        && !this.regionScreencasts?.size && !this.spareRegionEncoder
         && !this.displayTeardownErrors.length
         && !this.desktopDisplay?.streams?.()?.length && !this.nativeComputer?.keyboard && !this.nativeComputer?.clipboard) {
       if (!recovering) this.recovery?.stop();
       return { state: "stopped", generation: this.generation, tabs: [] };
     }
-    lifecycleLog(recovering ? 'browser_stop recovering' : 'browser_stop');
-    let needSave = false;
-    if (!recovering) {
-      this.recovery?.stop();
-      if (this.lastStartedAtMs !== null || this.lastCrashAtMs !== null || this.rapidCrashes > 0) {
-        this.rapidCrashes = 0;
-        this.lastStartedAtMs = null;
-        this.lastCrashAtMs = null;
-        this.pendingCrashExit = null;
-        if (this.tabs.size) needSave = true;
+    this.stopping = true;
+    try {
+      lifecycleLog(recovering ? 'browser_stop recovering' : 'browser_stop');
+      let needSave = false;
+      if (!recovering) {
+        this.recovery?.stop();
+        if (this.lastStartedAtMs !== null || this.lastCrashAtMs !== null || this.rapidCrashes > 0) {
+          this.rapidCrashes = 0;
+          this.lastStartedAtMs = null;
+          this.lastCrashAtMs = null;
+          this.pendingCrashExit = null;
+          if (this.tabs.size) needSave = true;
+        }
       }
-    }
-    if (this.browser && this.tabs.size > 0 && !this.restoring && this.isBrowserLive()) {
-      await withinMs(this.snapshotTabHistories(), 500);
-      needSave = true;
-    }
-    if (needSave) await this.save().catch(() => {});
-    this.busyInputs.retireAll(); // a stopped browser is not relaunched by an input that waited for its renderer
-    await this.desktopDisplay.close();
-    await Promise.all([...this.displays.values()].map(stream=>this.removeDisplay(stream)));
-    await Promise.all(this.displayTeardowns);
-    this.displayDocuments.clear();
-    this.lockdownOff?.(); this.lockdownOff = null;
-    this.stateSignal.notify();
-    await this.closeCompositors();
-    this.sampleLanes.clear();
+      if (this.browser && this.tabs.size > 0 && !this.restoring && this.isBrowserLive()) {
+        await withinMs(this.snapshotTabHistories(), 500);
+        needSave = true;
+      }
+      if (needSave) await this.save().catch(() => {});
+      this.busyInputs.retireAll(); // a stopped browser is not relaunched by an input that waited for its renderer
+      await this.desktopDisplay.close();
+      await Promise.all([...this.displays.values()].map(stream=>this.removeDisplay(stream)));
+      await Promise.all(this.displayTeardowns);
+      this.displayDocuments.clear();
+      this.lockdownOff?.(); this.lockdownOff = null;
+      this.stateSignal.notify();
+      await this.closeCompositors();
+      await this.closeRegionScreencasts();
+      await this.closeSpareRegionEncoder();
+      this.sampleLanes.clear();
 
-    this.nativeAccessibility.clear();
-    this.popupEvidence.clear();
-    // A dead X server can make release fail; retirement still destroys the
-    // owned desktop before acknowledging stop.
-    await this.nativeComputer.close().catch(() => { preserveDesktop = false; });
-    await this.chromium.stop(this.browser?.connection, { preserveDesktop });
-    this.mirror.clear();
-    await this.audio.retireAll("browser_stopped");
-    this.displays.clear(); this.scales.clear();
-    this.tabGroups?.close?.();this.tabGroups=null;
-    await this.browser?.close();
-    await this.downloads.close();
-    this.browser = null;
-    this.keepaliveTarget = null;
-    this.replacingKeepalive = null;
-    this.keepaliveReplacements = 0;
-    this.timing.flush?.();
-    const errors=this.displayTeardownErrors.splice(0);
-    if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: owned display teardown failed');
-    if (!preserveDesktop) this.stopped = true;
-    return { state: "stopped", generation: this.generation, tabs: [] };
+      this.nativeAccessibility.clear();
+      this.popupEvidence.clear();
+      // A dead X server can make release fail; retirement still destroys the
+      // owned desktop before acknowledging stop.
+      await this.nativeComputer.close().catch(() => { preserveDesktop = false; });
+      await this.chromium.stop(this.browser?.connection, { preserveDesktop });
+      this.mirror.clear();
+      await this.audio.retireAll("browser_stopped");
+      this.displays.clear(); this.scales.clear();
+      this.tabGroups?.close?.();this.tabGroups=null;
+      await this.browser?.close();
+      await this.downloads.close();
+      this.browser = null;
+      this.keepaliveTarget = null;
+      this.replacingKeepalive = null;
+      this.keepaliveReplacements = 0;
+      this.timing.flush?.();
+      const errors=this.displayTeardownErrors.splice(0);
+      if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: owned display teardown failed');
+      if (!preserveDesktop) this.stopped = true;
+      return { state: "stopped", generation: this.generation, tabs: [] };
+    } finally {
+      this.stopping = false;
+    }
   }
   // MP-08/MP-10/MP-11: reconciles can overlap (a state poll beside input). They
   // apply in start order: an older observation reports the newer current tabs.
