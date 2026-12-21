@@ -103,3 +103,11 @@ test("native checkpoint launch preserves its required-resume binding", () => {
   )
   assert.equal("native_checkpoint_binding" in ordinary.LaunchProviderRun, false)
 })
+
+test("launchProviderRunRequest normalizes first-party provider prefixes without a hardcoded provider list", () => {
+  assert.equal(providerRequests.launchProviderRunRequest("session", "codex", "default", "codex/gpt-6-luna", "").LaunchProviderRun.model, "gpt-6-luna")
+  assert.equal(providerRequests.launchProviderRunRequest("session", "antigravity", "default", "antigravity/gemini-4", "").LaunchProviderRun.model, "gemini-4")
+  assert.equal(providerRequests.launchProviderRunRequest("session", "claude-p", "default", "claude-p/claude-sonnet-5", "").LaunchProviderRun.model, "claude-sonnet-5")
+  assert.equal(providerRequests.launchProviderRunRequest("session", "fifth", "default", "fifth/fifth-1", "").LaunchProviderRun.model, "fifth-1")
+  assert.equal(providerRequests.launchProviderRunRequest("session", "opencode", "default", "opencode/gpt-5.4", "").LaunchProviderRun.model, "opencode/gpt-5.4")
+})

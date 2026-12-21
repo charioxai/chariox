@@ -185,3 +185,10 @@ test("MP-08 / MP-11: status lines preserve native model ids and case", () => {
   assert.equal(formatPromptMetaLine("codex", "codex/gpt-6-luna", "low"), "Codex • gpt-6-luna • Low")
   assert.equal(formatPromptMetaLine("opencode", "opencode-go/glm-5.3-flash", "low"), "OpenCode • opencode-go/glm-5.3-flash • Low")
 })
+
+test("formatPromptMetaParts assigns a deterministic bright tone to any fifth provider", () => {
+  const parts = formatPromptMetaParts("fifth", "fifth-1", "high")
+  assert.equal(parts[0]?.kind, "provider")
+  assert.equal(parts[0]?.text, "Fifth")
+  assert.ok(["primary", "secondary", "info", "success", "warning", "accent"].includes(parts[0]!.tone))
+})
