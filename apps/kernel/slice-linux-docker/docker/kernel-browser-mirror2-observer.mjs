@@ -1071,7 +1071,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const ruleCount = sheet => { try { return String(sheet.cssRules.length); } catch { return 'x'; } };
     const sheetSignature = sheet => `${ruleCount(sheet)}:${sheet.disabled}:${sheet.media.mediaText}`;
     // @import rules lead, after any @layer statements (`@layer a; @import ...`).
-    const imports = sheet => { try { for (const rule of sheet?.cssRules ?? []) { if (rule.type === 3) return true; if (!(rule instanceof CSSLayerStatementRule)) return false; } } catch {} return false; };
+    const imports = sheet => { try { const LayerRule = sheet?.ownerNode?.ownerDocument?.defaultView?.CSSLayerStatementRule ?? CSSLayerStatementRule; for (const rule of sheet?.cssRules ?? []) { if (rule.type === 3) return true; if (!(rule instanceof LayerRule)) return false; } } catch {} return false; };
     const styleRecord = (node, record) => {
       record.tag = 'style'; record.attrs = {};
       const sheet = node.sheet, media = sheet ? sheet.media.mediaText : node.getAttribute('media'); record.css = '';

@@ -4359,3 +4359,44 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('row 1449: same-origin iframe <style> with @layer before delayed @import re-serializes when imported sheet loads', () => mirrored(
+  '<iframe id="f" src="/frame" style="width:200px;height:100px;border:0"></iframe>',
+  async ({ next, evaluate }) => {
+    await next();
+    await evaluate(`(() => {
+      const doc = document.getElementById('f').contentDocument;
+      const st = doc.createElement('style');
+      st.textContent = '@layer base, theme;\\n@import url("/slow.css") layer(theme);\\n@layer base { #t { color: rgb(255, 0, 0); } }';
+      doc.head.appendChild(st);
+      return true;
+    })()`);
+    const packets = [];
+    const hasBlue = () => packets.some(p =>
+      (p.nodes ?? []).some(row => typeof row[4]?.css === 'string' && row[4].css.includes('rgb(0, 0, 255)')) ||
+      (p.ops ?? []).some(op =>
+        (op.op === 'css' && typeof op.css === 'string' && op.css.includes('rgb(0, 0, 255)')) ||
+        (op.op === 'children' && (op.nodes ?? []).some(row => typeof row[4]?.css === 'string' && row[4].css.includes('rgb(0, 0, 255)')))
+      )
+    );
+    const deadline = Date.now() + 2500;
+    while (!hasBlue() && Date.now() < deadline) {
+      const p = await next(400).catch(() => null);
+      if (p) packets.push(p);
+    }
+    const sourceColor = await evaluate('getComputedStyle(document.getElementById("f").contentDocument.getElementById("t")).color');
+    assert.equal(sourceColor, 'rgb(0, 0, 255)', 'source iframe element must receive the delayed @import color');
+    assert.equal(hasBlue(), true, 'mirrored iframe <style> must re-serialize delayed @import after leading @layer statement');
+  },
+  {
+    '/frame': {
+      type: 'text/html',
+      body: '<!doctype html><html><head></head><body><p id="t">hello</p></body></html>',
+    },
+    '/slow.css': {
+      type: 'text/css',
+      delay_ms: 400,
+      body: '#t { color: rgb(0, 0, 255); }',
+    },
+  },
+));

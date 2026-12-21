@@ -52,6 +52,12 @@ export class MirrorCssEvents {
       const header = params?.header; if (!header?.styleSheetId) return;
       entry.headers.set(header.styleSheetId, { frameId: header.frameId, owner: header.ownerNode, constructed: header.isConstructed === true });
       if (entry.headers.size > 20000) entry.headers.delete(entry.headers.keys().next().value);
+      // Imported stylesheets finish loading asynchronously after their importer was already mirrored
+      // and arrive via styleSheetAdded (with no ownerNode) rather than styleSheetChanged.
+      if (entry.enabled && header.origin === 'regular' && header.isConstructed !== true && !Number.isSafeInteger(header.ownerNode)) {
+        entry.changed.add(header.styleSheetId);
+        entry.timer ??= setTimeout(() => { entry.timer = null; void this.flush(entry); }, 0);
+      }
     } else if (method === 'CSS.styleSheetRemoved') entry.headers.delete(params?.styleSheetId);
     else if (method === 'CSS.styleSheetChanged' && entry.headers.has(params?.styleSheetId)) {
       entry.changed.add(params.styleSheetId);
