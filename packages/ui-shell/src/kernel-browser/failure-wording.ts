@@ -85,7 +85,8 @@ function knownCause(reason: string): string | null {
   if (reason.startsWith("MD-DISPLAY: push pump ")) return "the browser video stopped"
   if (reason === "MD-DISPLAY: invalid geometry/binding") return "the browser display size changed"
   if (/^MP-\d+: (?:mirror closed|closed attachment|region surface retired|region closed)/.test(reason)) return "the page view was closed"
-  if (/^MP-\d+: (?:stale or foreign mirror|foreign mirror packet|mirror lost base)/.test(reason)) return "the page changed under the view"
+  // The mirror v2 validator no longer adds the tracker prefix to these; older builds did.
+  if (/^MP-\d+: (?:stale or foreign mirror|foreign mirror packet|mirror lost base)/.test(reason) || /^(?:stale or foreign mirror|foreign mirror packet|mirror lost base)$/.test(reason)) return "the page changed under the view"
   if (/^MP-\d+: /.test(reason)) return "the page could not be shown safely"
   if (/^Browser (?:display|input|mirror) /.test(reason)) return "the browser display was closed"
   // A host failure reaches the viewer as "Error <token> <file>:<line>:<column>".

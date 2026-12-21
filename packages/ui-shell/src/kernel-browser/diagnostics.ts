@@ -56,7 +56,8 @@ export function browserFailureReason(error:unknown):string {
  if(host)return host
  if(/\bMP-11: stale mirror input epoch\b/.test(clean))return 'input_epoch_stale'
  if(/\bdisplay disabled\b/.test(clean))return 'protected_video_disabled'
- const lostMatch=/\bfailed with browser_unavailable: (?:the browser was lost and restarts after a short wait|browser disconnected; interrupted action was not replayed)(?: \(cause=(browser_[a-z0-9_]+)(?:: [^)\n]*)?\))?$/.exec(clean)
+ // The kernel's browser host sends these with its "MP-08: " tracker prefix; accept them with or without it.
+ const lostMatch=/\bfailed with browser_unavailable: (?:MP-08: )?(?:the browser was lost and restarts after a short wait|browser disconnected; interrupted action was not replayed)(?: \(cause=(browser_[a-z0-9_]+)(?:: [^)\n]*)?\))?$/.exec(clean)
  if(lostMatch)return lostMatch[1]??'browser_restarting'
  const fence=/\bfailed with (browser_(?:unavailable|action_cancelled|navigation_invalid|navigation_failed|tab_close_failed|target_not_found|tab_limit|action_timeout|wait_timeout)|stale_document_reference):/.exec(clean)?.[1]
  if(fence)return fence
@@ -64,6 +65,8 @@ export function browserFailureReason(error:unknown):string {
  if(admission)return admission
  if (/^[a-z_]{1,64}$/.test(message)) return message
  if (/^MP-(?:08|10|11): [a-zA-Z0-9 /_()-]{1,160}$/.test(message)) return message
+ // The mirrors' fixed base and packet refusals, which they now throw without a tracker prefix.
+ if (/^(?:stale or foreign mirror|foreign mirror packet|mirror lost base)$/.test(message)) return message
  if (/^Browser (?:display|input|mirror) [a-zA-Z ]{1,80}$/.test(message)) return message
  // The display pump's retirement wording and the presenter's frame refusal are fixed templates.
  if (/^MD-DISPLAY: (?:push pump (?:stopped|failed|unavailable)|invalid geometry\/binding)$/.test(message)) return message

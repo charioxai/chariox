@@ -2,7 +2,7 @@
 export type WorkflowScheduleBuilderMode =
   | "every-minute"
   | "every-5-minutes"
-  | "every-hour"
+  | "hourly"
   | "daily"
   | "weekdays"
   | "weekly"
@@ -35,7 +35,7 @@ export function workflowScheduleTriggerFromBuilder(options: {
   if (options.mode === "every-5-minutes") {
     return { trigger: { kind: "interval", every_seconds: 300 }, error: "" }
   }
-  if (options.mode === "every-hour") {
+  if (options.mode === "hourly") {
     return { trigger: { kind: "cron", expression: "0 0 * * * *", timezone }, error: "" }
   }
   if (options.mode === "custom-interval") {

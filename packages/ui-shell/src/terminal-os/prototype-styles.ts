@@ -587,7 +587,7 @@ export const prototypeStyles = `
 .shell .agent-pane * { font-family: "Bitstream Vera Sans", sans-serif !important; }
 .terminal-os .account-menu-layer { position: fixed; z-index: calc(var(--z-toast) * 4 + 2); inset: 0; }
 .terminal-os .top-bar-account-button { padding: 0 var(--density-pad-block); }
-.terminal-os .top-bar-account-avatar { width: calc(22 * var(--px)); height: calc(22 * var(--px)); display: inline-grid; place-items: center; border-radius: 50%; border: var(--rule); background: var(--surface-selected); color: var(--ink); font-size: var(--ui-text-small); font-weight: 600; line-height: 1; }
+.terminal-os .top-bar-account-avatar { width: calc(22 * var(--px)); height: calc(22 * var(--px)); display: inline-grid; place-items: center; border-radius: 50%; border: var(--rule); background: var(--surface-selected); color: var(--ink); font-weight: 600; line-height: 1; }
 .terminal-os .top-bar-account-button:hover .top-bar-account-avatar, .terminal-os .top-bar-account-button.active .top-bar-account-avatar { border-color: var(--accent); }
 .terminal-os .provider-menu.account-menu { position: absolute; top: calc(var(--top-h) + var(--density-pad-block)); right: var(--density-gap); bottom: auto; left: auto; width: min(calc(236 * var(--px)), calc(100vw - var(--density-gap) * 2)); padding: var(--density-pad-block); }
 .terminal-os .account-menu-profile { display: flex; align-items: center; gap: var(--density-gap); padding: var(--density-pad-block) var(--density-pad-inline); }
@@ -645,7 +645,6 @@ export const prototypeStyles = `
 .terminal-os .system-bar .calendar-clock { border: 0; background: transparent; padding: 0; color: inherit; font: inherit; cursor: var(--cursor-pointer); border-radius: var(--density-radius); }
 .terminal-os .system-bar .calendar-clock:is(:hover, [aria-expanded=true]) { background: var(--surface-hover); }
 .terminal-os .system-bar .status-time { display: inline-flex; align-items: center; gap: calc(4 * var(--px)); white-space: nowrap; padding: 0 calc(4 * var(--px)); font-variant-numeric: tabular-nums; }
-.terminal-os .system-bar .status-time small { font-size: 0.9em; }
 @media (max-width: 960px) { .terminal-os .system-bar .status-time { flex-direction: column; gap: 0; line-height: 1.05; } }
 .terminal-os .system-accounts { display: flex; align-items: center; gap: 2px; margin-left: auto; }
 .terminal-os .provider-divider { flex: 0 0 1px; }
