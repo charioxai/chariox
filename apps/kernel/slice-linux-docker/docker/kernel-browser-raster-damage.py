@@ -20,11 +20,16 @@ class RasterComparison:
     # Keep both immutable byte strings alive across the synchronous C compares.
     # Avoid copying two complete rasters into Python row/band slices.
     def __init__(self, previous, raw):
+        if not isinstance(previous, bytes) or not isinstance(raw, bytes) or len(previous) != len(raw):
+            raise ValueError('raster comparison buffers')
         self.previous, self.raw = previous, raw
+        self.length = len(raw)
         self.before = ctypes.cast(ctypes.c_char_p(previous), ctypes.c_void_p).value
         self.after = ctypes.cast(ctypes.c_char_p(raw), ctypes.c_void_p).value
 
     def equal(self, start, end):
+        if start < 0 or end < start or end > self.length:
+            raise ValueError('raster comparison bounds')
         return _memcmp(self.before+start, self.after+start, end-start) == 0
 
 
@@ -33,6 +38,8 @@ class RasterFingerprint:
     # never authorize reuse. A collision cannot suppress change: changed_bands
     # drives publication; this signature is only a scheduling hint.
     def __init__(self, width, height):
+        if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+            raise ValueError('fingerprint raster geometry')
         self.width, self.height = width, height
         self.band = width*4*64
         self.previous = None
@@ -41,7 +48,7 @@ class RasterFingerprint:
         self.changed_bands = []
 
     def update(self, raw):
-        if len(raw) != self.width*self.height*4:
+        if not isinstance(raw, bytes) or len(raw) != self.width*self.height*4:
             raise ValueError('fingerprint raster size')
         compare = RasterComparison(self.previous, raw) if self.previous is not None else None
         digests = []
@@ -65,7 +72,12 @@ class RasterFingerprint:
 def raster_payload(previous, raw, width, height, event_area, fingerprint=None):
     # XDamage wakes capture only. A paint can land after draining those events
     # but before XShmGetImage, so event_area cannot bound this raster's changes.
-    if previous is None or len(previous) != len(raw):
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+        raise ValueError('raster payload geometry')
+    expected = width*height*4
+    if not isinstance(raw, bytes) or len(raw) != expected:
+        raise ValueError('raster payload size')
+    if previous is None or not isinstance(previous, bytes) or len(previous) != expected:
         return None, raw
     stride = width*4
     compare = RasterComparison(previous, raw)

@@ -101,6 +101,24 @@ class FingerprintTest(unittest.TestCase):
         self.assertEqual(cache.update(raw),initial)
         self.assertNotEqual(initial,module.RasterFingerprint(256,80).update(raw),'geometry binds band interpretation')
         with self.assertRaises(ValueError):cache.update(raw[:-4])
+        with self.assertRaises(ValueError):cache.update(bytearray(raw))
+        for bad_w, bad_h in [(0, 10), (10, 0), (-4, 10), (True, 10), (10.0, 10)]:
+            with self.assertRaises(ValueError):
+                module.RasterFingerprint(bad_w, bad_h)
+            with self.assertRaises(ValueError):
+                module.raster_payload(bytes(40), bytes(40), bad_w, bad_h, [])
+        # Short equal-length buffers must raise ValueError before C memcmp reads past buffer end.
+        with self.assertRaises(ValueError):
+            module.raster_payload(bytes(4), bytes(4), 128, 80, [])
+        with self.assertRaises(ValueError):
+            module.raster_payload(bytes(4), bytearray(128*80*4), 128, 80, [])
+        cmp_obj = module.RasterComparison(bytes(16), bytes(16))
+        with self.assertRaises(ValueError):
+            cmp_obj.equal(0, 20)
+        with self.assertRaises(ValueError):
+            cmp_obj.equal(-1, 4)
+        with self.assertRaises(ValueError):
+            module.RasterComparison(bytes(16), bytes(8))
 
 class CollisionTest(unittest.TestCase):
     def test_mp11_hash_collision_still_exposes_changed_bands(self):
