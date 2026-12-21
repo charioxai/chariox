@@ -6144,3 +6144,177 @@ test("1394 Wave 67: NotificationSourceMenu skips render getBoundingClientRect on
   assert.equal(prevented, true, "RoomHidden unhide button must fast-tap on clean touchend")
   assert.deepEqual(unhidden, ["a9"])
 })
+
+test("1394 Wave 68: DictationMenu skips desktop layout/observers/sync-focus on phone, and PhoneSkillPicker/AgentTriggerMenu/AgentUsageMenu are memoized with fast touch tap", async t => {
+  const { DictationMenu } = await import("./dictation-menu.js")
+  const { default: PhoneSkillPicker } = await import("./phone-skill-picker.js")
+  const { AgentTriggerMenu } = await import("./agent-trigger-menu.js")
+  const { AgentUsageMenu } = await import("./agent-usage-menu.js")
+  for (const [label, comp] of [
+    ["DictationMenu", DictationMenu],
+    ["PhoneSkillPicker", PhoneSkillPicker],
+    ["AgentTriggerMenu", AgentTriggerMenu],
+    ["AgentUsageMenu", AgentUsageMenu],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${label} must be memoized`)
+  }
+
+  const prevMatchMedia = window.matchMedia
+  const prevRO = window.ResizeObserver
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  let isPhone = true
+  let roCount = 0
+  class CountingResizeObserver {
+    constructor(_cb: ResizeObserverCallback) { roCount += 1 }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  window.ResizeObserver = CountingResizeObserver as unknown as typeof ResizeObserver
+  window.requestAnimationFrame = (() => 1) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px") ? isPhone : false,
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  let docScrollAdds = 0
+  const origAdd = document.addEventListener.bind(document)
+  document.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+    if (type === "scroll") docScrollAdds += 1
+    return origAdd(type, listener, options)
+  }) as typeof document.addEventListener
+
+  const shellHost = document.createElement("div")
+  shellHost.className = "terminal-os"
+  shellHost.innerHTML = `<div class="shell"><button type="button" class="anchor-btn">Mic</button></div>`
+  document.body.appendChild(shellHost)
+  const anchor = shellHost.querySelector<HTMLButtonElement>(".anchor-btn")!
+  let anchorRectCalls = 0
+  anchor.getBoundingClientRect = () => {
+    anchorRectCalls += 1
+    return { top: 0, left: 0, right: 120, bottom: 40, width: 120, height: 40, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+  }
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+    shellHost.remove()
+    document.addEventListener = origAdd
+    window.ResizeObserver = prevRO
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  // 1) DictationMenu on phone: 0 ResizeObserver, 0 document scroll listeners, 0 anchor getBoundingClientRect, no sync Frame-1 focus, and fast-taps rows with scroll cancel.
+  let dictationPicked = 0
+  await act(async () => root.render(
+    <DictationMenu trigger={anchor} label="Dictation" close={() => {}}>
+      <button type="button" role="menuitemradio" aria-checked="true" data-dictation-choice="whisper" onClick={() => { dictationPicked += 1 }}>Whisper</button>
+    </DictationMenu>,
+  ))
+  assert.equal(roCount, 0, "DictationMenu must skip ResizeObserver on phone bottom-sheet")
+  assert.equal(docScrollAdds, 0, "DictationMenu must skip document scroll listener on phone bottom-sheet")
+  assert.equal(anchorRectCalls, 0, "DictationMenu must skip anchor getBoundingClientRect on phone bottom-sheet")
+  const dictMenu = shellHost.querySelector<HTMLElement>('[aria-label="Dictation"]')!
+  const dictBtn = dictMenu.querySelector<HTMLButtonElement>('[data-dictation-choice="whisper"]')!
+  assert.ok(dictMenu && dictBtn)
+  assert.notEqual(document.activeElement, dictBtn, "DictationMenu must not steal focus synchronously on phone Frame 1")
+
+  let dictTop = 0
+  Object.defineProperty(dictMenu, "scrollTop", { configurable: true, get: () => dictTop, set: v => { dictTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(dictBtn, "touchstart", 120, 200, 221)
+    dictTop = 26
+    prevented = fireTouch(dictBtn, "touchend", 120, 200, 221)
+  })
+  assert.equal(prevented, false, "scrolling DictationMenu must cancel fast tap")
+  assert.equal(dictationPicked, 0)
+
+  await act(async () => {
+    fireTouch(dictBtn, "touchstart", 120, 200, 222)
+    prevented = fireTouch(dictBtn, "touchend", 120, 200, 222)
+  })
+  assert.equal(prevented, true, "DictationMenu button must fast-tap on clean touchend")
+  assert.equal(dictationPicked, 1)
+
+  // Resizing DictationMenu to desktop attaches desktop observers dynamically.
+  isPhone = false
+  delete dictMenu.dataset.phoneSheet
+  window.dispatchEvent(new window.Event("resize"))
+  assert.equal(roCount, 1, "resizing DictationMenu to desktop must attach ResizeObserver")
+  assert.equal(docScrollAdds, 1, "resizing DictationMenu to desktop must attach document scroll listener")
+
+  // 2) PhoneSkillPicker: tapping skill row fast-taps synchronously while scrolling cancels it.
+  isPhone = true
+  const chosenSkills: string[] = []
+  const skillPicker = {
+    query: "",
+    loaded: true,
+    runtime: "ready",
+    rows: [{ id: "sk1", label: "deploy", description: "Deploy app" }],
+    index: 0,
+    matches: () => [{ id: "sk1", label: "deploy", description: "Deploy app" }],
+    choose: (row: { readonly id: string }) => { chosenSkills.push(row.id) },
+  } as unknown as Parameters<typeof PhoneSkillPicker>[0]["picker"]
+  await act(async () => root.render(<PhoneSkillPicker picker={skillPicker} close={() => {}} />))
+  const skillBody = document.querySelector<HTMLElement>("[data-skill-picker]")!
+  const skillRow = skillBody.querySelector<HTMLButtonElement>('[data-skill-row="sk1"]')!
+  assert.ok(skillBody && skillRow)
+  let skillTop = 0
+  Object.defineProperty(skillBody, "scrollTop", { configurable: true, get: () => skillTop, set: v => { skillTop = v } })
+  await act(async () => {
+    fireTouch(skillRow, "touchstart", 120, 200, 223)
+    skillTop = 24
+    prevented = fireTouch(skillRow, "touchend", 120, 200, 223)
+  })
+  assert.equal(prevented, false, "scrolling PhoneSkillPicker must cancel fast tap")
+  assert.deepEqual(chosenSkills, [])
+  await act(async () => {
+    fireTouch(skillRow, "touchstart", 120, 200, 224)
+    prevented = fireTouch(skillRow, "touchend", 120, 200, 224)
+  })
+  assert.equal(prevented, true, "PhoneSkillPicker row must fast-tap on clean touchend")
+  assert.deepEqual(chosenSkills, ["sk1"])
+
+  // 3) AgentUsageMenu on phone: Clear alert button fast-taps synchronously on touchend.
+  const alertClears: Array<number | null> = []
+  await act(async () => root.render(
+    <AgentUsageMenu
+      anchor={anchor}
+      context={{ percent: "42%", title: "42k / 100k" } as never}
+      consumption={undefined}
+      alert={{ unit: "percent_per_hour", threshold: 80 } as never}
+      onSetAlert={async (_u, threshold) => { alertClears.push(threshold); return null }}
+      onClose={() => {}}
+    />,
+  ))
+  const usageMenu = shellHost.querySelector<HTMLElement>("[data-agent-usage-menu]")!
+  const clearBtn = usageMenu.querySelector<HTMLButtonElement>('[data-action="clear-usage-alert"]')!
+  assert.ok(usageMenu && clearBtn)
+  await act(async () => {
+    fireTouch(clearBtn, "touchstart", 120, 200, 225)
+    prevented = fireTouch(clearBtn, "touchend", 120, 200, 225)
+  })
+  assert.equal(prevented, true, "AgentUsageMenu Clear button must fast-tap on clean touchend")
+  assert.deepEqual(alertClears, [null])
+})

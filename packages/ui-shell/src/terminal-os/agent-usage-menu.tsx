@@ -2,7 +2,7 @@
 // Row 534 + Row 537: clickable context-window circle dropdown showing context window, agent total usage,
 // burn rate (window % for subscriptions, currency for credit accounts), tokens/h, and person-set usage
 // notification threshold. Loaded lazily on first click.
-import { useEffect, useRef, useState, type FormEvent } from "react"
+import { memo, useEffect, useRef, useState, type FormEvent } from "react"
 import { createPortal } from "react-dom"
 import type {
   AgentContextView,
@@ -16,11 +16,13 @@ import { agentConsumptionView } from "@chariox/terminal-domain/dist/usage-consum
 import { sendUsageAlert } from "./data/use-usage-alert.js"
 import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
 const MAX_PERCENT_PER_HOUR = 10_000
 const MAX_USD_PER_HOUR = 1_000_000
 
-export function AgentUsageMenu({
+export const AgentUsageMenu = memo(function AgentUsageMenu({
   anchor,
   context,
   consumption,
@@ -44,6 +46,7 @@ export function AgentUsageMenu({
   readonly onClose: () => void
 }) {
   const panel = useRef<HTMLDivElement>(null)
+  const compact = useCompact()
   const inputRef = useRef<HTMLInputElement>(null)
   const saveAlert = onSetAlert ?? (alertsSupported && navigator && agent ? async (unit: UsageAlertUnit, threshold: number | null) => {
     const rule = await sendUsageAlert(navigator, agent.kernelId, { target: { kind: "agent", session_id: agent.sessionId, agent_id: agent.agentId }, unit, threshold })
@@ -51,6 +54,7 @@ export function AgentUsageMenu({
     return rule
   } : undefined)
   useChoiceMenu(anchor, panel, onClose, true, "auto")
+  useFastTouchTap(panel, compact, ".agent-usage-alert-btn", ".agent-usage-menu")
   const view = agentConsumptionView(consumption)
   const unit: UsageAlertUnit = alert?.unit === "usd_per_hour" || (!alert && consumption?.unit_kind === "credit")
     ? "usd_per_hour"
@@ -207,6 +211,6 @@ export function AgentUsageMenu({
     </div>,
     host,
   )
-}
+})
 
 export default AgentUsageMenu
