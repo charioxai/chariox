@@ -2443,3 +2443,124 @@ test("1394 Wave 40: PhoneBar is memoized and QuickSettings defers dialog focus t
   assert.equal(focused[0]?.el === dialog, true, "QuickSettings focuses the dialog element")
   assert.deepEqual(focused[0]?.options, { preventScroll: true }, "QuickSettings focuses with preventScroll: true")
 })
+
+test("1394 Wave 41: phone NotificationCenterWindow trims off-screen cards when hidden at top and preserves scroll when scrolled down", async t => {
+  const { NotificationCenterWindow } = await import("./notification-center/notification-center-window.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => setTimeout(() => cb(16), 0) as unknown as number) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = (id: number) => clearTimeout(id)
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  })
+
+  const kernel = {
+    id: "k1",
+    name: "Phone",
+    machineName: "OnePlus 6",
+    shared: false,
+    availability: { listed: true, state: "ready" as const },
+    connectivity: { state: "connected", protocol: 1041 },
+    projects: [],
+  } as unknown as Parameters<typeof NotificationCenterWindow>[0]["kernels"][number]
+  const navigator = {
+    data: {
+      subscribe: () => () => {},
+      view: () => undefined,
+      invalidate() {},
+      command: async () => ({ ok: true }),
+    },
+    forKernel: () => undefined,
+  } as unknown as Parameters<typeof NotificationCenterWindow>[0]["navigator"]
+  const entries = Array.from({ length: 24 }, (_, idx) => ({
+    key: `k1:n-${idx}`,
+    kernel,
+    reconnecting: false,
+    answerable: true,
+    muted: false,
+    roomTitle: `Room ${idx}`,
+    card: {
+      kind: "notice" as const,
+      cardId: `n-${idx}`,
+      roomId: `r-${idx}`,
+      origin: { kind: "room_agent" as const, label: `Agent ${idx}`, appId: null, appName: null, agentId: `a-${idx}`, agentName: `Agent ${idx}`, roomTitle: `Room ${idx}`, itemTarget: null },
+      notice: {
+        cardType: "notify_person_notice_origin_agent",
+        title: `Notice ${idx}`,
+        body: `Body ${idx}`,
+        agentId: `a-${idx}`,
+        agentName: `Agent ${idx}`,
+        origin: "agent" as const,
+        folded: 0,
+        createdAtMs: 1_700_000_000_000 - idx * 1000,
+        read: false,
+        seenAtMs: 1_700_000_000_000,
+        link: null,
+        action: null,
+      },
+    },
+  })) as unknown as Parameters<typeof NotificationCenterWindow>[0]["entries"]
+
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  const renderWindow = (active: boolean) => (
+    <DataProvider store={store}>
+      <NotificationCenterWindow
+        navigator={navigator}
+        kernels={[kernel]}
+        machines={undefined}
+        entries={entries}
+        active={active}
+        openRoom={() => {}}
+        openPage={() => {}}
+        openTurn={() => {}}
+        roomBrowser={undefined}
+        notify={() => {}}
+      />
+    </DataProvider>
+  )
+
+  await act(async () => root.render(renderWindow(true)))
+  assert.equal(host.querySelectorAll(".center-card").length, 6, "cold active open mounts only the initial 6 phone cards")
+
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  assert.equal(host.querySelectorAll(".center-card").length, 24, "progressive flush expands to all 24 cards once settled")
+
+  // Hiding while scrolled at top trims off-screen cards back to 6 so warm reveal stays fast.
+  await act(async () => root.render(renderWindow(false)))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  assert.equal(host.querySelectorAll(".center-card").length, 6, "hiding at top of inbox trims back to initial 6 cards")
+
+  // Revealing starts with 6 cards on Frame 1, then expands back to 24.
+  await act(async () => root.render(renderWindow(true)))
+  assert.equal(host.querySelectorAll(".center-card").length, 6, "warm reveal starts with 6 cards on Frame 1")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  assert.equal(host.querySelectorAll(".center-card").length, 24, "warm reveal expands back to 24 cards after settle")
+
+  // Hiding while scrolled down preserves all 24 cards so scroll offset is never disrupted.
+  const list = host.querySelector<HTMLElement>(".center-list")!
+  Object.defineProperty(list, "scrollTop", { configurable: true, value: 260 })
+  await act(async () => root.render(renderWindow(false)))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  assert.equal(host.querySelectorAll(".center-card").length, 24, "hiding while scrolled down preserves mounted cards")
+})

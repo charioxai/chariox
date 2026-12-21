@@ -83,8 +83,9 @@ function machineDisplayName(machine: OutlineKernel): string {
 const INITIAL_PHONE_CARDS = 6
 const PHONE_CARD_BATCH_DELAY_MS = 180
 const PHONE_CARD_BATCH_STEP = 12
+const PHONE_HIDDEN_TRIM_DELAY_MS = 220
 
-export const NotificationCenterWindow = memo(function NotificationCenterWindow({ navigator, kernels, machines, entries, openRoom, openPage, openTurn, roomBrowser, notify, storage, principal = null }: {
+export const NotificationCenterWindow = memo(function NotificationCenterWindow({ navigator, kernels, machines, entries, openRoom, openPage, openTurn, roomBrowser, notify, storage, principal = null, active = true }: {
   readonly navigator: Navigator
   readonly kernels: readonly OutlineKernel[]
   readonly machines: MachineContributions | undefined
@@ -96,9 +97,11 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   readonly notify: (message: string) => void
   readonly storage?: ClientStorage
   readonly principal?: string | null
+  readonly active?: boolean
 }) {
   const phone = useCompact()
   useHeadStyle("notification-center", notificationCenterHeadStyles)
+  const listRef = useRef<HTMLDivElement | null>(null)
   const [folded, setFolded] = useState<ReadonlySet<string>>(new Set())
   const [grouped, setGrouped] = useState(false)
   const [tab, setTab] = useState<"inbox" | "subscriptions" | "sources">("inbox")
@@ -216,7 +219,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   const totalSectionCards = needsYou.length + appCards.length + information.length + reconnecting.length
   const progressivePending = effectiveRenderLimit < totalSectionCards
   useEffect(() => {
-    if (!progressivePending) return
+    if (!active || !progressivePending) return
     let frame = 0
     const step = () => {
       setPhoneRenderLimit(current => {
@@ -235,7 +238,19 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
       if (timer !== null) clearTimeout(timer)
       if (frame && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame)
     }
-  }, [progressivePending, phoneRenderLimit, totalSectionCards])
+  }, [active, progressivePending, phoneRenderLimit, totalSectionCards])
+
+  // Trim off-screen cards after a phone window is hidden at the top of the inbox so warm reveals
+  // un-hide only the first viewport instead of styling and painting 24+ cards on Frame 1 (Row 1394).
+  useEffect(() => {
+    if (!phone || active || phoneRenderLimit <= INITIAL_PHONE_CARDS) return
+    const timer = setTimeout(() => {
+      if ((listRef.current?.scrollTop ?? 0) <= 24) {
+        setPhoneRenderLimit(INITIAL_PHONE_CARDS)
+      }
+    }, PHONE_HIDDEN_TRIM_DELAY_MS)
+    return () => clearTimeout(timer)
+  }, [phone, active, phoneRenderLimit])
 
   const { shownNeedsYou, shownAppCards, shownInformation, shownReconnecting } = useMemo(() => {
     if (!Number.isFinite(effectiveRenderLimit)) {
@@ -263,7 +278,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   // Opening the Notification Center records `seen_at_ms` once on visible unseen non-App notices (starting 24h retention without dismissing).
   const markedSeenRef = useRef<Set<string>>(new Set())
   useEffect(() => {
-    if (tab !== "inbox") return
+    if (!active || tab !== "inbox") return
     const unseen = filtered.filter(entry =>
       !entry.reconnecting
       && entry.answerable
@@ -274,7 +289,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     if (unseen.length === 0) return
     for (const entry of unseen) markedSeenRef.current.add(entry.key)
     void change.run(unseen, { seen: true })
-  }, [tab, filtered, change])
+  }, [active, tab, filtered, change])
 
   // A critical approval answers with the kernel's passkey prompt, so the center follows the prompts of every kernel that waits for the person.
   const passkeys = usePasskeyHub()
@@ -431,7 +446,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     {tab === "sources" ? <SourcesPane navigator={navigator} outline={kernels} notify={notify} view={sources} show={setSources} />
       : tab === "subscriptions" ? <SubscriptionsView navigator={navigator} entries={subscriptions} kernels={kernels} actions={subscriptionActions} selected={selected} select={setSelected} openTurn={openTurn} />
       : visibleEntries.length === 0 && !extraCards && !unconfirmed.length ? <PlaceholderView icon="bell" title="Nothing needs you" line="Cards from every Room, App, and machine show up here." role="tabpanel" />
-      : <div className="center-list" role="tabpanel"
+      : <div ref={listRef} className="center-list" role="tabpanel"
           onScroll={progressivePending ? () => setPhoneRenderLimit(Number.POSITIVE_INFINITY) : undefined}
           onTouchStart={progressivePending ? () => setPhoneRenderLimit(Number.POSITIVE_INFINITY) : undefined}>
         <div className="center-filters" role="group" aria-label="Filter notifications">
