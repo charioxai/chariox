@@ -26,9 +26,7 @@ export function rememberWindowScrollOffset(element: Element): void {
 /** Passively track scroll offsets across a visible window, its open shadow roots, and same-origin mirror iframes. */
 export function trackWindowScrollOffsets(container: HTMLElement): () => void {
   const view = container.ownerDocument.defaultView
-  const trackedTargets = new Set<EventTarget>()
-  const trackedFrames = new Set<HTMLIFrameElement>()
-  const observers = new Map<Node, MutationObserver>()
+  const cleanups = new Map<Node, () => void>()
 
   const onScroll = (event: Event) => {
     if (container.hidden) return
@@ -40,67 +38,88 @@ export function trackWindowScrollOffsets(container: HTMLElement): () => void {
     if (el) rememberWindowScrollOffset(el)
   }
 
-  const watchTarget = (target: EventTarget) => {
-    if (trackedTargets.has(target)) return
-    trackedTargets.add(target)
-    target.addEventListener("scroll", onScroll, scrollOptions)
+  const releaseNode = (node: Node) => {
+    const cleanup = cleanups.get(node)
+    if (cleanup) {
+      cleanups.delete(node)
+      cleanup()
+    }
+    if (node.nodeType === 1) {
+      const el = node as HTMLElement
+      if (el.shadowRoot) releaseNode(el.shadowRoot)
+      for (const child of el.childNodes) releaseNode(child)
+    }
   }
 
-  const observeSubtree = (root: Node) => {
-    if (!view || observers.has(root)) return
-    const obs = new view.MutationObserver(records => {
-      for (const record of records) {
-        for (const added of record.addedNodes) scanNode(added)
+  const watchRoot = (root: Node, target: EventTarget, ownerRoots?: Set<Node>) => {
+    if (cleanups.has(root)) return
+    const childRoots = new Set<Node>()
+    target.addEventListener("scroll", onScroll, scrollOptions)
+    let obs: MutationObserver | null = null
+    if (view) {
+      obs = new view.MutationObserver(records => {
+        for (const record of records) {
+          for (const removed of record.removedNodes) releaseNode(removed)
+          for (const added of record.addedNodes) scanNode(added, childRoots)
+        }
+      })
+      obs.observe(root, { childList: true, subtree: true })
+    }
+    ownerRoots?.add(root)
+    cleanups.set(root, () => {
+      ownerRoots?.delete(root)
+      obs?.disconnect()
+      target.removeEventListener("scroll", onScroll, scrollOptions)
+      for (const child of [...childRoots]) releaseNode(child)
+      childRoots.clear()
+    })
+    for (const child of root.childNodes) scanNode(child, childRoots)
+  }
+
+  const watchFrame = (frame: HTMLIFrameElement, ownerRoots: Set<Node>) => {
+    if (cleanups.has(frame)) return
+    let activeDoc: Document | null = null
+    const syncDoc = () => {
+      const nextDoc = frame.isConnected && frame.getAttribute("sandbox") === "allow-same-origin"
+        ? frame.contentDocument
+        : null
+      if (activeDoc && activeDoc !== nextDoc) {
+        releaseNode(activeDoc)
+        activeDoc = null
+      }
+      if (nextDoc?.documentElement && activeDoc !== nextDoc) {
+        activeDoc = nextDoc
+        watchRoot(nextDoc, nextDoc)
+      }
+    }
+    frame.addEventListener("load", syncDoc)
+    ownerRoots.add(frame)
+    cleanups.set(frame, () => {
+      ownerRoots.delete(frame)
+      frame.removeEventListener("load", syncDoc)
+      if (activeDoc) {
+        releaseNode(activeDoc)
+        activeDoc = null
       }
     })
-    obs.observe(root, { childList: true, subtree: true })
-    observers.set(root, obs)
+    syncDoc()
   }
 
-  const onFrameLoad = (event: Event) => {
-    const frame = event.currentTarget as HTMLIFrameElement | null
-    if (frame) watchFrameDocument(frame)
-  }
-
-  const watchFrameDocument = (frame: HTMLIFrameElement) => {
-    if (frame.getAttribute("sandbox") !== "allow-same-origin") return
-    const doc = frame.contentDocument
-    if (!doc?.documentElement) return
-    watchTarget(doc)
-    observeSubtree(doc)
-    scanNode(doc.documentElement)
-  }
-
-  const scanNode = (node: Node) => {
+  const scanNode = (node: Node, ownerRoots: Set<Node>) => {
     if (node.nodeType !== 1) return
     const el = node as HTMLElement
-    if (el.shadowRoot) {
-      watchTarget(el.shadowRoot)
-      observeSubtree(el.shadowRoot)
-      for (const child of el.shadowRoot.childNodes) scanNode(child)
-    }
+    if (el.shadowRoot) watchRoot(el.shadowRoot, el.shadowRoot, ownerRoots)
     if (el.localName === "iframe" && el.getAttribute("sandbox") === "allow-same-origin") {
-      const frame = el as HTMLIFrameElement
-      if (!trackedFrames.has(frame)) {
-        trackedFrames.add(frame)
-        frame.addEventListener("load", onFrameLoad)
-      }
-      watchFrameDocument(frame)
+      watchFrame(el as HTMLIFrameElement, ownerRoots)
     }
-    for (const child of el.children) scanNode(child)
+    for (const child of el.children) scanNode(child, ownerRoots)
   }
 
-  watchTarget(container)
-  observeSubtree(container)
-  scanNode(container)
-
+  watchRoot(container, container)
   return () => {
-    for (const obs of observers.values()) obs.disconnect()
-    observers.clear()
-    for (const frame of trackedFrames) frame.removeEventListener("load", onFrameLoad)
-    trackedFrames.clear()
-    for (const target of trackedTargets) target.removeEventListener("scroll", onScroll, scrollOptions)
-    trackedTargets.clear()
+    releaseNode(container)
+    for (const cleanup of [...cleanups.values()]) cleanup()
+    cleanups.clear()
   }
 }
 

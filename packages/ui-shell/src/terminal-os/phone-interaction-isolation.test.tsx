@@ -2785,6 +2785,37 @@ test("1394 Wave 44: windowPreview preserves remembered scroll offsets on hidden 
   Object.defineProperty(hiddenBody, "scrollLeft", { configurable: true, get: () => 0, set: () => {} })
   await act(async () => winRoot.render(renderWindow(false)))
   hiddenBody.dispatchEvent(new window.Event("scroll"))
+
+  // Repeated mirror frame replacement/removal while WindowView stays visible must release listeners on retired frames/docs.
+  let removedFrameLoads = 0
+  let removedDocScrolls = 0
+  const origFrameRemove = mirrorFrame.removeEventListener.bind(mirrorFrame)
+  mirrorFrame.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+    if (type === "load") removedFrameLoads += 1
+    return origFrameRemove(type, listener, opts)
+  }) as typeof mirrorFrame.removeEventListener
+  const origDocRemove = mirrorDoc.removeEventListener.bind(mirrorDoc)
+  mirrorDoc.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+    if (type === "scroll") removedDocScrolls += 1
+    return origDocRemove(type, listener, opts)
+  }) as typeof mirrorDoc.removeEventListener
+  const replacementFrame = document.createElement("iframe")
+  replacementFrame.setAttribute("sandbox", "allow-same-origin")
+  mirrorFrame.replaceWith(replacementFrame)
+  await act(async () => { await Promise.resolve() })
+  assert.equal(removedFrameLoads, 1, "replacing a mirror iframe while visible must remove its load listener")
+  assert.equal(removedDocScrolls, 1, "replacing a mirror iframe while visible must remove its document scroll listener")
+  const replacementDoc = replacementFrame.contentDocument!
+  let removedReplacementDocScrolls = 0
+  const origRepDocRemove = replacementDoc.removeEventListener.bind(replacementDoc)
+  replacementDoc.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+    if (type === "scroll") removedReplacementDocScrolls += 1
+    return origRepDocRemove(type, listener, opts)
+  }) as typeof replacementDoc.removeEventListener
+  replacementFrame.remove()
+  await act(async () => { await Promise.resolve() })
+  assert.equal(removedReplacementDocScrolls, 1, "removing a replacement mirror iframe while visible must release its document scroll listener")
+
   await act(async () => winRoot.render(renderWindow(true)))
   const pReset = windowPreview(hiddenBody, surfaceHidden)
   assert.equal((surfaceHidden.firstElementChild as HTMLElement).scrollTop, 0, "returning to top while visible clears remembered scroll offset")
