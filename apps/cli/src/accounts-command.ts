@@ -69,12 +69,25 @@ function nonEmpty(value: string | undefined, label: string): string {
   return trimmed
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value))
+}
+
 function readAllOffers(response: unknown): readonly ProviderAccountCopyOffer[] {
-  const listed = (response as { ProviderAccountCopyOffers?: { offers?: unknown } } | null)?.ProviderAccountCopyOffers?.offers
+  const listed = isPlainRecord(response) && isPlainRecord(response.ProviderAccountCopyOffers)
+    ? response.ProviderAccountCopyOffers.offers
+    : undefined
   if (!Array.isArray(listed)) {
     throw new CommandFailure("kernel_error", "kernel returned an unexpected account offers response")
   }
-  return (listed as ProviderAccountCopyOffer[]).filter(offer => Boolean(offer && typeof offer === "object"))
+  return listed.filter((offer): offer is ProviderAccountCopyOffer =>
+    isPlainRecord(offer)
+    && typeof offer.source_kernel_id === "string"
+    && typeof offer.target_kernel_id === "string"
+    && typeof offer.source_label === "string"
+    && typeof offer.provider === "string"
+    && typeof offer.account_profile === "string",
+  )
 }
 
 function readOffers(response: unknown): readonly ProviderAccountCopyOffer[] {
@@ -138,21 +151,19 @@ function validateCopyReceipt(
   operationId: string,
   receipt: unknown,
 ): ProviderAccountCopyReceipt {
-  const candidate = receipt as Partial<ProviderAccountCopyReceipt> | null
   if (
-    !candidate
-    || typeof candidate !== "object"
-    || Array.isArray(candidate)
-    || candidate.operation_id !== operationId
-    || candidate.provider !== offer.provider
-    || candidate.target_kernel_id !== offer.target_kernel_id
-    || candidate.source_profile_id !== offer.account_profile
-    || typeof candidate.account_profile !== "string"
-    || candidate.account_profile.length === 0
+    !isPlainRecord(receipt)
+    || !Object.hasOwn(receipt, "operation_id")
+    || receipt.operation_id !== operationId
+    || receipt.provider !== offer.provider
+    || receipt.target_kernel_id !== offer.target_kernel_id
+    || receipt.source_profile_id !== offer.account_profile
+    || typeof receipt.account_profile !== "string"
+    || receipt.account_profile.length === 0
   ) {
     throw new CommandFailure("kernel_error", "kernel did not confirm this login copy")
   }
-  return candidate as ProviderAccountCopyReceipt
+  return receipt as unknown as ProviderAccountCopyReceipt
 }
 
 function validateCopyWait(
@@ -160,21 +171,19 @@ function validateCopyWait(
   operationId: string,
   wait: unknown,
 ): ProviderAccountCopyWait {
-  const candidate = wait as Partial<ProviderAccountCopyWait> | null
   if (
-    !candidate
-    || typeof candidate !== "object"
-    || Array.isArray(candidate)
-    || candidate.operation_id !== operationId
-    || candidate.source_kernel_id !== offer.source_kernel_id
-    || candidate.target_kernel_id !== offer.target_kernel_id
-    || typeof candidate.target_label !== "string"
-    || typeof candidate.expires_at_ms !== "number"
-    || !Number.isFinite(candidate.expires_at_ms)
+    !isPlainRecord(wait)
+    || !Object.hasOwn(wait, "operation_id")
+    || wait.operation_id !== operationId
+    || wait.source_kernel_id !== offer.source_kernel_id
+    || wait.target_kernel_id !== offer.target_kernel_id
+    || typeof wait.target_label !== "string"
+    || typeof wait.expires_at_ms !== "number"
+    || !Number.isFinite(wait.expires_at_ms)
   ) {
     throw new CommandFailure("kernel_error", "kernel did not confirm this login copy")
   }
-  return candidate as ProviderAccountCopyWait
+  return wait as unknown as ProviderAccountCopyWait
 }
 
 function readDaemonId(response: unknown): string | null {
@@ -270,19 +279,17 @@ export interface ProviderAccountCopyUnavailablePeer {
 }
 
 function readUnavailablePeers(response: unknown): readonly ProviderAccountCopyUnavailablePeer[] {
-  const peers = (
-    response as { ProviderAccountCopyOffers?: { unavailable_peers?: unknown } } | null
-  )?.ProviderAccountCopyOffers?.unavailable_peers
+  const peers = isPlainRecord(response) && isPlainRecord(response.ProviderAccountCopyOffers)
+    ? response.ProviderAccountCopyOffers.unavailable_peers
+    : undefined
   if (!Array.isArray(peers)) return []
-  return (peers as ProviderAccountCopyUnavailablePeer[]).filter(
-    peer =>
-      Boolean(
-        peer
-        && typeof peer === "object"
-        && typeof peer.peer_label === "string"
-        && typeof peer.code === "string"
-        && typeof peer.message === "string",
-      ),
+  return peers.filter(
+    (peer): peer is ProviderAccountCopyUnavailablePeer =>
+      isPlainRecord(peer)
+      && typeof peer.machine_id === "string"
+      && typeof peer.peer_label === "string"
+      && typeof peer.code === "string"
+      && typeof peer.message === "string",
   )
 }
 
@@ -374,8 +381,9 @@ export async function runAccountsCopyRequest(
     },
   }) as { ProviderAccountCopied?: { receipt?: unknown }; ProviderAccountCopyWaiting?: { wait?: unknown } } | null
 
-  if (response && typeof response === "object" && "ProviderAccountCopyWaiting" in response) {
-    const wait = validateCopyWait(offer, operationId, response.ProviderAccountCopyWaiting?.wait)
+  if (isPlainRecord(response) && Object.hasOwn(response, "ProviderAccountCopyWaiting")) {
+    const waitEnvelope = isPlainRecord(response.ProviderAccountCopyWaiting) ? response.ProviderAccountCopyWaiting : null
+    const wait = validateCopyWait(offer, operationId, waitEnvelope?.wait)
     return {
       status: "waiting_for_unlock" as const,
       wait,
@@ -390,8 +398,9 @@ export async function runAccountsCopyRequest(
     }
   }
 
-  if (response && typeof response === "object" && "ProviderAccountCopied" in response) {
-    const receipt = validateCopyReceipt(offer, operationId, response.ProviderAccountCopied?.receipt)
+  if (isPlainRecord(response) && Object.hasOwn(response, "ProviderAccountCopied")) {
+    const copiedEnvelope = isPlainRecord(response.ProviderAccountCopied) ? response.ProviderAccountCopied : null
+    const receipt = validateCopyReceipt(offer, operationId, copiedEnvelope?.receipt)
     return {
       status: "copied" as const,
       receipt,
