@@ -4359,3 +4359,34 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: right-click context menu resolves slotted Shadow DOM links/editables and SVG <a href>', () => mirrored(
+  `<style>*{margin:0}span{display:inline-block;width:120px;height:28px}</style>
+  <div id="linkHost"><span id="slottedLink">Article title</span></div>
+  <div id="editHost"><span id="slottedEdit">Editable text</span></div>
+  <svg width="120" height="30" style="display:block"><a href="/svg-article"><rect id="svgBox" width="120" height="30" fill="#224466"/></a></svg>
+  <script>
+    const lh = document.getElementById('linkHost').attachShadow({ mode: 'open' });
+    lh.innerHTML = '<a href="/slotted-article" style="display:block"><slot></slot></a>';
+    const eh = document.getElementById('editHost').attachShadow({ mode: 'open' });
+    eh.innerHTML = '<div contenteditable="true" style="display:block"><slot></slot></div>';
+  </script>`,
+  async ({ next, evaluate, input }) => {
+    const snapshot = await next(600);
+    const all = elements(snapshot);
+    const byId = id => all.find(([, , attrs]) => attrs.id === id)?.[0];
+    const linkId = byId('slottedLink'), editId = byId('slottedEdit'), svgId = byId('svgBox');
+    assert(linkId && editId && svgId, `expected targets mirrored: ${JSON.stringify({ linkId, editId, svgId })}`);
+    const origin = await evaluate('location.origin');
+
+    const onSlottedLink = await input(snapshot.sequence, { kind: 'click', node_id: linkId, x: 10, y: 10, button: 'right' });
+    assert.equal(onSlottedLink.context_menu?.link_url, `${origin}/slotted-article`, 'slotted link inside Shadow DOM must resolve link_url');
+
+    const onSvgLink = await input(snapshot.sequence, { kind: 'click', node_id: svgId, x: 10, y: 10, button: 'right' });
+    assert.equal(onSvgLink.context_menu?.link_url, `${origin}/svg-article`, 'SVG <a href> must resolve link_url');
+
+    const onSlottedEdit = await input(snapshot.sequence, { kind: 'click', node_id: editId, x: 10, y: 10, button: 'right' });
+    assert.equal(onSlottedEdit.context_menu?.editable, true, 'slotted element inside Shadow DOM contenteditable must report editable=true');
+  },
+  {},
+));

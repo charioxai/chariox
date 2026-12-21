@@ -2414,17 +2414,21 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // listeners run. The viewer's menu needs to know whether the page cancelled it (its own menu) and the link,
     // editability and selection of the node the click actually reached, which an overlay may cover since the frame.
     let pendingMenu = null;
+    const startElement = node => node?.nodeType === 1 ? node : (node?.assignedSlot ?? node?.parentElement ?? null);
     const isSecretTarget = node => {
-      for (let at = node?.nodeType === 1 ? node : node?.parentElement ?? null; at; at = at.parentElement ?? at.getRootNode?.()?.host ?? null) {
+      for (let at = startElement(node), depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at)) {
         if (at.localName === 'input' && at.type === 'password') return true;
         if (secretElement(at) || insideMask(at)) return true;
       }
       return false;
     };
     const menuLinkUrl = node => {
-      for (let at = node?.nodeType === 1 ? node : node?.parentElement ?? null; at; at = at.parentElement ?? at.getRootNode?.()?.host ?? null) {
-        if ((at.localName === 'a' || at.localName === 'area') && at.hasAttribute('href')) {
-          const href = typeof at.href === 'string' ? at.href : '';
+      for (let at = startElement(node), depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at)) {
+        if ((at.localName === 'a' || at.localName === 'area') && (at.hasAttribute('href') || at.hasAttributeNS?.('http://www.w3.org/1999/xlink', 'href'))) {
+          let href = typeof at.href === 'string' ? at.href : '';
+          if (!href && typeof at.href?.baseVal === 'string') {
+            try { href = new URL(at.href.baseVal, at.baseURI || document.baseURI).href; } catch { href = ''; }
+          }
           if (/^https?:\/\//i.test(href) && href.length <= 4096) return href;
           return '';
         }
@@ -2432,7 +2436,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return '';
     };
     const menuEditable = node => {
-      for (let at = node?.nodeType === 1 ? node : node?.parentElement ?? null; at; at = at.parentElement ?? at.getRootNode?.()?.host ?? null) {
+      for (let at = startElement(node), depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at)) {
         if (at.localName === 'textarea') return !at.disabled && !at.readOnly;
         if (at.localName === 'input') return !at.disabled && !at.readOnly && !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color', 'hidden'].includes((at.type || 'text').toLowerCase());
         if (at.isContentEditable) return true;
