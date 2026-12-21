@@ -67,6 +67,8 @@ export function browserFailureReason(error:unknown):string {
  if (/^MP-(?:08|10|11): [a-zA-Z0-9 /_()-]{1,160}$/.test(message)) return message
  // The mirrors' fixed base and packet refusals, which they now throw without a tracker prefix.
  if (/^(?:stale or foreign mirror|foreign mirror packet|mirror lost base)$/.test(message)) return message
+ // The mirrors' and regions' fixed closed messages, which they also throw without a tracker prefix now.
+ if (/^(?:mirror closed(?: during (?:navigation|validation|transfer))?|region surface retired|region closed before its input was sent)$/.test(message)) return message
  if (/^Browser (?:display|input|mirror) [a-zA-Z ]{1,80}$/.test(message)) return message
  // The display pump's retirement wording and the presenter's frame refusal are fixed templates.
  if (/^MD-DISPLAY: (?:push pump (?:stopped|failed|unavailable)|invalid geometry\/binding)$/.test(message)) return message
