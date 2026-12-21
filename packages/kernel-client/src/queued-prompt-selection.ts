@@ -6,11 +6,11 @@ export function selectedQueuedPromptIndex(
   items: readonly QueuedPromptSelectionItem[],
   selectedPromptId: string | null | undefined,
 ): number {
-  if (items.length === 0) {
+  if (!Array.isArray(items) || items.length === 0) {
     return -1
   }
   const selectedIndex = selectedPromptId
-    ? items.findIndex((item) => item.promptId === selectedPromptId)
+    ? items.findIndex((item) => item?.promptId === selectedPromptId)
     : -1
   return selectedIndex >= 0 ? selectedIndex : 0
 }
@@ -28,11 +28,12 @@ export function nextQueuedPromptSelectionId(
   selectedPromptId: string | null | undefined,
   delta: number,
 ): string | null {
-  if (items.length === 0) {
+  if (!Array.isArray(items) || items.length === 0) {
     return null
   }
   const currentIndex = selectedQueuedPromptIndex(items, selectedPromptId)
-  const nextIndex = positiveModulo(currentIndex + delta, items.length)
+  const step = Number.isFinite(delta) ? Math.trunc(delta) : 0
+  const nextIndex = positiveModulo(currentIndex + step, items.length)
   return items[nextIndex]?.promptId ?? null
 }
 

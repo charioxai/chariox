@@ -20,10 +20,13 @@ export function providerSupportsNamespaceCommands(
 }
 
 export function parseProviderNamespaceCommand(input: string): ParsedProviderNamespaceCommand | null {
+  if (typeof input !== "string") {
+    return null
+  }
   const trimmed = input.trim()
   const matchedProvider = PROVIDER_NAMESPACE_COMMAND_IDS.find((provider) => {
     const namespace = providerNamespace(provider)
-    return trimmed === namespace || trimmed.startsWith(`${namespace} `)
+    return trimmed === namespace || (trimmed.startsWith(namespace) && /\s/.test(trimmed[namespace.length] ?? ""))
   })
   if (!matchedProvider) {
     return null

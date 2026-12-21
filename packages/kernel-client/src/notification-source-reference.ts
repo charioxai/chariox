@@ -10,15 +10,21 @@ export type NotificationSourceChoice = { source: AgentTriggerNotificationSource;
  * `app:<installation>/<event>`.
  */
 export function chooseNotificationSource(words: string[], sources: WorkflowNotificationSourceSummary[]): NotificationSourceChoice {
+  if (!Array.isArray(words) || words.length === 0) {
+    return { error: "name a source: /workflow trigger notification list shows them" }
+  }
   const first = words[0]
   if (!first) return { error: "name a source: /workflow trigger notification list shows them" }
   if (first.startsWith("app:")) {
-    const [installation, ...event] = first.slice("app:".length).split("/")
-    if (!installation || event.length === 0 || !event.join("/")) return { error: "an App event is app:<installation>/<event>" }
-    return { source: { app: { installation_id: installation, event_name: event.join("/") } }, prompt: words.slice(1).join(" ") }
+    const [rawInstallation, ...event] = first.slice("app:".length).split("/")
+    const installation = rawInstallation?.trim() ?? ""
+    const eventName = event.join("/").trim()
+    if (!installation || event.length === 0 || !eventName) return { error: "an App event is app:<installation>/<event>" }
+    return { source: { app: { installation_id: installation, event_name: eventName } }, prompt: words.slice(1).join(" ") }
   }
+  const safeSources = Array.isArray(sources) ? sources : []
   for (let count = words.length; count >= 1; count--) {
-    const matches = matchNotificationSource(sources, words.slice(0, count).join(" "))
+    const matches = matchNotificationSource(safeSources, words.slice(0, count).join(" "))
     if (matches.length > 1) return { error: `"${words.slice(0, count).join(" ")}" names more than one source; use kernel/name or the source id` }
     const source = matches[0]
     if (!source) continue

@@ -27,7 +27,7 @@ export function validateProviderNamespaceSubmit(options: {
         : "provider-native commands require a focused provider agent",
     }
   }
-  if (!command.forwardedCommand) {
+  if (typeof command.forwardedCommand !== "string" || !command.forwardedCommand.trim()) {
     return {
       ok: false,
       message: `usage: ${command.raw} <provider-command>`,
@@ -39,7 +39,7 @@ export function validateProviderNamespaceSubmit(options: {
       message: "provider-native commands are unavailable while the workflow screen owns the prompt",
     }
   }
-  if (options.pendingAttachmentCount > 0) {
+  if (!Number.isFinite(options.pendingAttachmentCount) || options.pendingAttachmentCount > 0) {
     return {
       ok: false,
       message: "provider-native commands do not support attachments",

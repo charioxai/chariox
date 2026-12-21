@@ -26,7 +26,9 @@ export function getToolActivityLabel(tool?: string | null): string | null {
   if (!normalized) {
     return null
   }
-  return TOOL_ACTIVITY_LABELS[normalized] ?? toProviderPresentParticiplePhrase(normalized)
+  return Object.hasOwn(TOOL_ACTIVITY_LABELS, normalized)
+    ? TOOL_ACTIVITY_LABELS[normalized]!
+    : toProviderPresentParticiplePhrase(normalized)
 }
 
 export function chooseVisibleActivityLabel(
@@ -40,6 +42,6 @@ export function deriveVisibleActivityLabel(options: {
   readonly providerActivityLabel: string | null
   readonly activeToolLabels: Iterable<string>
 }): string | null {
-  const latestActiveToolLabel = Array.from(options.activeToolLabels).at(-1) ?? null
+  const latestActiveToolLabel = Array.from(options.activeToolLabels ?? []).at(-1) ?? null
   return chooseVisibleActivityLabel(options.providerActivityLabel, latestActiveToolLabel)
 }
