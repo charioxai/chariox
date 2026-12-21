@@ -606,7 +606,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         // Popover and dialog transitions (toggle does not bubble: capture sees it); the cursor samples the rest.
         const stateEvent = event => { const target = event.composedPath()[0] ?? event.target; if (target?.nodeType === 1) { dirty.state.add(target); wake(); } };
         listen('toggle', stateEvent); listen('close', stateEvent); listen('selectionchange', event => { selectedDoc = event.target.nodeType === 9 ? event.target : event.target.ownerDocument; soon(); });
-        listen('load', event => { const target = event.target; if (target?.localName === 'iframe') dirty.frames.add(target); else if (target?.localName === 'img') dirty.attrs.set(target, new Set(['src'])); else if (target?.localName === 'link') dirty.sheets.add(target); else return; wake(); });
+        listen('load', event => { const target = event.target; if (target?.localName === 'iframe') dirty.frames.add(target); else if (target?.localName === 'img' || target?.namespaceURI === HTML && target?.localName === 'input' && target.type === 'image') { if (!dirty.attrs.has(target)) dirty.attrs.set(target, new Set()); dirty.attrs.get(target).add('src'); } else if (target?.localName === 'link') dirty.sheets.add(target); else return; wake(); });
       }
     };
     let budget = { nodes: 0, bytes: 0 }, continuation = null, progressive = false, yielded = false;
@@ -1136,6 +1136,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         walk.then = { id, depth, nested }; return record;
       }
       if (ns === HTML && tag === 'img' && imageSource(node)) { const key = resource(imageSource(node), base, 'image'); if (key) { record.res = key; resOf.set(id, key); } }
+      if (ns === HTML && tag === 'input' && node.type === 'image') { const key = inputImageKey(node); if (key) { record.res = key; resOf.set(id, key); } }
       if (record.attrs['chariox-density']) densityOf.set(id, record.attrs['chariox-density']);
       if (ns === SVG && (tag === 'image' || tag === 'use')) { const key = tag === 'image' ? svgImageKey(node) : spriteKey(node); if (key) { record.res = key; resOf.set(id, key); } }
       if (ns === HTML && formControl(node)) record.form = formRecord(node);
@@ -1478,6 +1479,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Protocol 501: `<use href="sprite.svg#icon">` names a symbol in another document (no fragment: nothing).
     const spriteKey = node => { const href = node.getAttribute('href') ?? node.getAttribute('xlink:href'), hash = href?.indexOf('#') ?? -1; return hash > 0 ? resource(href.slice(0, hash), node.baseURI, 'sprite') : null; };
     const posterKey = node => node.namespaceURI === HTML && node.localName === 'video' && node.getAttribute('poster') ? resource(node.getAttribute('poster'), node.baseURI, 'image') : null;
+    const inputImageKey = node => { const src = node.namespaceURI === HTML && node.localName === 'input' && node.type === 'image' ? node.getAttribute('src')?.trim() : null; return src ? resource(src, node.baseURI, 'image') : null; };
     const imageOp = (node, id, ops, key = imageSource(node) ? resource(imageSource(node), node.baseURI, 'image') : null) => { if ((key ?? null) === (resOf.get(id) ?? null)) return; if (key) resOf.set(id, key); else resOf.delete(id); ops.push({ op: 'res', id, res: key }); };
     // Morph (keystroke/typeahead bytes): a page that rebuilds a subtree with the
     // same shape (innerHTML of a suggestion list) keeps the viewer's nodes. A new
@@ -1597,6 +1599,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         // A new input type, or a select gaining/losing `multiple` (its options become/stop being form controls), re-serializes.
         // Pages re-set the same type on every render (github.com): that keeps the viewer's node (and its focus/caret).
         if ((node.localName === 'input' && names.has('type') || node.localName === 'select' && names.has('multiple')) && controlShape(node) !== controlShapes.get(id)) { dirty.replace.add(node); continue; }
+        if (node.namespaceURI === HTML && node.localName === 'input' && node.type === 'image' && names.has('src')) imageOp(node, id, ops, inputImageKey(node));
         const attrs = attributes(node, node.baseURI);
         if (image) densityOp(id, attrs, ops);
         for (const name of names) {

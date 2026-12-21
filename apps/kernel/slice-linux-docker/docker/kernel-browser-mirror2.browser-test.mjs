@@ -4359,3 +4359,46 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: <input type="image" src="..."> streams its image resource on snapshot, src mutation, removal, empty src, and type switch', () => mirrored(
+  '<input id="btn" type="image" src="/go.svg" width="40" height="20" alt="Go">' +
+  '<input id="empty" type="image" src="" alt="Empty">' +
+  '<input id="flip" type="text" src="/go2.svg">',
+  async ({ next, evaluate }) => {
+    const first = await next();
+    const byId = new Map(rows(first.nodes).filter(r => r.tag === 'input' && r.attrs?.id).map(r => [r.attrs.id, r]));
+    const delivered = new Map();
+    const recordRes = pkt => {
+      for (const r of pkt.resources ?? []) {
+        const fill = /fill="#(\w+)"/.exec(Buffer.from(r.data_base64 ?? '', 'base64').toString())?.[1];
+        if (fill) delivered.set(r.key, fill);
+      }
+      for (const op of pkt.ops ?? []) {
+        if (op.op === 'children') {
+          for (const row of rows(op.nodes ?? [])) if (row.tag === 'input' && row.attrs?.id) byId.set(row.attrs.id, row);
+        }
+        if (op.op === 'res') {
+          for (const row of byId.values()) if (row.id === op.id) row.res = op.res;
+        }
+      }
+    };
+    recordRes(first);
+    for (let i = 0; i < 8 && delivered.get(byId.get('btn')?.res) !== '00aa00'; i++) recordRes(await next(300));
+    assert.equal(delivered.get(byId.get('btn')?.res), '00aa00', '<input type="image" src="/go.svg"> must stream /go.svg bytes');
+    assert.equal(byId.get('empty')?.res ?? null, null, '<input type="image" src=""> must not set res');
+    assert.equal(byId.get('flip')?.res ?? null, null, '<input type="text" src="..."> must not set res');
+
+    await evaluate("document.getElementById('btn').setAttribute('src', '/go2.svg'); true");
+    for (let i = 0; i < 8 && delivered.get(byId.get('btn')?.res) !== '0000ff'; i++) recordRes(await next(300));
+    assert.equal(delivered.get(byId.get('btn')?.res), '0000ff', 'mutating src on <input type="image"> must stream new bytes');
+
+    await evaluate("document.getElementById('btn').removeAttribute('src'); document.getElementById('flip').setAttribute('type', 'image'); true");
+    for (let i = 0; i < 8 && (byId.get('btn')?.res !== null || delivered.get(byId.get('flip')?.res) !== '0000ff'); i++) recordRes(await next(300));
+    assert.equal(byId.get('btn')?.res ?? null, null, 'removing src from <input type="image"> must clear res');
+    assert.equal(delivered.get(byId.get('flip')?.res), '0000ff', 'switching <input type="text"> to type="image" must emit res and stream bytes');
+  },
+  {
+    '/go.svg': SVG('00aa00'),
+    '/go2.svg': SVG('0000ff'),
+  },
+));
