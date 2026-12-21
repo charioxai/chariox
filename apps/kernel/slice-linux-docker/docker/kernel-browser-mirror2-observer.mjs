@@ -433,7 +433,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // or null when only a query can tell (escaped or namespaced names, quirks mode, no tag, class or id).
       const candidates = member => {
         const last = split(member, c => c === ' ' || c === '>' || c === '+' || c === '~').at(-1);
-        if (/\\[0-9a-fA-F]|\|/.test(last) || document.compatMode === 'BackCompat') return null;
+        if (/\\[0-9a-fA-F]|\|/.test(last) || root.compatMode === 'BackCompat') return null;
         let flat = '', depth = 0; for (const c of last) { if (c === '(' || c === '[') depth++; else if (c === ')' || c === ']') { depth--; continue; } if (!depth) flat += c; }
         const name = token => token.replace(/\\(.)/g, '$1'), tag = /^[a-zA-Z][\w-]*/.exec(flat)?.[0];
         let best = null;
@@ -468,7 +468,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const FIRST_PAINT_SHEET = 32 * 1024, fullSheets = new Map(); let retained = new Set();
     const viewerRetains = text => retained.size > 0 && retained.has(sha256(text).slice(0, 24));
     // A sheet of the top document is pruned against that one document (see usedCss): the kernel reads a repeated link once.
-    const topRoot = node => window === window.top && node.getRootNode?.()?.nodeType === 9;
+    const topRoot = node => window === window.top && node.getRootNode?.() === document;
     const firstPaintCss = (node, sheet, base, text) => {
       const root = node.getRootNode?.();
       // Only the top document's own sheets: the kernel asks the top world for full sheets, and a shadow
@@ -1695,7 +1695,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (dirty.sheets.has(entry.node) || signature !== entry.signature) {
           let text = '', media = sheet ? sheet.media.mediaText : entry.node.getAttribute('media'); if (media && media.length > 4096) media = null;
           // An unreadable sheet is re-read through CDP when it (re)loaded, not when only its disabled state changed.
-          if (sheet) { try { text = css(sheet, sheet.href ?? entry.node.baseURI); } catch { if (sheet.href && (dirty.sheets.has(entry.node) || !entry.signature.startsWith('x:'))) pendingSheets.push({ id, url: sheet.href }); text = entry.text; } if (sheet.disabled) media = 'not all'; }
+          if (sheet) { try { text = css(sheet, sheet.href ?? entry.node.baseURI); } catch { if (sheet.href && (dirty.sheets.has(entry.node) || !entry.signature.startsWith('x:'))) pendingSheets.push({ id, url: sheet.href, top: topRoot(entry.node) }); text = entry.text; } if (sheet.disabled) media = 'not all'; }
           entry.signature = signature; entry.imports = imports(sheet);
           if (text !== entry.text) { if (text.length > CSS_BUDGET) throw new Error('mirror2:byte_budget'); entry.text = text; ops.push({ op: 'css', id, css: text }); }
           // Effective media: the CSSOM media list and `sheet.disabled` change it without any mutation or event.

@@ -4359,3 +4359,38 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10 Row 1449: first-paint cross-origin sheet shared with same-origin child iframe prunes against each document root', () => {
+  const pad = Array.from({ length: 1200 }, (_, i) => `.unused-pad-${i}{margin:${i % 10}px;padding:1px}`).join('\n');
+  const sharedCss = `.top-only{color:rgb(10,20,30)}\n.frame-only{background:rgb(40,50,60)}\n${pad}`;
+  return mirrored(
+    `<link rel="stylesheet" href="http://localhost:PORT/shared.css">
+     <div class="top-only">top</div>
+     <iframe id="sub" src="/child" style="width:240px;height:120px;border:0"></iframe>`,
+    async ({ next }) => {
+      await new Promise(resolve => setTimeout(resolve, 400));
+      const snap = await next(3000);
+      assert.equal(snap.reset, true);
+      const nodes = new Map();
+      let id = 0;
+      for (const row of snap.nodes) { id += row[0]; nodes.set(`n${id}`, { kind: row[1], tag: row[2], attrs: row[3] ?? {}, parent: row[4] ? `n${row[4]}` : null, css: row[5] }); }
+      const cssById = new Map();
+      for (const [nid, rec] of nodes) if (rec.tag === 'style' && rec.css) cssById.set(nid, rec.css);
+      for (const op of snap.ops ?? []) if (op.op === 'css' && typeof op.css === 'string') cssById.set(op.id, op.css);
+      // Collect additional css ops if deferred to next immediate packet, stopping once both style nodes are populated.
+      const styleIds = [...nodes.entries()].filter(([, rec]) => rec.tag === 'style').map(([nid]) => nid);
+      for (let i = 0; i < 4 && styleIds.some(sid => !cssById.has(sid)); i++) {
+        const pkt = await next(800);
+        for (const op of pkt.ops ?? []) if (op.op === 'css' && typeof op.css === 'string') cssById.set(op.id, op.css);
+      }
+      const allCss = [...cssById.values()];
+      assert.ok(allCss.length >= 2, `expected both top and child iframe stylesheets (got ${allCss.length})`);
+      assert.ok(allCss.some(text => text.includes('.top-only')), 'top document sheet must keep .top-only');
+      assert.ok(allCss.some(text => text.includes('.frame-only')), `same-origin child iframe sheet must keep .frame-only instead of reusing top-document prune (${allCss.map(s => s.slice(0, 80)).join(' | ')})`);
+    },
+    {
+      '/shared.css': { type: 'text/css', body: sharedCss },
+      '/child': { type: 'text/html', body: '<!doctype html><link rel="stylesheet" href="http://localhost:PORT/shared.css"><div class="frame-only">child</div>' },
+    },
+  );
+});
