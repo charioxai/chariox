@@ -91,6 +91,30 @@ fn offload_jobs_protocol_snapshots_and_hashes() {
     let absent: crate::config::CharioxUserConfig =
         serde_json::from_value(serde_json::json!({})).unwrap();
     assert!(!absent.agents.offload_without_asking.unwrap_or(false));
+    assert_eq!(absent.agents.offload_default_policy, None);
+    let with_default: crate::config::UserAgentsConfig =
+        serde_json::from_value(serde_json::json!({"offload_default_policy": "when_busy"})).unwrap();
+    assert_eq!(
+        with_default.offload_default_policy,
+        Some(crate::local::OffloadPolicy::WhenBusy)
+    );
+    assert_eq!(
+        serde_json::to_value(&with_default).unwrap(),
+        serde_json::json!({"offload_default_policy": "when_busy"})
+    );
+    let settings_policy: crate::local::RemoteJobPolicy =
+        serde_json::from_value(serde_json::json!({
+            "policy": null,
+            "effective_policy": "when_busy",
+            "inherited_policy": "when_busy",
+            "source": "settings"
+        }))
+        .unwrap();
+    assert_eq!(settings_policy.source, "settings");
+    assert_eq!(
+        settings_policy.effective_policy,
+        crate::local::OffloadPolicy::WhenBusy
+    );
     for request in [
         serde_json::json!({"command":["true"], "env":["BUILD_FLAG"], "env_values":{"BUILD_FLAG":"must-not-travel"}}),
         serde_json::json!({"command":["true"], "needs":{"provider":"must-not-travel"}}),

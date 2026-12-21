@@ -898,4 +898,6 @@ pub use workspace::*;
 /// Local 1041 (row 1246, relay peer unchanged): dictation `set_languages {languages, auto_detect}` replaces
 /// `set_language`, and status reports `languages`, `auto_detect` and `languages_chosen`.
 /// Local 1041 (row 1399): `PowerState.not_charging_reason` (`NotChargingReason`) explaining why a plugged-in battery is not charging.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
+/// Local 1042 (row 672): adds `agents.offload_default_policy` (`UserAgentsConfig.offload_default_policy`, default `off`)
+/// as the Settings-level default inherited by projects, Rooms, and agents (`RemoteJobPolicy.source = "settings"` when no narrower override is set).
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1042;

@@ -6,7 +6,7 @@ use super::{
 use crate::error::DaemonError;
 
 impl CharioxUserConfig {
-    pub(super) fn set_value(&mut self, key_path: &str, value: String) -> Result<(), DaemonError> {
+    pub(crate) fn set_value(&mut self, key_path: &str, value: String) -> Result<(), DaemonError> {
         let normalized = key_path.trim();
         validate_config_key_path(normalized)?;
         if normalized.starts_with("web_bot_auth.") {
@@ -153,6 +153,12 @@ impl CharioxUserConfig {
             "relay.accept_remote_leases" => {
                 self.relay.accept_remote_leases =
                     Some(parse_config_bool("relay.accept_remote_leases", &value)?)
+            }
+            "agents.offload_default_policy" => {
+                self.agents.offload_default_policy = Some(crate::local::OffloadPolicy::parse(
+                    "agents.offload_default_policy",
+                    &value,
+                )?)
             }
             "agents.offload_without_asking" => {
                 self.agents.offload_without_asking =
@@ -555,7 +561,7 @@ impl CharioxUserConfig {
         self.validate()
     }
 
-    pub(super) fn unset_value(&mut self, key_path: &str) -> Result<(), DaemonError> {
+    pub(crate) fn unset_value(&mut self, key_path: &str) -> Result<(), DaemonError> {
         let normalized = key_path.trim();
         validate_config_key_path(normalized)?;
         if normalized.starts_with("kernel_access.") {
@@ -607,6 +613,7 @@ impl CharioxUserConfig {
             "store.key_id" => self.store.key_id = None,
             "store.public_key_base64" => self.store.public_key_base64 = None,
             "relay.accept_remote_leases" => self.relay.accept_remote_leases = None,
+            "agents.offload_default_policy" => self.agents.offload_default_policy = None,
             "agents.offload_without_asking" => self.agents.offload_without_asking = None,
             "agents.offload_daily_cap_micros" => self.agents.offload_daily_cap_micros = None,
             "agents.usage_limit_resume" => self.agents.usage_limit_resume = None,

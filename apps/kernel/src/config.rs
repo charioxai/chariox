@@ -732,6 +732,10 @@ impl UsageLimitResume {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserAgentsConfig {
+    /// Off by default: the Settings-level default remote-job policy inherited by projects, Rooms,
+    /// and agents without an explicit override (`off`, `when_busy`, or `always_heavy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offload_default_policy: Option<crate::local::OffloadPolicy>,
     /// Off by default: the owner may allow agents to offload jobs and acquire machines without a decision each time,
     /// within the daily budget below; a request outside it still asks the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
