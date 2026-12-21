@@ -11,7 +11,7 @@ import type { PersonAgentTotals } from "@chariox/terminal-domain"
 
 import { installedAppDockId, isSystemAppId, type MachineAppEntry } from "./machine-apps.js"
 import { dockApp, removableFromDock, settingsApp, type DockApp } from "./dock-apps.js"
-import { loadRoomTerminal } from "./room-terminal-chunk.js"
+import { preloadPhoneFeatureChunk } from "./programs/program-windows-chunk.js"
 import type { DockDrag } from "./use-dock-drag.js"
 import { Icon } from "./icon.js"
 import { useCompact } from "./use-compact.js"
@@ -101,6 +101,7 @@ export const Dock = memo(function Dock({ list, element, kept, open, badges, audi
     if (target.hasAttribute("data-dock-app")) return
     const feature = target.dataset.dockItem
     if (!feature) return
+    preloadPhoneFeatureChunk(feature)
     const shell = target.closest<HTMLElement>(".shell")
     const desktop = shell?.querySelector<HTMLElement>(":scope > .desktop[data-desk-active='true']")
       ?? shell?.querySelector<HTMLElement>(":scope > .desktop:not([data-desk-active='false'])")
@@ -180,7 +181,7 @@ function DockTile({ app, badge, playingAudio = false, open, gapBefore, onOpen, o
   const held = useRef(false)
   const cancel = () => { if (hold.current !== null) clearTimeout(hold.current); hold.current = null }
   useEffect(() => cancel, [])
-  const prefetch = () => { if (app.id === "terminal") void loadRoomTerminal().catch(() => {}) }
+  const prefetch = () => preloadPhoneFeatureChunk(app.id)
   return <>
     <li className={`dock-drop-gap${gapBefore ? " open" : ""}`} aria-hidden="true" />
     <li className={`dock-row${transient ? " transient" : ""}`}>

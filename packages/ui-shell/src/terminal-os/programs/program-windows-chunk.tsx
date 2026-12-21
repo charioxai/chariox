@@ -6,6 +6,9 @@ import { deferredChunk, useDeferredChunk } from "../deferred-chunk.js"
 import { LoadingMark } from "../loading-mark.js"
 import { withWindowDecoders } from "../data/window-decoders.js"
 import { cachedViewMarks, type CachedWindowKind } from "../../platform/os-view-cache-window.js"
+import { loadAppsLauncher, loadRoomWindows, loadWorkflowWindows } from "../lazy-surfaces.js"
+import { loadNotificationCenter, readyNotificationCenter } from "../notification-center/notification-center-chunk.js"
+import { loadRoomTerminal } from "../room-terminal-chunk.js"
 import { filesBrowserChunk } from "./files/files-browser-chunk.js"
 
 type Windows = typeof import("./program-windows.js")
@@ -14,6 +17,19 @@ const windows = deferredChunk("windows", () => withWindowDecoders(import("./prog
 const settings = deferredChunk("settings", () => withWindowDecoders(import("./settings-window-entry.js")))
 export const loadWindows = windows.load
 export const loadSettingsWindow = settings.load
+
+/** Starts fetching the lazy chunk(s) for a built-in Desk/Dock tile on touchstart so cold taps overlap chunk load with finger dwell (Row 1394). */
+export function preloadPhoneFeatureChunk(feature: string | undefined): void {
+  if (!feature || feature === "desktop") return
+  if (feature === "settings") { void loadSettingsWindow().catch(() => {}); return }
+  if (feature === "rooms") { void loadRoomWindows().catch(() => {}); return }
+  if (feature === "workflows") { void loadWorkflowWindows().catch(() => {}); return }
+  if (feature === "apps") { void loadAppsLauncher().catch(() => {}); return }
+  void loadWindows().catch(() => {})
+  if (feature === "notifications" && !readyNotificationCenter()) void loadNotificationCenter().catch(() => {})
+  else if (feature === "files" && filesBrowserChunk.state() === "loading") void filesBrowserChunk.load().catch(() => {})
+  else if (feature === "terminal") void loadRoomTerminal().catch(() => {})
+}
 
 /** Returns the shell's FilesRegistry once the deferred windows chunk has loaded, keeping Files out of the cold Room bundle. */
 export function useShellFilesRegistry(navigator: Navigator, data: DataStore): FilesRegistryApi | undefined {
@@ -47,8 +63,9 @@ export function SettingsChunkedWindow({ cached, render }: { readonly cached?: Ca
  * the failure is what the window holds, so the cached copy gives way to it.
  */
 export function ChunkedWindow({ cached, preload, render }: { readonly cached?: CachedWindowKind; readonly preload?: () => void; readonly render: (windows: Windows) => ReactNode }) {
-  // Files loads its browser in a second chunk: start it alongside the windows chunk so reload does not pay a serial waterfall.
+  // Files and Notifications load a second chunk: start it alongside the windows chunk so cold opens avoid a serial waterfall.
   if (cached === "files" && filesBrowserChunk.state() === "loading") void filesBrowserChunk.load().catch(() => {})
+  else if (cached === "notifications" && !readyNotificationCenter()) void loadNotificationCenter().catch(() => {})
   const preloaded = useRef(false)
   const state = useDeferredChunk(windows)
   if (state === "loading") {

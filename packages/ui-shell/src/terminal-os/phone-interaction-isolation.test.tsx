@@ -11838,3 +11838,32 @@ test("1394 Wave 122: usePhoneNavigation avoids extra renders on Home return and 
     globalThis.structuredClone = realClone
   }
 })
+
+test("1394 Wave 124: Desk/Dock touchstart preloads built-in feature chunks and ChunkedWindow fetches NotificationCenter in parallel", async () => {
+  const { preloadPhoneFeatureChunk } = await import("./programs/program-windows-chunk.js")
+  const { setNotificationCenterImportForTests } = await import("./notification-center/notification-center-chunk.js")
+  const { readFileSync } = await import("node:fs")
+
+  let ncLoads = 0
+  setNotificationCenterImportForTests(async () => {
+    ncLoads += 1
+    return {} as never
+  })
+  try {
+    preloadPhoneFeatureChunk("desktop")
+    assert.strictEqual(ncLoads, 0, "desktop tile must not trigger NotificationCenter chunk preload")
+    preloadPhoneFeatureChunk("notifications")
+    assert.strictEqual(ncLoads, 1, "notifications touchstart preloads NotificationCenter chunk immediately")
+    preloadPhoneFeatureChunk("notifications")
+    assert.strictEqual(ncLoads, 1, "repeated notifications preload reuses in-flight chunk promise")
+  } finally {
+    setNotificationCenterImportForTests(null)
+  }
+
+  const desktopSource = readFileSync(new URL("../../src/terminal-os/desktop.tsx", import.meta.url), "utf8")
+  const dockSource = readFileSync(new URL("../../src/terminal-os/dock.tsx", import.meta.url), "utf8")
+  const chunkSource = readFileSync(new URL("../../src/terminal-os/programs/program-windows-chunk.tsx", import.meta.url), "utf8")
+  assert.match(desktopSource, /preloadPhoneFeatureChunk\(feature\)/)
+  assert.match(dockSource, /preloadPhoneFeatureChunk\(feature\)/)
+  assert.match(chunkSource, /cached === "notifications" && !readyNotificationCenter\(\)/)
+})

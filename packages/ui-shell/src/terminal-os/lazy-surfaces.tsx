@@ -78,6 +78,8 @@ const tabArrangement = openedSurface("tab-arrangement.load", () => import("./tab
 export const DeskOverview = deskOverview.Surface
 export const RoomWindows = roomWindows.Surface
 export const WorkflowWindows = workflowWindows.Surface
+export const loadRoomWindows = roomWindows.load
+export const loadWorkflowWindows = workflowWindows.load
 export const ShortcutHelp = shortcutHelp.Surface
 export const TabArrangementPopover = tabArrangement.Surface
 
@@ -92,6 +94,7 @@ const roomWork = openedSurface("room-work.load", () => import("./room-work.js"),
 const roomExtensions = openedSurface("room-extensions.load", () => import("./room-extensions.js"), (module, props: RoomExtensionsProps) => <module.RoomExtensions {...props} />, () => <ChunkLoadFailed message="Extensions did not load." />)
 const filesRoomView = openedSurface("files-room-view.load", () => import("./programs/files/files-room-view.js"), (module, props: FilesRoomViewProps) => <module.FilesRoomView {...props} />, () => <ChunkLoadFailed message="Files did not load." />)
 export const AppsLauncher = appsLauncher.Surface
+export const loadAppsLauncher = appsLauncher.load
 export const RoomWindow = roomWindow.Surface
 export const RoomWork = roomWork.Surface
 export const RoomExtensions = roomExtensions.Surface

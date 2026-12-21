@@ -16,6 +16,7 @@ import { Icon } from "./icon.js"
 import { Splitter } from "./splitter.js"
 import { useTileLongPress } from "./use-tile-long-press.js"
 import { prewarmHiddenPhoneFeature, useFastTouchTap } from "./use-fast-touch-tap.js"
+import { preloadPhoneFeatureChunk } from "./programs/program-windows-chunk.js"
 import { useWindowSwap } from "./use-window-swap.js"
 import { useTabDrag, type TabDragActions } from "./use-tab-drag.js"
 import { windowIcon } from "./window-title.js"
@@ -105,6 +106,7 @@ const DesktopHomeGrid = memo(function DesktopHomeGrid({ showStore, kept, badges,
   const prewarmTileWindow = useCallback((target: HTMLElement) => {
     const feature = target.dataset.desktopBuiltin
     if (!canPrewarmPhoneFeature(feature)) return
+    preloadPhoneFeatureChunk(feature)
     return prewarmHiddenPhoneFeature(target.closest<HTMLElement>(".desktop"), feature)
   }, [])
   useFastTouchTap(gridRef, phone, ".desktop-app-tile, .desktop-tile-open", ".desktop-home", prewarmTileWindow)
