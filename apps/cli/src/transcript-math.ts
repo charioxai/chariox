@@ -48,7 +48,13 @@ const subscripts: Record<string, string> = {
   o: "ₒ", p: "ₚ", r: "ᵣ", s: "ₛ", t: "ₜ", u: "ᵤ", v: "ᵥ", x: "ₓ",
 }
 
+const MAX_TEX_DEPTH = 64
+
 class UnsupportedTex extends Error {}
+
+function readOwnString(table: Record<string, string>, key: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : undefined
+}
 
 export function renderTranscriptMath(text: string): string {
   let output = ""
@@ -69,7 +75,7 @@ export function renderTranscriptMath(text: string): string {
 
 export function texToUnicode(tex: string): string | null {
   try {
-    const parser = { tex, index: 0 }
+    const parser: Parser = { tex, index: 0, depth: 0 }
     const result = parseSequence(parser, false)
     return result.replace(/\s+/g, " ").trim() || null
   } catch (error) {
@@ -123,45 +129,59 @@ function findMath(text: string, from: number): { start: number; end: number; tex
   return null
 }
 
-type Parser = { readonly tex: string; index: number }
+type Parser = { readonly tex: string; index: number; depth: number }
+
+function enterDepth<T>(parser: Parser, fn: () => T): T {
+  parser.depth += 1
+  if (parser.depth > MAX_TEX_DEPTH) throw new UnsupportedTex()
+  try {
+    return fn()
+  } finally {
+    parser.depth -= 1
+  }
+}
 
 function parseSequence(parser: Parser, inGroup: boolean): string {
-  let output = ""
-  while (parser.index < parser.tex.length) {
-    const char = parser.tex[parser.index]!
-    if (char === "}") {
-      if (!inGroup) throw new UnsupportedTex()
-      parser.index += 1
-      return output
+  return enterDepth(parser, () => {
+    let output = ""
+    while (parser.index < parser.tex.length) {
+      const char = parser.tex[parser.index]!
+      if (char === "}") {
+        if (!inGroup) throw new UnsupportedTex()
+        parser.index += 1
+        return output
+      }
+      if (char === "^" || char === "_") {
+        parser.index += 1
+        skipSpaces(parser)
+        output = output.trimEnd()
+        output += script(parseAtom(parser), char === "^" ? superscripts : subscripts, char)
+        continue
+      }
+      output += parseAtom(parser)
     }
-    if (char === "^" || char === "_") {
-      parser.index += 1
-      skipSpaces(parser)
-      output = output.trimEnd()
-      output += script(parseAtom(parser), char === "^" ? superscripts : subscripts, char)
-      continue
-    }
-    output += parseAtom(parser)
-  }
-  if (inGroup) throw new UnsupportedTex()
-  return output
+    if (inGroup) throw new UnsupportedTex()
+    return output
+  })
 }
 
 function parseAtom(parser: Parser): string {
-  const tex = parser.tex
-  const char = tex[parser.index]
-  if (char === undefined) throw new UnsupportedTex()
-  if (char === "{") {
+  return enterDepth(parser, () => {
+    const tex = parser.tex
+    const char = tex[parser.index]
+    if (char === undefined) throw new UnsupportedTex()
+    if (char === "{") {
+      parser.index += 1
+      return parseSequence(parser, true)
+    }
+    if (char === "\\") return parseCommand(parser)
+    if (char === "&" || char === "^" || char === "_") throw new UnsupportedTex()
     parser.index += 1
-    return parseSequence(parser, true)
-  }
-  if (char === "\\") return parseCommand(parser)
-  if (char === "&" || char === "^" || char === "_") throw new UnsupportedTex()
-  parser.index += 1
-  if (char === "~") return " "
-  if (char === "'") return "′"
-  if (char === "-") return "−"
-  return char
+    if (char === "~") return " "
+    if (char === "'") return "′"
+    if (char === "-") return "−"
+    return char
+  })
 }
 
 function parseCommand(parser: Parser): string {
@@ -193,21 +213,21 @@ function parseCommand(parser: Parser): string {
   if (name === "mathbb" || textCommands.has(name)) skipSpaces(parser)
   if (name === "mathbb") {
     const letter = parseAtom(parser)
-    return blackboard[letter] ?? letter
+    return readOwnString(blackboard, letter) ?? letter
   }
   if (textCommands.has(name)) return parseAtom(parser)
   if (ignored.has(name)) {
     if (tex[parser.index] === ".") parser.index += 1
     return ""
   }
-  const symbol = symbols[name]
+  const symbol = readOwnString(symbols, name)
   if (symbol === undefined) throw new UnsupportedTex()
   return /^[a-z]{2,}$/.test(symbol) ? ` ${symbol} ` : symbol
 }
 
 function script(value: string, map: Record<string, string>, marker: string): string {
   const compact = value.replace(/\s+/g, "")
-  const mapped = [...compact].map((char) => map[char])
+  const mapped = [...compact].map((char) => readOwnString(map, char))
   if (compact && mapped.every((char) => char !== undefined)) return mapped.join("")
   return compact.length === 1 ? `${marker}${compact}` : `${marker}(${compact})`
 }
