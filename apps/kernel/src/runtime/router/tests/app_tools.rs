@@ -723,3 +723,467 @@ fn check_app_call_turn_lifetime(status: crate::session::PromptStatus, revoke: bo
         "cancelled turn must terminate App call while MCP connection remains open: {result:?}"
     );
 }
+
+#[test]
+fn row_1333_gated_app_tool_refusal_names_local_action_for_app_view_invoke() {
+    assert_gated_app_tool_refusal_names_local_action(
+        "person_confirmed",
+        Some("preview_echo"),
+        None,
+    );
+    assert_gated_app_tool_refusal_names_local_action("approval", None, Some("Confirm echo"));
+}
+
+fn assert_gated_app_tool_refusal_names_local_action(
+    effect: &str,
+    confirmation_view: Option<&str>,
+    approval_reason: Option<&str>,
+) {
+    use crate::durable_state::{
+        app_installation_staging::AppVerifiedInstallationMutation as Install,
+        app_publishers::AppPublisherMutation,
+        apps::{AppRegistryMutation, AppRegistryOutcome},
+    };
+    use chariox_app_package::{v2::APP_WORLD, TrustedPublisher};
+    use chariox_app_runtime::{
+        installation::{CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate},
+        publisher_trust::TrustDecision,
+        release_store::{ReleaseStore, StageBudget},
+    };
+    use ed25519_dalek::SigningKey;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use wit_component::{dummy_module, embed_component_metadata, ComponentEncoder, StringEncoding};
+    use wit_parser::{LiftLowerAbi, ManglingAndAbi, Resolve};
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let scratch = crate::test_temp_dir::TestTempDir::new("row1333-app-mcp");
+
+    let wit_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/app-wit");
+    let mut resolve = Resolve::default();
+    resolve.push_dir(wit_root.join("wit")).unwrap();
+    let source = std::fs::read_to_string(wit_root.join("tests/fixtures/v1.wit")).unwrap();
+    let wit_pkg = resolve.push_str("probe.wit", &source).unwrap();
+    let world = resolve.select_world(&[wit_pkg], Some("probe")).unwrap();
+    let mut module = dummy_module(
+        &resolve,
+        world,
+        ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback),
+    );
+    embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8, false).unwrap();
+    let component = ComponentEncoder::default()
+        .module(&module)
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap();
+
+    let signing_key = SigningKey::from_bytes(&[91; 32]);
+    let publisher = TrustedPublisher {
+        publisher_id: "com.chariox.mailtest".into(),
+        key_id: "mail-key".into(),
+        public_key: signing_key.verifying_key(),
+    };
+    let manifest: chariox_app_package::v2::ManifestV2 = serde_json::from_value(json!({
+        "schema": "chariox.app.v2",
+        "appId": "com.chariox.mailtest.mail",
+        "version": "1.0.0",
+        "publisher": {"id": "com.chariox.mailtest", "keyId": "mail-key", "name": "Mail Test"},
+        "appContractVersion": 2,
+        "resourcePolicy": "chariox.app.resources.v1",
+        "world": APP_WORLD,
+        "requiredFeatures": ["wasm-component", "ui-actions"],
+        "runtime": {"engine": "wasm", "component": "runtime/app.wasm"},
+        "build": {"language": "fixture", "toolchain": "wit-component 0.262.0", "sdkVersion": "1.0.0"},
+        "ui": {"entry": "ui/index.html"},
+        "tools": "schemas/tools.json",
+        "uiActions": "schemas/ui-actions.json",
+        "capabilities": {}
+    }))
+    .unwrap();
+    let echo_input = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text"],
+        "properties": {"text": {"type": "string"}}
+    });
+    let echo_output = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ok"],
+        "properties": {"ok": {"type": "boolean"}}
+    });
+    let mut ui_action = json!({
+        "name": "echo",
+        "description": "Echo message",
+        "inputSchema": echo_input,
+        "effect": effect,
+    });
+    if let Some(view) = confirmation_view {
+        ui_action["confirmationView"] = json!(view);
+    }
+    if let Some(reason) = approval_reason {
+        ui_action["approvalReason"] = json!(reason);
+    }
+    let files = BTreeMap::from([
+        ("runtime/app.wasm".into(), component),
+        (
+            "ui/index.html".into(),
+            b"<!doctype html><title>Mail</title>".to_vec(),
+        ),
+        (
+            "schemas/tools.json".into(),
+            serde_json::to_vec(&json!({
+                "tools": [
+                    {
+                        "name": "echo",
+                        "description": "Fixed native tool fixture",
+                        "inputSchema": echo_input,
+                        "outputSchema": echo_output
+                    }
+                ]
+            }))
+            .unwrap(),
+        ),
+        (
+            "schemas/ui-actions.json".into(),
+            serde_json::to_vec(&json!({
+                "uiActions": [ui_action]
+            }))
+            .unwrap(),
+        ),
+    ]);
+    let bytes = chariox_app_package::v2::pack(
+        &manifest,
+        &files,
+        &signing_key,
+        &[],
+        &chariox_app_package::Limits::default(),
+    )
+    .unwrap();
+    let package = chariox_app_package::verify_app(
+        &bytes,
+        &VerificationPolicy::new(
+            crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+            vec![publisher.clone()],
+        ),
+    )
+    .unwrap();
+
+    let (router, store, catalog, session_id, agent_id, token) = {
+        let _entered = runtime.enter();
+        let root = scratch.path().canonicalize().unwrap();
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(root.join("state.db").to_string_lossy().into());
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let store = app.durable_state_store();
+        store
+            .mutate_app_publisher(
+                "alice",
+                AppPublisherMutation::Enroll {
+                    publisher: publisher.clone(),
+                    expected_revision: 0,
+                    decision: TrustDecision {
+                        decision_id: "enroll-mail".into(),
+                        authority_ref: "kernel-test".into(),
+                    },
+                    now_ms: 1,
+                },
+            )
+            .unwrap();
+        let trust = store
+            .trusted_app_publisher("alice", "com.chariox.mailtest", "mail-key")
+            .unwrap();
+        ReleaseStore::open_or_create(store.path())
+            .unwrap()
+            .stage(
+                &package,
+                &bytes,
+                StageBudget {
+                    max_stage_bytes: 1024 * 1024,
+                    reserved_bytes: 1024 * 1024,
+                    host_reserve_bytes: 1024 * 1024,
+                },
+            )
+            .unwrap();
+        let candidate = VerifiedInstallCandidate::from_verified(&package, &trust).unwrap();
+        let AppRegistryOutcome::Update(update) = store
+            .mutate_verified_app_installation(
+                "alice",
+                Install::CreateAndStage {
+                    installation_id: "mail".into(),
+                    candidate,
+                    now_ms: 2,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected staged mail installation");
+        };
+        for mutation in [
+            AppRegistryMutation::Decide {
+                token: update.token.clone(),
+                decision: CapabilityDecision::Approved {
+                    approval: CapabilityApproval {
+                        decision_id: "approve-mail".into(),
+                        authority_ref: "kernel-test".into(),
+                    },
+                },
+                now_ms: 3,
+            },
+            AppRegistryMutation::Quiesce {
+                token: update.token.clone(),
+                now_ms: 4,
+            },
+            AppRegistryMutation::MarkPrepared {
+                token: update.token.clone(),
+                now_ms: 5,
+            },
+        ] {
+            store.mutate_app_installation("alice", mutation).unwrap();
+        }
+        store
+            .mutate_verified_app_installation(
+                "alice",
+                Install::Commit {
+                    token: update.token,
+                    now_ms: 6,
+                },
+            )
+            .unwrap();
+        let catalog = store.active_app_event_catalog("alice", "mail").unwrap();
+        let session = app
+            .sessions_mut()
+            .create_session(
+                CreateSessionRequest::new(root.to_string_lossy(), root.to_string_lossy())
+                    .with_owner_user_id("alice"),
+            )
+            .unwrap();
+        let mut agent = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_owner_user_id("alice")
+                    .with_permission_level_override(crate::provider::AgentPermissionLevel::Yolo),
+            )
+            .unwrap();
+        agent = app
+            .agents_mut()
+            .activate_agent_meta_mode(agent.id(), None)
+            .unwrap();
+        let run = launch_test_provider(
+            &mut app,
+            session.id(),
+            agent.id(),
+            "dev-stub",
+            "dev-stub",
+            "mail-caller",
+        );
+        let token = run.runtime_mcp_auth_token().unwrap().to_owned();
+        let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+        (
+            router,
+            store,
+            catalog,
+            session.id().to_owned(),
+            agent.id().to_owned(),
+            token,
+        )
+    };
+
+    let echo_tool = catalog
+        .app_catalog()
+        .tools()
+        .find(|tool| tool.local_name == "echo")
+        .expect("missing echo tool")
+        .name
+        .clone();
+    assert_ne!(echo_tool, "echo");
+
+    let fixture = Fixture::compile().unwrap();
+    let (process, observed) = fixture
+        .spawn_for_installation_blocking(Mode::ToolEcho, &package, "mail")
+        .unwrap();
+    let (starting, _control) = crate::runtime::app_worker::AppWorkerOwner::start_blocking(
+        process,
+        &package,
+        catalog.clone(),
+        Arc::new(RejectBroker),
+        PeerLimits::default(),
+        runtime.handle().clone(),
+    )
+    .unwrap();
+    let mut registered = starting
+        .await_registered_blocking(std::time::Duration::from_secs(3))
+        .unwrap();
+    let proof = store
+        .confirm_app_activation(
+            "alice",
+            registered.catalog().clone(),
+            registered.take_activation_budget().unwrap(),
+        )
+        .unwrap();
+    let (owner, handle) = registered.activate_blocking(proof).unwrap();
+    router
+        .runtime_state
+        .app_control()
+        .publish_app_worker("alice", handle)
+        .unwrap();
+    runtime
+        .block_on(router.runtime_state.grant_agent_extension(
+            &agent_id,
+            crate::extension::ExtensionGrant::app("mail"),
+            "alice",
+        ))
+        .unwrap();
+
+    // Direct call to gated `echo` tool must refuse with USE_APP_VIEW_INVOKE and name the local
+    // action `"echo"`, not the installation-namespaced MCP tool name.
+    let err = runtime
+        .block_on(router.dispatch_authenticated_runtime_tool_call(
+            &token,
+            &echo_tool,
+            json!({"text": "hello"}),
+        ))
+        .expect_err("direct call to gated action must be refused");
+    let msg = match err {
+        DaemonError::LocalTransport {
+            operation: "app.tools",
+            message,
+        } => message,
+        other => panic!("unexpected error: {other:?}"),
+    };
+    assert!(
+        msg.starts_with("USE_APP_VIEW_INVOKE:"),
+        "expected USE_APP_VIEW_INVOKE for {effect}, got: {msg}"
+    );
+    assert!(
+        msg.contains(r#"call chariox.app_view_invoke with view "mail" and action "echo""#),
+        "refusal for {effect} must name local action \"echo\", got: {msg}"
+    );
+    assert!(
+        !msg.contains(&format!(r#"action "{echo_tool}""#)),
+        "refusal for {effect} must not name namespaced MCP tool as action: {msg}"
+    );
+    assert!(
+        chariox_app_package::v2::find_declared(catalog.app_catalog().ui_actions(), "echo").is_ok()
+    );
+    assert!(
+        chariox_app_package::v2::find_declared(catalog.app_catalog().ui_actions(), &echo_tool)
+            .is_err()
+    );
+
+    // Open a tabless UserAppView for "mail", then prove through the real `chariox.app_view_invoke`
+    // tool that the namespaced MCP tool name is rejected as `unknown_action`, while the local
+    // action name "echo" returned by the refusal passes declaration lookup and raises the real
+    // approval/confirmation card in the Room.
+    let generation = store
+        .get_app_installation("alice", "mail")
+        .unwrap()
+        .generation;
+    let binding = crate::runtime::app_views::AppViewBinding {
+        owner: "alice".into(),
+        installation: "mail".into(),
+        generation,
+        panel: Default::default(),
+        logical_tab: None,
+    };
+    let opened_view = router
+        .runtime_state
+        .app_control()
+        .user_views()
+        .open("alice", binding.clone(), "mail-view")
+        .unwrap();
+    router.runtime_state.app_control().views().register(
+        &opened_view.view_id,
+        &opened_view.view_id,
+        binding,
+    );
+
+    let bad_view_call = runtime
+        .block_on(router.dispatch_authenticated_runtime_tool_call(
+            &token,
+            "chariox.app_view_invoke",
+            json!({
+                "view": opened_view.view_id,
+                "action": echo_tool,
+                "input": {"text": "hello"},
+            }),
+        ))
+        .expect("app_view_invoke returns structured RuntimeToolResult");
+    assert!(
+        !bad_view_call.ok && bad_view_call.payload["code"] == "unknown_action",
+        "namespaced MCP tool name must fail app_view_invoke with unknown_action, got: {bad_view_call:?}"
+    );
+    let (local_view_call, saw_card) = runtime.block_on(async {
+        let view_id = opened_view.view_id.clone();
+        let call = tokio::spawn({
+            let router = router.clone();
+            let token = token.clone();
+            async move {
+                router
+                    .dispatch_authenticated_runtime_tool_call(
+                        &token,
+                        "chariox.app_view_invoke",
+                        json!({
+                            "view": view_id,
+                            "action": "echo",
+                            "input": {"text": "hello"},
+                        }),
+                    )
+                    .await
+            }
+        });
+        let resolver = tokio::spawn({
+            let state = router.runtime_state.clone();
+            let session_id = session_id.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(snapshot) = state.session_snapshot_projection(&session_id, 0) {
+                        if let Some(card) = snapshot.session.active_interactions().first() {
+                            let choice = card
+                                .choices()
+                                .last()
+                                .map(|c| c.id().to_owned())
+                                .unwrap_or_else(|| "deny".to_owned());
+                            let _ = state
+                                .resolve_runtime_interaction(&session_id, card.id(), &choice, None)
+                                .await;
+                            return true;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                false
+            }
+        });
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+            .await
+            .expect("app_view_invoke with local action must settle")
+            .unwrap()
+            .expect("app_view_invoke returns structured RuntimeToolResult");
+        let resolved = resolver.await.unwrap_or(false);
+        (outcome, resolved)
+    });
+    assert!(
+        local_view_call.payload["code"] != "unknown_action",
+        "local action name \"echo\" must pass app_view_invoke declaration lookup, got: {local_view_call:?}"
+    );
+    if effect == "approval" {
+        let code = local_view_call.payload["code"].as_str();
+        let message = local_view_call.payload["message"].as_str().unwrap_or("");
+        assert!(
+            matches!(code, Some("approval_denied" | "approval_timed_out"))
+                && message.contains("echo"),
+            "approval action \"echo\" via app_view_invoke must reach the approval gate for \"echo\", got: {local_view_call:?} (saw_card={saw_card})"
+        );
+    }
+
+    owner.shutdown_blocking();
+    assert!(observed.was_reaped());
+}
