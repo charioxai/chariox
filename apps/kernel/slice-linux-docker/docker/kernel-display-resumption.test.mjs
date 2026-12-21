@@ -107,3 +107,54 @@ test('MP-08/MP-10 retired display resume hints are races while foreign owners st
  await assert.rejects(f.sessions.resume('old','foreign',7,()=>f.binding),{code:'user_domain_not_granted'});
  assert.equal(f.host.displays.get('old'),f.stream);
 });
+
+test('Row 1449: concurrent resume() on the same subscription_id does not crash or retire the live resumed stream', async () => {
+  const f = fixture();
+  await f.sessions.suspend('old', 'owner', 7, () => f.binding);
+  let releaseSecond;
+  const secondGate = new Promise(r => { releaseSecond = r; });
+  let calls = 0;
+  const binding = async () => {
+    calls++;
+    if (calls === 2) await secondGate;
+    return f.binding;
+  };
+  const first = f.sessions.resume('old', 'owner', 7, binding);
+  const second = f.sessions.resume('old', 'owner', 7, binding);
+  const resumed = await first;
+  assert.equal(resumed.subscription_id, 'new');
+  assert.equal(f.host.displays.get('new'), f.stream);
+
+  // Now the second concurrent resume resolves: it must reject cleanly with stale_reference WITHOUT crashing or retiring the live 'new' stream!
+  releaseSecond();
+  await assert.rejects(second, { code: 'user_domain_stale_reference' });
+  assert.equal(f.closed, 0, 'losing concurrent resume must not close the already-resumed stream');
+  assert.equal(f.host.displays.get('new'), f.stream, 'live resumed stream remains registered');
+});
+
+test('Row 1449: concurrent suspend() does not extend grace or double-invalidate, and browser generation change rejects cleanly', async () => {
+  const f = fixture();
+  let releaseSecond;
+  const secondGate = new Promise(r => { releaseSecond = r; });
+  let calls = 0;
+  const first = f.sessions.suspend('old', 'owner', 7, async () => { calls++; return f.binding; });
+  const second = f.sessions.suspend('old', 'owner', 7, async () => { calls++; await secondGate; return f.binding; });
+  await first;
+  const originalUntil = f.stream.resumeUntil;
+  const originalEpoch = f.stream.deliveryEpoch;
+  f.advance(2000);
+  releaseSecond();
+  await second;
+  assert.equal(f.stream.resumeUntil, originalUntil, 'concurrent suspend must not extend resumeUntil');
+  assert.equal(f.stream.deliveryEpoch, originalEpoch, 'concurrent suspend must not bump deliveryEpoch twice');
+  assert.equal(f.invalidations, 1, 'concurrent suspend must not double-invalidate');
+
+  // Generation change during resume binding() await must reject cleanly.
+  const f2 = fixture();
+  await f2.sessions.suspend('old', 'owner', 7, () => f2.binding);
+  await assert.rejects(
+    f2.sessions.resume('old', 'owner', 7, async () => { f2.host.generation = 8; return f2.binding; }),
+    { code: 'user_domain_stale_reference' },
+  );
+  assert.equal(f2.host.displays.has('new'), false);
+});
