@@ -15,17 +15,17 @@ export const phoneServiceStyles = `
   .terminal-os .shell .workflow-code-page pre { overflow-x: auto; max-width: 100%; }
   .terminal-os .shell .workflow-surface-page :is(.workflow-code-facts,.workflow-run-card dl) { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .terminal-os .phone-service-section pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-  .terminal-os .shell [data-room-window]:has(.view-focused :is(.workflow-workbench,[data-room-terminal],[data-room-browser],[data-room-browser-pages],[data-files-window])) {
+  .terminal-os .shell [data-room-window][data-phone-service-view="true"] {
     grid-template-columns: minmax(0,1fr) !important;
   }
-  .terminal-os .shell [data-room-window]:has(.view-focused :is(.workflow-workbench,[data-room-terminal],[data-room-browser],[data-room-browser-pages],[data-files-window])) > :is(.room-panel,.inner-panel-width-splitter) { display: none; }
-  .terminal-os .shell [data-room-window] > .room-workspace:has(.view-focused :is(.workflow-workbench,[data-room-terminal],[data-room-browser],[data-room-browser-pages],[data-files-window])) { grid-column: 1; }
-  .terminal-os .shell .room-views-layout:has(.view-focused :is(.workflow-workbench,[data-phone-service-menu])) {
+  .terminal-os .shell [data-room-window][data-phone-service-view="true"] > :is(.room-panel,.inner-panel-width-splitter) { display: none; }
+  .terminal-os .shell [data-room-window][data-phone-service-view="true"] > .room-workspace { grid-column: 1; }
+  .terminal-os .shell .room-views-layout[data-phone-service-layout] {
     display: grid; grid-template: minmax(0,1fr) / minmax(0,1fr);
   }
-  .terminal-os .shell .room-views-layout:has(.view-focused :is(.workflow-workbench,[data-phone-service-menu])) :is(.room-secondary-views,.room-secondary-tiles,.room-secondary-column) { display: contents; }
-  .terminal-os .shell .room-views-layout:has(.view-focused :is(.workflow-workbench,[data-phone-service-menu])) :is(.room-view-separator,.room-view-header,.room-view-surface:not(.view-focused),.room-view-surface[hidden]) { display: none; }
-  .terminal-os .shell .room-views-layout .room-view-surface.view-focused:has([data-phone-service-menu]) { grid-template-rows: minmax(0,1fr); grid-area: 1 / 1; }
+  .terminal-os .shell .room-views-layout[data-phone-service-layout] :is(.room-secondary-views,.room-secondary-tiles,.room-secondary-column) { display: contents; }
+  .terminal-os .shell .room-views-layout[data-phone-service-layout] :is(.room-view-separator,.room-view-header,.room-view-surface:not(.view-focused),.room-view-surface[hidden]) { display: none; }
+  .terminal-os .shell .room-views-layout .room-view-surface.view-focused[data-phone-service-menu-surface="true"] { grid-template-rows: minmax(0,1fr); grid-area: 1 / 1; }
   .terminal-os .shell .settings-shell { grid-template: minmax(0,1fr) / minmax(0,1fr); }
   .terminal-os .shell .settings-shell > [hidden] { display: none; }
   .terminal-os .shell .settings-shell > :is(.inner-panel,.room-workspace):not([hidden]) {

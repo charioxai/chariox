@@ -39,12 +39,13 @@ function Separator({ type }: { readonly type: Split }) {
 
 const surfaceClass = (secondary: boolean, focused: boolean) => `workspace-surface room-view-surface ${secondary ? "secondary-view" : "main-view"}${focused ? " view-focused" : ""}`
 
-export function RoomViewLayout({ tab, views, content, heading, tiles }: {
+export function RoomViewLayout({ tab, views, content, heading, tiles, phoneServiceLayout }: {
   readonly tab: WindowTab
   readonly views: Readonly<Record<string, ViewLabel>>
   readonly content: (id: string) => ReactNode
   readonly heading: (id: string) => ViewHeading
   readonly tiles: RoomViewTiles
+  readonly phoneServiceLayout?: "workbench" | "menu"
 }) {
   const layout = roomLayoutOf(tab)
   const root = useRef<HTMLDivElement>(null)
@@ -204,7 +205,7 @@ export function RoomViewLayout({ tab, views, content, heading, tiles }: {
       <span className="workspace-related-title"><Icon name={title.icon ?? info?.icon ?? "grid"} /><span data-tooltip={label} data-tooltip-placement="bottom" data-tooltip-overflow>{label}</span>{title.action}</span>
     )
     return (
-      <section key={id} hidden={!shown} className={surfaceClass(secondary, focused)} data-room-view={id} data-view-tile={index} data-window={tab.id} data-view-size={sizeKey} style={sizeStyle(sizeKey)} aria-label={`${tab.title} ${info?.label ?? "View"}`.trim()}
+      <section key={id} hidden={!shown} className={surfaceClass(secondary, focused)} data-room-view={id} data-view-tile={index} data-window={tab.id} data-view-size={sizeKey} data-phone-service-menu-surface={focused && shown && phoneServiceLayout === "menu" ? "true" : undefined} style={sizeStyle(sizeKey)} aria-label={`${tab.title} ${info?.label ?? "View"}`.trim()}
         onPointerDownCapture={event => { if (!focused && !(event.target as Element).closest("[data-view-drag]")) tiles.select(id) }} onFocusCapture={() => { if (!focused) tiles.select(id) }}>
         {secondary ? (
           <header className="workspace-related-header room-view-header" data-view-drag={id} data-window={tab.id} onPointerDown={event => beginDrag(event, id)}>
@@ -236,7 +237,7 @@ export function RoomViewLayout({ tab, views, content, heading, tiles }: {
     </div>
   )
   return (
-    <div ref={root} className={`room-views-layout${groups.length ? " has-secondary" : ""}${layout.fullScreen ? " secondary-fullscreen" : ""}`} data-room-views-layout={tab.id}
+    <div ref={root} className={`room-views-layout${groups.length ? " has-secondary" : ""}${layout.fullScreen ? " secondary-fullscreen" : ""}`} data-room-views-layout={tab.id} data-phone-service-layout={phoneServiceLayout}
       onPointerDown={resizePointer} onKeyDown={event => { if ((event.target as HTMLElement).matches("[data-room-view-split]")) resizeKey(event) }}
       onDoubleClick={event => { const handle = event.target as HTMLElement; if (event.button !== 0 || !handle.matches("[data-room-view-split]")) return; event.preventDefault(); event.stopPropagation(); cancelResize.current?.(); commit(handle, 0.5) }}>
       {surface(layout.main, -1)}

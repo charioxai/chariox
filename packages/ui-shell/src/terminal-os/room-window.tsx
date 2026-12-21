@@ -711,8 +711,15 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
   const workflowRow = (
     <WorkflowNavRow listed={listedRoom ? listedRoom.workflows.length : null} create={() => { void createWorkflow() }} busy={creatingWorkflow} controller={workflows} single={tab.kind === "workflow"} active={shown === workflowView} visible={onScreen.has(workflowView)} select={() => views.select(workflowView)} />
   )
+  const phoneServiceLayout = (shown === "workflow" || shown === "workflows") && Boolean(workflows && Workbench)
+    ? "workbench"
+    : (shown === "terminal" && Boolean(terminalAllowed && roomBrowser))
+      || (shown === "browser" && Boolean(browserHost))
+      || (shown === "files" && Boolean(files && viewerOwnsRoom))
+      ? "menu"
+      : undefined
   return (
-    <section ref={roomShell} className={`room-shell${panelCollapsed ? " inner-panel-collapsed" : ""}`} style={{ gridTemplateColumns: `${panelCollapsed ? "42px" : `min(${panelWidth}px, calc(100% - 120px))`} minmax(0, 1fr)`, "--inner-panel-width": `${panelWidth}px` } as CSSProperties} data-room-window={roomId} data-room-kernel-id={kernelId} data-room-phase={state.phase}>
+    <section ref={roomShell} className={`room-shell${panelCollapsed ? " inner-panel-collapsed" : ""}`} style={{ gridTemplateColumns: `${panelCollapsed ? "42px" : `min(${panelWidth}px, calc(100% - 120px))`} minmax(0, 1fr)`, "--inner-panel-width": `${panelWidth}px` } as CSSProperties} data-room-window={roomId} data-room-kernel-id={kernelId} data-room-phase={state.phase} data-phone-service-view={phoneServiceLayout ? "true" : undefined}>
       <div className="inner-panel-width-splitter" role="separator" tabIndex={0} aria-label="Resize Room panel width" aria-orientation="vertical" aria-valuemin={120} aria-valuenow={Math.round(panelWidth)} onPointerDown={event => { const startPointer = event.clientX, maximum = roomShell.current!.getBoundingClientRect().width - 180; resizePanel(event, moved => setPanelWidth(widthFromDrag({ startWidth: panelWidth, startPointer, currentPointer: moved.clientX, minimum: 120, maximum }))) }} onKeyDown={event => setPanelWidth(panelResizeKey(event, panelWidth, 120, Math.max(120, roomShell.current!.getBoundingClientRect().width - 180), 10))} />
       <div className="inner-panel room-panel">
         <div className="inner-panel-head"><strong>{tab.kind === "workflow" ? "Workflow" : "Room"}</strong><span className="inner-panel-head-actions"><button type="button" data-action="toggle-room-panel" data-tooltip-shortcut="toggleRoomPanel" aria-label={panelCollapsed ? "Expand panel" : "Collapse panel"} data-tooltip={panelCollapsed ? "Expand panel" : "Collapse panel"} onClick={event => {
@@ -753,7 +760,7 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
       </div>
       <div className="room-workspace">
         <PaneOpenFileContext.Provider value={files && viewerOwnsRoom ? { open: openFile, locate: locateFile } : undefined}>
-          <RoomViewLayout tab={tab} views={viewLabels} content={viewContent} heading={viewHeading} tiles={{ select: views.select, close: views.closeTile, arrange: views.arrange, move: views.move, fullScreen: views.fullScreen, resize: views.resize }} />
+          <RoomViewLayout tab={tab} views={viewLabels} content={viewContent} heading={viewHeading} phoneServiceLayout={phoneServiceLayout} tiles={{ select: views.select, close: views.closeTile, arrange: views.arrange, move: views.move, fullScreen: views.fullScreen, resize: views.resize }} />
         </PaneOpenFileContext.Provider>
       </div>
       {(() => {

@@ -2576,3 +2576,49 @@ test("1394 Wave 41: phone NotificationCenterWindow trims off-screen cards when h
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
   assert.equal(host.querySelectorAll(".center-card").length, 6, "hiding after scrolling .window-body back to top trims back to 6 cards")
 })
+
+test("1394 Wave 42: phoneServiceStyles replaces all Room :has() selectors with explicit data-phone-service-* attributes", async t => {
+  const { phoneServiceStyles } = await import("./phone-service-styles.js")
+  const { RoomViewLayout } = await import("./room-view-layout.js")
+  assert.doesNotMatch(phoneServiceStyles, /:has\(/)
+  assert.match(phoneServiceStyles, /\[data-room-window\]\[data-phone-service-view="true"\]/)
+  assert.match(phoneServiceStyles, /\.room-views-layout\[data-phone-service-layout\]/)
+  assert.match(phoneServiceStyles, /\.room-view-surface\.view-focused\[data-phone-service-menu-surface="true"\]/)
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  const tab = {
+    id: "t-room",
+    kind: "room" as const,
+    title: "Room",
+    kernel: "k1",
+    roomId: "r1",
+    panelSection: "terminal",
+    openViews: ["terminal"],
+    secondaryViewGroups: [{ ids: ["terminal"], active: "terminal" }],
+  } as unknown as Parameters<typeof RoomViewLayout>[0]["tab"]
+  const tiles = { select() {}, close() {}, arrange() {}, move() {}, fullScreen() {}, resize() {} }
+  const views = { agents: { label: "Agents", icon: "agent" }, terminal: { label: "Terminal", icon: "code" } }
+
+  await act(async () => root.render(
+    <RoomViewLayout tab={tab} views={views} content={id => <div data-view={id} />} heading={() => ({})} tiles={tiles} phoneServiceLayout="menu" />,
+  ))
+  const layout = host.querySelector<HTMLElement>(".room-views-layout")!
+  assert.equal(layout.dataset.phoneServiceLayout, "menu")
+  const focusedSurface = host.querySelector<HTMLElement>('.room-view-surface.view-focused[data-room-view="terminal"]')!
+  assert.equal(focusedSurface.dataset.phoneServiceMenuSurface, "true")
+  const agentsSurface = host.querySelector<HTMLElement>('.room-view-surface[data-room-view="agents"]')!
+  assert.equal(agentsSurface.dataset.phoneServiceMenuSurface, undefined)
+
+  await act(async () => root.render(
+    <RoomViewLayout tab={tab} views={views} content={id => <div data-view={id} />} heading={() => ({})} tiles={tiles} phoneServiceLayout="workbench" />,
+  ))
+  assert.equal(layout.dataset.phoneServiceLayout, "workbench")
+  assert.equal(focusedSurface.dataset.phoneServiceMenuSurface, undefined, "workbench mode sets layout attribute without menu-surface override")
+})
