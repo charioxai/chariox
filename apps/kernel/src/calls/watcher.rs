@@ -303,3 +303,61 @@ mod tests {
         );
     }
 }
+
+/// Follows a device pack's telephony events until the task is dropped, like [`follow_modem_manager`]: `on_signal`
+/// gets `Modems` first (and again after every reconnect), then every change. A pack that hangs up or is not there
+/// yet is asked again after a pause.
+#[cfg(unix)]
+pub async fn follow_pack_telephony<F, Fut>(
+    client: crate::device_interface::PackClient,
+    mut on_signal: F,
+) where
+    F: FnMut(ModemSignal) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    use crate::device_interface::wire::services::telephony;
+    loop {
+        let (signals, mut pending) = tokio::sync::mpsc::unbounded_channel();
+        let subscriber = client.clone();
+        // The stream is read on a blocking thread; dropping `pending` ends it at the next event.
+        let reader = tokio::task::spawn_blocking(move || {
+            let events = match subscriber.subscribe() {
+                Ok(events) => events,
+                Err(error) => return Err(error.to_string()),
+            };
+            let _ = signals.send(ModemSignal::Modems);
+            for event in events {
+                let signal = match event.event.as_str() {
+                    telephony::EVENT_MODEMS => ModemSignal::Modems,
+                    telephony::EVENT_CALLS => ModemSignal::Calls,
+                    _ => continue,
+                };
+                if signals.send(signal).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        crate::logging::info_with_fields(
+            "calls.watcher",
+            "following the device pack's telephony for calls",
+            serde_json::json!({ "socket": client.socket().display().to_string() }),
+        );
+        while let Some(first) = pending.recv().await {
+            let mut signal = first;
+            while let Ok(next) = pending.try_recv() {
+                if next == ModemSignal::Modems {
+                    signal = ModemSignal::Modems;
+                }
+            }
+            on_signal(signal).await;
+        }
+        let ended = reader.await.ok().and_then(Result::err);
+        crate::logging::warn_with_fields(
+            "calls.watcher",
+            "the device pack's telephony events stopped; asking again",
+            serde_json::json!({ "error": ended }),
+        );
+        tokio::time::sleep(RESTART_DELAY).await;
+    }
+}

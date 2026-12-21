@@ -1,4 +1,6 @@
-//! Call audio of a Qualcomm q6 phone (OnePlus 6 with the call-audio modules of `devices/oneplus6`).
+//! Call audio of a Qualcomm q6 phone. A device pack asks for it with `builtin:qcom-q6-dsp` and gives its names in
+//! its `audio` data ([`DspProfile`]); the constants below are the values of the first such device (the OnePlus 6
+//! with the call-audio modules of `devices/oneplus6`), kept until the pack serves this bridge itself.
 //!
 //! Cellular call audio never reaches the application processor: the modem talks to the audio DSP and the DSP to
 //! the codec. The call-audio modules let the DSP copy the call to pseudo ports and mix a PCM into the uplink. For
@@ -84,7 +86,56 @@ struct RouteAttempt {
     daemon_muted: bool,
 }
 
+/// The names a q6 DSP call audio path uses on one device: they come from the device pack's `audio` data
+/// (`/usr/lib/chariox/devices/*.json`, `"data": {"audio": {"q6_dsp": {...}}}`). Every field left out keeps the
+/// reference value of the first device this bridge was written for (the constants above).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DspProfile {
+    pub card: String,
+    pub capture_pcm: String,
+    pub playback_pcm: String,
+    pub in_call_switches: Vec<String>,
+    pub routes: Vec<DspRoute>,
+    pub mic_mux: String,
+    pub mic_cut: String,
+    /// The voice stream owner's reopen socket; `null` when the device has none.
+    pub voice_stream_socket: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DspRoute {
+    pub control: String,
+    pub front_end: u8,
+}
+
+impl Default for DspProfile {
+    fn default() -> Self {
+        Self {
+            card: CALL_SOUND_CARD.into(),
+            capture_pcm: CALLER_CAPTURE_PCM.into(),
+            playback_pcm: CALL_PLAYBACK_PCM.into(),
+            in_call_switches: IN_CALL_SWITCHES.iter().map(|s| s.to_string()).collect(),
+            routes: CALL_ROUTES
+                .iter()
+                .map(|route| DspRoute {
+                    control: route.control.into(),
+                    front_end: route.front_end,
+                })
+                .collect(),
+            mic_mux: MIC_MUX.into(),
+            mic_cut: MIC_CUT.into(),
+            voice_stream_socket: Some(VOICE_STREAM_SOCKET.into()),
+        }
+    }
+}
+
+/// The voice stream owner of the reference device.
+pub const VOICE_STREAM_SOCKET: &str = "/run/chariox-voice-stream/reopen";
+
 pub struct DspCallBridge {
+    profile: DspProfile,
     mixer: AlsaMixer,
     call_audio: CallAudioDaemon,
     speaker_profile: SpeakerProfileSwitcher,
@@ -103,16 +154,38 @@ impl DspCallBridge {
         Self::with_binaries("amixer", "busctl", "pactl")
     }
 
+    /// The bridge a device pack asks for with `builtin:qcom-q6-dsp`, on the names of its `audio` data.
+    pub fn with_profile(
+        profile: DspProfile,
+        voice_call_profiles: Option<super::speaker_profile::VoiceCallProfiles>,
+    ) -> Self {
+        let mut bridge = Self::with_binaries_and_profile("amixer", "busctl", "pactl", profile);
+        if let Some(names) = voice_call_profiles {
+            bridge.speaker_profile = bridge.speaker_profile.with_profiles(names);
+        }
+        bridge
+    }
+
     pub fn with_binaries(
         amixer: impl Into<String>,
         busctl: impl Into<String>,
         pactl: impl Into<String>,
     ) -> Self {
+        Self::with_binaries_and_profile(amixer, busctl, pactl, DspProfile::default())
+    }
+
+    pub fn with_binaries_and_profile(
+        amixer: impl Into<String>,
+        busctl: impl Into<String>,
+        pactl: impl Into<String>,
+        profile: DspProfile,
+    ) -> Self {
         Self {
-            mixer: AlsaMixer::new(amixer, CALL_SOUND_CARD),
+            mixer: AlsaMixer::new(amixer, profile.card.clone()),
             call_audio: CallAudioDaemon::new(busctl),
             speaker_profile: SpeakerProfileSwitcher::new(pactl),
-            voice_socket: Some("/run/chariox-voice-stream/reopen".into()),
+            voice_socket: profile.voice_stream_socket.clone(),
+            profile,
             active: Mutex::new(None),
         }
     }
@@ -151,17 +224,19 @@ impl DspCallBridge {
         for control in displaced {
             self.mixer.set(control, OFF)?;
         }
-        for route in &CALL_ROUTES {
-            self.mixer.set(route.control, ON)?;
+        for route in &self.profile.routes {
+            self.mixer.set(&route.control, ON)?;
         }
-        for switch in IN_CALL_SWITCHES {
+        for switch in &self.profile.in_call_switches {
             self.mixer.set(switch, ON)?;
         }
         // A person's call starts with the microphone live.
         if audio_use == CallAudioUse::KernelVoice
-            && saved.get(MIC_MUX).map(String::as_str) != Some(MIC_CUT)
+            && saved.get(self.profile.mic_mux.as_str()).map(String::as_str)
+                != Some(self.profile.mic_cut.as_str())
         {
-            self.mixer.set(MIC_MUX, MIC_CUT)?;
+            self.mixer
+                .set(self.profile.mic_mux.as_str(), self.profile.mic_cut.as_str())?;
         }
         Ok(())
     }
@@ -169,13 +244,19 @@ impl DspCallBridge {
     /// The modem hears the codec directly. A successful MuteMic alone says nothing about
     /// that path, and changing speaker ports can reapply the UCM microphone route.
     fn set_microphone(&self, current: &ActiveCallAudio, muted: bool) -> Result<(), DaemonError> {
-        let target = if muted {
-            MIC_CUT
+        let target: &str = if muted {
+            self.profile.mic_cut.as_str()
         } else {
-            &current.saved[MIC_MUX]
+            &current.saved[self.profile.mic_mux.as_str()]
         };
-        self.mixer.set(MIC_MUX, target)?;
-        if self.mixer.read()?.get(MIC_MUX).map(String::as_str) != Some(target) {
+        self.mixer.set(self.profile.mic_mux.as_str(), target)?;
+        if self
+            .mixer
+            .read()?
+            .get(self.profile.mic_mux.as_str())
+            .map(String::as_str)
+            != Some(target)
+        {
             return Err(super::refuse(
                 "calls_audio_mic_unverified",
                 "The phone could not confirm the microphone setting.",
@@ -219,7 +300,10 @@ impl DspCallBridge {
         attempt: RouteAttempt,
         error: DaemonError,
     ) -> DaemonError {
-        let cut = self.mixer.set(MIC_MUX, MIC_CUT).is_ok();
+        let cut = self
+            .mixer
+            .set(self.profile.mic_mux.as_str(), self.profile.mic_cut.as_str())
+            .is_ok();
         let mut speaker_now = previous.speaker;
         let mut path_ok = true;
         if attempt.profile_applied {
@@ -235,7 +319,10 @@ impl DspCallBridge {
                 .and_then(|route| self.speaker_profile.verify_speaker(&route, target))
                 .is_ok();
             path_ok = profile_ok
-                && self.mixer.set(MIC_MUX, MIC_CUT).is_ok()
+                && self
+                    .mixer
+                    .set(self.profile.mic_mux.as_str(), self.profile.mic_cut.as_str())
+                    .is_ok()
                 && self.reopen_voice().is_ok();
             // Report the profile the card really holds; an unconfirmed one stays shown as the
             // loudspeaker so the person can turn it off again.
@@ -258,7 +345,11 @@ impl DspCallBridge {
             self.mixer
                 .read()
                 .ok()
-                .and_then(|values| values.get(MIC_MUX).map(|value| value == MIC_CUT))
+                .and_then(|values| {
+                    values
+                        .get(self.profile.mic_mux.as_str())
+                        .map(|value| value == self.profile.mic_cut.as_str())
+                })
                 .unwrap_or(false)
         };
         let mut daemon_muted = attempt.daemon_muted;
@@ -289,16 +380,19 @@ impl DspCallBridge {
                 failures.push(error.to_string());
             }
         };
-        set(MIC_MUX, &saved[MIC_MUX]);
-        for switch in IN_CALL_SWITCHES {
-            set(switch, &saved[switch]);
+        set(
+            self.profile.mic_mux.as_str(),
+            &saved[self.profile.mic_mux.as_str()],
+        );
+        for switch in &self.profile.in_call_switches {
+            set(switch, &saved[switch.as_str()]);
         }
-        for route in &CALL_ROUTES {
-            if saved[route.control] == OFF {
+        for route in &self.profile.routes {
+            if saved[route.control.as_str()] == OFF {
                 // "off" only disconnects the path of the back end that holds the front end now; something may
                 // have taken it meanwhile (a profile switch), so take it back first.
-                set(route.control, ON);
-                set(route.control, OFF);
+                set(&route.control, ON);
+                set(&route.control, OFF);
             }
         }
         for control in displaced {
@@ -331,10 +425,17 @@ impl DspCallBridge {
 }
 
 /// The controls the bridge changes and the other routes that hold its front ends.
-fn plan(before: &MixerValues) -> Result<(MixerValues, Vec<String>), DaemonError> {
-    let mut wanted: Vec<&str> = IN_CALL_SWITCHES.to_vec();
-    wanted.extend(CALL_ROUTES.iter().map(|route| route.control));
-    wanted.push(MIC_MUX);
+fn plan(
+    profile: &DspProfile,
+    before: &MixerValues,
+) -> Result<(MixerValues, Vec<String>), DaemonError> {
+    let mut wanted: Vec<&str> = profile
+        .in_call_switches
+        .iter()
+        .map(String::as_str)
+        .collect();
+    wanted.extend(profile.routes.iter().map(|route| route.control.as_str()));
+    wanted.push(profile.mic_mux.as_str());
     let missing: Vec<&str> = wanted
         .iter()
         .copied()
@@ -344,8 +445,8 @@ fn plan(before: &MixerValues) -> Result<(MixerValues, Vec<String>), DaemonError>
         return Err(super::refuse(
             "calls_audio_path_missing",
             format!(
-                "This phone's sound driver has no in-call audio path (missing `{}`): install the call-audio \
-                 modules (devices/oneplus6) and restart the phone.",
+                "This phone's sound driver has no in-call audio path (missing `{}`): install the device's \
+                 call-audio modules and restart the phone.",
                 missing.join("`, `")
             ),
             false,
@@ -355,7 +456,7 @@ fn plan(before: &MixerValues) -> Result<(MixerValues, Vec<String>), DaemonError>
         .iter()
         .filter(|(control, value)| {
             value.as_str() == ON
-                && CALL_ROUTES.iter().any(|route| {
+                && profile.routes.iter().any(|route| {
                     route.control != control.as_str() && routes_front_end(control, route.front_end)
                 })
         })
@@ -398,14 +499,14 @@ impl CallAudioBridge for DspCallBridge {
             ));
         }
         // Checked before anything changes: a phone without the modules keeps its state.
-        plan(&self.mixer.read()?)?;
+        plan(&self.profile, &self.mixer.read()?)?;
         let pre_call_source_muted = self.speaker_profile.default_source_muted().ok();
         let call_audio_mode = match self.ask_call_audio(call_id, CallAudioMode::Call) {
             Ok(()) => CallAudioModeState::Call,
             Err(reason) => CallAudioModeState::AudioModeRefused { reason },
         };
         // Saved after the switch to call mode: the "Voice Call" verb sets the controls it owns.
-        let (saved, displaced) = match self.mixer.read().and_then(|now| plan(&now)) {
+        let (saved, displaced) = match self.mixer.read().and_then(|now| plan(&self.profile, &now)) {
             Ok(planned) => planned,
             Err(error) => {
                 let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
@@ -444,8 +545,8 @@ impl CallAudioBridge for DspCallBridge {
         });
         Ok(BridgeHandle {
             call_id: call_id.to_string(),
-            playback_target: CALL_PLAYBACK_PCM.to_string(),
-            capture_source: CALLER_CAPTURE_PCM.to_string(),
+            playback_target: self.profile.playback_pcm.clone(),
+            capture_source: self.profile.capture_pcm.clone(),
             sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
             channels: 1,
             call_audio_mode,
@@ -543,11 +644,11 @@ impl CallAudioBridge for DspCallBridge {
         }
         // Restore the "Voice Call" verb's live microphone unless the person muted before taking over.
         let target = if current.route.muted {
-            MIC_CUT
+            self.profile.mic_cut.as_str()
         } else {
-            &current.saved[MIC_MUX]
+            &current.saved[self.profile.mic_mux.as_str()]
         };
-        self.mixer.set(MIC_MUX, target)?;
+        self.mixer.set(self.profile.mic_mux.as_str(), target)?;
         current.audio_use = CallAudioUse::Person;
         Ok(())
     }
@@ -565,8 +666,14 @@ impl CallAudioBridge for DspCallBridge {
                     false,
                 )
             })?;
-        if current.saved.get(MIC_MUX).map(String::as_str) != Some(MIC_CUT) {
-            self.mixer.set(MIC_MUX, MIC_CUT)?;
+        if current
+            .saved
+            .get(self.profile.mic_mux.as_str())
+            .map(String::as_str)
+            != Some(self.profile.mic_cut.as_str())
+        {
+            self.mixer
+                .set(self.profile.mic_mux.as_str(), self.profile.mic_cut.as_str())?;
         }
         current.audio_use = CallAudioUse::KernelVoice;
         Ok(())
@@ -600,7 +707,8 @@ impl CallAudioBridge for DspCallBridge {
             // the microphone opens again only after the new path is confirmed (and never while the
             // kernel voice or a remote client holds the uplink).
             if (kernel_voice || muted || switching) && !previous.muted {
-                self.mixer.set(MIC_MUX, MIC_CUT)?;
+                self.mixer
+                    .set(self.profile.mic_mux.as_str(), self.profile.mic_cut.as_str())?;
             }
             if !kernel_voice && muted && !previous.muted && !daemon_muted {
                 match self.call_audio.mute_mic(true) {
@@ -630,7 +738,8 @@ impl CallAudioBridge for DspCallBridge {
                 let route = self.speaker_profile.set_speaker(speaker)?;
                 profile_applied = true;
                 // UCM can reopen the codec when replacing the endpoints.
-                self.mixer.set(MIC_MUX, MIC_CUT)?;
+                self.mixer
+                    .set(self.profile.mic_mux.as_str(), self.profile.mic_cut.as_str())?;
                 self.speaker_profile.verify_speaker(&route, speaker)?;
                 self.reopen_voice()?;
             }

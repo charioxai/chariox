@@ -680,6 +680,18 @@ pub mod linux_dbus {
 }
 
 pub fn default_sms_backend() -> Arc<dyn SmsBackend> {
+    sms_backend_for(&crate::device_interface::DeviceRegistry::of_this_machine())
+}
+
+/// SMS on this machine: a device pack's `sms` program when one declares it, else ModemManager on Linux.
+pub fn sms_backend_for(devices: &crate::device_interface::DeviceRegistry) -> Arc<dyn SmsBackend> {
+    #[cfg(unix)]
+    if let Some(socket) = devices.socket(crate::device_interface::Service::Sms) {
+        return Arc::new(crate::device_interface::SocketSmsBackend::new(
+            crate::device_interface::PackClient::new(crate::device_interface::Service::Sms, socket),
+        ));
+    }
+    let _ = devices;
     #[cfg(target_os = "linux")]
     {
         Arc::new(linux_dbus::ZbusModemSmsBackend)
