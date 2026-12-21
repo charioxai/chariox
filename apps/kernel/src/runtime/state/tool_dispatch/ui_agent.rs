@@ -118,8 +118,6 @@ pub(crate) fn ui_command(
             Ok(unquoted) => std::borrow::Cow::Owned(unquoted),
             Err(error) => return Some(Err(error)),
         }
-    } else if raw_arg.starts_with('"') && raw_arg.ends_with('"') && tokens.len() == 3 {
-        std::borrow::Cow::Borrowed(tokens[2].as_str())
     } else if tokens.len() == 3 {
         std::borrow::Cow::Borrowed(tokens[2].as_str())
     } else {
