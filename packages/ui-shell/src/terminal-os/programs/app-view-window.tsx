@@ -907,7 +907,7 @@ export function AppViewWindow({
       kernelId={kernelId}
       shell={shell}
       pane={agentPane}
-      deskActive={deskActive}
+      deskActive={viewVisible}
       draft={agentPromptDraft.text}
       draftRevision={agentPromptDraft.rev}
       sending={sendAgentPrompt.busy}
