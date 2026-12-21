@@ -104,6 +104,86 @@ pub(super) fn elapsed_ms_u64(started_at: Instant) -> u64 {
     elapsed_ms.min(u128::from(u64::MAX)) as u64
 }
 
+const RELAY_IDENTITY_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct RelayIdentityRetryContext {
+    router: Arc<crate::runtime::router::CommandRouter>,
+    sent_relay_token: Option<String>,
+    target: ClientTarget,
+    encrypted_request: EncryptedRelayPayload,
+}
+
+async fn refresh_cloud_relay_identity_and_replay(
+    retry: &RelayIdentityRetryContext,
+    state: &Arc<RwLock<RelayClientState>>,
+    peer_direct: &Arc<super::peer_direct::PeerDirectManager>,
+    request_id: &str,
+    response_deadline: Option<tokio::time::Instant>,
+) -> Option<oneshot::Receiver<RelayPeerResponseEnvelope>> {
+    if !crate::runtime::cloud_relay_control::cloud_relay_transport_selected(
+        &retry.router.relay_config_snapshot(),
+    ) {
+        return None;
+    }
+    let refresh_budget = match response_deadline {
+        Some(deadline) => deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(RELAY_IDENTITY_REFRESH_TIMEOUT),
+        None => RELAY_IDENTITY_REFRESH_TIMEOUT,
+    };
+    if refresh_budget.is_zero() {
+        return None;
+    }
+    let Ok(Ok(())) = tokio::time::timeout(
+        refresh_budget,
+        retry
+            .router
+            .ensure_cloud_relay_connection_replacing(retry.sent_relay_token.as_deref()),
+    )
+    .await
+    else {
+        return None;
+    };
+    let refreshed_config = retry.router.relay_config_snapshot();
+    let new_token = refreshed_config
+        .relay_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())?;
+    if retry.sent_relay_token.as_deref() == Some(new_token) {
+        return None;
+    }
+    let mut registration = retry.router.relay_registration();
+    registration.auth_token = new_token.to_string();
+    let (tx, new_rx) = {
+        let mut guard = state.write().await;
+        let tx = guard.outgoing_tx.clone()?;
+        let (new_tx, new_rx) = oneshot::channel();
+        guard
+            .pending_peer_requests
+            .insert(request_id.to_string(), new_tx);
+        (tx, new_rx)
+    };
+    let reauth = RelayEnvelope::DaemonHeartbeat {
+        daemon_id: retry.router.relay_daemon_id(),
+        registration: Some(registration),
+    };
+    let retry_env = RelayEnvelope::DaemonPeerRequest {
+        request_id: request_id.to_string(),
+        target: retry.target.clone(),
+        encrypted_request: retry.encrypted_request.clone(),
+    };
+    // Both envelopes share the priority FIFO lane so the relay verifies the renewed
+    // registration before forwarding the replayed peer request.
+    if send_outgoing_envelope(&tx, reauth).is_ok() && send_outgoing_envelope(&tx, retry_env).is_ok()
+    {
+        peer_direct.notify_relay_identity_refreshed();
+        return Some(new_rx);
+    }
+    state.write().await.pending_peer_requests.remove(request_id);
+    None
+}
+
 fn relay_transport_error(operation: &'static str, error: RelayError) -> DaemonError {
     DaemonError::RelayTransport {
         operation,
@@ -329,6 +409,12 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
     } else {
         None
     };
+    let relay_identity_retry = router_opt.as_ref().map(|router| RelayIdentityRetryContext {
+        router: Arc::clone(router),
+        sent_relay_token: router.relay_config_snapshot().relay_token,
+        target: target.clone(),
+        encrypted_request: encrypted_request.clone(),
+    });
     if !sent_direct {
         let outgoing_tx = outgoing_tx.expect("relay sender checked at enqueue");
         if !is_peer_direct_signaling && router_opt.is_some() {
@@ -377,6 +463,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
     Ok(RelayPeerResponseWaiter::new(async move {
         let mut active_rx = response_rx;
         let mut fallback = relay_fallback;
+        let mut relay_identity_retry = relay_identity_retry;
         let envelope = loop {
             let response = match response_deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, active_rx).await,
@@ -401,9 +488,12 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
             // If a direct peer channel dropped while this command was in flight,
             // or the responder rejected it because its cached direct lease identity
             // expired before renewal landed, seamlessly replay the exact same
-            // encrypted request over the live authenticated relay. The worker
-            // deduplicates by (sender, encrypted_request) so mutations execute at
-            // most once while reads and replies complete cleanly.
+            // encrypted request over the live authenticated relay. If the relay
+            // path itself rejects with an expired machine/kernel identity on a
+            // Cloud-enrolled kernel, force one token refresh, reauthenticate the
+            // live socket in-order with DaemonHeartbeat, and replay once. The
+            // worker deduplicates by (sender, encrypted_request) so mutations
+            // execute at most once while reads and replies complete cleanly.
             let stale_direct_identity = envelope
                 .error
                 .as_ref()
@@ -454,6 +544,21 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
                             .await
                             .pending_peer_requests
                             .remove(&fallback_request_id);
+                    }
+                } else if stale_direct_identity {
+                    if let Some(retry) = relay_identity_retry.take() {
+                        if let Some(new_rx) = refresh_cloud_relay_identity_and_replay(
+                            &retry,
+                            &state,
+                            &peer_direct_for_fallback,
+                            &fallback_request_id,
+                            response_deadline,
+                        )
+                        .await
+                        {
+                            active_rx = new_rx;
+                            continue;
+                        }
                     }
                 }
             }
