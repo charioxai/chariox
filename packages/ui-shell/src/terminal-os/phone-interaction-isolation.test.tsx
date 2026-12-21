@@ -11284,7 +11284,6 @@ test("1394 Wave 113: singletonKernelChoice stabilizes TerminalWindow kernels and
   // .projects-reading windows must still receive full outline.
   assert.match(indexSource, /<windows\.VaultWindow[^>]*kernels=\{outline\}/)
   assert.match(indexSource, /<windows\.MessagesWindow[^>]*kernels=\{outline\}/)
-  assert.match(indexSource, /<windows\.NotificationCenterView[^>]*kernels=\{outline\}/)
 })
 
 test("1394 Wave 114: settingsBase consumes kernelChoicesOutline while Machines and DictationSection read live navigator stores only when mounted", async () => {
@@ -11461,4 +11460,37 @@ test("1394 Wave 116: UiSurface defers shellUiState serialization post-paint and 
   assert.match(indexSource, /runCreateAssistant\(\{[\s\S]*outline: kernelChoicesOutline/)
   assert.match(indexSource, /runEnsureDefaultAssistant\(\{ draft, outline: kernelChoicesOutline/)
   assert.match(indexSource, /defaultAssistantTargetKernel = \(selectedMachine\.kernel\?\.id \?\? kernelChoicesOutline\[0\]\?\.id\)/)
+})
+
+test("1394 Wave 117: NotificationCenter isolates Subscriptions/Sources live outline and ReadyDesktop skips full outline when no outline-sensitive tab is open", async () => {
+  const { desktopNeedsFullOutline } = await import("./index.js")
+  const { readFileSync } = await import("node:fs")
+
+  const makeState = (tabs: readonly Record<string, unknown>[]) => ({
+    activeDeskId: "d1",
+    desks: [{ id: "d1", windows: [{ id: "w1", activeTabId: "t1", tabs }] }],
+  }) as unknown as Parameters<typeof desktopNeedsFullOutline>[0]
+
+  // Desk 1 Home, Settings, Notifications, Files, Store, Phone, Browser, App views need ZERO full outline.
+  assert.strictEqual(desktopNeedsFullOutline(null), false)
+  assert.strictEqual(desktopNeedsFullOutline(makeState([{ id: "t1", kind: "feature", feature: { id: "settings" }, title: "Settings" }])), false)
+  assert.strictEqual(desktopNeedsFullOutline(makeState([{ id: "t1", kind: "feature", feature: { id: "notifications" }, title: "Inbox" }])), false)
+  assert.strictEqual(desktopNeedsFullOutline(makeState([{ id: "t1", kind: "feature", feature: { id: "app-view" }, installationId: "inst-1", title: "Mail" }])), false)
+  // Room, Vault, Messages, Machines, Environment, and Workflow tabs still require full outline.
+  assert.strictEqual(desktopNeedsFullOutline(makeState([{ id: "t1", kind: "room", kernel: "k1", roomId: "r1", title: "Room" }])), true)
+  assert.strictEqual(desktopNeedsFullOutline(makeState([{ id: "t1", kind: "feature", feature: { id: "vault" }, title: "Vault" }])), true)
+  assert.strictEqual(desktopNeedsFullOutline(makeState([{ id: "t1", kind: "feature", feature: { id: "messages" }, title: "Messages" }])), true)
+  assert.strictEqual(desktopNeedsFullOutline(makeState([{ id: "t1", kind: "feature", feature: { id: "machines" }, title: "Machines" }])), true)
+  assert.strictEqual(desktopNeedsFullOutline(makeState([{ id: "t1", kind: "environment", kernel: "k1", projectId: "p1", title: "Env" }])), true)
+
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /<ReadyDesktop[\s\S]*outline=\{desktopNeedsFullOutline\(shown\) \? outline : kernelChoicesOutline\}/)
+  assert.match(indexSource, /<windows\.NotificationCenterView[^>]*kernels=\{kernelChoices\}/)
+
+  const ncSource = readFileSync(new URL("../../src/terminal-os/notification-center/notification-center-window.tsx", import.meta.url), "utf8")
+  assert.match(ncSource, /function NotificationSubscriptionsTab\(/)
+  assert.match(ncSource, /function NotificationSourcesTab\(/)
+  // NotificationCenterWindow must not call usePersonSubscriptions unconditionally on the default Inbox tab.
+  const ncWindowBody = ncSource.slice(ncSource.indexOf("export const NotificationCenterWindow"))
+  assert.doesNotMatch(ncWindowBody, /usePersonSubscriptions\(/)
 })

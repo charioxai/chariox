@@ -2,9 +2,9 @@
 // The Notification center (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 4, 9 and 17): the one Inbox merging every listed machine,
 // independent of which machine is currently selected, with per-card origin icon + name, origin & machine filters, Seen tracking on
 // open (24h seen / 7d unseen), Clear per dismissible group + individual Dismiss, and per-App delivery settings.
-import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
+import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
 import type { RoomBrowserPage } from "@chariox/terminal-os-model"
-import { personInboxResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
+import { navigatorOutline, personInboxResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 import { useNotificationPreferences } from "../data/use-notification-preferences.js"
 
 import { useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
@@ -180,6 +180,63 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
   return <InteractionCards roomId={entry.card.roomId} interactions={[interaction]} actions={actions} roomTitle={entry.roomTitle ?? undefined} machineName={entry.kernel.name} held={!entry.answerable} renderCard={ctx => renderCenterInteractionCard(ctx, { origin: originBadge, roomName, machineName, held: !entry.answerable, actions, menu })} />
 })
 
+const noopOutlineSubscribe = () => () => {}
+
+/** Subscribes to full live navigator outline (rooms/agents) only while Subscriptions or Sources tab is mounted. */
+export function useLiveNotificationOutline(navigator: Navigator, fallback: readonly OutlineKernel[]): readonly OutlineKernel[] {
+  const hasLiveStores = typeof navigator?.kernels?.subscribe === "function"
+    && typeof navigator?.rooms?.subscribe === "function"
+    && typeof navigator?.agents?.subscribe === "function"
+  const kernels = useSyncExternalStore(
+    hasLiveStores ? navigator.kernels.subscribe : noopOutlineSubscribe,
+    () => (hasLiveStores ? navigator.kernels.get() : null),
+  )
+  const rooms = useSyncExternalStore(
+    hasLiveStores ? navigator.rooms.subscribe : noopOutlineSubscribe,
+    () => (hasLiveStores ? navigator.rooms.get() : null),
+  )
+  const agents = useSyncExternalStore(
+    hasLiveStores ? navigator.agents.subscribe : noopOutlineSubscribe,
+    () => (hasLiveStores ? navigator.agents.get() : null),
+  )
+  return useMemo(
+    () => (kernels && rooms && agents ? navigatorOutline(kernels, rooms, agents) : fallback),
+    [kernels, rooms, agents, fallback],
+  )
+}
+
+function NotificationSubscriptionsTab({ navigator, kernels, selected, select, openTurn }: {
+  readonly navigator: Navigator
+  readonly kernels: readonly OutlineKernel[]
+  readonly selected: string | null
+  readonly select: (key: string | null) => void
+  readonly openTurn: (entry: SubscriptionEntry, turn: NotificationTraceTurn) => void
+}) {
+  const liveKernels = useLiveNotificationOutline(navigator, kernels)
+  const { entries: subscriptions, ...subscriptionActions } = usePersonSubscriptions(navigator, liveKernels, true)
+  // A subscription made again for the same source and subscriber has a new id; the inspector that was open on it follows.
+  const inspected = useRef<{ readonly link: string | null; readonly keys: ReadonlySet<string> }>({ link: null, keys: new Set() })
+  useEffect(() => {
+    const current = subscriptions.find(entry => entry.key === selected)
+    if (current) { inspected.current = { link: subscriptionLink(current), keys: new Set(subscriptions.map(entry => entry.key)) }; return }
+    const { link, keys } = inspected.current
+    const successor = selected && link ? subscriptions.find(entry => !keys.has(entry.key) && subscriptionLink(entry) === link) : undefined
+    if (successor) select(successor.key)
+  }, [subscriptions, selected, select])
+  return <SubscriptionsView navigator={navigator} entries={subscriptions} kernels={liveKernels} actions={subscriptionActions} selected={selected} select={select} openTurn={openTurn} />
+}
+
+function NotificationSourcesTab({ navigator, kernels, notify, view, show }: {
+  readonly navigator: Navigator
+  readonly kernels: readonly OutlineKernel[]
+  readonly notify: (message: string) => void
+  readonly view: SourcesView
+  readonly show: (view: SourcesView) => void
+}) {
+  const liveKernels = useLiveNotificationOutline(navigator, kernels)
+  return <SourcesPane navigator={navigator} outline={liveKernels} notify={notify} view={view} show={show} />
+}
+
 export const NotificationCenterWindow = memo(function NotificationCenterWindow({ navigator, kernels, machines, entries, openRoom, openPage, openTurn, roomBrowser, notify, storage, principal = null, active = true }: {
   readonly navigator: Navigator
   readonly kernels: readonly OutlineKernel[]
@@ -216,16 +273,6 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   // On phone, mount only enough cards to fill the first viewport + scroll buffer on Frame 1 so cold
   // opening a 24+ card inbox paints immediately, then flush off-screen cards after the slide-in settles (Row 1394).
   const [phoneRenderLimit, setPhoneRenderLimit] = useState<number>(() => (phone ? INITIAL_PHONE_CARDS : Number.POSITIVE_INFINITY))
-  const { entries: subscriptions, ...subscriptionActions } = usePersonSubscriptions(navigator, kernels, tab === "subscriptions")
-  // A subscription made again for the same source and subscriber has a new id; the inspector that was open on it follows.
-  const inspected = useRef<{ readonly link: string | null; readonly keys: ReadonlySet<string> }>({ link: null, keys: new Set() })
-  useEffect(() => {
-    const current = subscriptions.find(entry => entry.key === selected)
-    if (current) { inspected.current = { link: subscriptionLink(current), keys: new Set(subscriptions.map(entry => entry.key)) }; return }
-    const { link, keys } = inspected.current
-    const successor = selected && link ? subscriptions.find(entry => !keys.has(entry.key) && subscriptionLink(entry) === link) : undefined
-    if (successor) setSelected(successor.key)
-  }, [subscriptions, selected])
 
   const answer = useInboxAnswer(navigator)
   const Inbox = machines?.Inbox
@@ -518,8 +565,8 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
       {tab === "sources" ? <button type="button" className="window-action machines-action" aria-label="New source" data-tooltip="New source" data-phone-section="new-source" data-action="new-source" aria-pressed={sources.kind !== "list"} onClick={() => setSources(sources.kind === "list" ? { kind: "prompt" } : { kind: "list" })}><Icon name="plus" /></button> : null}
       {tab === "inbox" && !phone ? <button type="button" className="window-action machines-action" data-phone-section="group-inbox" data-action="group" aria-pressed={grouped} aria-label="Group by machine and Room" data-tooltip={grouped ? "Newest first" : "Group by machine and Room"} onClick={() => setGrouped(value => !value)}><Icon name="overview" /></button> : null}
     </div>
-    {tab === "sources" ? <SourcesPane navigator={navigator} outline={kernels} notify={notify} view={sources} show={setSources} />
-      : tab === "subscriptions" ? <SubscriptionsView navigator={navigator} entries={subscriptions} kernels={kernels} actions={subscriptionActions} selected={selected} select={setSelected} openTurn={openTurn} />
+    {tab === "sources" ? <NotificationSourcesTab navigator={navigator} kernels={kernels} notify={notify} view={sources} show={setSources} />
+      : tab === "subscriptions" ? <NotificationSubscriptionsTab navigator={navigator} kernels={kernels} selected={selected} select={setSelected} openTurn={openTurn} />
       : visibleEntries.length === 0 && !extraCards && !unconfirmed.length ? <PlaceholderView icon="bell" title="Nothing needs you" line="Cards from every Room, App, and machine show up here." role="tabpanel" />
       : <div ref={listRef} className="center-list" role="tabpanel"
           onScroll={progressivePending ? () => setPhoneRenderLimit(Number.POSITIVE_INFINITY) : undefined}
