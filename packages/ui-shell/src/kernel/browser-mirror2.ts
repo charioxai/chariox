@@ -32,7 +32,28 @@ export * from './browser-mirror2-types.js'
 export { mirror2SandboxCsp, validateMirror2Packet, decodeMirror2Packet } from './browser-mirror2-security.js'
 /** protocol 550 versions the v2 wire (preview, fonts, sheets, flush, completion). */
 export const browserMirror2MinimumProtocolVersion = 550
+const HTML_NS = 'http://www.w3.org/1999/xhtml'
 const NS = { svg: 'http://www.w3.org/2000/svg', math: 'http://www.w3.org/1998/Math/MathML' } as const
+const percentDecodeUtf8 = (input: string): string => {
+  if (!input.includes('%')) return input
+  const bytes: number[] = []
+  const encoder = new TextEncoder()
+  let chunkStart = 0
+  for (let i = 0; i < input.length; i++) {
+    if (input[i] === '%' && i + 2 < input.length && /^[0-9a-fA-F]{2}$/.test(input.slice(i + 1, i + 3))) {
+      if (i > chunkStart) for (const b of encoder.encode(input.slice(chunkStart, i))) bytes.push(b)
+      bytes.push(parseInt(input.slice(i + 1, i + 3), 16))
+      i += 2
+      chunkStart = i + 1
+    }
+  }
+  if (chunkStart < input.length) for (const b of encoder.encode(input.slice(chunkStart))) bytes.push(b)
+  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(new Uint8Array(bytes))
+}
+const findTargetElement = (doc: Document, name: string): Element | null =>
+  doc.getElementById(name)
+  ?? Array.from(doc.getElementsByName(name)).find(e => e.namespaceURI === HTML_NS && e.localName === 'a')
+  ?? null
 const resourcePattern = /url\("mr:(r[0-9]{1,9})"\)/g
 const styledResourcePattern = /url\("mr:(r[0-9]{1,9})"\)(\s*(?:format\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)\s*)?(?:tech\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\))?)?/g
 // The mirror document runs no scripts, so `(scripting: none)` matches in it while the kernel page runs scripts: a
@@ -2656,7 +2677,13 @@ export class BrowserMirror2Renderer {
   // names: the top document's from the packet header, a frame document's from its record (protocol 503).
   private target(doc: Document, fragment: string | null): void {
     let next: Element | null = null
-    if (fragment) { let name = fragment; try { name = decodeURIComponent(fragment) } catch { /* raw */ } next = doc.getElementById(name) ?? Array.from(doc.getElementsByName(name)).find(e => e.localName === 'a') ?? null }
+    if (fragment) {
+      next = findTargetElement(doc, fragment)
+      if (!next && fragment.includes('%')) {
+        const decoded = percentDecodeUtf8(fragment)
+        if (decoded !== fragment) next = findTargetElement(doc, decoded)
+      }
+    }
     const previous = this.targeted.get(doc) ?? null
     if (next === previous && next?.hasAttribute('chariox-target') !== false) return
     previous?.removeAttribute('chariox-target'); next?.setAttribute('chariox-target', '')
