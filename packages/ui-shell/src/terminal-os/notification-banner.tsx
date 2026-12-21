@@ -2,7 +2,7 @@
 // Top-of-screen notification banner rendered over any desktop or phone screen (Row 1226 / plan §17.5).
 // The shell loads this chunk at idle or with the first Inbox change (use-notification-banners.ts); tap opens its target, close or auto-hide
 // hides only the banner while the card stays in the Notification center.
-import { useCallback, useEffect, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useRef, useState } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import type { InboxEntry } from "./data/use-person-inbox.js"
@@ -185,7 +185,7 @@ export function playNotificationChime(closeFallbackMs = 600): void {
   }
 }
 
-export function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, hidden, compact, targets }: {
+export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, hidden, compact, targets }: {
   readonly waiting: readonly InboxSnapshot[]
   readonly entries: readonly InboxEntry[]
   readonly loadedKernels: ReadonlySet<KernelId>
@@ -217,7 +217,7 @@ export function NotificationBanners({ waiting, entries, loadedKernels, doNotDist
   // Checked again as the banner draws: the queue catches up with a Do Not Disturb change one render later.
   if (hidden || !entry || quiet) return null
   return <NotificationBanner entry={entry} compact={compact} audible={audible} onOpen={item => openBannerTarget(item, targets)} onClose={dismiss} />
-}
+})
 
 export function NotificationBanner({
   entry,

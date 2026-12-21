@@ -173,12 +173,14 @@ function findWindowForEntry(
   return browserMatch ?? unscopedBrowserMatch ?? roomFallback
 }
 
+const EMPTY_AUDIBLE_SOURCES: readonly LocatedAudibleSource[] = []
+
 /** Maps every audible browser tab to its Desk, Window, and WindowTab in `state`. */
 export function locateAudibleSources(
   entries: readonly AudibleBrowserTab[],
   state: ShellState | null,
 ): readonly LocatedAudibleSource[] {
-  if (!entries.length) return []
+  if (!entries.length) return EMPTY_AUDIBLE_SOURCES
   return entries.map(entry => {
     const match = state ? findWindowForEntry(state, entry) : null
     if (!match || !state) {

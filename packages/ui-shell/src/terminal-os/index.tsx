@@ -83,7 +83,8 @@ import { DockLayer } from "./dock-layer.js"
 import { AgentsPanelHost, loadAgentsPanelChunk } from "./agents-panel/agents-panel-host.js"
 import { usePersonAgentTotals } from "./data/use-person-agents.js"
 import { useDock } from "./use-dock.js"
-import { AgentsPanelSlot, useAgentsPanel } from "./agents-panel-slot.js"
+import { AgentsPanelSlot, useAgentsPanel, type AgentsPanelControls } from "./agents-panel-slot.js"
+import type { BannerTargets } from "./notification-banner.js"
 import { useFavoriteRooms } from "./use-favorite-rooms.js"
 import { useNewRoomWarmth } from "./use-new-room-warmth.js"
 import { loadShellFonts } from "./fonts.js"
@@ -639,7 +640,10 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const atProject = (kernelId: KernelId, projectId: string, act: (kernel: OutlineKernel, project: OutlineKernel["projects"][number]) => void) => {
     for (const kernel of outline) for (const project of kernel.projects) if (kernel.id === kernelId && project.id === projectId) { act(kernel, project); return }
   }
-  const pinnedProjects = outline.flatMap(kernel => kernel.projects.flatMap(project => project.pinned && project.id !== null ? [`${kernel.id}/${project.id}`] : []))
+  const pinnedProjects = useMemo(
+    () => outline.flatMap(kernel => kernel.projects.flatMap(project => project.pinned && project.id !== null ? [`${kernel.id}/${project.id}`] : [])),
+    [outline],
+  )
   const panePlaces = useMemo(() => session.status === "ready" ? { storage, principal: session.principal } : null, [storage, session.status === "ready" ? session.principal : null])
   const shown = popouts.child ? popouts.state : session.status === "ready" ? session.state : session.status === "loading" ? session.preview : null
   const desk = shown ? activeDesk(shown) : null
@@ -724,11 +728,8 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const audibleTabs = useAudibleBrowserTabs()
   const audibleSources = useMemo(() => locateAudibleSources(audibleTabs, shown), [audibleTabs, shown])
   const hiddenDeskAudio = useMemo(() => audibleSources.some(source => source.hiddenDesk), [audibleSources])
-  const dockAudioApps = useMemo(() => {
-    const set = new Set<string>()
-    if (audibleSources.some(source => source.hiddenDesk || source.windowMinimized)) set.add("browser")
-    return set
-  }, [audibleSources])
+  const hasDockBrowserAudio = audibleSources.some(source => source.hiddenDesk || source.windowMinimized)
+  const dockAudioApps = useMemo<ReadonlySet<string>>(() => (hasDockBrowserAudio ? new Set(["browser"]) : emptyStringSet), [hasDockBrowserAudio])
   const revealAudibleSource = useCallback((source: LocatedAudibleSource) => {
     setOverlay(null)
     if (source.deskId && change) {
@@ -762,8 +763,8 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     return matches.length > 0 ? { playing: true, mute: () => { void muteAudibleSources(matches) } } : null
   }, [audibleSources])
   useLayoutEffect(() => { setPhoneAssistant(null) }, [shellPrincipal, floating])
-  const focusOverlay = (focused: boolean) => setPhoneAssistant(current =>
-    current && current.focused !== focused ? { ...current, focused } : current)
+  const focusOverlay = useCallback((focused: boolean) => setPhoneAssistant(current =>
+    current && current.focused !== focused ? { ...current, focused } : current), [])
   openKioskWebLinkRef.current = (url: URL) => {
     if (!roomBrowser || !change || session.status !== "ready" || !selectedMachine.kernel) return false
     setOverlay(null)
@@ -782,7 +783,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   useLayoutEffect(() => { focusOverlay(false) }, [desk?.id, phoneFrame?.id, phoneFrame?.activeTabId])
   // The person chose a Room (Start, the agents panel): it is in front of the composer now, even the one already behind the
   // floating assistant. A Room the Prompt bar created opens through openRoom and leaves the person's choice alone.
-  const openRoomByPerson = (room: RoomLaunch) => { shellPerson.current.picks += 1; focusOverlay(false); return openRoom(room) }
+  const openRoomByPerson = useCallback((room: RoomLaunch) => { shellPerson.current.picks += 1; focusOverlay(false); return openRoom(room) }, [focusOverlay, openRoom])
   const openAssistant = useCallback((row: PersonAssistantRow) => {
     shellPerson.current.picks += 1
     if (floating) {
@@ -991,6 +992,50 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
       ? row => setPhoneAssistant(current => ({ key: assistantKey(row), sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
       : openAssistant,
   }
+  const onPanelChoiceApplied = useCallback((applied: PanelChoice) => {
+    setPanelChoice(current => current === applied ? null : current)
+  }, [])
+  const onPanelNewRoom = useCallback(() => requestPrompt("newRoom"), [requestPrompt])
+  const panelActionsRef = useRef({ toggleRoomFavoriteAt, atProject, actions })
+  panelActionsRef.current = { toggleRoomFavoriteAt, atProject, actions }
+  const onPanelToggleFavorite = useCallback((room: { readonly kernel_id: KernelId; readonly room_id: string }) => {
+    panelActionsRef.current.toggleRoomFavoriteAt(room.kernel_id, room.room_id)
+  }, [])
+  const onPanelOpenProject = useCallback((project: { readonly kernel_id: KernelId; readonly project_id: string }) => {
+    panelActionsRef.current.atProject(project.kernel_id, project.project_id, panelActionsRef.current.actions.openProject)
+  }, [])
+  const onPanelToggleProjectPin = useCallback((project: { readonly kernel_id: KernelId; readonly project_id: string }) => {
+    panelActionsRef.current.atProject(project.kernel_id, project.project_id, panelActionsRef.current.actions.toggleProjectPin)
+  }, [])
+  const panelSelectedAssistant = phoneAssistant?.key ?? assistantFocus?.key ?? null
+  const renderAgentsPanel = useCallback((controls: AgentsPanelControls) => (
+    shellPrincipal
+      ? <AgentsPanelHost place={controls} choice={panelChoice} choiceApplied={onPanelChoiceApplied} navigator={navigator} layout={layout} openRoom={openRoomByPerson} startButton={startButton} usageSummaries={providerUsage.accountSummaries} onUsageVisible={setPanelUsageOpen}
+        assistants={assistantRows} assistantMachines={assistantMachines} selectedAssistant={panelSelectedAssistant} onOpenAssistant={openAssistant} onCreateAssistant={createAssistant} onNewRoom={onPanelNewRoom}
+        favoriteRooms={roomFavorites} toggleFavorite={onPanelToggleFavorite} pinnedProjects={pinnedProjects}
+        openProject={onPanelOpenProject} toggleProjectPin={onPanelToggleProjectPin} />
+      : null
+  ), [shellPrincipal, panelChoice, onPanelChoiceApplied, navigator, layout, openRoomByPerson, startButton, providerUsage.accountSummaries, assistantRows, assistantMachines, panelSelectedAssistant, openAssistant, createAssistant, onPanelNewRoom, roomFavorites, onPanelToggleFavorite, pinnedProjects, onPanelOpenProject, onPanelToggleProjectPin])
+  const bannerTargetsRef = useRef({ openMessages, openPhone, openAssistantForInbox, openAccounts, openRoom, actions, inboxCardState })
+  bannerTargetsRef.current = { openMessages, openPhone, openAssistantForInbox, openAccounts, openRoom, actions, inboxCardState }
+  const bannerTargets = useMemo<BannerTargets>(() => ({
+    openMessages: (kernelId, threadId) => bannerTargetsRef.current.openMessages(kernelId, threadId),
+    openPhone: (kernelId, tab) => bannerTargetsRef.current.openPhone(kernelId, tab),
+    openApp: (kernelId, appId, item) => bannerOpenAppRef.current?.(kernelId, appId, item) ?? false,
+    openAssistant: (kernelId, sessionId) => {
+      if (bannerTargetsRef.current.openAssistantForInbox(kernelId, sessionId)) return true
+      if (!sessionId) return false
+      return bannerTargetsRef.current.openRoom({ kernelId, sessionId, title: "Assistant" }).then(() => true, () => false)
+    },
+    openAccounts: kernelId => bannerTargetsRef.current.openAccounts(kernelId),
+    openRoom: room => bannerTargetsRef.current.openRoom(room),
+    openNotifications: () => bannerTargetsRef.current.actions.openApp("notifications"),
+    onMarkRead: entry => {
+      if (entry.card.kind === "notice" && !entry.card.notice.read && entry.answerable) {
+        void bannerTargetsRef.current.inboxCardState.change.run([entry], { read: true })
+      }
+    },
+  }), [])
   const onPhoneStatusDesk = useCallback(() => shellChromeHandlersRef.current.onDesk(), [])
   const onPhoneStatusSettings = useCallback((section: SettingsRequest["section"], kernelId: KernelId | null) => shellChromeHandlersRef.current.onSettingsSection(section, kernelId), [])
   const onPromptOpenAccounts = useCallback((kernelId: KernelId) => shellChromeHandlersRef.current.openAccounts(kernelId), [])
@@ -1079,12 +1124,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         openInstalledApp={onDockOpenInstalled}
         deleteInstalledApp={requestAppUninstall}
         openSettings={onDockOpenSettings} toggleAgentsPanel={onDockToggleAgentsPanel} />
-      <AgentsPanelSlot compact={compact} panel={agentsPanel} start={startButton}>{controls => shellPrincipal
-        ? <AgentsPanelHost place={controls} choice={panelChoice} choiceApplied={applied => setPanelChoice(current => current === applied ? null : current)} navigator={navigator} layout={layout} openRoom={openRoomByPerson} startButton={startButton} usageSummaries={providerUsage.accountSummaries} onUsageVisible={setPanelUsageOpen}
-          assistants={assistantRows} assistantMachines={assistantMachines} selectedAssistant={phoneAssistant?.key ?? assistantFocus?.key ?? null} onOpenAssistant={openAssistant} onCreateAssistant={createAssistant} onNewRoom={() => requestPrompt("newRoom")}
-          favoriteRooms={roomFavorites} toggleFavorite={room => toggleRoomFavoriteAt(room.kernel_id, room.room_id)} pinnedProjects={pinnedProjects}
-          openProject={project => atProject(project.kernel_id, project.project_id, actions.openProject)} toggleProjectPin={project => atProject(project.kernel_id, project.project_id, actions.toggleProjectPin)} />
-        : null}</AgentsPanelSlot>
+      <AgentsPanelSlot compact={compact} panel={agentsPanel} start={startButton}>{renderAgentsPanel}</AgentsPanelSlot>
       {shellOverlays.map(item => <Fragment key={item.id}>{item.render(shellOverlayContext)}</Fragment>)}
       {needsEnvironmentBridge ? <Suspense fallback={null}><LazyEnvironmentPopoutsBridge navigator={navigator} kernels={outline} state={environmentState} onState={handleEnvironmentState} /></Suspense> : null}
       {shown ? <ReadyDesktop directoryReady={directory.state === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} dictationRecorder={dictation} openDictationSettings={openDictationSettings} viewerUserId={identity.userId()} favorites={favorites} favoriteActions={stableFavoriteActions} builtins={desktopBuiltins} machineApps={machineApps} roomViews={roomViews} openRoom={openRoom} onPrepared={onPrepared} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={popOutWindowForDesktop} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} navigator={navigator} data={data} outline={outline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} files={filesRegistry} inbox={inbox} onNewRoom={onNewRoom} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={registerBannerOpenApp} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
@@ -1124,24 +1164,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
           preferences={banners.preferences}
           hidden={Boolean(enforcedLock || popouts.child)}
           compact={compact}
-          targets={{
-            openMessages,
-            openPhone,
-            openApp: (kernelId, appId, item) => bannerOpenAppRef.current?.(kernelId, appId, item) ?? false,
-            openAssistant: (kernelId, sessionId) => {
-              if (openAssistantForInbox(kernelId, sessionId)) return true
-              if (!sessionId) return false
-              return openRoom({ kernelId, sessionId, title: "Assistant" }).then(() => true, () => false)
-            },
-            openAccounts,
-            openRoom,
-            openNotifications: () => actions.openApp("notifications"),
-            onMarkRead: entry => {
-              if (entry.card.kind === "notice" && !entry.card.notice.read && entry.answerable) {
-                void inboxCardState.change.run([entry], { read: true })
-              }
-            },
-          }}
+          targets={bannerTargets}
         />
       ) : null}
       <Toast key={download?.key ?? shellNotice?.id ?? (announcement ? `announcement-${announcement.sequence}` : notice)} message={download?.name ?? shellNotice?.message ?? notice}
@@ -1315,6 +1338,7 @@ function ShellKeys({ onCloseWindow, closingWindow, session, storage, overlay, se
 type Change = (update: (state: ShellState) => ShellState) => void
 // Nothing is changed or saved until the session confirms whose Desk the preview is.
 const previewChange: Change = () => {}
+const emptyStringSet: ReadonlySet<string> = new Set()
 
 export const SettingsWindowSlot = memo(function SettingsWindowSlot({ entry, settingsFor, navigator, state, current, openAppView, request, section }: {
   readonly entry: Parameters<Parameters<typeof SettingsChunkedWindow>[0]["render"]>[0]

@@ -61,7 +61,12 @@ export function useAgentsPanel({ device, section, change }: PersonLayout, compac
   const close = useCallback(() => setVisible(false), [setVisible])
   const toggle = useCallback(() => setVisible(value => !value), [setVisible])
   const controls = useMemo<AgentsPanelControls>(() => ({ phone: compact ? phone : undefined, width: compact ? "compact" : preferences.width, pinned: canPin && preferences.pinned, setWidth: width => choose("panelWidth", width), setPinned: pinned => { if (canPin) choose("panelPinned", pinned) }, close }), [preferences, choose, close, compact, canPin, phone])
-  return { open: compact ? phoneOpen : open, preferences, beside: canPin && open && preferences.pinned, toggle, setOpen: setVisible, controls }
+  const isOpen = compact ? phoneOpen : open
+  const beside = canPin && open && preferences.pinned
+  return useMemo<AgentsPanelState>(
+    () => ({ open: isOpen, preferences, beside, toggle, setOpen: setVisible, controls }),
+    [isOpen, preferences, beside, toggle, setVisible, controls],
+  )
 }
 
 export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, compact, children }: {

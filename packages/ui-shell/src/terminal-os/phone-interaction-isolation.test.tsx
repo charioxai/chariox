@@ -3425,3 +3425,38 @@ test("1394 Wave 49: phone AgentsPanelSlot fast-taps Back, rows, section toggles,
   assert.equal(toggleClicks, 1)
   assert.equal(rowClicks, 1)
 })
+
+test("1394 Wave 50: empty locateAudibleSources, useAgentsPanel state, and NotificationBanners stay referentially stable across shell rerenders", async t => {
+  const { locateAudibleSources } = await import("./browser-audio.js")
+  const { useAgentsPanel } = await import("./agents-panel-slot.js")
+  const { NotificationBanners } = await import("./notification-banner.js")
+
+  assert.equal((NotificationBanners as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "NotificationBanners must be memoized")
+
+  const emptyA = locateAudibleSources([], { activeDeskId: "d1", desks: [] } as never)
+  const emptyB = locateAudibleSources([], { activeDeskId: "d2", desks: [] } as never)
+  assert.equal(emptyA, emptyB, "locateAudibleSources([]) must return a stable empty array reference across ShellState transitions")
+  assert.equal(emptyA.length, 0)
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  const observed: ReturnType<typeof useAgentsPanel>[] = []
+  const stableChange = () => {}
+  const stableLayout = { device: "phone" as const, section: null, change: stableChange }
+  function Harness({ tick }: { readonly tick: number }) {
+    const panel = useAgentsPanel(stableLayout, true, "p1", false)
+    observed.push(panel)
+    return <div data-tick={tick}>{panel.open ? "open" : "closed"}</div>
+  }
+
+  await act(async () => root.render(<Harness tick={1} />))
+  await act(async () => root.render(<Harness tick={2} />))
+  assert.equal(observed.length, 2)
+  assert.equal(observed[0], observed[1], "useAgentsPanel must return a referentially stable state object across unrelated parent rerenders")
+})
