@@ -4359,3 +4359,85 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: mirror right-click resolves slotted Shadow DOM links and redacts slotted Shadow DOM secrets', () => mirrored(
+  `<body style="margin:0;font:16px sans-serif">
+    <div id="card"><span id="slotLabel" style="display:inline-block;padding:8px">Slotted link</span></div>
+    <div id="outerCard"><span id="nestedLabel" style="display:inline-block;padding:8px">Nested slot link</span></div>
+    <a href="/outer-link" style="display:inline-block"><div id="overrideCard"><span id="innerWins" style="display:inline-block;padding:8px">Inner wins</span></div></a>
+    <a href="/light-outer" style="display:inline-block"><div id="plainCard"><span id="lightCtrl" style="display:inline-block;padding:8px">Light outer</span></div></a>
+    <div id="jsCard"><span id="jsLabel" style="display:inline-block;padding:8px">JS link</span></div>
+    <div id="secHost"><span id="slottedSecret" style="display:inline-block;padding:8px">sk_test_SlottedShadowMask</span></div>
+    <script>
+      const attach = (el, html) => { const sr = el.attachShadow({ mode: 'open' }); sr.innerHTML = html; return sr; };
+      attach(document.getElementById('card'), '<a href="/slotted" style="display:inline-block;padding:4px"><slot></slot></a>');
+      const outerSr = attach(document.getElementById('outerCard'), '<div id="innerHost"><slot></slot></div>');
+      attach(outerSr.getElementById('innerHost'), '<a href="/nested-slot" style="display:inline-block;padding:4px"><slot></slot></a>');
+      attach(document.getElementById('overrideCard'), '<a href="/inner-wins" style="display:inline-block;padding:4px"><slot></slot></a>');
+      attach(document.getElementById('plainCard'), '<span style="display:inline-block;padding:4px"><slot></slot></span>');
+      attach(document.getElementById('jsCard'), '<a href="javascript:void(0)" style="display:inline-block;padding:4px"><slot></slot></a>');
+      attach(document.getElementById('secHost'), '<code id="secWrap" style="display:inline-block;padding:4px"><slot></slot></code>');
+    </script>
+  </body>`,
+  async ({ next, evaluate, input, host }) => {
+    const tab = [...host.tabs.values()][0];
+    const { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
+    // Register Shadow DOM <code id="secWrap"> as a Vault-protected secret container (VAUDIT S3).
+    const secObj = await connection.send('Runtime.evaluate', {
+      expression: 'document.getElementById("secHost").shadowRoot.getElementById("secWrap")',
+      returnByValue: false,
+    }, sessionId);
+    const { node: secDesc } = await connection.send('DOM.describeNode', { objectId: secObj.result.objectId }, sessionId);
+    const secretVal = 'sk_test_SlottedShadowMask';
+    const value_hash = createHash('sha256').update(secretVal).digest('hex');
+    await host.protect({
+      values: [secretVal],
+      targets: [{ kind: 'browser', target_id: tab.target_id, document_id: tab.document_id, node_ref: `backend:${secDesc.backendNodeId}`, value_hash, fill_revision: 1 }],
+    });
+
+    await settle(200);
+    const snapshot = await next(0, true);
+    const all = elements(snapshot);
+    const byId = id => all.find(([, , attrs]) => attrs.id === id)?.[0];
+    const ids = {
+      slotLabel: byId('slotLabel'),
+      nestedLabel: byId('nestedLabel'),
+      innerWins: byId('innerWins'),
+      lightCtrl: byId('lightCtrl'),
+      jsLabel: byId('jsLabel'),
+      slottedSecret: byId('slottedSecret'),
+    };
+    assert(Object.values(ids).every(Boolean), `all targets mirrored: ${JSON.stringify(ids)}`);
+    const origin = await evaluate('location.origin');
+
+    // 1. Slotted light-DOM child inside Shadow DOM <a href="/slotted"> resolves link_url.
+    const onSlotted = await input(snapshot.sequence, { kind: 'click', node_id: ids.slotLabel, x: 10, y: 10, button: 'right' });
+    assert.deepEqual(onSlotted.context_menu, { handled: false, link_url: `${origin}/slotted`, editable: false });
+
+    // 2. Double-nested Shadow DOM slot resolves inner shadow <a href="/nested-slot">.
+    const onNested = await input(snapshot.sequence, { kind: 'click', node_id: ids.nestedLabel, x: 10, y: 10, button: 'right' });
+    assert.deepEqual(onNested.context_menu, { handled: false, link_url: `${origin}/nested-slot`, editable: false });
+
+    // 3. Innermost composed Shadow DOM <a href="/inner-wins"> wins over enclosing light <a href="/outer-link">.
+    const onInner = await input(snapshot.sequence, { kind: 'click', node_id: ids.innerWins, x: 10, y: 10, button: 'right' });
+    assert.deepEqual(onInner.context_menu, { handled: false, link_url: `${origin}/inner-wins`, editable: false });
+
+    // 4. Control: light DOM <a href="/light-outer"> wrapping non-link Shadow host still resolves.
+    const onLight = await input(snapshot.sequence, { kind: 'click', node_id: ids.lightCtrl, x: 10, y: 10, button: 'right' });
+    assert.deepEqual(onLight.context_menu, { handled: false, link_url: `${origin}/light-outer`, editable: false });
+
+    // 5. Control: non-HTTP javascript: link inside Shadow DOM stays omitted.
+    const onJs = await input(snapshot.sequence, { kind: 'click', node_id: ids.jsLabel, x: 10, y: 10, button: 'right' });
+    assert.deepEqual(onJs.context_menu, { handled: false, editable: false });
+
+    // 6. Security: selecting light-DOM text slotted into a Shadow DOM Vault-masked container MUST NOT leak selection_text.
+    await evaluate(`(() => {
+      const t = document.getElementById('slottedSecret').firstChild;
+      const sel = window.getSelection();
+      sel.setBaseAndExtent(t, 0, t, t.length);
+    })()`);
+    const onSecret = await input(snapshot.sequence, { kind: 'click', node_id: ids.slottedSecret, x: 10, y: 10, button: 'right' });
+    assert.deepEqual(onSecret.context_menu, { handled: false, editable: false }, 'slotted text inside Shadow DOM mask must never echo selection_text');
+  },
+  {},
+));

@@ -1340,7 +1340,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     const rootSignatures = new Map();
     const replaceNode = node => { const id = mirrored(node); if (!id) return; const parent = nodes.get(parentOf.get(id)); forget(id); if (parent) dirty.children.add(parent); };
-    const insideMask = node => { for (let n = node, depth = 0; n && depth < DEPTH; depth++) { const id = mirrored(n); if (id && kindOf.get(id) === 'mask') return n; n = n.parentNode ?? n.host; } return null; };
+    const insideMask = node => { for (let n = node, depth = 0; n && depth < DEPTH; depth++) { const id = mirrored(n); if (id && kindOf.get(id) === 'mask') return n; n = n.assignedSlot ?? n.parentNode ?? (n.nodeType === 11 ? n.host : null); } return null; };
     const focusState = (deferStyleFlush = false) => {
       let focused = document.activeElement;
       for (let i = 0; i < 128; i++) { let child = focused?.shadowRoot?.activeElement; try { child ??= focused?.localName === 'iframe' ? focused.contentDocument?.activeElement : null; } catch {} if (!child || child === focused) break; focused = child; }
@@ -2414,15 +2414,16 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // listeners run. The viewer's menu needs to know whether the page cancelled it (its own menu) and the link,
     // editability and selection of the node the click actually reached, which an overlay may cover since the frame.
     let pendingMenu = null;
+    const menuStart = node => node?.nodeType === 1 ? node : (node?.assignedSlot ?? node?.parentElement ?? (node?.parentNode?.nodeType === 11 ? node.parentNode.host : null));
     const isSecretTarget = node => {
-      for (let at = node?.nodeType === 1 ? node : node?.parentElement ?? null; at; at = at.parentElement ?? at.getRootNode?.()?.host ?? null) {
+      for (let at = menuStart(node), depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at)) {
         if (at.localName === 'input' && at.type === 'password') return true;
         if (secretElement(at) || insideMask(at)) return true;
       }
       return false;
     };
     const menuLinkUrl = node => {
-      for (let at = node?.nodeType === 1 ? node : node?.parentElement ?? null; at; at = at.parentElement ?? at.getRootNode?.()?.host ?? null) {
+      for (let at = menuStart(node), depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at)) {
         if ((at.localName === 'a' || at.localName === 'area') && at.hasAttribute('href')) {
           const href = typeof at.href === 'string' ? at.href : '';
           if (/^https?:\/\//i.test(href) && href.length <= 4096) return href;
