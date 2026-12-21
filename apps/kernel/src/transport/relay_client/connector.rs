@@ -834,6 +834,8 @@ async fn run_daemon_relay_connector_inner(
         // A wait ended because the machine moved to another network: what failed on the old path
         // says nothing about the new one, so renewal and reconnect start over without delay.
         if path.take_change() {
+            crate::runtime::cloud_api_client::reset_cloud_json_agent();
+            crate::outbound_dial::clear_connected_addresses();
             crate::logging::info_with_fields(
                 "daemon.relay_client",
                 "network path changed; renewing and reconnecting now",
@@ -1434,6 +1436,8 @@ async fn run_daemon_relay_connector_inner(
                             // address would only end at the read timeout; replace it now. A change that
                             // leaves this socket's address in place is no reason to reconnect.
                             if moved && socket_local.is_some_and(|local| path.current().moved_away_from(local)) {
+                                crate::runtime::cloud_api_client::reset_cloud_json_agent();
+                                crate::outbound_dial::clear_connected_addresses();
                                 crate::logging::info_with_fields(
                                     "daemon.relay_client",
                                     "relay socket left the network path; reconnecting now",

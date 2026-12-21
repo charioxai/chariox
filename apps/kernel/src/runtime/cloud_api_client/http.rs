@@ -211,14 +211,29 @@ fn post_cloud_acknowledged_blocking_with_timeout(
 /// One agent for every Cloud JSON call: its pool keeps the connection a presence refresh opened for
 /// the next one, which a kernel with no client otherwise pays a TCP and TLS handshake for every 30 s.
 /// Native Cloud calls must not follow browser login redirects.
-fn cloud_json_agent() -> &'static ureq::Agent {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| {
-        crate::outbound_dial::agent_builder()
-            .timeout_connect(CLOUD_HTTP_CONNECT_TIMEOUT)
-            .redirects(0)
-            .build()
-    })
+static CLOUD_JSON_AGENT: std::sync::Mutex<Option<ureq::Agent>> = std::sync::Mutex::new(None);
+
+fn cloud_json_agent() -> ureq::Agent {
+    let mut guard = CLOUD_JSON_AGENT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    guard
+        .get_or_insert_with(|| {
+            crate::outbound_dial::agent_builder()
+                .timeout_connect(CLOUD_HTTP_CONNECT_TIMEOUT)
+                .redirects(0)
+                .build()
+        })
+        .clone()
+}
+
+/// Drops pooled keep-alive Cloud HTTP sockets after a disconnect or network path change so the
+/// next Cloud call dials over the active interface instead of waiting for a dead socket to time out.
+pub(crate) fn reset_cloud_json_agent() {
+    let mut guard = CLOUD_JSON_AGENT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *guard = None;
 }
 
 fn is_retryable_cloud_transport_error(error: &ureq::Error) -> bool {
@@ -1129,5 +1144,119 @@ mod tests {
         fixture.join().expect("transient drop fixture");
         let issued = result.expect("transient transport drop must recover on fresh retry");
         assert_eq!(issued.token, "synthetic-retried-token");
+    }
+
+    #[test]
+    fn cloud_json_agent_reset_drops_stale_keep_alive_socket_so_next_post_dials_fresh() {
+        use std::io::Write;
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+
+        reset_cloud_json_agent();
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind keep-alive Cloud fixture");
+        let address = listener.local_addr().expect("keep-alive fixture address");
+        let stale_reuses = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stale_reuses_srv = Arc::clone(&stale_reuses);
+        let stop_srv = Arc::clone(&stop);
+
+        // Connection 1 answers once with keep-alive, then silently stalls any reuse (simulating a
+        // dead half-open TCP socket bound to the old Wi-Fi/LTE interface). Connection 2 answers
+        // immediately, representing a fresh dial on the new interface.
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("accept first keep-alive socket");
+            read_fixture_request(&mut first);
+            let ok = r#"{"ok":true}"#;
+            write!(
+                first,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{ok}",
+                ok.len()
+            )
+            .expect("send keep-alive reply");
+            let first_watcher = std::thread::spawn(move || {
+                let _ = first.set_read_timeout(Some(std::time::Duration::from_millis(50)));
+                let mut byte = [0_u8; 1];
+                while !stop_srv.load(Ordering::SeqCst) {
+                    match std::io::Read::read(&mut first, &mut byte) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            stale_reuses_srv.fetch_add(1, Ordering::SeqCst);
+                            while !stop_srv.load(Ordering::SeqCst) {
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            break;
+                        }
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            listener.set_nonblocking(true).expect("poll second socket");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut accepted_second = false;
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut second, _)) = listener.accept() {
+                    let _ = second.set_nonblocking(false);
+                    read_fixture_request(&mut second);
+                    write!(
+                        second,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                        ok.len()
+                    )
+                    .expect("send fresh-connection reply");
+                    accepted_second = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            stop.store(true, Ordering::SeqCst);
+            first_watcher.join().expect("first socket watcher");
+            accepted_second
+        });
+
+        let base = format!("http://{address}");
+        let first = post_cloud_json_blocking_with_timeout::<serde_json::Value>(
+            base.clone(),
+            "/kernels/presence",
+            serde_json::json!({"online": true}),
+            std::time::Duration::from_secs(2),
+        );
+        assert!(first.is_ok(), "initial presence should succeed: {first:?}");
+
+        reset_cloud_json_agent();
+
+        let started = std::time::Instant::now();
+        let second = post_cloud_json_blocking_with_timeout::<serde_json::Value>(
+            base,
+            "/kernels/presence",
+            serde_json::json!({"online": true}),
+            std::time::Duration::from_secs(2),
+        );
+        let elapsed = started.elapsed();
+        let accepted_second = server.join().expect("keep-alive fixture");
+        reset_cloud_json_agent();
+
+        assert!(
+            second.is_ok(),
+            "post-reset presence must dial fresh and succeed: {second:?}"
+        );
+        assert!(accepted_second, "post-reset call must open a fresh socket");
+        assert_eq!(
+            stale_reuses.load(Ordering::SeqCst),
+            0,
+            "stale keep-alive socket must not be reused after reset"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "fresh dial should finish promptly, took {elapsed:?}"
+        );
     }
 }
