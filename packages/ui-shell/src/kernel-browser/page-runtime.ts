@@ -46,7 +46,20 @@ async function visibleAfter(document: Document|undefined, ms: number, active: ()
     const timer=setTimeout(finish,ms)
     signal?.addEventListener("abort",finish,{once:true})
   })
-  while (active()&&document?.hidden) await new Promise(resolve=>setTimeout(resolve,250))
+  if (active() && document?.hidden && !signal?.aborted) {
+    await new Promise<void>(resolve => {
+      const done = () => {
+        document.removeEventListener?.("visibilitychange", onVis)
+        signal?.removeEventListener("abort", done)
+        clearInterval(poll)
+        resolve()
+      }
+      const onVis = () => { if (!document.hidden || !active()) done() }
+      const poll = setInterval(() => { if (!active() || !document.hidden) done() }, 250)
+      document.addEventListener?.("visibilitychange", onVis)
+      signal?.addEventListener("abort", done, { once: true })
+    })
+  }
 }
 const attachOptionalDisplay:typeof attachBrowserDisplay=async(...args)=>(await import("./display.js")).attachBrowserDisplay(...args)
 // A navigation's native preview starts with the display presenter; load it while the person reads the first page.
@@ -337,6 +350,7 @@ export function startBrowserPage(options: {
       mirrorPixels={width:mirrorViewport.width*packet.device_scale_factor,height:mirrorViewport.height*packet.device_scale_factor}
       if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.hidden=true
       videoPainted=false
+      dropHeldTyping()
       options.onMode("mirror")
       const position = JSON.stringify([packet.scroll, packet.focused, packet.selection, packet.fragment])
       if (packet.reset || packet.nodes?.length || packet.ops?.length || packet.resources?.length || packet.tiles?.length || Object.keys(packet.sheets ?? {}).length || position !== previewPosition) options.onChanged?.()
@@ -345,7 +359,7 @@ export function startBrowserPage(options: {
     }
     const ensureTransition=()=>transition??=new BrowserNavigationTransition({container:options.container,canvas:options.canvas,
       attach:()=>adapters.display(options.client,options.binding,options.canvas,undefined,{tabDisplay:true,watched}),mirror:()=>mirror2,
-      video:document=>{if(active&&current){videoPainted=true;options.onMode('video',document)}},mirrorPaint:present,
+      video:document=>{if(active&&current){videoPainted=true;options.onMode('video',document);flushHeldTyping()}},mirrorPaint:present,
       committed:document=>{if(active&&current)options.onNavigation?.("committed",document)},
       parked:async()=>(await options.client.send<{KernelBrowser?:{result?:{parked_input?:number}}}>({KernelBrowser:{command:{op:'state'}}},{timeoutMs:8000,retryOnTimeout:false}))?.KernelBrowser?.result?.parked_input??0,
       diagnostic:(stage,error)=>{if(active&&current)diagnostic(stage,error,{wire:2})}})
