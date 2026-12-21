@@ -2,12 +2,14 @@ import type { SendRequest } from "./kernel-files.js"
 import { CommandFailure, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
 import { reportFailure, withAgentKernel } from "./kernels-command.js"
 
+const MAX_DATE_TIMESTAMP_MS = 8_640_000_000_000_000
+
 function deadlineOf(value: string, now: number): number | null {
   if (value === "none") return null
   const match = /^(\d+)(s|m|h|d)$/.exec(value)
   const units: Record<string, number> = { s: 1000, m: 60000, h: 3600000, d: 86400000 }
   const duration = match ? Number(match[1]) * units[match[2]!]! : 0
-  if (duration <= 0 || !Number.isSafeInteger(now + duration)) {
+  if (!Number.isFinite(now) || duration <= 0 || !Number.isSafeInteger(now + duration) || Math.abs(now + duration) > MAX_DATE_TIMESTAMP_MS) {
     throw new CommandFailure("usage", "a deadline is a positive duration such as 90s, 30m, 2h or 1d, or none")
   }
   return now + duration
@@ -16,24 +18,29 @@ function deadlineOf(value: string, now: number): number | null {
 /** The one agent `reference` names (id, ref or alias) in `room`, or in every room when none is given. A sub-agent is in no room's
  * agent list, so the agents below each room agent are read too, and an id given with its room is taken as it is. */
 export async function resolveAgentTarget(reference: string, room: string | undefined, send: SendRequest): Promise<{ room: string; agent: { id: string; agent_ref?: string; alias?: string | null } }> {
-  const rooms = room ? [{ id: room }] : ((await send({ ListSessions: null })) as { SessionsListed: { sessions: { id: string }[] } }).SessionsListed.sessions
-  type Agent = { id: string; agent_ref?: string; alias?: string | null }
   const wanted = reference.replace(/^@/, "")
-  const named = (agent: Agent) => [agent.id, agent.agent_ref, agent.alias].includes(wanted)
+  if (!wanted.trim()) throw new CommandFailure("usage", `agent '${reference}' not found`)
+  const rooms = room
+    ? [{ id: room }]
+    : (((await send({ ListSessions: null })) as { SessionsListed?: { sessions?: { id: string }[] } } | null)?.SessionsListed?.sessions ?? [])
+  type Agent = { id: string; agent_ref?: string; alias?: string | null }
+  const named = (agent: Agent) => [agent.id, agent.agent_ref, agent.alias].some((candidate) => typeof candidate === "string" && candidate.length > 0 && candidate === wanted)
   const matches: { room: string; agent: Agent }[] = []
   const roomAgents: { room: string; agent: Agent }[] = []
   for (const session of rooms) {
-    const listed = await send({ ListAgents: { session_id: session.id } }) as { AgentsListed: { agents: Agent[] } }
-    for (const agent of listed.AgentsListed.agents) {
+    const listed = await send({ ListAgents: { session_id: session.id } }) as { AgentsListed?: { agents?: Agent[] } } | null
+    for (const agent of listed?.AgentsListed?.agents ?? []) {
       roomAgents.push({ room: session.id, agent })
       if (named(agent)) matches.push({ room: session.id, agent })
     }
   }
   // A room agent of one room and a sub-agent of another can share a name: every match counts, so a name that is not one agent is refused.
   for (const { room: roomId, agent: parent } of roomAgents) {
-    const tree = await send({ ListDescendants: { session_id: roomId, agent_id: parent.id } }).catch(() => null) as { AgentTree?: { tree: { nodes: { agent_id: string; alias?: string | null; room_id?: string | null }[] } } } | null
-    for (const node of tree?.AgentTree?.tree.nodes ?? []) {
-      if ([node.agent_id, node.alias].includes(wanted)) matches.push({ room: node.room_id ?? roomId, agent: { id: node.agent_id, alias: node.alias ?? null } })
+    const tree = await send({ ListDescendants: { session_id: roomId, agent_id: parent.id } }).catch(() => null) as { AgentTree?: { tree?: { nodes?: { agent_id: string; alias?: string | null; room_id?: string | null }[] } } } | null
+    for (const node of tree?.AgentTree?.tree?.nodes ?? []) {
+      if ([node.agent_id, node.alias].some((candidate) => typeof candidate === "string" && candidate.length > 0 && candidate === wanted)) {
+        matches.push({ room: node.room_id ?? roomId, agent: { id: node.agent_id, alias: node.alias ?? null } })
+      }
     }
   }
   // An agent id with its room is enough: the kernel refuses an id it does not know.

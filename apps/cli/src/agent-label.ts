@@ -16,14 +16,19 @@ export function formatAgentLocationLabel(
   if (!remote) {
     return null
   }
+  const workerKernelId = typeof remote.worker_kernel_id === "string" && remote.worker_kernel_id.length > 0
+    ? remote.worker_kernel_id
+    : null
+  const workerMachineId = typeof remote.worker_machine_id === "string" && remote.worker_machine_id.length > 0
+    ? remote.worker_machine_id
+    : null
   const slice = slices.find((candidate) => agent ? candidate.agent_ids?.includes(agent.id) : false)
     ?? slices.find((candidate) =>
-      candidate.worker_kernel_id === remote.worker_kernel_id
-      || candidate.worker_kernel_ref === remote.worker_kernel_id
-      || candidate.worker_machine_id === remote.worker_machine_id,
+      (workerKernelId !== null && (candidate.worker_kernel_id === workerKernelId || candidate.worker_kernel_ref === workerKernelId))
+      || (workerMachineId !== null && candidate.worker_machine_id === workerMachineId),
     )
   if (slice) {
     return `slice:${slice.name || slice.id}`
   }
-  return `remote:${remote.worker_kernel_id}`
+  return `remote:${workerKernelId ?? remote.worker_kernel_id}`
 }

@@ -79,6 +79,36 @@ test("formatAgentLocationLabel falls back to remote kernel labels", () => {
   )
 })
 
+test("formatAgentLocationLabel does not falsely match unrelated slices when remote IDs are missing or empty", () => {
+  const remoteWithoutMachine = {
+    worker_kernel_id: "kernel-unmatched",
+    worker_machine_id: undefined as unknown as string,
+    execution_lease_id: "lease-1",
+    leased_agent_id: "leased-1",
+  }
+  assert.equal(
+    formatAgentLocationLabel(
+      agent({ remote_execution: remoteWithoutMachine }),
+      [slice({ name: "unrelated", worker_kernel_ref: "kernel-other", worker_machine_id: undefined })],
+    ),
+    "remote:kernel-unmatched",
+  )
+  assert.equal(
+    formatAgentLocationLabel(
+      agent({
+        remote_execution: {
+          worker_kernel_id: "",
+          worker_machine_id: "",
+          execution_lease_id: "lease-2",
+          leased_agent_id: "leased-2",
+        },
+      }),
+      [slice({ name: "unrelated", worker_kernel_ref: "", worker_machine_id: "" })],
+    ),
+    "remote:",
+  )
+})
+
 function agent(overrides: Partial<AgentInstance> = {}): AgentInstance {
   return {
     id: "agent-1",
