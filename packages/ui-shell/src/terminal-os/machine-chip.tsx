@@ -2,7 +2,7 @@
 // The machine chip: the one place that picks the machine every machine service shows. The System bar and the phone bar both draw it.
 // It shows the selected machine (central connection dot, name, chevron), opens the standard machine list menu (with per-row inline rename),
 // and shows a small amber warning icon when the focused agent runs on another machine; nothing switches by itself.
-import { memo, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useMemo, useRef, useState, useSyncExternalStore } from "react"
 
 import type { Desk } from "@chariox/terminal-os-model"
 import { activeTabForFrame } from "@chariox/terminal-os-model"
@@ -63,6 +63,18 @@ export const MachineChip = memo(function MachineChip({ navigator, kernels: outli
   )
   const warningText = agentMachine && selected ? `${focusedAgentName ?? "This agent"} runs on ${agentMachine.name}, not ${selected.name}.\nSome features may be limited.` : undefined
   const phoneStatus = compact && selected ? phoneConnectivityState(selectedConnectivity) : null
+  const chooserKernels = useMemo(() => {
+    if (!chooser) return outline
+    const byId = navigator.kernels.get().byId
+    let changed = false
+    const next = outline.map(kernel => {
+      const freshLastSeenAt = byId[kernel.id]?.lastSeenAt
+      if (freshLastSeenAt === undefined || freshLastSeenAt === kernel.lastSeenAt) return kernel
+      changed = true
+      return { ...kernel, lastSeenAt: freshLastSeenAt }
+    })
+    return changed ? next : outline
+  }, [chooser, outline, navigator])
   return <>
     {selected ? <button type="button" className="sidebar-kernel-chooser prompt-setting machine-chip" data-machine-chip={selected.id} data-connectivity-state={phoneStatus?.kind} data-agent-elsewhere={agentMachine ? "true" : undefined} aria-label={phoneStatus ? `Machine ${selected.name}, ${phoneStatus.hint}` : `Machine ${selected.name}`} title={phoneStatus ? `${selected.name} — ${phoneStatus.hint}` : undefined} aria-haspopup="menu" aria-expanded={chooser !== null}
       onClick={event => setChooser(chooser ? null : event.currentTarget)}>
@@ -71,6 +83,6 @@ export const MachineChip = memo(function MachineChip({ navigator, kernels: outli
       {warningText ? <span className="machine-chip-warning" data-agent-elsewhere-warning role="img" aria-label={warningText} data-tooltip={warningText} data-tooltip-placement="bottom" data-tooltip-align="end"><Icon name="warning" /></span> : null}
       <Icon name="chevron" />
     </button> : null}
-    {chooser ? <KernelChooser anchor={chooser} kernels={outline} note={id => id === handset ? "This phone" : null} selected={selected?.id ?? ""} {...(updateBadge ? { badge: updateBadge } : {})} choose={id => { setChooser(null); select(id as KernelId) }} rename={renameMachine.run} close={() => setChooser(null)} /> : null}
+    {chooser ? <KernelChooser anchor={chooser} kernels={chooserKernels} note={id => id === handset ? "This phone" : null} selected={selected?.id ?? ""} {...(updateBadge ? { badge: updateBadge } : {})} choose={id => { setChooser(null); select(id as KernelId) }} rename={renameMachine.run} close={() => setChooser(null)} /> : null}
   </>
 })

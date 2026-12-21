@@ -132,7 +132,7 @@ export function sameOutlineKernelChoices(prev: readonly OutlineKernel[], next: r
       || a.machineName !== b.machineName
       || Boolean(a.shared) !== Boolean(b.shared)
       || Boolean(a.stale) !== Boolean(b.stale)
-      || a.lastSeenAt !== b.lastSeenAt
+      || (a.connectivity.state !== "connected" && a.lastSeenAt !== b.lastSeenAt)
       || a.machinePresence !== b.machinePresence
       || a.availability.machineUp !== b.availability.machineUp
       || a.availability.shown !== b.availability.shown

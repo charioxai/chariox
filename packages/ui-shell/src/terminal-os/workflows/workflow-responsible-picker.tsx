@@ -4,6 +4,7 @@ import { Fragment, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { noResponsiblePaging, olderRoomsStep, responsibleChoices, roomAge, roomKey, sameResponsible, type KernelId, type Navigator, type ResponsiblePaging, type ResponsibleTarget } from "@chariox/terminal-domain"
 import { Icon } from "../icon.js"
+import { useKernelRoster } from "../kernel-status.js"
 import { useStore } from "../use-store.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
 
@@ -13,7 +14,7 @@ export interface ResponsiblePick { readonly target: ResponsibleTarget; readonly 
 /** The person, or one agent of a machine, Project and Room the person owns; the list is the Sidebar's own data. */
 export function WorkflowResponsiblePicker({ anchor, navigator, home, current, pick, close }: { readonly anchor: HTMLElement; readonly navigator: Navigator; readonly home: KernelId; readonly current: ResponsibleTarget; readonly pick: (pick: ResponsiblePick) => void; readonly close: () => void }) {
   const panel = useRef<HTMLDivElement>(null)
-  const kernels = useStore(navigator.kernels), rooms = useStore(navigator.rooms)
+  const kernels = useKernelRoster(navigator.kernels), rooms = useStore(navigator.rooms)
   const [search, setSearch] = useState(""), [paging, setPaging] = useState<ResponsiblePaging>(noResponsiblePaging)
   const choices = useMemo(() => responsibleChoices(rooms, kernels, home, search, paging), [rooms, kernels, home, search, paging])
   useChoiceMenu(anchor, panel, close, [choices], "auto", false)

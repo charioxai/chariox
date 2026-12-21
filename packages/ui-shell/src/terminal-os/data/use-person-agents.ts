@@ -5,6 +5,7 @@
 import { useMemo, useRef, useSyncExternalStore } from "react"
 import { kernelPresenceValue, navigatorOutline, noPersonAgents, personAgents, personInboxResource, type KernelId, type KernelsState, type Navigator, type OutlineKernel, type PersonAgents, type PersonAgentTotals, type PersonInbox } from "@chariox/terminal-domain"
 
+import { useKernelRoster } from "../kernel-status.js"
 import { useStore } from "../use-store.js"
 import { useHolders } from "./use-resource.js"
 
@@ -66,18 +67,18 @@ function totalsFromOutline(
  * yet". A person whose machine discovery found none has no agents: that is the empty answer, not a load that never ends.
  */
 export function usePersonAgents(navigator: Navigator): PersonAgents | null {
-  const directory = useStore(navigator.directoryPhase)
-  const kernels = useStore(navigator.kernels)
+  const directoryState = useSyncExternalStore(navigator.directoryPhase.subscribe, () => navigator.directoryPhase.get().state)
+  const kernels = useKernelRoster(navigator.kernels)
   const rooms = useStore(navigator.rooms)
   const agents = useStore(navigator.agents)
   const held = useHolders(personInboxResource)
   return useMemo(() => {
     const outline = navigatorOutline(kernels, rooms, agents)
-    if (outline.length === 0) return directory.state === "ready" ? noPersonAgents : null
+    if (outline.length === 0) return directoryState === "ready" ? noPersonAgents : null
     if (!outline.some(kernel => kernel.roomList.state !== "loading" || kernel.projects.length > 0)) return null
     const inboxes = new Map<KernelId, PersonInbox>(held.flatMap(holder => holder.kernel ? [[holder.kernel, holder.data] as const] : []))
     return personAgents({ outline, kernels, inboxes })
-  }, [directory, kernels, rooms, agents, held])
+  }, [directoryState, kernels, rooms, agents, held])
 }
 
 /** Start's totals: the same aggregate the panel lists, reusing an existing outline when available and keeping reference identity across unchanged counts. */

@@ -10530,11 +10530,17 @@ test("1394 Wave 103: sameOutlineKernelChoices ignores Room/Agent/heartbeat churn
   }] as unknown as Parameters<typeof sameOutlineKernelChoices>[0]
   assert.equal(sameOutlineKernelChoices([baseKernel], churned), true)
 
-  // Real kernel rename, connectivity transition, availability flip, or lastSeenAt change must invalidate.
+  // Real kernel rename, connectivity transition, availability flip, or offline lastSeenAt change must invalidate.
   assert.equal(sameOutlineKernelChoices([baseKernel], [{ ...baseKernel, name: "Phone 2" }]), false)
   assert.equal(sameOutlineKernelChoices([baseKernel], [{ ...baseKernel, connectivity: { state: "reconnecting", reason: "drop" } }]), false)
   assert.equal(sameOutlineKernelChoices([baseKernel], [{ ...baseKernel, availability: { ...baseKernel.availability, listed: false } }]), false)
-  assert.equal(sameOutlineKernelChoices([baseKernel], [{ ...baseKernel, lastSeenAt: 2000 }]), false)
+  assert.equal(
+    sameOutlineKernelChoices(
+      [{ ...baseKernel, connectivity: { state: "offline" }, lastSeenAt: 1000 }],
+      [{ ...baseKernel, connectivity: { state: "offline" }, lastSeenAt: 2000 }],
+    ),
+    false,
+  )
   assert.equal(sameOutlineKernelChoices([baseKernel], []), false)
 
   const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
@@ -10985,4 +10991,130 @@ test("1394 Wave 109: sameOutlineKernelChoices tracks roomList.state and root sel
   assert.match(indexSource, /kernelChoicesOutline\.map\(kernel => \(\{ id: kernel\.id, name: kernel\.name \}\)\)/)
   assert.match(indexSource, /kernelChoicesOutline\.filter\(kernel => kernel\.roomList\.state === "loading"/)
   assert.match(indexSource, /kernelIds=\{kernelChoicesOutline\.filter\(kernel => kernel\.availability\.listed\)/)
+})
+
+test("1394 Wave 110: sameOutlineKernelChoices ignores connected heartbeat lastSeenAt churn and WorkflowResponsiblePicker/usePersonAgents use narrow kernel roster subscriptions", async () => {
+  const { sameOutlineKernelChoices } = await import("./kernel-status.js")
+  const { WorkflowResponsiblePicker } = await import("./workflows/workflow-responsible-picker.js")
+  const { usePersonAgents } = await import("./data/use-person-agents.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  const { readFileSync } = await import("node:fs")
+
+  const baseKernel = {
+    id: "k1",
+    name: "Phone",
+    machineName: "oneplus6",
+    lastSeenAt: 1000,
+    heartbeatAt: 1000,
+    connectivity: { state: "connected", protocol: 1041 },
+    connectivityLabel: "Connected",
+    machinePresence: "online",
+    availability: { machineUp: true, shown: true, listed: true },
+    roomList: { state: "ready" },
+    unreadAgentCount: 0,
+    projects: [],
+  } as unknown as Parameters<typeof sameOutlineKernelChoices>[0][number]
+
+  // Connected heartbeats bump both heartbeatAt and lastSeenAt; sameOutlineKernelChoices must stay equal.
+  assert.equal(sameOutlineKernelChoices([baseKernel], [{ ...baseKernel, heartbeatAt: 9000, lastSeenAt: 9000 }]), true)
+  // Offline/reconnecting kernels still track lastSeenAt changes for "Last seen ... ago" labels.
+  assert.equal(
+    sameOutlineKernelChoices(
+      [{ ...baseKernel, connectivity: { state: "reconnecting", reason: "drop" }, lastSeenAt: 1000 }],
+      [{ ...baseKernel, connectivity: { state: "reconnecting", reason: "drop" }, lastSeenAt: 9000 }],
+    ),
+    false,
+  )
+
+  const machineChipSource = readFileSync(new URL("../../src/terminal-os/machine-chip.tsx", import.meta.url), "utf8")
+  assert.match(machineChipSource, /freshLastSeenAt === undefined \|\| freshLastSeenAt === kernel\.lastSeenAt/)
+  const pickerSource = readFileSync(new URL("../../src/terminal-os/workflows/workflow-responsible-picker.tsx", import.meta.url), "utf8")
+  assert.match(pickerSource, /useKernelRoster\(navigator\.kernels\)/)
+
+  const k1 = "k1" as Parameters<typeof WorkflowResponsiblePicker>[0]["home"]
+  const listeners = { kernels: new Set<() => void>(), dir: new Set<() => void>() }
+  let kernelsState = {
+    order: [k1],
+    byId: {
+      [k1]: {
+        id: k1,
+        name: "Phone",
+        machineId: "m1",
+        machineName: "oneplus6",
+        presence: "online",
+        machinePresence: "online",
+        heartbeatAt: 1000,
+        lastSeenAt: 1000,
+        connectivity: { state: "connected", protocol: 1041 },
+        link: { state: "ready", protocol: 1041 },
+      },
+    },
+  }
+  let dirState = { state: "ready" as const }
+  let roomsGets = 0
+  const roomsState = {
+    [k1]: {
+      phase: { state: "ready" as const },
+      projects: [],
+      rooms: [{ id: "r1", title: "Room 1", projectId: null, lastActiveMs: 1000, unreadAgentCount: 0, workflows: [], agents: [{ id: "a1", name: "Agent 1" }] }],
+    },
+  }
+  const agentsState = {}
+  const navigator = {
+    kernels: { get: () => kernelsState, subscribe: (fn: () => void) => { listeners.kernels.add(fn); return () => listeners.kernels.delete(fn) } },
+    directoryPhase: { get: () => dirState, subscribe: (fn: () => void) => { listeners.dir.add(fn); return () => listeners.dir.delete(fn) } },
+    rooms: { get: () => { roomsGets += 1; return roomsState }, subscribe: () => () => {} },
+    agents: { get: () => agentsState, subscribe: () => () => {} },
+  } as unknown as Parameters<typeof usePersonAgents>[0]
+
+  const host = document.createElement("div")
+  const anchor = document.createElement("button")
+  host.appendChild(anchor)
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  const dataStore = createDataStore({} as never)
+  let personAgentsRenders = 0
+  let latestAgents: ReturnType<typeof usePersonAgents> = null
+  function AgentsProbe() {
+    personAgentsRenders += 1
+    latestAgents = usePersonAgents(navigator)
+    return null
+  }
+  try {
+    await act(async () => {
+      root.render(
+        <DataProvider store={dataStore}>
+          <AgentsProbe />
+          <WorkflowResponsiblePicker anchor={anchor} navigator={navigator} home={k1} current={{ kind: "person" }} pick={() => {}} close={() => {}} />
+        </DataProvider>,
+      )
+    })
+    assert.equal(personAgentsRenders, 1)
+    assert.ok(latestAgents !== null)
+    const roomsGetsAfterMount = roomsGets
+    assert.match(document.body.textContent ?? "", /Phone/)
+
+    // Healthy heartbeat tick + same-state directoryPhase object emit must not re-render usePersonAgents or WorkflowResponsiblePicker.
+    await act(async () => {
+      kernelsState = { ...kernelsState, byId: { [k1]: { ...kernelsState.byId[k1], heartbeatAt: 5000, lastSeenAt: 5000 } } }
+      for (const fn of listeners.kernels) fn()
+      dirState = { state: "ready" }
+      for (const fn of listeners.dir) fn()
+    })
+    assert.equal(personAgentsRenders, 1)
+    assert.equal(roomsGets, roomsGetsAfterMount)
+
+    // Real kernel rename must still update both usePersonAgents and WorkflowResponsiblePicker.
+    await act(async () => {
+      kernelsState = { ...kernelsState, byId: { [k1]: { ...kernelsState.byId[k1], name: "Phone Renamed" } } }
+      for (const fn of listeners.kernels) fn()
+    })
+    assert.equal(personAgentsRenders, 2)
+    assert.ok(roomsGets > roomsGetsAfterMount)
+    assert.match(document.body.textContent ?? "", /Phone Renamed/)
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
 })
