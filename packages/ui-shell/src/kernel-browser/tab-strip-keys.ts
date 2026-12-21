@@ -24,7 +24,8 @@ export function browserTabShortcut(event: Pick<KeyboardEvent, "key" | "ctrlKey" 
     if (event.key === "]" || event.key === "}") return "next"
     if (event.key === "[" || event.key === "{") return "prev"
   }
-  if ((event.ctrlKey || event.metaKey) && !event.shiftKey) {
+  const primary = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
+  if (primary && !event.shiftKey) {
     const key = event.key.toLowerCase()
     if (key === "t") return "new"
     if (key === "w") return "close"
