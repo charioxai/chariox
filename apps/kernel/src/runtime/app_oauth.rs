@@ -1909,6 +1909,21 @@ impl AppOAuthFlowRegistry {
         Some(rec.snapshot.clone())
     }
 
+    /// Row 1379: ends a flow whose sign-in page the person closed before the provider called back,
+    /// as `cancelled`. A flow already exchanging the provider's code finishes on its own.
+    pub fn abandon_flow(&self, owner: &str, flow_id: &str) {
+        let mut guard = self
+            .flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(rec) = guard.get_mut(flow_id).filter(|rec| rec.owner == owner) else {
+            return;
+        };
+        if rec.snapshot.state == OAuthFlowState::AwaitingCallback {
+            Self::abort_record(rec, "cancelled", "OAuth sign-in was cancelled".to_owned());
+        }
+    }
+
     /// Ends a flow that has not received its callback yet with `err`, for a
     /// failure the kernel finds outside the callback task (the sign-in browser).
     pub fn fail_flow(&self, owner: &str, flow_id: &str, err: OAuthError) {
@@ -2781,6 +2796,57 @@ mod tests {
         );
         let after = registry.cancel_flow("owner-1", &started.flow_id).unwrap();
         assert_eq!(after.binding_status, Some(AppOAuthBindingStatus::Bound));
+    }
+
+    /// Row 1379: a closed sign-in page cancels a flow still waiting for the provider, and only that.
+    #[tokio::test]
+    async fn a_closed_sign_in_page_cancels_only_a_flow_still_waiting_for_the_provider() {
+        let registry = AppOAuthFlowRegistry::default();
+        let waiting = started_google_flow(&registry, "mail-google-closed").await;
+        let mut rx = registry
+            .subscribe_flow("owner-1", &waiting.flow_id)
+            .unwrap();
+        rx.borrow_and_update();
+
+        registry.abandon_flow("other-owner", &waiting.flow_id);
+        assert_eq!(
+            registry
+                .get_flow("owner-1", &waiting.flow_id)
+                .unwrap()
+                .state,
+            OAuthFlowState::AwaitingCallback
+        );
+        registry.abandon_flow("owner-1", &waiting.flow_id);
+        let cancelled = registry.get_flow("owner-1", &waiting.flow_id).unwrap();
+        assert_eq!(cancelled.state, OAuthFlowState::Failed);
+        assert_eq!(cancelled.error_code.as_deref(), Some("cancelled"));
+        rx.changed().await.expect("the presentation task wakes");
+
+        let exchanging = started_google_flow(&registry, "mail-google-exchanging").await;
+        AppOAuthFlowRegistry::mark_exchanging(&registry.flows, &exchanging.flow_id);
+        registry.abandon_flow("owner-1", &exchanging.flow_id);
+        assert_eq!(
+            registry
+                .get_flow("owner-1", &exchanging.flow_id)
+                .unwrap()
+                .state,
+            OAuthFlowState::Exchanging
+        );
+
+        let completed = started_google_flow(&registry, "mail-google-done").await;
+        AppOAuthFlowRegistry::mark_completed(
+            &registry.flows,
+            &completed.flow_id,
+            "mail-google-done".into(),
+        );
+        registry.abandon_flow("owner-1", &completed.flow_id);
+        assert_eq!(
+            registry
+                .get_flow("owner-1", &completed.flow_id)
+                .unwrap()
+                .state,
+            OAuthFlowState::Completed
+        );
     }
 
     /// Row 951: a sign-in browser that cannot show the provider's page ends the flow at once.

@@ -86,7 +86,7 @@ export function describeOAuthErrorCode(errorCode, providerId) {
   const label = OAUTH_PROVIDER_LABELS[providerId] || providerId || 'this provider';
   switch (errorCode) {
     case 'cancelled':
-      return 'Sign-in was cancelled. No account credentials were stored.';
+      return 'Sign-in was cancelled.';
     case 'imap_disabled_by_tenant':
       return `${label} organization policy has IMAP disabled or requires admin consent. Ask your tenant administrator to enable IMAP/SMTP OAuth or switch to another mailbox.`;
     case 'redirect_rejected':
@@ -475,6 +475,7 @@ export function createSettingsController({
             pollFailures += 1;
             if (err?.code === 'NOT_FOUND' || pollFailures >= OAUTH_POLL_MAX_FAILURES) {
               stopOAuthPoll();
+              statusMsg.textContent = '';
               errBox.textContent = `Lost track of the ${providerLabel} sign-in. Try signing in again.`;
             }
             return;
@@ -486,7 +487,14 @@ export function createSettingsController({
               statusMsg.textContent = `Finishing ${providerLabel} sign-in…`;
             } else if (flow.status === 'failed') {
               stopOAuthPoll();
-              errBox.textContent = describeOAuthErrorCode(flow.error_code, providerId);
+              // Row 1379: closing the sign-in tab (or Cancel there) ends the flow as `cancelled`:
+              // that is the person's own choice, not an error.
+              if (flow.error_code === 'cancelled') {
+                statusMsg.textContent = describeOAuthErrorCode('cancelled', providerId);
+              } else {
+                statusMsg.textContent = '';
+                errBox.textContent = describeOAuthErrorCode(flow.error_code, providerId);
+              }
             } else if (flow.status === 'completed') {
               if (flow.binding_status === 'awaiting_approval') {
                 statusMsg.textContent = 'Approve connecting your account to finish.';
