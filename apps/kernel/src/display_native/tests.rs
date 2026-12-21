@@ -1907,3 +1907,65 @@ fn mp08_v4l2m2m_sessions_arms_idle_refine_on_eagain_and_clears_after_final_drain
         "idle drain must not submit duplicate frames"
     );
 }
+
+#[test]
+fn mp08_unprotected_low_bitrate_idr_avoids_vbv_grey_blanking_and_reuses_encoder() {
+    let (w, h) = (1920, 1080);
+    // High-contrast document + 12 px alternating black/white marker stripe (WP33 shape).
+    let mut source = vec![255u8; w * h * 4];
+    for y in (40..900).step_by(20) {
+        for x in (80..1820).step_by(14) {
+            for dy in 0..10 {
+                for dx in 0..7 {
+                    let o = ((y + dy) * w + x + dx) * 4;
+                    source[o..o + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+    }
+    for j in 0..24 {
+        let v = if j % 2 == 0 { 255u8 } else { 0u8 };
+        for dy in 0..24 {
+            for dx in 0..12 {
+                let o = ((560 + dy) * w + 600 + j * 12 + dx) * 4;
+                source[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+    }
+    // At 1 Mbit/s, x264 without qpmax=51 enters emergency QP 52..69 and zeroes
+    // coefficients to solid grey (Y=128 -> repair bounds cover the entire marker).
+    let codec = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 1_000_000, 1, 0) });
+    assert!(!codec.0.is_null());
+    for reset in [255u32, 0, 255] {
+        let mut rows = [RowResult::default(); 8];
+        let count = unsafe {
+            ffi::cx_codec_encode(
+                codec.0,
+                source.as_ptr(),
+                reset,
+                std::ptr::null(),
+                0,
+                rows.as_mut_ptr(),
+            )
+        };
+        assert_eq!(count, 1);
+        assert_eq!(rows[0].key != 0, reset != 0);
+        if reset != 0 {
+            assert_eq!(rows[0].sequence, 1);
+            assert!(rows[0].length <= 45000, "IDR length {}", rows[0].length);
+        }
+    }
+    if unsafe { ffi::cx_codec_openh264(codec.0) } == 0 {
+        let white_y = unsafe { ffi::cx_codec_recon_luma(codec.0, 40, 40) };
+        let mark_w = unsafe { ffi::cx_codec_recon_luma(codec.0, 606, 570) };
+        let mark_b = unsafe { ffi::cx_codec_recon_luma(codec.0, 618, 570) };
+        assert!(
+            white_y >= 200,
+            "unprotected IDR top slice must stay bright white, got Y={white_y} (QP>51 blanking gives 128)"
+        );
+        assert!(
+            (mark_w - mark_b).abs() >= 140,
+            "unprotected IDR marker stripe must keep contrast, got [{mark_w}, {mark_b}]"
+        );
+    }
+}
