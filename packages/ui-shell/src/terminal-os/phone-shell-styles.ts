@@ -118,8 +118,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell > :is(.prompt-bar, .dock)[data-phone-switcher="true"] { opacity: 0; }
   .terminal-os :is(.phone-controls,.phone-bar)[inert] { opacity: 0; }
   .terminal-os .phone-switcher-layer { inset: 0; padding: 0; background: color-mix(in srgb, var(--desktop) 95%, var(--ink) 5%); backdrop-filter: none; animation: none; contain: strict; will-change: opacity; }
-  /* While a finger rests on the switcher trigger (touchstart -> touchend), pre-rasterize the switcher behind the app so lift is GPU-warm (Row 1394). */
-  .terminal-os .phone-switcher-layer[data-phone-prewarm="true"] { z-index: -1; opacity: 0.001; pointer-events: none; transition: none; }
+  /* While a finger rests on the switcher trigger (touchstart -> touchend), pre-rasterize the switcher in place at opacity 0.001 so Chromium does not occlusion-cull its tiles before lift (Row 1394). */
+  .terminal-os .phone-switcher-layer[data-phone-prewarm="true"] { opacity: 0.001; pointer-events: none; transition: none; }
   .terminal-os .phone-switcher-layer[data-phone-prewarm="true"] .phone-cards { transform: scale(1.08); opacity: 0.001; transition: none; }
   .terminal-os .phone-switcher { width: 100%; height: 100%; min-width: 0; overflow: clip; text-align: center; }
   .terminal-os .phone-switcher-surface { position: relative; display: flex; flex-direction: column; justify-content: center; align-items: center; width: 100%; height: 100%; padding-bottom: calc(var(--density-gap) * 2 + env(safe-area-inset-bottom)); box-sizing: border-box; }

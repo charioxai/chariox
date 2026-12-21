@@ -2032,7 +2032,7 @@ test("1394 Wave 33: phone NotificationCenterWindow progressively mounts first vi
   assert.equal(roObserved, 6)
   assert.equal(host.querySelector<HTMLButtonElement>('[data-action="read-all"]')?.disabled, false, "Mark all read uses full unread list")
 
-  for (const ms of [220, 45, 45, 45]) {
+  for (const ms of [380, 45, 45, 45]) {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
   }
   assert.equal(host.querySelectorAll(".center-card").length, 24, "remaining off-screen cards flush after open transition settles")
@@ -2150,7 +2150,8 @@ test("1394 Wave 35: PhoneWindowSwitcher prewarm mounts inert GPU-ready layer wit
   assert.ok(host.querySelector('[role="dialog"]'), "open switcher must expose dialog role")
   assert.equal(promptBar.getAttribute("data-phone-switcher"), "true")
   assert.equal(promptBar.inert, true)
-  assert.match(phoneShellStyles, /\.phone-switcher-layer\[data-phone-prewarm="true"\]\s*\{\s*z-index:\s*-1;\s*opacity:\s*0\.001;/)
+  assert.match(phoneShellStyles, /\.phone-switcher-layer\[data-phone-prewarm="true"\]\s*\{\s*opacity:\s*0\.001;\s*pointer-events:\s*none;\s*transition:\s*none;\s*\}/)
+  assert.doesNotMatch(phoneShellStyles, /\.phone-switcher-layer\[data-phone-prewarm="true"\]\s*\{[^}]*z-index:\s*-1/)
 })
 
 test("1394 Wave 36: useEdgeSwipe measures frame height before mutating data-home-dragging and Switcher Desk/Start buttons fire on clean touchend", async t => {
@@ -2546,7 +2547,7 @@ test("1394 Wave 41: phone NotificationCenterWindow trims off-screen cards when h
   await act(async () => root.render(renderWindow(true)))
   assert.equal(host.querySelectorAll(".center-card").length, 6, "cold active open mounts only the initial 6 phone cards")
 
-  for (const ms of [220, 45, 45, 45]) {
+  for (const ms of [380, 45, 45, 45]) {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
   }
   assert.equal(host.querySelectorAll(".center-card").length, 24, "progressive flush expands to all 24 cards once settled")
@@ -2559,7 +2560,7 @@ test("1394 Wave 41: phone NotificationCenterWindow trims off-screen cards when h
   // Revealing starts with 6 cards on Frame 1, then expands back to 24.
   await act(async () => root.render(renderWindow(true)))
   assert.equal(host.querySelectorAll(".center-card").length, 6, "warm reveal starts with 6 cards on Frame 1")
-  for (const ms of [220, 45, 45, 45]) {
+  for (const ms of [380, 45, 45, 45]) {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
   }
   assert.equal(host.querySelectorAll(".center-card").length, 24, "warm reveal expands back to 24 cards after settle")
@@ -3087,7 +3088,7 @@ test("1394 Wave 46: NotificationCenterWindow paces 5-card batches and SettingsWi
     </DataProvider>,
   ))
   assert.equal(host.querySelectorAll(".center-card").length, 6, "initial paint renders 6 cards")
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 360)) })
   assert.equal(rafs.length, 1, "first progressive batch schedules one rAF after settle delay")
   await act(async () => { rafs.shift()!(16) })
   assert.equal(host.querySelectorAll(".center-card").length, 11, "first progressive batch adds 5 cards (6 -> 11)")
@@ -3991,4 +3992,160 @@ test("1394 Wave 54: phone MessagesWindow and ContactsView attach fast-touch-tap 
   })
   assert.equal(prevented, true, "Contacts New button must fast-tap after list remounts")
   assert.equal(host.querySelector("[data-phone-contacts]"), null, "Contact editor must open synchronously after list remount")
+})
+
+test("1394 Wave 55: ScrollableMessage batches ResizeObserver reads before writes and NotificationCenterWindow flushes on early touchmove", async t => {
+  const { ScrollableMessage } = await import("./notification-center/scrollable-message.js")
+  const { NotificationCenterWindow } = await import("./notification-center/notification-center-window.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  const prevRO = window.ResizeObserver
+  const prevMatchMedia = window.matchMedia
+  let roCallback: ResizeObserverCallback | null = null
+  const observed: Element[] = []
+  class TrackingResizeObserver {
+    constructor(cb: ResizeObserverCallback) { roCallback = cb }
+    observe(el: Element) { observed.push(el) }
+    unobserve() {}
+    disconnect() {}
+  }
+  ;(window as unknown as { ResizeObserver: unknown }).ResizeObserver = TrackingResizeObserver
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  host.className = "window-body"
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    ;(window as unknown as { ResizeObserver: unknown }).ResizeObserver = prevRO
+    window.matchMedia = prevMatchMedia
+  })
+
+  // 1) Shared ResizeObserver must read layout geometry for ALL cards before mutating ANY data-overflow-bottom attribute.
+  await act(async () => root.render(
+    <>
+      <ScrollableMessage contentKey="a"><span>Card A long text</span></ScrollableMessage>
+      <ScrollableMessage contentKey="b"><span>Card B short text</span></ScrollableMessage>
+      <ScrollableMessage contentKey="c"><span>Card C long text</span></ScrollableMessage>
+    </>,
+  ))
+  assert.equal(observed.length, 3, "three ScrollableMessage elements observed by shared ResizeObserver")
+  const ops: string[] = []
+  const heights = [240, 80, 220]
+  observed.forEach((node, i) => {
+    const el = node as HTMLElement
+    Object.defineProperty(el, "scrollHeight", {
+      configurable: true,
+      get() {
+        const anyWritten = observed.some(item => (item as HTMLElement).dataset.overflowBottom === "true")
+        ops.push(`read:${i}:written=${anyWritten}`)
+        return heights[i]
+      },
+    })
+    Object.defineProperty(el, "clientHeight", { configurable: true, get() { return 100 } })
+    Object.defineProperty(el, "scrollTop", { configurable: true, get() { return 0 } })
+  })
+  const mutations: string[] = []
+  const mo = new window.MutationObserver(records => {
+    for (const r of records) {
+      mutations.push(`${observed.indexOf(r.target as Element)}:${(r.target as HTMLElement).dataset.overflowBottom ?? "none"}`)
+    }
+  })
+  for (const node of observed) mo.observe(node, { attributes: true, attributeFilter: ["data-overflow-bottom"] })
+  t.after(() => mo.disconnect())
+
+  const entries = observed.map(target => ({ target, contentRect: { width: 320, height: 100 } })) as unknown as ResizeObserverEntry[]
+  roCallback!(entries, {} as ResizeObserver)
+  assert.deepEqual(ops, ["read:0:written=false", "read:1:written=false", "read:2:written=false"], "all geometry reads must complete before any card writes data-overflow-bottom")
+  assert.equal((observed[0] as HTMLElement).dataset.overflowBottom, "true")
+  assert.equal((observed[1] as HTMLElement).dataset.overflowBottom, undefined)
+  assert.equal((observed[2] as HTMLElement).dataset.overflowBottom, "true")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.deepEqual(mutations, ["0:true", "2:true"], "only overflowing cards receive data-overflow-bottom mutations")
+
+  // Re-observing with unchanged geometry must perform zero DOM writes.
+  ops.length = 0
+  mutations.length = 0
+  roCallback!(entries, {} as ResizeObserver)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.deepEqual(ops, ["read:0:written=true", "read:1:written=true", "read:2:written=true"])
+  assert.deepEqual(mutations, [], "unchanged overflow state must skip redundant attribute writes")
+
+  // 2) NotificationCenterWindow stays at 6 cards during the open animation (<340ms) and flushes immediately on early touchmove.
+  const kernel = {
+    id: "k1",
+    name: "Phone",
+    machineName: "OnePlus 6",
+    shared: false,
+    availability: { listed: true, state: "ready" as const },
+    connectivity: { state: "connected", protocol: 1041 },
+    projects: [],
+  } as unknown as Parameters<typeof NotificationCenterWindow>[0]["kernels"][number]
+  const navigator = {
+    data: { subscribe: () => () => {}, view: () => undefined, invalidate() {} },
+    observeResource: () => () => {},
+    requestKernel: async () => ({ ok: true }),
+    watchKernelResource: () => () => {},
+  } as unknown as Parameters<typeof NotificationCenterWindow>[0]["navigator"]
+  const notices = Array.from({ length: 18 }, (_, idx) => ({
+    key: `k1:w55-${idx}`,
+    kernel,
+    reconnecting: false,
+    answerable: true,
+    muted: false,
+    roomTitle: `Room ${idx}`,
+    card: {
+      kind: "notice" as const,
+      cardId: `w55-${idx}`,
+      roomId: `r-${idx}`,
+      origin: { kind: "room_agent" as const, label: `Agent ${idx}`, appId: null, appName: null, agentId: `a-${idx}`, agentName: `Agent ${idx}`, roomTitle: `Room ${idx}`, itemTarget: null },
+      notice: {
+        cardType: "notify_person_notice_origin_agent",
+        title: `Notice ${idx}`,
+        body: `Body ${idx}`,
+        agentId: `a-${idx}`,
+        agentName: `Agent ${idx}`,
+        origin: "agent" as const,
+        folded: 0,
+        createdAtMs: 1_700_000_000_000 - idx * 1000,
+        read: false,
+        seenAtMs: 1_700_000_000_000,
+        link: null,
+        action: null,
+      },
+    },
+  })) as unknown as Parameters<typeof NotificationCenterWindow>[0]["entries"]
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <NotificationCenterWindow
+        navigator={navigator}
+        kernels={[kernel]}
+        machines={undefined}
+        entries={notices}
+        active
+        openRoom={() => {}}
+        openPage={() => {}}
+        openTurn={() => {}}
+        roomBrowser={undefined}
+        notify={() => {}}
+      />
+    </DataProvider>,
+  ))
+  assert.equal(host.querySelectorAll(".center-card").length, 6)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 210)) })
+  assert.equal(host.querySelectorAll(".center-card").length, 6, "off-screen cards must not mount at 210ms while open animation settles")
+  await act(async () => { host.dispatchEvent(new window.Event("touchmove", { bubbles: true })) })
+  assert.equal(host.querySelectorAll(".center-card").length, 18, "early touchmove on .window-body must flush remaining cards immediately")
 })

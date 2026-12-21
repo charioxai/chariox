@@ -82,7 +82,7 @@ function machineDisplayName(machine: OutlineKernel): string {
 }
 
 const INITIAL_PHONE_CARDS = 6
-const PHONE_CARD_BATCH_DELAY_MS = 180
+const PHONE_CARD_BATCH_DELAY_MS = 340
 const PHONE_CARD_BATCH_INTERVAL_MS = 24
 const PHONE_CARD_BATCH_STEP = 5
 const PHONE_HIDDEN_TRIM_DELAY_MS = 220
@@ -318,6 +318,8 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   const effectiveRenderLimit = phone && !grouped && tab === "inbox" ? phoneRenderLimit : Number.POSITIVE_INFINITY
   const totalSectionCards = needsYou.length + appCards.length + information.length + reconnecting.length
   const progressivePending = effectiveRenderLimit < totalSectionCards
+  const progressivePendingRef = useRef(progressivePending)
+  progressivePendingRef.current = progressivePending
   useEffect(() => {
     if (!active || !progressivePending) return
     let frame = 0
@@ -359,8 +361,17 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
       scrollTopRef.current = scroller.scrollTop
       setPhoneRenderLimit(current => Number.isFinite(current) ? Number.POSITIVE_INFINITY : current)
     }
+    const onTouchMove = () => {
+      if (!activeRef.current || !progressivePendingRef.current) return
+      progressivePendingRef.current = false
+      setPhoneRenderLimit(current => Number.isFinite(current) ? Number.POSITIVE_INFINITY : current)
+    }
     scroller.addEventListener("scroll", onScroll, { passive: true })
-    return () => scroller.removeEventListener("scroll", onScroll)
+    scroller.addEventListener("touchmove", onTouchMove, { passive: true })
+    return () => {
+      scroller.removeEventListener("scroll", onScroll)
+      scroller.removeEventListener("touchmove", onTouchMove)
+    }
   }, [phone, hasInboxList])
 
   // Trim off-screen cards after a phone window is hidden at the top of the inbox so warm reveals
