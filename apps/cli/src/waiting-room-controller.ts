@@ -10,28 +10,28 @@ import type { ThemeRegistry } from "./theme-registry.js"
 import { waitingRoomChoice } from "./waiting-room-choice.js"
 import { moveWaitingRoomFocus } from "./waiting-room-focus-targets.js"
 import {
-  waitingRoomRemoteKernelCanDelete,
-  waitingRoomRemoteMachineCanDelete,
-} from "./waiting-room-remote-rows.js"
+  roomListRemoteKernelCanDelete,
+  roomListRemoteMachineCanDelete,
+} from "./room-list-remote-rows.js"
 import { roomListLaunchPlacement } from "@chariox/kernel-client/room-list-runtime-placement"
 import { waitingRoomAllSlices } from "./waiting-room-slice-rows.js"
 import { waitingRoomSliceSelectionUnavailable, waitingRoomSelectedSlice, waitingRoomSlices } from "./waiting-room-slices.js"
 import { normalizeWaitingRoomState } from "./waiting-room-state.js"
 import { cycleWaitingRoomValue } from "./waiting-room-value-cycling.js"
 import {
-  type WaitingRoomRemoteState,
-  type WaitingRoomState,
-  type WaitingRoomTerminalType,
-} from "./waiting-room-types.js"
+  type RoomListRemoteState,
+  type RoomListState,
+  type RoomListTerminalType,
+} from "./room-list-types.js"
 import {
   clearStagedWaitingRoomWorktreeSelection,
   stageWaitingRoomWorktreeSelection,
   waitingRoomWorktreeDisabledHint,
 } from "./waiting-room-worktrees.js"
-import type { SessionProjectSelection, WaitingRoomProjectSummary } from "./waiting-room-projects.js"
-import { waitingRoomConfiguresNewManagedMachine } from "./waiting-room-machine-allocation.js"
-import { waitingRoomProjectDevelopmentSetup } from "./waiting-room-context-selection.js"
-import { providerAccountSignInCommand, selectedProviderAccount, selectedProviderAccountStartBlockReason } from "./waiting-room-provider-accounts.js"
+import type { SessionProjectSelection, RoomListProjectSummary } from "./room-list-projects.js"
+import { roomListConfiguresNewManagedMachine } from "./room-list-machine-allocation.js"
+import { roomListProjectDevelopmentSetup } from "./room-list-context-selection.js"
+import { providerAccountSignInCommand, selectedProviderAccount, selectedProviderAccountStartBlockReason } from "./room-list-provider-accounts.js"
 
 export type WaitingRoomLaunchConfig = {
   provider: BackendProviderId
@@ -51,7 +51,7 @@ export type WaitingRoomLaunchConfig = {
 }
 
 export type WaitingRoomStateUpdate = {
-  normalizedState: WaitingRoomState
+  normalizedState: RoomListState
   nextProvider: BackendProviderId
   nextModel: string
   nextEffort: string
@@ -97,13 +97,13 @@ export type WaitingRoomArrowKey = "up" | "down" | "left" | "right"
 
 export type WaitingRoomKeyNavigationDecision =
   | { action: "ignore" }
-  | { action: "release"; key: WaitingRoomArrowKey; nextState: WaitingRoomState }
-  | { action: "navigate"; key: WaitingRoomArrowKey; nextState: WaitingRoomState }
+  | { action: "release"; key: WaitingRoomArrowKey; nextState: RoomListState }
+  | { action: "navigate"; key: WaitingRoomArrowKey; nextState: RoomListState }
 
 export type WaitingRoomSessionLifecycleDecision =
   | { action: WaitingRoomSessionLifecycleAction; session: SessionListEntry }
   | { action: "archive-all"; sessions: SessionListEntry[] }
-  | { action: "archive-project"; project: WaitingRoomProjectSummary }
+  | { action: "archive-project"; project: RoomListProjectSummary }
   | { action: "error"; message: string }
 
 export type WaitingRoomDeleteDecision =
@@ -112,14 +112,14 @@ export type WaitingRoomDeleteDecision =
   | { action: "delete-machine"; machineId: string; label: string }
   | { action: "delete-kernel"; kernelId: string; label: string }
   | { action: "delete-slice"; sliceId: string; label: string }
-  | { action: "delete-project"; project: WaitingRoomProjectSummary }
+  | { action: "delete-project"; project: RoomListProjectSummary }
   | { action: "error"; message: string }
 
 export type WaitingRoomModelSelectionDecision =
   | {
       kind: "success"
       selectedModelId: string
-      nextState: WaitingRoomState
+      nextState: RoomListState
       launch: WaitingRoomLaunchConfig
     }
   | { kind: "error"; message: string }
@@ -128,17 +128,17 @@ export type WaitingRoomVariantSelectionDecision =
   | {
       kind: "success"
       selectedVariant: string
-      nextState: WaitingRoomState
+      nextState: RoomListState
       launch: WaitingRoomLaunchConfig
     }
   | { kind: "error"; message: string }
 
 export function deriveWaitingRoomKeyNavigationDecision(options: {
   event: WaitingRoomKeyEvent
-  state: WaitingRoomState
+  state: RoomListState
   sessions: SessionListEntry[]
   catalog: ProviderCatalog
-  remote?: WaitingRoomRemoteState
+  remote?: RoomListRemoteState
   themeRegistry?: ThemeRegistry
 }): WaitingRoomKeyNavigationDecision {
   const key = waitingRoomArrowKeyForEvent(options.event)
@@ -212,7 +212,7 @@ function waitingRoomArrowKeyForEvent(event: WaitingRoomKeyEvent): WaitingRoomArr
     : null
 }
 
-function formatWaitingRoomTerminalTypeLabel(value: WaitingRoomTerminalType): string {
+function formatWaitingRoomTerminalTypeLabel(value: RoomListTerminalType): string {
   switch (value) {
     case "web":
       return "Web terminal"
@@ -227,11 +227,11 @@ function formatWaitingRoomTerminalTypeLabel(value: WaitingRoomTerminalType): str
 }
 
 export function deriveWaitingRoomStateUpdate(options: {
-  currentState: WaitingRoomState
-  nextState: WaitingRoomState
+  currentState: RoomListState
+  nextState: RoomListState
   sessions: SessionListEntry[]
   catalog: ProviderCatalog
-  remote?: WaitingRoomRemoteState
+  remote?: RoomListRemoteState
   themeRegistry?: ThemeRegistry
   currentProvider: BackendProviderId
   currentModel: string
@@ -264,12 +264,12 @@ export function deriveWaitingRoomStateUpdate(options: {
 }
 
 export function deriveWaitingRoomActivationDecision(options: {
-  state: WaitingRoomState
+  state: RoomListState
   sessions: SessionListEntry[]
   catalog: ProviderCatalog
   currentProvider: BackendProviderId
   currentModel: string
-  remote?: WaitingRoomRemoteState
+  remote?: RoomListRemoteState
 }): WaitingRoomActivationDecision {
   const choice = waitingRoomChoice(options.state, options.sessions, options.catalog, options.remote)
   const launch: WaitingRoomLaunchConfig = {
@@ -303,7 +303,7 @@ export function deriveWaitingRoomActivationDecision(options: {
   }
 
   if (options.state.focus !== "session") {
-    if (waitingRoomConfiguresNewManagedMachine(options.state.selectedMachineRef)) return waitingRoomAcquisitionDecision(options.remote ?? {})
+    if (roomListConfiguresNewManagedMachine(options.state.selectedMachineRef)) return waitingRoomAcquisitionDecision(options.remote ?? {})
     if (!launch.provider.trim()) {
       return { action: "error", message: "no provider selected; choose a provider before starting a session" }
     }
@@ -341,13 +341,13 @@ export function deriveWaitingRoomActivationDecision(options: {
 }
 
 export function deriveWaitingRoomCreateSessionDecision(options: {
-  state: WaitingRoomState
+  state: RoomListState
   catalog: ProviderCatalog
   currentProvider: BackendProviderId
   currentModel: string
-  remote?: WaitingRoomRemoteState
+  remote?: RoomListRemoteState
 }): WaitingRoomCreateSessionDecision {
-  if (waitingRoomConfiguresNewManagedMachine(options.state.selectedMachineRef)) return waitingRoomAcquisitionDecision(options.remote ?? {})
+  if (roomListConfiguresNewManagedMachine(options.state.selectedMachineRef)) return waitingRoomAcquisitionDecision(options.remote ?? {})
   const choice = waitingRoomChoice(options.state, [], options.catalog, options.remote)
   const provider = choice.providerId || options.currentProvider
   if (!provider.trim()) {
@@ -384,28 +384,28 @@ export function deriveWaitingRoomCreateSessionDecision(options: {
   }
 }
 
-function waitingRoomAcquisitionDecision(remote: WaitingRoomRemoteState): WaitingRoomCreateSessionDecision {
+function waitingRoomAcquisitionDecision(remote: RoomListRemoteState): WaitingRoomCreateSessionDecision {
   const capability = remote.machineAllocationCapability
   return capability?.offer && capability.actions.includes("acquire")
     ? { action: "acquire-machine", capability }
     : { action: "error", message: "The connected service is not offering a new machine." }
 }
 
-function waitingRoomAccountInventoryIsRemote(state: WaitingRoomState, remote: WaitingRoomRemoteState): boolean {
+function waitingRoomAccountInventoryIsRemote(state: RoomListState, remote: RoomListRemoteState): boolean {
   const placement = roomListLaunchPlacement(state, remote)
   return Boolean(placement.kernelRef && placement.kernelRef !== "local"
     && placement.kernelRef !== remote.relay?.daemon_id)
 }
 
 function waitingRoomUnavailableSliceMessage(
-  state: WaitingRoomState,
-  remote: WaitingRoomRemoteState | undefined,
+  state: RoomListState,
+  remote: RoomListRemoteState | undefined,
 ): string | null {
   if (
     state.sliceSelectionId
     && state.sliceSelectionId !== "none"
     && state.managedDevelopmentMode === "current_project"
-    && !waitingRoomProjectDevelopmentSetup(state, remote ?? {})
+    && !roomListProjectDevelopmentSetup(state, remote ?? {})
   ) {
     return "Choose an existing Project and primary Workspace before using Current Project in a slice."
   }
@@ -424,17 +424,17 @@ function waitingRoomUnavailableSliceMessage(
 }
 
 export function deriveWaitingRoomControlActivationDecision(options: {
-  state: WaitingRoomState
+  state: RoomListState
   workspacePath: string
   worktreePath: string
-  remote?: WaitingRoomRemoteState
+  remote?: RoomListRemoteState
 }): WaitingRoomControlActivationDecision {
   const remote = options.remote ?? {}
   switch (options.state.focus) {
     case "new": {
       // Source accounts are not authoritative until managed preparation has
       // started and connected the selected machine.
-      if (waitingRoomConfiguresNewManagedMachine(options.state.selectedMachineRef)
+      if (roomListConfiguresNewManagedMachine(options.state.selectedMachineRef)
         || waitingRoomAccountInventoryIsRemote(options.state, remote)) return { action: "none" }
       const placement = roomListLaunchPlacement(options.state, remote)
       const slices = waitingRoomSlices(remote, {
@@ -447,7 +447,7 @@ export function deriveWaitingRoomControlActivationDecision(options: {
       })
       if (waitingRoomSelectedSlice(options.state.sliceSelectionId, slices)) return { action: "none" }
       const account = selectedProviderAccount(remote.providerAccounts, options.state.providerId, options.state.accountProfileId)
-      if (account && account.auth_state !== "authenticated" && account.auth_state !== "unknown" && !waitingRoomConfiguresNewManagedMachine(options.state.selectedMachineRef)) {
+      if (account && account.auth_state !== "authenticated" && account.auth_state !== "unknown" && !roomListConfiguresNewManagedMachine(options.state.selectedMachineRef)) {
         return {
           action: "stage-command",
           command: providerAccountSignInCommand(account),
@@ -578,10 +578,10 @@ export function deriveWaitingRoomControlActivationDecision(options: {
 
 export function deriveWaitingRoomSessionLifecycleDecision(options: {
   action: WaitingRoomSessionLifecycleAction
-  state: WaitingRoomState
+  state: RoomListState
   sessions: SessionListEntry[]
   catalog: ProviderCatalog
-  remote?: WaitingRoomRemoteState
+  remote?: RoomListRemoteState
 }): WaitingRoomSessionLifecycleDecision {
   const choice = waitingRoomChoice(options.state, options.sessions, options.catalog, options.remote)
   if (options.state.focus === "project-entry" && choice.project) {
@@ -617,10 +617,10 @@ export function deriveWaitingRoomSessionLifecycleDecision(options: {
 }
 
 export function deriveWaitingRoomDeleteDecision(options: {
-  state: WaitingRoomState
+  state: RoomListState
   sessions: SessionListEntry[]
   catalog: ProviderCatalog
-  remote?: WaitingRoomRemoteState
+  remote?: RoomListRemoteState
 }): WaitingRoomDeleteDecision {
   const choice = waitingRoomChoice(options.state, options.sessions, options.catalog, options.remote)
   if (options.state.focus === "project-entry" && choice.project) {
@@ -651,7 +651,7 @@ export function deriveWaitingRoomDeleteDecision(options: {
     const label = choice.remoteMachine.machine_alias
       ?? choice.remoteMachine.display_name
       ?? choice.remoteMachine.machine_id
-    if (!waitingRoomRemoteMachineCanDelete(choice.remoteMachine)) {
+    if (!roomListRemoteMachineCanDelete(choice.remoteMachine)) {
       return {
         action: "error",
         message: `machine ${label} is active`,
@@ -668,7 +668,7 @@ export function deriveWaitingRoomDeleteDecision(options: {
     const label = choice.remoteKernel.relay_alias
       ?? choice.remoteKernel.kernel_alias
       ?? choice.remoteKernel.kernel_id
-    if (!waitingRoomRemoteKernelCanDelete(choice.remoteKernel)) {
+    if (!roomListRemoteKernelCanDelete(choice.remoteKernel)) {
       return {
         action: "error",
         message: `kernel ${label} is active`,
@@ -705,7 +705,7 @@ export function deriveWaitingRoomDeleteDecision(options: {
 
 export function deriveWaitingRoomModelSelectionDecision(options: {
   modelId: string
-  state: WaitingRoomState
+  state: RoomListState
   sessions: SessionListEntry[]
   catalog: ProviderCatalog
   themeRegistry?: ThemeRegistry
@@ -748,7 +748,7 @@ export function deriveWaitingRoomVariantSelectionDecision(options: {
   variant: string
   currentModelId: string
   currentProviderId: BackendProviderId
-  state: WaitingRoomState
+  state: RoomListState
   sessions: SessionListEntry[]
   catalog: ProviderCatalog
   themeRegistry?: ThemeRegistry

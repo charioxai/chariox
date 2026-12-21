@@ -1,7 +1,7 @@
 import { testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createWaitingRoomBootstrapDefaultsController as makeController, createWaitingRoomBootstrapDefaultsController } from "./waiting-room-bootstrap-defaults.js"
+import { createRoomListBootstrapDefaultsController as makeController, createRoomListBootstrapDefaultsController } from "./room-list-bootstrap-defaults.js"
 import { createWaitingRoomState as makeState, createWaitingRoomState } from "./waiting-room-state.js"
 
 
@@ -9,7 +9,7 @@ test("background defaults reconcile only before user launch choices or attachmen
   let state = createWaitingRoomState([], testProviderCatalog(), "opencode", "default", "")
   let revision = 0
   let attached = false
-  const controller = createWaitingRoomBootstrapDefaultsController({ state: () => state, ownershipRevision: () => revision, isAttached: () => attached, apply: next => { state = next } })
+  const controller = createRoomListBootstrapDefaultsController({ state: () => state, ownershipRevision: () => revision, isAttached: () => attached, apply: next => { state = next } })
   controller.apply({ provider: "codex", model: "codex/gpt-6.1-sol", effort: "high" })
   assert.equal(state.providerId, "codex")
   assert.equal(state.modelId, "codex/gpt-6.1-sol")
@@ -24,10 +24,10 @@ test("background defaults reconcile only before user launch choices or attachmen
 
 test("MP-08/MP-11 defaults never retry an authentication refusal", async () => {
   const { LocalIpcError } = await import("./ipc.js")
-  const { readWaitingRoomConfiguredDefaults } = await import("./waiting-room-bootstrap-defaults.js")
+  const { readRoomListConfiguredDefaults } = await import("./room-list-bootstrap-defaults.js")
   let reads = 0, disposed = 0
   const client = { onKernelEvent: () => () => { disposed += 1 } }
-  await assert.rejects(readWaitingRoomConfiguredDefaults(client as never, async () => {
+  await assert.rejects(readRoomListConfiguredDefaults(client as never, async () => {
     reads += 1
     throw new LocalIpcError("read defaults", "permission denied", "authorization_denied", false)
   }), /permission denied/)

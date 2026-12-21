@@ -7,7 +7,7 @@ import { type BackendProviderId } from "./provider-catalog.js"
 import type { CharioxPreferences } from "./preferences.js"
 import { DEFAULT_THEME_REGISTRY } from "./theme-registry.js"
 import { createWaitingRoomState } from "./waiting-room-state.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 
 registerKernelProviders()
@@ -297,7 +297,7 @@ function createHarness(options: {
   }
   let providerRun = options.providerRun ?? null
   const footerMessages: Array<{ message: string; tone: "info" | "error" }> = []
-  const reconciledStates: WaitingRoomState[] = []
+  const reconciledStates: RoomListState[] = []
   const profileUpdates: Array<{
     sessionId: string
     agentId: string

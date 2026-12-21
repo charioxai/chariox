@@ -3,7 +3,7 @@ import type {
   RuntimeProviderRun,
   RuntimeSession,
   SliceRecord,
-  WaitingRoomRemoteKernelView,
+  RoomListRemoteKernelView,
 } from "./cli-types.js"
 import {
   gitWorktreePlacementFromParse,
@@ -95,7 +95,7 @@ export type AgentSpawnCommandHandlerDeps = {
   importExternalProviderAgent?: (
     externalSessionId: string,
   ) => Promise<AgentSpawnPayload & { providerRun?: RuntimeProviderRun | null }>
-  listRemoteMachineKernels?: (machineRef: string) => Promise<WaitingRoomRemoteKernelView[]>
+  listRemoteMachineKernels?: (machineRef: string) => Promise<RoomListRemoteKernelView[]>
   refreshSplitPaneFocusRepaint: () => void
 }
 

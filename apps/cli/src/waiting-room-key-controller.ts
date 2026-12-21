@@ -1,15 +1,15 @@
-import { shouldHandleWaitingRoomKeyEvent } from "./hotkeys.js"
+import { shouldHandleRoomListKeyEvent } from "./hotkeys.js"
 import type { ProviderCatalog } from "./provider-catalog.js"
 import type { SessionListEntry } from "./sessions.js"
 import type { ThemeRegistry } from "./theme-registry.js"
-import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListRemoteState, RoomListState } from "./room-list-types.js"
 import {
   deriveWaitingRoomKeyNavigationDecision,
   waitingRoomSessionLifecycleActionForEvent,
   type WaitingRoomSessionLifecycleAction,
 } from "./waiting-room-controller.js"
-import { waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
-import { waitingRoomConfiguresNewManagedMachine } from "./waiting-room-machine-allocation.js"
+import { roomListProjectsForNavigation } from "./room-list-project-rows.js"
+import { roomListConfiguresNewManagedMachine } from "./room-list-machine-allocation.js"
 
 export type WaitingRoomKeyControllerEvent = {
   name: string
@@ -26,13 +26,13 @@ export type WaitingRoomKeyControllerDeps = {
   promptFocused: () => boolean
   commandCenterOpen: () => boolean
   commandCenterQuery: () => string
-  getWaitingRoomState: () => WaitingRoomState
+  getWaitingRoomState: () => RoomListState
   getSessions: () => SessionListEntry[]
   getProviderCatalog: () => ProviderCatalog
-  getRemoteState: () => WaitingRoomRemoteState
+  getRemoteState: () => RoomListRemoteState
   getThemeRegistry?: () => ThemeRegistry
-  reconcileWaitingRoom: (state: WaitingRoomState) => void
-  setWaitingRoomState: (state: WaitingRoomState) => void
+  reconcileWaitingRoom: (state: RoomListState) => void
+  setWaitingRoomState: (state: RoomListState) => void
   rebuildTranscript: () => void
   applyLifecycleAction: (action: WaitingRoomSessionLifecycleAction) => void
   openProjectEnvironment?: (projectId: string) => void
@@ -62,7 +62,7 @@ export function createWaitingRoomKeyController(
         || event.ctrl || event.meta || event.alt || event.super) {
         return false
       }
-      if (!shouldHandleWaitingRoomKeyEvent(event, {
+      if (!shouldHandleRoomListKeyEvent(event, {
         attached: deps.isAttached(),
         hotkeysOpen: deps.hotkeysOpen(),
         promptFocused: false,
@@ -77,7 +77,7 @@ export function createWaitingRoomKeyController(
 
     handleKey(event) {
       const promptFocused = deps.promptFocused()
-      if (!shouldHandleWaitingRoomKeyEvent(event, {
+      if (!shouldHandleRoomListKeyEvent(event, {
         attached: deps.isAttached(),
         hotkeysOpen: deps.hotkeysOpen(),
         promptFocused,
@@ -120,7 +120,7 @@ export function createWaitingRoomKeyController(
       if (event.eventType !== "release" && !promptFocused && !event.ctrl && !event.meta && !event.alt && !event.super) {
         const state = deps.getWaitingRoomState()
         const project = state.focus === "project-entry"
-          ? waitingRoomProjectsForNavigation(deps.getRemoteState().projects)[state.projectIndex ?? 0]
+          ? roomListProjectsForNavigation(deps.getRemoteState().projects)[state.projectIndex ?? 0]
           : null
         if (project && event.name === "p") {
           deps.pinProject?.(project.id, !project.pinned)
@@ -147,7 +147,7 @@ export function createWaitingRoomKeyController(
         }
         if (
           state.focus === "launch-machine"
-          && waitingRoomConfiguresNewManagedMachine(state.selectedMachineRef)
+          && roomListConfiguresNewManagedMachine(state.selectedMachineRef)
           && deps.openManagedMachineDialog?.()
         ) {
           return true

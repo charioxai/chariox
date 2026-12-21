@@ -6,7 +6,7 @@ import { catalogModelOptions } from "./provider-catalog.js"
 import { waitingRoomMachineOfferRows, waitingRoomStartRows } from "./waiting-room-start-rows.js"
 import { normalizeWaitingRoomState } from "./waiting-room-state.js"
 import { DEFAULT_THEME_REGISTRY } from "./theme-registry.js"
-import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListRemoteState, RoomListState } from "./room-list-types.js"
 import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 
 registerKernelProviders()
@@ -375,8 +375,8 @@ test("MP-08/MP-11 the Kernel row keeps the selected machine's kernel once the TU
       { machine_id: "machine-empty", machine_alias: "empty", kernel_count: 0, online: true, trust_status: "approved" },
     ],
     kernels: [{ kernel_id: "kernel-home", machine_id: "machine-home", kernel_alias: "home-kernel" }],
-  } as unknown as WaitingRoomRemoteState
-  const startRows = (selection: Partial<WaitingRoomState>) => {
+  } as unknown as RoomListRemoteState
+  const startRows = (selection: Partial<RoomListState>) => {
     const state = normalizeWaitingRoomState(
       startState(selection),
       [],
@@ -412,7 +412,7 @@ test("MP-08/MP-11 the Kernel row keeps the selected machine's kernel once the TU
   })
 })
 
-function startState(overrides: Partial<WaitingRoomState> = {}): WaitingRoomState {
+function startState(overrides: Partial<RoomListState> = {}): RoomListState {
   return {
     focus: "new",
     sessionIndex: 0,

@@ -1,6 +1,6 @@
 import type { BackendProviderId, ProviderCatalog } from "./provider-catalog.js"
 import type { SessionListEntry } from "./sessions.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 import {
   clampSessionBrowserIndex,
   nextSessionBrowserIndex,
@@ -8,7 +8,7 @@ import {
   sessionBrowserVisibleSessions,
   type SessionBrowserKeyEvent,
 } from "@chariox/kernel-client/session-browser-policy"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 import {
   deriveWaitingRoomActivationDecision,
   type WaitingRoomLaunchConfig,
@@ -21,10 +21,10 @@ export type SessionBrowserControllerDeps = {
   isOpen: () => boolean
   visibleSessions: () => SessionListEntry[]
   availableSessions: () => SessionListEntry[]
-  selectedProject?: () => WaitingRoomProjectSummary | null
+  selectedProject?: () => RoomListProjectSummary | null
   normalizeSelectedIndex: () => number
   setSelectedIndex: (updater: (index: number) => number) => void
-  startState: () => WaitingRoomState
+  startState: () => RoomListState
   providerCatalog: () => ProviderCatalog
   currentProvider: () => BackendProviderId
   currentModel: () => string
@@ -38,7 +38,7 @@ export type SessionBrowserControllerDeps = {
   ) => Promise<unknown>
   applyLifecycleAction: (
     action: WaitingRoomSessionLifecycleAction,
-    stateOverride: WaitingRoomState,
+    stateOverride: RoomListState,
   ) => Promise<void>
   formatError?: (error: unknown) => string
 }
@@ -46,7 +46,7 @@ export type SessionBrowserControllerDeps = {
 export function createSessionBrowserController(deps: SessionBrowserControllerDeps) {
   const formatError = deps.formatError ?? ((error: unknown) => error instanceof Error ? error.message : String(error))
 
-  const selectedWaitingRoomState = (selectedIndex: number): WaitingRoomState => ({
+  const selectedWaitingRoomState = (selectedIndex: number): RoomListState => ({
     ...deps.startState(),
     focus: "session",
     sessionIndex: Math.max(0, sessionBrowserVisibleSessions(deps.availableSessions()).findIndex((session) => (

@@ -10,9 +10,9 @@ import {
 } from "./waiting-room-reconcile-controller.js"
 import type { WaitingRoomStateUpdate } from "./waiting-room-controller.js"
 import type {
-  WaitingRoomRemoteState,
-  WaitingRoomState,
-} from "./waiting-room-types.js"
+  RoomListRemoteState,
+  RoomListState,
+} from "./room-list-types.js"
 
 test("MP-08/MP-10 machine inventory updates reconcile the current waiting room without a draft", () => {
   for (const method of ["reconcile", "reconcileProjection"] as const) {
@@ -200,11 +200,11 @@ test("start screen reconcileProjection seeds saved provider preferences when ini
 })
 
 function createHarness(options: {
-  currentState: WaitingRoomState
+  currentState: RoomListState
   update: WaitingRoomStateUpdate
   attached: boolean
   appliedThemeId?: string
-  inspectNextState?: (state: WaitingRoomState) => void
+  inspectNextState?: (state: RoomListState) => void
   savedPreferencesByProvider?: Record<string, { model?: string; effort?: string }>
   defaultResolvedProvider?: BackendProviderId
 }) {
@@ -231,7 +231,7 @@ function createHarness(options: {
     },
     getSessions: () => [] as SessionListEntry[],
     getProviderCatalog: () => ({} as ProviderCatalog),
-    getRemoteState: () => ({} as WaitingRoomRemoteState),
+    getRemoteState: () => ({} as RoomListRemoteState),
     getThemeRegistry: () => ({} as ThemeRegistry),
     getCurrentProvider: () => "opencode",
     getCurrentModel: () => "gpt-5.4",
@@ -296,7 +296,7 @@ function createHarness(options: {
   return { calls, state, controller }
 }
 
-function startState(overrides: Partial<WaitingRoomState>): WaitingRoomState {
+function startState(overrides: Partial<RoomListState>): RoomListState {
   return {
     focus: "new",
     sessionIndex: 0,
@@ -313,7 +313,7 @@ function startState(overrides: Partial<WaitingRoomState>): WaitingRoomState {
     introStep: 0,
     keyState: { up: false, down: false, left: false, right: false },
     ...overrides,
-  } as WaitingRoomState
+  } as RoomListState
 }
 
 for (const method of ["reconcile", "reconcileProjection"] as const) {

@@ -20,29 +20,29 @@ import {
 } from "./theme-registry.js"
 import { waitingRoomEfforts } from "./waiting-room-choice.js"
 import {
-  waitingRoomRemoteKernels,
-  waitingRoomRemoteMachines,
-} from "./waiting-room-remote-rows.js"
+  roomListRemoteKernels,
+  roomListRemoteMachines,
+} from "./room-list-remote-rows.js"
 import { normalizeRoomListLaunchPlacement } from "@chariox/kernel-client/room-list-runtime-placement"
 import {
-  waitingRoomPreviewSessions,
-  waitingRoomSessions,
-} from "./waiting-room-session-rows.js"
+  roomListPreviewSessions,
+  roomListSessions,
+} from "./room-list-session-rows.js"
 import {
   normalizeWaitingRoomSliceSelection,
   waitingRoomSlices,
 } from "./waiting-room-slices.js"
 import { waitingRoomAllSlices } from "./waiting-room-slice-rows.js"
-import { waitingRoomTerminals } from "./waiting-room-terminal-rows.js"
+import { roomListTerminals } from "./room-list-terminal-rows.js"
 import { normalizeWaitingRoomWorktreeSelectionId } from "./waiting-room-worktrees.js"
-import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListRemoteState, RoomListState } from "./room-list-types.js"
 import {
-  normalizeWaitingRoomProjectSelectionId,
-} from "./waiting-room-projects.js"
-import { waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
-import { waitingRoomConfiguresNewManagedMachine } from "./waiting-room-machine-allocation.js"
-import { normalizeWaitingRoomManagedDraft, waitingRoomProjectRepositoryOptions } from "./waiting-room-context-selection.js"
-import { normalizeProviderAccountProfileId } from "./waiting-room-provider-accounts.js"
+  normalizeRoomListProjectSelectionId,
+} from "./room-list-projects.js"
+import { roomListProjectsForNavigation } from "./room-list-project-rows.js"
+import { roomListConfiguresNewManagedMachine } from "./room-list-machine-allocation.js"
+import { normalizeRoomListManagedDraft, roomListProjectRepositoryOptions } from "./room-list-context-selection.js"
+import { normalizeProviderAccountProfileId } from "./room-list-provider-accounts.js"
 
 export function createWaitingRoomState(
   sessions: SessionListEntry[],
@@ -52,7 +52,7 @@ export function createWaitingRoomState(
   effort: string,
   themeId: unknown = "opencode",
   themeRegistry: ThemeRegistry = DEFAULT_THEME_REGISTRY,
-): WaitingRoomState {
+): RoomListState {
   const resolvedProviderId = providerId
     ? normalizeBackendProvider(providerId)
     : defaultBackendProviderId()
@@ -98,19 +98,19 @@ export function createWaitingRoomState(
 }
 
 export function normalizeWaitingRoomState(
-  state: WaitingRoomState,
+  state: RoomListState,
   sessions: SessionListEntry[],
   catalog: ProviderCatalog,
   themeRegistry: ThemeRegistry = DEFAULT_THEME_REGISTRY,
-  remote: WaitingRoomRemoteState = {},
-): WaitingRoomState {
-  const visibleSessions = waitingRoomSessions(sessions)
-  const previewSessions = waitingRoomPreviewSessions(sessions)
-  const remoteMachines = waitingRoomRemoteMachines(remote)
-  const remoteKernels = waitingRoomRemoteKernels(remote)
+  remote: RoomListRemoteState = {},
+): RoomListState {
+  const visibleSessions = roomListSessions(sessions)
+  const previewSessions = roomListPreviewSessions(sessions)
+  const remoteMachines = roomListRemoteMachines(remote)
+  const remoteKernels = roomListRemoteKernels(remote)
   const allSlices = waitingRoomAllSlices(remote)
-  const terminals = waitingRoomTerminals(remote)
-  const projects = waitingRoomProjectsForNavigation(remote.projects, Boolean(state.showArchivedProjects))
+  const terminals = roomListTerminals(remote)
+  const projects = roomListProjectsForNavigation(remote.projects, Boolean(state.showArchivedProjects))
   const externalSessions = externalProviderSessionPageSessions(remote)
   const placement = normalizeRoomListLaunchPlacement(state, remote)
   const slices = waitingRoomSlices(remote, {
@@ -139,7 +139,7 @@ export function normalizeWaitingRoomState(
     state.sliceDisplayMode,
     slices,
   )
-  const configuresManaged = waitingRoomConfiguresNewManagedMachine(placement.selectedMachineRef)
+  const configuresManaged = roomListConfiguresNewManagedMachine(placement.selectedMachineRef)
   const configuresSliceDevelopment = !configuresManaged
     && Boolean(sliceSelection.sliceSelectionId && sliceSelection.sliceSelectionId !== "none")
   const sliceDevelopmentFocus = state.focus === "managed-development"
@@ -169,7 +169,7 @@ export function normalizeWaitingRoomState(
         : state.focus === "slice-display"
           ? "slice"
           : state.focus
-  const normalized = normalizeWaitingRoomManagedDraft({
+  const normalized = normalizeRoomListManagedDraft({
     ...state,
     focus,
     providerId,
@@ -190,7 +190,7 @@ export function normalizeWaitingRoomState(
     selectedKernelRef: placement.selectedKernelRef,
     ...((state.projectSelectionId !== undefined || remote.projects !== undefined)
       ? {
-          projectSelectionId: normalizeWaitingRoomProjectSelectionId(
+          projectSelectionId: normalizeRoomListProjectSelectionId(
             state.projectSelectionId,
             remote.projects,
             remote.workspaceId,
@@ -206,7 +206,7 @@ export function normalizeWaitingRoomState(
     themeId: normalizeThemeName(state.themeId, themeRegistry),
   }, remote)
   const selectedRepositoryTargetExists = normalized.managedDevelopmentMode === "current_project"
-    && waitingRoomProjectRepositoryOptions(normalized, remote).length > 1
+    && roomListProjectRepositoryOptions(normalized, remote).length > 1
   if (normalized.focus === "managed-repositories" && !selectedRepositoryTargetExists) {
     return { ...normalized, focus: "managed-development" }
   }
@@ -214,18 +214,18 @@ export function normalizeWaitingRoomState(
 }
 
 export function waitingRoomExecutionMode(
-  state: Pick<WaitingRoomState, "executionMode">,
+  state: Pick<RoomListState, "executionMode">,
 ): "build" | "plan" {
   return state.executionMode === "plan" ? "plan" : "build"
 }
 
 export function waitingRoomPermissionLevel(
-  state: Pick<WaitingRoomState, "permissionLevel">,
+  state: Pick<RoomListState, "permissionLevel">,
 ): "required" | "yolo" {
   return state.permissionLevel === "required" ? "required" : "yolo"
 }
 
-function normalizeWorkspaceLiveSyncMode(value: WaitingRoomState["workspaceLiveSyncMode"]): WaitingRoomState["workspaceLiveSyncMode"] {
+function normalizeWorkspaceLiveSyncMode(value: RoomListState["workspaceLiveSyncMode"]): RoomListState["workspaceLiveSyncMode"] {
   return value === "managed" || value === "tracked" ? value : "off"
 }
 

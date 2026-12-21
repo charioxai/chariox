@@ -73,8 +73,8 @@ function createDeps(overrides: Record<string, unknown> = {}) {
     },
     connectedStatusLine: "Connected to the Chariox kernel.",
     isAttached: () => true,
-    restartWaitingRoomEventStream: () => calls.push("replace-event-binding"),
-    onWaitingRoomTransportClosed: () => calls.push("waiting-room-disconnected"),
+    restartRoomListEventStream: () => calls.push("replace-event-binding"),
+    onRoomListTransportClosed: () => calls.push("room-list-disconnected"),
     markAssistantMessageCompleted: (agentId: string | null | undefined) => calls.push(`completed:${agentId ?? "null"}`),
     ...overrides,
   }
@@ -526,7 +526,7 @@ test("visible external observed output carries kernel observation metadata into 
   })
 })
 
-test("waiting-room transport notices preserve the inventory display", () => {
+test("room-list transport notices preserve the inventory display", () => {
   const { deps, notices, calls } = createDeps({ isAttached: () => false })
   const controller = createKernelEventController(deps as never)
   controller.applyTransportClosed("kernel websocket closed (1005)")
@@ -534,14 +534,14 @@ test("waiting-room transport notices preserve the inventory display", () => {
   assert.deepEqual(notices, [])
   assert(calls.includes("daemon-disconnected:true"))
   assert(calls.includes("daemon-disconnected:false"))
-  assert(calls.includes("waiting-room-disconnected"))
+  assert(calls.includes("room-list-disconnected"))
 })
 
-test("MP-08/MP-10/MP-11 waiting-room control loss replaces the event binding before resetting rows", () => {
+test("MP-08/MP-10/MP-11 room-list control loss replaces the event binding before resetting rows", () => {
   const order: string[] = []
   const {deps} = createDeps({isAttached:()=>false,
-    restartWaitingRoomEventStream:()=>order.push("replace-event-binding"),
-    onWaitingRoomTransportClosed:()=>order.push("reset-row-baseline"),
+    restartRoomListEventStream:()=>order.push("replace-event-binding"),
+    onRoomListTransportClosed:()=>order.push("reset-row-baseline"),
   })
   const controller = createKernelEventController(deps as never)
   controller.applyTransportClosed("control websocket closed")

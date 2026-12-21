@@ -11,9 +11,9 @@ import {
   type WaitingRoomStateUpdate,
 } from "./waiting-room-controller.js"
 import type {
-  WaitingRoomRemoteState,
-  WaitingRoomState,
-} from "./waiting-room-types.js"
+  RoomListRemoteState,
+  RoomListState,
+} from "./room-list-types.js"
 
 export type WaitingRoomProviderDefaults = {
   provider: BackendProviderId
@@ -22,12 +22,12 @@ export type WaitingRoomProviderDefaults = {
 }
 
 export type WaitingRoomReconcileControllerDeps = {
-  getCurrentState: () => WaitingRoomState
-  setWaitingRoomState: (state: WaitingRoomState) => void
-  setProjectedWaitingRoomState?: (state: WaitingRoomState) => void
+  getCurrentState: () => RoomListState
+  setWaitingRoomState: (state: RoomListState) => void
+  setProjectedWaitingRoomState?: (state: RoomListState) => void
   getSessions: () => SessionListEntry[]
   getProviderCatalog: () => ProviderCatalog
-  getRemoteState: () => WaitingRoomRemoteState
+  getRemoteState: () => RoomListRemoteState
   getThemeRegistry: () => ThemeRegistry
   getCurrentProvider: () => BackendProviderId
   getCurrentModel: () => string
@@ -51,8 +51,8 @@ export type WaitingRoomReconcileControllerDeps = {
   rebuildTranscript: () => void
   updateSessionChrome: () => void
   syncCommandCenter: () => void
-  placementChanged?: (state: WaitingRoomState) => void
-  refreshProviderCatalogForSelection?: (state: WaitingRoomState) => void
+  placementChanged?: (state: RoomListState) => void
+  refreshProviderCatalogForSelection?: (state: RoomListState) => void
   deriveStateUpdate?: typeof deriveWaitingRoomStateUpdate
 }
 
@@ -62,8 +62,8 @@ export function createWaitingRoomReconcileController(
   const deriveStateUpdate = deps.deriveStateUpdate ?? deriveWaitingRoomStateUpdate
 
   const reconcileWith = (
-    next: WaitingRoomState,
-    setState: (state: WaitingRoomState) => void,
+    next: RoomListState,
+    setState: (state: RoomListState) => void,
     persistProviderPreferences: boolean,
   ) => {
     const currentState = deps.getCurrentState()
@@ -142,8 +142,8 @@ export function createWaitingRoomReconcileController(
   }
 
   return {
-    reconcile: (next: WaitingRoomState = deps.getCurrentState()) => reconcileWith(next, deps.setWaitingRoomState, true),
-    reconcileProjection: (next: WaitingRoomState = deps.getCurrentState()) => reconcileWith(
+    reconcile: (next: RoomListState = deps.getCurrentState()) => reconcileWith(next, deps.setWaitingRoomState, true),
+    reconcileProjection: (next: RoomListState = deps.getCurrentState()) => reconcileWith(
       next,
       deps.setProjectedWaitingRoomState ?? deps.setWaitingRoomState,
       false,

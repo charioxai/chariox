@@ -337,7 +337,7 @@ const MATRIX = [
     deployment: "local",
     provider: "dev-stub",
     exitCriteria: [
-      "TUI transcript, queue, footer, prompt, and waiting-room projections match web terminal contracts",
+      "TUI transcript, queue, footer, prompt, and room-list projections match web terminal contracts",
       "visual-session and visual-control scripts remain syntactically valid for screenshot-backed evidence runs",
     ],
   }),

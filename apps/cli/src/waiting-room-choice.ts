@@ -10,11 +10,11 @@ import {
 } from "./provider-catalog.js"
 import type { SessionListEntry } from "./sessions.js"
 import {
-  waitingRoomRemoteKernels,
-  waitingRoomRemoteMachines,
-} from "./waiting-room-remote-rows.js"
+  roomListRemoteKernels,
+  roomListRemoteMachines,
+} from "./room-list-remote-rows.js"
 import { roomListLaunchPlacement } from "@chariox/kernel-client/room-list-runtime-placement"
-import { waitingRoomSessions } from "./waiting-room-session-rows.js"
+import { roomListSessions } from "./room-list-session-rows.js"
 import { waitingRoomAllSlices } from "./waiting-room-slice-rows.js"
 import {
   selectedWaitingRoomSliceRef,
@@ -22,13 +22,13 @@ import {
   waitingRoomSelectedSlice,
   waitingRoomSlices,
 } from "./waiting-room-slices.js"
-import { waitingRoomTerminals } from "./waiting-room-terminal-rows.js"
-import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
-import { normalizeWaitingRoomProjectSelectionId, projectSelectionFromId } from "./waiting-room-projects.js"
-import { waitingRoomProjectsForNavigation } from "./waiting-room-project-rows.js"
-import { selectedProviderAccount } from "./waiting-room-provider-accounts.js"
+import { roomListTerminals } from "./room-list-terminal-rows.js"
+import type { RoomListRemoteState, RoomListState } from "./room-list-types.js"
+import { normalizeRoomListProjectSelectionId, projectSelectionFromId } from "./room-list-projects.js"
+import { roomListProjectsForNavigation } from "./room-list-project-rows.js"
+import { selectedProviderAccount } from "./room-list-provider-accounts.js"
 
-export function waitingRoomModel(state: WaitingRoomState, catalog: ProviderCatalog) {
+export function waitingRoomModel(state: RoomListState, catalog: ProviderCatalog) {
   return catalogModelOptions(catalog, state.providerId).find((option) => option.id === state.modelId) ?? null
 }
 
@@ -40,16 +40,16 @@ export function waitingRoomEfforts(option: CatalogModelOption | null) {
 }
 
 export function waitingRoomChoice(
-  state: WaitingRoomState,
+  state: RoomListState,
   sessions: SessionListEntry[],
   catalog: ProviderCatalog,
-  remote: WaitingRoomRemoteState = {},
+  remote: RoomListRemoteState = {},
 ) {
-  const visibleSessions = waitingRoomSessions(sessions)
+  const visibleSessions = roomListSessions(sessions)
   const model = waitingRoomModel(state, catalog)
-  const remoteMachines = waitingRoomRemoteMachines(remote)
-  const remoteKernels = waitingRoomRemoteKernels(remote)
-  const terminals = waitingRoomTerminals(remote)
+  const remoteMachines = roomListRemoteMachines(remote)
+  const remoteKernels = roomListRemoteKernels(remote)
+  const terminals = roomListTerminals(remote)
   const externalProviderSessions = externalProviderSessionPageSessions(remote)
   const placement = roomListLaunchPlacement(state, remote)
   const slices = waitingRoomSlices(remote, {
@@ -61,7 +61,7 @@ export function waitingRoomChoice(
     selectedKernelRef: placement.kernelRef,
   })
   const allSlices = waitingRoomAllSlices(remote)
-  const projects = waitingRoomProjectsForNavigation(remote.projects, Boolean(state.showArchivedProjects))
+  const projects = roomListProjectsForNavigation(remote.projects, Boolean(state.showArchivedProjects))
   return {
     session: visibleSessions[state.sessionIndex] ?? null,
     project: projects[state.projectIndex ?? 0] ?? null,
@@ -86,7 +86,7 @@ export function waitingRoomChoice(
     ),
     model,
     effort: state.effort,
-    projectSelection: projectSelectionFromId(normalizeWaitingRoomProjectSelectionId(
+    projectSelection: projectSelectionFromId(normalizeRoomListProjectSelectionId(
       state.projectSelectionId,
       remote.projects,
       remote.workspaceId,

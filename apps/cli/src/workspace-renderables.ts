@@ -1,4 +1,4 @@
-import { waitingRoomFocusedRowId, waitingRoomRowKeys } from "./waiting-room-scroll.js"
+import { roomListFocusedRowId, roomListRowKeys } from "./room-list-scroll.js"
 import {
   BoxRenderable,
   TextareaRenderable,
@@ -25,14 +25,14 @@ import {
   buildTranscriptEntryRenderable,
   type TranscriptSurfaceTone,
 } from "./transcript-render.js"
-import type { WaitingRoomRemoteState, WaitingRoomState, WaitingRoomTargetState } from "./waiting-room-types.js"
+import type { RoomListRemoteState, RoomListState, RoomListTargetState } from "./room-list-types.js"
 import type { WorkflowComponentSelection } from "./workflow-component-selection.js"
 import {
   charioxArtFrame,
-  waitingRoomMenuMinWidth,
+  roomListMenuMinWidth,
   waitingRoomRows,
 } from "./waiting-room.js"
-import { formatWaitingRoomMenuRow } from "./waiting-room-menu-row.js"
+import { formatRoomListMenuRow } from "./room-list-menu-row.js"
 import { buildWorkflowOutlineRenderable as buildWorkflowOutlinePaneRenderable } from "./workflow-outline/render.js"
 
 type RenderContext = ReturnType<typeof useRenderer>
@@ -208,11 +208,11 @@ function formatWorkflowDetailModeTabs(mode: "logs" | "trace" | "edit") {
 
 export function buildNoSessionRenderable(
   renderer: RenderContext,
-  state: WaitingRoomState,
+  state: RoomListState,
   sessions: SessionListEntry[],
   catalog: ProviderCatalog,
-  remote: WaitingRoomRemoteState = {},
-  targets?: WaitingRoomTargetState,
+  remote: RoomListRemoteState = {},
+  targets?: RoomListTargetState,
   themeRegistry?: ThemeRegistry,
   maxMenuWidth = terminalColumnWidth(),
 ) {
@@ -227,12 +227,12 @@ export function buildNoSessionRenderable(
   const rows = waitingRoomRows(state, sessions, catalog, remote, targets, themeRegistry)
   const noSessionText = "No session attached. Dial in and choose your next run."
   const sessionWarning = theme.warning
-  const menuRows = rows.map((row) => formatWaitingRoomMenuRow(row, maxMenuWidth))
+  const menuRows = rows.map((row) => formatRoomListMenuRow(row, maxMenuWidth))
   // The columns of a session row ask for room the terminal may not have: never wider than the terminal, or the centered view runs past both edges.
   const baseMenuWidth = Math.min(
     Math.max(
       menuRows.reduce((width, row) => Math.max(width, row.length), 0),
-      waitingRoomMenuMinWidth(sessions),
+      roomListMenuMinWidth(sessions),
     ),
     maxMenuWidth,
   )
@@ -290,13 +290,13 @@ export function buildNoSessionRenderable(
   })
   for (const entry of renderedRows) {
     const line = new TextRenderable(renderer, {
-      ...(entry.row.focused ? { id: waitingRoomFocusedRowId } : {}),
+      ...(entry.row.focused ? { id: roomListFocusedRowId } : {}),
       content: entry.content,
       fg: entry.row.focused ? theme.primary : entry.row.selectable ? theme.text : theme.textMuted,
       attributes: entry.row.focused ? TextAttributes.BOLD : TextAttributes.NONE,
       wrapMode: "none",
     })
-    if (entry.row.focused) waitingRoomRowKeys.set(line, entry.row.id)
+    if (entry.row.focused) roomListRowKeys.set(line, entry.row.id)
     menu.add(line)
   }
   content.add(menu)

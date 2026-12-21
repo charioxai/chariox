@@ -4,7 +4,7 @@ import test from "node:test"
 import {
   computeTranscriptRebuildScrollTop,
   evaluateTranscriptScrollMonitor,
-  nextWaitingRoomIntroStep,
+  nextRoomListIntroStep,
   shouldLoadShortViewportHistory,
 } from "./background-effects.js"
 
@@ -103,10 +103,10 @@ test("shouldLoadShortViewportHistory stays idle while auto history loading is su
   )
 })
 
-test("nextWaitingRoomIntroStep advances only while detached and below the cap", () => {
-  assert.equal(nextWaitingRoomIntroStep(false, 3), 4)
-  assert.equal(nextWaitingRoomIntroStep(false, 12), null)
-  assert.equal(nextWaitingRoomIntroStep(true, 3), null)
+test("nextRoomListIntroStep advances only while detached and below the cap", () => {
+  assert.equal(nextRoomListIntroStep(false, 3), 4)
+  assert.equal(nextRoomListIntroStep(false, 12), null)
+  assert.equal(nextRoomListIntroStep(true, 3), null)
 })
 
 test("computeTranscriptRebuildScrollTop keeps the transcript pinned to bottom when it was already there", () => {

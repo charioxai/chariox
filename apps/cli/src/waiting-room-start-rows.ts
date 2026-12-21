@@ -6,7 +6,7 @@ import {
 } from "./provider-catalog.js"
 import type { SliceRecord } from "./cli-types.js"
 import { type ProviderAccountProfile } from "@chariox/kernel-client"
-import { providerAccountAdmissionBlocked, providerAccountDisplayLabel } from "./waiting-room-provider-accounts.js"
+import { providerAccountAdmissionBlocked, providerAccountDisplayLabel } from "./room-list-provider-accounts.js"
 import { formatWaitingRoomSliceSelection, waitingRoomSlices } from "./waiting-room-slices.js"
 import {
   formatRoomListLaunchKernelValue,
@@ -17,10 +17,10 @@ import {
   roomListSelectedLaunchMachineRef,
 } from "@chariox/kernel-client/room-list-runtime-placement"
 import { describeWaitingRoomWorktreeSelection, waitingRoomWorktreeDisabledHint } from "./waiting-room-worktrees.js"
-import type { WaitingRoomRemoteState, WaitingRoomRow, WaitingRoomState, WaitingRoomTargetState } from "./waiting-room-types.js"
-import { describeWaitingRoomProjectSelection } from "./waiting-room-projects.js"
-import { waitingRoomConfiguresNewManagedMachine } from "./waiting-room-machine-allocation.js"
-import { waitingRoomProjectRepositoryOptions } from "./waiting-room-context-selection.js"
+import type { RoomListRemoteState, RoomListRow, RoomListState, RoomListTargetState } from "./room-list-types.js"
+import { describeRoomListProjectSelection } from "./room-list-projects.js"
+import { roomListConfiguresNewManagedMachine } from "./room-list-machine-allocation.js"
+import { roomListProjectRepositoryOptions } from "./room-list-context-selection.js"
 
 export type WaitingRoomStartRowsChoice = {
   providerId: BackendProviderId
@@ -32,7 +32,7 @@ export type WaitingRoomStartRowsChoice = {
 }
 
 export function waitingRoomStartRows(
-  state: Pick<WaitingRoomState,
+  state: Pick<RoomListState,
     | "focus"
     | "worktreeSelectionId"
     | "workspaceLiveSyncMode"
@@ -52,14 +52,14 @@ export function waitingRoomStartRows(
   choice: WaitingRoomStartRowsChoice,
   options: {
     modelOptions: CatalogModelOption[]
-    remote?: WaitingRoomRemoteState
-    targets?: WaitingRoomTargetState
+    remote?: RoomListRemoteState
+    targets?: RoomListTargetState
     inventoryLoading: boolean
     loadingText: string
     visibleSessionCount: number
     titleWidth: number
   },
-): WaitingRoomRow[] {
+): RoomListRow[] {
   const remote = options.remote ?? {}
   const selectedWorktreeLabel = describeWaitingRoomWorktreeSelection(
     state.worktreeSelectionId,
@@ -80,17 +80,17 @@ export function waitingRoomStartRows(
     state.sliceDisplayMode,
   )
   const collaborationBackend = remote.collaborationBackend ?? "local"
-  const configuresManaged = waitingRoomConfiguresNewManagedMachine(state.selectedMachineRef)
+  const configuresManaged = roomListConfiguresNewManagedMachine(state.selectedMachineRef)
   const configuresSliceDevelopment = !configuresManaged
     && Boolean(state.sliceSelectionId && state.sliceSelectionId !== "none")
   const managedRepositoryRows = waitingRoomManagedRepositoryRows(state, remote, options.titleWidth)
-  const sliceDevelopmentRows: WaitingRoomRow[] = configuresSliceDevelopment
+  const sliceDevelopmentRows: RoomListRow[] = configuresSliceDevelopment
     ? [
         startRow("managed-development", "Development setup", state.managedDevelopmentMode === "current_project" ? "Current Project" : "Empty", state, options.titleWidth),
         ...managedRepositoryRows,
       ]
     : []
-  const rows: WaitingRoomRow[] = [
+  const rows: RoomListRow[] = [
     {
       id: "new",
       title: configuresManaged
@@ -130,7 +130,7 @@ export function waitingRoomStartRows(
       ? [{
           id: "project",
           title: "Project",
-          value: state.projectSelectionId === "new" && state.projectNameDraft?.trim() ? `New (${state.projectNameDraft.trim()})` : describeWaitingRoomProjectSelection(
+          value: state.projectSelectionId === "new" && state.projectNameDraft?.trim() ? `New (${state.projectNameDraft.trim()})` : describeRoomListProjectSelection(
             state.projectSelectionId ?? "default",
             remote.projects,
             options.targets?.workspacePath,
@@ -273,7 +273,7 @@ export function waitingRoomStartRows(
 }
 
 function waitingRoomManagedRepositoryRows(
-  state: Pick<WaitingRoomState,
+  state: Pick<RoomListState,
     | "focus"
     | "projectSelectionId"
     | "projectNameDraft"
@@ -281,10 +281,10 @@ function waitingRoomManagedRepositoryRows(
     | "managedRepositorySelection"
     | "managedRepositoryIndex"
   >,
-  remote: WaitingRoomRemoteState,
+  remote: RoomListRemoteState,
   titleWidth: number,
-): WaitingRoomRow[] {
-  const repositoryOptions = waitingRoomProjectRepositoryOptions(state, remote)
+): RoomListRow[] {
+  const repositoryOptions = roomListProjectRepositoryOptions(state, remote)
   const selectedSupportingRepositories = new Set(
     state.managedRepositorySelection?.supportingWorkspaceIds ?? repositoryOptions
       .slice(1)
@@ -316,7 +316,7 @@ function waitingRoomManagedRepositoryRows(
       selectable: false,
       scrollbar: "",
     },
-    ...repositoryOptions.map((option, index): WaitingRoomRow => ({
+    ...repositoryOptions.map((option, index): RoomListRow => ({
       id: `managed-repository:${option.workspaceId}`,
       title: option.workspaceId,
       value: option.primary
@@ -333,7 +333,7 @@ function waitingRoomManagedRepositoryRows(
   ]
 }
 
-export function waitingRoomMachineOfferRows(_state: WaitingRoomState, remote: WaitingRoomRemoteState = {}, titleWidth = 28): WaitingRoomRow[] {
+export function waitingRoomMachineOfferRows(_state: RoomListState, remote: RoomListRemoteState = {}, titleWidth = 28): RoomListRow[] {
   const offer = remote.machineAllocationCapability?.offer
   if (!offer) return []
   return [
@@ -344,12 +344,12 @@ export function waitingRoomMachineOfferRows(_state: WaitingRoomState, remote: Wa
 }
 
 function startRow(
-  id: WaitingRoomState["focus"],
+  id: RoomListState["focus"],
   title: string,
   value: string,
-  state: Pick<WaitingRoomState, "focus">,
+  state: Pick<RoomListState, "focus">,
   titleWidth: number,
-): WaitingRoomRow {
+): RoomListRow {
   return {
     id,
     title,
@@ -396,7 +396,7 @@ function formatVariantValue(effort: string) {
   return effort ? formatTitleCase(effort) : "None"
 }
 
-function formatWorkspaceLiveSyncMode(mode: WaitingRoomState["workspaceLiveSyncMode"]) {
+function formatWorkspaceLiveSyncMode(mode: RoomListState["workspaceLiveSyncMode"]) {
   if (mode === "managed") return "managed (selected workspace/worktree only; other repositories unrestricted)"
   if (mode === "tracked") return "tracked (turn-end; selected workspace/worktree only; other repositories unrestricted)"
   return "off (default; all repositories unrestricted)"

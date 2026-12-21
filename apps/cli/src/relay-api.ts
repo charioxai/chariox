@@ -2,8 +2,8 @@
 import { clearClientViews } from "./client-view-cache.js"
 import { invalidateClientInventories } from "./client-inventory-cache.js"
 import type {
-  WaitingRoomRelayStatusView,
-  WaitingRoomTerminalView,
+  RoomListRelayStatusView,
+  RoomListTerminalView,
 } from "./cli-types.js"
 import type { LocalIpcClient } from "./ipc.js"
 import type { RelayClientToken, RelayIssuerRecord, TerminalPairingLinkJoined } from "@chariox/kernel-client/kernel-types"
@@ -32,9 +32,9 @@ import { createCliRelayIdentityStore } from "./cli-relay-identity-store.js"
 import { expectVariant } from "./ipc-response.js"
 import { sendWithProtocolMinimum } from "./protocol-minimum-diagnostic.js"
 
-export type RelayStatusView = WaitingRoomRelayStatusView
-export type TerminalTypeView = WaitingRoomTerminalView["terminal_type"]
-export type TerminalView = WaitingRoomTerminalView
+export type RelayStatusView = RoomListRelayStatusView
+export type TerminalTypeView = RoomListTerminalView["terminal_type"]
+export type TerminalView = RoomListTerminalView
 
 export type TerminalPairingLinkView = {
   terminal_id: string

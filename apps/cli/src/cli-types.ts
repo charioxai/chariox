@@ -209,14 +209,14 @@ export type RoomListWorkflowEdgeSummary = KernelWaitingRoomPublicWorkflowEdgeSum
 
 export type RoomListWorkflowEndpointSummary = KernelWaitingRoomPublicWorkflowEndpointSummary
 
-export type WaitingRoomRelayStatusView = KernelRelayStatus
+export type RoomListRelayStatusView = KernelRelayStatus
 
 /** The TUI shows a reconnecting machine as not online; machines gone longer never reach it. */
-export type WaitingRoomRemoteMachineView = Omit<KernelRemoteMachineRecord, "presence"> & { online: boolean }
+export type RoomListRemoteMachineView = Omit<KernelRemoteMachineRecord, "presence"> & { online: boolean }
 
-export type WaitingRoomRemoteKernelView = KernelRelayKernelPresence
+export type RoomListRemoteKernelView = KernelRelayKernelPresence
 
-export type WaitingRoomTerminalView = KernelTerminalRecord
+export type RoomListTerminalView = KernelTerminalRecord
 
 export type RoomListSnapshot = KernelWaitingRoomPublicSnapshot
 
@@ -465,7 +465,7 @@ export type BootstrapDeferredState = {
     isPending: () => boolean
     start: () => Promise<{ providerRun: RuntimeProviderRun | null; issue: AttachLaunchIssue | null }>
   }
-  waitingRoomDefaults?: Promise<{ provider?: string; model?: string; effort?: string }>
+  roomListDefaults?: Promise<{ provider?: string; model?: string; effort?: string }>
   providerCatalog?: Promise<ProviderCatalog>
   providerCommandCatalogs?: Promise<ProviderCommandCatalogs>
   terminalCommandCatalog?: Promise<TerminalCommandCatalog>

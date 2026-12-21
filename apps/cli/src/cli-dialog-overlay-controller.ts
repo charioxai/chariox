@@ -31,7 +31,7 @@ type CliDialogOverlayControllerDeps<TFocus extends CliDialogFocusTarget, TBox = 
   setTerminalPairingQrLines: (lines: string[]) => void
   loadSessions?: () => Promise<void>
   getSessionCount: () => number
-  getWaitingRoomSessionIndex: () => number
+  getRoomListSessionIndex: () => number
   setSessionBrowserIndex: (index: number) => void
   clampSessionBrowserIndex: (index: number, sessionCount: number) => number
   renderOverlay: (mode: CliDialogOverlayMode, onDismiss: () => void, overlayBox: TBox | undefined) => void
@@ -221,7 +221,7 @@ export function createCliDialogOverlayController<TFocus extends CliDialogFocusTa
         captureFocus()
         deps.setHotkeysOpen(false)
         deps.setTerminalPairingOpen(false)
-        deps.setSessionBrowserIndex(deps.clampSessionBrowserIndex(deps.getWaitingRoomSessionIndex(), sessionCount))
+        deps.setSessionBrowserIndex(deps.clampSessionBrowserIndex(deps.getRoomListSessionIndex(), sessionCount))
         deps.setSessionBrowserOpen(true)
         controller.render()
         deps.flashFooter("select a session to open, archive, or delete", "info")

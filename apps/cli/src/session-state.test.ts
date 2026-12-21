@@ -27,7 +27,7 @@ test("buildDetachedSessionState creates a parked local placeholder session", () 
   assert.deepEqual(session.agents, [])
 })
 
-test("deriveDetachedCliTransitionState resets waiting room and clears session-bound state", () => {
+test("deriveDetachedCliTransitionState resets Room list and clears session-bound state", () => {
   const detached = deriveDetachedCliTransitionState({
     cliOptions: {
       clientId: "client-1",

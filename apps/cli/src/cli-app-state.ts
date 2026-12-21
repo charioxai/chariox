@@ -56,11 +56,11 @@ import type {
   RemoteKernelView,
   RemoteMachineView,
 } from "./kernel-inventory-api.js"
-import { createWaitingRoomHiddenKernelController } from "./waiting-room-hidden-kernel-controller.js"
+import { createRoomListHiddenKernelController } from "./room-list-hidden-kernel-controller.js"
 import { createWaitingRoomState } from "./waiting-room-state.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
-import { createWaitingRoomLaunchOwnershipTracker } from "./waiting-room-launch-ownership.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListState } from "./room-list-types.js"
+import { createRoomListLaunchOwnershipTracker } from "./room-list-launch-ownership.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 import type {
   WorkspaceScreenMode,
 } from "./workspace-screen.js"
@@ -110,7 +110,7 @@ export function createCliAppState(options: {
   const [providerRunState, setProviderRunState] = createSignal<RuntimeProviderRun | null>(initialBinding?.providerRun ?? null)
   const [createdSessionState, setCreatedSessionState] = createSignal(initialBinding?.createdSession ?? false)
   const [availableSessions, setAvailableSessions] = createSignal<SessionListEntry[]>(initialSessions)
-  const [waitingRoomProjects, setWaitingRoomProjects] = createSignal<WaitingRoomProjectSummary[]>([])
+  const [waitingRoomProjects, setWaitingRoomProjects] = createSignal<RoomListProjectSummary[]>([])
   const [providerCatalogState, setProviderCatalogState] = createSignal<ProviderCatalog>(initialProviderCatalog)
   const [providerCommandCatalogState, setProviderCommandCatalogState] = createSignal<ProviderCommandCatalogs>(initialProviderCommandCatalogs)
   const [terminalCommandCatalogState, setTerminalCommandCatalogState] = createSignal<TerminalCommandCatalog | null>(initialTerminalCommandCatalog)
@@ -127,14 +127,14 @@ export function createCliAppState(options: {
   const [externalProviderSessionsState, setExternalProviderSessionsState] = createSignal<ExternalProviderSessionRecord[]>([])
   const [externalProviderSessionsPageState, setExternalProviderSessionsPageState] = createSignal<{ hasMore: boolean; nextCursor: string | null }>({ hasMore: false, nextCursor: null })
   const [waitingRoomInventoryStatus, setWaitingRoomInventoryStatus] = createSignal<"loading" | "ready" | "error">("loading")
-  const waitingRoomHiddenKernelController = createWaitingRoomHiddenKernelController({
+  const waitingRoomHiddenKernelController = createRoomListHiddenKernelController({
     initialHiddenKernelIds: initialPreferences.ui?.hiddenRemoteKernelIds ?? [],
     persistHiddenKernelIds: (hiddenKernelIds) => {
       void saveUiPreferences({ hiddenRemoteKernelIds: hiddenKernelIds })
       setPreferencesState((current) => mergeUiPreferences(current, { hiddenRemoteKernelIds: hiddenKernelIds }))
     },
   })
-  const [waitingRoomCloudNotice, setWaitingRoomCloudNotice] = createSignal<string | null>(null)
+  const [waitingRoomCloudNotice, setRoomListCloudNotice] = createSignal<string | null>(null)
   const [terminalPairingOpen, setTerminalPairingOpen] = createSignal(false)
   const [terminalPairingState, setTerminalPairingState] = createSignal<TerminalPairingLinkView | null>(null)
   const [terminalPairingQrLines, setTerminalPairingQrLines] = createSignal<string[]>([])
@@ -143,7 +143,7 @@ export function createCliAppState(options: {
   const agentLocationLabel = (agent: AgentInstance | null | undefined): string | null =>
     formatAgentLocationLabel(agent, slicesState())
   const [sessionBrowserIndex, setSessionBrowserIndex] = createSignal(0)
-  const [startState, setWaitingRoomStateSignal] = createSignal<WaitingRoomState>(
+  const [startState, setWaitingRoomStateSignal] = createSignal<RoomListState>(
     createWaitingRoomState(
       initialSessions,
       initialProviderCatalog,
@@ -154,16 +154,16 @@ export function createCliAppState(options: {
       initialThemeRegistry,
     ),
   )
-  const waitingRoomLaunchOwnership = createWaitingRoomLaunchOwnershipTracker(startState())
+  const waitingRoomLaunchOwnership = createRoomListLaunchOwnershipTracker(startState())
   const setWaitingRoomState = ((
-    value: WaitingRoomState | ((previous: WaitingRoomState) => WaitingRoomState),
+    value: RoomListState | ((previous: RoomListState) => RoomListState),
   ) => {
     const next = setWaitingRoomStateSignal(value)
     waitingRoomLaunchOwnership.update(next)
     return next
   }) as typeof setWaitingRoomStateSignal
   const setWaitingRoomStateProjection = ((
-    value: WaitingRoomState | ((previous: WaitingRoomState) => WaitingRoomState),
+    value: RoomListState | ((previous: RoomListState) => RoomListState),
   ) => {
     const next = setWaitingRoomStateSignal(value)
     waitingRoomLaunchOwnership.synchronize(next)
@@ -282,7 +282,7 @@ export function createCliAppState(options: {
     setWaitingRoomInventoryStatus,
     waitingRoomHiddenKernelController,
     waitingRoomCloudNotice,
-    setWaitingRoomCloudNotice,
+    setRoomListCloudNotice,
     terminalPairingOpen,
     setTerminalPairingOpen,
     terminalPairingState,

@@ -2,12 +2,12 @@ import { testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { createWaitingRoomLaunchOwnershipTracker } from "./waiting-room-launch-ownership.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import { createRoomListLaunchOwnershipTracker } from "./room-list-launch-ownership.js"
+import type { RoomListState } from "./room-list-types.js"
 
 test("waiting room launch ownership stays cancelled after selecting away and back", () => {
   const initial = state({ selectedMachineRef: "managed:environment:one" })
-  const tracker = createWaitingRoomLaunchOwnershipTracker(initial)
+  const tracker = createRoomListLaunchOwnershipTracker(initial)
 
   tracker.update({ ...initial, selectedMachineRef: "local" })
   tracker.update(initial)
@@ -20,7 +20,7 @@ test("waiting room launch ownership ignores a derived kernel projection", () => 
     selectedMachineRef: "managed:environment:one",
     selectedKernelRef: "kernel-before",
   })
-  const tracker = createWaitingRoomLaunchOwnershipTracker(initial)
+  const tracker = createRoomListLaunchOwnershipTracker(initial)
 
   tracker.update({ ...initial, selectedKernelRef: "kernel-after" })
 
@@ -33,7 +33,7 @@ test("waiting room launch ownership synchronizes derived target inventory withou
     modelId: "gpt-5.6-luna",
     projectSelectionId: "existing:project-one",
   })
-  const tracker = createWaitingRoomLaunchOwnershipTracker(initial)
+  const tracker = createRoomListLaunchOwnershipTracker(initial)
 
   const projected = {
     ...initial,
@@ -49,7 +49,7 @@ test("waiting room launch ownership synchronizes derived target inventory withou
   assert.equal(tracker.revision(), 1)
 })
 
-function state(update: Partial<WaitingRoomState>): WaitingRoomState {
+function state(update: Partial<RoomListState>): RoomListState {
   return {
     focus: "new",
     sessionIndex: 0,
@@ -72,11 +72,11 @@ function state(update: Partial<WaitingRoomState>): WaitingRoomState {
 test("MP-08/MP-11 focus navigation normalizing the default project keeps pending defaults", async () => {
   const { createWaitingRoomState, normalizeWaitingRoomState } = await import("./waiting-room-state.js")
   const { testProviderCatalog } = await import("./kernel-provider-registry.fixture.js")
-  const { createWaitingRoomBootstrapDefaultsController } = await import("./waiting-room-bootstrap-defaults.js")
+  const { createRoomListBootstrapDefaultsController } = await import("./room-list-bootstrap-defaults.js")
   const catalog = testProviderCatalog({ source: "local_fallback" })
   let current = createWaitingRoomState([], catalog, "opencode", "default", "high")
-  const tracker = createWaitingRoomLaunchOwnershipTracker(current)
-  const defaults = createWaitingRoomBootstrapDefaultsController({
+  const tracker = createRoomListLaunchOwnershipTracker(current)
+  const defaults = createRoomListBootstrapDefaultsController({
     state: () => current, ownershipRevision: tracker.revision, isAttached: () => false,
     apply: next => { current = next },
   })

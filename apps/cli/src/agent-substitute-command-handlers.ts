@@ -8,7 +8,7 @@ import {
   type AgentInstance as SharedAgentInstance,
   type SubstituteAccountLabelResolver,
 } from "@chariox/kernel-client"
-import { providerAccountsForProvider } from "./waiting-room-provider-accounts.js"
+import { providerAccountsForProvider } from "./room-list-provider-accounts.js"
 import type { ResolvedAgentReference } from "@chariox/kernel-client/session-agent-resolver"
 
 type FooterTone = "info" | "error"

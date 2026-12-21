@@ -10,7 +10,7 @@ import { createFocusedInteractionChoiceController } from "./focused-interaction-
 import { createGlobalKeyboardShortcutController } from "./global-keyboard-shortcut-controller.js"
 import { routeInteractionPastes } from "./interaction-paste-routing.js"
 import { createNormalPromptSubmitController } from "./normal-prompt-submit-controller.js"
-import { selectedProviderAccountStartBlockReason } from "./waiting-room-provider-accounts.js"
+import { selectedProviderAccountStartBlockReason } from "./room-list-provider-accounts.js"
 import { createPromptKeyDownController } from "./prompt-keydown-controller.js"
 import { createPromptSubmitCoordinator } from "./prompt-submit-coordinator.js"
 import { createPromptTurnNavigationController } from "./prompt-turn-navigation-controller.js"
@@ -28,11 +28,11 @@ import { parseSlashCommand, sharedShellCommandForSlashCommand } from "./commands
 import { createSlashCommandSubmitController } from "./slash-command-submit-controller.js"
 import { renderPromptTranscript } from "./transcript-render.js"
 import { createWaitingRoomKeyController } from "./waiting-room-key-controller.js"
-import { createWaitingRoomPromptBootstrapController } from "./waiting-room-prompt-bootstrap-controller.js"
-import { handleWaitingRoomSlashCommand } from "./waiting-room-slash-command-policy.js"
+import { createRoomListPromptBootstrapController } from "./room-list-prompt-bootstrap-controller.js"
+import { handleRoomListSlashCommand } from "./room-list-slash-command-policy.js"
 import { createWorkspaceShellSubmitController } from "./workspace-shell-controller.js"
 import { createWorkflowPromptSubmitController } from "./workflow-prompt-submit-controller.js"
-import { waitingRoomAllocationRemoteState } from "./waiting-room-machine-allocation.js"
+import { roomListAllocationRemoteState } from "./room-list-machine-allocation.js"
 
 type AnyFn = (...args: any[]) => any
 
@@ -218,7 +218,7 @@ export type CliInputRoutingCompositionDeps = {
   restoreWaitingRoomProject: AnyFn
   renameWaitingRoomProject: AnyFn
   activateWaitingRoom: AnyFn
-  startSessionFromWaitingRoomDefaults: AnyFn
+  startSessionFromRoomListDefaults: AnyFn
   handleSessionBrowserKey: AnyFn
   openProjectEnvironment: AnyFn
   handleSessionProcessesKey?: AnyFn
@@ -247,7 +247,7 @@ export function createCliInputRoutingComposition(deps: CliInputRoutingCompositio
     return {
       ...(targets.workspaceId ? { workspaceId: targets.workspaceId } : {}),
       ...(targets.worktreeId ? { worktreeId: targets.worktreeId } : {}),
-      ...waitingRoomAllocationRemoteState(machineAllocationCapability),
+      ...roomListAllocationRemoteState(machineAllocationCapability),
     }
   }
   const computerCommands = createComputerCommandController({client: deps.client, appendNotice: deps.appendNotice})
@@ -489,10 +489,10 @@ export function createCliInputRoutingComposition(deps: CliInputRoutingCompositio
     formatError: deps.formatError,
   })
 
-  const waitingRoomPromptBootstrapController = createWaitingRoomPromptBootstrapController({
+  const waitingRoomPromptBootstrapController = createRoomListPromptBootstrapController({
     isAttached: deps.isAttached,
     isSessionSelecting: deps.isSessionSelecting,
-    startSessionFromWaitingRoomDefaults: deps.startSessionFromWaitingRoomDefaults,
+    startSessionFromRoomListDefaults: deps.startSessionFromRoomListDefaults,
     flashFooter: deps.flashFooter,
     formatError: deps.formatError,
     warn: (message, fields) => deps.appLogger?.warn(message, fields),
@@ -532,7 +532,7 @@ export function createCliInputRoutingComposition(deps: CliInputRoutingCompositio
     },
     workflowNodeInstructionsEditorOpen: () => Boolean(deps.workflowNodeInstructionsEditor()),
     submitDetachedSlashCommand: (rawPrompt) =>
-      handleWaitingRoomSlashCommand(rawPrompt, {
+      handleRoomListSlashCommand(rawPrompt, {
         clearCommandCenter: deps.clearCommandCenter,
         clearPromptText: () => deps.promptTextController.clear(),
         flashFooter: deps.flashFooter,
@@ -815,7 +815,7 @@ export function createCliInputRoutingComposition(deps: CliInputRoutingCompositio
       ...event,
       eventType: event.eventType ?? "",
     }),
-    handleWaitingRoomKey: waitingRoomKeyController.handleKey,
+    handleRoomListKey: waitingRoomKeyController.handleKey,
   })
 
   onCleanup(bindRendererShortcutInput({

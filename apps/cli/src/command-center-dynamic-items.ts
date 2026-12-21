@@ -20,7 +20,7 @@ import {
   providerAccountDisplayLabel,
   providerAccountFamily,
   providerAccountsForProvider,
-} from "./waiting-room-provider-accounts.js"
+} from "./room-list-provider-accounts.js"
 
 export function providerNamespaceRootItem(
   provider: BackendProviderId,

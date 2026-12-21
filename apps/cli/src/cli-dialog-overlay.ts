@@ -18,9 +18,9 @@ import {
 import type { SessionListEntry } from "./sessions.js"
 import { sessionBrowserCardLines } from "./session-browser-card.js"
 import { theme } from "./theme.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
-import type { WaitingRoomRow } from "./waiting-room-types.js"
-import { formatWaitingRoomMenuRow } from "./waiting-room-menu-row.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
+import type { RoomListRow } from "./room-list-types.js"
+import { formatRoomListMenuRow } from "./room-list-menu-row.js"
 
 const HOTKEY_DIALOG_WIDTH = 72
 
@@ -34,7 +34,7 @@ type CliDialogOverlayOptions = {
   onDismiss: () => void
   sessions: SessionListEntry[]
   normalizeSessionBrowserIndex: () => number
-  sessionBrowserProject?: WaitingRoomProjectSummary | null
+  sessionBrowserProject?: RoomListProjectSummary | null
   terminalPairing: TerminalPairingLinkView | null
   terminalPairingQrLines: string[]
   hotkeySections: HotkeySection[]
@@ -43,7 +43,7 @@ type CliDialogOverlayOptions = {
   environmentView?: EnvironmentDialogView
   /** The sub-agents list card: the hierarchy as rows, no title. */
   subAgentsRows?: readonly EnvironmentDialogRow[]
-  managedMachineRows?: WaitingRoomRow[]
+  managedMachineRows?: RoomListRow[]
 }
 
 export function renderCliDialogOverlay(options: CliDialogOverlayOptions): void {
@@ -160,7 +160,7 @@ function renderManagedMachinePanel(options: CliDialogOverlayOptions): BoxRendera
   )
   for (const row of rows.slice(start, start + maxRows)) {
     panel.add(new TextRenderable(renderer, {
-      content: formatWaitingRoomMenuRow(row, width - 4),
+      content: formatRoomListMenuRow(row, width - 4),
       fg: row.focused ? theme.primary : row.selectable ? theme.text : theme.textMuted,
       attributes: row.focused ? TextAttributes.BOLD : TextAttributes.NONE,
       wrapMode: "none",

@@ -7,7 +7,7 @@ import { createSessionBrowserController, type SessionBrowserControllerDeps } fro
 import { clampSessionBrowserIndex, sessionBrowserVisibleSessions } from "@chariox/kernel-client/session-browser-policy"
 import type { SessionListEntry } from "./sessions.js"
 import { createWaitingRoomState } from "./waiting-room-state.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 
 test("session browser controller moves selection and requests a rerender", () => {
   const harness = createHarness({ selectedIndex: 0 })
@@ -101,7 +101,7 @@ function createHarness(options: {
   let renderCount = 0
   const footerMessages: Array<{ message: string; tone: "info" | "error" }> = []
   const attachedSessions: Array<{ session: SessionListEntry; createNew: boolean }> = []
-  const lifecycleActions: Array<{ action: string; state: WaitingRoomState }> = []
+  const lifecycleActions: Array<{ action: string; state: RoomListState }> = []
 
   const deps: SessionBrowserControllerDeps = {
     isOpen: () => open,

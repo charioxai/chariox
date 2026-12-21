@@ -4,7 +4,7 @@ import test from "node:test"
 import type { ExternalProviderSessionRecord, SliceRecord } from "./cli-types.js"
 import type { SessionListEntry } from "./sessions.js"
 import { moveWaitingRoomFocus, waitingRoomFocusTargets } from "./waiting-room-focus-targets.js"
-import type { WaitingRoomRemoteState, WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListRemoteState, RoomListState } from "./room-list-types.js"
 
 test("waiting room focus targets preserve menu order and sorted session indexes", () => {
   const sessions = [
@@ -120,7 +120,7 @@ test("waiting room focus movement clamps stale unattached agent indexes", () => 
   assert.equal(state.externalSessionIndex, 2)
 })
 
-function remoteState(): WaitingRoomRemoteState {
+function remoteState(): RoomListRemoteState {
   return {
     slices: [slice()],
     machines: [{
@@ -141,7 +141,7 @@ function remoteState(): WaitingRoomRemoteState {
   }
 }
 
-function startState(overrides: Partial<WaitingRoomState> = {}): WaitingRoomState {
+function startState(overrides: Partial<RoomListState> = {}): RoomListState {
   return {
     focus: "new",
     sessionIndex: 0,

@@ -4,7 +4,7 @@ import test from "node:test"
 import { createCliAppState } from "./cli-app-state.js"
 import { setProviderRegistry, unavailableProviderCatalog } from "./provider-catalog.js"
 import { unavailableProviderCommandCatalogs } from "./provider-command-catalog.js"
-import { selectedProviderAccountStartBlockReason } from "./waiting-room-provider-accounts.js"
+import { selectedProviderAccountStartBlockReason } from "./room-list-provider-accounts.js"
 
 test("offline app state leaves provider unselected until a kernel answers", () => {
   setProviderRegistry([])

@@ -18,8 +18,8 @@ import {
 } from "./waiting-room-controller.js"
 import type { SessionListEntry } from "./sessions.js"
 import { createWaitingRoomState } from "./waiting-room-state.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
-import { NEW_MACHINE_ALLOCATION_REF } from "./waiting-room-machine-allocation.js"
+import type { RoomListState } from "./room-list-types.js"
+import { NEW_MACHINE_ALLOCATION_REF } from "./room-list-machine-allocation.js"
 import type { ProviderAccountProfile } from "@chariox/kernel-client"
 import {
   __setWaitingRoomWorktreeInventoryForTest,
@@ -571,7 +571,7 @@ test("deriveWaitingRoomActivationDecision returns join and error decisions for s
 test("managed draft errors do not block joins or unattached-agent actions", () => {
   const invalidManagedDraft = {
     selectedMachineRef: NEW_MACHINE_ALLOCATION_REF,
-  } satisfies Partial<WaitingRoomState>
+  } satisfies Partial<RoomListState>
   const sessions = [session("session-1")]
   const join = deriveWaitingRoomActivationDecision({
     state: startState({ ...invalidManagedDraft, focus: "session" }),
@@ -1110,7 +1110,7 @@ test("waitingRoomSessionLifecycleActionForEvent maps archive and delete keys", (
   }), null)
 })
 
-function startState(overrides: Partial<WaitingRoomState> = {}): WaitingRoomState {
+function startState(overrides: Partial<RoomListState> = {}): RoomListState {
   return {
     focus: "new",
     sessionIndex: 0,

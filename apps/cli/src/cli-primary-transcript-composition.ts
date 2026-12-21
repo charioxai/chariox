@@ -1,11 +1,11 @@
-import { createWaitingRoomBootstrapDefaultsController } from "./waiting-room-bootstrap-defaults.js"
+import { createRoomListBootstrapDefaultsController } from "./room-list-bootstrap-defaults.js"
 import type { TranscriptEntry } from "./cli-types.js"
 import { onMount } from "solid-js"
 
 import { createAttachedSessionPrimeController } from "./attached-session-prime-controller.js"
 import { createDeferredBootstrapController } from "./deferred-bootstrap-controller.js"
 import { clampScrollTop } from "./history-viewport.js"
-import { followWaitingRoomFocus } from "./waiting-room-scroll.js"
+import { followRoomListFocus } from "./room-list-scroll.js"
 import { createPrimaryTranscriptEntryController } from "./primary-transcript-entry-controller.js"
 import { createPrimaryTranscriptRenderController } from "./primary-transcript-render-controller.js"
 import { getSessionHistoryOutline } from "./session-history-api.js"
@@ -24,7 +24,7 @@ import {
 } from "./workspace-renderables.js"
 
 import { relayCloudProfile } from "./preferences.js"
-import { waitingRoomAllocationRemoteState } from "./waiting-room-machine-allocation.js"
+import { roomListAllocationRemoteState } from "./room-list-machine-allocation.js"
 
 type AnyFn = (...args: any[]) => any
 
@@ -137,7 +137,7 @@ export type CliPrimaryTranscriptCompositionDeps = {
 export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscriptCompositionDeps) {
   // Every rebuild of the waiting room keeps its highlighted row on screen once the new layout is drawn.
   const followedWaitingRoom = <TView>(view: TView): TView => {
-    followWaitingRoomFocus(deps.renderer, deps.transcriptScrollboxRefController.current)
+    followRoomListFocus(deps.renderer, deps.transcriptScrollboxRefController.current)
     return view
   }
   const waitingRoomRemoteTargets = () => {
@@ -146,7 +146,7 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
     return {
       ...(targets.workspaceId ? { workspaceId: targets.workspaceId } : {}),
       ...(targets.worktreeId ? { worktreeId: targets.worktreeId } : {}),
-      ...waitingRoomAllocationRemoteState(machineAllocationCapability),
+      ...roomListAllocationRemoteState(machineAllocationCapability),
     }
   }
   const primaryTranscriptRenderController = createPrimaryTranscriptRenderController({
@@ -361,7 +361,7 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
   })
   const primeAttachedSessionBinding = attachedSessionPrimeController.prime
 
-  const bootstrapDefaultsController = createWaitingRoomBootstrapDefaultsController({
+  const bootstrapDefaultsController = createRoomListBootstrapDefaultsController({
     state: deps.startState,
     ownershipRevision: deps.waitingRoomLaunchOwnershipRevision ?? (() => 0),
     isAttached: deps.isAttached,
@@ -372,7 +372,7 @@ export function createCliPrimaryTranscriptComposition(deps: CliPrimaryTranscript
   })
   const deferredBootstrapController = createDeferredBootstrapController({
     getDeferred: () => deps.bootstrap.deferred,
-    applyWaitingRoomDefaults: bootstrapDefaultsController.apply,
+    applyRoomListDefaults: bootstrapDefaultsController.apply,
     reconcileLaunchState: () => {
       if (!deps.isAttached()) deps.reconcileLaunchState?.()
     },

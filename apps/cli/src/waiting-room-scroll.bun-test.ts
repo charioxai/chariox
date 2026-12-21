@@ -6,7 +6,7 @@ import { createTestRenderer } from "@opentui/core/testing"
 
 import type { SessionListEntry } from "./sessions.js"
 import { createWaitingRoomState } from "./waiting-room-state.js"
-import { followWaitingRoomFocus } from "./waiting-room-scroll.js"
+import { followRoomListFocus } from "./room-list-scroll.js"
 import { buildNoSessionRenderable, waitingRoomMenuWidthFor } from "./workspace-renderables.js"
 
 // The waiting room list is taller than the terminal: the arrow keys move the highlight, so the view follows it.
@@ -22,7 +22,7 @@ async function waitingRoomAt(height: number, focus: "new" | "session" | "theme",
   const catalog = testProviderCatalog()
   const state = { ...createWaitingRoomState(sessions, catalog, "codex", "gpt-6-luna", "low"), focus, sessionIndex }
   scroll.add(buildNoSessionRenderable(harness.renderer, state, sessions, catalog, {}, undefined, undefined, 90))
-  followWaitingRoomFocus(harness.renderer, () => scroll)
+  followRoomListFocus(harness.renderer, () => scroll)
   await harness.renderOnce()
   await harness.renderOnce()
   return { harness, scroll, frame: () => harness.captureCharFrame() }
@@ -59,7 +59,7 @@ test("the view follows the highlight down the list and back to the top", async (
     for (const child of [...scroll.getChildren()]) { scroll.remove(child.id); child.destroyRecursively() }
     const state = { ...createWaitingRoomState(sessions, catalog, "codex", "gpt-6-luna", "low"), focus }
     scroll.add(buildNoSessionRenderable(harness.renderer, state, sessions, catalog, {}, undefined, undefined, 90))
-    followWaitingRoomFocus(harness.renderer, () => scroll)
+    followRoomListFocus(harness.renderer, () => scroll)
     await harness.renderOnce()
     await harness.renderOnce()
     return harness.captureCharFrame()
@@ -101,7 +101,7 @@ test("an inventory refresh keeps a manual scroll position; a new selection or a 
     for (const child of [...scroll.getChildren()]) { scroll.remove(child.id); child.destroyRecursively() }
     const state = { ...createWaitingRoomState(sessions, catalog, "codex", "gpt-6-luna", "low"), focus }
     scroll.add(buildNoSessionRenderable(harness.renderer, state, sessions, catalog, {}, undefined, undefined, 90))
-    followWaitingRoomFocus(harness.renderer, () => scroll)
+    followRoomListFocus(harness.renderer, () => scroll)
     await harness.renderOnce()
     await harness.renderOnce()
   }

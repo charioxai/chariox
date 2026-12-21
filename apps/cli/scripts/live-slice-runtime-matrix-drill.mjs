@@ -75,14 +75,14 @@ const MATRIX = [
   }),
   scenario({
     id: "ui-projection",
-    description: "TUI slash-command and waiting-room slice projection",
+    description: "TUI slash-command and room-list slice projection",
     script: sliceLifecycleDrill,
     classification: "ui-client-projection",
     runtimeSignals: ["client-projection-health", "runtime-projection-health", "slice-auth-state", "slice-runtime-state"],
     deployment: "local",
     exitCriteria: [
       "slash-command status renders provider account profiles from kernel state",
-      "waiting-room delete confirms and refreshes slice inventory through shared controllers",
+      "room-list delete confirms and refreshes slice inventory through shared controllers",
     ],
   }),
   scenario({

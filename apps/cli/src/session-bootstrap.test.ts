@@ -4,7 +4,7 @@ import test from "node:test"
 
 
 
-import { bootstrapWaitingRoom } from "./waiting-room-bootstrap.js"
+import { bootstrapRoomList } from "./room-list-bootstrap.js"
 import { bootstrapSession } from "./session-bootstrap.js"
 import { hydrateSessionHistoryOutlineAgentEntries } from "@chariox/kernel-client/session-history-transcript"
 import type { CliOptions, RuntimeSession } from "./cli-types.js"
@@ -87,7 +87,7 @@ test("MP-08 / MP-10: the bundled later desk hydrates before any off-desk outline
   if (history !== "blocked") assert.deepEqual(Object.keys(history?.agentEntries ?? {}), ["a6", "a7"])
 })
 
-test("waiting-room bootstrap mounts while kernel reports are pending", async () => {
+test("room-list bootstrap mounts while kernel reports are pending", async () => {
   const pending = new Promise<never>(() => {})
   const boot = bootstrapSession({} as never, { clientId: "cli", model: "known", effort: "high", provider: "codex", accountProfile: "default" }, "/workspace", "/workspace", {}, {
     listSessions: () => pending,
@@ -100,7 +100,7 @@ test("waiting-room bootstrap mounts while kernel reports are pending", async () 
   if (result !== "blocked") assert.equal(result.binding, null)
 })
 
-test("bootstrapSession returns waiting-room bootstrap when no session should attach", async () => {
+test("bootstrapSession returns room-list bootstrap when no session should attach", async () => {
   const catalog = testProviderCatalog()
   const bootstrap = await bootstrapSession(
     {} as never,
@@ -175,7 +175,7 @@ test("bootstrapSession seeds provider/model/effort from the kernel config.toml d
     },
   )
 
-  assert.deepEqual(await bootstrap.deferred?.waitingRoomDefaults, { provider: "codex", model: "gpt-5.1", effort: "high" })
+  assert.deepEqual(await bootstrap.deferred?.roomListDefaults, { provider: "codex", model: "gpt-5.1", effort: "high" })
   assert.equal(options.provider, undefined)
   assert.equal(options.model, "default")
   assert.equal(options.effort, "")
@@ -751,7 +751,7 @@ test("MP-08/MP-11 delayed defaults survive fallback projection during focus navi
   let release!: (value: {provider: string; model: string; effort: string}) => void
   const configured = new Promise<{provider: string; model: string; effort: string}>(resolve => { release = resolve })
   const options: CliOptions = {clientId: "cli", model: "default", effort: "", accountProfile: "default"}
-  const boot = bootstrapWaitingRoom({} as never, options, {}, {
+  const boot = bootstrapRoomList({} as never, options, {}, {
     getConfiguredProviderLaunchDefaults: () => configured,
     getProviderCatalog: async () => testProviderCatalog(),
     getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
@@ -762,20 +762,20 @@ test("MP-08/MP-11 delayed defaults survive fallback projection during focus navi
   options.model = "opencode/gpt-5.4"
   options.effort = "medium"
   release({provider: "codex", model: "gpt-6.1-sol", effort: "high"})
-  assert.deepEqual(await boot.deferred?.waitingRoomDefaults, {provider: "codex", model: "gpt-6.1-sol", effort: "high"})
+  assert.deepEqual(await boot.deferred?.roomListDefaults, {provider: "codex", model: "gpt-6.1-sol", effort: "high"})
 })
 
 test("MP-08/MP-11 configured defaults hydrate while provider metadata is still pending", async () => {
   let releaseCatalog!: (value: ReturnType<typeof testProviderCatalog>) => void
   const catalog = new Promise<ReturnType<typeof testProviderCatalog>>(resolve => { releaseCatalog = resolve })
-  const boot = bootstrapWaitingRoom({} as never, {clientId: "cli", model: "default", effort: "", accountProfile: "default"}, {}, {
+  const boot = bootstrapRoomList({} as never, {clientId: "cli", model: "default", effort: "", accountProfile: "default"}, {}, {
     getConfiguredProviderLaunchDefaults: async () => ({provider: "codex", model: "codex/gpt-6.1-sol", effort: "high"}),
     getProviderCatalog: () => catalog,
     getProviderCommandCatalogs: async () => testProviderCommandCatalogs(),
     getTerminalCommandCatalog: async () => terminalCatalog(),
   } as never)
   let hydrated: unknown = null
-  void boot.deferred?.waitingRoomDefaults?.then(value => { hydrated = value })
+  void boot.deferred?.roomListDefaults?.then(value => { hydrated = value })
   await new Promise(resolve => setImmediate(resolve))
   const beforeMetadata = hydrated
   releaseCatalog(testProviderCatalog())
@@ -789,7 +789,7 @@ test("MP-08/MP-11 defaults recover after the first live report when relay routin
   let report!: (event: { event: string }) => void
   let disposed = 0, reads = 0
   const client = { onKernelEvent: (handler: typeof report) => { report = handler; return () => { disposed += 1 } } }
-  const boot = bootstrapWaitingRoom(client as never, { clientId: "cli", model: "default", effort: "", accountProfile: "default" }, {}, {
+  const boot = bootstrapRoomList(client as never, { clientId: "cli", model: "default", effort: "", accountProfile: "default" }, {}, {
     getConfiguredProviderLaunchDefaults: async () => {
       if (++reads === 1) throw new LocalIpcError("read configured defaults", "target daemon disconnected from relay", "target_disconnected", true)
       return { provider: "codex", model: "codex/gpt-6.1-sol", effort: "high" }
@@ -799,11 +799,11 @@ test("MP-08/MP-11 defaults recover after the first live report when relay routin
     getTerminalCommandCatalog: async () => terminalCatalog(),
   } as never)
   let outcome = "pending"
-  void boot.deferred?.waitingRoomDefaults?.then(() => { outcome = "ready" }, () => { outcome = "failed" })
+  void boot.deferred?.roomListDefaults?.then(() => { outcome = "ready" }, () => { outcome = "failed" })
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(outcome, "pending")
   report({ event: "room_list_rows_changed" })
-  assert.deepEqual(await boot.deferred?.waitingRoomDefaults, { provider: "codex", model: "codex/gpt-6.1-sol", effort: "high" })
+  assert.deepEqual(await boot.deferred?.roomListDefaults, { provider: "codex", model: "codex/gpt-6.1-sol", effort: "high" })
   assert.equal(reads, 2)
   assert.equal(disposed, 1)
 })

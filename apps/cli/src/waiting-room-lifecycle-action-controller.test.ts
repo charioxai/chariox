@@ -5,9 +5,9 @@ import test from "node:test"
 import type { SliceRecord } from "./cli-types.js"
 
 import type { SessionListEntry } from "./sessions.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 import type { WaitingRoomLifecycleConfirmationController } from "./waiting-room-lifecycle-confirmation-controller.js"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 import {
   createWaitingRoomLifecycleActionController,
   type WaitingRoomLifecycleActionControllerDeps,
@@ -185,14 +185,14 @@ test("waiting room lifecycle action restores and renames projects", async () => 
 })
 
 function createHarness(options: {
-  state?: WaitingRoomState
+  state?: RoomListState
   sessions?: SessionListEntry[]
   remoteMachines?: WaitingRoomLifecycleActionControllerDeps["getRemoteMachines"] extends () => infer T ? T : never
   remoteKernels?: WaitingRoomLifecycleActionControllerDeps["getRemoteKernels"] extends () => infer T ? T : never
   slices?: SliceRecord[]
   confirmationController?: WaitingRoomLifecycleConfirmationController
   sessionBrowserOpen?: boolean
-  projects?: WaitingRoomProjectSummary[]
+  projects?: RoomListProjectSummary[]
   projectArchiveError?: string
   projectDeleteError?: string
 } = {}) {
@@ -213,7 +213,7 @@ function createHarness(options: {
   const deletedProjectIds: string[] = []
   const restoredProjectIds: string[] = []
   const renamedProjects: Array<{ id: string; name: string }> = []
-  const reconciledStates: WaitingRoomState[] = []
+  const reconciledStates: RoomListState[] = []
   const footerMessages: Array<{ message: string; tone: "info" | "error" }> = []
   let invalidateCount = 0
   let refreshCount = 0
@@ -328,7 +328,7 @@ function createHarness(options: {
   }
 }
 
-function projectSummary(): WaitingRoomProjectSummary {
+function projectSummary(): RoomListProjectSummary {
   return {
     id: "project-1",
     owner_user_id: "owner",
@@ -363,7 +363,7 @@ function session(id: string, alias: string): SessionListEntry {
   }
 }
 
-function startState(overrides: Partial<WaitingRoomState>): WaitingRoomState {
+function startState(overrides: Partial<RoomListState>): RoomListState {
   return {
     focus: "new",
     sessionIndex: 0,

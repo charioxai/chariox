@@ -1,8 +1,8 @@
 import type { RemoteMachineRecord as KernelRemoteMachineRecord } from "@chariox/kernel-client/kernel-types"
 import type { LocalIpcClient } from "./ipc.js"
 import type {
-  WaitingRoomRemoteKernelView,
-  WaitingRoomRemoteMachineView,
+  RoomListRemoteKernelView,
+  RoomListRemoteMachineView,
 } from "./cli-types.js"
 import {
   issueOwnMachineEnrollmentRequest,
@@ -13,12 +13,12 @@ import {
 } from "./ipc-requests.js"
 import { expectVariant } from "./ipc-response.js"
 
-export function remoteMachineView(record: KernelRemoteMachineRecord): WaitingRoomRemoteMachineView {
+export function remoteMachineView(record: KernelRemoteMachineRecord): RoomListRemoteMachineView {
   const { presence, ...rest } = record
   return { ...rest, online: presence === "online" }
 }
 
-export async function listRemoteMachines(client: LocalIpcClient): Promise<WaitingRoomRemoteMachineView[]> {
+export async function listRemoteMachines(client: LocalIpcClient): Promise<RoomListRemoteMachineView[]> {
   const response = await client.send<Record<string, unknown>>(listRemoteMachinesRequest())
   const payload = expectVariant<{
     machines: KernelRemoteMachineRecord[]
@@ -29,7 +29,7 @@ export async function listRemoteMachines(client: LocalIpcClient): Promise<Waitin
 export async function approveRemoteMachine(
   client: LocalIpcClient,
   machineRef: string,
-): Promise<WaitingRoomRemoteMachineView> {
+): Promise<RoomListRemoteMachineView> {
   const response = await client.send<Record<string, unknown>>(approveRemoteMachineRequest(machineRef))
   return remoteMachineView(expectVariant<{ machine: KernelRemoteMachineRecord }>(response, "RemoteMachineApproved").machine)
 }
@@ -45,10 +45,10 @@ export async function forgetRemoteMachine(
 export async function listRemoteMachineKernels(
   client: LocalIpcClient,
   machineRef: string,
-): Promise<WaitingRoomRemoteKernelView[]> {
+): Promise<RoomListRemoteKernelView[]> {
   const response = await client.send<Record<string, unknown>>(listRemoteMachineKernelsRequest(machineRef))
   const payload = expectVariant<{
-    kernels: WaitingRoomRemoteKernelView[]
+    kernels: RoomListRemoteKernelView[]
   }>(response, "RemoteMachineKernelsListed")
   return payload.kernels
 }

@@ -38,7 +38,7 @@ export type TranscriptEventControllerDeps = {
   syncVisibleTranscriptPreview: () => void
   scrollTranscriptToBottom: () => void
   updateSessionChrome: () => void
-  setWaitingRoomCloudNotice: (text: string) => void
+  setRoomListCloudNotice: (text: string) => void
   rebuildTranscript: () => void
 }
 
@@ -124,7 +124,7 @@ export function createTranscriptEventController(deps: TranscriptEventControllerD
       appendNotice(text)
       return
     }
-    deps.setWaitingRoomCloudNotice(text)
+    deps.setRoomListCloudNotice(text)
     deps.rebuildTranscript()
     deps.updateSessionChrome()
   }

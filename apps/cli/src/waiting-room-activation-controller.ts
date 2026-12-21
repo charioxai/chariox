@@ -17,17 +17,17 @@ import {
   type WaitingRoomLaunchConfig,
 } from "./waiting-room-controller.js"
 import type {
-  WaitingRoomRemoteState,
-  WaitingRoomState,
-} from "./waiting-room-types.js"
+  RoomListRemoteState,
+  RoomListState,
+} from "./room-list-types.js"
 import { formatWorkspaceLiveSyncModeLabel } from "@chariox/kernel-client/workspace-live-sync-mode"
 import type { ContextDevelopmentSetup } from "@chariox/kernel-client/context-transfer-types"
-import { waitingRoomProjectDevelopmentSetup } from "./waiting-room-context-selection.js"
+import { roomListProjectDevelopmentSetup } from "./room-list-context-selection.js"
 import {
   waitingRoomExecutionMode,
   waitingRoomPermissionLevel,
 } from "./waiting-room-state.js"
-import { selectedProviderAccountStartBlockReason } from "./waiting-room-provider-accounts.js"
+import { selectedProviderAccountStartBlockReason } from "./room-list-provider-accounts.js"
 
 export type WaitingRoomCreateSessionLaunch = WaitingRoomLaunchConfig & {
   account_profile: string | null
@@ -40,8 +40,8 @@ export type WaitingRoomActivationControllerDeps = {
   onLaunchRefused?: (message: string, retry: () => void) => void
   isKernelConnected: () => boolean
   connectKernel: () => Promise<void>
-  getWaitingRoomState: () => WaitingRoomState
-  getRemoteState: () => WaitingRoomRemoteState
+  getWaitingRoomState: () => RoomListState
+  getRemoteState: () => RoomListRemoteState
   getWorkspaceTarget: () => string
   getWorktreeTarget: () => string
   getAvailableSessions: () => SessionListEntry[]
@@ -141,7 +141,7 @@ export function createWaitingRoomActivationController(
     }
   }
 
-  const startSessionFromWaitingRoomDefaults = async () => {
+  const startSessionFromRoomListDefaults = async () => {
     try {
       if (!deps.isKernelConnected()) {
         await deps.connectKernel()
@@ -352,7 +352,7 @@ export function createWaitingRoomActivationController(
       if (!session && error instanceof LocalIpcError && error.code === "local_transport_error"
         && cleanupErrors.length === 0) {
         deps.onLaunchRefused?.(deps.formatError(error), () => {
-          void startSessionFromWaitingRoomDefaults().catch(() => {})
+          void startSessionFromRoomListDefaults().catch(() => {})
         })
       }
       if (cleanupErrors.length > 0) {
@@ -382,7 +382,7 @@ export function createWaitingRoomActivationController(
     const worktreePath = deps.getWorktreeTarget()
     const workspacePath = deps.getWorkspaceTarget()
     const startState = deps.getWaitingRoomState()
-    const developmentSetup = waitingRoomProjectDevelopmentSetup(
+    const developmentSetup = roomListProjectDevelopmentSetup(
       startState,
       {
         ...deps.getRemoteState(),
@@ -411,7 +411,7 @@ export function createWaitingRoomActivationController(
 
   return {
     activate,
-    startSessionFromWaitingRoomDefaults,
+    startSessionFromRoomListDefaults,
   }
 }
 

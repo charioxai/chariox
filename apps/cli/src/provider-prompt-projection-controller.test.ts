@@ -7,7 +7,7 @@ import type {
 } from "./cli-types.js"
 import type { ProviderCatalog } from "./provider-catalog.js"
 import { createProviderPromptProjectionController } from "./provider-prompt-projection-controller.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 
 test("provider prompt projection leaves provider empty when nothing is selected", () => {
   const controller = createController({
@@ -31,13 +31,13 @@ function createController(options: {
   return createProviderPromptProjectionController({
     getProviderRun: options.getProviderRun ?? (() => null),
     getFocusedAgent: options.getFocusedAgent ?? (() => null),
-    getWaitingRoomState: () => options.state ?? startState(),
+    getRoomListState: () => options.state ?? startState(),
     getDefaults: () => options.defaults,
     getProviderCatalog: catalog,
   })
 }
 
-test("provider prompt projection prefers provider run, then focused agent, then waiting room/defaults", () => {
+test("provider prompt projection prefers provider run, then focused agent, then room list/defaults", () => {
   let run: RuntimeProviderRun | null = providerRun({
     agent_instance_id: "agent-a",
     provider: "codex",
@@ -111,7 +111,7 @@ test("provider prompt projection derives prompt meta and usage", () => {
   const controller = createProviderPromptProjectionController({
     getProviderRun: () => run,
     getFocusedAgent: () => focusedAgent,
-    getWaitingRoomState: () => startState(),
+    getRoomListState: () => startState(),
     getDefaults: () => ({
       provider: "opencode",
       model: "default-model",
@@ -159,7 +159,7 @@ test("provider prompt projection uses owned provider run metadata for focused ag
       },
     }),
     getFocusedAgent: () => agent("agent-a"),
-    getWaitingRoomState: () => startState(),
+    getRoomListState: () => startState(),
     getDefaults: () => ({
       provider: "opencode",
       model: "default-model",
@@ -176,7 +176,7 @@ test("provider prompt projection uses owned provider run metadata for focused ag
   assert.equal(controller.promptUsageMeta()?.usageLabel, "4%")
 })
 
-function startState(overrides: Partial<WaitingRoomState> = {}): WaitingRoomState {
+function startState(overrides: Partial<RoomListState> = {}): RoomListState {
   return {
     focus: "new",
     sessionIndex: 0,

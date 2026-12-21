@@ -246,7 +246,7 @@ function printUsage() {
     "  /goal [--interval N] <objective>  run a durable goal (1–60 minutes; default 10)",
     "  /goal pause|resume|cancel|interval <N>|edit <objective>  control the focused goal",
     "  /exit                 exit the CLI",
-    "  /waiting              go to the waiting room",
+    "  /waiting              go to the Room list",
     "  /provider <name>      select the provider backend",
     "  /provider status [n]  show auth status for the current or named provider",
     "  /provider login [n]   start provider-native login for the current or named provider",

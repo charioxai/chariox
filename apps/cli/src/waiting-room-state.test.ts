@@ -6,7 +6,7 @@ import type { SliceRecord } from "./cli-types.js"
 import type { SessionListEntry } from "./sessions.js"
 import { setProviderRegistry, unavailableProviderCatalog } from "./provider-catalog.js"
 import { createWaitingRoomState, createWaitingRoomState as createStartState, normalizeWaitingRoomState, normalizeWaitingRoomState as normalizeStartState } from "./waiting-room-state.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { RoomListState } from "./room-list-types.js"
 import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 
 registerKernelProviders()
@@ -128,7 +128,7 @@ test("waiting room state normalization bounds indexes and redirects unavailable 
       machineIndex: 3,
       remoteKernelIndex: 2,
       terminalIndex: 4,
-      workspaceLiveSyncMode: "invalid" as WaitingRoomState["workspaceLiveSyncMode"],
+      workspaceLiveSyncMode: "invalid" as RoomListState["workspaceLiveSyncMode"],
       sliceSelectionId: "slice-1",
     }),
     sessions,
@@ -205,7 +205,7 @@ test("waiting room state normalization clamps stale unattached agent indexes", (
   assert.equal(normalizedLow.externalSessionIndex, 0)
 })
 
-function startState(overrides: Partial<WaitingRoomState> = {}): WaitingRoomState {
+function startState(overrides: Partial<RoomListState> = {}): RoomListState {
   return {
     focus: "new",
     sessionIndex: 0,

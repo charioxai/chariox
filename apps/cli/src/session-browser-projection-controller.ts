@@ -4,14 +4,14 @@ import {
   clampSessionBrowserIndex,
   sessionBrowserVisibleSessions,
 } from "@chariox/kernel-client/session-browser-policy"
-import type { WaitingRoomProjectSummary } from "./waiting-room-projects.js"
+import type { RoomListProjectSummary } from "./room-list-projects.js"
 
 export type SessionBrowserProjectionControllerDeps = {
   isAttached: () => boolean
   availableSessions: () => SessionListEntry[]
   selectedIndex: () => number
   setSelectedIndex: (index: number) => void
-  selectedProject?: () => WaitingRoomProjectSummary | null
+  selectedProject?: () => RoomListProjectSummary | null
 }
 
 export function createSessionBrowserProjectionController(
