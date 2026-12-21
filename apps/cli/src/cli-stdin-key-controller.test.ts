@@ -526,3 +526,15 @@ test("Environment panel preserves Ctrl+E and Ctrl+C exit/stop through stdin", as
     assert.ok(!h.calls().includes(`focused:${event.name}`))
   }
 })
+
+test("Ctrl+C key release does not trigger stop or exit", () => {
+  for (const activeTurnWork of [true, false]) {
+    const h = createHarness({
+      parsedEvent: keyEvent("c", { ctrl: true, eventType: "release" }),
+      activeTurnWork,
+    })
+    assert.equal(h.controller.handleData("x"), true)
+    assert.equal(h.calls().includes("stop"), false)
+    assert.equal(h.calls().includes("exit"), false)
+  }
+})

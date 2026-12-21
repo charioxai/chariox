@@ -145,6 +145,9 @@ export function createCliStdinKeyController(
       return true
     }
     if (event.ctrl && event.name === "c") {
+      if (event.eventType === "release") {
+        return true
+      }
       if (deps.hasActiveTurnWork()) {
         deps.requestPromptStop()
       } else {
