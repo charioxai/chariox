@@ -65,6 +65,30 @@ test("primary transcript entry controller prepends stitched history and restores
   assert.equal(harness.restoreRequests[0]?.previousViewportHeight, 20)
 })
 
+test("primary transcript entry controller sanitizes non-finite scrollbox metrics", async () => {
+  const pane = scrollbox({ scrollTop: Number.NaN, scrollHeight: Number.NaN, height: Number.NaN })
+  pane.scrollLeft = Number.NaN
+  const harness = entryHarness({
+    scrollbox: pane,
+    visibleAgentId: "agent-1",
+  })
+
+  harness.controller.replaceEntries([entry(1, "assistant", "ok")])
+  assert.deepEqual(pane.scrollPositions, [{ x: 0, y: 0 }])
+  assert.equal(harness.lastScrollTop, 0)
+
+  pane.scrollTop = Number.POSITIVE_INFINITY
+  pane.scrollHeight = -10
+  pane.height = Number.NaN
+  await harness.controller.prependEntries([entry(2, "user", "older")])
+  assert.deepEqual(harness.restoreRequests[0], {
+    scrollbox: pane,
+    previousScrollTop: 0,
+    previousScrollHeight: 0,
+    previousViewportHeight: 0,
+  })
+})
+
 function entryHarness(options: {
   scrollbox?: FakeScrollbox
   visibleAgentId?: string | null

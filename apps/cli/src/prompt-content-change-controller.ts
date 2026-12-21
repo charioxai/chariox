@@ -78,10 +78,23 @@ export function createPromptContentChangeController(
       options.setPromptText(decision.nextPromptText)
       options.syncCommandCenter(decision.commandCenterText)
       persistDraft(decision.persistDraft)
+      const startedSessionId = options.getSessionId()
       dropPending = true
-      void options.attachPromptFiles(decision.files, decision.insertAt)
-        .catch((error) => {
+      let pendingAttach: Promise<void>
+      try {
+        pendingAttach = options.attachPromptFiles(decision.files, decision.insertAt)
+      } catch (error) {
+        dropPending = false
+        if (options.isAttached() && options.getSessionId() === startedSessionId) {
           options.onDropFailed(error, decision.files)
+        }
+        return true
+      }
+      void pendingAttach
+        .catch((error) => {
+          if (options.isAttached() && options.getSessionId() === startedSessionId) {
+            options.onDropFailed(error, decision.files)
+          }
         })
         .finally(() => {
           dropPending = false
