@@ -187,17 +187,31 @@ export function BrowserPageSurface({view,anchor="center",current=true,covered=fa
       // Row 487: the video crop this resize retires reconnects at once at the new size.
       if(key!==askedSize){if(askedSize)runtime.current?.resized?.();askedSize=key}
       resizer?.request(size)}}
+    const setMirrorFrameSize=(size:{readonly width:number;readonly height:number})=>{
+      const width=`${size.width}px`,height=`${size.height}px`
+      if(element.style.getPropertyValue("--mirror-frame-width")!==width)element.style.setProperty("--mirror-frame-width",width)
+      if(element.style.getPropertyValue("--mirror-frame-height")!==height)element.style.setProperty("--mirror-frame-height",height)
+    }
+    const seedMirrorFrameSize=(b:{readonly width:number;readonly height:number})=>{
+      if(!supportsBrowserLiveResize(view.client.localDaemonProtocolVersion))return
+      if(fixedViewport){setMirrorFrameSize(fixedViewport);return}
+      if(b.width<=0||b.height<=0)return
+      const wanted=browserPageWantedSize(b)
+      setMirrorFrameSize(resizer?.applied(wanted)??wanted)
+    }
     const resize=(measured?: { readonly width: number; readonly height: number })=>{
       if(!active)return
       const b=measured??root.getBoundingClientRect()
       requestSize(b)
       const g=geometry(b)
-      if(!g)return
+      if(!g){seedMirrorFrameSize(b);return}
       onViewport?.(g.reported,view)
       setPlaced(previous=>{const next={left:g.left,top:g.top,scale:g.width/g.page.width};return previous&&Math.abs(previous.left-next.left)<.5&&Math.abs(previous.top-next.top)<.5&&Math.abs(previous.scale-next.scale)<.001?previous:next})
-      if(supportsBrowserLiveResize(view.client.localDaemonProtocolVersion)&&paintMode==="mirror"){
-        const size=liveResize&&g.fill===1&&!resizeFailure?g.wanted:g.page
-        element.style.setProperty("--mirror-frame-width",`${size.width}px`);element.style.setProperty("--mirror-frame-height",`${size.height}px`)
+      if(supportsBrowserLiveResize(view.client.localDaemonProtocolVersion)){
+        const size=paintMode==="mirror"
+          ?(liveResize&&g.fill===1&&!resizeFailure?g.wanted:g.page)
+          :(liveResize&&!resizeFailure?(resizer?.applied(g.wanted)??g.wanted):g.page)
+        setMirrorFrameSize(size)
       }
       // the interactive canvas is the painted viewport. A tall
       // narrow-panel letterbox must not become part of its capture/input box.
@@ -241,6 +255,9 @@ export function BrowserPageSurface({view,anchor="center",current=true,covered=fa
     const viewportKey = () => { const vp = runtime.current?.viewport; return vp ? `${vp.width}x${vp.height}` : "" }
     const initialMirrorSubscription = view.initialMirrorSubscription
     if (initialMirrorSubscription !== undefined) delete view.initialMirrorSubscription
+    // Seed the mirror layout size before startBrowserPage() creates the first iframe so
+    // initial snapshots and hidden handover frames never lay out at the 1280x800 fallback.
+    seedMirrorFrameSize(root.getBoundingClientRect())
     runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
       // Protocol 482 renderers own wheel/selection handling inside the sandbox.
       onMirror:(mirror,wire)=>{if(!active)return;releaseWheel?.();releaseWheel=undefined;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active)activity.current?.(latest.current)};releaseActivity=watchMirrorActivity(frame,noteActivity);mirror.renderer.activity=noteActivity;if(wire===1&&frame.contentDocument)releaseWheel=guardMirrorWheel(frame.contentDocument);frame.title="Browser page";lastPlacedViewport="";resize()},
