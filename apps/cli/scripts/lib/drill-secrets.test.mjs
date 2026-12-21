@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
 
@@ -93,4 +94,12 @@ test("preserves non-secret cleanup results whose names mention credentials", () 
     provider_credentials_removed: true,
     provider_credentials_cleanup_error: "<redacted>",
   })
+})
+
+test("Room evidence removes signed JWTs and ephemeral private key fields", () => {
+  const grant = "eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJmaXh0dXJlIn0.test-signature"
+  assert.equal(redactDrillSecretText(`issuer sent ${grant} for viewer`), "issuer sent <redacted> for viewer")
+  assert.equal(isSensitiveDrillKey("CHARIOX_ROOM_DRILL_SIGNING_KEY"), true)
+  assert.equal(isSensitiveDrillKey("privateKey"), true)
+  assert.equal(isSensitiveDrillKey("publicKeyThumbprint"), false)
 })

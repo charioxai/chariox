@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: AGPL-3.0-only
+import { redactDrillSecretText } from "./lib/drill-secrets.mjs"
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 import { isProviderEnvKey } from "../../../scripts/lib/provider-registry.mjs"
 import { dockerLabels, drillEnvironment, drillOwner } from "../../../scripts/lib/drill-docker-owner.mjs"
 import { bindProviderMcpFixture, PROVIDER_MCP_FIXTURE_MODEL } from './lib/provider-mcp-fixture.mjs'
@@ -6,7 +9,7 @@ import { spawnOwned, signalOwnedProcessGroup } from "../../kernel/slice-linux-do
 // MP-07/MP-08/MP-10/MP-11: owned local repetition evidence; no fresh-machine closure.
 import assert from 'node:assert/strict'
 import {execFile} from 'node:child_process'
-import {randomUUID,createHash} from 'node:crypto'
+import {createHash} from 'node:crypto'
 import {createWriteStream,constants as fsConstants} from 'node:fs'
 import {readFile,writeFile,appendFile,mkdir,mkdtemp,readdir,rm,stat,chmod,open} from 'node:fs/promises'
 import http from 'node:http'
@@ -181,10 +184,11 @@ try{
  await writeFile(`${root}/home/config.toml`,`version = 1\n[state]\npath = "${root}/state.db"\n[slices]\nroot = "${root}/slices"\n[slices.linux]\ndocker_image = "${image}"\nbuild_image = "never"\nmemory_mb = 2048\ncpus = "1"\nscreen_width = 1280\nscreen_height = 800\n`)
  const ports=[];for(let i=0;i<5;i++)ports.push(await freePort())
  ports.forEach(port=>ownedPorts.add(port))
- const daemonId=`${runId}-home`,machineId=`${runId}-machine`,issuer=`${runId}-issuer`,secret=randomUUID()
- const mint=(subject,kind)=>roomDrillRelayToken({issuer,secret,machineId,subject,subjectKind:kind,actions:kind==='kernel'?['daemon_register','daemon_heartbeat','packet_route','peer_request','peer_event']:['client_metadata_read','client_connect','packet_route'],userId:'local',minimumLifetimeMs:4*3600000,env:{}})
+ const daemonId=`${runId}-home`,machineId=`${runId}-machine`,issuer=`${runId}-issuer`
+ const testIssuer=relayTestIssuer({audience:`ws://127.0.0.1:${ports[4]}`,realms:"local-dev"})
+ const mint=(subject,kind,publicKeyThumbprint)=>roomDrillRelayToken({issuer,testIssuer,publicKeyThumbprint,machineId,subject,subjectKind:kind,actions:kind==='kernel'?['daemon_register','daemon_heartbeat','packet_route','peer_request','peer_event']:['client_metadata_read','client_connect','packet_route'],userId:'local',minimumLifetimeMs:4*3600000,env:{}})
  const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!isProviderEnvKey(k,['CHARIOX_','OPENAI_','ANTHROPIC_'])&&!/TOKEN|SECRET|CREDENTIAL|AUTH|API_KEY/i.test(k)))
- Object.assign(env,{...drillEnvironment(drillRun),HOME:root,CHARIOX_HOME:`${root}/home`,CHARIOX_LOG_DIR:`${root}/logs`,XDG_CONFIG_HOME:`${root}/config`,XDG_STATE_HOME:`${root}/xdg-state`,XDG_CACHE_HOME:`${root}/cache`,CHARIOX_KERNEL_PORT:String(ports[0]),CHARIOX_MCP_PORT:String(ports[1]),CHARIOX_CODEX_PORT:String(ports[2]),CHARIOX_OPENCODE_PORT:String(ports[3]),CHARIOX_RELAY_PORT:String(ports[4]),CHARIOX_RELAY_HOST:'127.0.0.1',CHARIOX_RELAY_URL:`ws://127.0.0.1:${ports[4]}`,CHARIOX_RELAY_TOKEN:mint(daemonId,'kernel'),CHARIOX_RELAY_SCOPED_ISSUER:issuer,CHARIOX_RELAY_SCOPED_HMAC_SECRET:secret,CHARIOX_DAEMON_ID:daemonId,CHARIOX_DAEMON_ALIAS:daemonId,CHARIOX_MACHINE_ID:machineId,CHARIOX_MACHINE_ALIAS:machineId,CHARIOX_DAEMON_SOCKET:`${root}/daemon.sock`,CHARIOX_SESSION_HISTORY_DIR:`${root}/history`,CHARIOX_SLICE_DOCKER_PROVISIONER:`${process.env.LOOPS_PROVISIONER_ROOT??repo}/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh`,CHARIOX_SLICE_DOCKER_PIDS_LIMIT:'1024',DOCKER_HOST:'unix:///var/run/docker.sock',DOCKER_CONFIG:`${root}/docker-config`})
+ Object.assign(env,{...drillEnvironment(drillRun),HOME:root,CHARIOX_HOME:`${root}/home`,CHARIOX_LOG_DIR:`${root}/logs`,XDG_CONFIG_HOME:`${root}/config`,XDG_STATE_HOME:`${root}/xdg-state`,XDG_CACHE_HOME:`${root}/cache`,CHARIOX_KERNEL_PORT:String(ports[0]),CHARIOX_MCP_PORT:String(ports[1]),CHARIOX_CODEX_PORT:String(ports[2]),CHARIOX_OPENCODE_PORT:String(ports[3]),CHARIOX_RELAY_PORT:String(ports[4]),CHARIOX_RELAY_HOST:'127.0.0.1',CHARIOX_RELAY_URL:`ws://127.0.0.1:${ports[4]}`,CHARIOX_RELAY_TOKEN:mint(daemonId,'kernel'),CHARIOX_RELAY_SCOPED_ISSUER:issuer,...testIssuer.env,CHARIOX_DAEMON_ID:daemonId,CHARIOX_DAEMON_ALIAS:daemonId,CHARIOX_MACHINE_ID:machineId,CHARIOX_MACHINE_ALIAS:machineId,CHARIOX_DAEMON_SOCKET:`${root}/daemon.sock`,CHARIOX_SESSION_HISTORY_DIR:`${root}/history`,CHARIOX_SLICE_DOCKER_PROVISIONER:`${process.env.LOOPS_PROVISIONER_ROOT??repo}/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh`,CHARIOX_SLICE_DOCKER_PIDS_LIMIT:'1024',DOCKER_HOST:'unix:///var/run/docker.sock',DOCKER_CONFIG:`${root}/docker-config`})
  relayChild=launch(relayBinary,env,'relay')
  kernelChild=launch(kernel,env,'kernel')
  local=await wait(async()=>{const c=new LocalIpcClient(`ws://127.0.0.1:${ports[0]}/kernel`);try{await c.send(r.listSessionsRequest());return c}catch{await c.close();return false}},'kernel readiness')
@@ -224,14 +228,13 @@ try{
  await gate('concurrent-and-reconnect',async()=>{
   env.LOOPS_RELAY_TOKEN=mint(`${runId}-tui`,'client')
   await startTui('local',env,`ws://127.0.0.1:${ports[0]}/kernel`,daemonId);await startTui('remote',env,null,daemonId)
-  const {bindLocalRoomWebRelayToken}=await import(pathToFileURL(`${cloud}/scripts/lib/room-web-companion-token.mjs`))
   webServer=http.createServer(async(req,res)=>{try{
    if(req.url==='/loops/bootstrap'){
     let body='';for await(const chunk of req)body+=chunk;const input=JSON.parse(body||'{}')
     const webClientId=`${runId}-web-${input.publicKeyThumbprint?.slice(0,24)??'unbound'}`
-    let token=mint(webClientId,'client')
+    const token=mint(webClientId,'client',input.publicKeyThumbprint)
     await appendFile(`${evidence}/web-bootstrap-public-pins.jsonl`,JSON.stringify({mpItems,at:new Date().toISOString(),webClientId,publicKeyThumbprint:input.publicKeyThumbprint??null})+'\n')
-    if(input.publicKeyThumbprint){await send(r.recordPairedClientRequest(webClientId,input.publicKeyThumbprint,'loops-web'));token=bindLocalRoomWebRelayToken({relayToken:token,relayScopedSecret:secret,relayScopedIssuer:issuer},input.publicKeyThumbprint)}
+    if(input.publicKeyThumbprint){await send(r.recordPairedClientRequest(webClientId,input.publicKeyThumbprint,'loops-web'))}
     res.setHeader('content-type','application/json');res.end(JSON.stringify({relayUrl:env.CHARIOX_RELAY_URL,relayToken:token,relayTokenExpiresAt:new Date(Date.now()+3600000).toISOString(),target:{kernelRef:daemonId,daemonId,daemonAlias:daemonId,machineId,status:'ONLINE',localDaemonProtocolVersion:370},profile:{userId:'local',accountId:'local-dev-account',realmId:'local-dev'}}));return
    }
    const pathname=new URL(req.url,'http://localhost').pathname
@@ -342,7 +345,7 @@ finally{
  const cleanupErrors=['containers','volumes','images','ownedPids','listeners'].filter(k=>after[k]?.length)
  await write('result',{runId,status:failures.length||cleanupErrors.length?'RED':'GREEN',gates,failures,cleanupErrors,scope:process.env.LOOPS_RUN_SCOPE??'provider-free ordinary signed B; no MP item closes',root,finishedAt:new Date().toISOString()})
  // Publish only owned kernel/relay logs; synthetic tokens are never emitted intentionally.
- for(const name of ['kernel','relay']){const log=await readFile(`${root}/${name}.log`,'utf8').catch(()=>'');const safe=log.replace(/chariox-scoped-v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,'[REDACTED]');await writeFile(`${evidence}/${name}.log`,safe,{mode:0o600})}
+ for(const name of ['kernel','relay']){const log=await readFile(`${root}/${name}.log`,'utf8').catch(()=>'');const safe=redactDrillSecretText(log);await writeFile(`${evidence}/${name}.log`,safe,{mode:0o600})}
  if(!cleanupErrors.length)await rm(root,{recursive:true,force:true})
  process.exitCode=failures.length||cleanupErrors.length?1:0
 }
