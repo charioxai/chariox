@@ -179,16 +179,7 @@ pub fn compile_workflow_code_source_with_parameters_and_schema_import_root(
             }
             return Err(crate::DaemonError::LocalTransport {
                 operation: "workflow_code.compile",
-                message: format!(
-                    "Node workflow-code compiler failed with status {}: {}{}",
-                    output.status,
-                    stderr.trim(),
-                    if stdout.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!("\nstdout: {}", stdout.trim())
-                    }
-                ),
+                message: format_compiler_exit_error(output.status, &stderr, &stdout),
             });
         }
 
@@ -246,6 +237,37 @@ pub fn compile_workflow_code_source_with_parameters_and_schema_import_root(
         operation: "workflow_code.compile",
         message: "schema imports exceed configured resolution limit".into(),
     })
+}
+
+fn is_bwrap_namespace_denial(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    let mentions_bwrap_namespace = lower.contains("bwrap:")
+        && (lower.contains("namespace") || lower.contains("uid map") || lower.contains("gid map"));
+    let mentions_denial = lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("no permissions to create");
+    mentions_bwrap_namespace && mentions_denial
+}
+
+fn format_compiler_exit_error(
+    status: std::process::ExitStatus,
+    stderr: &str,
+    stdout: &str,
+) -> String {
+    let stderr_trimmed = stderr.trim();
+    if is_bwrap_namespace_denial(stderr_trimmed) {
+        return format!(
+            "isolated workflow-code compiler requires Linux Bubblewrap user namespaces, which this sandbox or host restricts ({stderr_trimmed}); run outside a nested sandbox (for example, in an unconfined host process or systemd unit) on a host where /usr/bin/bwrap may create user namespaces"
+        );
+    }
+    format!(
+        "Node workflow-code compiler failed with status {status}: {stderr_trimmed}{}",
+        if stdout.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\nstdout: {}", stdout.trim())
+        }
+    )
 }
 
 /// Holds a compilation whose source contains an installed marker until the test
@@ -434,4 +456,50 @@ fn row253_exited_due_to_cpu_cap_distinguishes_rlimit_cpu_from_other_kills() {
         Some(Duration::from_millis(5_000)),
         2
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn row97_compiler_exit_error_explains_bwrap_namespace_denial_and_where_to_run() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let exit_one = std::process::ExitStatus::from_raw(1 << 8);
+    for stderr in [
+        "bwrap: Creating new namespace failed: Operation not permitted\n",
+        "bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.\n",
+        "bwrap: setting up uid map: Permission denied\n",
+    ] {
+        let message = format_compiler_exit_error(exit_one, stderr, "");
+        assert!(
+            message.contains("Bubblewrap user namespaces"),
+            "missing cause in: {message}"
+        );
+        assert!(
+            message.contains("unconfined host process or systemd unit"),
+            "missing where-to-run guidance in: {message}"
+        );
+        assert!(
+            message.contains("on a host where /usr/bin/bwrap may create user namespaces"),
+            "missing bwrap host requirement in: {message}"
+        );
+        assert!(
+            !message.contains("install-root.sh"),
+            "must not point to unrelated browser AppArmor installer: {message}"
+        );
+        assert!(
+            message.contains(stderr.trim()),
+            "missing underlying bwrap detail in: {message}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn row97_compiler_exit_error_preserves_ordinary_compiler_failures() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let exit_one = std::process::ExitStatus::from_raw(1 << 8);
+    let message = format_compiler_exit_error(exit_one, "SyntaxError: Unexpected token", "partial");
+    assert!(message.starts_with("Node workflow-code compiler failed with status "));
+    assert!(message.contains("SyntaxError: Unexpected token"));
+    assert!(message.contains("stdout: partial"));
+    assert!(!message.contains("Bubblewrap user namespaces"));
 }
