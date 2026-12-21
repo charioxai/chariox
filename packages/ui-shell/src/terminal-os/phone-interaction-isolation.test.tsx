@@ -11840,9 +11840,20 @@ test("1394 Wave 122: usePhoneNavigation avoids extra renders on Home return and 
 })
 
 test("1394 Wave 124: Desk/Dock touchstart preloads built-in feature chunks and ChunkedWindow fetches NotificationCenter in parallel", async () => {
-  const { preloadPhoneFeatureChunk } = await import("./programs/program-windows-chunk.js")
+  const { phoneFeaturePreloadTarget, preloadPhoneFeatureChunk } = await import("./programs/program-windows-chunk.js")
+  const { dockApps } = await import("./dock-apps.js")
   const { setNotificationCenterImportForTests } = await import("./notification-center/notification-center-chunk.js")
   const { readFileSync } = await import("node:fs")
+
+  const roomsTile = dockApps.find(app => app.label === "Rooms")
+  assert.strictEqual(roomsTile?.id, "room")
+  assert.strictEqual(phoneFeaturePreloadTarget(roomsTile?.id), "room", "Rooms tile ID ('room') routes to loadRoomWindows instead of falling through to loadWindows")
+  assert.strictEqual(phoneFeaturePreloadTarget("desktop"), null)
+  assert.strictEqual(phoneFeaturePreloadTarget("settings"), "settings")
+  assert.strictEqual(phoneFeaturePreloadTarget("workflows"), "workflows")
+  assert.strictEqual(phoneFeaturePreloadTarget("apps"), "apps")
+  assert.strictEqual(phoneFeaturePreloadTarget("notifications"), "notifications")
+  assert.strictEqual(phoneFeaturePreloadTarget("store"), "windows")
 
   let ncLoads = 0
   setNotificationCenterImportForTests(async () => {
@@ -11851,7 +11862,8 @@ test("1394 Wave 124: Desk/Dock touchstart preloads built-in feature chunks and C
   })
   try {
     preloadPhoneFeatureChunk("desktop")
-    assert.strictEqual(ncLoads, 0, "desktop tile must not trigger NotificationCenter chunk preload")
+    preloadPhoneFeatureChunk(roomsTile?.id)
+    assert.strictEqual(ncLoads, 0, "desktop/room tiles must not trigger NotificationCenter chunk preload")
     preloadPhoneFeatureChunk("notifications")
     assert.strictEqual(ncLoads, 1, "notifications touchstart preloads NotificationCenter chunk immediately")
     preloadPhoneFeatureChunk("notifications")
@@ -11865,5 +11877,6 @@ test("1394 Wave 124: Desk/Dock touchstart preloads built-in feature chunks and C
   const chunkSource = readFileSync(new URL("../../src/terminal-os/programs/program-windows-chunk.tsx", import.meta.url), "utf8")
   assert.match(desktopSource, /preloadPhoneFeatureChunk\(feature\)/)
   assert.match(dockSource, /preloadPhoneFeatureChunk\(feature\)/)
+  assert.match(chunkSource, /target === "room"/)
   assert.match(chunkSource, /cached === "notifications" && !readyNotificationCenter\(\)/)
 })

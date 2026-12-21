@@ -18,17 +18,25 @@ const settings = deferredChunk("settings", () => withWindowDecoders(import("./se
 export const loadWindows = windows.load
 export const loadSettingsWindow = settings.load
 
+/** Resolves the lazy chunk target for a built-in Desk/Dock tile ID (`dock-apps.ts` uses `"room"` for Rooms). */
+export function phoneFeaturePreloadTarget(feature: string | undefined): "settings" | "room" | "workflows" | "apps" | "notifications" | "files" | "terminal" | "windows" | null {
+  if (!feature || feature === "desktop") return null
+  if (feature === "settings" || feature === "room" || feature === "workflows" || feature === "apps" || feature === "notifications" || feature === "files" || feature === "terminal") return feature
+  return "windows"
+}
+
 /** Starts fetching the lazy chunk(s) for a built-in Desk/Dock tile on touchstart so cold taps overlap chunk load with finger dwell (Row 1394). */
 export function preloadPhoneFeatureChunk(feature: string | undefined): void {
-  if (!feature || feature === "desktop") return
-  if (feature === "settings") { void loadSettingsWindow().catch(() => {}); return }
-  if (feature === "rooms") { void loadRoomWindows().catch(() => {}); return }
-  if (feature === "workflows") { void loadWorkflowWindows().catch(() => {}); return }
-  if (feature === "apps") { void loadAppsLauncher().catch(() => {}); return }
+  const target = phoneFeaturePreloadTarget(feature)
+  if (!target) return
+  if (target === "settings") { void loadSettingsWindow().catch(() => {}); return }
+  if (target === "room") { void loadRoomWindows().catch(() => {}); return }
+  if (target === "workflows") { void loadWorkflowWindows().catch(() => {}); return }
+  if (target === "apps") { void loadAppsLauncher().catch(() => {}); return }
   void loadWindows().catch(() => {})
-  if (feature === "notifications" && !readyNotificationCenter()) void loadNotificationCenter().catch(() => {})
-  else if (feature === "files" && filesBrowserChunk.state() === "loading") void filesBrowserChunk.load().catch(() => {})
-  else if (feature === "terminal") void loadRoomTerminal().catch(() => {})
+  if (target === "notifications" && !readyNotificationCenter()) void loadNotificationCenter().catch(() => {})
+  else if (target === "files" && filesBrowserChunk.state() === "loading") void filesBrowserChunk.load().catch(() => {})
+  else if (target === "terminal") void loadRoomTerminal().catch(() => {})
 }
 
 /** Returns the shell's FilesRegistry once the deferred windows chunk has loaded, keeping Files out of the cold Room bundle. */
