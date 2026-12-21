@@ -364,7 +364,11 @@ async fn remote_created_session_records_caller_as_owner_and_default_agent_owner(
         .await
         .expect("remote create session should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         other => panic!("unexpected create session response: {other:?}"),
     };
 

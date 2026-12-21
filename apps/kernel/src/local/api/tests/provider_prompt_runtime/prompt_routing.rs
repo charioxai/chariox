@@ -10,7 +10,11 @@ fn local_request_api_rejects_config_updates_for_native_tui_provider_agents() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
 
@@ -155,7 +159,11 @@ fn focusing_another_agent_during_a_prompt_keeps_the_working_run_active() {
         ))
         .expect("session should be created")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let attachment = match harness
@@ -345,7 +353,11 @@ fn spawning_agent_during_active_prompt_keeps_snapshot_on_working_run() {
         ))
         .expect("session should be created")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let attachment = match harness
@@ -443,7 +455,11 @@ fn local_request_api_auto_launches_provider_run_for_prompt() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let prompt_agent = harness.spawn_workflow_test_agent(session.id(), "prompt-agent");
@@ -499,7 +515,11 @@ fn local_request_api_rejects_prompt_for_unavailable_provider_account() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let unavailable_account = harness.with_app(|app| {
@@ -615,7 +635,11 @@ fn local_request_api_rejects_prompt_for_fresh_exhausted_provider_account() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let exhausted_account = harness.with_app(|app| {
@@ -756,7 +780,11 @@ fn local_request_api_rejects_new_prompt_when_busy_agent_account_becomes_unavaila
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let account = harness.with_app(|app| {
@@ -953,7 +981,11 @@ fn direct_prompt_completion_resolves_unfocused_single_active_agent() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let prompt_agent = harness.spawn_workflow_test_agent(session.id(), "prompt-agent");
@@ -1030,7 +1062,11 @@ fn direct_prompt_cancel_resolves_unfocused_single_active_agent() {
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let prompt_agent = harness.spawn_workflow_test_agent(session.id(), "prompt-agent");
@@ -1119,7 +1155,11 @@ fn direct_prompt_cancel_uses_explicit_target_agent_when_multiple_agents_are_acti
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("unexpected local response"),
     };
     let prompt_agent = harness.spawn_workflow_test_agent(session.id(), "prompt-agent");

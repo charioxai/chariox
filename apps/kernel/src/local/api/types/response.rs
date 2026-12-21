@@ -173,7 +173,7 @@ pub enum LocalDaemonResponse {
     AppFolderGrantRevoked { installation_id: String, grant_id: String, },
     AppHostActionAccepted { operation_id: String, action: AppHostAction, },
     AppInboxOccurrenceAccepted { installation_id: String, route_id: String, occurrence_id: String, duplicate: bool, },
-    SessionCreated { session: RuntimeSession, agent: AgentInstance, #[serde(default, skip_serializing_if = "Option::is_none")] event_subscription_error: Option<EventKernelIssue>, },
+    SessionCreated { session: RuntimeSession, #[serde(default, skip_serializing_if = "Option::is_none")] agent: Option<AgentInstance>, #[serde(default, skip_serializing_if = "Option::is_none")] event_subscription_error: Option<EventKernelIssue>, },
     SessionAttached { attachment: RuntimeAttachment, },
     SessionViewAttached {
         attachment: RuntimeAttachment,

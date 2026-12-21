@@ -171,9 +171,11 @@ async fn row_1144_archived_rooms_headless_list_and_restore_match_person_state() 
             .with_alias("archived-target"),
     );
     let (room_b_id, room_b_agent_id) = match f.person_request(create_req).await.unwrap() {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => {
-            (session.id().to_string(), agent.id().to_string())
-        }
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session.id().to_string(), agent.id().to_string()),
         other => panic!("unexpected create response: {other:?}"),
     };
 

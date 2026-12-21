@@ -15,6 +15,7 @@ export function createSessionRequest(
   worktreePlacement?: Record<string, unknown> | null,
   projectSelection?: SessionProjectSelection | null,
   setup?: RoomSetupRequest | null,
+  noDefaultAgent?: boolean,
 ) {
   return {
     CreateSession: {
@@ -28,6 +29,7 @@ export function createSessionRequest(
       ...(workspaceLiveSyncMode ? { workspace_live_sync_mode: workspaceLiveSyncModeProtocolValue(workspaceLiveSyncMode) } : {}),
       ...(projectSelection ? { project_selection: projectSelection } : {}),
       ...(setup ? { setup } : {}),
+      ...(noDefaultAgent ? { no_default_agent: true } : {}),
     },
   }
 }

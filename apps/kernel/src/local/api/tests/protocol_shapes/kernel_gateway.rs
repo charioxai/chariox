@@ -299,7 +299,7 @@ fn created_work_keeps_its_ids_and_separate_event_failure_on_the_wire() {
     for mut response in [
         LocalDaemonResponse::SessionCreated {
             session,
-            agent: agent.clone(),
+            agent: Some(agent.clone()),
             event_subscription_error: None,
         },
         LocalDaemonResponse::AgentSpawned {

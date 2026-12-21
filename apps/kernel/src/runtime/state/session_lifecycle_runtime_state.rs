@@ -35,6 +35,18 @@ impl KernelRuntimeState {
                 message: "room setup runs on this kernel's own folder; create the Room on the kernel that holds the folder".to_string(),
             });
         }
+        if request.no_default_agent && setup.is_some() {
+            return Err(DaemonError::LocalTransport {
+                operation: "session.create",
+                message: "no_default_agent cannot be combined with room setup; setup runs on the Room's default agent".to_string(),
+            });
+        }
+        if request.no_default_agent && (slice_ref.is_some() || kernel_ref.is_some()) {
+            return Err(DaemonError::LocalTransport {
+                operation: "session.create",
+                message: "no_default_agent cannot be combined with slice_ref or kernel_ref; create the Room without a default agent and spawn the placed agent instead".to_string(),
+            });
+        }
         if request.metaagent {
             return Err(DaemonError::LocalTransport {
                 operation: "session.create",
@@ -113,8 +125,14 @@ impl KernelRuntimeState {
                 unpublished_session.as_mut(),
             )
             .await;
-        if let (LocalDaemonResponse::SessionCreated { session, agent, .. }, Some(setup)) =
-            (&response, setup)
+        if let (
+            LocalDaemonResponse::SessionCreated {
+                session,
+                agent: Some(agent),
+                ..
+            },
+            Some(setup),
+        ) = (&response, setup)
         {
             if published.is_ok() {
                 self.spawn_room_setup(session.id(), agent.id(), setup);
@@ -157,7 +175,7 @@ impl KernelRuntimeState {
                     publication_progress.project_created =
                         !existing_project_ids.contains(project.id());
                 }
-                if let Some(slice_ref) = slice_ref {
+                if let (Some(slice_ref), Some(agent)) = (slice_ref, agent.as_ref()) {
                     let session_id = session.id().to_string();
                     let agent_id = agent.id().to_string();
                     let slice = self
@@ -178,8 +196,10 @@ impl KernelRuntimeState {
                 }
                 let mut payload = serde_json::json!({
                     "session": session,
-                    "default_agent": agent,
                 });
+                if let Some(agent) = agent {
+                    payload["default_agent"] = serde_json::json!(agent);
+                }
                 if let Some(project) = project {
                     payload["project"] = serde_json::json!(project);
                 }
@@ -263,7 +283,7 @@ impl KernelRuntimeState {
         Ok((
             LocalDaemonResponse::SessionCreated {
                 session,
-                agent,
+                agent: Some(agent),
                 event_subscription_error: None,
             },
             unpublished_session,
@@ -375,7 +395,7 @@ impl KernelRuntimeState {
         Ok((
             LocalDaemonResponse::SessionCreated {
                 session,
-                agent,
+                agent: Some(agent),
                 event_subscription_error: None,
             },
             unpublished_session,
@@ -1781,7 +1801,11 @@ mod tests {
         let runtime = runtime_state_for_rollback_test().await;
         let config = runtime.app.lock().await.config().clone();
         let worktree = crate::test_support::TestWorktree::new("active-turn-restart");
-        let LocalDaemonResponse::SessionCreated { session, agent, .. } = runtime
+        let LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } = runtime
             .create_session_response(worktree.session_request())
             .await
             .unwrap()
@@ -2365,11 +2389,14 @@ mod tests {
             .expect("session snapshot should refresh");
         let response = LocalDaemonResponse::SessionCreated {
             session,
-            agent,
+            agent: Some(agent),
             event_subscription_error: None,
         };
         let mut guard = UnpublishedSessionGuard::new(&runtime.owned.session_store, &session_id);
-        let LocalDaemonResponse::SessionCreated { agent, .. } = &response else {
+        let LocalDaemonResponse::SessionCreated {
+            agent: Some(agent), ..
+        } = &response
+        else {
             unreachable!("test response is session.created");
         };
         guard.track_agent(agent);
@@ -2610,6 +2637,132 @@ mod tests {
                 .unwrap()
                 .last_activity_at_ms(),
             ended
+        );
+    }
+
+    #[tokio::test]
+    async fn row1291_create_session_no_default_agent_spawns_zero_agents_replays_cleanly_and_focuses_spawned_agent(
+    ) {
+        let worktree = crate::test_support::TestWorktree::new("row1291-no-default-agent");
+        let config = crate::config::DaemonConfig::for_tests();
+        let app = crate::DaemonApp::bootstrap(config.clone()).unwrap();
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            16,
+        );
+        let runtime = router.runtime_state();
+        let response = runtime
+            .create_session_response(
+                worktree
+                    .session_request()
+                    .with_alias("dedicated")
+                    .with_no_default_agent(true),
+            )
+            .await
+            .unwrap();
+        let LocalDaemonResponse::SessionCreated { session, agent, .. } = response else {
+            panic!("expected SessionCreated");
+        };
+        assert!(agent.is_none(), "no default idle agent should be spawned");
+        assert!(session.agents().is_empty());
+        assert!(session.focused_agent_id().is_none());
+        assert!(runtime.session_agents(session.id()).is_empty());
+
+        let created_events = runtime
+            .durable_state_store()
+            .load_events_by_kind("session.created")
+            .unwrap();
+        let created_event = created_events
+            .iter()
+            .find(|event| event.subject_id.as_deref() == Some(session.id()))
+            .expect("session.created event must exist");
+        assert!(
+            created_event.payload.get("default_agent").is_none(),
+            "session.created durable event must omit default_agent when no_default_agent is set"
+        );
+        let session_id = session.id().to_string();
+        let owner_user_id = session.owner_user_id().to_string();
+        drop(runtime);
+        drop(router);
+
+        // Durable replay on restart must restore the empty Room cleanly without crashing.
+        let replayed = crate::DaemonApp::bootstrap(config).unwrap();
+        let restored = replayed.sessions().get_session(&session_id).unwrap();
+        assert_eq!(restored.alias(), Some("dedicated"));
+        assert!(replayed.agents().get_session_agents(&session_id).is_empty());
+
+        // Spawning a specific agent (even after restart replay) leaves ONLY that agent, focused.
+        let replayed_router =
+            crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+                std::sync::Arc::new(tokio::sync::Mutex::new(replayed)),
+                16,
+            );
+        let replayed_runtime = replayed_router.runtime_state();
+        let spawned = replayed_runtime
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&session_id, "dev-stub")
+                    .with_alias("specialist")
+                    .with_owner_user_id(owner_user_id),
+            )
+            .await
+            .unwrap();
+        let after = replayed_runtime.session_agents(&session_id);
+        assert_eq!(
+            after.len(),
+            1,
+            "only the spawned agent should exist: {after:?}"
+        );
+        assert_eq!(after[0].id(), spawned.id());
+        assert_eq!(after[0].alias(), Some("specialist"));
+        let snapshot = replayed_runtime
+            .session_snapshot(&session_id)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.focused_agent_id(), Some(spawned.id()));
+    }
+
+    #[tokio::test]
+    async fn row1291_create_session_no_default_agent_rejects_setup_and_remote_placement() {
+        let worktree = crate::test_support::TestWorktree::new("row1291-no-default-reject");
+        let app = crate::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            16,
+        );
+        let runtime = router.runtime_state();
+
+        let with_setup = runtime
+            .create_session_response(
+                worktree
+                    .session_request()
+                    .with_no_default_agent(true)
+                    .with_setup(crate::session::RoomSetupRequest {
+                        git_init: true,
+                        new_worktree: false,
+                        publish: false,
+                    }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            with_setup.contains("no_default_agent") && with_setup.contains("setup"),
+            "{with_setup}"
+        );
+
+        let with_kernel = runtime
+            .create_session_response(
+                worktree
+                    .session_request()
+                    .with_no_default_agent(true)
+                    .with_kernel_ref("remote-kernel"),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            with_kernel.contains("no_default_agent") && with_kernel.contains("kernel_ref"),
+            "{with_kernel}"
         );
     }
 }

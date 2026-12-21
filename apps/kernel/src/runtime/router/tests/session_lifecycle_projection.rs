@@ -767,7 +767,11 @@ async fn live_hidden_session_can_be_deleted_by_exact_id_and_cleans_up_runtime_st
         .await
         .expect("hidden session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => {
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => {
             assert!(session.is_hidden());
             assert_ne!(session.status(), crate::session::SessionStatus::Ended);
             (session.id().to_string(), agent.id().to_string())

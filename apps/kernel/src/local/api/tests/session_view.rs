@@ -360,7 +360,11 @@ fn row325_late_session_view_attach_receives_pre_existing_turnless_notices() {
         .dispatch(LocalDaemonRequest::CreateSession(request))
         .unwrap()
     {
-        LocalDaemonResponse::SessionCreated { session, agent, .. } => (session, agent),
+        LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } => (session, agent),
         _ => panic!("expected session"),
     };
     let store = harness.with_app(|app| app.operational_history_store());

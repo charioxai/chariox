@@ -422,3 +422,212 @@ async fn rc6() {
         world.other_room
     );
 }
+
+#[test]
+fn row1291_room_create_no_default_agent_leaves_only_spawned_agent() {
+    run_large_stack_async_test("row1291-room-create-no-default", || async {
+        let world = world("row1291-room-create-no-default").await;
+        let created = room_command(
+            &world,
+            "a",
+            "room create --name Dedicated --no-default-agent --provider dev-stub",
+        )
+        .await;
+        assert!(created.ok, "{created:?}");
+        let id = created_room(&created);
+        assert!(
+            world
+                .app
+                .lock()
+                .await
+                .agents()
+                .get_session_agents(&id)
+                .is_empty(),
+            "room create --no-default-agent must not spawn an idle default agent"
+        );
+        let spawned = room_command(
+            &world,
+            "a",
+            &format!("agent spawn specialist --provider dev-stub --room {id}"),
+        )
+        .await;
+        assert!(spawned.ok, "{spawned:?}");
+        let agents = world.app.lock().await.agents().get_session_agents(&id);
+        assert_eq!(
+            agents.len(),
+            1,
+            "only the requested agent should exist: {agents:?}"
+        );
+        assert_eq!(agents[0].alias(), Some("specialist"));
+    });
+}
+
+#[test]
+fn row1291_room_creator_deletes_default_idle_agent_even_with_lower_permission() {
+    run_large_stack_async_test("row1291-creator-delete-ownership", || async {
+        let mut world = world("row1291-creator-delete-ownership").await;
+        let low = {
+            let mut app = world.app.lock().await;
+            let owner = app
+                .sessions()
+                .get_session(&world.room)
+                .unwrap()
+                .owner_user_id()
+                .to_string();
+            crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    CreateAgentRequest::new(&world.room, "dev-stub")
+                        .with_alias("low-creator")
+                        .with_owner_user_id(owner)
+                        .with_permission_level_override(
+                            crate::provider::AgentPermissionLevel::Required,
+                        )
+                        .with_execution_mode_override(crate::provider::AgentExecutionMode::Plan),
+                )
+                .unwrap()
+        };
+        let low_token = launch(&world.app, &world.room, low.id()).await;
+        world.tokens.insert("low", low_token);
+
+        // `low` creates a Room whose default idle agent inherits the Room's default permissions.
+        let created = room_command(
+            &world,
+            "low",
+            "room create --name Elevated --provider dev-stub",
+        )
+        .await;
+        assert!(created.ok, "{created:?}");
+        let id = created_room(&created);
+        let default_agents = world.app.lock().await.agents().get_session_agents(&id);
+        assert_eq!(default_agents.len(), 1, "{default_agents:?}");
+        let idle = &default_agents[0];
+
+        // Cross-room ListAgents and ListDescendants (used by `chariox agent delete --session`)
+        // plus DestroyAgent are admitted for the Room's creator.
+        assert!(world
+            .router
+            .runtime_state()
+            .authorize_room_agent_request(
+                low.id(),
+                &LocalDaemonRequest::ListAgents(crate::local::ListAgentsRequest {
+                    session_id: id.clone(),
+                }),
+            )
+            .is_ok());
+        assert!(world
+            .router
+            .runtime_state()
+            .authorize_room_agent_request(
+                low.id(),
+                &LocalDaemonRequest::ListDescendants(crate::local::ListDescendantsRequest {
+                    session_id: id.clone(),
+                    agent_id: idle.id().into(),
+                }),
+            )
+            .is_ok());
+
+        let deleted = room_command(
+            &world,
+            "low",
+            &format!("agent delete {} --room {id}", idle.id()),
+        )
+        .await;
+        assert!(
+            deleted.ok,
+            "Room creator must be able to remove its Room's default idle agent: {deleted:?}"
+        );
+        assert!(
+            world
+                .app
+                .lock()
+                .await
+                .agents()
+                .get_session_agents(&id)
+                .is_empty(),
+            "default idle agent must be gone"
+        );
+
+        // A guest/other-owner agent still cannot list or inspect agents in that Room.
+        let guest = {
+            let mut app = world.app.lock().await;
+            crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    CreateAgentRequest::new(&world.room, "dev-stub")
+                        .with_alias("guest-observer")
+                        .with_owner_user_id("other-owner"),
+                )
+                .unwrap()
+        };
+        assert!(world
+            .router
+            .runtime_state()
+            .authorize_room_agent_request(
+                guest.id(),
+                &LocalDaemonRequest::ListAgents(crate::local::ListAgentsRequest {
+                    session_id: id.clone(),
+                }),
+            )
+            .is_err());
+    });
+}
+
+#[test]
+fn row1291_agent_delete_accepts_room_with_local_kernel_and_rejects_guest_remote_kernel() {
+    run_large_stack_async_test("row1291-delete-kernel-flag", || async {
+        let mut world = world("row1291-delete-kernel-flag").await;
+        let local_kernel = world.app.lock().await.config().daemon_id.clone();
+        let created = room_command(
+            &world,
+            "a",
+            "room create --name WithKernelFlag --provider dev-stub",
+        )
+        .await;
+        assert!(created.ok, "{created:?}");
+        let id = created_room(&created);
+        let idle = world.app.lock().await.agents().get_session_agents(&id)[0]
+            .id()
+            .to_string();
+
+        let deleted = room_command(
+            &world,
+            "a",
+            &format!("agent delete {idle} --room {id} --kernel {local_kernel}"),
+        )
+        .await;
+        assert!(
+            deleted.ok,
+            "local --kernel on agent delete must succeed: {deleted:?}"
+        );
+        assert!(world
+            .app
+            .lock()
+            .await
+            .agents()
+            .get_session_agents(&id)
+            .is_empty());
+
+        let guest = {
+            let mut app = world.app.lock().await;
+            crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    CreateAgentRequest::new(&world.room, "dev-stub")
+                        .with_alias("guest-del")
+                        .with_owner_user_id("guest"),
+                )
+                .unwrap()
+        };
+        let guest_token = launch(&world.app, &world.room, guest.id()).await;
+        world.tokens.insert("guest-del", guest_token);
+        let refused = room_command(
+            &world,
+            "guest-del",
+            &format!("agent delete agent-1 --room {id} --kernel remote-studio"),
+        )
+        .await;
+        assert!(!refused.ok, "{refused:?}");
+        assert!(
+            error_text(&refused).contains("owner"),
+            "guest remote kernel delete must fail with owner/guest refusal, not usage error: {refused:?}"
+        );
+    });
+}

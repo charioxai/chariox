@@ -311,9 +311,10 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
     MetaCommandDoc {
         name: "room create",
         aliases: &["session create", "session new"],
-        usage: "room create [--name <name>] [--project <project-id>] [--provider <provider> [--model <model>] [--effort <effort>] [--account-profile <profile>]]",
+        usage: "room create [--name <name>] [--project <project-id>] [--no-default-agent] [--provider <provider> [--model <model>] [--effort <effort>] [--account-profile <profile>]]",
         examples: &[
             "room create --name Bench",
+            "room create --name Bench --no-default-agent",
             "room create --name Drill --provider claude --model haiku --account-profile lanes",
         ],
         tags: &["room", "create", "session"],
@@ -323,7 +324,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "owner rooms on this kernel; guests and agents of other owners cannot create rooms",
         routed: true,
-        description: "Create a Room for your owner on this kernel, in the default Project or in `--project <project-id>`, with the working directory of your own Room. `--provider` with `--model`, `--effort` and `--account-profile` set the defaults of the Room's agents. The reply names the new Room's id: start agents in it with `agent spawn --room <room-id>`, and delete Rooms of your owner with `room delete <room-id>`.",
+        description: "Create a Room for your owner on this kernel, in the default Project or in `--project <project-id>`, with the working directory of your own Room. Pass `--no-default-agent` to create the Room without a default idle agent when you are about to spawn a specific agent. `--provider` with `--model`, `--effort` and `--account-profile` set the defaults of the Room's agents. The reply names the new Room's id: start agents in it with `agent spawn --room <room-id>`, and delete Rooms of your owner with `room delete <room-id>`.",
     },
     MetaCommandDoc {
         name: "room delete",
