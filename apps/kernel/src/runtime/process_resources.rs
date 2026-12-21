@@ -186,7 +186,9 @@ const INTERVAL: Duration = Duration::from_millis(250);
 /// Consecutive quiet ticks at full cadence before an idle watcher backs off.
 const IDLE_BACKOFF_TICKS: u8 = 8;
 /// Slowest cadence for a steady workload with no pressure, holds, or disk writes.
-const IDLE_MAX_INTERVAL: Duration = Duration::from_secs(2);
+const IDLE_MAX_INTERVAL: Duration = Duration::from_secs(15);
+/// Maximum exponential shift (2^6 * 250ms = 16s, clamped to `IDLE_MAX_INTERVAL`).
+const IDLE_MAX_BACKOFF_SHIFT: u8 = 6;
 /// Per-process RSS change below which a tick counts as steady.
 const IDLE_RESIDENT_DELTA: u64 = MIB;
 /// Per-command written-bytes change below which a tick counts as steady.
@@ -196,7 +198,7 @@ fn watch_interval(quiet_ticks: u8) -> Duration {
     if quiet_ticks < IDLE_BACKOFF_TICKS {
         return INTERVAL;
     }
-    let shift = u32::from((quiet_ticks - IDLE_BACKOFF_TICKS + 1).min(3));
+    let shift = u32::from((quiet_ticks - IDLE_BACKOFF_TICKS + 1).min(IDLE_MAX_BACKOFF_SHIFT));
     INTERVAL
         .saturating_mul(1u32 << shift)
         .min(IDLE_MAX_INTERVAL)
@@ -978,7 +980,12 @@ impl PreparedDomain {
         let worker = std::thread::Builder::new()
             .name("chariox-process-resources".into())
             .spawn(move || 'watch: loop {
-                let (ended, tick_interval) = match tree.sample() {
+                let sample_result = if quiet_ticks >= IDLE_BACKOFF_TICKS {
+                    tree.sample_idle()
+                } else {
+                    tree.sample()
+                };
+                let (ended, tick_interval) = match sample_result {
                     Ok(samples) => {
                 // A job that left soon after its parent may not be observed yet;
                 // its cgroup still holds it, and ending the watch would kill it.
@@ -1195,7 +1202,7 @@ impl PreparedDomain {
                         if tick_steady && holds_idle && !self.pool.is_busy_for_idle_backoff() {
                             quiet_ticks = quiet_ticks
                                 .saturating_add(1)
-                                .min(IDLE_BACKOFF_TICKS + 3);
+                                .min(IDLE_BACKOFF_TICKS + IDLE_MAX_BACKOFF_SHIFT);
                         } else {
                             quiet_ticks = 0;
                         }
@@ -1258,35 +1265,32 @@ impl PreparedDomain {
                 loop {
                     let remaining =
                         next_sample.saturating_duration_since(std::time::Instant::now());
-                    let command = match stopped.recv_timeout(remaining) {
-                        Ok(command) => {
-                            quiet_ticks = 0;
-                            next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
-                            command
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            tree.terminate();
-                            break 'watch;
-                        }
-                    };
-                    match command {
+                    match stopped.recv_timeout(remaining) {
                         #[cfg(test)]
-                        WatchCommand::PauseSampling { reply, resume } => {
+                        Ok(WatchCommand::PauseSampling { reply, resume }) => {
+                            quiet_ticks = 0;
                             let _ = reply.send(Ok(Vec::new()));
                             let _ = resume.recv();
                             break;
                         }
-                        WatchCommand::Release => released = true,
-                        WatchCommand::FinishEnd(left) => {
+                        Ok(WatchCommand::Release) => {
+                            quiet_ticks = 0;
+                            next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
+                            released = true;
+                        }
+                        Ok(WatchCommand::FinishEnd(left)) => {
+                            quiet_ticks = 0;
+                            next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                             released = true;
                             leftover = Some(left);
                         }
-                    WatchCommand::MemoryStop {
+                    Ok(WatchCommand::MemoryStop {
                         pid,
                         limit_bytes,
                         notice,
-                    } => {
+                    }) => {
+                        quiet_ticks = 0;
+                        next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                         let protection = self.pool.protection();
                         if !protection.memory { continue; }
                         if tree.is_root(pid) {
@@ -1309,14 +1313,18 @@ impl PreparedDomain {
                         }
                         tree.kill(pid);
                     }
-                    WatchCommand::DiskStop { pid, notice } => {
+                    Ok(WatchCommand::DiskStop { pid, notice }) => {
+                        quiet_ticks = 0;
+                        next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                         let protection = self.pool.protection();
                         if !protection.disk { continue; }
                         announce(pid, &notice);
                         tell_stopped(&watched, pid, notice, WaitReason::Disk);
                         tree.kill(pid);
                     }
-                    WatchCommand::Stop { process_id, reply } => {
+                    Ok(WatchCommand::Stop { process_id, reply }) => {
+                        quiet_ticks = 0;
+                        next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                         let result = tree.stop(
                             process_id.as_deref(),
                             || {
@@ -1334,7 +1342,9 @@ impl PreparedDomain {
                         );
                         let _ = reply.send(result);
                     }
-                    WatchCommand::StartNow { process_id, reply } => {
+                    Ok(WatchCommand::StartNow { process_id, reply }) => {
+                        quiet_ticks = 0;
+                        next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                         // A workload memory exhaustion froze: its owner starts it again by hand.
                         let frozen_root = {
                             let observation = watched.lock().unwrap_or_else(|e| e.into_inner());
@@ -1389,7 +1399,9 @@ impl PreparedDomain {
                             Err("the process is not waiting; refresh Health".into())
                         });
                     }
-                    WatchCommand::ExhaustFreeze { pid, freeze, command, message } => {
+                    Ok(WatchCommand::ExhaustFreeze { pid, freeze, command, message }) => {
+                        quiet_ticks = 0;
+                        next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                         // Holding or letting go of a workload and a hot reload's release of
                         // every hold exclude each other: a hold either completes (and is
                         // recorded) before the release looks, or sees the handover and is dropped.
@@ -1428,12 +1440,15 @@ impl PreparedDomain {
                             pool::Pool::tell(&watched, pid, message, step);
                         }
                     }
-                    WatchCommand::Apply => {
+                    Ok(WatchCommand::Apply) => {
+                        quiet_ticks = 0;
+                        next_sample = next_sample.min(std::time::Instant::now() + INTERVAL);
                         let protection = self.pool.protection();
                         drop(admission::release_unprotected(std::slice::from_ref(&watched), protection.memory, true, protection.disk));
                         admit(&tree, &watched);
                     }
-                    WatchCommand::Shutdown => {
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    _ => {
                         tree.terminate();
                         break 'watch;
                     }

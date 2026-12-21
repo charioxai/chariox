@@ -4,6 +4,27 @@ use crate::runtime::kernel_access::process::{inspect, ProcessIdentity};
 use std::collections::BTreeMap;
 
 #[cfg(target_os = "linux")]
+const IDLE_PROC_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn reset_idle_proc_cache_for_test() {
+    proc_table::reset_idle_proc_cache_for_test();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn idle_stat_reads_for_test() -> usize {
+    proc_table::idle_stat_reads_for_test()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn sample_cached_pids_for_test(
+    pids: &[u32],
+    max_age: std::time::Duration,
+) -> Result<usize, SamplingError> {
+    proc_table::current_cached(pids.iter().copied(), max_age).map(|rows| rows.len())
+}
+
+#[cfg(target_os = "linux")]
 mod proc_table;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -260,6 +281,14 @@ impl ProcessTree {
     }
 
     pub fn sample(&mut self) -> Result<Vec<ProcessSample>, SamplingError> {
+        self.sample_with_idle(false)
+    }
+
+    pub fn sample_idle(&mut self) -> Result<Vec<ProcessSample>, SamplingError> {
+        self.sample_with_idle(true)
+    }
+
+    fn sample_with_idle(&mut self, idle: bool) -> Result<Vec<ProcessSample>, SamplingError> {
         #[cfg(target_os = "linux")]
         if self
             .cgroup
@@ -284,17 +313,21 @@ impl ProcessTree {
                 if !self.owned.is_empty() {
                     self.empty_since = None;
                 }
-                let rows = proc_table::current(self.ours())?;
+                let rows = if idle {
+                    proc_table::current_cached(self.ours(), IDLE_PROC_CACHE_TTL)?
+                } else {
+                    proc_table::current(self.ours())?
+                };
                 return Ok(self.finish_sample(&rows));
             }
             let table = process_rows(self.root)?;
             self.observe_table(&table);
-            let rows = self.own_rows(&table)?;
+            let rows = self.own_rows_with_idle(&table, idle)?;
             return Ok(self.finish_sample(&rows));
         }
         let table = process_rows(self.root)?;
         self.observe(&table)?;
-        let rows = self.own_rows(&table)?;
+        let rows = self.own_rows_with_idle(&table, idle)?;
         Ok(self.finish_sample(&rows))
     }
 
@@ -393,13 +426,17 @@ impl ProcessTree {
     /// The rows of the root and the processes this tree owns, read now: the
     /// shared table keeps what it first read of a process.
     #[cfg(target_os = "linux")]
-    fn own_rows(&self, _table: &[Row]) -> Result<Vec<Row>, SamplingError> {
-        proc_table::current(self.ours())
+    fn own_rows_with_idle(&self, _table: &[Row], idle: bool) -> Result<Vec<Row>, SamplingError> {
+        if idle {
+            proc_table::current_cached(self.ours(), IDLE_PROC_CACHE_TTL)
+        } else {
+            proc_table::current(self.ours())
+        }
     }
 
     /// The rows of the root and the processes this tree owns.
     #[cfg(not(target_os = "linux"))]
-    fn own_rows(&self, table: &[Row]) -> Result<Vec<Row>, SamplingError> {
+    fn own_rows_with_idle(&self, table: &[Row], _idle: bool) -> Result<Vec<Row>, SamplingError> {
         let ours = self.ours().collect::<std::collections::BTreeSet<_>>();
         Ok(table
             .iter()
