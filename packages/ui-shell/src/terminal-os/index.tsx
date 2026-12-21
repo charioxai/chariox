@@ -75,6 +75,7 @@ import { phoneBarChunk } from "./phone-bar-chunk.js"
 import { roomTerminalChunk } from "./room-terminal-chunk.js"
 import { loadPhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { loadPhoneSheetControls } from "./phone-sheet.js"
+import { loadNotificationCenter } from "./notification-center/notification-center-chunk.js"
 import { openDockApp, openDockApps, type DockAppId } from "./dock-apps.js"
 import { favoriteEntries, type FavoriteEntries } from "./favorite-entries.js"
 import type { ShellOpeners } from "./shell-openers.js"
@@ -485,11 +486,20 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const phoneKernel = handset && !popouts.child ? kernels.byId[handset]?.id ?? null : null
   const agentAccess = useMemo(() => agentAccessThrough(navigator), [navigator])
   const settingsBase = useMemo(() => ({ phoneKernel, storage, principal: noticePrincipal, look, device, kernels: outline, onUninstallApp: requestAppUninstall, forgetKernel: async (id: KernelId) => { const result = await navigator.forgetKernel(id); if (!result.changed) throw new Error(result.reason) }, restartKernel: restartKernelThrough(navigator), agentAccess, ...(navigator.watchKernelRemovals && navigator.undoKernelRemoval ? { watchKernelRemovals: navigator.watchKernelRemovals, undoKernelRemoval: navigator.undoKernelRemoval } : {}), onShortcuts: () => setOverlay("shortcuts"), dictation: navigator.dictation, voiceNavigator: navigator, callNavigator: navigator, dictationKernel, ...(roomBrowser ? { roomBrowser } : {}), ...(extensions?.settings ? { extensions: extensions.settings } : {}), request: settingsRequest, acknowledgeRequest: acknowledgeSettingsRequest, updates: componentUpdates }), [phoneKernel, storage, noticePrincipal, look, device, outline, requestAppUninstall, navigator, agentAccess, dictationKernel, roomBrowser, extensions?.settings, settingsRequest, acknowledgeSettingsRequest, componentUpdates])
-  const settingsFor = useCallback((accountRegistry: ProviderAccountsRegistry): SettingsServices => ({
-    ...settingsBase,
-    ...(machineEnrollment ? { machineEnrollment } : {}),
-    accounts: { registry: accountRegistry, notify: announce, openVault: openVaultForAction, usageSummaries: providerUsage.accountSummaries, usageFreshness: providerUsage.accountUsageFreshness, usageAlerts: providerUsage.accountAlerts, refreshUsageKernel: refreshProviderUsageKernel, refreshStaleUsageKernel: refreshStaleProviderUsageKernel, navigator, setUsageViewerOpen },
-  }), [settingsBase, machineEnrollment, announce, openVaultForAction, providerUsage.accountSummaries, providerUsage.accountUsageFreshness, providerUsage.accountAlerts, refreshProviderUsageKernel, refreshStaleProviderUsageKernel, navigator, setUsageViewerOpen])
+  const settingsFor = useMemo(() => {
+    const cache = new WeakMap<ProviderAccountsRegistry, SettingsServices>()
+    return (accountRegistry: ProviderAccountsRegistry): SettingsServices => {
+      const cached = cache.get(accountRegistry)
+      if (cached) return cached
+      const services: SettingsServices = {
+        ...settingsBase,
+        ...(machineEnrollment ? { machineEnrollment } : {}),
+        accounts: { registry: accountRegistry, notify: announce, openVault: openVaultForAction, usageSummaries: providerUsage.accountSummaries, usageFreshness: providerUsage.accountUsageFreshness, usageAlerts: providerUsage.accountAlerts, refreshUsageKernel: refreshProviderUsageKernel, refreshStaleUsageKernel: refreshStaleProviderUsageKernel, navigator, setUsageViewerOpen },
+      }
+      cache.set(accountRegistry, services)
+      return services
+    }
+  }, [settingsBase, machineEnrollment, announce, openVaultForAction, providerUsage.accountSummaries, providerUsage.accountUsageFreshness, providerUsage.accountAlerts, refreshProviderUsageKernel, refreshStaleProviderUsageKernel, navigator, setUsageViewerOpen])
 
   const [pendingApp, setPendingApp] = useState<DockAppId | null>(null)
   // In the focused Room, the workflow is created at once; with no Room in focus, its window opens on an empty canvas where the
@@ -1160,7 +1170,7 @@ function PhoneAssistantHostSlot(props: ComponentProps<typeof import("./phone-ass
   const chunk = useDeferredChunk(phoneAssistantHost)
   return chunk === "loading" || chunk === "failed" ? null : <chunk.default {...props} />
 }
-const phoneWarmup = [loadPhoneSheetControls, loadPhoneModelSheet, loadPhoneAssistantHost, loadAgentsPanelChunk, loadSettingsWindow]
+const phoneWarmup = [loadPhoneSheetControls, loadPhoneModelSheet, loadPhoneAssistantHost, loadAgentsPanelChunk, loadSettingsWindow, loadNotificationCenter]
 
 function closeAppViewTabs(state: ShellState, kernelId: KernelId, installationId: string): ShellState {
   let next = state
@@ -1304,9 +1314,31 @@ function ReadyDesktop({ directoryReady, rememberedPrincipal, environment, machin
   // An Inbox card opens its Room on the agent it is about, when it is about one.
   const openInboxRoom = (entry: InboxEntry) => openRoom({ kernelId: entry.kernel.id, sessionId: entry.card.roomId, title: entry.roomTitle ?? "Room",
     agentId: entry.card.kind === "needs_you" ? entry.card.interaction.shownInAgentId ?? undefined : entry.card.kind === "notice" ? entry.card.notice.agentId : undefined })
+  const panePlaces = useContext(PanePlaceContext)
+  const notificationHandlersRef = useRef({
+    openRoom: (entry: InboxEntry) => { void openInboxRoom(entry).catch(error => reportUiError("room.open", error)) },
+    openPage: (entry: InboxEntry, page: import("@chariox/terminal-os-model").RoomBrowserPage) => { void openInboxRoom(entry).then(() => changeWindows({ kind: "browser-page", kernel: entry.kernel.id, roomId: entry.card.roomId, page })).catch(error => reportUiError("room.open", error)) },
+    openTurn: (entry: import("./data/use-person-subscriptions.js").SubscriptionEntry, turn: import("@chariox/terminal-domain").NotificationTraceTurn) => {
+      const placed = panePlaces ? savePanePlace(panePlaces.storage, panePlaces.principal, { kernelId: entry.kernel.id, roomId: entry.roomId, agentId: turn.agentId }, { turnId: turn.promptId, offset: 0 }) : { saved: true as const }
+      if (!placed.saved) reportUiError("pane-place.save", placed.reason)
+      void openRoom({ kernelId: entry.kernel.id, sessionId: entry.roomId, title: entry.roomTitle ?? "Room", agentId: turn.agentId }).catch(error => reportUiError("room.open", error))
+    },
+  })
+  notificationHandlersRef.current = {
+    openRoom: entry => { void openInboxRoom(entry).catch(error => reportUiError("room.open", error)) },
+    openPage: (entry, page) => { void openInboxRoom(entry).then(() => changeWindows({ kind: "browser-page", kernel: entry.kernel.id, roomId: entry.card.roomId, page })).catch(error => reportUiError("room.open", error)) },
+    openTurn: (entry, turn) => {
+      // The agent's pane opens at the delivered turn the way it returns to a reader's place, paging older history back to it.
+      const placed = panePlaces ? savePanePlace(panePlaces.storage, panePlaces.principal, { kernelId: entry.kernel.id, roomId: entry.roomId, agentId: turn.agentId }, { turnId: turn.promptId, offset: 0 }) : { saved: true as const }
+      if (!placed.saved) reportUiError("pane-place.save", placed.reason)
+      void openRoom({ kernelId: entry.kernel.id, sessionId: entry.roomId, title: entry.roomTitle ?? "Room", agentId: turn.agentId }).catch(error => reportUiError("room.open", error))
+    },
+  }
+  const onNotificationOpenRoom = useCallback((entry: InboxEntry) => notificationHandlersRef.current.openRoom(entry), [])
+  const onNotificationOpenPage = useCallback((entry: InboxEntry, page: import("@chariox/terminal-os-model").RoomBrowserPage) => notificationHandlersRef.current.openPage(entry, page), [])
+  const onNotificationOpenTurn = useCallback((entry: import("./data/use-person-subscriptions.js").SubscriptionEntry, turn: import("@chariox/terminal-domain").NotificationTraceTurn) => notificationHandlersRef.current.openTurn(entry, turn), [])
   const prepared = useRoomDeskViews(navigator, state, Date.now, roomViews, carry?.carried ? [carry.carried.tab] : [], closeRoom)
   // Archiving or deleting a Room takes every window of it away, whichever Desk or tab shows it.
-  const panePlaces = useContext(PanePlaceContext)
   useEffect(() => navigator.onRoomRemoved((kernelId, roomId) => {
     closeRoom(kernelId, roomId)
     if (!panePlaces) return
@@ -1352,14 +1384,7 @@ function ReadyDesktop({ directoryReady, rememberedPrincipal, environment, machin
       ? <ChunkedWindow key={tab.id} cached="environment" render={windows => <windows.EnvironmentWindow navigator={navigator} drafts={environmentDrafts(tab.id)} models={environmentModels(tab.id)} vaults={windows.accountRegistryFor(navigator)} kernels={outline} machine={tabKernel} kernelId={tab.kernel as KernelId} projectId={tab.projectId as string} title={String(tab.title)} />} />
     : key === "machines" ? <ChunkedWindow key={tab.id} cached="machines" render={windows => extensions?.machines?.renderWindow ? extensions.machines.renderWindow({ navigator, outline, focus: machinesFocus, notify, active: deskActive && (!compact || focused), accountRegistry: windows.accountRegistryFor(navigator) }) : <windows.MachinesWindow navigator={navigator} outline={outline} focus={machinesFocus} notify={notify} active={deskActive && (!compact || focused)} />} />
     : key === "files" ? <ChunkedWindow key={tab.id} cached="files" render={windows => <windows.FilesWindow files={windows.filesRegistryFor(navigator, data)} kernel={tabKernel} initial={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} kernels={outline} directoryReady={directoryReady} place={{ saved: filesLocationOf(tab), save: place => change(current => setFilesLocation(current, windowId, tab.id, place)) }} split={{ ratio: filesSplitOf(tab), set: ratio => change(current => setFilesSplit(current, windowId, tab.id, ratio)) }} />} />
-    : key === "notifications" ? <ChunkedWindow key={tab.id} cached="notifications" render={windows => <windows.NotificationCenterView navigator={navigator} kernels={outline} machines={machines} entries={inbox} storage={storage} principal={principal} roomBrowser={roomBrowser} notify={notify} openRoom={entry => { void openInboxRoom(entry).catch(error => reportUiError("room.open", error)) }} openPage={(entry, page) => { void openInboxRoom(entry).then(() => changeWindows({ kind: "browser-page", kernel: entry.kernel.id, roomId: entry.card.roomId, page })).catch(error => reportUiError("room.open", error)) }}
-      openTurn={(entry, turn) => {
-        // The agent's pane opens at the delivered turn the way it returns to a reader's place, paging older history back to it.
-        const placed = panePlaces ? savePanePlace(panePlaces.storage, panePlaces.principal, { kernelId: entry.kernel.id, roomId: entry.roomId, agentId: turn.agentId }, { turnId: turn.promptId, offset: 0 }) : { saved: true as const }
-        if (!placed.saved) reportUiError("pane-place.save", placed.reason)
-        void openRoom({ kernelId: entry.kernel.id, sessionId: entry.roomId, title: entry.roomTitle ?? "Room", agentId: turn.agentId }).catch(error => reportUiError("room.open", error))
-      }}
-      />} />
+    : key === "notifications" ? <ChunkedWindow key={tab.id} cached="notifications" render={windows => <windows.NotificationCenterView navigator={navigator} kernels={outline} machines={machines} entries={inbox} storage={storage} principal={principal} roomBrowser={roomBrowser} notify={notify} openRoom={onNotificationOpenRoom} openPage={onNotificationOpenPage} openTurn={onNotificationOpenTurn} />} />
     : key === "vault" ? <ChunkedWindow key={`${tab.id}:${vaultUnlockRequest(tab)}`} cached="vault" render={windows => <windows.VaultWindow vaults={windows.accountRegistryFor(navigator)} directoryReady={directoryReady} kernel={tabKernel} kernels={outline} deskActive={deskActive && (!compact || focused)} requestedUnlock={vaultUnlockRequest(tab) > 0} />} />
     : key === "terminal" ? <ChunkedWindow key={tab.id} preload={preloadRoomTerminal} render={windows => <windows.TerminalWindow navigator={navigator} host={roomBrowser} kernel={tabKernel} kernels={tabKernel ? [tabKernel] : []} title={String(tab.title)} deskActive={deskActive && (!compact || focused)} />} />
 

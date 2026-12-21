@@ -2,7 +2,7 @@
 // The Notification center (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 4, 9 and 17): the one Inbox merging every listed machine,
 // independent of which machine is currently selected, with per-card origin icon + name, origin & machine filters, Seen tracking on
 // open (24h seen / 7d unseen), Clear per dismissible group + individual Dismiss, and per-App delivery settings.
-import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import type { RoomBrowserPage } from "@chariox/terminal-os-model"
 import { personInboxResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 import { useNotificationPreferences } from "../data/use-notification-preferences.js"
@@ -80,7 +80,7 @@ function machineDisplayName(machine: OutlineKernel): string {
   return "Machine"
 }
 
-export function NotificationCenterWindow({ navigator, kernels, machines, entries, openRoom, openPage, openTurn, roomBrowser, notify, storage, principal = null }: {
+export const NotificationCenterWindow = memo(function NotificationCenterWindow({ navigator, kernels, machines, entries, openRoom, openPage, openTurn, roomBrowser, notify, storage, principal = null }: {
   readonly navigator: Navigator
   readonly kernels: readonly OutlineKernel[]
   readonly machines: MachineContributions | undefined
@@ -106,7 +106,6 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
   const [sources, setSources] = useState<SourcesView>({ kind: "list" })
   const [selected, setSelected] = useState<string | null>(null)
   const [, bump] = useState(0)
-  useEffect(() => navigator.data?.subscribe(() => bump(v => v + 1)), [navigator.data])
   const { entries: subscriptions, ...subscriptionActions } = usePersonSubscriptions(navigator, kernels, tab === "subscriptions")
   // A subscription made again for the same source and subscriber has a new id; the inspector that was open on it follows.
   const inspected = useRef<{ readonly link: string | null; readonly keys: ReadonlySet<string> }>({ link: null, keys: new Set() })
@@ -183,12 +182,28 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
     [visibleEntries, effectiveMachineFilter, originFilter],
   )
 
-  const live = filtered.filter(entry => !entry.reconnecting)
-  const reconnecting = filtered.filter(entry => entry.reconnecting)
-  const needsYou = live.filter(entry => entry.card.kind === "needs_you" || isPersonAction(entry))
-  const appCards = live.filter(entry => isAppNotification(entry))
-  const information = live.filter(entry => !needsYou.includes(entry) && !appCards.includes(entry))
-  const unread = information.filter(entry => entry.card.kind === "notice" && !entry.card.notice.read)
+  const { reconnecting, needsYou, appCards, information, unread } = useMemo(() => {
+    const reconnectingList: InboxEntry[] = []
+    const needsYouList: InboxEntry[] = []
+    const appCardsList: InboxEntry[] = []
+    const informationList: InboxEntry[] = []
+    const unreadList: InboxEntry[] = []
+    for (const entry of filtered) {
+      if (entry.reconnecting) {
+        reconnectingList.push(entry)
+        continue
+      }
+      const needs = entry.card.kind === "needs_you" || isPersonAction(entry)
+      const isApp = isAppNotification(entry)
+      if (needs) needsYouList.push(entry)
+      if (isApp) appCardsList.push(entry)
+      if (!needs && !isApp) {
+        informationList.push(entry)
+        if (entry.card.kind === "notice" && !entry.card.notice.read) unreadList.push(entry)
+      }
+    }
+    return { reconnecting: reconnectingList, needsYou: needsYouList, appCards: appCardsList, information: informationList, unread: unreadList }
+  }, [filtered])
 
   // Opening the Notification Center records `seen_at_ms` once on visible unseen non-App notices (starting 24h retention without dismissing).
   const markedSeenRef = useRef<Set<string>>(new Set())
@@ -331,17 +346,21 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
       </div>
     })
   }
-  const rememberedByKernel = new Map<KernelId, PersonInbox>()
-  for (const kernel of listedMachines) {
-    const view = navigator.data?.view(personInboxResource, kernel.id, undefined)
-    if (view?.state === "data") rememberedByKernel.set(kernel.id, view.data)
+  const needsRememberedInbox = navigator.data !== undefined && entries.length === 0 && !extraCards && listedMachines.length > 0
+  useEffect(() => {
+    if (!needsRememberedInbox) return
+    return navigator.data?.subscribe(() => bump(v => v + 1))
+  }, [navigator.data, needsRememberedInbox])
+  let inboxReady = !needsRememberedInbox
+  if (needsRememberedInbox) {
+    const rememberedByKernel = new Map<KernelId, PersonInbox>()
+    for (const kernel of listedMachines) {
+      const view = navigator.data?.view(personInboxResource, kernel.id, undefined)
+      if (view?.state === "data") rememberedByKernel.set(kernel.id, view.data)
+    }
+    const hasVisibleRemembered = inboxEntries(listedMachines, rememberedByKernel, Date.now()).length > 0
+    inboxReady = !hasVisibleRemembered && rememberedByKernel.size > 0
   }
-  const hasVisibleRemembered = inboxEntries(listedMachines, rememberedByKernel, Date.now()).length > 0
-  const inboxReady = navigator.data === undefined
-    || entries.length > 0
-    || Boolean(extraCards)
-    || listedMachines.length === 0
-    || (!hasVisibleRemembered && rememberedByKernel.size > 0)
 
   const hasActiveFilter = effectiveMachineFilter !== "all" || originFilter !== "all"
 
@@ -456,4 +475,4 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
           </>}
       </div>}
   </div>
-}
+})

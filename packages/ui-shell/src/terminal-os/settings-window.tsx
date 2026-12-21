@@ -7,7 +7,7 @@ warmHeadStyle("settings-device", settingsDeviceStyles)
 // rows to pick a section and open machine setup.
 import type { KernelAccessGrantsService } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
-import { lazy, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { KioskWifiContext } from "./shell-link.js"
 import { LocalWifiButton } from "./local-wifi.js"
 import { useSelectedMachine } from "./selected-machine.js"
@@ -133,7 +133,7 @@ function useSettingsAccountsReady(registry: ProviderAccountsRegistry, kernel: Ou
   return state.providers.length > 0 || state.phase === "ready" || state.phase === "failed"
 }
 
-export function SettingsWindow({ services, programs, request, section: initial }: { readonly services: SettingsServices; readonly programs: SettingsPrograms; readonly request: SettingsRequest | null; readonly section: SettingsSection }) {
+export const SettingsWindow = memo(function SettingsWindow({ services, programs, request, section: initial }: { readonly services: SettingsServices; readonly programs: SettingsPrograms; readonly request: SettingsRequest | null; readonly section: SettingsSection }) {
   const phone = useCompact()
   const phoneKernel = services.phoneKernel ?? null
   const modes = usePhoneModes(phoneKernel)
@@ -361,4 +361,4 @@ export function SettingsWindow({ services, programs, request, section: initial }
       </div>
     </section>
   )
-}
+})

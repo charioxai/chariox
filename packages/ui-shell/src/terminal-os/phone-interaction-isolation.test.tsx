@@ -1767,3 +1767,86 @@ test("1394 Wave 30: ScrollableMessage avoids synchronous mount layout and skips 
   assert.notEqual(sigDesk, sigBrowser)
   assert.notEqual(sigDesk, sigRoom)
 })
+
+test("1394 Wave 31: NotificationCenterWindow and SettingsWindow are memoized and skip navigator.data subscription once live entries are loaded", async t => {
+  const { NotificationCenterWindow } = await import("./notification-center/notification-center-window.js")
+  const { NotificationCenterView } = await import("./notification-center/notification-center-view.js")
+  const { SettingsWindow } = await import("./settings-window.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+
+  assert.equal((NotificationCenterWindow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.equal((NotificationCenterView as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.equal((SettingsWindow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+
+  // When live entries are already populated, NotificationCenterWindow must not subscribe to global navigator.data ticks.
+  let dataSubscriptions = 0
+  const fakeKernel = {
+    id: id("k1"),
+    name: "Phone",
+    shared: false,
+    availability: { listed: true },
+    connectivity: { state: "connected", protocol: 1041 },
+    projects: [],
+  }
+  const fakeEntry = {
+    key: "k1:n1",
+    kernel: fakeKernel,
+    roomTitle: null,
+    appIcon: null,
+    muted: false,
+    reconnecting: false,
+    answerable: true,
+    card: {
+      kind: "notice" as const,
+      cardId: "n1",
+      roomId: "",
+      origin: { kind: "chariox" as const, label: "Chariox", appId: null, appName: null, agentId: null, agentName: null, roomTitle: null, itemTarget: null },
+      notice: {
+        id: "n1",
+        cardType: "notice",
+        origin: "kernel" as const,
+        agentId: "",
+        agentName: null,
+        title: "Test notice",
+        body: null,
+        link: null,
+        read: true,
+        folded: 0,
+        createdAtMs: Date.now(),
+        seenAtMs: Date.now(),
+        action: null,
+      },
+    },
+  }
+  const fakeNavigator = {
+    data: {
+      subscribe: () => { dataSubscriptions += 1; return () => {} },
+      view: () => ({ state: "idle" }),
+    },
+    watchKernelResource: () => () => {},
+  }
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+  await act(async () => root.render(
+    <DataProvider store={createDataStore({ principal: "person-1", persistence: null })}>
+      <NotificationCenterWindow
+        navigator={fakeNavigator as never}
+        kernels={[fakeKernel] as never}
+        machines={undefined}
+        entries={[fakeEntry] as never}
+        openRoom={() => {}}
+        openPage={() => {}}
+        openTurn={() => {}}
+        roomBrowser={undefined}
+        notify={() => {}}
+      />
+    </DataProvider>,
+  ))
+  assert.equal(dataSubscriptions, 0, "NotificationCenterWindow must not subscribe to navigator.data when live entries are already present")
+})
