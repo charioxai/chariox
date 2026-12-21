@@ -1,14 +1,15 @@
 import { LocalIpcError, type LocalIpcClient } from "./ipc.js"
 import { normalizeBackendProviderId } from "./provider-catalog.js"
-import type { WaitingRoomState } from "./waiting-room-types.js"
+import type { WaitingRoomState as RoomListState } from "./waiting-room-types.js"
 
-export type WaitingRoomBootstrapDefaults = { provider?: string; model?: string; effort?: string }
+type BootstrapDefaults = { provider?: string; model?: string; effort?: string }
+export type WaitingRoomBootstrapDefaults = BootstrapDefaults
 
 export function createWaitingRoomBootstrapDefaultsController(deps: {
-  state(): WaitingRoomState
+  state(): RoomListState
   ownershipRevision(): number
   isAttached(): boolean
-  apply(state: WaitingRoomState): void
+  apply(state: RoomListState): void
   savedPreferences?: (providerId: string) => { model?: string; effort?: string } | undefined
   useConfiguredModel?: boolean
   useConfiguredEffort?: boolean
@@ -17,7 +18,7 @@ export function createWaitingRoomBootstrapDefaultsController(deps: {
   const useConfiguredModel = deps.useConfiguredModel ?? true
   const useConfiguredEffort = deps.useConfiguredEffort ?? true
   return {
-    apply(defaults: WaitingRoomBootstrapDefaults) {
+    apply(defaults: BootstrapDefaults) {
       if (deps.isAttached() || deps.ownershipRevision() !== revision) return
       const state = deps.state()
       const resolvedProvider = defaults.provider ? normalizeBackendProviderId(defaults.provider) : undefined
@@ -40,11 +41,11 @@ export function createWaitingRoomBootstrapDefaultsController(deps: {
 
 
 // Retry this read once after real inventory arrives; relay admission can fail
-// while a slow kernel misses heartbeats, before the waiting room recovers.
+// while a slow kernel misses heartbeats, before the room list recovers.
 export async function readWaitingRoomConfiguredDefaults(
   client: LocalIpcClient,
-  read?: (client: LocalIpcClient) => Promise<WaitingRoomBootstrapDefaults>,
-): Promise<WaitingRoomBootstrapDefaults> {
+  read?: (client: LocalIpcClient) => Promise<BootstrapDefaults>,
+): Promise<BootstrapDefaults> {
   if (!read) return {}
   let reported = false
   let report!: () => void

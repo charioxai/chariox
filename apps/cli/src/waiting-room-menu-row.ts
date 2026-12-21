@@ -1,7 +1,7 @@
-import { waitingRoomMenuTrailingPadding } from "./waiting-room-session-rows.js"
-import type { WaitingRoomRow } from "./waiting-room-types.js"
+import { waitingRoomMenuTrailingPadding as menuTrailingPadding } from "./waiting-room-session-rows.js"
+import type { WaitingRoomRow as RoomListRow } from "./waiting-room-types.js"
 
-export function formatWaitingRoomMenuRow(row: WaitingRoomRow, maxWidth = Number.POSITIVE_INFINITY) {
+export function formatWaitingRoomMenuRow(row: RoomListRow, maxWidth = Number.POSITIVE_INFINITY) {
   const prefix = row.focused ? ">" : " "
   const indent = "  ".repeat(row.indent)
   const titleWidth = Math.min(Math.max(24, row.titleWidth ?? 24),
@@ -9,7 +9,7 @@ export function formatWaitingRoomMenuRow(row: WaitingRoomRow, maxWidth = Number.
   const value = row.columns ? ` ${row.columns.join("  ")}` : row.value ? ` ${row.value}` : ""
   const scrollbar = row.scrollbar ? `  ${row.scrollbar}` : ""
   const titleWidthSpace = Math.max(0, titleWidth - row.indent)
-  const content = `${prefix} ${indent}${truncateLine(row.title, titleWidthSpace).padEnd(titleWidthSpace, " ")}${value}${scrollbar}${" ".repeat(waitingRoomMenuTrailingPadding())}`
+  const content = `${prefix} ${indent}${truncateLine(row.title, titleWidthSpace).padEnd(titleWidthSpace, " ")}${value}${scrollbar}${" ".repeat(menuTrailingPadding())}`
   return truncateLine(content, maxWidth)
 }
 

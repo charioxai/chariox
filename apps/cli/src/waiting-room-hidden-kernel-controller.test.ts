@@ -1,11 +1,11 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { createWaitingRoomHiddenKernelController } from "./waiting-room-hidden-kernel-controller.js"
+import { createWaitingRoomHiddenKernelController as createHiddenKernelController } from "./waiting-room-hidden-kernel-controller.js"
 
-test("waiting room hidden kernel controller tracks and persists hidden kernels", () => {
+test("room list hidden kernel controller tracks and persists hidden kernels", () => {
   const persisted: string[][] = []
-  const controller = createWaitingRoomHiddenKernelController({
+  const controller = createHiddenKernelController({
     initialHiddenKernelIds: ["kernel-b"],
     persistHiddenKernelIds: (kernelIds) => {
       persisted.push(kernelIds)

@@ -1,14 +1,16 @@
 import type { CliRenderer, ScrollBoxRenderable } from "@opentui/core"
 
-/** The waiting room view marks its highlighted row, so the scroll box can keep it on screen. */
-export const waitingRoomFocusedRowId = "waiting-room-focused-row"
+/** The room list view marks its highlighted row, so the scroll box can keep it on screen. */
+const focusedRowId = "waiting-room-focused-row"
+export const waitingRoomFocusedRowId = focusedRowId
 
-/** Which waiting-room row a marked renderable shows, so a rebuild of the same selection can be told from a new one. */
-export const waitingRoomRowKeys = new WeakMap<object, string>()
+/** Which room list row a marked renderable shows, so a rebuild of the same selection can be told from a new one. */
+const rowKeys = new WeakMap<object, string>()
+export const waitingRoomRowKeys = rowKeys
 
-/** Scrolls the least that brings the highlighted waiting-room row into the viewport; call it once the layout is current. */
-export function scrollWaitingRoomFocusIntoView(scrollbox: ScrollBoxRenderable): void {
-  const row = scrollbox.content.findDescendantById(waitingRoomFocusedRowId)
+/** Scrolls the least that brings the highlighted room list row into the viewport; call it once the layout is current. */
+function scrollFocusIntoView(scrollbox: ScrollBoxRenderable): void {
+  const row = scrollbox.content.findDescendantById(focusedRowId)
   if (!row) return
   const top = row.y - scrollbox.content.y
   const bottom = top + row.height
@@ -17,6 +19,10 @@ export function scrollWaitingRoomFocusIntoView(scrollbox: ScrollBoxRenderable): 
   if (bottom <= visible) scrollbox.scrollTo(0)
   else if (top < scrollbox.scrollTop) scrollbox.scrollTo(top)
   else if (bottom > scrollbox.scrollTop + visible) scrollbox.scrollTo(bottom - visible)
+}
+
+export function scrollWaitingRoomFocusIntoView(scrollbox: ScrollBoxRenderable): void {
+  scrollFocusIntoView(scrollbox)
 }
 
 const pending = new WeakMap<CliRenderer, () => void>()
@@ -34,13 +40,13 @@ export function followWaitingRoomFocus(renderer: CliRenderer, scrollbox: () => S
     stop()
     const box = scrollbox()
     if (!box) return
-    const row = box.content.findDescendantById(waitingRoomFocusedRowId)
-    const now = { row: row ? waitingRoomRowKeys.get(row) : undefined, height: box.viewport.height }
+    const row = box.content.findDescendantById(focusedRowId)
+    const now = { row: row ? rowKeys.get(row) : undefined, height: box.viewport.height }
     const last = followed.get(box)
     followed.set(box, now)
     if (last && last.row === now.row && last.height === now.height) return
     const before = box.scrollTop
-    scrollWaitingRoomFocusIntoView(box)
+    scrollFocusIntoView(box)
     if (box.scrollTop !== before) renderer.requestRender()
   }
   pending.set(renderer, stop)

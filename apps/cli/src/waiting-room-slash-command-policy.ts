@@ -2,15 +2,17 @@ import {
   parseSlashCommand,
 } from "./commands.js"
 
-export type WaitingRoomSlashCommandPolicyDeps = {
+type SlashCommandPolicyDeps = {
   clearCommandCenter: () => void
   clearPromptText: () => void
   flashFooter: (message: string, tone: "info" | "error") => void
 }
 
+export type WaitingRoomSlashCommandPolicyDeps = SlashCommandPolicyDeps
+
 export async function handleWaitingRoomSlashCommand(
   rawPrompt: string,
-  deps: WaitingRoomSlashCommandPolicyDeps,
+  deps: SlashCommandPolicyDeps,
 ): Promise<boolean> {
   const trimmed = rawPrompt.trim()
   if (!trimmed.startsWith("/")) {
@@ -50,7 +52,7 @@ export async function handleWaitingRoomSlashCommand(
   }
 }
 
-function clearHandledCommand(deps: WaitingRoomSlashCommandPolicyDeps) {
+function clearHandledCommand(deps: SlashCommandPolicyDeps) {
   deps.clearPromptText()
   deps.clearCommandCenter()
 }

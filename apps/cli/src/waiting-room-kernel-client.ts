@@ -12,7 +12,7 @@ type KernelClientTarget = {
   isActive(): boolean
 }
 
-async function openWaitingRoomKernelClient(controlClient: LocalIpcClient, target: KernelClientTarget, cloud?: { client?: CloudClient | undefined; kernelConnected?: (() => boolean) | undefined }) {
+async function openRoomListKernelClient(controlClient: LocalIpcClient, target: KernelClientTarget, cloud?: { client?: CloudClient | undefined; kernelConnected?: (() => boolean) | undefined }) {
   const issuingClient = "currentClient" in controlClient && typeof controlClient.currentClient === "function"
     ? controlClient.currentClient() as LocalIpcClient : controlClient
   // MP-08 / MP-11: discovery is eligibility only; authenticate the selected
@@ -49,7 +49,15 @@ export async function withWaitingRoomWorkspaceClient<T>(
   target: KernelClientTarget,
   read: (client: LocalIpcClient) => Promise<T>,
 ): Promise<T | undefined> {
-  const connection = await openWaitingRoomKernelClient(controlClient, target)
+  return await withWorkspaceClient(controlClient, target, read)
+}
+
+async function withWorkspaceClient<T>(
+  controlClient: LocalIpcClient,
+  target: KernelClientTarget,
+  read: (client: LocalIpcClient) => Promise<T>,
+): Promise<T | undefined> {
+  const connection = await openRoomListKernelClient(controlClient, target)
   if (!connection) return undefined
   try {
     if (connection.kernelId !== target.kernelRef || target.machineRef && connection.machineId !== target.machineRef) {
@@ -67,7 +75,7 @@ export async function browseWaitingRoomKernelWorkspace(
   applyInventory: (inventory: KernelInventory, client: LocalIpcClient) => Promise<void>,
   getInventory: (client: LocalIpcClient) => Promise<KernelInventory> = getKernelInventory,
 ) {
-  const connection = await openWaitingRoomKernelClient(controlClient, target)
+  const connection = await openRoomListKernelClient(controlClient, target)
   if (!connection) return
   try {
     const inventory = await getInventory(connection.client)
@@ -124,7 +132,7 @@ export function createWaitingRoomKernelConnectionController(deps: {
       if (isCurrent() && targetKernelRef === deps.homeKernelId()) directTargetKernelId = homeDirectTargetKernelId
       return isCurrent()
     }
-    const connection = await openWaitingRoomKernelClient(deps.client, {
+    const connection = await openRoomListKernelClient(deps.client, {
       kernelRef: targetKernelRef,
       machineRef: machineRef === "local" ? deps.homeMachineId() : machineRef ?? null,
       clientId: deps.clientId,
@@ -200,7 +208,7 @@ export function createWaitingRoomKernelConnectionController(deps: {
       if (target.kernelId === currentKernelId && target.machineId === (connectedMachineId || deps.homeMachineId())) {
         await read(deps.client.currentClient())
       } else {
-        await withWaitingRoomWorkspaceClient(deps.client, {
+        await withWorkspaceClient(deps.client, {
           kernelRef: target.kernelId, machineRef: target.machineId, clientId: deps.clientId, isActive: target.isActive,
         }, read)
       }

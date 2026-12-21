@@ -1,16 +1,17 @@
-export type WaitingRoomRowFreshness = "cached/refreshing" | "reconnecting"
+type RowFreshness = "cached/refreshing" | "reconnecting"
+export type WaitingRoomRowFreshness = RowFreshness
 const reconnectGraceMs = 30_000
 
 export function createWaitingRoomRetainedRows<T extends object>(key: (row: T) => string, nowMs: () => number) {
   const rows = new Map<string, { row: T; missingSinceMs?: number; stale?: boolean; cached: boolean }>()
   return {
     clear() { rows.clear() },
-    restore(cached: readonly T[]): Array<T & { displayFreshness?: WaitingRoomRowFreshness }> {
+    restore(cached: readonly T[]): Array<T & { displayFreshness?: RowFreshness }> {
       rows.clear()
       for (const row of cached) rows.set(key(row), { row, cached: true })
       return cached.map(row => ({ ...row, displayFreshness: "cached/refreshing" }))
     },
-    reconcile(live: readonly T[], { authoritative = true }: { authoritative?: boolean } = {}): Array<T & { displayFreshness?: WaitingRoomRowFreshness }> {
+    reconcile(live: readonly T[], { authoritative = true }: { authoritative?: boolean } = {}): Array<T & { displayFreshness?: RowFreshness }> {
       const liveIds = new Set(live.map(key))
       for (const [id, item] of rows) {
         if (liveIds.has(id)) continue
@@ -27,7 +28,7 @@ export function createWaitingRoomRetainedRows<T extends object>(key: (row: T) =>
       return [...rows.values()].map(item => item.cached
         ? { ...item.row, displayFreshness: "cached/refreshing" }
         : item.missingSinceMs === undefined && !item.stale
-        ? item.row as T & { displayFreshness?: WaitingRoomRowFreshness } : { ...item.row, displayFreshness: "reconnecting" })
+        ? item.row as T & { displayFreshness?: RowFreshness } : { ...item.row, displayFreshness: "reconnecting" })
     },
   }
 }

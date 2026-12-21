@@ -1,19 +1,22 @@
-export type WaitingRoomRefreshIntervalControllerDeps<TimerHandle> = {
+type RefreshIntervalControllerDeps<TimerHandle> = {
   intervalMs: number
   scheduleInterval: (callback: () => void, intervalMs: number) => TimerHandle
   clearInterval: (handle: TimerHandle) => void
   refreshWaitingRoomData: () => Promise<void> | void
 }
 
-export type WaitingRoomRefreshIntervalController = {
+type RefreshIntervalController = {
   start(): void
   stop(): void
   tick(): void
 }
 
+export type WaitingRoomRefreshIntervalControllerDeps<TimerHandle> = RefreshIntervalControllerDeps<TimerHandle>
+export type WaitingRoomRefreshIntervalController = RefreshIntervalController
+
 export function createWaitingRoomRefreshIntervalController<TimerHandle>(
-  deps: WaitingRoomRefreshIntervalControllerDeps<TimerHandle>,
-): WaitingRoomRefreshIntervalController {
+  deps: RefreshIntervalControllerDeps<TimerHandle>,
+): RefreshIntervalController {
   let timer: TimerHandle | null = null
 
   const tick = () => {

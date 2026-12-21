@@ -1,10 +1,10 @@
 import { cloudDirectoryProjection, type CloudClient } from "./cloud-client.js"
-import type { WaitingRoomRemoteState } from "./waiting-room-types.js"
+import type { WaitingRoomRemoteState as RoomListRemoteState } from "./waiting-room-types.js"
 
 export function createCloudWaitingRoomController(options: {
   client?: CloudClient | undefined; isKernelConnected: () => boolean
-  setMachines: (machines: NonNullable<WaitingRoomRemoteState["machines"]>) => void
-  setKernels: (kernels: NonNullable<WaitingRoomRemoteState["kernels"]>) => void
+  setMachines: (machines: NonNullable<RoomListRemoteState["machines"]>) => void
+  setKernels: (kernels: NonNullable<RoomListRemoteState["kernels"]>) => void
   setStatus: (status: "loading" | "ready" | "error") => void
   reconcile: () => void
   hydrateKernel?: (kernelId: string, machineId: string, isActive: () => boolean) => Promise<void>
