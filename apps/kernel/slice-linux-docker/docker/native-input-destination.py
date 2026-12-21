@@ -5,6 +5,15 @@ _spec=importlib.util.spec_from_file_location("native_clipboard",Path(__file__).w
 _clipboard=importlib.util.module_from_spec(_spec);_spec.loader.exec_module(_clipboard)
 owner_pid=_clipboard.owner_pid
 from urllib.parse import urlsplit
+import math
+
+
+def _valid_point(point, integer_only=False):
+    if not isinstance(point, (list, tuple)) or len(point) != 2:
+        return False
+    if integer_only:
+        return all(type(v) is int for v in point)
+    return all(type(v) in (int, float) and math.isfinite(v) for v in point)
 
 
 def browser_document_point(connection, window, point, page, accessibility):
@@ -15,7 +24,7 @@ def browser_document_point(connection, window, point, page, accessibility):
     the window under the pointer; anything else is browser UI. A visible in-window
     list (omnibox) shares the X client and the Tab rectangle: no overlay proof, no page hit.
     """
-    if not isinstance(page,dict) or not isinstance(page.get('url'),str) or urlsplit(page['url']).scheme not in ('http','https') or page.get('overlay') is not False:return False
+    if not _valid_point(point) or not isinstance(page,dict) or not isinstance(page.get('url'),str) or urlsplit(page['url']).scheme not in ('http','https') or page.get('overlay') is not False:return False
     root=connection.screen().root
     geometry=window.get_geometry();origin=root.translate_coords(window,0,0)
     client=[origin.x,origin.y,geometry.width,geometry.height]
@@ -38,6 +47,7 @@ def input_destination(connection, processes, accessibility, point=None, page=Non
         if point is None:
             window=connection.get_input_focus().focus
         else:
+            if not _valid_point(point,integer_only=True):raise ValueError('invalid pointer destination')
             pointer=connection.screen().root.query_pointer()
             if [pointer.root_x,pointer.root_y]!=list(point):raise ValueError('pointer moved')
             window=pointer.child
@@ -50,7 +60,8 @@ def input_destination(connection, processes, accessibility, point=None, page=Non
                 window=child
             else:raise ValueError('pointer window depth exceeded')
         pid=owner_pid(connection,window)
-        process=next((item for item in processes if item['pid']==pid),None)
+        if pid is None or not isinstance(processes,list):raise ValueError('input destination is not owned')
+        process=next((item for item in processes if isinstance(item,dict) and item.get('pid')==pid),None)
         if not process or not accessibility.alive(process):raise ValueError('input destination is not owned')
         if process.get('browser'):
             try:
@@ -70,6 +81,8 @@ def key_destinations(connection, codes):
     an event. BadAccess proves another client owns that passive root grab. A
     successful temporary grab is removed before input; no global grab is stolen.
     """
+    if not isinstance(codes,(list,tuple)) or any(type(code) is not int or code<8 or code>255 for code in codes):
+        raise ValueError('invalid key destination codes')
     from Xlib import X
     root=connection.screen().root
     modifiers=connection.get_modifier_mapping()
