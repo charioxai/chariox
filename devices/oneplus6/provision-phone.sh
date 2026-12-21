@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # provision-phone.sh — turn a Mobian (Debian trixie arm64) phone into a Chariox machine that keeps its phone shell.
 # Run as root on the phone, from the unpacked phone image (pack-bundle.sh):
 #

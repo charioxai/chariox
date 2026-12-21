@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Call audio of a Qualcomm q6 phone. A device pack asks for it with `builtin:qcom-q6-dsp` and gives its names in
 //! its `audio` data ([`DspProfile`]); the constants below are the values of the first such device (the OnePlus 6
 //! with the call-audio modules of `devices/oneplus6`), kept until the pack serves this bridge itself.

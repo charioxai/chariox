@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::camera_linux::parse_pipewire_camera_nodes;
 use super::{DeviceEnvironment, DeviceServices, Followed};
 use crate::local::{

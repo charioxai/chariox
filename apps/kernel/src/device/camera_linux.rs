@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Real Linux camera backend using PipeWire + libcamera + GStreamer and sysfs flash LEDs.
 //! Device quirks (sensors that stall, flash LED names, colour calibration) come from the device pack's `camera`
 //! data ([`CameraQuirks`]). Verified against the OnePlus 6 (Mobian 13 / sdm845: imx519 back main, imx376 back

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! ModemManager SMS backend over system D-Bus (`org.freedesktop.ModemManager1.Modem.Messaging`
 //! and `org.freedesktop.ModemManager1.Sms`) plus an in-memory mock backend for tests.
 use crate::error::DaemonError;

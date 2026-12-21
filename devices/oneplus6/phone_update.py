@@ -1,4 +1,6 @@
 #!/usr/bin/python3 -I
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Update an already provisioned OnePlus from a trusted, unpacked phone image."""
 import argparse
 import ast

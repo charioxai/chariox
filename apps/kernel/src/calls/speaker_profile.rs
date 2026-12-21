@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Direct PipeWire/PulseAudio card-profile switching for loudspeaker vs. earpiece during a call.
 //!
 //! On phones whose ALSA UCM2 Voice Call verb splits `Earpiece` and `Speaker` into separate card

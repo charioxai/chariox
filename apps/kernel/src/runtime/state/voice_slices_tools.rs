@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The `voice` and `slices` room commands (Rows 1142–1143): the person's Voice/Dictation settings
 //! and Slices buttons, found through chariox.commands.docs/search and run with
 //! chariox.room.run_command through the service command executor, never listed as tools.

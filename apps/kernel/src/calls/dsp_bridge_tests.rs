@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The calls service with the phone's DSP call bridge, through `answer_call` / `hangup_call`. The sound card and
 //! callaudiod are fixture executables in place of `amixer` and `busctl`: the card's controls live in a file the
 //! fixture reads and writes the way amixer does, and every callaudiod method call is logged.

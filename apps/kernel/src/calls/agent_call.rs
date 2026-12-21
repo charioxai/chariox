@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! An agent on a phone call (row 1029, B5). The kernel opens the call's audio streams and runs row 1037's voice loop
 //! ([`run_call_voice_duplex`]) on its own thread: caller speech -> transcript -> the bound agent, the agent's words
 //! -> speech -> the caller. The agent talks through its `chariox.call.*` tools, which meet the loop in one

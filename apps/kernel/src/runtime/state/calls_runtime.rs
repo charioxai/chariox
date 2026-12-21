@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1029: the person's phone calls. The call watcher follows ModemManager; a ringing call is one card on the
 //! kernel-wide board (every client of the owner and the Inbox) until it is answered, declined or ends. Every change
 //! is stored in the call history and moves the `calls` kernel resource.

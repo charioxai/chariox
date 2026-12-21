@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1052: bidirectional call audio streamed between the phone kernel's call audio bridge and one remote client.
 //!
 //! The phone kernel owns the call's DSP routes and keeps the phone's physical handset microphone cut while a remote

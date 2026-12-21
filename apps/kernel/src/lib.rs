@@ -1,4 +1,6 @@
 #![recursion_limit = "256"]
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod account_profile;
 pub mod agent;

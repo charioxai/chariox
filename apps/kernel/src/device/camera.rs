@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel Camera service: single authority for the built-in Camera App and agents.
 //! Owns camera discovery, settings persistence, active in-use tracking, photo/video capture
 //! into the machine's Files (`~/Pictures/Camera`), gallery browsing, and agent access rules.
