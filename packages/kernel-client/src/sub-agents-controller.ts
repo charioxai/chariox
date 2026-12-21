@@ -68,6 +68,7 @@ export class SubAgentsController {
   }
 
   apply(tree: AgentTree): void {
+    if (!tree || typeof tree.root !== "string" || !Number.isFinite(tree.rev) || !Array.isArray(tree.nodes)) return
     const known = this.trees.get(tree.root)
     const newest = this.revs.get(tree.root)
     if (newest !== undefined && tree.rev <= newest) return
@@ -134,14 +135,17 @@ export class SubAgentsController {
 
   openCard(): void {
     if (!this.current()) return
-    this.card = true; this.cardIndex = Math.min(this.cardIndex, this.lines().length - 1); this.deps.changed()
+    this.card = true
+    this.cardIndex = Math.max(0, Math.min(this.cardIndex, this.lines().length - 1))
+    this.deps.changed()
   }
   closeCard(): void { if (this.card) { this.card = false; this.deps.changed() } }
 
   moveCard(by: number): void {
     const count = this.lines().length
-    if (count === 0) return
-    this.cardIndex = (this.cardIndex + by + count) % count
+    if (count === 0 || !Number.isFinite(by)) return
+    const delta = Math.trunc(by)
+    this.cardIndex = (((this.cardIndex + delta) % count) + count) % count
     this.deps.changed()
   }
 
@@ -165,9 +169,10 @@ export class SubAgentsController {
   /** Moves the focus between the panels, in card order; it stops at the ends. */
   moveFocus(by: number): void {
     const panels = this.panels()
-    if (!this.view || panels.length === 0) return
+    if (!this.view || panels.length === 0 || !Number.isFinite(by)) return
+    const delta = Math.trunc(by)
     const at = panels.findIndex(panel => panel.id === this.focused)
-    this.focused = panels[Math.max(0, Math.min(panels.length - 1, (at < 0 ? 0 : at) + by))]!.id
+    this.focused = panels[Math.max(0, Math.min(panels.length - 1, (at < 0 ? 0 : at) + delta))]!.id
     this.deps.changed()
   }
 }
