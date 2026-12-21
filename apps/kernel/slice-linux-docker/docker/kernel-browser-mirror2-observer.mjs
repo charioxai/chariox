@@ -1925,18 +1925,60 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (marked) wake();
       return marked;
     };
+    const unserializedAncestor = el => {
+      let depth = 0;
+      for (let n = el; n && n.nodeType === 1; n = n.parentNode?.nodeType === 1 ? n.parentNode : n.parentNode?.host ?? null) {
+        if (++depth >= DEPTH) return true;
+        const t = n.localName, ns = n.namespaceURI;
+        if (ns === HTML && (DROP.has(t) || OPAQUE.has(t) || t === 'style' || t === 'iframe')) return true;
+        if (ns === SVG && (t === 'style' || t === 'foreignObject' || !SVG_TAGS.has(t))) return true;
+        if (ns === MATH && !MATH_TAGS.has(t)) return true;
+        if (ns !== HTML && ns !== SVG && ns !== MATH) return true;
+        if (secretElement(n) || closedHosts.has(n)) return true;
+      }
+      return false;
+    };
     const viewportScan = () => {
       const scanned = new WeakSet(), shown = new WeakSet(), top = -innerHeight / 4, bottom = innerHeight * 1.25, right = innerWidth;
       const show = element => { for (let n = element; n && !shown.has(n); n = n.parentNode ?? n.host ?? null) shown.add(n); };
+      let totalNodes = 0, totalText = 0;
       const scan = list => {
         for (const element of list) {
+          totalNodes++;
           scanned.add(element);
+          for (const child of element.childNodes ?? []) {
+            if (child.nodeType !== 3) continue;
+            const len = typeof child.length === 'number' ? child.length : (child.data?.length ?? 0);
+            if (32 + len > 1024 * 1024 && !unserializedAncestor(element)) throw new Error('mirror2:byte_budget');
+            totalText += len;
+          }
           const r = element.getBoundingClientRect();
           if (r.bottom > top && r.top < bottom && r.right > 0 && r.left < right) show(element);
           if (element.shadowRoot) scan(element.shadowRoot.querySelectorAll('*'));
         }
       };
       scan(document.getElementsByTagName('*'));
+      // Reject deferred over-budget documents before shipping a viewport-first snapshot + tiles packet
+      // that continuation drain() would immediately discard with byte_budget / node_budget.
+      if (totalNodes > NODE_BUDGET || totalText > BYTE_BUDGET) {
+        let countedNodes = 0, countedBytes = 0;
+        const verify = list => {
+          for (const element of list) {
+            if (unserializedAncestor(element)) continue;
+            if (++countedNodes > NODE_BUDGET) throw new Error('mirror2:node_budget');
+            for (const child of element.childNodes ?? []) {
+              if (child.nodeType !== 3) continue;
+              const len = typeof child.length === 'number' ? child.length : (child.data?.length ?? 0);
+              countedNodes++;
+              countedBytes += 32 + len;
+              if (countedNodes > NODE_BUDGET) throw new Error('mirror2:node_budget');
+              if (countedBytes > BYTE_BUDGET) throw new Error('mirror2:byte_budget');
+            }
+            if (element.shadowRoot) verify(element.shadowRoot.querySelectorAll('*'));
+          }
+        };
+        verify(document.getElementsByTagName('*'));
+      }
       if (document.head) show(document.head);
       for (const element of document.querySelectorAll('style, link[rel~="stylesheet" i], svg defs, svg symbol, svg linearGradient, svg radialGradient, svg clipPath, svg mask, svg filter, svg pattern, svg marker')) show(element);
       return { scanned, shown, flow: new Map(), walked: false };

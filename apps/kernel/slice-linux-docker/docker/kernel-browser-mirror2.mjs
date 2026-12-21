@@ -993,21 +993,25 @@ export class Mirror2 {
     // Row 527: credits can arrive out of order (one sent before others reaches the kernel after them), so a viewer is
     // behind only when the newest base it acknowledged in any credit is: a late credit's older base resets nothing.
     const layoutKey = this.layoutKey(tab.tab_id), base = Math.max(after, stream.acked ?? 0);
+    // Pipelined credits sent before the viewer saw a size-budget fallback must not trigger
+    // mirror2_reset fallback storms (re-snapshotting and blasting tile PNGs onto the shared socket).
+    const staleBudgetFallback = (stream.fallback === 'byte_budget' || stream.fallback === 'node_budget')
+      && after > 0 && after < stream.issued && stream.document_id === tab.document_id && stream.policy === policy;
     // Protocol 1015 (`layout_delta`): the viewer re-lays out its own copy at the new size at once, so a complete snapshot
     // follows a new page size by an ordinary delta (the size in its header, the page's own reaction as ops), not a reset.
-    const resetReason = after === 0 ? 'client' : after > stream.issued ? 'ahead' : base < (command[ARRIVAL_ISSUED] ?? stream.issued) - 8 && base >= stream.resetAt ? 'behind' : stream.document_id !== tab.document_id ? 'document' : stream.policy !== policy ? 'policy' : (stream.layoutKey ?? layoutKey) !== layoutKey && !this.followsLayout(stream) ? 'layout' : stream.resetAt > stream.issued ? 'snapshot' : stream.fallback !== null ? 'fallback' : null;
-    let reset = resetReason !== null;
+    const resetReason = staleBudgetFallback ? null : after === 0 ? 'client' : after > stream.issued ? 'ahead' : base < (command[ARRIVAL_ISSUED] ?? stream.issued) - 8 && base >= stream.resetAt ? 'behind' : stream.document_id !== tab.document_id ? 'document' : stream.policy !== policy ? 'policy' : (stream.layoutKey ?? layoutKey) !== layoutKey && !this.followsLayout(stream) ? 'layout' : stream.resetAt > stream.issued ? 'snapshot' : stream.fallback !== null ? 'fallback' : null;
+    let reset = staleBudgetFallback || resetReason !== null;
     // A snapshot waits for a busy renderer in every call it makes (the viewer's reset has 30 s). Any other credit waits
     // somewhat longer than the default, but answers before the viewer's own 8 s request timeout.
     world.patience = reset ? patience : delta;
-    if (reset) this.host.timing?.(`mirror2_reset ${resetReason}`, started);
+    if (resetReason !== null) this.host.timing?.(`mirror2_reset ${resetReason}`, started);
     // The hold follows the document transition itself: a credit that also resets (a resynchronizing viewer)
     // still keeps the previous page. A new subscription has no previous page to keep.
     // When a live native preview covers this document, yield briefly until FCP so snapshot() does not block
     // Chrome's first paint on the renderer main thread or contend with the preview's initial keyframe.
     const hasPreview = this.host.compositors?.has?.(tab.tab_id) || [...(this.host.displays?.values?.() ?? [])].some(d => d.tab_id === tab.tab_id && d.tabDisplay);
     const previewHold = stream.previewDocument === tab.document_id && stream.document_id && stream.document_id !== tab.document_id && hasPreview;
-    if (previewHold || stream.previewDocument !== tab.document_id && (stream.document_id && stream.document_id !== tab.document_id || !stream.document_id && world.holdInitialPaint)) {
+    if (!staleBudgetFallback && (previewHold || stream.previewDocument !== tab.document_id && (stream.document_id && stream.document_id !== tab.document_id || !stream.document_id && world.holdInitialPaint))) {
       const budget = previewHold ? PREVIEW_PAINT_HOLD_MS : PAINT_HOLD_MS;
       await this.evaluate(world, paintHoldExpression(Math.max(0, budget - (world.navigatedAt ? timestamp() - world.navigatedAt : 0))), true).catch(() => {});
       mark('paint_hold');
@@ -1129,6 +1133,11 @@ export class Mirror2 {
       return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
     };
     let resources = [], prunedOnly = false;
+    if (staleBudgetFallback) {
+      assertNotCancelled(signal);
+      assertDocument();
+      fallback = stream.fallback; source = null; reset = true;
+    } else {
     const moveWatch = this.host.browser.whenDocumentMoves?.(tab.target_id, tab.document_id);
     try {
       source = await read();
@@ -1205,6 +1214,7 @@ export class Mirror2 {
       if (fallback === 'byte_budget' || fallback === 'node_budget') this.unparkForFallback(tab.tab_id, scope);
       source = null; reset = true;
     } finally { moveWatch?.cancel(); }
+    }
     if (yielded && !fallback) throw MIRROR_YIELD;
     if (fallback) resources = [];
     mark('observe_resources');
