@@ -1260,6 +1260,31 @@ fn settle_idle_stopped_antigravity_turn(
         .as_ref()
         .map(AntigravitySteerChannel::take_unclaimed_steers)
         .unwrap_or_default();
+    let error_banner = state.turn_error_banner.take();
+    if let Some(banner) = error_banner {
+        let message_id = state
+            .session_id
+            .as_ref()
+            .map(|session_id| format!("antigravity:{session_id}:{}", state.result_number))
+            .unwrap_or_else(|| format!("antigravity:result:{}", state.result_number));
+        preserve_antigravity_resume_state(state, batch);
+        retire_antigravity_child(run, state);
+        state.result_number = state.result_number.saturating_add(1);
+        batch.explicit_provider_error = true;
+        batch.terminal_failure = Some(match batch.terminal_failure.take() {
+            Some(existing) => format!("{banner}; {existing}"),
+            None => banner,
+        });
+        if !unclaimed.is_empty() {
+            report_undelivered_steers(batch, unclaimed.len(), None);
+        }
+        batch.completions.push(ProviderAssistantCompletion {
+            message_id,
+            completed_at_ms: unix_epoch_ms(),
+        });
+        batch.prompt_completed = true;
+        return;
+    }
     if state.turn_emitted_assistant_output && unclaimed.is_empty() {
         let message_id = state
             .session_id
