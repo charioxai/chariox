@@ -16,6 +16,7 @@ import {
 } from "@chariox/terminal-domain/contacts"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import { useAction } from "../../data/use-action.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import type { ContactsDataState } from "../../data/use-contacts-client.js"
 import { Icon } from "../../icon.js"
 import { saveBlob } from "../files/save-blob.js"
@@ -80,9 +81,16 @@ export function ContactsView({
   onBack,
 }: ContactsViewProps) {
   useHeadStyle("contacts-program", contactsProgramStyles)
+  const listRootRef = useRef<HTMLDivElement>(null)
   const [screen, setScreen] = useState<ActiveScreen>(initialDetailId
     ? { kind: "detail", contactId: initialDetailId }
     : { kind: "list" })
+  useFastTouchTap(
+    listRootRef,
+    screen.kind === "list",
+    ".contacts-row, .contacts-favorite-chip, .contacts-mycard-btn, [data-action='contacts-list-back'], [data-action='contacts-create'], [data-action='contacts-open-search']",
+    ".contacts-scroll, .contacts-favorites-row",
+  )
   const leaveDetail = () => {
     if (initialDetailId && onBack) onBack()
     else setScreen({ kind: "list" })
@@ -429,7 +437,7 @@ export function ContactsView({
   const myCard = allGrouped.myCard
 
   return (
-    <div className="contacts-root" data-contacts-view data-phone-contacts data-mode={mode}>
+    <div ref={listRootRef} className="contacts-root" data-contacts-view data-phone-contacts data-mode={mode}>
 
       <input
         ref={fileInputRef}

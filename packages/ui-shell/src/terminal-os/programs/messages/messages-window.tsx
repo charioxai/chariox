@@ -22,6 +22,7 @@ import { Icon } from "../../icon.js"
 import { DictationModelMenu } from "../../lazy-surfaces.js"
 import { reportUiError } from "../../ui-error.js"
 import { useCompact } from "../../use-compact.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useDictation } from "../../use-dictation.js"
 import { PlaceholderView } from "../program-window.js"
 import { MessagesRulesPanel, type AgentChoice } from "./messages-rules-panel.js"
@@ -92,6 +93,7 @@ function KernelMessagesWindow({
   notify,
 }: MessagesWindowProps) {
   const compact = useCompact()
+  const windowRef = useRef<HTMLDivElement>(null)
   const [viewMode, setViewMode] = useState<ViewMode>("threads")
   const {
     client,
@@ -113,6 +115,13 @@ function KernelMessagesWindow({
   } = useMessagesData(navigator, initial, kernels, viewMode === "threads", injectedClient, initialThreadId)
 
   const [drafts, setDrafts] = useState<ReadonlyMap<string, string>>(new Map())
+  const showMessagesUi = Boolean((client || statusLoaded) && !(statusLoaded && !isSmsCapableKernel(status)))
+  useFastTouchTap(
+    windowRef,
+    Boolean(compact && showMessagesUi),
+    ".messages-thread-row, .messages-contact-item, [data-action='messages-open-rules'], [data-action='messages-compose'], [data-action='messages-compose-back'], [data-action='messages-thread-back']",
+    ".messages-sidebar, .messages-contact-list",
+  )
   const replyText = activeThread ? drafts.get(activeThread.thread_id) ?? "" : ""
   const setReplyText = (text: string) => {
     if (!activeThread) return
@@ -427,7 +436,7 @@ function KernelMessagesWindow({
   const nowMs = now()
 
   return (
-    <div className="messages-window" data-messages-window data-compact={compact ? "true" : "false"}>
+    <div ref={windowRef} className="messages-window" data-messages-window data-compact={compact ? "true" : "false"}>
 
       {!client && <div role="status">Reconnecting…</div>}
       {showTopHeader ? (

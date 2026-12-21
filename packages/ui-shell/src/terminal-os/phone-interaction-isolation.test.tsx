@@ -3831,3 +3831,164 @@ test("1394 Wave 53: useEdgeSwipe pre-warms hidden phone Dock only on committed e
   assert.equal(dock.dataset.homeDragging, undefined, "settle must clear dock pre-warm attribute")
   assert.equal(deskCalls, 1, "committed exit settle must invoke return-to-desk")
 })
+
+test("1394 Wave 54: phone MessagesWindow and ContactsView attach fast-touch-tap on mount/remount while preserving scroll", async t => {
+  const { MessagesWindow } = await import("./programs/messages/messages-window.js")
+  const { ContactsView } = await import("./programs/contacts/contacts-view.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  const fireTouch = (target: HTMLElement, type: string, x: number, y: number, idNum: number) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const listTouches = [{ clientX: x, clientY: y, identifier: idNum }]
+    Object.assign(ev, { touches: type === "touchend" ? [] : listTouches, changedTouches: listTouches })
+    target.dispatchEvent(ev)
+    return ev.defaultPrevented
+  }
+
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  const kernel = {
+    id: "k1",
+    name: "Phone",
+    machineName: "OnePlus 6",
+    shared: false,
+    availability: { listed: true, state: "ready" as const },
+    connectivity: { state: "connected", protocol: 1041 },
+    projects: [],
+  } as unknown as Parameters<typeof MessagesWindow>[0]["kernels"][number]
+
+  // 1) MessagesWindow: starts with no client (placeholder), then transitions to live client -> fast-touch-tap attaches.
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <MessagesWindow initial={"k1" as never} kernels={[kernel]} />
+    </DataProvider>,
+  ))
+  assert.ok(host.querySelector("[data-messages-disconnected]"), "initial render with no client shows placeholder")
+
+  const thread = { thread_id: "t1", peer: "+358401234567", contact_name: "Alice", last_message_preview: "Hi", last_message_at_ms: Date.now(), unread_count: 1 }
+  const messagesClient = {
+    kernelId: "k1",
+    status: async () => ({ sms_capable: true, unread_count: 1, rules: { incoming: "notify" } }),
+    listThreads: async () => ({ threads: [thread], unread_count: 1 }),
+    getThread: async () => ({ thread, messages: [] }),
+    listContacts: async () => [],
+    send: async () => ({ ok: true }),
+    deleteThread: async () => ({ ok: true }),
+    markRead: async () => ({ ok: true }),
+    setRules: async () => ({ incoming: "notify" }),
+    onEvent: () => () => {},
+  } as unknown as Parameters<typeof MessagesWindow>[0]["client"]
+
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <MessagesWindow client={messagesClient} initial={"k1" as never} kernels={[kernel]} />
+    </DataProvider>,
+  ))
+
+  const sidebar = host.querySelector<HTMLElement>(".messages-sidebar")!
+  const threadRow = host.querySelector<HTMLButtonElement>('[data-thread-id="t1"]')!
+  assert.ok(sidebar && threadRow, "expected live Messages thread list after client becomes ready")
+
+  // Scrolling .messages-sidebar cancels fast touch tap on a thread row.
+  let sidebarScrollTop = 0
+  Object.defineProperty(sidebar, "scrollTop", { configurable: true, get: () => sidebarScrollTop, set: v => { sidebarScrollTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(threadRow, "touchstart", 120, 200, 91)
+    sidebarScrollTop = 24
+    prevented = fireTouch(threadRow, "touchend", 120, 200, 91)
+  })
+  assert.equal(prevented, false, "scrolling .messages-sidebar must cancel fast touch tap")
+  assert.equal(host.querySelector('[data-messages-thread-view="t1"]'), null)
+
+  // Clean tap opens thread synchronously; clean tap on Back returns to thread list.
+  await act(async () => {
+    fireTouch(threadRow, "touchstart", 120, 200, 92)
+    prevented = fireTouch(threadRow, "touchend", 121, 201, 92)
+  })
+  assert.equal(prevented, true, "Messages thread row must fast-tap on clean touchend")
+  assert.ok(host.querySelector('[data-messages-thread-view="t1"]'), "thread view must open synchronously")
+
+  const threadBack = host.querySelector<HTMLButtonElement>('[data-action="messages-thread-back"]')!
+  await act(async () => {
+    fireTouch(threadBack, "touchstart", 40, 60, 93)
+    prevented = fireTouch(threadBack, "touchend", 41, 61, 93)
+  })
+  assert.equal(prevented, true, "Messages thread Back must fast-tap on clean touchend")
+  assert.ok(host.querySelector("[data-messages-thread-list]"), "Messages thread list must return synchronously")
+
+  // 2) ContactsView: clean tap opens detail, returning to list remounts listRootRef and re-attaches fast-touch-tap.
+  const contact = { id: "c1", name: "Alice", phones: [{ number: "+358401234567", label: "Mobile" }], emails: [], favorite: true, is_me: false }
+  const contactsData = {
+    client: {
+      kernelId: "k1",
+      get: async () => ({ ...contact, notes: "", company: "", photo_data_url: null }),
+    },
+    kernelId: "k1",
+    contacts: [contact],
+    total: 1,
+    loading: false,
+    unavailable: null,
+    refresh: async () => {},
+  } as unknown as Parameters<typeof ContactsView>[0]["data"]
+
+  await act(async () => root.render(
+    <ContactsView data={contactsData} mode="standalone" />,
+  ))
+
+  const contactsScroll = host.querySelector<HTMLElement>(".contacts-scroll")!
+  const contactRow = host.querySelector<HTMLButtonElement>('[data-phone-contact="c1"]')!
+  assert.ok(contactsScroll && contactRow)
+
+  // Scrolling .contacts-scroll cancels fast touch tap on contact row.
+  let contactsScrollTop = 0
+  Object.defineProperty(contactsScroll, "scrollTop", { configurable: true, get: () => contactsScrollTop, set: v => { contactsScrollTop = v } })
+  await act(async () => {
+    fireTouch(contactRow, "touchstart", 120, 300, 94)
+    contactsScrollTop = 30
+    prevented = fireTouch(contactRow, "touchend", 120, 300, 94)
+  })
+  assert.equal(prevented, false, "scrolling .contacts-scroll must cancel fast touch tap")
+
+  // Clean tap on contact row opens detail; returning to list re-attaches fast-touch-tap to New Contact.
+  await act(async () => {
+    fireTouch(contactRow, "touchstart", 120, 300, 95)
+    prevented = fireTouch(contactRow, "touchend", 121, 301, 95)
+  })
+  assert.equal(prevented, true, "Contacts row must fast-tap on clean touchend")
+  assert.equal(host.querySelector("[data-phone-contacts]"), null, "Contacts detail screen must open synchronously")
+
+  const detailBack = host.querySelector<HTMLButtonElement>('[data-action="contacts-detail-back"]')!
+  assert.ok(detailBack, "expected contact detail back button")
+  await act(async () => { detailBack.click() })
+  assert.ok(host.querySelector("[data-phone-contacts]"), "Contacts list must remount after leaving detail")
+
+  const createBtn = host.querySelector<HTMLButtonElement>('[data-action="contacts-create"]')!
+  await act(async () => {
+    fireTouch(createBtn, "touchstart", 380, 50, 96)
+    prevented = fireTouch(createBtn, "touchend", 381, 51, 96)
+  })
+  assert.equal(prevented, true, "Contacts New button must fast-tap after list remounts")
+  assert.equal(host.querySelector("[data-phone-contacts]"), null, "Contact editor must open synchronously after list remount")
+})
