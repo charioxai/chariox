@@ -78,7 +78,9 @@ export function createCliExitController(options: CliExitControllerOptions): CliE
       } catch (error) {
         const decision = options.getCleanupDecision(error, cleanupFailed)
         cleanupFailed = true
-        options.setClosing(false)
+        if (!decision.exit) {
+          options.setClosing(false)
+        }
         options.onCleanupFailed(decision, error)
         if (decision.exit) {
           await options.restoreTerminalAndExit(decision.exitCode)
