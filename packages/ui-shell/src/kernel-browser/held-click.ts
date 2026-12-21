@@ -47,21 +47,23 @@ function deepElementFromPoint(doc: Document, x: number, y: number): Element | nu
   }
   return hit
 }
-function queryByTagDeep(doc: Document, tag: string): Element[] {
-  const out: Element[] = []
+const MAX_DEEP_SCAN = 20_000
+function queryByTagDeep(doc: Document, tag: string): { matches: Element[]; complete: boolean } {
+  const matches: Element[] = []
   const stack: Array<Document | ShadowRoot> = [doc]
   let scanned = 0
-  while (stack.length && scanned < 20_000) {
+  while (stack.length) {
     const root = stack.pop()!
     const all = root.querySelectorAll('*')
-    for (let i = 0; i < all.length && scanned < 20_000; i++) {
+    for (let i = 0; i < all.length; i++) {
+      if (scanned >= MAX_DEEP_SCAN) return { matches, complete: false }
       const el = all[i]!
       scanned += 1
-      if (el.localName === tag) out.push(el)
+      if (el.localName === tag) matches.push(el)
       if (el.shadowRoot) stack.push(el.shadowRoot)
     }
   }
-  return out
+  return { matches, complete: true }
 }
 const aimed = (hit: Element | null): Element | null => {
   if (!hit || hit.localName === 'html' || hit.localName === 'body') return null
@@ -108,11 +110,12 @@ export function heldClickState(frame: HTMLIFrameElement | undefined, held: HeldC
   if (!doc) return `src=${held.src};page=none`
   if (held.point) return 'src=window;point=pending'
   const under = aimed(deepElementFromPoint(doc, held.x, held.y))
+  const { matches, complete } = queryByTagDeep(doc, held.tag)
   let sameCount = 0
-  for (const element of queryByTagDeep(doc, held.tag)) {
+  for (const element of matches) {
     if (same(element, held)) sameCount += 1
   }
-  return `src=${held.src};under=${under ? (same(under, held) ? 'same' : 'other') : 'none'};same=${sameCount}`
+  return `src=${held.src};under=${under ? (same(under, held) ? 'same' : 'other') : 'none'};same=${sameCount}${complete ? '' : '+'}`
 }
 
 // The page that takes input now: visible, not inert itself or through its layer, not a background or incoming layer.
@@ -137,7 +140,9 @@ export function replayHeldClick(frame: HTMLIFrameElement | undefined, held: Held
   if (under && same(under, held)) {
     target = under
   } else {
-    for (const element of queryByTagDeep(doc, held.tag)) {
+    const { matches, complete } = queryByTagDeep(doc, held.tag)
+    if (!complete) return false
+    for (const element of matches) {
       if (!same(element, held)) continue
       if (target) return false
       target = element

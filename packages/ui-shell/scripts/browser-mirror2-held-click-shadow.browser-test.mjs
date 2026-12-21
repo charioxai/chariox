@@ -99,12 +99,34 @@ test('MP-08/MP-10 Row 1449: held-click captures and replays Shadow DOM, slotted,
     const shiftedClicks = { ...liveShifted.clicks }
     liveShifted.frame.remove()
 
+    // 4. Shifted page exceeding the 20,000-element deep scan budget with matching buttons on opposite
+    // sides of the limit must refuse uniqueness-based replay rather than clicking the first match.
+    const liveHuge = mountPage(false, 80)
+    const hugeDoc = liveHuge.doc
+    const hugeBefore = hugeDoc.createElement('button')
+    hugeBefore.textContent = 'OverLimit'
+    let hugeClicks = 0
+    hugeBefore.addEventListener('click', () => { hugeClicks++ })
+    hugeDoc.body.prepend(hugeBefore)
+    const filler = hugeDoc.createDocumentFragment()
+    for (let i = 0; i < 20_050; i++) filler.appendChild(hugeDoc.createElement('span'))
+    hugeDoc.body.appendChild(filler)
+    const hugeAfter = hugeDoc.createElement('button')
+    hugeAfter.textContent = 'OverLimit'
+    hugeAfter.addEventListener('click', () => { hugeClicks++ })
+    hugeDoc.body.appendChild(hugeAfter)
+    const heldHuge = { x: 450, y: 380, tag: 'button', text: 'OverLimit', href: null, label: null, id: null, at: 1000, src: 'shown' }
+    const hugeState = HeldMod.heldClickState(liveHuge.frame, heldHuge)
+    const replayedHuge = HeldMod.replayHeldClick(liveHuge.frame, heldHuge, 1100)
+    liveHuge.frame.remove()
+
     return {
       heldSave: heldSave && { tag: heldSave.tag, id: heldSave.id, text: heldSave.text },
       heldSub: heldSub && { tag: heldSub.tag, id: heldSub.id, text: heldSub.text },
       heldCustom: heldCustom && { tag: heldCustom.tag, id: heldCustom.id, text: heldCustom.text },
       replayedSave, replayedSub, replayedCustom, sameClicks,
       shiftState, replayedShift, replayedDup, shiftedClicks,
+      hugeState, replayedHuge, hugeClicks,
     }
   })
 
@@ -122,4 +144,7 @@ test('MP-08/MP-10 Row 1449: held-click captures and replays Shadow DOM, slotted,
   assert.equal(out.shiftedClicks.shift, 1)
   assert.equal(out.replayedDup, false, 'shifted ambiguous Shadow DOM buttons must safely drop')
   assert.equal(out.shiftedClicks.dup, 0)
+  assert.ok(out.hugeState.includes('same=1+'), `incomplete scan must mark count with + (${out.hugeState})`)
+  assert.equal(out.replayedHuge, false, 'incomplete scan must refuse uniqueness-based replay when duplicate may lie past scan limit')
+  assert.equal(out.hugeClicks, 0)
 })
