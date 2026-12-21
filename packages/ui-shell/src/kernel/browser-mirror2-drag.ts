@@ -12,14 +12,26 @@ const validTabIndex = (el: Element): boolean => {
   return typeof raw === 'string' && /^-?\d+$/.test(raw.trim())
 }
 
+function composedParent(el: Element): Element | null {
+  if (el.assignedSlot) return el.assignedSlot
+  if (el.parentElement) return el.parentElement
+  const root = el.getRootNode?.() as (Node & { host?: Element }) | undefined
+  return root?.nodeType === 11 ? root.host ?? null : null
+}
+
+function closestComposed(target: Element, selector: string): Element | null {
+  for (let el: Element | null = target, depth = 0; el && depth < 512; el = composedParent(el), depth++) {
+    if (el.matches?.(selector)) return el
+  }
+  return null
+}
+
 /** Nearest mouse-focusable element for a prevented pointerdown, matching Chrome's native press focus target. */
 export function pointerFocusTarget(target: Element): HTMLElement | null {
   let candidate: HTMLElement | null = null
-  for (let el: Element | null = target, depth = 0; el && depth < 512; depth++) {
+  for (let el: Element | null = target, depth = 0; el && depth < 512; el = composedParent(el), depth++) {
     if (el.hasAttribute?.('inert')) return null
     if (!candidate && (el.matches?.(FOCUSABLE) || validTabIndex(el))) candidate = el as HTMLElement
-    const root = el.getRootNode?.() as (Node & { host?: Element }) | undefined
-    el = el.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null)
   }
   return candidate
 }
@@ -27,12 +39,11 @@ export function pointerFocusTarget(target: Element): HTMLElement | null {
 function isUnselectable(doc: Document, target: Element): boolean {
   const view = doc.defaultView
   if (!view) return false
-  for (let el: Element | null = target, depth = 0; el && depth < 64; depth++) {
+  for (let el: Element | null = target, depth = 0; el && depth < 64; el = composedParent(el), depth++) {
     const cs = view.getComputedStyle(el)
     const raw = (cs.userSelect || (cs as CSSStyleDeclaration & { webkitUserSelect?: string }).webkitUserSelect || cs.getPropertyValue?.('user-select') || cs.getPropertyValue?.('-webkit-user-select') || '').trim()
     if (raw === 'none') return true
     if (raw && raw !== 'auto') return false
-    el = el.assignedSlot ?? el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)
   }
   return false
 }
@@ -40,10 +51,6 @@ function isUnselectable(doc: Document, target: Element): boolean {
 type CaretPositionLike = { offsetNode: Node | null; offset: number }
 type CaretPositionDocument = Document & {
   caretPositionFromPoint?: (x: number, y: number, options?: { shadowRoots?: ShadowRoot[] }) => CaretPositionLike | null
-}
-
-function composedParent(el: Element): Element | null {
-  return el.assignedSlot ?? el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)
 }
 
 function isEditable(target: Element): boolean {
@@ -83,7 +90,7 @@ export function forwardsDrag(doc: Document, target: Element, x: number, y: numbe
   const view = doc.defaultView
   const style = view?.getComputedStyle(target)
   const cursor = style?.cursor ?? ''
-  if (isDraggable(target) || DRAG_CURSOR.test(cursor) || userSelect(style) === 'none' || isUnselectable(doc, target) || target.closest(WIDGET_TARGET) || (target.closest('svg') && !target.closest('text,tspan'))) return true
+  if (isDraggable(target) || DRAG_CURSOR.test(cursor) || userSelect(style) === 'none' || isUnselectable(doc, target) || closestComposed(target, WIDGET_TARGET) || (closestComposed(target, 'svg') && !closestComposed(target, 'text,tspan'))) return true
   if (cursor === 'text') return false
   // A caret API also returns the nearest text when the pointer is over an icon.
   // Keep selection when the press falls within a glyph's line-height box (with natural edge slack)
