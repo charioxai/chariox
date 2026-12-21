@@ -158,10 +158,11 @@ export function createCommandCenterController<TBox = unknown>(
   }
 
   const moveSelection = (delta: number) => {
-    if (items.length === 0) {
+    if (items.length === 0 || typeof delta !== "number" || !Number.isFinite(delta)) {
       return
     }
-    selectedIndex = (selectedIndex + delta + items.length) % items.length
+    const step = Math.trunc(delta)
+    selectedIndex = ((selectedIndex + step) % items.length + items.length) % items.length
     highlightChosen = true
     render()
   }

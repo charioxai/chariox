@@ -116,7 +116,10 @@ export function nextCommandCenterIndex(
     }
   }
 
-  return Math.max(0, Math.min(currentIndex, items.length - 1))
+  const safeIndex = typeof currentIndex === "number" && Number.isFinite(currentIndex)
+    ? Math.trunc(currentIndex)
+    : 0
+  return Math.max(0, Math.min(safeIndex, items.length - 1))
 }
 
 export function shouldBypassCommandCenterSubmitSelection(prompt: string): boolean {

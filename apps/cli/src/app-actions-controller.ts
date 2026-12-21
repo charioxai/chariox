@@ -15,22 +15,35 @@ export function createAppActionsController(deps: {
   const current = () => {
     if (bound && (bound.client !== deps.client() || bound.session !== deps.session())) hide()
   }
-  async function refresh() {
+  async function refresh(notifyOnError = false) {
     current()
     const client = deps.client(), session = deps.session(), previous = bound
     if (!session) throw new Error("Attach to the DEV Room before toggling the agent view")
     const epoch = ++revision
-    const response = await client.send(inspectAppViewRequest(session, previous?.target))
-    if (epoch !== revision || client !== deps.client() || session !== deps.session()) return
-    const view = response.AppViewInspected as AppViewInspection | undefined
-    if (!view) throw new Error(response.Error?.message ?? "The kernel did not return an App view inspection")
-    if (!view.development) throw new Error("The agent-view panel is available only on a DEV installation")
-    if (previous && view.generation !== previous.generation) {
-      hide(); throw new Error("The DEV view changed generation; toggle the panel again")
+    let generationChanged = false
+    try {
+      const response = await client.send(inspectAppViewRequest(session, previous?.target))
+      if (epoch !== revision || client !== deps.client() || session !== deps.session()) return
+      const record = response && typeof response === "object" ? response as Record<string, unknown> : null
+      const view = record?.AppViewInspected as AppViewInspection | undefined
+      const errorMessage = (record?.Error as { message?: unknown } | undefined)?.message
+      if (!view) throw new Error(typeof errorMessage === "string" && errorMessage ? errorMessage : "The kernel did not return an App view inspection")
+      if (!view.development) throw new Error("The agent-view panel is available only on a DEV installation")
+      if (previous && view.generation !== previous.generation) {
+        generationChanged = true
+        hide()
+        throw new Error("The DEV view changed generation; toggle the panel again")
+      }
+      bound = { client, session, target: view.target_id, generation: view.generation }
+      open = true
+      deps.show(`As the agent sees it\n${appViewCatalogJson(view)}`)
+    } catch (error) {
+      if (!notifyOnError) throw error
+      if (client !== deps.client() || session !== deps.session()) return
+      if (!generationChanged && epoch !== revision) return
+      if (!generationChanged) hide()
+      deps.notify(error instanceof Error ? error.message : "App inspection failed; toggle it again")
     }
-    bound = { client, session, target: view.target_id, generation: view.generation }
-    open = true
-    deps.show(`As the agent sees it\n${appViewCatalogJson(view)}`)
   }
   return {
     hide, current,
@@ -49,9 +62,10 @@ export function createAppActionsController(deps: {
       event.preventDefault?.()
       event.stopPropagation?.()
       if (event.eventType === "release" || event.eventType === "repeat") return true
-      if (event.name === "escape" || event.name === "a") hide()
+      const plain = !event.ctrl && !event.meta
+      if (event.name === "escape" || (plain && event.name === "a")) hide()
       else if (event.name === "pageup" || event.name === "pagedown") deps.scroll(event.name === "pageup" ? -1 : 1)
-      else if (event.name === "r") void refresh().catch(error => { hide(); deps.notify(error instanceof Error ? error.message : "App inspection failed; toggle it again") })
+      else if (plain && event.name === "r") void refresh(true)
       return true
     },
   }
