@@ -78,11 +78,21 @@ export class BrowserMemory {
     if (this.lastNotification?.level === level && now - this.lastNotification.at < 5000) return;
     // Chromium releases image/resource caches and spare renderers using its own
     // pressure handlers. Keep site isolation and the active document intact.
-    this.lastNotification = { level, at: now };
-    await connection.send('Memory.simulatePressureNotification', { level });
+    const note = { level, at: now };
+    this.lastNotification = note;
+    try {
+      await connection.send('Memory.simulatePressureNotification', { level });
+    } catch (error) {
+      if (this.connection === connection && this.lastNotification === note) this.lastNotification = null;
+      throw error;
+    }
   }
   async requireHeadroom() {
-    if (this.availableMemory() < HEADROOM) await this.reclaim().catch(() => {});
-    requireBrowserMemory(this.availableMemory());
+    let free = this.availableMemory();
+    if (!Number.isSafeInteger(free) || free < HEADROOM) {
+      await this.reclaim().catch(() => undefined);
+      free = this.availableMemory();
+    }
+    requireBrowserMemory(free);
   }
 }
