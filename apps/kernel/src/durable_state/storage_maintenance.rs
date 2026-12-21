@@ -355,7 +355,30 @@ fn agent_event_sequence(task_id: &str) -> Option<i64> {
     sequence.parse().ok()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StorageFingerprint {
+    database: (u64, std::time::SystemTime),
+    wal: Option<(u64, std::time::SystemTime)>,
+}
+
 impl DurableKernelStateStore {
+    /// An absent WAL is normal. If either file cannot be inspected, do not
+    /// skip maintenance on the strength of incomplete information.
+    pub(crate) fn storage_file_fingerprint(&self) -> Option<StorageFingerprint> {
+        let db = fs::metadata(&self.path).ok()?;
+        let mut path = self.path.as_os_str().to_os_string();
+        path.push("-wal");
+        let wal = match fs::metadata(path) {
+            Ok(meta) => Some((meta.len(), meta.modified().ok()?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        Some(StorageFingerprint {
+            database: (db.len(), db.modified().ok()?),
+            wal,
+        })
+    }
+
     /// Runs one bounded retention, compaction, incremental-vacuum, and gauge pass. Scans
     /// and gauges read a snapshot on the pass's own connection; the writer only removes
     /// batches of at most `batch_limit` rows, each in its own transaction.

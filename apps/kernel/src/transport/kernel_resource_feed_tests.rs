@@ -897,6 +897,8 @@ async fn expired_lease_refreshes_only_the_expired_resource_and_never_spins() {
             revision: "rev-vault".into(),
             lease_ends_at_ms: Some(expired_ms),
             lease_refreshed_at_ms: None,
+            vault_unlocked: false,
+            retry: false,
         },
     );
     feed.watched.insert(
@@ -907,6 +909,8 @@ async fn expired_lease_refreshes_only_the_expired_resource_and_never_spins() {
             revision: "rev-apps".into(),
             lease_ends_at_ms: None,
             lease_refreshed_at_ms: None,
+            vault_unlocked: false,
+            retry: false,
         },
     );
 
@@ -921,6 +925,25 @@ async fn expired_lease_refreshes_only_the_expired_resource_and_never_spins() {
     // the feed must NOT re-arm a 50 ms busy-loop.
     assert_eq!(feed.next_lease_end_at(now_ms, now_instant), None);
     assert!(feed.take_expired_lease_resources(now_ms).is_empty());
+
+    // A periodic read coinciding with an expiry must deliver both. An
+    // unsuccessful read remains eligible even without a new signal.
+    let vault = feed.watched.get_mut(&FeedResource::VaultStatus).unwrap();
+    assert!(!Feed::needs_poll(&FeedResource::VaultStatus, vault));
+    vault.retry = true;
+    assert!(Feed::needs_poll(&FeedResource::VaultStatus, vault));
+    vault.retry = false;
+    vault.lease_refreshed_at_ms = None;
+    assert_eq!(
+        feed.timed_resources(now_ms, true),
+        vec![
+            FeedResource::VaultStatus,
+            FeedResource::AppInstallations { session_id: None }
+        ]
+    );
+    let vault = feed.watched.get_mut(&FeedResource::VaultStatus).unwrap();
+    vault.vault_unlocked = true;
+    assert!(Feed::needs_poll(&FeedResource::VaultStatus, vault));
 
     // A genuinely new future lease timestamp resets the guard and arms cleanly.
     let future_ms = now_ms + 30_000;
@@ -3261,4 +3284,40 @@ fn all_feed_resources_and_local_read_commands_never_signal_resource_changes() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn row1435_auth_change_pushes_before_next_poll() {
+    let kernel = Kernel::new();
+    // Watching provider_accounts pushes immediately on registry auth_revision change without waiting 10s.
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("provider_accounts", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty());
+    let (first_rev, _) = next_change(&mut events).await;
+
+    let registry = kernel
+        .router
+        .runtime_state()
+        .provider_account_profile_registry()
+        .clone();
+    let default_claude = registry
+        .list(crate::session::DEFAULT_LOCAL_USER_ID, Some("claude"))
+        .unwrap()
+        .into_iter()
+        .find(|p| p.is_default)
+        .expect("default claude profile");
+    registry
+        .mark_logged_out(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            "claude",
+            &default_claude.profile_id,
+        )
+        .unwrap();
+
+    let (second_rev, _) = tokio::time::timeout(Duration::from_secs(2), next_change(&mut events))
+        .await
+        .expect("provider_accounts must push immediately on auth_revision change");
+    assert_ne!(first_rev, second_rev);
 }

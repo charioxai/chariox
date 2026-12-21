@@ -41,8 +41,8 @@ use crate::transport::kernel_protocol::{map_kernel_error, KernelEvent, KernelRes
 
 pub(crate) const KERNEL_RESOURCES_SUBSCRIPTION_SCOPE: &str = "kernel_resources";
 pub(crate) const KERNEL_RESOURCES_SENTINEL_ID: &str = "__kernel_resources__";
-/// Changes no request signals (a provider login finishing in its own CLI, an
-/// agent's tool using up a one-time Vault unlock) reach clients within this.
+/// Changes with no dedicated signal, such as a one-time Vault unlock being
+/// consumed, reach clients within this interval.
 const UNSIGNALLED_CHANGE_INTERVAL: Duration = Duration::from_secs(10);
 /// A Vault lease is read again this long after it ends, so the lock is pushed.
 const LEASE_END_GRACE: Duration = Duration::from_millis(50);
@@ -300,6 +300,9 @@ struct Watched {
     /// Lease expiry timestamp already refreshed so an already-expired lease
     /// that stays unchanged never spins at `LEASE_END_GRACE`.
     lease_refreshed_at_ms: Option<u64>,
+    /// True when `VaultStatus` currently reports unlocked (including one-time unlocks without expiry).
+    vault_unlocked: bool,
+    retry: bool,
 }
 
 #[derive(Default)]
@@ -432,6 +435,8 @@ impl Feed {
                             revision,
                             lease_ends_at_ms: lease_end(&data),
                             lease_refreshed_at_ms: None,
+                            vault_unlocked: vault_unlocked(&data),
+                            retry: false,
                         },
                     );
                 }
@@ -448,6 +453,52 @@ impl Feed {
             self.transcript_sequences = None;
         }
         (refused, events)
+    }
+
+    // Resources with dedicated change signals can sleep between events. Keep
+    // polling projections with external writers, temporary access or failed reads.
+    fn needs_poll(resource: &FeedResource, watched: &Watched) -> bool {
+        watched.retry
+            || match resource {
+                FeedResource::VaultStatus => watched.vault_unlocked,
+                FeedResource::MachineRoomResources { .. }
+                | FeedResource::VaultEntries
+                | FeedResource::ProviderAccountCopies
+                | FeedResource::FolderSyncs
+                | FeedResource::AppInstallations { .. }
+                | FeedResource::ArchivedRooms => true,
+                FeedResource::PersonDoc
+                | FeedResource::PersonInbox
+                | FeedResource::PaneFeed { .. }
+                | FeedResource::OwnerView
+                | FeedResource::Calls
+                | FeedResource::Messages
+                | FeedResource::ProviderAccounts
+                | FeedResource::DeviceArea { .. }
+                | FeedResource::DeviceAreas => false,
+            }
+    }
+
+    fn timed_resources(&mut self, now_ms: u64, poll: bool) -> Vec<FeedResource> {
+        let mut due = self.take_expired_lease_resources(now_ms);
+        if poll {
+            due.extend(
+                self.watched
+                    .iter()
+                    .filter(|(r, w)| Self::needs_poll(r, w))
+                    .map(|(r, _)| r.clone()),
+            );
+            due.sort();
+            due.dedup();
+        }
+        due
+    }
+
+    fn watches_provider_accounts(&self) -> bool {
+        self.watched.contains_key(&FeedResource::ProviderAccounts)
+            || self
+                .watched
+                .contains_key(&FeedResource::ProviderAccountCopies)
     }
 
     /// A snapshot of every watched resource whose projection changed. The device resources are
@@ -493,7 +544,9 @@ impl Feed {
             let (data, revision) = match self.read_revised(&resource, &mut events).await {
                 Ok(read) => read,
                 Err(error) => {
-                    // The client keeps the copy it holds; the next change or interval reads again.
+                    if let Some(watched) = self.watched.get_mut(&resource) {
+                        watched.retry = true;
+                    }
                     crate::logging::warn_with_fields(
                         "daemon.kernel_resource_feed",
                         "watched resource read failed",
@@ -510,6 +563,8 @@ impl Feed {
                 watched.lease_ends_at_ms = new_lease;
                 watched.lease_refreshed_at_ms = None;
             }
+            watched.retry = false;
+            watched.vault_unlocked = vault_unlocked(&data);
             if watched.revision == revision {
                 continue;
             }
@@ -979,6 +1034,13 @@ fn revision_of(data: &Value) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn vault_unlocked(data: &Value) -> bool {
+    data.get("status")
+        .and_then(|status| status.get("unlocked"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// When the data stops being true by itself: the Vault locks again, or an appearance preview ends.
 fn lease_end(data: &Value) -> Option<u64> {
     if let Some(ends_at_ms) = data
@@ -1035,6 +1097,8 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let mut person_doc_seen = sessions.person_doc_change_sequence();
     let call_runtime = sessions.runtime_state();
     let mut calls_seen = call_runtime.calls().changes().sequence();
+    let provider_accounts = call_runtime.provider_account_profile_registry().clone();
+    let mut provider_accounts_seen = provider_accounts.auth_revision();
     let mut feed = Feed {
         router,
         source,
@@ -1046,8 +1110,13 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
         transcript_sequences: None,
     };
     let mut next_heartbeat = Instant::now();
-    let mut next_unsignalled = Instant::now() + UNSIGNALLED_CHANGE_INTERVAL;
+    let mut next_unsignalled: Option<Instant> = None;
     loop {
+        if !feed.watched.iter().any(|(r, w)| Feed::needs_poll(r, w)) {
+            next_unsignalled = None;
+        } else if next_unsignalled.is_none() {
+            next_unsignalled = Some(Instant::now() + UNSIGNALLED_CHANGE_INTERVAL);
+        }
         let lease_end = feed.next_lease_end();
         let owner_view_reconfirm = feed
             .watched
@@ -1060,7 +1129,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
             .flatten();
         let wake = [
             Some(next_heartbeat),
-            Some(next_unsignalled),
+            next_unsignalled,
             lease_end,
             owner_view_reconfirm,
         ]
@@ -1274,6 +1343,21 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 let all: Vec<_> = feed.watched.keys().cloned().collect();
                 feed.refresh_resources(all).await
             }
+            () = provider_accounts.wait_for_auth_change_after(provider_accounts_seen), if feed.watches_provider_accounts() => {
+                provider_accounts_seen = provider_accounts.auth_revision();
+                let to_refresh: Vec<_> = feed
+                    .watched
+                    .keys()
+                    .filter(|resource| {
+                        matches!(
+                            resource,
+                            FeedResource::ProviderAccounts | FeedResource::ProviderAccountCopies
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                feed.refresh_resources(to_refresh).await
+            }
             resource = device_changed(&mut feed.following), if !feed.following.is_empty() => {
                 feed.refresh_resources(vec![resource]).await
             }
@@ -1307,15 +1391,13 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                         session_id: KERNEL_RESOURCES_SENTINEL_ID.to_string(),
                     });
                 }
-                if now >= next_unsignalled {
-                    next_unsignalled = now + UNSIGNALLED_CHANGE_INTERVAL;
-                    let _ = feed.take_expired_lease_resources(now_ms);
-                    events.extend(feed.refresh().await);
-                } else if lease_end.is_some_and(|end| now >= end) {
-                    let expired = feed.take_expired_lease_resources(now_ms);
-                    if !expired.is_empty() {
-                        events.extend(feed.refresh_resources(expired).await);
-                    }
+                let poll = next_unsignalled.is_some_and(|due| now >= due);
+                if poll {
+                    next_unsignalled = Some(now + UNSIGNALLED_CHANGE_INTERVAL);
+                }
+                if poll || lease_end.is_some_and(|end| now >= end) {
+                    let due = feed.timed_resources(now_ms, poll);
+                    events.extend(feed.refresh_resources(due).await);
                 }
                 events
             }

@@ -634,3 +634,66 @@ async fn sustained_disk_pressure_with_zero_reclaim_does_not_hammer_storage_maint
         "sustained disk pressure with zero reclaimed bytes must not run storage maintenance on every 5s tick"
     );
 }
+
+#[tokio::test]
+async fn row1435_unchanged_idle_durable_store_skips_repeated_storage_maintenance() {
+    crate::test_support::isolated_env_test!();
+    let mut state = crate::test_support::allocation::runtime_with_rooms(1);
+    // Healthy volume (free 100 GiB well above 10 GiB floor).
+    state.disk_volume_probe = Some(|_| Some((1, 100 * GIB, 10 * GIB)));
+    let captured = crate::logging::capture::start();
+    let mut pace = Pace::default();
+
+    // First pass runs initial maintenance and records the DB/WAL file fingerprint.
+    state.tend_disk(&mut pace).await;
+    assert_eq!(
+        captured
+            .records()
+            .into_iter()
+            .filter(|line| line.starts_with("durable_state.maintenance "))
+            .count(),
+        1
+    );
+
+    // Even once the idle compaction interval elapses, an unchanged DB/WAL after a
+    // zero-reclaim pass must skip running SQLite storage maintenance again.
+    pace.storage_compacted = Some(Instant::now() - STORAGE_COMPACT_EVERY - Duration::from_secs(5));
+    state.tend_disk(&mut pace).await;
+    assert_eq!(
+        captured
+            .records()
+            .into_iter()
+            .filter(|line| line.starts_with("durable_state.maintenance "))
+            .count(),
+        1,
+        "idle unchanged durable store must skip redundant SQLite storage maintenance"
+    );
+
+    let count = || {
+        captured
+            .records()
+            .into_iter()
+            .filter(|line| line.starts_with("durable_state.maintenance "))
+            .count()
+    };
+    let db = rusqlite::Connection::open(state.durable_state_store().path()).unwrap();
+    db.execute_batch("CREATE TABLE idle_check (val INTEGER)")
+        .unwrap();
+    pace.storage_compacted = None;
+    state.tend_disk(&mut pace).await;
+    assert_eq!(
+        count(),
+        2,
+        "a real database write invalidates the idle result"
+    );
+
+    pace.last_idle.as_mut().unwrap().0 = Instant::now() - IDLE_RECHECK;
+    pace.storage_compacted = None;
+    state.tend_disk(&mut pace).await;
+    assert_eq!(count(), 3, "time-based retention is still checked");
+
+    state.disk_volume_probe = Some(|_| Some((1, GIB, 10 * GIB)));
+    pace.storage_compacted = None;
+    state.tend_disk(&mut pace).await;
+    assert_eq!(count(), 4, "new disk pressure overrides an unchanged store");
+}

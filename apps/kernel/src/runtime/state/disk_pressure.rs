@@ -3,11 +3,14 @@
 //! own scratch, decides nothing about content and sends no agent a prompt about
 //! disk space: what fills a disk is often outside every agent.
 use super::*;
+use crate::durable_state::storage_maintenance::StorageFingerprint;
 use crate::runtime::process_resources;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 const CHECK_EVERY: Duration = Duration::from_secs(5);
+// Age-based retention advances even when no file has changed.
+const IDLE_RECHECK: Duration = Duration::from_secs(15 * 60);
 const TRIM_EVERY: Duration = Duration::from_secs(60);
 const STORAGE_COMPACT_EVERY: Duration = Duration::from_secs(60);
 /// Under pressure an item nothing wrote for this long goes, however long the
@@ -19,6 +22,7 @@ const LOG_EVERY: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct Pace {
     trimmed: Option<Instant>,
+    last_idle: Option<(Instant, StorageFingerprint)>,
     storage_compacted: Option<Instant>,
     storage_pressure_active: bool,
     storage_had_progress: bool,
@@ -28,13 +32,13 @@ struct Pace {
 struct StorageMaintenanceRun {
     reclaimed_bytes: u64,
     had_progress: bool,
+    idle: Option<StorageFingerprint>,
 }
 
 struct DiskScanOutcome {
     unhelped_short: Vec<ShortVolume>,
     pressure_active: bool,
-    ran_storage: bool,
-    storage_had_progress: bool,
+    storage: Option<StorageMaintenanceRun>,
 }
 
 /// A volume below its floor: free bytes against the floor.
@@ -84,7 +88,10 @@ impl KernelRuntimeState {
         let trim = due(&mut pace.trimmed, TRIM_EVERY);
         let compact_storage = due(&mut pace.storage_compacted, STORAGE_COMPACT_EVERY);
         let allow_pressure_storage =
-            !compact_storage && (!pace.storage_pressure_active || pace.storage_had_progress);
+            compact_storage || !pace.storage_pressure_active || pace.storage_had_progress;
+        let last_idle = pace
+            .last_idle
+            .filter(|(at, _)| !pace.storage_pressure_active && at.elapsed() < IDLE_RECHECK);
         let state = self.clone();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _cancel_scan = ScanCancellation(cancelled.clone());
@@ -95,21 +102,23 @@ impl KernelRuntimeState {
                 return DiskScanOutcome {
                     unhelped_short: Vec::new(),
                     pressure_active: false,
-                    ran_storage: false,
-                    storage_had_progress: false,
+                    storage: None,
                 };
             }
             let mut freed = 0;
-            let mut ran_storage = false;
-            let mut storage_had_progress = false;
+            let mut storage = None;
             if trim {
                 freed += Self::trim_temp(agent_temp_idle()).bytes;
             }
-            if compact_storage && !cancelled.load(Ordering::Acquire) {
+            if compact_storage
+                && !cancelled.load(Ordering::Acquire)
+                && !last_idle.is_some_and(|(_, previous)| {
+                    state.owned.durable_state_store.storage_file_fingerprint() == Some(previous)
+                })
+            {
                 let run = state.maintain_durable_storage();
                 freed += run.reclaimed_bytes;
-                ran_storage = true;
-                storage_had_progress = run.had_progress;
+                storage = Some(run);
             }
             let volume_floor = state.disk_volume_floor();
             let short = state.volumes_below_floor(|path| {
@@ -121,31 +130,29 @@ impl KernelRuntimeState {
                 return DiskScanOutcome {
                     unhelped_short: Vec::new(),
                     pressure_active: false,
-                    ran_storage,
-                    storage_had_progress,
+                    storage,
                 };
             }
             freed += Self::trim_temp(PRESSURE_IDLE).bytes;
-            if allow_pressure_storage && !cancelled.load(Ordering::Acquire) {
+            if storage.is_none() && allow_pressure_storage && !cancelled.load(Ordering::Acquire) {
                 let run = state.maintain_durable_storage();
                 freed += run.reclaimed_bytes;
-                ran_storage = true;
-                storage_had_progress = run.had_progress;
+                storage = Some(run);
             }
             DiskScanOutcome {
                 unhelped_short: if freed > 0 { Vec::new() } else { short },
                 pressure_active: true,
-                ran_storage,
-                storage_had_progress,
+                storage,
             }
         })
         .await;
         match scan {
             Ok(outcome) => {
                 pace.storage_pressure_active = outcome.pressure_active;
-                if outcome.ran_storage {
+                if let Some(run) = outcome.storage {
                     pace.storage_compacted = Some(Instant::now());
-                    pace.storage_had_progress = outcome.storage_had_progress;
+                    pace.storage_had_progress = run.had_progress;
+                    pace.last_idle = run.idle.map(|files| (Instant::now(), files));
                 }
                 if !outcome.unhelped_short.is_empty() && due(&mut pace.logged, LOG_EVERY) {
                     for volume in outcome.unhelped_short {
@@ -211,6 +218,11 @@ impl KernelRuntimeState {
                 StorageMaintenanceRun {
                     reclaimed_bytes,
                     had_progress,
+                    idle: if had_progress {
+                        None
+                    } else {
+                        self.owned.durable_state_store.storage_file_fingerprint()
+                    },
                 }
             }
             Err(error) => {
@@ -222,6 +234,7 @@ impl KernelRuntimeState {
                 StorageMaintenanceRun {
                     reclaimed_bytes: 0,
                     had_progress: false,
+                    idle: None,
                 }
             }
         }

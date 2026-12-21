@@ -31,8 +31,7 @@ pub(super) async fn catalog_snapshot(
     request: GetClientCatalogSnapshotRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let known = request.known;
-    // A client opening the Room list is the moment to notice new logins.
-    accounts.request_discovery();
+    let is_cold_open = known.is_none();
     let mut snapshot = load(
         providers,
         config,
@@ -43,6 +42,8 @@ pub(super) async fn catalog_snapshot(
         known.as_ref(),
     )
     .await?;
+    // A failed scoped lookup must not trigger machine discovery.
+    accounts.request_discovery(is_cold_open);
     if let Some(known) = known {
         if known.provider_accounts == snapshot.revisions.provider_accounts {
             snapshot.provider_accounts = None;
