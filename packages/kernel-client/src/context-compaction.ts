@@ -6,9 +6,14 @@ export type ContextCompaction =
 
 export function parseContextCompaction(text: string): ContextCompaction {
   const value: unknown = JSON.parse(text)
-  if (value && typeof value === "object") {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
     const fields = value as Record<string, unknown>
-    if (fields.state === "running" && typeof fields.started_at_ms === "number") {
+    if (
+      fields.state === "running"
+      && typeof fields.started_at_ms === "number"
+      && Number.isFinite(fields.started_at_ms)
+      && fields.started_at_ms >= 0
+    ) {
       return { state: "running", started_at_ms: fields.started_at_ms }
     }
     if (fields.state === "done" && typeof fields.summary === "string") {
