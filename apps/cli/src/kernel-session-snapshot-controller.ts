@@ -42,7 +42,7 @@ export function createKernelSessionSnapshotController(
     const previousSession = deps.getSession()
     // MP-08 / MP-10 / MP-11 G03: refreshes never select a room. A replay
     // from the retired subscription can arrive after an explicit selection.
-    if (previousSession.id !== nextSession.id) return
+    if (!nextSession || previousSession.id !== nextSession.id) return
     const projectedSession = deps.projectSession(nextSession, nextProviderRun ?? deps.getProviderRun())
     const jobs = projectedSession.jobs ?? previousSession.jobs
     const processes = projectedSession.processes ?? previousSession.processes
@@ -99,12 +99,15 @@ function mergeObservedTerminalWorkflowRuns(
   previousRuns: WorkflowRun[],
   incomingRuns: WorkflowRun[],
 ): WorkflowRun[] {
-  const incomingIds = new Set(incomingRuns.map((run) => run.id))
-  const observedTerminalRuns = previousRuns
+  const safePrevious = Array.isArray(previousRuns) ? previousRuns : []
+  const safeIncoming = Array.isArray(incomingRuns) ? incomingRuns : []
+  const incomingIds = new Set(safeIncoming.map((run) => run.id))
+  const finiteMs = (value: number) => (typeof value === "number" && Number.isFinite(value) ? value : 0)
+  const observedTerminalRuns = safePrevious
     .filter((run) => isTerminalWorkflowRunStatus(run.status) && !incomingIds.has(run.id))
-    .sort((left, right) => right.created_at_ms - left.created_at_ms)
+    .sort((left, right) => finiteMs(right.created_at_ms) - finiteMs(left.created_at_ms))
     .slice(0, MAX_OBSERVED_TERMINAL_WORKFLOW_RUNS)
-  return [...incomingRuns, ...observedTerminalRuns]
+  return [...safeIncoming, ...observedTerminalRuns]
 }
 
 function isTerminalWorkflowRunStatus(status: string) {

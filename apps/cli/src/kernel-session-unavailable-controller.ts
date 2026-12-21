@@ -23,28 +23,31 @@ export function createKernelSessionUnavailableController<TSession extends { id: 
   options: KernelSessionUnavailableControllerOptions<TSession, TAttachment, TProviderRun>,
 ) {
   let inFlight: Promise<void> | null = null
-  const recover = async (message: string) => {
-    const sessionId = options.getSession().id
+  let inFlightSessionId: string | null = null
+  const recover = async (message: string, sessionId: string) => {
+    const stillSameSession = () => options.isAttached() && options.getSession().id === sessionId
     if (options.isAttached() && sessionId) {
       try {
         const nextSession = await options.getSessionState(sessionId)
-        if (!options.isAttached() || options.getSession().id !== sessionId) return
+        if (!stillSameSession()) return
         const nextAttachment = await options.attachToSession(sessionId)
-        if (!options.isAttached() || options.getSession().id !== sessionId) {
+        if (!stillSameSession()) {
           return
         }
         options.applyAttachment(nextAttachment)
         options.applySession(options.projectSession(nextSession, options.getProviderRun()))
         options.resetKernelEventSubscription()
         await options.syncKernelEventSubscription()
+        if (!stillSameSession()) return
         const recoveredSession = options.getSession()
         await options.refreshAgentPanes(recoveredSession)
+        if (!stillSameSession()) return
         options.clearLocalBusyStateForAuthoritativeIdle(recoveredSession)
         options.recordDaemonActivity("kernel_session_unavailable_recovered")
         options.onRecovered()
         return
       } catch (error) {
-        if (!options.isAttached() || options.getSession().id !== sessionId) return
+        if (!stillSameSession()) return
         options.onStateLookupFailed(sessionId, message, error)
         if (!options.isSessionUnavailableError(error)) {
           options.onTransientFailure()
@@ -56,11 +59,16 @@ export function createKernelSessionUnavailableController<TSession extends { id: 
   }
 
   const handle = (message: string): Promise<void> => {
-    if (inFlight) return inFlight
-    const recovery = recover(message).finally(() => {
-      if (inFlight === recovery) inFlight = null
+    const sessionId = options.getSession().id
+    if (inFlight && inFlightSessionId === sessionId) return inFlight
+    const recovery = recover(message, sessionId).finally(() => {
+      if (inFlight === recovery) {
+        inFlight = null
+        inFlightSessionId = null
+      }
     })
     inFlight = recovery
+    inFlightSessionId = sessionId
     return recovery
   }
 

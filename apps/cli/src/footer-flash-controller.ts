@@ -24,6 +24,10 @@ export function createFooterFlashController<TimerHandle>(
 ): FooterFlashController {
   let pendingTimer: TimerHandle | undefined
   let current: FooterFlash | null = null
+  let generation = 0
+  const baseDelayMs = typeof options.delayMs === "number" && Number.isFinite(options.delayMs) && options.delayMs >= 0
+    ? options.delayMs
+    : 0
 
   const clearPendingTimer = () => {
     if (pendingTimer === undefined) {
@@ -36,24 +40,29 @@ export function createFooterFlashController<TimerHandle>(
   return {
     flash(message, tone, display) {
       clearPendingTimer()
+      generation += 1
+      const flashGeneration = generation
       current = { message, tone, ...(display ? { display } : {}) }
       options.setFooterFlash(current)
       options.onFooterFlashChange()
       pendingTimer = options.scheduleTimer(() => {
+        if (generation !== flashGeneration) return
         pendingTimer = undefined
         current = null
         options.setFooterFlash(null)
         options.onFooterFlashChange()
-      }, display === "toast" ? 30_000 : options.delayMs)
+      }, display === "toast" ? 30_000 : baseDelayMs)
     },
     clearIf(matches) {
       if (!current || !matches(current)) return
+      generation += 1
       clearPendingTimer()
       current = null
       options.setFooterFlash(null)
       options.onFooterFlashChange()
     },
     clearTimer() {
+      generation += 1
       clearPendingTimer()
     },
   }
