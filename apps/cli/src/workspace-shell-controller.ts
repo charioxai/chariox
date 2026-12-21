@@ -108,14 +108,19 @@ export async function submitWorkspaceShellCommand(
   const nextSessionId = nextContext.sessionId
   if (nextSessionId && nextSessionId === deps.sessionState().id) {
     try {
-      deps.applySessionState(await deps.refreshSessionState(nextSessionId))
+      const refreshedSession = await deps.refreshSessionState(nextSessionId)
+      if (deps.sessionState().id === nextSessionId) {
+        deps.applySessionState(refreshedSession)
+      }
     } catch (error) {
-      deps.onSessionRefreshError?.(nextSessionId, error)
+      if (deps.sessionState().id === nextSessionId) {
+        deps.onSessionRefreshError?.(nextSessionId, error)
+      }
     }
   }
 
   const nextWorkflowId = nextContext.workflowId ?? null
-  if (result.ok && nextWorkflowId) {
+  if (result.ok && nextWorkflowId && (!nextSessionId || nextSessionId === deps.sessionState().id)) {
     const workflowExists = (deps.sessionState().workflows ?? []).some((workflow) => workflow.id === nextWorkflowId)
     if (workflowExists && deps.selectedWorkflowId() !== nextWorkflowId) {
       deps.setSelectedWorkflowId(nextWorkflowId)

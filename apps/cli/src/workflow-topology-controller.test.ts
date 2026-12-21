@@ -116,6 +116,29 @@ test("workflow topology controller resolves and removes endpoint aliases through
   }])
 })
 
+test("workflow topology controller aborts design op when active Room switches during workflow resolution", async () => {
+  let activeSession = "session-1"
+  const designOps: unknown[] = []
+  const controller = createWorkflowTopologyController({
+    sessionId: () => activeSession,
+    createWorkflowDesignId: (prefix) => `${prefix}-test`,
+    applyWorkflowDesignOp: async (op) => {
+      designOps.push(op)
+      return { session: { ...session(), workflows: [workflow()] } }
+    },
+    sendRequest: async () => {
+      activeSession = "session-2"
+      return { WorkflowResolved: { workflow: workflow() } }
+    },
+  })
+
+  await assert.rejects(
+    () => controller.createWorkflowEndpoint("workflow-1", "node-1", "start"),
+    /active Room changed/,
+  )
+  assert.deepEqual(designOps, [])
+})
+
 function createHarness(responses: Record<string, Record<string, unknown>>) {
   const requests: Record<string, unknown>[] = []
   const designOps: unknown[] = []
