@@ -22,10 +22,10 @@ export class AgentTriggerImages {
     if (known) return known.loading
     const unavailable = { kind: "unavailable" as const, message: "image unavailable" }
     const picture: Picture = { loading: Promise.resolve(unavailable) }
-    picture.loading = this.read(reference).then(image => {
+    picture.loading = Promise.resolve().then(() => this.read(reference)).then(image => {
       if (image.kind === "loaded") {
         // An older read can finish after completion invalidated it; it must not leak a blob or replace the new read.
-        if (this.pictures.get(reference) !== picture) { URL.revokeObjectURL(image.src); return unavailable }
+        if (this.pictures.get(reference) !== picture) { revokeBlobUrl(image.src); return unavailable }
         picture.src = image.src
       } else if (this.pictures.get(reference) === picture) this.pictures.delete(reference)
       return image
@@ -38,7 +38,13 @@ export class AgentTriggerImages {
   }
 
   clear(): void {
-    for (const picture of this.pictures.values()) if (picture.src) URL.revokeObjectURL(picture.src)
+    for (const picture of this.pictures.values()) if (picture.src) revokeBlobUrl(picture.src)
     this.pictures.clear()
+  }
+}
+
+function revokeBlobUrl(src: string): void {
+  if (src.startsWith("blob:") && typeof URL?.revokeObjectURL === "function") {
+    URL.revokeObjectURL(src)
   }
 }
