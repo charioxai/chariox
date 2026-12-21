@@ -21,7 +21,7 @@ export async function navigateBrowserHistory({
   signal,
   timeoutMs = DEFAULT_HISTORY_TIMEOUT_MS,
   now = Date.now,
-  sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+  sleep,
 }) {
   assertNotCancelled(signal);
   if (!HISTORY_ACTIONS.has(action)) {
@@ -38,8 +38,8 @@ export async function navigateBrowserHistory({
   );
   let expectedEntry = null;
 
+  assertNotCancelled(signal);
   if (action === "reload") {
-    assertNotCancelled(signal);
     await connection.send("Page.reload", {}, sessionId);
   } else {
     const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
@@ -58,7 +58,9 @@ export async function navigateBrowserHistory({
 
   const startedAt = now();
   while (now() - startedAt <= timeoutMs) {
+    assertNotCancelled(signal);
     const frameTree = await connection.send("Page.getFrameTree", {}, sessionId);
+    assertNotCancelled(signal);
     const frame = frameTree?.frameTree?.frame;
     if (typeof frame?.loaderId === "string" && frame.loaderId && frame.loaderId !== documentId) {
       return {
@@ -70,6 +72,7 @@ export async function navigateBrowserHistory({
     }
     if (expectedEntry && frame?.loaderId === documentId) {
       const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
+      assertNotCancelled(signal);
       const currentEntry = history?.entries?.[history.currentIndex];
       const reachedEntry = currentEntry?.id === expectedEntry.id;
       const reachedUrl =
@@ -83,12 +86,47 @@ export async function navigateBrowserHistory({
         };
       }
     }
-    await sleep(HISTORY_POLL_INTERVAL_MS);
+    await waitInterval(HISTORY_POLL_INTERVAL_MS, signal, sleep);
   }
+  assertNotCancelled(signal);
   throw new BrowserHistoryError(
     "browser_history_timeout",
     `browser ${action} did not produce a new document within ${timeoutMs}ms`,
   );
+}
+
+async function waitInterval(milliseconds, signal, sleep) {
+  assertNotCancelled(signal);
+  if (!signal) {
+    if (sleep) {
+      await sleep(milliseconds);
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, milliseconds));
+    return;
+  }
+  if (!sleep) {
+    await new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, milliseconds);
+      signal.addEventListener("abort", finish, { once: true });
+    });
+    assertNotCancelled(signal);
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    const onAbort = () => resolve();
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(sleep(milliseconds)).then(
+      () => { signal.removeEventListener("abort", onAbort); resolve(); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+  assertNotCancelled(signal);
 }
 
 async function assertCurrentDocument(connection, sessionId, targetId, documentId) {
