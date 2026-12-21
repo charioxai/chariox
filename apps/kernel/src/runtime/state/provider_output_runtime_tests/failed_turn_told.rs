@@ -425,3 +425,123 @@ async fn row1477_parent_coordinator_first_notice_escalates_to_person_only_if_nob
         "person Inbox must NOT be notified when the parent already handled the failure"
     );
 }
+
+#[tokio::test]
+async fn row1477_parent_ack_handled_false_suppresses_person_escalation() {
+    let team = team_with("row1477-parent-ack-false", None, true).await;
+    team.runtime
+        .owned
+        .parent_failure_escalation_grace_ms
+        .store(120, std::sync::atomic::Ordering::Relaxed);
+    fail_turn(
+        &team.runtime,
+        &team.room,
+        &team.child,
+        team.child_prompt.id(),
+        stall(),
+    )
+    .await;
+    let finished = super::child_finished::child_finished(&team);
+    assert_eq!(finished.len(), 1);
+    team.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Ack {
+            room: team.room.clone(),
+            agent: team.parent.clone(),
+            sequence: finished[0].sequence,
+            handled: false,
+            now: crate::session::unix_epoch_ms(),
+            reader: None,
+        })
+        .unwrap();
+    let stored = super::child_finished::child_finished(&team);
+    assert_eq!(stored[0].state, "acknowledged");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        owner_notices(&team.runtime, &team.room).is_empty(),
+        "person Inbox must NOT be notified when the parent acknowledged the failure receipt with handled: false"
+    );
+}
+
+#[tokio::test]
+async fn row1477_prior_handled_child_task_does_not_suppress_subsequent_failure_escalation() {
+    let team = team_with("row1477-reused-child-two-tasks", None, true).await;
+    team.runtime
+        .owned
+        .parent_failure_escalation_grace_ms
+        .store(120, std::sync::atomic::Ordering::Relaxed);
+    let store = &team.runtime.owned.durable_state_store;
+
+    // Task 1 finishes on this child earlier and the parent handles its child_finished receipt.
+    let earlier_prompt = "row1477-reused-child-task-1";
+    let crate::durable_state::agent_lifecycle::Outcome::Task(_) = store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+            owner: "local".into(),
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            prompt: earlier_prompt.into(),
+            run: None,
+            now: 3,
+        })
+        .unwrap()
+    else {
+        panic!("begun earlier task")
+    };
+    let crate::durable_state::agent_lifecycle::Outcome::Settled {
+        task: earlier_task, ..
+    } = store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Settle {
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            prompt: earlier_prompt.into(),
+            run: team.child_run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now: 4,
+        })
+        .unwrap()
+    else {
+        panic!("settled earlier task")
+    };
+    assert_ne!(earlier_task.task_id, team.task.task_id);
+    team.runtime
+        .finish_agent_task_settlement(Some((earlier_task, false)), &team.child_prompt)
+        .await
+        .unwrap();
+    let first_finished = super::child_finished::child_finished(&team);
+    assert_eq!(first_finished.len(), 1);
+    store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Ack {
+            room: team.room.clone(),
+            agent: team.parent.clone(),
+            sequence: first_finished[0].sequence,
+            handled: true,
+            now: 5,
+            reader: None,
+        })
+        .unwrap();
+
+    // Task 2 on the SAME reused child fails, and the parent ignores its child_finished receipt.
+    fail_turn(
+        &team.runtime,
+        &team.room,
+        &team.child,
+        team.child_prompt.id(),
+        stall(),
+    )
+    .await;
+    let all_finished = super::child_finished::child_finished(&team);
+    assert_eq!(
+        all_finished.len(),
+        2,
+        "second child failure must emit its own child_finished receipt"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let escalated = owner_notices(&team.runtime, &team.room);
+    assert_eq!(
+        escalated.len(),
+        1,
+        "unhandled second failure on a reused child must escalate even though an earlier task from that child was handled: {escalated:?}"
+    );
+}

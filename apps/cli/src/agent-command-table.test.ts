@@ -72,7 +72,11 @@ test("the parser accepts every flag the table lists and refuses anything else", 
       if (flag.value) assert.throws(() => parseArguments(spec.name, [...positionals, flag.name]), CommandFailure)
     }
     assert.throws(() => parseArguments(spec.name, [...positionals, "--passkey", "never"]), (error: unknown) => error instanceof CommandFailure && error.code === "usage")
-    assert.throws(() => parseArguments(spec.name, [...positionals, "stray"]), CommandFailure)
+    if ((spec.args ?? []).some(name => name.includes("..."))) {
+      assert.deepEqual(parseArguments(spec.name, [...positionals, "stray"]).positionals, [...positionals, "stray"])
+    } else {
+      assert.throws(() => parseArguments(spec.name, [...positionals, "stray"]), CommandFailure)
+    }
     if ((spec.args ?? []).some(name => !name.startsWith("["))) assert.throws(() => parseArguments(spec.name, positionals.slice(1)), CommandFailure, "a missing argument is a usage error")
   }
 })

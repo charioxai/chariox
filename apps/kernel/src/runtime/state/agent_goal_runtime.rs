@@ -319,7 +319,8 @@ impl KernelRuntimeState {
     ) {
         let state = self.clone();
         let task_id = task.task_id.clone();
-        let expected_revision = task.revision;
+        let expected_pending_prompt_id = task.pending_prompt_id.clone();
+        let expected_objective_revision = task.goal.as_ref().map(|g| g.objective_revision);
         let room_id = task.room_id.clone();
         tokio::spawn(async move {
             if delay_ms > 0 {
@@ -329,11 +330,15 @@ impl KernelRuntimeState {
                 state.owned.clear_goal_continuation_retries(&task_id);
                 return;
             };
-            // An owner control (pause/cancel/edit/resume) or another transition supersedes this timer.
-            if current.revision != expected_revision
+            // An owner control (pause/cancel/edit/resume) or another transition supersedes this
+            // scheduled retry, while a harmless `goal interval` update preserves the same pending
+            // continuation prompt and objective revision.
+            if expected_pending_prompt_id.is_none()
+                || current.pending_prompt_id != expected_pending_prompt_id
                 || current.state != ExecutionState::Working
-                || current.goal.as_ref().is_none_or(|g| g.paused)
-                || current.pending_prompt_id.is_none()
+                || current.goal.as_ref().is_none_or(|g| {
+                    g.paused || Some(g.objective_revision) != expected_objective_revision
+                })
             {
                 return;
             }
@@ -436,7 +441,9 @@ impl KernelRuntimeState {
             self.ensure_goal_resume_ready(&session, &task)?;
         }
         let looked_up = std::time::Instant::now();
-        self.owned.clear_goal_continuation_retries(&task.task_id);
+        if action != "interval" {
+            self.owned.clear_goal_continuation_retries(&task.task_id);
+        }
         // A goal's cancel ends its task as any cancellation does, decided with queued activation.
         let Outcome::Task(next) = self.owned.commit_task_cancellation(
             session.id(),

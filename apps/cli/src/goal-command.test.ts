@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { AGENT_VERB_NAMES, runAgentVerb } from "./agent-verbs.js"
-import { runGoalControl, runGoalStatus } from "./goal-command.js"
+import { replyWith, startFakeKernel } from "./fake-unix-kernel.test-support.js"
+import { runGoalCommand, runGoalControl, runGoalStatus } from "./goal-command.js"
 
 function mockKernel(calls: Record<string, unknown>[], opts?: { work?: Record<string, unknown>[] }) {
   const work = opts?.work ?? [
@@ -84,4 +85,46 @@ test("Row 1477 goal control omits agent ref when room has one unfinished goal an
   const submit = calls.find(call => "SubmitPrompt" in call) as { SubmitPrompt: { prompt: string } }
   assert.equal(submit.SubmitPrompt.prompt, "/goal resume goal:task-vfall-1 14")
   await assert.rejects(runGoalControl("interval", "vfall", "0", undefined, mockKernel([])), /1 and 60/)
+})
+
+test("Row 1477 goal edit command entry parses omitted agent for quoted and unquoted objectives and explicit agent", async () => {
+  async function runViaEntry(argv: string[]) {
+    const calls: Record<string, unknown>[] = []
+    const handle = mockKernel(calls)
+    const kernel = await startFakeKernel((socket, frame) => {
+      void handle(frame.request as Record<string, unknown>).then(response => {
+        replyWith(socket, frame, { response })
+      })
+    })
+    const previous = { out: console.log, exit: process.exitCode }
+    let out = ""
+    let err = ""
+    const write = process.stderr.write
+    console.log = (line: string) => { out += line }
+    process.stderr.write = ((chunk: string) => { err += chunk; return true }) as typeof process.stderr.write
+    process.exitCode = undefined
+    try {
+      await runGoalCommand([...argv, "--socket", kernel.path])
+      return { out, err, exit: process.exitCode as number | undefined, calls }
+    } finally {
+      console.log = previous.out
+      process.stderr.write = write
+      process.exitCode = previous.exit
+      await kernel.close()
+    }
+  }
+
+  for (const [argv, expectedPrompt] of [
+    [["goal", "edit", "Ship the fix"], "/goal edit goal:task-vfall-1 14 Ship the fix"],
+    [["goal", "edit", "Ship", "the", "fix"], "/goal edit goal:task-vfall-1 14 Ship the fix"],
+    [["goal", "edit", "vfall", "Ship", "the", "fix"], "/goal edit goal:task-vfall-1 14 Ship the fix"],
+    [["goal", "edit", "--objective", "Ship via flag"], "/goal edit goal:task-vfall-1 14 Ship via flag"],
+  ] as [string[], string][]) {
+    const res = await runViaEntry(argv)
+    assert.equal(res.exit, undefined, `${argv.join(" ")} must succeed (stderr: ${res.err})`)
+    const submit = res.calls.find(call => "SubmitPrompt" in call) as { SubmitPrompt?: { prompt: string; target_agent_id: string } } | undefined
+    assert.ok(submit?.SubmitPrompt, `${argv.join(" ")} must submit /goal edit`)
+    assert.equal(submit.SubmitPrompt.target_agent_id, "agent-vfall")
+    assert.equal(submit.SubmitPrompt.prompt, expectedPrompt)
+  }
 })

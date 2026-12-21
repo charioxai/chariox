@@ -255,8 +255,9 @@ impl KernelRuntimeState {
                 return true;
             }
         }
-        // Check if any notified parent/coordinator acknowledged the failure receipt.
+        // Check if any notified parent/coordinator acknowledged the failure receipt for this task.
         let occurrence = format!("turn-failed-{failed_prompt_id}");
+        let child_occurrence = format!("child-finished-{}", task.task_id);
         for (room, notified) in notified_agents {
             if let Ok(events) =
                 self.owned
@@ -265,20 +266,20 @@ impl KernelRuntimeState {
             {
                 if events.iter().any(|event| {
                     event.source_id == task.agent_id
-                        && matches!(event.state.as_str(), "handled" | "acked")
+                        && matches!(event.state.as_str(), "handled" | "acknowledged")
                 }) {
                     return true;
                 }
             }
-            if let Ok(events) = self
-                .owned
-                .durable_state_store
-                .agent_inbox_recent(room, notified, 32)
-            {
+            if let Ok(events) = self.owned.durable_state_store.agent_inbox_occurrence(
+                room,
+                notified,
+                &child_occurrence,
+            ) {
                 if events.iter().any(|event| {
                     event.source_id == task.agent_id
                         && event.kind == "child_finished"
-                        && matches!(event.state.as_str(), "handled" | "acked")
+                        && matches!(event.state.as_str(), "handled" | "acknowledged")
                 }) {
                     return true;
                 }

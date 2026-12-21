@@ -2649,3 +2649,150 @@ async fn row1477_retryable_provider_error_on_goal_continuation_retries_before_bl
         .expect("owner cancel should succeed");
     assert_eq!(cancelled.state, ExecutionState::Cancelled);
 }
+
+#[tokio::test]
+async fn row1477_goal_interval_during_first_work_turn_retry_delay_keeps_retry_timer() {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+    use crate::provider::{TurnOutcome, TurnOutcomeKind};
+
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let (app, runtime, room, agent) = agent_config_runtime_with_config(config).await;
+    let store = &runtime.owned.durable_state_store;
+    let run_id = {
+        let mut guard = app.lock().await;
+        let run = guard
+            .launch_provider(
+                crate::provider::LaunchProviderRequest::new(
+                    &room,
+                    "dev-stub",
+                    "claude-code",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(&agent),
+            )
+            .expect("launch dev-stub provider run");
+        guard.update_provider_run_projection(run.clone());
+        run.id().to_string()
+    };
+    let owner = runtime
+        .owned
+        .session_store
+        .get_session(&room)
+        .unwrap()
+        .owner_user_id()
+        .to_string();
+
+    // First work turn of a new goal (no prior evaluation yet).
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: owner.clone(),
+            room: room.clone(),
+            agent: agent.clone(),
+            prompt: "goal-first-work-1".into(),
+            run: Some(run_id.clone()),
+            now: 1,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::StartGoal {
+            task: "goal-first-work-1".into(),
+            owner: owner.clone(),
+            objective: "Finish the first work turn after transient overload".into(),
+            minutes: 10,
+            now: 1,
+        })
+        .unwrap();
+
+    runtime
+        .owned
+        .goal_continuation_retry_base_ms
+        .store(120, std::sync::atomic::Ordering::Relaxed);
+    let attachment = runtime
+        .ensure_agent_message_attachment(
+            &room,
+            &runtime.owned.agent_store.get_agent(&agent).unwrap(),
+        )
+        .unwrap();
+    runtime
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(
+            &runtime.owned.session_store.get_session(&room).unwrap(),
+            &agent,
+            Some(crate::session::PromptQueueItem::new(
+                "goal-first-work-1",
+                &attachment,
+                &agent,
+                "Finish the first work turn after transient overload",
+                crate::session::PromptStatus::Running,
+            )),
+        );
+
+    runtime
+        .fail_owned_provider_prompt_with_termination_if_matches(
+            &room,
+            &run_id,
+            "HTTP 503 overloaded",
+            false,
+            Some("goal-first-work-1"),
+            None,
+            Some(TurnOutcome::new(
+                TurnOutcomeKind::Overloaded,
+                true,
+                "HTTP 503 overloaded",
+            )),
+        )
+        .await
+        .unwrap();
+
+    let retrying = store.agent_task("goal-first-work-1").unwrap().unwrap();
+    assert_eq!(retrying.state, ExecutionState::Working);
+    let retry_prompt_id = retrying
+        .pending_prompt_id
+        .clone()
+        .expect("retry timer scheduled a pending continuation prompt");
+    let goal_id = retrying.goal.as_ref().unwrap().id.clone();
+
+    // Change goal check-in interval while the retry backoff timer is pending.
+    let after_interval = runtime
+        .control_goal_for_owner(crate::runtime::state::GoalControlInput {
+            session_id: &room,
+            owner: &owner,
+            target_agent_id: Some(&agent),
+            goal_id: &goal_id,
+            revision: retrying.revision,
+            action: "interval",
+            value: Some("25".into()),
+            sudo: None,
+        })
+        .await
+        .expect("interval update during retry delay should succeed");
+    assert_eq!(after_interval.revision, retrying.revision + 1);
+    assert_eq!(after_interval.goal.as_ref().unwrap().check_in_minutes, 25);
+    assert_eq!(after_interval.state, ExecutionState::Working);
+    assert_eq!(
+        after_interval.pending_prompt_id.as_deref(),
+        Some(retry_prompt_id.as_str())
+    );
+
+    // Wait for the retry timer to fire; it must dispatch the pending continuation instead of dropping it.
+    let mut dispatched = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let current = store.agent_task("goal-first-work-1").unwrap().unwrap();
+        if current.prompt_id == retry_prompt_id
+            || current.pending_prompt_id.as_deref() != Some(retry_prompt_id.as_str())
+        {
+            dispatched = true;
+            break;
+        }
+    }
+    let final_task = store.agent_task("goal-first-work-1").unwrap().unwrap();
+    assert!(
+        dispatched,
+        "goal interval change during retry backoff must not discard the pending retry timer (prompt_id={}, pending_prompt_id={:?}, state={:?}, reason={})",
+        final_task.prompt_id, final_task.pending_prompt_id, final_task.state, final_task.reason
+    );
+}

@@ -100,6 +100,22 @@ function isUnfinishedGoal(task: SessionWorkTask): boolean {
   return Boolean(task.goal?.id) && task.state !== "completed" && task.state !== "cancelled"
 }
 
+async function tryResolveOptionalAgent(
+  reference: string,
+  room: string | undefined,
+  send: SendRequest,
+): Promise<boolean> {
+  try {
+    await resolveAgentTarget(reference, room, send)
+    return true
+  } catch (error) {
+    if (error instanceof CommandFailure && /^agent '.*' not found$/.test(error.message)) {
+      return false
+    }
+    throw error
+  }
+}
+
 export async function runGoalStatus(
   reference: string | undefined,
   room: string | undefined,
@@ -159,13 +175,13 @@ export async function runGoalControl(
   }
   const prompt = `/goal ${verb} ${task.goal.id} ${task.revision}${value !== undefined && value.trim() ? ` ${value.trim()}` : ""}`
   const attached = (await send(
-    attachToSessionRequest(roomId, `chariox-goal-${randomUUID()}`, "FullTerminal"),
+    attachToSessionRequest(roomId, `chariox-goal-${randomUUID()}`),
   )) as { SessionAttached?: { attachment?: { id: string } } }
   const attachmentId = attached.SessionAttached?.attachment?.id
   if (!attachmentId) throw new CommandFailure("invalid_response", "kernel did not return a session attachment for goal control")
   try {
     const response = (await send(
-      submitPromptRequest(roomId, attachmentId, agentId, prompt),
+      submitPromptRequest(roomId, attachmentId, agentId, prompt, []),
     )) as { AgentWorkUpdated?: { work?: unknown; task?: unknown }; AgentTaskUpdated?: { task?: unknown } }
     return {
       session_id: roomId,
@@ -195,7 +211,7 @@ export async function runGoalCommand(argv: readonly string[]): Promise<boolean> 
     kernel = flags.get("--kernel") as string | undefined
     const room = flags.get("--session") as string | undefined
     const socket = flags.get("--socket") as string | undefined
-    const result = await withAgentKernel({ socket, kernel }, send => {
+    const result = await withAgentKernel<unknown>({ socket, kernel }, async send => {
       if (verb === "status") {
         if (args.length > 1) throw new CommandFailure("usage", usageOf("goal"))
         return runGoalStatus(args[0], room, send)
@@ -206,8 +222,12 @@ export async function runGoalCommand(argv: readonly string[]): Promise<boolean> 
           if (args.length > 1) throw new CommandFailure("usage", usageOf("goal"))
           return runGoalControl("edit", args[0], flagObjective, room, send)
         }
-        if (args.length < 2) throw new CommandFailure("usage", usageOf("goal"))
-        return runGoalControl("edit", args[0], args.slice(1).join(" "), room, send)
+        if (args.length === 0) throw new CommandFailure("usage", usageOf("goal"))
+        if (args.length === 1) return runGoalControl("edit", undefined, args[0], room, send)
+        const matchedAgent = await tryResolveOptionalAgent(args[0]!, room, send)
+        return matchedAgent
+          ? runGoalControl("edit", args[0], args.slice(1).join(" "), room, send)
+          : runGoalControl("edit", undefined, args.join(" "), room, send)
       }
       if (verb === "interval") {
         if (args.length === 1) return runGoalControl("interval", undefined, args[0], room, send)
