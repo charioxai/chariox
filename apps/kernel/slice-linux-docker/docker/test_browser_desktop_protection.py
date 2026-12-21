@@ -87,6 +87,23 @@ class WindowMasks(unittest.TestCase):
         self.assertIsNone(protection.window_masks({'pages': [page()]}, CLIENT, [0, 0, 0, 0]))
         self.assertIsNone(protection.window_masks({'pages': [page()]}, CLIENT, [30, 4, 0, 4]))
 
+    def test_rejects_booleans_non_finite_non_dict_pages_and_negative_regions(self):
+        for bad in [
+            {'pages': [None, page()]},
+            {'pages': [page(dpr=True, zoom=True)]},
+            {'pages': [page(dpr=float('nan'), zoom=1)]},
+            {'pages': [page(viewport=['892', 553])]},
+            {'pages': [page(regions=[[100, 50, True, 32]])]},
+            {'pages': [page(regions=[[100, 50, -2, 32]])]},
+            {'pages': [page(window=[40, 30, 900, float('nan')])]},
+        ]:
+            with self.subTest(bad=bad):
+                self.assertIsNone(protection.window_masks(bad, CLIENT, INSETS))
+        self.assertIsNone(protection.viewport_rect(None, CLIENT, INSETS))
+        self.assertIsNone(protection.viewport_rect(page(), CLIENT, [4, 4, False, 4]))
+        self.assertIsNone(protection.viewport_rect(page(), CLIENT, [-4, 12, 0, 4]))
+        self.assertIsNone(protection.viewport_rect(page(), [40, 30, True, 700], INSETS))
+
 
 if __name__ == '__main__':
     unittest.main()
