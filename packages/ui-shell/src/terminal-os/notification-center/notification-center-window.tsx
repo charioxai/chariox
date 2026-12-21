@@ -80,6 +80,10 @@ function machineDisplayName(machine: OutlineKernel): string {
   return "Machine"
 }
 
+const INITIAL_PHONE_CARDS = 6
+const PHONE_CARD_BATCH_DELAY_MS = 180
+const PHONE_CARD_BATCH_STEP = 12
+
 export const NotificationCenterWindow = memo(function NotificationCenterWindow({ navigator, kernels, machines, entries, openRoom, openPage, openTurn, roomBrowser, notify, storage, principal = null }: {
   readonly navigator: Navigator
   readonly kernels: readonly OutlineKernel[]
@@ -106,6 +110,9 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   const [sources, setSources] = useState<SourcesView>({ kind: "list" })
   const [selected, setSelected] = useState<string | null>(null)
   const [, bump] = useState(0)
+  // On phone, mount only enough cards to fill the first viewport + scroll buffer on Frame 1 so cold
+  // opening a 24+ card inbox paints immediately, then flush off-screen cards after the slide-in settles (Row 1394).
+  const [phoneRenderLimit, setPhoneRenderLimit] = useState<number>(() => (phone ? INITIAL_PHONE_CARDS : Number.POSITIVE_INFINITY))
   const { entries: subscriptions, ...subscriptionActions } = usePersonSubscriptions(navigator, kernels, tab === "subscriptions")
   // A subscription made again for the same source and subscriber has a new id; the inspector that was open on it follows.
   const inspected = useRef<{ readonly link: string | null; readonly keys: ReadonlySet<string> }>({ link: null, keys: new Set() })
@@ -204,6 +211,54 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     }
     return { reconnecting: reconnectingList, needsYou: needsYouList, appCards: appCardsList, information: informationList, unread: unreadList }
   }, [filtered])
+
+  const effectiveRenderLimit = phone && !grouped && tab === "inbox" ? phoneRenderLimit : Number.POSITIVE_INFINITY
+  const totalSectionCards = needsYou.length + appCards.length + information.length + reconnecting.length
+  const progressivePending = effectiveRenderLimit < totalSectionCards
+  useEffect(() => {
+    if (!progressivePending) return
+    let frame = 0
+    const step = () => {
+      setPhoneRenderLimit(current => {
+        const next = current + PHONE_CARD_BATCH_STEP
+        return next >= totalSectionCards ? Number.POSITIVE_INFINITY : next
+      })
+    }
+    const scheduleFrame = () => {
+      if (typeof requestAnimationFrame === "function") frame = requestAnimationFrame(step)
+      else step()
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null
+    if (phoneRenderLimit === INITIAL_PHONE_CARDS) timer = setTimeout(scheduleFrame, PHONE_CARD_BATCH_DELAY_MS)
+    else scheduleFrame()
+    return () => {
+      if (timer !== null) clearTimeout(timer)
+      if (frame && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame)
+    }
+  }, [progressivePending, phoneRenderLimit, totalSectionCards])
+
+  const { shownNeedsYou, shownAppCards, shownInformation, shownReconnecting } = useMemo(() => {
+    if (!Number.isFinite(effectiveRenderLimit)) {
+      return { shownNeedsYou: needsYou, shownAppCards: appCards, shownInformation: information, shownReconnecting: reconnecting }
+    }
+    let remaining = effectiveRenderLimit
+    const take = (items: readonly InboxEntry[]) => {
+      if (remaining >= items.length) {
+        remaining -= items.length
+        return items
+      }
+      if (remaining <= 0) return [] as readonly InboxEntry[]
+      const slice = items.slice(0, remaining)
+      remaining = 0
+      return slice
+    }
+    return {
+      shownNeedsYou: take(needsYou),
+      shownAppCards: take(appCards),
+      shownInformation: take(information),
+      shownReconnecting: take(reconnecting),
+    }
+  }, [effectiveRenderLimit, needsYou, appCards, information, reconnecting])
 
   // Opening the Notification Center records `seen_at_ms` once on visible unseen non-App notices (starting 24h retention without dismissing).
   const markedSeenRef = useRef<Set<string>>(new Set())
@@ -376,7 +431,9 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     {tab === "sources" ? <SourcesPane navigator={navigator} outline={kernels} notify={notify} view={sources} show={setSources} />
       : tab === "subscriptions" ? <SubscriptionsView navigator={navigator} entries={subscriptions} kernels={kernels} actions={subscriptionActions} selected={selected} select={setSelected} openTurn={openTurn} />
       : visibleEntries.length === 0 && !extraCards && !unconfirmed.length ? <PlaceholderView icon="bell" title="Nothing needs you" line="Cards from every Room, App, and machine show up here." role="tabpanel" />
-      : <div className="center-list" role="tabpanel">
+      : <div className="center-list" role="tabpanel"
+          onScroll={progressivePending ? () => setPhoneRenderLimit(Number.POSITIVE_INFINITY) : undefined}
+          onTouchStart={progressivePending ? () => setPhoneRenderLimit(Number.POSITIVE_INFINITY) : undefined}>
         <div className="center-filters" role="group" aria-label="Filter notifications">
           <button
             ref={machineTriggerRef}
@@ -466,11 +523,11 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
         {hasActiveFilter && filtered.length === 0
           ? <p className="workflow-settings-muted" data-empty-filter>No notifications match these filters.</p>
           : <>
-            {needsYou.length ? <section className="workflow-settings-section" aria-label="Needs you"><header><span>Needs you</span></header>{list(needsYou, false)}</section>
-              : unconfirmed.length ? <p className="workflow-settings-muted" data-inbox-unconfirmed>{waitingFor(unconfirmed)}</p> : <p className="workflow-settings-muted">Nothing needs you.</p>}
-            {appCards.length ? <section className="workflow-settings-section" aria-label="Apps"><header><span>Apps</span><div className="center-section-actions"><button type="button" className="button-secondary" data-action="clear-apps" disabled={clearableEntries(appCards).length === 0} onClick={() => void change.run(clearableEntries(appCards), { dismiss: true })}>Clear</button></div></header>{list(appCards, true)}</section> : null}
-            {information.length ? <section className="workflow-settings-section" aria-label="For your information"><header><span>For your information</span><div className="center-section-actions"><button type="button" className="button-secondary" data-action="read-all" disabled={unread.length === 0} onClick={() => void change.run(unread, { read: true })}>Mark all read</button><button type="button" className="button-secondary" data-action="clear-notices" disabled={clearableEntries(information).length === 0} onClick={() => void change.run(clearableEntries(information), { dismiss: true })}>Clear</button></div></header>{list(information, true)}</section> : null}
-            {reconnecting.length ? <section className="workflow-settings-section" aria-label="Reconnecting"><header><span>Reconnecting</span></header>{list(reconnecting, false)}</section> : null}
+            {shownNeedsYou.length ? <section className="workflow-settings-section" aria-label="Needs you"><header><span>Needs you</span></header>{list(shownNeedsYou, false)}</section>
+              : needsYou.length ? null : unconfirmed.length ? <p className="workflow-settings-muted" data-inbox-unconfirmed>{waitingFor(unconfirmed)}</p> : <p className="workflow-settings-muted">Nothing needs you.</p>}
+            {shownAppCards.length ? <section className="workflow-settings-section" aria-label="Apps"><header><span>Apps</span><div className="center-section-actions"><button type="button" className="button-secondary" data-action="clear-apps" disabled={clearableEntries(appCards).length === 0} onClick={() => void change.run(clearableEntries(appCards), { dismiss: true })}>Clear</button></div></header>{list(shownAppCards, true)}</section> : null}
+            {shownInformation.length ? <section className="workflow-settings-section" aria-label="For your information"><header><span>For your information</span><div className="center-section-actions"><button type="button" className="button-secondary" data-action="read-all" disabled={unread.length === 0} onClick={() => void change.run(unread, { read: true })}>Mark all read</button><button type="button" className="button-secondary" data-action="clear-notices" disabled={clearableEntries(information).length === 0} onClick={() => void change.run(clearableEntries(information), { dismiss: true })}>Clear</button></div></header>{list(shownInformation, true)}</section> : null}
+            {shownReconnecting.length ? <section className="workflow-settings-section" aria-label="Reconnecting"><header><span>Reconnecting</span></header>{list(shownReconnecting, false)}</section> : null}
             {!hasActiveFilter ? extraCards : null}
           </>}
       </div>}

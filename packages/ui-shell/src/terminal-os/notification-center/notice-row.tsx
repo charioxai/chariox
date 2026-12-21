@@ -2,9 +2,10 @@
 import { ShellLink } from "../shell-link.js"
 import { runtimeCardClass, runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 // A for-your-information or App notification card (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 5.1 & 17).
-import { useState, type ReactNode } from "react"
+import { memo, useMemo, useState, type ReactNode } from "react"
 import type { PersonInboxNotice } from "@chariox/terminal-domain"
 
+import { formatLocaleDateTime } from "../locale-format.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { Overlay } from "../overlay.js"
 import { formatRecentTimestamp } from "../recent-timestamp.js"
@@ -25,7 +26,7 @@ function stripRedundantNotifiedPrefix(title: string, agentName: string | null): 
   return title
 }
 
-export function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held, menu, onOpenLink, onDismiss, onMarkRead, onAction, onOpenTarget }: {
+export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held, menu, onOpenLink, onDismiss, onMarkRead, onAction, onOpenTarget }: {
   readonly cardId: string
   readonly notice: PersonInboxNotice
   /** Where it comes from, in the center; null for the card in its own agent pane. */
@@ -51,6 +52,7 @@ export function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held
   const registered = runtimeCardClass(cardType) !== undefined
   const now = useMinuteNow(registered)
   const [reading, setReading] = useState(false)
+  const sentTitle = useMemo(() => `Sent ${formatLocaleDateTime(notice.createdAtMs)}`, [notice.createdAtMs])
   if (!registered) return null
   const noisy = notice.folded > 0
   const fromKernel = notice.origin === "kernel"
@@ -78,7 +80,7 @@ export function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held
       {notice.body ? <button type="button" className="work-copy" data-action="read-notice" data-tooltip={paneWords} data-tooltip-overflow="span" aria-label={`${paneWords}. Read it`} onClick={() => setReading(true)}><span>{paneWords}</span></button>
         : <span className="work-copy" data-tooltip={paneWords} data-tooltip-overflow="span"><span>{paneWords}</span></span>}
       <span className="work-actions">
-        {time ? <time className="work-countdown" title={`Sent ${new Date(notice.createdAtMs).toLocaleString()}`}>{time}</time> : null}
+        {time ? <time className="work-countdown" title={sentTitle}>{time}</time> : null}
         {link && !held ? <ShellLink className="button-secondary button-compact" data-action="open-link" href={link} target="_blank" rel="noopener noreferrer" onClick={onOpenLink}>Open link</ShellLink> : null}
         {notice.action && onAction ? <button type="button" className="button-inverted button-compact" data-action="notice-action" disabled={held} onClick={onAction}>{actionLabel}</button> : null}
         {onDismiss ? <button type="button" className="button-secondary button-compact" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>Dismiss</button> : null}
@@ -103,7 +105,7 @@ export function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held
           {originBadge ? <span className="center-origin">{originBadge}</span> : origin ? <span className="center-origin">{origin}</span> : null}
         </span>
         <span className="center-card-meta">
-          {time ? <time className="work-countdown center-card-time" title={`Sent ${new Date(notice.createdAtMs).toLocaleString()}`}>{time}</time> : null}
+          {time ? <time className="work-countdown center-card-time" title={sentTitle}>{time}</time> : null}
           {menu}
         </span>
       </div>
@@ -131,4 +133,4 @@ export function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held
     </div>
     {detail}
   </article>
-}
+})

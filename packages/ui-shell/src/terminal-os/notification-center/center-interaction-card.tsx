@@ -173,7 +173,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
             ) : null}
           </ScrollableMessage>
         </> : <>
-          <button type="button" className="center-card-body center-card-title" data-action="read-interaction" aria-label={`${words ?? joined(interaction.title, interaction.message)}. Read it`} onClick={ctx.onRead}>
+          <button type="button" className={`center-card-body center-card-title${!failed && !words ? " has-inline-code" : ""}`} data-action="read-interaction" aria-label={`${words ?? joined(interaction.title, interaction.message)}. Read it`} onClick={ctx.onRead}>
             {failed ? <span role="alert">{failed}</span> : <span>{words ?? <>{interaction.title} <code className="inline">{requestedCommand(interaction.message)}</code></>}</span>}
           </button>
           <ScrollableMessage contentKey={inlineConfirm ? interaction.id : null}>

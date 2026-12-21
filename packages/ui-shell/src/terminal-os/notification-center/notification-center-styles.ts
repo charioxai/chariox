@@ -65,7 +65,7 @@ export const notificationCenterStyles = `
 .terminal-os button.center-card-body { cursor:var(--cursor-pointer); }
 .terminal-os button.center-card-body:focus-visible { outline:calc(var(--density-pad-block) / 4) solid var(--pane-focus-border); outline-offset:calc(var(--density-pad-block) / 2); }
 .terminal-os .center-card-body span { display:inline; color:inherit; white-space:normal; overflow:visible; text-overflow:clip; line-height:inherit; }
-.terminal-os .center-card-body:has(code) { line-height:1.7; }
+.terminal-os .center-card-body.has-inline-code { line-height:1.7; }
 .terminal-os .center-card-body code { padding:calc(var(--density-pad-block) / 4) var(--tooltip-radius); border:var(--rule); border-radius:calc(var(--density-radius) / 2); background:var(--paper); color:var(--ink); word-break:break-word; }
 .terminal-os .center-card-preview { display:grid; gap:calc(var(--density-pad-block) / 2); margin:0; padding:var(--density-gap); border:var(--rule); border-radius:calc(var(--density-radius) * 0.75); background:var(--paper); color:var(--ink); }
 .terminal-os .center-card-preview > div { display:grid; grid-template-columns:minmax(calc(var(--density-row) * 2), auto) minmax(0, 1fr); gap:var(--density-gap); align-items:baseline; }

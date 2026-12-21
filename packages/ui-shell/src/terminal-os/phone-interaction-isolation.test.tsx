@@ -1743,12 +1743,12 @@ test("1394 Wave 30: ScrollableMessage avoids synchronous mount layout and skips 
   Object.defineProperty(msgEl, "scrollTop", { configurable: true, get() { return 0 } })
 
   // Off-screen content-visibility:auto card delivers a 0x0 box: must not read scrollHeight.
-  roCallback!([{ contentRect: { width: 0, height: 0 } } as ResizeObserverEntry], {} as ResizeObserver)
+  roCallback!([{ target: msgEl, contentRect: { width: 0, height: 0 } } as unknown as ResizeObserverEntry], {} as ResizeObserver)
   assert.equal(scrollHeightReads, 0, "0x0 ResizeObserver box must not force layout via scrollHeight")
   assert.equal(msgEl.dataset.overflowBottom, undefined)
 
   // Visible card delivers a non-zero box: sets data-overflow-bottom directly on DOM.
-  roCallback!([{ contentRect: { width: 360, height: 100 } } as ResizeObserverEntry], {} as ResizeObserver)
+  roCallback!([{ target: msgEl, contentRect: { width: 360, height: 100 } } as unknown as ResizeObserverEntry], {} as ResizeObserver)
   assert.equal(scrollHeightReads, 1)
   assert.equal(msgEl.dataset.overflowBottom, "true")
 
@@ -1910,4 +1910,129 @@ test("1394 Wave 32: Desk tile touchstart pre-warms its hidden feature WindowFram
   assert.equal(canPrewarmPhoneFeature("settings"), true)
   assert.equal(canPrewarmPhoneFeature("notifications"), false, "heavy Notification Center feed skips touchstart pre-warm to avoid overlapping touchend")
   assert.equal(canPrewarmPhoneFeature(undefined), false)
+})
+
+test("1394 Wave 33: phone NotificationCenterWindow progressively mounts first viewport batch, shares one ResizeObserver, and removes :has(code)", async t => {
+  const { NotificationCenterWindow } = await import("./notification-center/notification-center-window.js")
+  const { NoticeRow } = await import("./notification-center/notice-row.js")
+  const { OriginBadge } = await import("./notification-center/origin-badge.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  const { notificationCenterStyles } = await import("./notification-center/notification-center-styles.js")
+
+  assert.equal((NoticeRow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.equal((OriginBadge as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.doesNotMatch(notificationCenterStyles, /\.center-card-body:has\(code\)/)
+  assert.match(notificationCenterStyles, /\.center-card-body\.has-inline-code/)
+
+  const prevMatchMedia = window.matchMedia
+  const prevRO = (window as Window & { ResizeObserver?: typeof ResizeObserver }).ResizeObserver
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  let roConstructed = 0
+  let roObserved = 0
+  class CountingResizeObserver {
+    constructor(_cb: ResizeObserverCallback) { roConstructed += 1 }
+    observe() { roObserved += 1 }
+    unobserve() {}
+    disconnect() {}
+  }
+  window.matchMedia = (query: string) => ({
+    matches: query.includes("700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent() { return false },
+  }) as unknown as MediaQueryList
+  ;(window as Window & { ResizeObserver?: typeof ResizeObserver }).ResizeObserver = CountingResizeObserver as unknown as typeof ResizeObserver
+  window.requestAnimationFrame = (cb: FrameRequestCallback) => window.setTimeout(() => cb(performance.now()), 0)
+  window.cancelAnimationFrame = (id: number) => window.clearTimeout(id)
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    ;(window as Window & { ResizeObserver?: typeof ResizeObserver }).ResizeObserver = prevRO
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  })
+
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  const kernel = {
+    id: "k1",
+    name: "Phone",
+    machineName: "OnePlus 6",
+    shared: false,
+    availability: { listed: true, state: "ready" as const },
+    connectivity: { state: "connected", protocol: 1041 },
+    projects: [],
+  } as unknown as Parameters<typeof NotificationCenterWindow>[0]["kernels"][number]
+  const navigator = {
+    data: {
+      subscribe: () => () => {},
+      view: () => undefined,
+      invalidate() {},
+      command: async () => ({ ok: true }),
+    },
+    forKernel: () => undefined,
+  } as unknown as Parameters<typeof NotificationCenterWindow>[0]["navigator"]
+  const entries = Array.from({ length: 24 }, (_, idx) => ({
+    key: `k1:c${idx}`,
+    kernel,
+    reconnecting: false,
+    answerable: true,
+    roomTitle: "General",
+    muted: false,
+    card: {
+      kind: "notice" as const,
+      cardId: `c${idx}`,
+      roomId: "r1",
+      origin: { kind: "room_agent" as const, label: "Agent", appId: null, appName: null, agentId: "a1", agentName: "Agent", roomTitle: "General", itemTarget: null },
+      notice: {
+        cardType: "notify_person_notice_origin_agent",
+        title: `Notice ${idx}`,
+        body: `Body text for notice ${idx}`,
+        origin: "agent" as const,
+        agentId: "a1",
+        agentName: "Agent",
+        read: false,
+        folded: 0,
+        createdAtMs: 1_700_000_000_000 + idx * 1000,
+        seenAtMs: 1_700_000_000_000,
+        link: null,
+        action: null,
+      },
+    },
+  })) as unknown as Parameters<typeof NotificationCenterWindow>[0]["entries"]
+
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <NotificationCenterWindow
+        navigator={navigator}
+        kernels={[kernel]}
+        machines={undefined}
+        entries={entries}
+        openRoom={() => {}}
+        openPage={() => {}}
+        openTurn={() => {}}
+        roomBrowser={undefined}
+        notify={() => {}}
+      />
+    </DataProvider>,
+  ))
+
+  assert.equal(host.querySelectorAll(".center-card").length, 6, "initial phone mount must cap Frame 1 to 6 cards")
+  assert.equal(roConstructed, 1, "ScrollableMessage cards must share a single ResizeObserver")
+  assert.equal(roObserved, 6)
+  assert.equal(host.querySelector<HTMLButtonElement>('[data-action="read-all"]')?.disabled, false, "Mark all read uses full unread list")
+
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  assert.equal(host.querySelectorAll(".center-card").length, 24, "remaining off-screen cards flush after open transition settles")
+  assert.equal(roConstructed, 1, "flushed cards continue sharing the single ResizeObserver")
 })
