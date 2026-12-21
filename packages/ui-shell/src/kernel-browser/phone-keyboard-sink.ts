@@ -42,7 +42,7 @@ export function setPhoneKeyboardActive(active: boolean): void {
   if (phoneKeyboardActive === active) return
   phoneKeyboardActive = active
   if (!active) currentMirrorTarget = null
-  for (const listener of activeListeners) listener(active)
+  for (const listener of [...activeListeners]) listener(active)
 }
 
 export function isPhoneKeyboardActive(): boolean {
@@ -61,6 +61,7 @@ export function registerBrowserKeyboardTarget(element: HTMLElement, target: Brow
   registeredTargets.set(element, target)
   return () => {
     if (registeredTargets.get(element) === target) registeredTargets.delete(element)
+    if (currentMirrorTarget === target) notifyBrowserKeyboardFocus(null)
   }
 }
 
@@ -72,10 +73,13 @@ export function getBrowserKeyboardTarget(node: EventTarget | null): BrowserKeybo
 /** Called by Mirror2 iframes when an editable control inside the mirrored document focuses or blurs. */
 export function notifyBrowserKeyboardFocus(target: BrowserKeyboardTarget | null): void {
   currentMirrorTarget = target
-  for (const listener of focusListeners) listener(target)
+  for (const listener of [...focusListeners]) listener(target)
 }
 
 export function getCurrentMirrorKeyboardTarget(): BrowserKeyboardTarget | null {
+  if (currentMirrorTarget && currentMirrorTarget.isConnected?.() === false) {
+    currentMirrorTarget = null
+  }
   return currentMirrorTarget
 }
 
@@ -88,7 +92,7 @@ export function subscribeBrowserKeyboardFocus(listener: FocusListener): () => vo
 
 /** Called on touch/pointer tap inside a Browser canvas or Mirror2 editable control to clear hardware-hide and reopen if already focused. */
 export function notifyBrowserKeyboardTap(target: BrowserKeyboardTarget | null): void {
-  for (const listener of tapListeners) listener(target)
+  for (const listener of [...tapListeners]) listener(target)
 }
 
 export function subscribeBrowserKeyboardTap(listener: TapListener): () => void {
@@ -100,7 +104,7 @@ export function subscribeBrowserKeyboardTap(listener: TapListener): () => void {
 
 /** Called when a physical hardware keydown arrives inside a Mirror2 iframe so the touch keyboard auto-hides. */
 export function notifyBrowserHardwareKey(key: string): void {
-  for (const listener of hardwareKeyListeners) listener(key)
+  for (const listener of [...hardwareKeyListeners]) listener(key)
 }
 
 export function subscribeBrowserHardwareKey(listener: HardwareKeyListener): () => void {
