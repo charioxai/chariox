@@ -9946,3 +9946,67 @@ test("1394 Wave 96: useMessagesUnread, useReachableStores, and useInboxCardState
   assert.equal(visibilityLeafRenders, baseVis, "memo child reading useAppVisibility must NOT re-render on unrelated parent renders")
   assert.equal(noticesLeafRenders, baseNot, "memo child reading useAgentNotices must NOT re-render on unrelated parent renders")
 })
+
+test("1394 Wave 97: useComponentUpdates returns a memoized object and stable apply callback so settingsBase/ReadyDesktop preserve memoization", async t => {
+  const { JSDOM } = await import("jsdom")
+  const { memo, useState } = await import("react")
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevNode = globalThis.Node
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window as unknown as Window & typeof globalThis
+  globalThis.document = dom.window.document
+  globalThis.Node = dom.window.Node
+  globalThis.HTMLElement = dom.window.HTMLElement
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+  const mountNode = dom.window.document.getElementById("root") as HTMLElement
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.Node = prevNode
+    globalThis.HTMLElement = prevHTMLElement
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+    dom.window.close()
+  })
+
+  const { useComponentUpdates } = await import("./data/use-component-updates.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+
+  const fakeNav = {
+    openViewLink: () => ({ send: async () => ({}), onEvent: () => () => {}, close: async () => {} }),
+  } as never
+  const dataStore = createDataStore({ requestKernel: async () => ({}), watchKernelResource: () => () => {} } as never)
+  const outline: readonly never[] = []
+
+  let leafRenders = 0
+  const UpdatesLeaf = memo(function UpdatesLeaf({ updates }: { readonly updates: ReturnType<typeof useComponentUpdates> }) {
+    leafRenders += 1
+    return <span data-updates-count={String(updates.view.count)} />
+  })
+
+  let bumpParent: (() => void) | null = null
+  const seen: ReturnType<typeof useComponentUpdates>[] = []
+  function Harness() {
+    const [, setTick] = useState(0)
+    bumpParent = () => setTick(n => n + 1)
+    const updates = useComponentUpdates(fakeNav, outline)
+    seen.push(updates)
+    return <UpdatesLeaf updates={updates} />
+  }
+
+  await act(async () => root.render(<DataProvider store={dataStore}><Harness /></DataProvider>))
+  const baseLeaf = leafRenders
+  const before = seen.at(-1)!
+  await act(async () => { bumpParent?.() })
+  await act(async () => { bumpParent?.() })
+
+  assert.equal(seen.at(-1), before, "useComponentUpdates must return the exact same object reference across unrelated parent renders")
+  assert.equal(seen.at(-1)!.apply, before.apply, "useComponentUpdates.apply must keep stable function identity")
+  assert.equal(leafRenders, baseLeaf, "memo child receiving componentUpdates must NOT re-render on unrelated parent renders")
+})
