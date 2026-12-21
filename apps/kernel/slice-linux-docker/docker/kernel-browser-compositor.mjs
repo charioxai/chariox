@@ -88,7 +88,8 @@ export class CompositorSource {
       }
       await this.connection.send('Page.startScreencast',{format:'png',maxWidth:this.width,maxHeight:this.height,everyNthFrame:1},this.sessionId);
       const deadline=this.now()+2000;
-      while(!this.latest&&!this.closed&&this.now()<deadline)await delay(10);
+      while(!this.latest&&!this.closed&&!this.fenced&&this.allowed(this.policy)&&this.now()<deadline)await delay(10);
+      if(this.closed||this.fenced||!this.latest||!this.allowed(this.policy))throw Error('MD-DISPLAY: compositor source changed');
       // The source follows the current Tab viewport, including a resized one.
       // Attest its complete protected raster; pixel dimensions are not a CSS crop.
       const reference=await this.screenshot(null);
@@ -110,7 +111,7 @@ export class CompositorSource {
         // MP-11: screencast pixels have no protected-layout binding. Use them
         // only as a wake; capture/mask afresh before hashing or video encoding.
         let protectedRegions=[];
-        if(this.protect){const source=await this.protect();data=source.data_base64;protectedRegions=source[displayMaskRegions]??[];format='png';}
+        if(this.protect){const source=await this.protect();if(this.closed||this.fenced||!this.allowed(this.policy))break;data=source.data_base64;protectedRegions=source[displayMaskRegions]??[];format='png';}
         const fingerprint=await this.hasher.hash(data);this.timing('source_'+format+'_fingerprint',receivedAt);
         if(this.closed||this.fenced||!this.allowed(this.policy))break;
         if(revision!==this.regionRevision)continue;
