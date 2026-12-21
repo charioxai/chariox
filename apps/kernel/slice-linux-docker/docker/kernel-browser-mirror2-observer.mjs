@@ -2115,12 +2115,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return false;
     };
     // The cause (a fixed token, never page text) or false: diagnostics and the service's settle window.
+    const hasMask = v => Boolean(v && !/^(?:none(?:\s*,\s*none)*)$/i.test(v.trim()));
     const distorted = node => {
       const [, , width, height] = box(node), [layoutWidth, layoutHeight] = layoutSize(node);
       if (Math.abs(width - layoutWidth) > 1 || Math.abs(height - layoutHeight) > 1) return 'size';
       for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) {
         if (at.nodeType !== 1) continue;
-        const style = getComputedStyle(at), cause = style.filter !== 'none' ? 'filter' : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : '';
+        const style = (at.ownerDocument?.defaultView ?? window).getComputedStyle(at);
+        const cause = style.filter !== 'none' ? 'filter' : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : (hasMask(style.maskImage) || hasMask(style.webkitMaskImage)) ? 'mask' : '';
         if (cause) return cause + (at === node ? '' : '_ancestor');
       }
       // A script-disabled mirror cannot reliably paint video inside canvas fallback content.
@@ -2134,7 +2136,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (Math.abs(width - layoutWidth) > 1 || Math.abs(height - layoutHeight) > 1) return true;
       for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) {
         if (at.nodeType !== 1) continue;
-        const style = getComputedStyle(at);
+        const style = (at.ownerDocument?.defaultView ?? window).getComputedStyle(at);
         if (linear(style.transform) || style.rotate !== 'none' || style.scale !== 'none') return true;
       }
       return false;

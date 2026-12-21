@@ -4359,3 +4359,30 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: distorted() flags CSS mask-image on video or ancestor to match viewer compositing()', () => mirrored(
+  `<style>*{margin:0}
+    video{display:block;width:160px;height:90px}
+    #masked{mask-image:linear-gradient(black,transparent);-webkit-mask-image:linear-gradient(black,transparent)}
+    #wrap{mask-image:linear-gradient(90deg,black,transparent);-webkit-mask-image:linear-gradient(90deg,black,transparent)}
+  </style>
+  <video id="masked" controls width="160" height="90"></video>
+  <div id="wrap"><video id="child" controls width="160" height="90"></video></div>
+  <video id="plain" controls width="160" height="90"></video>`,
+  async ({ next, host, subscription_id }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const out = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        masked: obs.regionShape(obs.idOfNode.call(document.getElementById('masked'))).distorted,
+        child: obs.regionShape(obs.idOfNode.call(document.getElementById('child'))).distorted,
+        plain: obs.regionShape(obs.idOfNode.call(document.getElementById('plain'))).distorted,
+      };
+    })()`);
+    assert.equal(out.masked, 'mask', 'masked <video> must report distorted=mask');
+    assert.equal(out.child, 'mask_ancestor', '<video> inside masked ancestor must report distorted=mask_ancestor');
+    assert.equal(out.plain, false, 'unmasked <video> must stay distorted=false');
+  },
+  {},
+));
