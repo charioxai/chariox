@@ -330,5 +330,16 @@ export function useWindowPopouts(session: ShellSession, href: string, content?: 
     channel.current?.postMessage({ kind: "return", deskId: target.deskId, frameId: target.frameId, state: encodeShellState(ready.state, ready.principal), content: frame ? current.current.content?.read(frame) : undefined, ...(ids.length ? { ids } : {}) } satisfies Message)
     view.close()
   }
-  return { showRoom, isPoppedOut: (frameId: string) => { const entry = owned.current.get(frameId); return !!entry && !entry.popup.closed }, child: target !== null, state: target && received && session.status === "ready" ? isolatedWindow(session.state, target.deskId, target.frameId) : null, open, close, focus, returnWindow, changeWindows }
+  const latestActions = useRef({ showRoom, open, close, focus, returnWindow, changeWindows })
+  latestActions.current = { showRoom, open, close, focus, returnWindow, changeWindows }
+  const stableActions = useMemo(() => ({
+    showRoom: (tab: WindowTab) => latestActions.current.showRoom(tab),
+    isPoppedOut: (frameId: string) => { const entry = owned.current.get(frameId); return !!entry && !entry.popup.closed },
+    open: (deskId: string, frameId: string) => latestActions.current.open(deskId, frameId),
+    close: (frameId: string) => latestActions.current.close(frameId),
+    focus: (frameId: string, tabId?: string, agentId?: string) => latestActions.current.focus(frameId, tabId, agentId),
+    returnWindow: () => latestActions.current.returnWindow(),
+    changeWindows: (action: WindowPopoutAction) => latestActions.current.changeWindows(action),
+  }), [])
+  return { ...stableActions, child: target !== null, state: target && received && session.status === "ready" ? isolatedWindow(session.state, target.deskId, target.frameId) : null }
 }

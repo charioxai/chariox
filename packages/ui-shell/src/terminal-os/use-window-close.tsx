@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { tabsForFrame, type ShellState } from "@chariox/terminal-os-model"
 
 import { Overlay } from "./overlay.js"
@@ -19,14 +19,17 @@ export function useWindowClose(state: ShellState | null, close: ((windowId: stri
   const [pending, setPending] = useState<string | null>(null)
   const frame = pending ? findWindowFrame(state, pending) : undefined
   useEffect(() => { if (pending && !frame) setPending(null) }, [pending, frame])
-  const cancel = () => setPending(null)
-  const requestClose = (windowId: string) => {
-    if (!close) return
-    const target = findWindowFrame(state, windowId)
+  const cancel = useCallback(() => setPending(null), [])
+  const latestRef = useRef({ state, close })
+  latestRef.current = { state, close }
+  const requestClose = useCallback((windowId: string) => {
+    const { state: currentState, close: currentClose } = latestRef.current
+    if (!currentClose) return
+    const target = findWindowFrame(currentState, windowId)
     if (!target) return
     if (tabsForFrame(target).length > 1) setPending(windowId)
-    else close(windowId)
-  }
+    else currentClose(windowId)
+  }, [])
   const confirmation = frame && close ? (
     <Overlay label="Close window" className="app-popup window-close-popup" layer="app-popup-layer" onClose={cancel}>
       <div className="app-popup-body">

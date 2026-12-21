@@ -2313,3 +2313,43 @@ test("1394 Wave 37: phone Desktop tiles skip dock beginDrag and useDockDrag defe
   await act(async () => { window.dispatchEvent(pu) })
   assert.equal(removedTouchMoves, 1, "ending touch drag removes the non-passive touchmove listener")
 })
+
+test("1394 Wave 38: useWindowPopouts and useWindowClose return referentially stable callbacks across re-renders", async t => {
+  const { useWindowPopouts } = await import("./use-window-popouts.js")
+  const { useWindowClose } = await import("./use-window-close.js")
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  const popoutSnaps: Array<ReturnType<typeof useWindowPopouts>> = []
+  const closeSnaps: Array<ReturnType<typeof useWindowClose>> = []
+  const baseState = { activeDeskId: "d1", desks: [{ id: "d1", name: "Desk 1", focusedWindowId: null, windows: [], splits: [] }] } as unknown as Parameters<typeof useWindowClose>[0]
+
+  function StabilityHarness({ tick }: { readonly tick: number }) {
+    const popouts = useWindowPopouts({ status: "loading", preview: baseState } as never, "http://localhost/terminal")
+    const windowClose = useWindowClose(baseState, () => { void tick })
+    popoutSnaps.push(popouts)
+    closeSnaps.push(windowClose)
+    return <span>{tick}</span>
+  }
+
+  await act(async () => root.render(<StabilityHarness tick={1} />))
+  await act(async () => root.render(<StabilityHarness tick={2} />))
+
+  assert.equal(popoutSnaps.length >= 2, true)
+  const [p1, p2] = [popoutSnaps[0]!, popoutSnaps[popoutSnaps.length - 1]!]
+  assert.equal(p1.changeWindows, p2.changeWindows, "popouts.changeWindows must stay stable across re-renders")
+  assert.equal(p1.focus, p2.focus, "popouts.focus must stay stable across re-renders")
+  assert.equal(p1.open, p2.open, "popouts.open must stay stable across re-renders")
+  assert.equal(p1.close, p2.close, "popouts.close must stay stable across re-renders")
+  assert.equal(p1.showRoom, p2.showRoom, "popouts.showRoom must stay stable across re-renders")
+  assert.equal(p1.returnWindow, p2.returnWindow, "popouts.returnWindow must stay stable across re-renders")
+
+  const [c1, c2] = [closeSnaps[0]!, closeSnaps[closeSnaps.length - 1]!]
+  assert.equal(c1.requestClose, c2.requestClose, "windowClose.requestClose must stay stable across re-renders")
+})
