@@ -191,6 +191,7 @@ fn initialize_antigravity_runtime_inner(
         active_tool_ids: BTreeSet::new(),
         turn_emitted_assistant_output: false,
         turn_error_banner: None,
+        last_turn_usage_used: None,
         turn_watchdog: AntigravityTurnWatchdog::default(),
         steer_rejected_while_paused_at: None,
         cancel_requested_at: None,
@@ -323,6 +324,7 @@ pub(crate) fn submit_antigravity_prompt(
     state.active_prompt_model_usage.clear();
     state.turn_emitted_assistant_output = false;
     state.turn_error_banner = None;
+    state.last_turn_usage_used = None;
     state.turn_watchdog.begin(Instant::now());
     state.active_execution_mode = run.execution_mode();
     state.active_permission_level = run.permission_level();
@@ -1239,6 +1241,7 @@ fn retry_stalled_antigravity_turn(
     state.active_tool_ids.clear();
     state.turn_emitted_assistant_output = false;
     state.turn_error_banner = None;
+    state.last_turn_usage_used = None;
     state.turn_watchdog.record_restart(Instant::now());
     batch.chunks.push(ProviderPromptChunk {
         kind: TerminalOutputKind::ProviderStatus,
@@ -1260,6 +1263,11 @@ fn settle_idle_stopped_antigravity_turn(
         .as_ref()
         .map(AntigravitySteerChannel::take_unclaimed_steers)
         .unwrap_or_default();
+    if let Some(banner) = state.turn_error_banner.take() {
+        let outcome = TurnOutcome::classify("antigravity", &banner);
+        settle_antigravity_turn_with_outcome(run, state, batch, banner, outcome, unclaimed.len());
+        return;
+    }
     if state.turn_emitted_assistant_output && unclaimed.is_empty() {
         let message_id = state
             .session_id
@@ -1361,15 +1369,28 @@ fn settle_stalled_antigravity_turn(
     reason: String,
     unclaimed_steers: usize,
 ) {
+    if let Some(banner) = state.turn_error_banner.take() {
+        let outcome = TurnOutcome::classify("antigravity", &banner);
+        settle_antigravity_turn_with_outcome(run, state, batch, banner, outcome, unclaimed_steers);
+        return;
+    }
+    let outcome = TurnOutcome::new(TurnOutcomeKind::StreamEnded, true, &reason);
+    settle_antigravity_turn_with_outcome(run, state, batch, reason, outcome, unclaimed_steers);
+}
+
+fn settle_antigravity_turn_with_outcome(
+    run: &RuntimeProviderRun,
+    state: &mut AntigravityRuntimeState,
+    batch: &mut ProviderPromptSignalBatch,
+    reason: String,
+    outcome: TurnOutcome,
+    unclaimed_steers: usize,
+) {
     preserve_antigravity_resume_state(state, batch);
     retire_antigravity_child(run, state);
     state.result_number = state.result_number.saturating_add(1);
-    batch.terminal_failure = Some(reason.clone());
-    batch.turn_outcome = Some(TurnOutcome::new(
-        TurnOutcomeKind::StreamEnded,
-        true,
-        &reason,
-    ));
+    batch.terminal_failure = Some(reason);
+    batch.turn_outcome = Some(outcome);
     if unclaimed_steers > 0 {
         report_undelivered_steers(batch, unclaimed_steers, None);
     }
@@ -1400,6 +1421,7 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.active_prompt_model_usage.clear();
     state.turn_emitted_assistant_output = false;
     state.turn_error_banner = None;
+    state.last_turn_usage_used = None;
     state.cancel_requested_at = None;
     state.steer_rejected_while_paused_at = None;
     state.tool_calls.clear();
@@ -1549,6 +1571,7 @@ fn restart_antigravity_child(
     state.active_tool_ids.clear();
     state.turn_emitted_assistant_output = false;
     state.turn_error_banner = None;
+    state.last_turn_usage_used = None;
     state.cancel_requested_at = None;
     state.steer_rejected_while_paused_at = None;
     state.stdout_closed = false;

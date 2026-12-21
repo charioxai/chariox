@@ -91,6 +91,9 @@ pub struct AntigravityRuntimeState {
     /// quota) as one `\n⚠ <message>\n` text chunk and then a plain `end_turn`. Holds that
     /// message while it is the turn's last output, so the turn fails with it.
     pub(super) turn_error_banner: Option<String>,
+    /// Last positive `usage_update.used` value seen in the active turn so repeated identical
+    /// usage heartbeats during a stall or out-of-quota retry loop do not reset the stall watchdog.
+    pub(super) last_turn_usage_used: Option<u64>,
     pub(super) turn_watchdog: AntigravityTurnWatchdog,
     pub(super) steer_rejected_while_paused_at: Option<std::time::Instant>,
     pub(super) cancel_requested_at: Option<std::time::Instant>,

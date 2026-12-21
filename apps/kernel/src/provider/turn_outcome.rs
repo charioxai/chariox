@@ -533,9 +533,16 @@ fn classify_raw_api_status_error(message: &str) -> Option<TurnOutcome> {
         ));
     }
     if normalized.starts_with("resource_exhausted") || normalized.contains("(code 429)") {
-        return Some(TurnOutcome::provider_failure(
+        let retryable = rate_limit_clears(&normalized);
+        let base = TurnOutcome::provider_failure(TurnOutcomeKind::UsageLimit, retryable);
+        let reason = match extract_reset_clause(trimmed) {
+            Some(reset_clause) => format!("{} {reset_clause}", base.reason),
+            None => base.reason,
+        };
+        return Some(TurnOutcome::of(
             TurnOutcomeKind::UsageLimit,
-            true,
+            retryable,
+            &reason,
         ));
     }
     if normalized.starts_with("unavailable") || normalized.contains("(code 503)") {
@@ -576,6 +583,37 @@ fn classify_raw_api_status_error(message: &str) -> Option<TurnOutcome> {
         ));
     }
     None
+}
+
+/// Preserves a parseable reset clause (for example `Resets in 4h28m12s.` or
+/// `Resets 4pm (UTC).`) from a raw 429/RESOURCE_EXHAUSTED error without leaking
+/// status codes or wire jargon into the user-facing reason.
+fn extract_reset_clause(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let start = lower.find("resets ")?;
+    let tail = text[start..].trim();
+    let clause = tail.lines().next()?.trim();
+    let clause = clause
+        .split_once(". ")
+        .map_or(clause, |(head, _)| head)
+        .trim_end_matches(['.', '!', ';', ','])
+        .trim();
+    if clause.is_empty() || clause.len() > 80 {
+        return None;
+    }
+    let upper = clause.to_ascii_uppercase();
+    if upper.contains("RESOURCE_EXHAUSTED")
+        || upper.contains("429")
+        || upper.contains("CODE ")
+        || clause.contains('⚠')
+    {
+        return None;
+    }
+    // Reference timestamp only checks whether the reset time syntax is parseable.
+    super::usage_limit_reset_at_ms(clause, 1_700_000_000_000)?;
+    let mut chars = clause.chars();
+    let first = chars.next()?.to_ascii_uppercase();
+    Some(format!("{first}{}.", chars.as_str()))
 }
 
 fn is_opencode_local_server_stall(adapter_key: &str, normalized: &str) -> bool {
@@ -1318,5 +1356,40 @@ mod tests {
                 outcome.notice()
             );
         }
+    }
+
+    #[test]
+    fn row1154_antigravity_resource_exhausted_quota_is_non_retryable_and_preserves_reset_time() {
+        let now = 1_794_754_740_000_u64;
+        let exhausted = TurnOutcome::classify(
+            "antigravity",
+            "⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h28m12s.",
+        );
+        assert_eq!(exhausted.kind, TurnOutcomeKind::UsageLimit);
+        assert!(
+            !exhausted.retryable,
+            "exhausted quota must be non-retryable so usage_limit_stop & account refusal mark fire: {exhausted:?}"
+        );
+        assert!(
+            !exhausted.reason.contains("RESOURCE_EXHAUSTED") && !exhausted.reason.contains("429"),
+            "raw API status codes must not leak into user-facing reason: {}",
+            exhausted.reason
+        );
+        assert_eq!(
+            super::super::usage_limit_reset_at_ms(&exhausted.reason, now),
+            Some(now + ((4 * 60 + 28) * 60 + 12) * 1_000),
+            "reset duration must stay parseable from TurnOutcome.reason: {}",
+            exhausted.reason
+        );
+
+        let transient = TurnOutcome::classify(
+            "antigravity",
+            "⚠ RESOURCE_EXHAUSTED (code 429): Too many requests per minute, please retry shortly",
+        );
+        assert_eq!(transient.kind, TurnOutcomeKind::UsageLimit);
+        assert!(
+            transient.retryable,
+            "transient per-minute 429 must remain retryable: {transient:?}"
+        );
     }
 }

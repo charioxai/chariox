@@ -279,6 +279,7 @@ pub(super) unsafe fn adopt(
         active_tool_ids: handover.turn.active_tool_ids,
         turn_emitted_assistant_output: handover.turn.turn_emitted_assistant_output,
         turn_error_banner: None,
+        last_turn_usage_used: None,
         turn_watchdog,
         steer_rejected_while_paused_at: None,
         cancel_requested_at: None,

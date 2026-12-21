@@ -53,6 +53,7 @@ pub(super) fn apply_antigravity_message(
             state.active_prompt_request_id = None;
             state.active_tool_ids.clear();
             state.turn_emitted_assistant_output = false;
+            state.last_turn_usage_used = None;
             state.turn_watchdog.settle();
             if let Some(channel) = state.steer_channel.as_ref() {
                 channel.clear_continuation_paused();
@@ -205,6 +206,7 @@ fn apply_session_update(
                 state.last_context_window = Some(window);
             }
             if let Some(total) = used.filter(|value| *value > 0) {
+                state.last_turn_usage_used = Some(total);
                 batch.resolved_usage_tokens_total = Some(total);
                 let usage = batch.resolved_usage.get_or_insert_with(Default::default);
                 usage.total_tokens = Some(total);
@@ -307,6 +309,7 @@ fn apply_prompt_response(
                                 });
                                 state.active_tool_ids.clear();
                                 state.turn_emitted_assistant_output = false;
+                                state.last_turn_usage_used = None;
                                 state.turn_watchdog.begin(Instant::now());
                                 return;
                             }
@@ -948,7 +951,11 @@ fn is_turn_progress_session_update(
         "agent_message_chunk" | "agent_thought_chunk" => {
             extract_content_text(update.get("content")).is_some_and(|text| !text.is_empty())
         }
-        "usage_update" => true,
+        "usage_update" => update
+            .get("used")
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0)
+            .is_some_and(|used| state.last_turn_usage_used != Some(used)),
         "tool_call" => !is_superseded_tool_update(state, update),
         "tool_call_update" => {
             !is_superseded_tool_update(state, update) || is_terminal_tool_update(update)

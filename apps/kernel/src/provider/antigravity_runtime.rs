@@ -4612,4 +4612,147 @@ for line in sys.stdin:
             Some("ag-r1389-fg-sess-1")
         );
     }
+
+    // Row 1154: when Antigravity emits an out-of-quota error banner and then withholds the
+    // session/prompt response (hitting idle Stop or silent stall even across unchanged
+    // usage_update heartbeats), the turn must fail definitively with UsageLimit and its reset
+    // time — never complete as success, never fail as generic StreamEnded, and never stay Working.
+    #[test]
+    fn row1154_quota_banner_idle_stop_and_unchanged_usage_stall_fail_with_usage_limit() {
+        use crate::provider::{TurnOutcome, TurnOutcomeKind};
+
+        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1154-quota");
+        let script = dir.path().join("mock-acp-r1154.py");
+        let body = r#"#!/usr/bin/env python3
+import json, sys, time
+
+session_id = "ag-r1154-sess-1"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+    elif method == "session/prompt":
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "QUOTA_IDLE_HANG" in text:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h28m12s.\n"}}}})
+            time.sleep(30)
+        elif "QUOTA_STALL_WITH_USAGE" in text:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "usage_update", "used": 500, "size": 200000}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h28m12s.\n"}}}})
+            # Repeated unchanged usage_update ticks while hung must not reset the stall watchdog.
+            for _ in range(10):
+                time.sleep(0.05)
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "usage_update", "used": 500, "size": 200000}}})
+            time.sleep(30)
+"#;
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        // Case 1: quota banner followed by idle Stop hook without session/prompt response.
+        let run1 = mock_run(&script, "", None);
+        let mut binding1 = initialize_antigravity_runtime(&run1).expect("init 1");
+        let hook_dir = dir.path().join("hooks-1");
+        fs::create_dir_all(&hook_dir).expect("mkdir hooks");
+        binding1.state.steer_channel = Some(super::steer_hooks::AntigravitySteerChannel::adopt(
+            hook_dir.clone(),
+            1,
+        ));
+        submit_antigravity_prompt(
+            &run1,
+            &mut binding1.state,
+            &PromptEnvelope::new("QUOTA_IDLE_HANG", "", Vec::new(), Default::default()),
+        )
+        .expect("submit 1");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && binding1.state.turn_error_banner.is_none() {
+            let batch = drain_antigravity_events(&run1, &mut binding1.state, None).expect("drain");
+            assert!(!batch.prompt_completed);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(binding1.state.turn_error_banner.is_some());
+        // Simulate final idle Stop marker older than idle settle grace.
+        let stop_marker = hook_dir.join("stop-allowed");
+        fs::write(&stop_marker, "1").expect("write stop-allowed");
+        std::thread::sleep(Duration::from_secs(6));
+        let settled1 =
+            drain_antigravity_events(&run1, &mut binding1.state, None).expect("drain idle settle");
+        assert!(
+            settled1.prompt_completed,
+            "idle Stop after quota banner must settle"
+        );
+        let failure1 = settled1
+            .terminal_failure
+            .as_deref()
+            .expect("idle Stop after quota banner must fail, not complete as success");
+        let outcome1 = settled1
+            .turn_outcome
+            .unwrap_or_else(|| TurnOutcome::classify("antigravity", failure1));
+        assert_eq!(outcome1.kind, TurnOutcomeKind::UsageLimit, "{outcome1:?}");
+        assert!(!outcome1.retryable, "{outcome1:?}");
+        assert!(
+            crate::provider::usage_limit_reset_at_ms(&outcome1.reason, 1_794_754_740_000).is_some(),
+            "reset time must be preserved: {}",
+            outcome1.reason
+        );
+
+        // Case 2: quota banner + repeated unchanged usage_update heartbeats + stall watchdog.
+        let run2 = mock_run(&script, "", None);
+        let mut binding2 = initialize_antigravity_runtime(&run2).expect("init 2");
+        submit_antigravity_prompt(
+            &run2,
+            &mut binding2.state,
+            &PromptEnvelope::new("QUOTA_STALL_WITH_USAGE", "", Vec::new(), Default::default()),
+        )
+        .expect("submit 2");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && binding2.state.turn_error_banner.is_none() {
+            let batch = drain_antigravity_events(&run2, &mut binding2.state, None).expect("drain");
+            assert!(!batch.prompt_completed);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(binding2.state.turn_error_banner.is_some());
+        // Backdate watchdog by 125 s, then drain while repeated unchanged usage_update frames arrive.
+        binding2
+            .state
+            .turn_watchdog
+            .backdate_last_activity(Duration::from_secs(125));
+        std::thread::sleep(Duration::from_millis(150));
+        let settled2 =
+            drain_antigravity_events(&run2, &mut binding2.state, None).expect("drain stall");
+        assert!(
+            settled2.prompt_completed,
+            "repeated unchanged usage_update must not keep an out-of-quota turn Working forever"
+        );
+        let failure2 = settled2
+            .terminal_failure
+            .as_deref()
+            .expect("stalled quota turn must report terminal_failure");
+        let outcome2 = settled2
+            .turn_outcome
+            .unwrap_or_else(|| TurnOutcome::classify("antigravity", failure2));
+        assert_eq!(outcome2.kind, TurnOutcomeKind::UsageLimit, "{outcome2:?}");
+        assert!(!outcome2.retryable, "{outcome2:?}");
+        assert!(
+            crate::provider::usage_limit_reset_at_ms(&outcome2.reason, 1_794_754_740_000).is_some(),
+            "reset time must be preserved: {}",
+            outcome2.reason
+        );
+    }
 }
