@@ -11,15 +11,84 @@ export const responseBufferLimits = Object.freeze({
 const key = (...parts) => JSON.stringify(parts);
 const url = value => typeof value === 'string' && value.length <= 8192 && /^https?:\/\//.test(value);
 export class BrowserResponseBodies {
-  constructor() { this.requests = new Map(); this.loaded = new Map(); }
-  clear() { this.requests.clear(); this.loaded.clear(); }
+  constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); }
+  clear() { this.requests.clear(); this.loaded.clear(); this.frames.clear(); }
   drop(sessionId) {
     for (const [id, entry] of this.requests) if (entry.sessionId === sessionId) this.requests.delete(id);
     for (const [id, entry] of this.loaded) if (entry.sessionId === sessionId) this.loaded.delete(id);
+    for (const [id, entry] of this.frames) if (entry.sessionId === sessionId) this.frames.delete(id);
+  }
+  purgeDescendants(sessionId, ancestorId) {
+    const doomed = [];
+    for (const [fk, entry] of this.frames) {
+      if (entry.sessionId !== sessionId || entry.frameId === ancestorId) continue;
+      for (let at = entry.parentId, depth = 0; at && depth < 64; depth++) {
+        if (at === ancestorId) { doomed.push(fk); break; }
+        at = this.frames.get(key(sessionId, at))?.parentId ?? null;
+      }
+    }
+    for (const fk of doomed) this.frames.delete(fk);
+  }
+  sameOriginChildren(world) {
+    const sessionId = world?.sessionId, topId = world?.frame?.id, documentId = world?.documentId ?? world?.frame?.loaderId;
+    if (typeof sessionId !== 'string' || typeof topId !== 'string' || !documentId) return [];
+    const top = this.frames.get(key(sessionId, topId));
+    if (!top || top.loaderId !== documentId) return [];
+    const topOrigin = top.securityOrigin;
+    if (!topOrigin || topOrigin === '://' || topOrigin === 'null') return [];
+    const out = [];
+    for (const entry of this.frames.values()) {
+      if (entry.sessionId !== sessionId || entry.frameId === topId || !entry.loaderId) continue;
+      let cur = entry, ok = false;
+      for (let depth = 0; cur && depth < 64; depth++) {
+        if (cur.frameId === topId) { ok = cur.loaderId === documentId; break; }
+        if (!cur.loaderId) break;
+        const same = cur.securityOrigin === topOrigin || cur.url === 'about:srcdoc' || cur.url === 'about:blank';
+        if (!same || !cur.parentId) break;
+        cur = this.frames.get(key(sessionId, cur.parentId)) ?? null;
+      }
+      if (ok) out.push({ frameId: entry.frameId, loaderId: entry.loaderId });
+    }
+    return out;
+  }
+  trimFrames() {
+    while (this.frames.size > MAX) {
+      let victim = null;
+      for (const [fk, entry] of this.frames) if (entry.parentId) { victim = fk; break; }
+      this.frames.delete(victim ?? this.frames.keys().next().value);
+    }
   }
   observe(message) {
     const { sessionId, method, params: p } = message ?? {};
-    if (typeof sessionId !== 'string' || typeof p?.requestId !== 'string') return;
+    if (typeof sessionId !== 'string') return;
+    if (method === 'Page.frameAttached' && typeof p?.frameId === 'string' && typeof p?.parentFrameId === 'string') {
+      const fk = key(sessionId, p.frameId), prev = this.frames.get(fk);
+      this.frames.delete(fk);
+      this.frames.set(fk, { sessionId, frameId: p.frameId, parentId: p.parentFrameId, loaderId: prev?.loaderId ?? null, securityOrigin: prev?.securityOrigin ?? null, url: prev?.url ?? null });
+      this.trimFrames();
+      return;
+    }
+    if (method === 'Page.frameNavigated' && typeof p?.frame?.id === 'string') {
+      const f = p.frame, fk = key(sessionId, f.id), prev = this.frames.get(fk);
+      if (typeof f.loaderId === 'string' && prev?.loaderId !== f.loaderId) this.purgeDescendants(sessionId, f.id);
+      this.frames.delete(fk);
+      this.frames.set(fk, {
+        sessionId,
+        frameId: f.id,
+        parentId: typeof f.parentId === 'string' ? f.parentId : (prev?.parentId ?? null),
+        loaderId: typeof f.loaderId === 'string' ? f.loaderId : (prev?.loaderId ?? null),
+        securityOrigin: typeof f.securityOrigin === 'string' ? f.securityOrigin : null,
+        url: typeof f.url === 'string' ? f.url : null,
+      });
+      this.trimFrames();
+      return;
+    }
+    if (method === 'Page.frameDetached' && typeof p?.frameId === 'string') {
+      this.purgeDescendants(sessionId, p.frameId);
+      this.frames.delete(key(sessionId, p.frameId));
+      return;
+    }
+    if (typeof p?.requestId !== 'string') return;
     const id = key(sessionId, p.requestId);
     if (method === 'Network.requestWillBeSent' || method === 'Network.responseReceived') {
       const entry = this.requests.get(id) ?? { sessionId, requestId: p.requestId, urls: new Set() };
@@ -45,8 +114,10 @@ export class BrowserResponseBodies {
   stylesheets(world, limit = 16) {
     const documentId = world.documentId ?? world.frame?.loaderId, out = [];
     if (!documentId || typeof world.frame?.id !== 'string') return out;
+    const allowed = new Set([key(world.frame.id, documentId)]);
+    for (const child of this.sameOriginChildren(world)) allowed.add(key(child.frameId, child.loaderId));
     for (const [lookup, entry] of this.loaded) {
-      if (entry.type !== 'Stylesheet' || entry.sessionId !== world.sessionId || entry.frameId !== world.frame.id || entry.loaderId !== documentId) continue;
+      if (entry.type !== 'Stylesheet' || entry.sessionId !== world.sessionId || !allowed.has(key(entry.frameId, entry.loaderId))) continue;
       const address = JSON.parse(lookup)[3];
       if (!out.includes(address)) out.push(address);
       if (out.length >= limit) break;
@@ -55,15 +126,22 @@ export class BrowserResponseBodies {
   }
   async read(world, address, maxBytes = MAX_RESPONSE_BODY_BYTES) {
     const documentId = world.documentId ?? world.frame?.loaderId;
-    if (!documentId) return null;
-    const lookup = key(world.sessionId, world.frame.id, documentId, address), entry = this.loaded.get(lookup);
-    if (!entry) return null;
-    try {
-      const reply = await world.connection.send('Network.getResponseBody', { requestId: entry.requestId }, world.sessionId);
-      if (this.loaded.get(lookup) !== entry || typeof reply.body !== 'string') return null;
-      const encoding = reply.base64Encoded ? 'base64' : 'utf8';
-      if (Buffer.byteLength(reply.body, encoding) > maxBytes) return null;
-      return Buffer.from(reply.body, encoding);
-    } catch { return null; } // evicted response: ordinary resource admission/read remains the fallback
+    if (!documentId || typeof world.frame?.id !== 'string') return null;
+    const candidates = [{ frameId: world.frame.id, loaderId: documentId }, ...this.sameOriginChildren(world).reverse()];
+    for (const candidate of candidates) {
+      const lookup = key(world.sessionId, candidate.frameId, candidate.loaderId, address), entry = this.loaded.get(lookup);
+      if (!entry) continue;
+      try {
+        const reply = await world.connection.send('Network.getResponseBody', { requestId: entry.requestId }, world.sessionId);
+        if (this.loaded.get(lookup) !== entry || typeof reply.body !== 'string') continue;
+        const encoding = reply.base64Encoded ? 'base64' : 'utf8';
+        if (Buffer.byteLength(reply.body, encoding) > maxBytes) return null;
+        return Buffer.from(reply.body, encoding);
+      } catch {
+        // Evicted response: try another live same-origin frame or fall back to ordinary resource read.
+        continue;
+      }
+    }
+    return null;
   }
 }

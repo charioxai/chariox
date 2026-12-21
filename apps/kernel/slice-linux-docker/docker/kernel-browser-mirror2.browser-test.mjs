@@ -4359,3 +4359,60 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10 Row 1449: BrowserResponseBodies reads same-origin iframe and srcdoc no-store stylesheets and images with intact UTF-8', () => mirrored(
+  `<iframe id="f1" src="/child.html" style="width:200px;height:80px;border:0"></iframe>
+   <iframe id="f2" srcdoc="<link rel=stylesheet href=http://localhost:PORT/sd.css><p id=sd>S</p>" style="width:200px;height:80px;border:0"></iframe>`,
+  async ({ host, subscription_id, next, evaluate }) => {
+    const packet = await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const port = await evaluate('location.port');
+    const childCssUrl = `http://localhost:${port}/child.css`;
+    const sdCssUrl = `http://localhost:${port}/sd.css`;
+    const childImgUrl = `http://127.0.0.1:${port}/child.png`;
+    const sheets = host.browser.responseBodies.stylesheets(stream.world);
+    assert.ok(sheets.includes(childCssUrl), `stylesheets(world) must include same-origin iframe CDN stylesheet; got ${JSON.stringify(sheets)}`);
+    assert.ok(sheets.includes(sdCssUrl), `stylesheets(world) must include same-origin srcdoc CDN stylesheet; got ${JSON.stringify(sheets)}`);
+    const source1 = stream.world.sheetSources?.get(childCssUrl);
+    const source2 = stream.world.sheetSources?.get(sdCssUrl);
+    assert.ok(source1?.includes('→'), `child.css source must be populated via BrowserResponseBodies prefetch with UTF-8 arrow; got ${JSON.stringify(source1)}`);
+    assert.ok(source2?.includes('★'), `sd.css source must be populated via BrowserResponseBodies prefetch with UTF-8 star; got ${JSON.stringify(source2)}`);
+    // Load a fresh no-store image inside the same-origin iframe and verify BrowserResponseBodies reads it directly.
+    await evaluate(`new Promise((resolve, reject) => {
+      const doc = document.getElementById('f1').contentDocument;
+      const img = doc.createElement('img');
+      img.onload = () => resolve(true);
+      img.onerror = () => reject(new Error('img load failed'));
+      img.src = '/child.png';
+      doc.body.appendChild(img);
+    })`);
+    const img1 = await host.browser.responseBodies.read(stream.world, childImgUrl);
+    assert.ok(img1 && img1.length > 20, 'same-origin iframe no-store PNG must read from BrowserResponseBodies');
+    const allCss = JSON.stringify([...(packet.nodes ?? []), ...(packet.ops ?? [])]);
+    assert.ok(allCss.includes('→'), `mirrored iframe CSS must preserve UTF-8 arrow`);
+    assert.ok(allCss.includes('★'), `mirrored srcdoc CSS must preserve UTF-8 star`);
+  },
+  {
+    '/child.html': {
+      type: 'text/html',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `<!doctype html><link rel="stylesheet" href="http://localhost:PORT/child.css"><p class="b">Hi</p>`,
+    },
+    '/child.css': {
+      type: 'text/css; charset=utf-8',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `.b{color:rgb(12,34,56)}.b::after{content:"→"}`,
+    },
+    '/sd.css': {
+      type: 'text/css; charset=utf-8',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `#sd::after{content:"★"}`,
+    },
+    '/child.png': {
+      type: 'image/png',
+      headers: { 'Cache-Control': 'no-store' },
+      binary: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAFklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC', 'base64'),
+    },
+  },
+));
+
