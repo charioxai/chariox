@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { roomCardRegion, releaseRoomCardRegion, disposeRoomCardRegions } from './browser-controller-room-card-region.mjs';
-import { BrowserControllerError } from './browser-controller-cdp.mjs';
+import { BrowserCdpClient, BrowserControllerError, CdpConnection } from './browser-controller-cdp.mjs';
 
 const scope = 'home-room';
 const key = `${scope}\0card`;
@@ -250,27 +250,63 @@ test('late rejected initialization cannot erase a replacement owner or a newer a
   });
 });
 
-test('Row 1449: roomCardRegion forwards AbortSignal to browser.snapshot and save() removes orphaned tmp file on rename failure', async () => {
+test('Row 1449: roomCardRegion cancels in-flight BrowserCdpClient.snapshot on AbortSignal and save() removes orphaned tmp file', async () => {
   await withRegistry(async state_path => {
-    const controller = new AbortController();
-    let seenSignal;
-    const browser = {
-      async snapshot(_params, options) {
-        seenSignal = options?.signal;
-        throw Object.assign(new Error('cancelled'), { code: 'browser_action_cancelled' });
-      },
+    // Real BrowserCdpClient + CdpConnection with a deliberately delayed DOMSnapshot.captureSnapshot reply.
+    const listeners = new Map();
+    let heldSnapshotId = null;
+    const snapshotReached = Promise.withResolvers();
+    const reply = (id, result) => {
+      const data = JSON.stringify({ id, result });
+      for (const fn of listeners.get('message') ?? []) fn({ data });
     };
-    await assert.rejects(
-      roomCardRegion(browser, {
-        session_id: 'room-sig',
-        state_path,
-        target_id: 't1',
-        document_id: 'd1',
-        request: { card_id: 'c1', tab_id: 'tab-1', node_ref: 'backend:1' },
-      }, { signal: controller.signal }),
-      error => error.code === 'browser_action_cancelled',
-    );
-    assert.equal(seenSignal, controller.signal, 'roomCardRegion must forward AbortSignal to browser.snapshot');
+    const socket = {
+      readyState: 1,
+      addEventListener(type, fn) {
+        const set = listeners.get(type) ?? new Set();
+        set.add(fn);
+        listeners.set(type, set);
+      },
+      send(raw) {
+        const msg = JSON.parse(raw);
+        queueMicrotask(() => {
+          if (msg.method === 'Target.getTargets') return reply(msg.id, { targetInfos: [{ targetId: 't1', type: 'page', url: 'https://example.com' }] });
+          if (msg.method === 'Page.getFrameTree') return reply(msg.id, { frameTree: { frame: { id: 'f1', loaderId: 'd1', url: 'https://example.com' } } });
+          if (msg.method === 'DOMSnapshot.captureSnapshot') { heldSnapshotId = msg.id; snapshotReached.resolve(); return; }
+          if (msg.method === 'Accessibility.getFullAXTree') return;
+          reply(msg.id, {});
+        });
+      },
+      close() { this.readyState = 3; },
+    };
+    const connection = new CdpConnection(socket, 5000);
+    const browser = new BrowserCdpClient({
+      connectionFactory: async () => connection,
+      requestTimeoutMs: 5000,
+    });
+    browser.connection = connection;
+    browser.sessionsByTarget.set('t1', 'sess-1');
+
+    const controller = new AbortController();
+    const started = performance.now();
+    const pending = roomCardRegion(browser, {
+      session_id: 'room-sig',
+      state_path,
+      target_id: 't1',
+      document_id: 'd1',
+      request: { card_id: 'c1', tab_id: 'tab-1', node_ref: 'backend:1' },
+    }, { signal: controller.signal });
+
+    await snapshotReached.promise;
+    controller.abort();
+    await assert.rejects(pending, error => error.code === 'browser_action_cancelled');
+    assert.ok(performance.now() - started < 1000, 'cancellation must abort promptly instead of waiting for the 5s CDP timeout');
+    assert.equal(connection.pending.size, 0, 'cancelled CDP requests must be removed from CdpConnection.pending');
+    assert.equal(browser.snapshotStateByTarget.has('t1'), false, 'aborted snapshot must roll back snapshotStateByTarget');
+    assert.equal(connection.isOpen(), true, 'cancelling a snapshot must keep the shared CDP connection open');
+    // Late reply for the cancelled request must be safely ignored.
+    reply(heldSnapshotId, { documents: [], strings: [] });
+    await connection.close();
 
     const saveBrowser = noDomBrowser();
     await releaseRoomCardRegion(saveBrowser, { ...retained(), state_path });

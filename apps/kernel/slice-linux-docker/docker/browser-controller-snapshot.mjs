@@ -1,3 +1,5 @@
+import { assertNotCancelled, raceNotCancelled } from "./browser-controller-actions.mjs";
+
 const DEFAULT_MAX_NODES = 5_000;
 const DEFAULT_MAX_STRING_LENGTH = 2_048;
 const DEFAULT_MAX_ATTRIBUTES = 32;
@@ -20,12 +22,20 @@ export async function captureBrowserSnapshot({
   snapshotRevision,
   limits = {},
   protectedValues = [],
+  signal,
 }) {
   // MP-08/MP-10/MP-11: scrub the raw CDP strings before compaction can
   // truncate an echoed value and make exact-value redaction impossible.
   const rawConnection = connection;
   connection = {
-    send: async (method, ...args) => redactSnapshotReply(method, await rawConnection.send(method, ...args), protectedValues),
+    send: async (method, ...args) => {
+      assertNotCancelled(signal);
+      const reply = signal
+        ? await raceNotCancelled(rawConnection.send(method, args[0] ?? {}, args[1], { ...args[2], signal }), signal)
+        : await rawConnection.send(method, ...args);
+      assertNotCancelled(signal);
+      return redactSnapshotReply(method, reply, protectedValues);
+    },
   };
   const options = snapshotLimits(limits);
   const { frames, truncated: framesTruncated } = snapshotFrames(

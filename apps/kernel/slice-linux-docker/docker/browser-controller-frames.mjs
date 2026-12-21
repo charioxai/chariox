@@ -1,4 +1,4 @@
-import {BrowserActionError} from './browser-controller-actions.mjs';
+import {BrowserActionError, assertNotCancelled, raceNotCancelled} from './browser-controller-actions.mjs';
 import { BrowserSnapshotError, captureBrowserSnapshot } from "./browser-controller-snapshot.mjs";
 import { expectDetach } from "./kernel-browser-state-signal.mjs";
 
@@ -234,10 +234,15 @@ const prefix = (frame) => `frame:${frame.id}:${frame.loaderId}:`;
 // Two phases share one set of retained frame ids. Admission is the only way an id enters it: first come, first
 // kept, never more than `limit`, the top tree before any renderer. Resolution then gives every retained frame the
 // session that renders it and never admits an id, so a frame left out cannot stop a retained one from being read.
-export async function withBrowserFrames(connection, sessionId, targetId, documentId, run, { strict = false, limit = MAX_FRAMES } = {}) {
+export async function withBrowserFrames(connection, sessionId, targetId, documentId, run, { strict = false, limit = MAX_FRAMES, signal } = {}) {
+  const send = (method, params = {}, targetSession) => raceNotCancelled(
+    signal ? connection.send(method, params, targetSession, { signal }) : connection.send(method, params, targetSession),
+    signal,
+  );
   const attached = [];
   try {
-    const top = await connection.send("Page.getFrameTree", {}, sessionId);
+    assertNotCancelled(signal);
+    const top = await send("Page.getFrameTree", {}, sessionId);
     if (top.frameTree?.frame?.loaderId !== documentId) {
       throw new BrowserSnapshotError("stale_document_reference", "browser top document changed");
     }
@@ -262,21 +267,33 @@ export async function withBrowserFrames(connection, sessionId, targetId, documen
 
     // Phase 1: admit the top tree, then follow the isolated renderers down from retained frames.
     admit(top.frameTree);
-    const { targetInfos = [] } = await connection.send("Target.getTargets");
+    const { targetInfos = [] } = await send("Target.getTargets");
     const pending = targetInfos.filter((target) => target.type === "iframe");
     const renderers = [];
     for (let changed = true; changed;) {
       changed = false;
       for (const target of [...pending]) {
+        assertNotCancelled(signal);
         if (!retained.has(target.parentFrameId)) continue;
         pending.splice(pending.indexOf(target), 1);
         // An iframe target is named after the frame it renders, so its place under the bound is decided before the
         // renderer is opened: a frame left out costs no attachment, and a discarded advertising iframe that
         // disappears meanwhile cannot fail the read.
         if (!claim(target.targetId)) continue;
-        const { sessionId: childSession } = await connection.send("Target.attachToTarget", { targetId: target.targetId, flatten: true });
+        const attach = connection.send("Target.attachToTarget", { targetId: target.targetId, flatten: true });
+        let childSession;
+        try {
+          ({ sessionId: childSession } = await raceNotCancelled(attach, signal));
+        } catch (error) {
+          attach.then(({ sessionId: orphan } = {}) => {
+            if (!orphan) return;
+            expectDetach(connection, orphan);
+            return connection.send("Target.detachFromTarget", { sessionId: orphan }).catch(() => { connection.expectedDetaches?.delete(orphan); });
+          }, () => undefined);
+          throw error;
+        }
         attached.push(childSession);
-        const { frameTree } = await connection.send("Page.getFrameTree", {}, childSession);
+        const { frameTree } = await send("Page.getFrameTree", {}, childSession);
         admit(frameTree);
         renderers.push({ parentFrameId: target.parentFrameId, sessionId: childSession, tree: frameTree });
         changed = true;
@@ -314,33 +331,41 @@ export async function withBrowserFrames(connection, sessionId, targetId, documen
 }
 
 export async function captureBrowserFrames(options) {
-  const { connection, sessionId, targetId, documentId } = options;
+  const { connection, sessionId, targetId, documentId, signal } = options;
   return withBrowserFrames(connection, sessionId, targetId, documentId, async (frames, info) => {
     let result;
     for (const entry of frames) {
+      assertNotCancelled(signal);
       const remaining = MAX_NODES - Math.max(result?.accessibility_nodes.length ?? 0, result?.dom_nodes.length ?? 0);
       if (remaining <= 0) break;
       const snapshot = await captureBrowserSnapshot({ ...options, sessionId: entry.sessionId, documentId: entry.frame.loaderId, limits: { maxNodes: remaining } });
       if (!result) { result = snapshot; continue; }
       const ref = (value) => value ? entry.prefix + value : null;
       const offset = result.dom_documents.length;
-      const owner = await connection.send("DOM.getFrameOwner", { frameId: entry.frame.id }, entry.parent.sessionId);
+      const owner = await raceNotCancelled(
+        signal ? connection.send("DOM.getFrameOwner", { frameId: entry.frame.id }, entry.parent.sessionId, { signal }) : connection.send("DOM.getFrameOwner", { frameId: entry.frame.id }, entry.parent.sessionId),
+        signal,
+      );
       result.accessibility_nodes.push(...snapshot.accessibility_nodes.map((node) => ({ ...node, node_ref: ref(node.node_ref), parent_ref: ref(node.parent_ref), child_refs: node.child_refs.map(ref) })));
       result.dom_nodes.push(...snapshot.dom_nodes.map((node) => ({ ...node, node_ref: ref(node.node_ref), parent_ref: ref(node.parent_ref), document_index: node.document_index + offset })));
       result.dom_documents.push(...snapshot.dom_documents.map((document) => ({ ...document, document_index: document.document_index + offset, owner_node_ref: document.owner_node_ref ? ref(document.owner_node_ref) : `${entry.parent.prefix}backend:${owner.backendNodeId}` })));
       result.shadow_roots.push(...snapshot.shadow_roots.map((node) => ({ ...node, node_ref: ref(node.node_ref) })));
     }
-    await assertBrowserFramesUnchanged(connection, frames);
+    await assertBrowserFramesUnchanged(connection, frames, signal);
     if (info.truncated) result.accessibility_truncated = true;
     return result;
-  });
+  }, { signal });
 }
 
 // MP-08/MP-10/MP-11: composited images and semantic snapshots share the same
 // document fence, including local descendants and isolated renderer parents.
-export async function assertBrowserFramesUnchanged(connection, frames) {
+export async function assertBrowserFramesUnchanged(connection, frames, signal) {
   for (const entry of frames) {
-    const current = await connection.send("Page.getFrameTree", {}, entry.sessionId);
+    assertNotCancelled(signal);
+    const current = await raceNotCancelled(
+      signal ? connection.send("Page.getFrameTree", {}, entry.sessionId, { signal }) : connection.send("Page.getFrameTree", {}, entry.sessionId),
+      signal,
+    );
     if (frameIdentity(withoutOmitted(current.frameTree, entry.omitted)) !== frameIdentity(entry.tree)) {
       throw new BrowserSnapshotError("stale_document_reference", "browser frame tree changed during capture");
     }

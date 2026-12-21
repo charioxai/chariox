@@ -103,6 +103,22 @@ export function assertNotCancelled(signal) {
   }
 }
 
+export function raceNotCancelled(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    Promise.resolve(promise).catch(() => undefined);
+    return Promise.reject(new BrowserActionError("browser_action_cancelled", "browser action was cancelled"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new BrowserActionError("browser_action_cancelled", "browser action was cancelled"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
 function normalizeAction(action) {
   if (action?.kind === "click") {
     return { kind: "click", expectedDocumentUrl: normalizeExpectedDocumentUrl(action.expected_document_url) };

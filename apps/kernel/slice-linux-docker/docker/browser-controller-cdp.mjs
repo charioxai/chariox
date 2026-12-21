@@ -23,6 +23,7 @@ import {
   BrowserActionError,
   assertNotCancelled,
   performBrowserAction,
+  raceNotCancelled,
 } from "./browser-controller-actions.mjs";
 import {
   BrowserFileTransferError,
@@ -1112,8 +1113,10 @@ export class BrowserCdpClient {
     }
   }
 
-  async snapshot(rawRequest) {
-    await this.memory.requireHeadroom();
+  async snapshot(rawRequest, { signal } = {}) {
+    assertNotCancelled(signal);
+    await raceNotCancelled(this.memory.requireHeadroom(), signal);
+    assertNotCancelled(signal);
     const targetId = requiredIdentity(rawRequest?.target_id, "target_id");
     if (this.rendererRecovery.crashed.has(targetId)) {
       throw new BrowserControllerError('browser_renderer_crashed', 'Browser tab crashed; recovery waits for available memory. Close the tab to stop recovery.');
@@ -1122,8 +1125,13 @@ export class BrowserCdpClient {
       rawRequest?.document_id,
       "document_id",
     );
-    const connection = await this.ensureConnection();
-    const { targetInfos = [] } = await connection.send("Target.getTargets");
+    const connection = await raceNotCancelled(this.ensureConnection(), signal);
+    assertNotCancelled(signal);
+    const { targetInfos = [] } = await raceNotCancelled(
+      signal ? connection.send("Target.getTargets", {}, undefined, { signal }) : connection.send("Target.getTargets"),
+      signal,
+    );
+    assertNotCancelled(signal);
     const target = targetInfos.find(
       (candidate) =>
         candidate?.type === "page" && candidate.targetId === targetId,
@@ -1134,7 +1142,8 @@ export class BrowserCdpClient {
         `browser target ${JSON.stringify(targetId)} is not available`,
       );
     }
-    const sessionId = await this.ensureTargetSession(connection, targetId);
+    const sessionId = await raceNotCancelled(this.ensureTargetSession(connection, targetId), signal);
+    assertNotCancelled(signal);
     const previous = this.snapshotStateByTarget.get(targetId);
     const snapshotRevision =
       previous?.documentId === documentId ? previous.revision + 1 : 1;
@@ -1151,6 +1160,7 @@ export class BrowserCdpClient {
         browserGeneration: this.browserGeneration,
         snapshotRevision,
         protectedValues: this.protectedValues,
+        signal,
       });
     } catch (error) {
       if (this.snapshotStateByTarget.get(targetId)?.revision === snapshotRevision) {
@@ -1912,7 +1922,12 @@ export class CdpConnection {
     return !this.closed && this.socket.readyState === 1;
   }
 
-  send(method, params = {}, sessionId, { timeoutMs = this.requestTimeoutMs } = {}) {
+  send(method, params = {}, sessionId, { timeoutMs = this.requestTimeoutMs, signal } = {}) {
+    try {
+      assertNotCancelled(signal);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     if (!this.isOpen()) {
       return Promise.reject(
         new BrowserControllerError("browser_cdp_disconnected", "browser CDP connection is closed"),
@@ -1927,9 +1942,20 @@ export class CdpConnection {
     const caller = {};
     Error.captureStackTrace(caller);
     return new Promise((resolve, reject) => {
+      let timeout = null;
+      const onAbort = () => {
+        if (!this.pending.delete(id)) return;
+        clearTimeout(timeout);
+        reject(new BrowserActionError("browser_action_cancelled", "browser action was cancelled"));
+      };
+      const cleanup = () => {
+        clearTimeout(timeout);
+        signal?.removeEventListener("abort", onAbort);
+      };
       // App handlers remain owned until CDP answers or the connection retires.
-      const timeout = timeoutMs === null ? null : setTimeout(() => {
-        this.pending.delete(id);
+      timeout = timeoutMs === null ? null : setTimeout(() => {
+        if (!this.pending.delete(id)) return;
+        cleanup();
         const error = new BrowserControllerError(
           "browser_cdp_timeout",
           `browser CDP method ${method} timed out after ${timeoutMs}ms`,
@@ -1937,12 +1963,13 @@ export class CdpConnection {
         error.stack += caller.stack.replace(/^[^\n]*/, "");
         reject(error);
       }, timeoutMs);
-      this.pending.set(id, { method, sessionId, resolve, reject, timeout });
+      this.pending.set(id, { method, sessionId, resolve, reject, timeout, cleanup });
+      signal?.addEventListener("abort", onAbort, { once: true });
       try {
         this.socket.send(JSON.stringify(payload));
       } catch (error) {
-        clearTimeout(timeout);
         this.pending.delete(id);
+        cleanup();
         reject(normalizeControllerError(error));
       }
     });
@@ -2014,7 +2041,7 @@ export class CdpConnection {
       return;
     }
     this.pending.delete(message.id);
-    clearTimeout(pending.timeout);
+    pending.cleanup ? pending.cleanup() : clearTimeout(pending.timeout);
     if (message.error) {
       pending.reject(
         new BrowserControllerError(
@@ -2034,7 +2061,7 @@ export class CdpConnection {
     for (const [id, pending] of this.pending) {
       if (pending.sessionId !== sessionId) continue;
       this.pending.delete(id);
-      clearTimeout(pending.timeout);
+      pending.cleanup ? pending.cleanup() : clearTimeout(pending.timeout);
       pending.reject(new BrowserControllerError("browser_cdp_command_failed", `${pending.method}: Target closed`));
     }
   }
@@ -2047,7 +2074,7 @@ export class CdpConnection {
     for (const [id, pending] of this.pending) {
       if (pending.sessionId !== sessionId || pending.method !== method) continue;
       this.pending.delete(id);
-      clearTimeout(pending.timeout);
+      pending.cleanup ? pending.cleanup() : clearTimeout(pending.timeout);
       pending.reject(new BrowserControllerError("browser_cdp_command_failed", `${pending.method}: ${reason}`));
     }
   }
@@ -2065,7 +2092,7 @@ export class CdpConnection {
       });
     }
     for (const pending of this.pending.values()) {
-      clearTimeout(pending.timeout);
+      pending.cleanup ? pending.cleanup() : clearTimeout(pending.timeout);
       pending.reject(new BrowserControllerError(code, "browser CDP connection closed"));
     }
     this.pending.clear();
