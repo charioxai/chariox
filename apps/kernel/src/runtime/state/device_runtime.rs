@@ -172,6 +172,9 @@ impl KernelRuntimeState {
         from_device_screen: bool,
         command: DeviceCommand,
     ) -> Result<DeviceResult, DaemonError> {
+        if let DeviceCommand::Location(location) = command {
+            return self.location_request(services, caller, location).await;
+        }
         if let DeviceCommand::Camera(camera) = command {
             return self
                 .camera_request_for_caller(services, caller, camera)
@@ -873,6 +876,45 @@ impl KernelRuntimeState {
                 format!("No password was saved for {ssid}. Try again."),
             )),
         }
+    }
+
+    async fn location_request(
+        &self,
+        services: &crate::device::DeviceServices,
+        caller: &KernelCommand,
+        command: crate::local::LocationCommand,
+    ) -> Result<DeviceResult, DaemonError> {
+        use crate::local::LocationCommand as L;
+        let owner = self.kernel_owner_user_id();
+        let user = crate::runtime::command::command_caller_user_id(caller);
+        let denied = || {
+            refusal(
+                "location_denied",
+                "Use Location from the device or ask an agent on this machine.",
+            )
+        };
+        if user != owner && user != crate::session::DEFAULT_LOCAL_USER_ID {
+            return Err(denied());
+        }
+        if matches!(command, L::Status {}) {
+            return services.location_for(command, None).await;
+        }
+        if caller.is_terminal_caller() {
+            if matches!(command, L::Current {} | L::Summary {} | L::Track { .. })
+                && !caller.same_computer
+            {
+                return Err(denied());
+            }
+            return services.location_for(command, None).await;
+        }
+        let run = caller.provider_run_id.as_deref().ok_or_else(denied)?;
+        let reach = self.reach_caller_for_run(run)?;
+        if caller.reach_caller_id().as_deref() != Some(reach.id.as_str())
+            || matches!(command, L::SetEnabled { .. } | L::SetAgents { .. })
+        {
+            return Err(denied());
+        }
+        services.location_for(command, Some(reach.harness)).await
     }
 
     async fn camera_request_for_caller(

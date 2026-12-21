@@ -172,6 +172,14 @@ impl DeviceServices {
         self.handle(command).await
     }
 
+    pub(crate) async fn location_for(
+        &self,
+        command: crate::local::LocationCommand,
+        _agent: Option<String>,
+    ) -> Result<DeviceResult, DaemonError> {
+        self.handle(DeviceCommand::Location(command)).await
+    }
+
     pub(crate) fn camera_policy(&self) -> crate::local::CameraPolicy {
         crate::local::CameraPolicy {
             allow_agents: crate::local::CameraAgentPolicy::Allow,
@@ -248,6 +256,7 @@ impl DeviceServices {
             | DeviceCommand::Display(_)
             | DeviceCommand::Power(_)
             | DeviceCommand::Contacts(_)
+            | DeviceCommand::Location(_)
             | DeviceCommand::Camera(_) => Err(DaemonError::MachineRequest {
                 code: "device_unsupported".to_owned(),
                 message: NEEDS_LINUX.to_owned(),

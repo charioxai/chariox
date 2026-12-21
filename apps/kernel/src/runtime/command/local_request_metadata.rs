@@ -792,6 +792,11 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::Device(crate::local::DeviceRequest {
             command: crate::local::DeviceCommand::Contacts(_),
         }) => "device.contacts",
+        // Location replies can hold coordinates, which stay in memory only and never enter
+        // durable command results on disk.
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Location(_),
+        }) => "device.location",
         LocalDaemonRequest::Device(_) => "device",
         LocalDaemonRequest::Call(_) => "call",
         LocalDaemonRequest::Voice(_) => "voice",

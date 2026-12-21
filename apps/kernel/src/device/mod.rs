@@ -45,6 +45,7 @@ mod event_kinds;
 mod events;
 #[cfg(test)]
 mod events_tests;
+mod location;
 pub(crate) mod lock;
 #[cfg(test)]
 mod lock_tests;
@@ -311,6 +312,7 @@ pub struct DeviceServices {
     connectivity_persist_lock: tokio::sync::Mutex<()>,
     lock: lock::LockController,
     camera: std::sync::Arc<camera::CameraController>,
+    location: location::Controller,
     panels: Panels,
     radio_lock: tokio::sync::Mutex<()>,
     notification_lock: tokio::sync::Mutex<()>,
@@ -348,6 +350,7 @@ impl DeviceServices {
             camera,
             environment,
             buses: Arc::new(BusPool::default()),
+            location: location::Controller::default(),
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
@@ -372,6 +375,7 @@ impl DeviceServices {
             camera,
             environment,
             buses: Arc::new(BusPool::default()),
+            location: location::Controller::default(),
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
@@ -399,6 +403,7 @@ impl DeviceServices {
             camera,
             environment,
             buses: Arc::new(BusPool::default()),
+            location: location::Controller::default(),
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
@@ -817,6 +822,14 @@ impl DeviceServices {
         let buses = Arc::clone(&self.buses);
         let lock = self.lock.clone();
         let camera = self.camera.clone();
+        if followed == Followed::Area(DeviceArea::Location) {
+            let mut location = self.location.subscribe();
+            return self.panels.follow(followed, move |tell| async move {
+                while location.changed().await.is_ok() {
+                    tell.changed()
+                }
+            });
+        }
         self.panels.follow(followed, move |tell| async move {
             follow_source(&environment, &buses, &lock, &camera, followed, &tell).await
         })
@@ -936,6 +949,7 @@ impl DeviceServices {
                     .await?;
                 Ok(DeviceResult::Lock { lock })
             }
+            DeviceCommand::Location(command) => self.location_for(command, None).await,
             DeviceCommand::Camera(command) => {
                 let camera = self.handle_camera_for_actor(command, "ui").await?;
                 Ok(DeviceResult::Camera {
@@ -993,6 +1007,7 @@ impl DeviceServices {
                 DeviceArea::Contacts => installed(&session, ADDRESS_BOOK).await,
                 DeviceArea::Lock => self.lock_availability(&system, &session).await,
                 DeviceArea::Camera => self.camera.availability().await,
+                DeviceArea::Location => location::availability(&system).await,
             };
             areas.push(DeviceAreaStatus { area, availability });
         }
@@ -1111,7 +1126,7 @@ async fn follow_source(
     };
     match followed {
         Followed::Areas => on_system(&AREA_SERVICES).await,
-        Followed::Area(DeviceArea::Notifications) => {}
+        Followed::Area(DeviceArea::Notifications | DeviceArea::Location) => {}
         Followed::Area(DeviceArea::Airplane) => on_system(airplane::PANEL).await,
         Followed::Area(DeviceArea::Network) => on_system(network::PANEL).await,
         Followed::Area(DeviceArea::Bluetooth) => on_system(bluetooth::PANEL).await,

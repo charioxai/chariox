@@ -61,6 +61,8 @@ mod leased_owner_tests;
 mod leased_route_tests;
 #[cfg(test)]
 mod limit_authority_tests;
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
+mod location_tests;
 #[cfg(test)]
 mod operation_tests;
 #[cfg(test)]

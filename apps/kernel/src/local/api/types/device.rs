@@ -29,10 +29,11 @@ pub enum DeviceArea {
     Notifications,
     /// Phone and machine cameras (PipeWire/libcamera/V4L2 and flash LEDs).
     Camera,
+    Location,
 }
 
 impl DeviceArea {
-    pub const ALL: [DeviceArea; 11] = [
+    pub const ALL: [DeviceArea; 12] = [
         DeviceArea::Network,
         DeviceArea::Bluetooth,
         DeviceArea::Modem,
@@ -44,6 +45,7 @@ impl DeviceArea {
         DeviceArea::Airplane,
         DeviceArea::Notifications,
         DeviceArea::Camera,
+        DeviceArea::Location,
     ];
 }
 
@@ -72,6 +74,7 @@ pub enum DeviceCommand {
     Notifications(NotificationsCommand),
     /// Camera listing, settings, viewfinder, photo/video capture, gallery and agent rules.
     Camera(CameraCommand),
+    Location(LocationCommand),
 }
 
 /// Capturing a photo or short video may wait for sensor warm-up, countdown timer, and encoding.
@@ -111,6 +114,11 @@ impl DeviceCommand {
                         | ContactsCommand::ExportVcard { .. },
                 )
                 | Self::Lock(LockCommand::Status)
+                | Self::Location(
+                    LocationCommand::Status {}
+                        | LocationCommand::Summary {}
+                        | LocationCommand::Track { .. }
+                )
                 | Self::Camera(
                     CameraCommand::Status {}
                         | CameraCommand::List {}
@@ -134,6 +142,7 @@ impl DeviceCommand {
             Self::Lock(_) => DeviceArea::Lock,
             Self::Airplane(_) => DeviceArea::Airplane,
             Self::Notifications(_) => DeviceArea::Notifications,
+            Self::Location(_) => DeviceArea::Location,
             Self::Camera(_) => DeviceArea::Camera,
         })
     }
@@ -152,6 +161,7 @@ impl DeviceCommand {
             DeviceArea::Lock => Self::Lock(LockCommand::Status),
             DeviceArea::Airplane => Self::Airplane(AirplaneCommand::Status),
             DeviceArea::Notifications => Self::Notifications(NotificationsCommand::Status),
+            DeviceArea::Location => Self::Location(LocationCommand::Status {}),
             DeviceArea::Camera => Self::Camera(CameraCommand::Status {}),
         })
     }
@@ -168,6 +178,9 @@ impl DeviceCommand {
             Self::Camera(
                 CameraCommand::CapturePhoto { .. } | CameraCommand::CaptureVideo { .. },
             ) => CAMERA_CAPTURE_WAIT,
+            Self::Location(LocationCommand::Current {} | LocationCommand::Start { .. }) => {
+                Duration::from_secs(240)
+            }
             _ => Duration::ZERO,
         }
     }
@@ -649,6 +662,9 @@ pub enum DeviceResult {
     },
     Notifications {
         notifications: NotificationsState,
+    },
+    Location {
+        location: Box<LocationResult>,
     },
     /// The camera state, capture result, preview frame or gallery output.
     Camera {
@@ -1487,4 +1503,77 @@ pub enum CameraResult {
         path: String,
         state: CameraState,
     },
+}
+
+/// Only status is pushed to panel subscribers. Coordinates require an explicit request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocationCommand {
+    Summary {},
+    SetAgents {
+        allowed: bool,
+    },
+    Status {},
+    SetEnabled {
+        enabled: bool,
+    },
+    Current {},
+    Start {
+        interval_s: u32,
+    },
+    Track {
+        #[serde(default)]
+        offset: u32,
+    },
+    Stop {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocationPoint {
+    /// Signed decimal degrees multiplied by 10,000,000.
+    pub latitude_e7: i32,
+    /// Signed decimal degrees multiplied by 10,000,000.
+    pub longitude_e7: i32,
+    pub accuracy_m: Option<u32>,
+    pub accuracy_estimated: bool,
+    pub time_ms: u64,
+    pub source: LocationSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocationSource {
+    Gps,
+    GeoClue,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocationResult {
+    pub allow_agents: bool,
+    pub enabled: bool,
+    pub in_use: bool,
+    pub tracking: bool,
+    pub actor: Option<String>,
+    pub interval_s: Option<u32>,
+    pub issue: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<LocationPoint>,
+    pub track: Option<LocationTrack>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocationTrack {
+    pub first_fix_wait_ms: Option<u64>,
+    pub first_accuracy_m: Option<u32>,
+    pub first_accuracy_estimated: bool,
+    pub first_source: Option<LocationSource>,
+    pub started_ms: u64,
+    pub elapsed_s: u64,
+    pub distance_m: u64,
+    pub pace_s_per_km: Option<u64>,
+    pub point_count: u32,
+    pub next_offset: Option<u32>,
 }

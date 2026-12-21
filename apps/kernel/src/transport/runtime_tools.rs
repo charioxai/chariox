@@ -9,6 +9,7 @@ pub(crate) mod camera;
 mod credential_tools;
 mod extension_tools;
 mod jobs;
+pub(crate) mod location;
 mod meta_tool_args;
 mod meta_tool_names;
 mod meta_tool_specs;

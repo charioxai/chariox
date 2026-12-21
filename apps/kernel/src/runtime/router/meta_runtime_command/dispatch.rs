@@ -188,6 +188,28 @@ impl CommandRouter {
             .await;
             return Ok(result);
         }
+        if let Some(parsed) = crate::transport::runtime_tools::location::command_request(&tokens) {
+            let mut result = match parsed {
+                Ok(args) => {
+                    self.dispatch_owner_kernel_request(provider_run.id(), args)
+                        .await
+                }
+                Err(e) => Err(e),
+            }
+            .unwrap_or_else(|e| meta_command_failure_result(&args.command, e));
+            crate::transport::runtime_tools::location::decimal_degrees(&mut result.payload);
+            // Audit the action, never a fix or a route.
+            self.audit_meta_run_command(
+                Some(provider_run.id()),
+                &session,
+                &metaagent,
+                &args.command,
+                if result.ok { "succeeded" } else { "failed" },
+                serde_json::Value::Null,
+            )
+            .await;
+            return Ok(result);
+        }
         if let Some(parsed) = crate::transport::runtime_tools::camera::command_request(&tokens) {
             let result = match parsed {
                 Ok(request_args) => match self
