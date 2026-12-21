@@ -2386,7 +2386,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // A closed root's content can paint outside its host's box: the viewer's offset stays relative to the host.
       const ink = closedInk(node, [bx, by, width, height]), [ix, iy] = ink ? [ink[0] - bx, ink[1] - by] : [0, 0];
       if (ink) [bx, by, width, height] = ink;
-      for (let up = 0; !(width > 0 && height > 0) && node.parentElement && up < 32; up++) { node = node.parentElement; [bx, by, width, height] = box(node); moved = true; }
+      for (let up = 0; !(width > 0 && height > 0) && up < 32; up++) { const next = flatAncestor(node); if (!next) break; node = next; [bx, by, width, height] = box(node); moved = true; }
       if (!(width > 0 && height > 0)) throw new Error('mirror2 invisible node');
       const ox = !moved && Number.isFinite(request.x) ? Math.min(Math.max(request.x - ix, 0.5), width - 0.5) : width / 2;
       const oy = !moved && Number.isFinite(request.y) ? Math.min(Math.max(request.y - iy, 0.5), height - 0.5) : height / 2;

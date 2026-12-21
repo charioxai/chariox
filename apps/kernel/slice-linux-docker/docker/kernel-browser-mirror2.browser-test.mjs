@@ -4359,3 +4359,41 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('row 1449: point() zero-box fallback walks ShadowRoot.host and assignedSlot via flatAncestor', () => mirrored(
+  `<html><body style="margin:0;width:800px;height:600px">
+    <!-- 1) Top-level display:contents child of a ShadowRoot inside a boxed host button -->
+    <div id="hostBtn" style="position:fixed;left:20px;top:30px;width:120px;height:40px"></div>
+
+    <!-- 2) Slotted display:contents element inside a display:contents host whose ShadowRoot wraps <slot> in a boxed button -->
+    <div id="slotHost" style="display:contents"><span id="slottedZero" style="display:contents"></span></div>
+
+    <script>
+      const s1 = document.getElementById('hostBtn').attachShadow({ mode: 'open' });
+      s1.innerHTML = '<span id="shadowZero" style="display:contents"></span>';
+      const s2 = document.getElementById('slotHost').attachShadow({ mode: 'open' });
+      s2.innerHTML = '<button id="shadowBtn" style="position:fixed;left:200px;top:40px;width:120px;height:40px"><slot></slot></button>';
+    </script>
+  </body></html>`,
+  async ({ host, next, subscription_id }) => {
+    await settle(250);
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const shadowZero = document.getElementById('hostBtn').shadowRoot.getElementById('shadowZero');
+      return {
+        shadowZero: obs.idOfNode.call(shadowZero),
+        slottedZero: obs.idOfNode.call(document.getElementById('slottedZero')),
+      };
+    })()`);
+    assert.ok(ids.shadowZero && ids.slottedZero, `missing mirrored ids: ${JSON.stringify(ids)}`);
+
+    const pt1 = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.point({ node_id: ${JSON.stringify(ids.shadowZero)}, x: 1, y: 1 })`);
+    assert.ok(pt1.x >= 20 && pt1.x <= 140 && pt1.y >= 30 && pt1.y <= 70, `shadowZero must resolve to #hostBtn center (80,50), got ${JSON.stringify(pt1)}`);
+
+    const pt2 = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.point({ node_id: ${JSON.stringify(ids.slottedZero)}, x: 1, y: 1 })`);
+    assert.ok(pt2.x >= 200 && pt2.x <= 320 && pt2.y >= 40 && pt2.y <= 80, `slottedZero must resolve to #shadowBtn center (260,60), got ${JSON.stringify(pt2)}`);
+  },
+  {},
+));
