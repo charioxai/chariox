@@ -4528,3 +4528,195 @@ test("1394 Wave 57: PhoneFiles and VaultWindow are memoized and fast-tap phone e
   assert.equal(prevented, true, "Vault New secret button must fast-tap on clean touchend")
   assert.ok(document.querySelector(".vault-phone-detail"), "Vault New secret sheet must open synchronously")
 })
+
+test("1394 Wave 58: RoomWindows, DeskOverview, and AppsLauncher defer phone previews/focus and fast-tap tiles with sheet scroll cancellation", async t => {
+  const { RoomWindows } = await import("./room-windows.js")
+  const { DeskOverview } = await import("./desk-overview.js")
+  const { AppsLauncher } = await import("./apps-launcher.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  assert.equal((RoomWindows as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.equal((DeskOverview as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.equal((AppsLauncher as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  const prevRic = (window as { requestIdleCallback?: unknown }).requestIdleCallback
+  const prevCic = (window as { cancelIdleCallback?: unknown }).cancelIdleCallback
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const rafs: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+  ;(window as { requestIdleCallback?: unknown }).requestIdleCallback = undefined
+  ;(window as { cancelIdleCallback?: unknown }).cancelIdleCallback = undefined
+
+  const shellHost = document.createElement("div")
+  shellHost.className = "terminal-os"
+  shellHost.innerHTML = `<div class="shell"><div class="desktop"><section data-window-id="w-room"><div class="window-body"><p>Live room</p></div></section></div></div>`
+  document.body.appendChild(shellHost)
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+    shellHost.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+    ;(window as { requestIdleCallback?: unknown }).requestIdleCallback = prevRic
+    ;(window as { cancelIdleCallback?: unknown }).cancelIdleCallback = prevCic
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  const deskState = {
+    activeDeskId: "d1",
+    desks: [{
+      id: "d1",
+      name: "Desk 1",
+      focusedWindowId: "w-room",
+      tiling: { kind: "leaf", id: "w-room" },
+      windows: [{
+        id: "w-room",
+        activeTabId: "t-room",
+        minimized: false,
+        maximized: false,
+        tabs: [{ id: "t-room", kind: "room", title: "Build Room", kernel: "k1", roomId: "r1" }],
+      }],
+    }],
+  } as unknown as Parameters<typeof RoomWindows>[0]["state"]
+  const kernelSnapshot = { order: ["k1"], byId: { k1: { id: "k1", name: "Phone" } } }
+  const navigator = {
+    kernels: { get: () => kernelSnapshot, subscribe: () => () => {} },
+    data: { subscribe: () => () => {}, view: () => undefined, invalidate() {} },
+    observeResource: () => () => {},
+  } as unknown as Parameters<typeof RoomWindows>[0]["navigator"]
+
+  // 1) RoomWindows defers preview cloning off Frame 1 on phone and fast-taps cards with .overview-sheet scroll cancel.
+  const chosenRooms: string[] = []
+  await act(async () => root.render(
+    <RoomWindows state={deskState} navigator={navigator} outline={[]} choose={(d, w, tab) => chosenRooms.push(`${d}:${w}:${tab}`)} openRoom={() => {}} newRoom={() => {}} close={() => {}} />,
+  ))
+  const roomPreview = shellHost.querySelector<HTMLElement>('[data-preview-window="w-room"]')!
+  assert.equal(roomPreview.childNodes.length, 0, "phone RoomWindows must defer window preview cloning off Frame 1")
+  const roomSheet = shellHost.querySelector<HTMLElement>(".service-overview-sheet")!
+  const roomCard = shellHost.querySelector<HTMLElement>('[data-overview-window="w-room"]')!
+  let sheetScrollTop = 0
+  Object.defineProperty(roomSheet, "scrollTop", { configurable: true, get: () => sheetScrollTop, set: v => { sheetScrollTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(roomCard, "touchstart", 120, 220, 121)
+    sheetScrollTop = 30
+    prevented = fireTouch(roomCard, "touchend", 120, 220, 121)
+  })
+  assert.equal(prevented, false, "scrolling .overview-sheet must cancel Room card fast tap")
+  await act(async () => {
+    fireTouch(roomCard, "touchstart", 120, 220, 122)
+    prevented = fireTouch(roomCard, "touchend", 121, 221, 122)
+  })
+  assert.equal(prevented, true, "Room card must fast-tap on clean touchend")
+  assert.deepEqual(chosenRooms, ["d1:w-room:t-room"])
+
+  // 2) DeskOverview defers preview cloning off Frame 1 on phone and fast-taps desk buttons.
+  const switchedDesks: string[] = []
+  await act(async () => root.render(
+    <DeskOverview state={deskState} onSwitch={id => switchedDesks.push(id)} onAdd={() => {}} onRemove={() => {}} onClose={() => {}} />,
+  ))
+  const deskPreview = shellHost.querySelector<HTMLElement>('.desk-overview-sheet [data-preview-window="w-room"]')!
+  assert.equal(deskPreview.childNodes.length, 0, "phone DeskOverview must defer window preview cloning off Frame 1")
+  const deskBtn = shellHost.querySelector<HTMLButtonElement>('[data-action="overview-desk"][data-desk-id="d1"]')!
+  await act(async () => {
+    fireTouch(deskBtn, "touchstart", 120, 220, 123)
+    prevented = fireTouch(deskBtn, "touchend", 120, 220, 123)
+  })
+  assert.equal(prevented, true, "Desk card button must fast-tap on clean touchend")
+  assert.deepEqual(switchedDesks, ["d1"])
+
+  // 3) AppsLauncher fast-taps app tiles and cancels when .apps-launcher-sheet scrolls.
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  const openedBuiltins: string[] = []
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <AppsLauncher kernel={null} kept={[]} badges={{}} open={new Set()} openApp={app => openedBuiltins.push(app.id)} keep={() => {}} remove={() => {}} onClose={() => {}} />
+    </DataProvider>,
+  ))
+  const launcherSheet = shellHost.querySelector<HTMLElement>(".apps-launcher-sheet")!
+  const settingsTile = shellHost.querySelector<HTMLElement>('[data-launcher-builtin="settings"]')!
+  let launcherScrollTop = 0
+  Object.defineProperty(launcherSheet, "scrollTop", { configurable: true, get: () => launcherScrollTop, set: v => { launcherScrollTop = v } })
+  await act(async () => {
+    fireTouch(settingsTile, "touchstart", 120, 260, 124)
+    launcherScrollTop = 28
+    prevented = fireTouch(settingsTile, "touchend", 120, 260, 124)
+  })
+  assert.equal(prevented, false, "scrolling .apps-launcher-sheet must cancel launcher tile fast tap")
+  await act(async () => {
+    fireTouch(settingsTile, "touchstart", 120, 260, 125)
+    prevented = fireTouch(settingsTile, "touchend", 120, 260, 125)
+  })
+  assert.equal(prevented, true, "AppsLauncher tile must fast-tap on clean touchend")
+  assert.deepEqual(openedBuiltins, ["settings"])
+
+  // 4) useWindowPreviews with IntersectionObserver waits until origin card hydrates before observing secondary cards (and wakes on touchmove).
+  const prevIO = (window as { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver
+  const ioObserved: Element[] = []
+  let ioCb: IntersectionObserverCallback | null = null
+  class TrackingIO {
+    constructor(cb: IntersectionObserverCallback) { ioCb = cb }
+    observe(el: Element) { ioObserved.push(el) }
+    unobserve() {}
+    disconnect() {}
+  }
+  ;(window as unknown as { IntersectionObserver: unknown }).IntersectionObserver = TrackingIO
+  t.after(() => {
+    if (prevIO !== undefined) (window as { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver = prevIO
+    else delete (window as { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver
+  })
+  shellHost.querySelector(".desktop")!.insertAdjacentHTML("beforeend", `<section data-window-id="w-second"><div class="window-body"><p>Second</p></div></section>`)
+  const idles: Array<() => void> = []
+  ;(window as { requestIdleCallback?: unknown }).requestIdleCallback = (cb: () => void) => { idles.push(cb); return idles.length }
+  ;(window as { cancelIdleCallback?: unknown }).cancelIdleCallback = () => {}
+  rafs.length = 0
+  function SwitcherHarness() {
+    const track = useRef<HTMLDivElement>(null)
+    useWindowPreviews(track, "w58-io", { defer: true })
+    return (
+      <div ref={track} className="phone-cards">
+        <article data-phone-card="w-room" data-origin><div className="phone-card-preview"><div data-preview-window="w-room" /></div></article>
+        <article data-phone-card="w-second"><div className="phone-card-preview"><div data-preview-window="w-second" /></div></article>
+      </div>
+    )
+  }
+  await act(async () => root.render(<SwitcherHarness />))
+  while (rafs.length > 0) { const cb = rafs.shift()!; await act(async () => cb(16)) }
+  assert.equal(ioObserved.length, 0, "secondary cards must not be observed before origin card hydrates")
+  assert.equal(idles.length, 1, "origin card queued for idle hydration")
+  await act(async () => { idles.shift()!() })
+  assert.equal(mountNode.querySelector<HTMLElement>('[data-phone-card="w-room"] .phone-card-preview')?.dataset.hasPreview, "true")
+  assert.equal(ioObserved.length, 0, "secondary cards wait past origin card paint before observing")
+  // Touchmove on track immediately wakes secondary IntersectionObserver.
+  const cardsTrack = mountNode.querySelector<HTMLElement>(".phone-cards")!
+  await act(async () => { cardsTrack.dispatchEvent(new window.Event("touchmove", { bubbles: true })) })
+  assert.equal(ioObserved.length, 1, "touchmove wakes secondary card observation immediately")
+  ioCb!([{ target: ioObserved[0]!, isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+  assert.equal(idles.length, 1)
+  await act(async () => { idles.shift()!() })
+  assert.equal(mountNode.querySelector<HTMLElement>('[data-phone-card="w-second"] .phone-card-preview')?.dataset.hasPreview, "true")
+})

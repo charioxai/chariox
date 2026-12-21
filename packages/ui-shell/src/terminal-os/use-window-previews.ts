@@ -33,6 +33,10 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
     let paintFrame = 0
     let transitionTimer: ReturnType<typeof setTimeout> | null = null
     let transitionCleanup: (() => void) | null = null
+    let secondaryTimer: ReturnType<typeof setTimeout> | null = null
+    let secondaryScrollCleanup: (() => void) | null = null
+    let secondaryStarted = false
+    let pendingSecondaryObserver = false
     let observer: IntersectionObserver | null = null
 
     const stopPaintLoop = () => {
@@ -90,6 +94,38 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
           buildFrame = view.requestAnimationFrame(drainOne)
         }
       }
+      const startSecondary = () => {
+        if (cancelled || secondaryStarted) return
+        secondaryStarted = true
+        pendingSecondaryObserver = false
+        if (secondaryTimer !== null) { clearTimeout(secondaryTimer); secondaryTimer = null }
+        secondaryScrollCleanup?.()
+        secondaryScrollCleanup = null
+        const rest = surfaces.slice(1)
+        if (rest.length === 0) return
+        const IO = (view as Window & { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver
+        if (typeof IO === "function") {
+          const scrollTarget = root.closest<HTMLElement>(".overview-sheet") ?? root
+          const cardToSurface = new Map<Element, HTMLElement>()
+          observer = new IO(entries => {
+            for (const entry of entries) {
+              if (!entry.isIntersecting) continue
+              const surface = cardToSurface.get(entry.target)
+              if (surface) {
+                observer?.unobserve(entry.target)
+                enqueue(surface)
+              }
+            }
+          }, { root: scrollTarget, rootMargin: "0px" })
+          for (const surface of rest) {
+            const card = surface.closest("[data-phone-card]") ?? surface
+            cardToSurface.set(card, surface)
+            observer.observe(card)
+          }
+        } else {
+          for (const surface of rest) enqueue(surface)
+        }
+      }
       const drainOne = () => {
         if (cancelled) return
         buildFrame = 0
@@ -100,6 +136,24 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
           if (buildOne(next)) {
             hydrated = true
             break
+          }
+        }
+        if (pendingSecondaryObserver && !secondaryStarted) {
+          pendingSecondaryObserver = false
+          if (hydrated) {
+            // Let Chromium present the hydrated origin card alone before observing/cloning secondary cards,
+            // or wake immediately when the person touches/scrolls the track (Row 1394).
+            const scrollTarget = root.closest<HTMLElement>(".overview-sheet") ?? root
+            secondaryTimer = setTimeout(startSecondary, 160)
+            const wake = () => startSecondary()
+            scrollTarget.addEventListener("scroll", wake, { passive: true })
+            scrollTarget.addEventListener("touchmove", wake, { passive: true })
+            secondaryScrollCleanup = () => {
+              scrollTarget.removeEventListener("scroll", wake)
+              scrollTarget.removeEventListener("touchmove", wake)
+            }
+          } else {
+            startSecondary()
           }
         }
         if (queue.length > 0) {
@@ -125,31 +179,16 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
         buildFrame = 0
         if (cancelled) return
         const first = surfaces[0]
+        const rest = surfaces.slice(1)
+        const hasIO = typeof (view as Window & { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver === "function"
         // Enqueue the origin card via idle/next-frame instead of cloning synchronously inside transitionend,
         // so the switcher open animation never drops a frame right at card settle (Row 1394).
-        if (first) enqueue(first)
-        const rest = surfaces.slice(1)
-        if (rest.length === 0) return
-        const IO = (view as Window & { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver
-        if (typeof IO === "function") {
-          const cardToSurface = new Map<Element, HTMLElement>()
-          observer = new IO(entries => {
-            for (const entry of entries) {
-              if (!entry.isIntersecting) continue
-              const surface = cardToSurface.get(entry.target)
-              if (surface) {
-                observer?.unobserve(entry.target)
-                enqueue(surface)
-              }
-            }
-          }, { root, rootMargin: "0px 35% 0px 35%" })
-          for (const surface of rest) {
-            const card = surface.closest("[data-phone-card]") ?? surface
-            cardToSurface.set(card, surface)
-            observer.observe(card)
-          }
-        } else {
-          for (const surface of rest) enqueue(surface)
+        if (first) {
+          if (rest.length > 0 && hasIO) pendingSecondaryObserver = true
+          enqueue(first)
+        }
+        if (rest.length > 0 && !hasIO) {
+          startSecondary()
         }
       }
       // Wait for the switcher layer's opacity transition without calling getComputedStyle() on frame 1
@@ -195,6 +234,9 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
       observer = null
       transitionCleanup?.()
       if (transitionTimer !== null) { clearTimeout(transitionTimer); transitionTimer = null }
+      if (secondaryTimer !== null) { clearTimeout(secondaryTimer); secondaryTimer = null }
+      secondaryScrollCleanup?.()
+      secondaryScrollCleanup = null
       if (buildFrame) view.cancelAnimationFrame(buildFrame)
       if (buildIdle) {
         const cic = (view as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback

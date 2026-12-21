@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Rooms overview the Rooms tile shows: every open Room window as a small picture (using the
 // Workflows list's window cards), followed by existing Rooms not yet open in a window, and a New Room card.
-import { useRef } from "react"
+import { memo, useRef } from "react"
 
 import type { Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { deskName, tabsForFrame, type ShellState } from "@chariox/terminal-os-model"
@@ -9,6 +9,8 @@ import { deskName, tabsForFrame, type ShellState } from "@chariox/terminal-os-mo
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
 import type { RoomLaunch } from "./prepared-rooms.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useStore } from "./use-store.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 
@@ -28,23 +30,25 @@ export function roomWindows(state: ShellState) {
   return out
 }
 
-export function RoomWindows({ state, navigator, outline, choose, openRoom, newRoom, close }: {
+export const RoomWindows = memo(function RoomWindows({ state, navigator, outline, choose, openRoom, newRoom, close }: {
   readonly state: ShellState; readonly navigator: Navigator
   readonly outline: readonly OutlineKernel[]
   readonly choose: (deskId: string, windowId: string, tabId: string) => void
   readonly openRoom: (room: RoomLaunch) => void
   readonly newRoom: () => void; readonly close: () => void
 }) {
+  const compact = useCompact()
   const kernels = useStore(navigator.kernels)
   const grid = useRef<HTMLDivElement | null>(null)
   // The pictures copy the windows as the Desk presents them; they never attach a second Room viewer.
-  useWindowPreviews(grid, state)
+  useWindowPreviews(grid, state, { defer: compact })
+  useFastTouchTap(grid, compact, ".window-card", ".overview-sheet")
   const open = roomWindows(state)
   const openKeys = new Set(open.map(({ tab }) => `${String(tab.kernel ?? "")}\n${String(tab.roomId ?? "")}`))
   const closed = outline.flatMap(kernel => kernel.projects.flatMap(project => project.rooms
     .filter(entry => !openKeys.has(`${kernel.id}\n${entry.room.id}`))
     .map(entry => ({ kernel, project, room: entry.room }))))
-  return <Overlay label="Rooms" className="overview-sheet service-overview-sheet" layer="window-list-overlay service-window-overview" onClose={close}>
+  return <Overlay label="Rooms" className="overview-sheet service-overview-sheet" layer="window-list-overlay service-window-overview" deferFocus={compact} onClose={close}>
     <div ref={grid} className="overview-grid">
       {open.map(({ desk, frame, tab }) => {
         const focused = desk.id === state.activeDeskId && desk.focusedWindowId === frame.id && (frame.activeTabId ?? frame.id) === tab.id
@@ -67,4 +71,4 @@ export function RoomWindows({ state, navigator, outline, choose, openRoom, newRo
       <button type="button" className="window-card new-window-card" data-action="open-new-room" onClick={newRoom}><Icon name="plus" /><strong>New Room</strong></button>
     </div>
   </Overlay>
-}
+})

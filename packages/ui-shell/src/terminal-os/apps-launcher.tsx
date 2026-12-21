@@ -3,7 +3,7 @@ import { useAppVisibility } from "./data/use-messages-unread.js"
 // The Apps tile's sheet: everything on the selected machine, as the Desktop's tiles: the built-in apps, then the Chariox Apps
 // installed on that machine. The search field on top filters by name as the person types. A tile opens its app the
 // way its dock tile does; a tile's menu (right click on desktop, long press on phone) keeps it in the dock, removes it, or uninstalls non-system Apps.
-import { useRef, useState } from "react"
+import { memo, useRef, useState } from "react"
 
 import { desktopAppsResource, type DesktopApp, type OutlineKernel } from "@chariox/terminal-domain"
 
@@ -13,6 +13,8 @@ import { launcherApps, removableFromDock, settingsApp, type DockApp } from "./do
 import { AppTile, InstalledAppIcon, TileBadge, TileMenu, dockMenuId, tileLabel, type DockMenu } from "./dock.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useTileLongPress } from "./use-tile-long-press.js"
 
 function toLauncherEntry(kernel: OutlineKernel, app: DesktopApp): MachineAppEntry {
@@ -54,7 +56,7 @@ function LauncherInstalledTile({ app, onOpen, onMenu }: {
   )
 }
 
-export function AppsLauncher({ kernel, kept, badges, open, openApp, keep, remove, onDeleteApp, modalOpen = false, onClose }: {
+export const AppsLauncher = memo(function AppsLauncher({ kernel, kept, badges, open, openApp, keep, remove, onDeleteApp, modalOpen = false, onClose }: {
   /** The selected machine. */
   readonly kernel: OutlineKernel | null
   readonly kept: readonly string[]
@@ -68,9 +70,11 @@ export function AppsLauncher({ kernel, kept, badges, open, openApp, keep, remove
   readonly modalOpen?: boolean
   readonly onClose: (opened: { readonly kernelId: OutlineKernel["id"]; readonly installationId: string; readonly name: string } | null) => void
 }) {
+  const compact = useCompact()
   const [query, setQuery] = useState("")
   const [menu, setMenu] = useState<DockMenu | null>(null)
   const grid = useRef<HTMLDivElement | null>(null)
+  useFastTouchTap(grid, compact, ".desktop-app-tile", ".apps-launcher-sheet")
   const installed = useResource(desktopAppsResource, kernel?.id ?? null, undefined)
   const wanted = query.trim().toLowerCase()
   const matches = (name: string) => name.toLowerCase().includes(wanted)
@@ -99,4 +103,4 @@ export function AppsLauncher({ kernel, kept, badges, open, openApp, keep, remove
       onDelete={menu.kind === "installed" && onDeleteApp ? () => onDeleteApp(menu.app) : undefined}
       onClose={() => setMenu(null)} /> : null}
   </Overlay>
-}
+})

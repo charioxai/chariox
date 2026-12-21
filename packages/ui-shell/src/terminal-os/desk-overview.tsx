@@ -7,12 +7,14 @@ import { activeTabForFrame, deskName, desktopLayout, visibleDeskWindows, type De
 
 import { Icon } from "./icon.js"
 import type { LocatedAudibleSource } from "./browser-audio.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 import { Overlay } from "./overlay.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 import { useMenuKeys } from "./use-choice-menu.js"
 
-export function DeskOverview({ state, audioSources = [], onMuteDesk, onSwitch, onAdd, onRemove, onClose }: {
+export const DeskOverview = memo(function DeskOverview({ state, audioSources = [], onMuteDesk, onSwitch, onAdd, onRemove, onClose }: {
   readonly state: ShellState
   readonly audioSources?: readonly LocatedAudibleSource[]
   readonly onMuteDesk?: ((deskId: string) => void) | undefined
@@ -21,20 +23,31 @@ export function DeskOverview({ state, audioSources = [], onMuteDesk, onSwitch, o
   readonly onRemove: (deskId: string) => void
   readonly onClose: () => void
 }) {
+  const compact = useCompact()
   const grid = useRef<HTMLDivElement | null>(null)
   const [confirming, setConfirming] = useState<string | null>(null)
   const confirmation = useRef<HTMLDivElement>(null)
   useMenuKeys(confirming ? grid.current?.querySelector<HTMLElement>("[data-action='overview-remove-desk'][aria-expanded='true']") ?? null : null, confirmation, () => setConfirming(null), false)
+  const prevDeskCount = useRef(state.desks.length)
   // Removing a Desk unmounts the button that had focus; the overlay only focuses on open, so keep focus in the dialog here.
   useEffect(() => {
+    const previous = prevDeskCount.current
+    prevDeskCount.current = state.desks.length
+    if (previous === state.desks.length) return
     const panel = grid.current?.closest("[role='dialog']")
     if (!panel || panel.contains(document.activeElement)) return
-    panel.querySelector<HTMLElement>("[data-autofocus]")?.focus()
+    panel.querySelector<HTMLElement>("[data-autofocus]")?.focus({ preventScroll: true })
   }, [state.desks.length])
-  useWindowPreviews(grid, state)
+  useWindowPreviews(grid, state, { defer: compact })
+  useFastTouchTap(
+    grid,
+    compact,
+    "[data-action='overview-desk'], [data-action='overview-add-desk'], [data-action='overview-remove-desk'], [data-action='overview-mute-desk'], [data-action='overview-confirm-remove-desk']",
+    ".overview-sheet",
+  )
   const canDelete = state.desks.length > 1
   return (
-    <Overlay label="Desks" className="overview-sheet desk-overview-sheet" layer="desk-overview-overlay window-list-overlay" onClose={onClose}>
+    <Overlay label="Desks" className="overview-sheet desk-overview-sheet" layer="desk-overview-overlay window-list-overlay" deferFocus={compact} onClose={onClose}>
       <div ref={grid} className="overview-grid desk-overview-grid">
         {state.desks.map(desk => {
           const label = deskName(state, desk)
@@ -82,7 +95,7 @@ export function DeskOverview({ state, audioSources = [], onMuteDesk, onSwitch, o
       </div>
     </Overlay>
   )
-}
+})
 
 const DeskPicture = memo(function DeskPicture({ desk }: { readonly desk: Desk }) {
   const layout = desktopLayout(desk, { compact: false })
