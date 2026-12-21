@@ -203,6 +203,12 @@ impl ProviderRunActorMailbox {
         // this call, so a refusal would leave the prompt Cancelling with no abort queued.
         // One that lands between the safe point and the commit spoils that safe point.
         let admission = crate::hot_reload::admit_abort();
+        #[cfg(unix)]
+        if crate::hot_reload::handing_over() {
+            // Row 637: Stop landed after the reload committed its safe point; record it so the
+            // handed-over provider retires on the replacement kernel instead of being adopted.
+            crate::hot_reload::note_deferred_stop(&provider_run_id);
+        }
         self.utility_cancellations.cancel(&provider_run_id);
         self.mark_structured_prompt_io_in_flight(provider_run_id.clone());
         drop(admission);

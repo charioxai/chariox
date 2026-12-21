@@ -75,6 +75,44 @@ impl AntigravityHandover {
     pub(crate) fn fds(&self) -> [RawFd; 3] {
         [self.stdin, self.stdout, self.stderr]
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(pid: u32, stdin: RawFd, stdout: RawFd, stderr: RawFd) -> Self {
+        Self {
+            pid,
+            stdin,
+            stdout,
+            stderr,
+            stdout_unread: Vec::new(),
+            stderr_unread: Vec::new(),
+            steer_hook_dir: None,
+            steer_next_sequence: 0,
+            cgroup: None,
+            turn: AntigravityTurn {
+                session_id: None,
+                pending_resume_session_id: None,
+                session_system_prompt_hash: None,
+                delivered_hidden_base: None,
+                pending_hidden_base: None,
+                supports_system_prompt_append: false,
+                active_model: None,
+                active_variant: None,
+                active_mode: None,
+                active_execution_mode: AgentExecutionMode::default(),
+                active_permission_level: AgentPermissionLevel::default(),
+                active_prompt_request_id: Some(1),
+                active_tool_ids: BTreeSet::new(),
+                tool_calls: BTreeMap::new(),
+                turn_emitted_assistant_output: false,
+                last_context_window: None,
+                active_prompt_accounting: None,
+                active_prompt_model_usage: BTreeMap::new(),
+                next_request_id: 2,
+                result_number: 0,
+                stdout_closed: false,
+            },
+        }
+    }
 }
 
 /// Hands a running Antigravity turn over to the next kernel program: the `agy acp`
