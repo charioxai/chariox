@@ -8,8 +8,10 @@ import {
   RelayClientIdentity,
 } from "./relay-crypto.js"
 import {
+  buildRelayConnectFrame,
   buildRelaySubscribeFrame,
   buildRelayUnsubscribeFrame,
+  decryptRelayPayloadFromExpectedSender,
   normalizeRelayRequest,
   requireRelayTarget,
 } from "./relay-transport.js"
@@ -229,4 +231,31 @@ test("relay subscribe frames carry the requested heartbeat interval only when as
   }
   assert.equal("heartbeat_interval_ms" in buildRelaySubscribeFrame(input), false)
   assert.equal(buildRelaySubscribeFrame({ ...input, heartbeatIntervalMs: 1000 }).heartbeat_interval_ms, 1000)
+})
+
+test("relay transport frame builders reject blank tokens/targets, null payloads, and invalid numeric fields", () => {
+  assert.throws(() => buildRelayConnectFrame("   ", { daemon_id: "d1", daemon_alias: null }), /relay auth token/)
+  assert.throws(() => requireRelayTarget({ daemon_id: "   ", daemon_alias: "  " }), /relay target/)
+  assert.throws(
+    () => decryptRelayPayloadFromExpectedSender(Buffer.alloc(32), null as never, "sender-key"),
+    /relay sender identity mismatch/,
+  )
+  assert.throws(
+    () => decryptRelayPayloadFromExpectedSender(Buffer.alloc(32), { sender_public_key: "   ", nonce: "", ciphertext: "" }, "   "),
+    /relay sender identity mismatch/,
+  )
+  const validSub = {
+    requestId: "r1",
+    subscriptionId: "s1",
+    target: { daemon_id: "d1", daemon_alias: null },
+    sessionId: "sess-1",
+    attachmentId: "att-1",
+    clientPublicKey: "pub-1",
+    resumeFromEventId: null as number | null,
+  }
+  assert.throws(() => buildRelaySubscribeFrame({ ...validSub, resumeFromEventId: -1 }), /resume event id/)
+  assert.throws(() => buildRelaySubscribeFrame({ ...validSub, resumeFromEventId: 1.5 }), /resume event id/)
+  assert.throws(() => buildRelaySubscribeFrame({ ...validSub, heartbeatIntervalMs: 0 }), /heartbeat interval/)
+  assert.throws(() => buildRelaySubscribeFrame({ ...validSub, heartbeatIntervalMs: Number.NaN }), /heartbeat interval/)
+  assert.throws(() => buildRelayUnsubscribeFrame(" ", "s1", "pub-1"), /relay request id/)
 })
