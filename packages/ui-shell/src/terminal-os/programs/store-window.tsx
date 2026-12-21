@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chariox Store window: browse, search, inspect details, install/update on a chosen machine, and open.
 // Uninstall intentionally lives OUTSIDE the Store.
-import { useEffect, useMemo, useState } from "react"
+import { memo, useEffect, useMemo, useRef, useState } from "react"
 import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { useAppStore, type StoreInstallTracker } from "../data/use-app-store.js"
 import { Icon } from "../icon.js"
 import { KernelStatusOf } from "../kernel-status.js"
 import { OptionChooser } from "../lazy-surfaces.js"
+import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { useStore } from "../use-store.js"
 import { ensureStoreStyles } from "./store-styles.js"
 
@@ -19,7 +20,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-export function StoreWindow({
+export const StoreWindow = memo(function StoreWindow({
   navigator,
   kernels,
   initialKernelId,
@@ -33,6 +34,13 @@ export function StoreWindow({
   readonly openApp: (kernelId: KernelId, installationId: string, name: string) => void
 }) {
   ensureStoreStyles()
+  const windowRef = useRef<HTMLDivElement>(null)
+  useFastTouchTap(
+    windowRef,
+    compact,
+    "[data-store-back], [data-store-filter], [data-store-card-action], [data-store-card], [data-store-action], [data-store-machine-picker]",
+    ".store-body",
+  )
   const ownKernels = useMemo(() => kernels.filter(k => !k.shared), [kernels])
   const [selectedKernelId, setSelectedKernelId] = useState<KernelId | null>(() => {
     if (initialKernelId && ownKernels.some(k => k.id === initialKernelId)) return initialKernelId
@@ -75,7 +83,7 @@ export function StoreWindow({
     installing && installing.appId === appId && installing.kernelId === selectedKernelId ? installing : null
 
   return (
-    <div className="store-window" data-store-window data-compact={compact ? "true" : "false"}>
+    <div ref={windowRef} className="store-window" data-store-window data-compact={compact ? "true" : "false"}>
       <header className="store-header" data-has-left={!compact || selectedAppId ? "true" : undefined}>
         {!compact || selectedAppId ? (
           <div className="store-header-left">
@@ -358,4 +366,4 @@ export function StoreWindow({
       </div>
     </div>
   )
-}
+})

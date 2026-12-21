@@ -4149,3 +4149,220 @@ test("1394 Wave 55: ScrollableMessage batches ResizeObserver reads before writes
   await act(async () => { host.dispatchEvent(new window.Event("touchmove", { bubbles: true })) })
   assert.equal(host.querySelectorAll(".center-card").length, 18, "early touchmove on .window-body must flush remaining cards immediately")
 })
+
+test("1394 Wave 56: StoreWindow and MachinesWindow are memoized and fast-tap phone cards/rows with scroll cancellation", async t => {
+  const { StoreWindow } = await import("./programs/store-window.js")
+  const { MachinesWindow } = await import("./machines/machines-window.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  assert.equal((StoreWindow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "StoreWindow must be memoized")
+  assert.equal((MachinesWindow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "MachinesWindow must be memoized")
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  // 1) StoreWindow: fast-tap filter chips, card Open action (without opening detail), card detail + Back, and scroll cancel.
+  const kernelStoreState = {
+    order: ["k1"],
+    byId: { k1: { id: "k1", name: "Phone", machineId: "m1", machineName: "OnePlus 6", connectivity: { state: "connected", protocol: 1041 } } },
+  }
+  const machinesStoreState = { phase: "known", renewing: false, directory: null, from: null, listed: {}, offline: [], carriedOffline: [] }
+  const appList = [
+    {
+      app_id: "com.chariox.mail",
+      display_name: "Mail",
+      summary: "Email client",
+      category: "Communication",
+      version: "1.0.0",
+      publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+      runtime_engine: "node",
+      icon_data_url: null,
+      status: "installed",
+      installation_id: "inst-mail",
+      installed_version: "1.0.0",
+      generation: "1",
+    },
+    {
+      app_id: "com.chariox.todo",
+      display_name: "Todo",
+      summary: "Task list",
+      category: "Productivity",
+      version: "1.0.0",
+      publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+      runtime_engine: "node",
+      icon_data_url: null,
+      status: "not_installed",
+    },
+  ]
+  const appDetail = {
+    ...appList[0],
+    description: "Read and send mail.",
+    min_kernel_protocol: 1040,
+    required_features: ["node-v8"],
+    package_bytes: 2048,
+    access_summary: ["Network"],
+  }
+  const navigator = {
+    kernels: { get: () => kernelStoreState, subscribe: () => () => {} },
+    machines: { get: () => machinesStoreState, subscribe: () => () => {} },
+    data: { subscribe: () => () => {}, view: () => undefined, invalidate() {} },
+    observeResource: () => () => {},
+    watchKernelResource: () => () => {},
+    requestKernel: async (_kernelId: string, req: { Store?: { action?: string } }) => {
+      if (req.Store?.action === "list") {
+        return {
+          Store: {
+            result: {
+              kind: "listed",
+              store_url: "https://registry.example.test",
+              generated_at_ms: 1_800_000_000_000,
+              expires_at_ms: 1_802_592_000_000,
+              publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+              apps: appList,
+            },
+          },
+        }
+      }
+      if (req.Store?.action === "get") {
+        return {
+          Store: {
+            result: {
+              kind: "app",
+              store_url: "https://registry.example.test",
+              app: appDetail,
+            },
+          },
+        }
+      }
+      return { ok: true }
+    },
+  } as unknown as Parameters<typeof StoreWindow>[0]["navigator"]
+  const outline = [{
+    id: "k1",
+    name: "Phone",
+    machineId: "m1",
+    machineName: "OnePlus 6",
+    shared: false,
+    availability: { listed: true, machineUp: true, state: "ready" as const },
+    connectivity: { state: "connected", protocol: 1041 },
+    roomList: { state: "ready" as const, rooms: [] },
+    projects: [],
+  }] as unknown as Parameters<typeof StoreWindow>[0]["kernels"]
+  const openedApps: string[] = []
+  await act(async () => root.render(
+    <StoreWindow
+      navigator={navigator}
+      kernels={outline}
+      initialKernelId={"k1" as never}
+      compact
+      openApp={(k, inst, name) => openedApps.push(`${k}:${inst}:${name}`)}
+    />,
+  ))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  assert.equal(host.querySelectorAll("[data-store-card]").length, 2)
+
+  // Scrolling .store-body cancels fast touch tap on card.
+  const storeBody = host.querySelector<HTMLElement>(".store-body")!
+  const mailCard = host.querySelector<HTMLElement>('[data-store-card="com.chariox.mail"]')!
+  let storeScrollTop = 0
+  Object.defineProperty(storeBody, "scrollTop", { configurable: true, get: () => storeScrollTop, set: v => { storeScrollTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(mailCard, "touchstart", 120, 260, 101)
+    storeScrollTop = 40
+    prevented = fireTouch(mailCard, "touchend", 120, 260, 101)
+  })
+  assert.equal(prevented, false, "scrolling .store-body must cancel Store card fast tap")
+
+  // Clean fast-tap on Installed filter chip filters to 1 installed app synchronously.
+  const installedChip = host.querySelector<HTMLButtonElement>('[data-store-filter="installed"]')!
+  await act(async () => {
+    fireTouch(installedChip, "touchstart", 140, 110, 102)
+    prevented = fireTouch(installedChip, "touchend", 141, 111, 102)
+  })
+  assert.equal(prevented, true, "Store filter chip must fast-tap on clean touchend")
+  assert.equal(host.querySelectorAll("[data-store-card]").length, 1, "Installed filter must apply synchronously")
+
+  // Clean fast-tap on card Open button triggers openApp without navigating into card detail.
+  const openBtn = host.querySelector<HTMLButtonElement>('[data-store-card-action="open"]')!
+  await act(async () => {
+    fireTouch(openBtn, "touchstart", 330, 260, 103)
+    prevented = fireTouch(openBtn, "touchend", 330, 260, 103)
+  })
+  assert.equal(prevented, true, "Store card Open pill must fast-tap on clean touchend")
+  assert.deepEqual(openedApps, ["k1:inst-mail:Mail"])
+  assert.equal(host.querySelector("[data-store-back]"), null, "Open button tap must not open detail screen")
+
+  // Clean fast-tap on card opens detail, and fast-tap on Back returns to list.
+  await act(async () => {
+    fireTouch(mailCard, "touchstart", 120, 260, 104)
+    prevented = fireTouch(mailCard, "touchend", 120, 260, 104)
+  })
+  assert.equal(prevented, true, "Store card must fast-tap into detail view")
+  const backBtn = host.querySelector<HTMLButtonElement>("[data-store-back]")!
+  assert.ok(backBtn, "Store Back button must render in detail view")
+  await act(async () => {
+    fireTouch(backBtn, "touchstart", 40, 40, 105)
+    prevented = fireTouch(backBtn, "touchend", 40, 40, 105)
+  })
+  assert.equal(prevented, true, "Store Back button must fast-tap back to list")
+  assert.equal(host.querySelector("[data-store-back]"), null)
+
+  // 2) MachinesWindow: scrolling .inventory-table-scroll cancels fast tap; clean touchend on machine row opens detail.
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <MachinesWindow
+        navigator={navigator}
+        outline={outline as never}
+        notify={() => {}}
+        active
+      />
+    </DataProvider>,
+  ))
+  const machinesScroll = host.querySelector<HTMLElement>(".inventory-table-scroll")!
+  const machineBtn = host.querySelector<HTMLButtonElement>("[data-phone-machine-open]")!
+  assert.ok(machinesScroll && machineBtn, "Machines phone row button must render")
+  let machinesScrollTop = 0
+  Object.defineProperty(machinesScroll, "scrollTop", { configurable: true, get: () => machinesScrollTop, set: v => { machinesScrollTop = v } })
+  await act(async () => {
+    fireTouch(machineBtn, "touchstart", 120, 220, 106)
+    machinesScrollTop = 32
+    prevented = fireTouch(machineBtn, "touchend", 120, 220, 106)
+  })
+  assert.equal(prevented, false, "scrolling .inventory-table-scroll must cancel Machines row fast tap")
+
+  await act(async () => {
+    fireTouch(machineBtn, "touchstart", 120, 220, 107)
+    prevented = fireTouch(machineBtn, "touchend", 121, 221, 107)
+  })
+  assert.equal(prevented, true, "Machines phone row must fast-tap on clean touchend")
+  assert.ok(document.querySelector(".phone-machine-detail"), "Machines detail overlay must open synchronously")
+})

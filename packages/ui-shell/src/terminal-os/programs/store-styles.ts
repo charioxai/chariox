@@ -64,6 +64,9 @@ const STORE_CSS = `
   flex-wrap: nowrap;
   padding: var(--density-gap) calc(var(--density-gap) * 1.5);
 }
+.store-window[data-compact="true"] .store-header :is([data-store-back], [data-store-machine-picker]) {
+  touch-action: none;
+}
 .store-window[data-compact="true"] .store-controls {
   flex-wrap: nowrap;
   width: 100%;
