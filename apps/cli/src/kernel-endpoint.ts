@@ -18,12 +18,21 @@ export async function isKernelEndpointReachable(endpoint: string): Promise<boole
   }
 
   const port = Number(url.port || (url.protocol === "wss:" ? 443 : 80))
-  if (!Number.isFinite(port) || port <= 0) {
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
     return true
   }
   return new Promise((resolve) => {
-    const socket = createConnection({ host: url.hostname, port })
+    let settled = false
+    let socket: ReturnType<typeof createConnection>
+    try {
+      socket = createConnection({ host: url.hostname, port })
+    } catch {
+      resolve(false)
+      return
+    }
     const settle = (reachable: boolean) => {
+      if (settled) return
+      settled = true
       socket.removeAllListeners()
       socket.destroy()
       resolve(reachable)

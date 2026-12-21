@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from "node:fs"
+import { lstatSync, readFileSync, readdirSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
@@ -42,43 +42,71 @@ export function isKernelOnThisMachine(
 }
 
 export function localKernelEndpoint(presence: LocalKernelPresence): string {
-  const host = presence.host.includes(":") ? `[${presence.host}]` : presence.host
+  const rawHost = presence.host.trim()
+  const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost
   return `ws://${host}:${presence.port}/kernel`
 }
 
+const MAX_PRESENCE_FILE_BYTES = 65_536
+
+function isValidPresenceHost(host: string): boolean {
+  if (!host || host.length > 255 || /[\s/@?#\\]/.test(host)) return false
+  if (host.includes(":")) {
+    return /^[0-9a-fA-F:]+$/.test(host)
+  }
+  return !host.includes("[") && !host.includes("]")
+}
+
 function readPresence(path: string, nowMs: number): LocalKernelPresence[] {
+  if (!Number.isFinite(nowMs)) return []
   try {
-    const record = JSON.parse(readFileSync(path, "utf8")) as {
-      readonly schema_version?: number
-      readonly kernel_id?: string
-      readonly machine_id?: string
-      readonly machine_alias?: string | null
-      readonly host?: string
-      readonly port?: number
-      readonly heartbeat_at_ms?: number
-      readonly local_daemon_protocol_version?: number
+    const stat = lstatSync(path)
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_PRESENCE_FILE_BYTES) {
+      return []
     }
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return []
+    }
+    const record = parsed as {
+      readonly schema_version?: unknown
+      readonly kernel_id?: unknown
+      readonly machine_id?: unknown
+      readonly machine_alias?: unknown
+      readonly host?: unknown
+      readonly port?: unknown
+      readonly heartbeat_at_ms?: unknown
+      readonly local_daemon_protocol_version?: unknown
+    }
+    const kernelId = typeof record.kernel_id === "string" ? record.kernel_id.trim() : ""
+    const machineId = typeof record.machine_id === "string" ? record.machine_id.trim() : ""
+    const host = typeof record.host === "string" ? record.host.trim() : ""
     if (
       record.schema_version !== presenceSchemaVersion
-      || !record.kernel_id?.trim()
-      || !record.machine_id?.trim()
-      || !record.host?.trim()
+      || !kernelId
+      || !machineId
+      || !isValidPresenceHost(host)
+      || typeof record.port !== "number"
       || !Number.isInteger(record.port)
-      || (record.port ?? 0) < 1
-      || (record.port ?? 0) > 65_535
-      || !record.heartbeat_at_ms
+      || record.port < 1
+      || record.port > 65_535
+      || typeof record.heartbeat_at_ms !== "number"
+      || !Number.isFinite(record.heartbeat_at_ms)
+      || record.heartbeat_at_ms <= 0
       || Math.abs(nowMs - record.heartbeat_at_ms) > localKernelPresenceFreshnessMs
     ) {
       return []
     }
     return [{
-      kernelId: record.kernel_id.trim(),
-      machineId: record.machine_id.trim(),
-      machineAlias: record.machine_alias?.trim() || null,
-      host: record.host.trim(),
-      port: record.port as number,
+      kernelId,
+      machineId,
+      machineAlias: typeof record.machine_alias === "string" && record.machine_alias.trim() ? record.machine_alias.trim() : null,
+      host,
+      port: record.port,
       heartbeatAtMs: record.heartbeat_at_ms,
-      ...(Number.isInteger(record.local_daemon_protocol_version) && (record.local_daemon_protocol_version ?? 0) > 0
+      ...(typeof record.local_daemon_protocol_version === "number"
+        && Number.isSafeInteger(record.local_daemon_protocol_version)
+        && record.local_daemon_protocol_version > 0
         ? { protocolVersion: record.local_daemon_protocol_version } : {}),
     }]
   } catch {
