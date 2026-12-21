@@ -82,12 +82,32 @@ def dims(d,w):
     if not geometry(d,w,c.byref(r),c.byref(xx),c.byref(yy),c.byref(width),c.byref(height),c.byref(border),c.byref(dep)):raise ValueError('window unavailable')
     return width.value,height.value
 
-d=None;image=None;shm=Shm(shmid=-1);attached=False;dam=0;pixmap=0;window=0
+def validate_start_config(config):
+    if not isinstance(config,dict):raise ValueError('admission')
+    owner=config.get('pid');width=config.get('width');height=config.get('height')
+    if type(owner) is not int or owner<=1 or type(width) is not int or type(height) is not int:raise ValueError('admission')
+    return owner,width,height,config.get('desktop') is True
+
+def validate_viewport_offset(window_height,bottom_inset,height):
+    offset=window_height-bottom_inset-height
+    if offset<0 or offset>400:raise ValueError('viewport crop bound')
+    return offset
+
+def parse_control_line(line):
+    try:
+        release=json.loads(line)
+    except json.JSONDecodeError:
+        raise ValueError('pool control invalid') from None
+    if not isinstance(release,dict):raise ValueError('pool control invalid')
+    return release
+
+d=None;image=None;shm=Shm(shmid=-1);attached=False;dam=0;pixmap=0;window=0;desktop=False;redirect_mode=0
 pool=[];free_slots=set();leased={}
 stage='start';config={}
 try:
-    config=json.loads(sys.stdin.buffer.readline());owner=config['pid'];width=config['width'];height=config['height']
-    if not isinstance(owner,int) or owner<=1 or not raster_damage.capture_geometry_allowed(width,height):raise ValueError('admission')
+    config=json.loads(sys.stdin.buffer.readline())
+    owner,width,height,desktop=validate_start_config(config)
+    if not raster_damage.capture_geometry_allowed(width,height):raise ValueError('admission')
     if config.get('pool'):
         root=Path(config['pool'])
         if not root.is_absolute() or root.is_symlink() or root.stat().st_uid!=os.getuid() or root.stat().st_mode & 0o077:raise ValueError('pool owner')
@@ -99,7 +119,6 @@ try:
     event_base=I();error_base=I()
     if not query_damage(d,c.byref(event_base),c.byref(error_base)):raise ValueError('XDamage unavailable')
     stage='window'
-    desktop=config.get('desktop') is True
     if desktop:
         spec=importlib.util.spec_from_file_location('native_accessibility',Path(__file__).with_name('native-accessibility.py'))
         accessibility=importlib.util.module_from_spec(spec);spec.loader.exec_module(accessibility)
@@ -107,9 +126,8 @@ try:
     if desktop:windows=[root_window(d)]
     if len(windows)!=1:raise ValueError('owned browser window ambiguous')
     window=windows[0];ww,hh=dims(d,window);insets=[0,0,0,0] if desktop else frame_insets(d,window)
-    xoffset=insets[0];offset=hh-insets[3]-height
+    xoffset=insets[0];offset=validate_viewport_offset(hh,insets[3],height)
     # Bottom-aligned viewport is independently attested against CDP before use.
-    if offset>400:raise ValueError('viewport crop bound')
     if desktop:
         if dims(d,window)!=(width,height):raise ValueError('owned desktop geometry')
         pixmap=window
@@ -143,7 +161,7 @@ try:
             if len(control)>(1<<20 if desktop else 8192):raise ValueError('pool control bound')
             while b'\n' in control:
                 line,control=control.split(b'\n',1)
-                release=json.loads(line)
+                release=parse_control_line(line)
                 if release == {'wake':True}:
                     urgent_until=time.monotonic()+.1;wake_ms=time.time()*1000
                     continue
@@ -226,7 +244,7 @@ try:
 except Exception:
     sys.stderr.write('MD-DISPLAY: native stage '+stage+'\n');sys.exit(1)
 finally:
-    if d and pixmap and not config.get('desktop'):free_pixmap(d,pixmap);unredirect(d,window,redirect_mode)
+    if d and pixmap and not desktop:free_pixmap(d,pixmap);unredirect(d,window,redirect_mode)
     if d and dam:destroy_damage(d,dam)
     if d and attached:detach(d,c.byref(shm));sync(d,0)
     if image:image.contents.data=None;destroy_image(image)
