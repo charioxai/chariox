@@ -2,7 +2,7 @@
 // A Room window's workspace as the prototype draws it (room-views.js): the main view, and beside it the secondary
 // views as tiles whose tabs stack several views. Tiles can be dragged together or apart, resized, expanded and closed.
 // What each view shows, and what its tab is called, comes from the window; the arrangement is the window's state.
-import { useEffect, useLayoutEffect, useRef, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useRef, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react"
 import { maximumViewRatio, minimumViewRatio, roomLayoutOf, roomViewDropIntent, roomViewSize, type DropOptions, type RoomWindow, type WindowTab } from "@chariox/terminal-os-model"
 
 import { Icon } from "./icon.js"
@@ -38,6 +38,28 @@ function Separator({ type }: { readonly type: Split }) {
 }
 
 const surfaceClass = (secondary: boolean, focused: boolean) => `workspace-surface room-view-surface ${secondary ? "secondary-view" : "main-view"}${focused ? " view-focused" : ""}`
+
+const roomLayoutTerminalCounts = new WeakMap<HTMLElement, number>()
+
+/** Ref-counts mounted `.workspace-terminal` surfaces on the enclosing `.room-views-layout` so narrow CSS avoids `:has()`. */
+export function useRoomLayoutTerminal(ref: RefObject<HTMLElement | null>) {
+  useLayoutEffect(() => {
+    const layout = ref.current?.closest<HTMLElement>("[data-room-views-layout]")
+    if (!layout) return
+    const next = (roomLayoutTerminalCounts.get(layout) ?? 0) + 1
+    roomLayoutTerminalCounts.set(layout, next)
+    layout.dataset.hasTerminal = "true"
+    return () => {
+      const remaining = (roomLayoutTerminalCounts.get(layout) ?? 1) - 1
+      if (remaining <= 0) {
+        roomLayoutTerminalCounts.delete(layout)
+        delete layout.dataset.hasTerminal
+      } else {
+        roomLayoutTerminalCounts.set(layout, remaining)
+      }
+    }
+  }, [ref])
+}
 
 export function RoomViewLayout({ tab, views, content, heading, tiles, phoneServiceLayout }: {
   readonly tab: WindowTab
@@ -236,8 +258,10 @@ export function RoomViewLayout({ tab, views, content, heading, tiles, phoneServi
       })}
     </div>
   )
+  const mainFocused = layout.main === layout.panelSection
+  const terminalSecondaryFocused = groups.some(group => group.ids.includes("terminal") && group.ids.includes(layout.panelSection))
   return (
-    <div ref={root} className={`room-views-layout${groups.length ? " has-secondary" : ""}${layout.fullScreen ? " secondary-fullscreen" : ""}`} data-room-views-layout={tab.id} data-phone-service-layout={phoneServiceLayout}
+    <div ref={root} className={`room-views-layout${groups.length ? " has-secondary" : ""}${layout.fullScreen ? " secondary-fullscreen" : ""}`} data-room-views-layout={tab.id} data-main-focused={mainFocused ? "true" : undefined} data-terminal-secondary-focused={terminalSecondaryFocused ? "true" : undefined} data-phone-service-layout={phoneServiceLayout}
       onPointerDown={resizePointer} onKeyDown={event => { if ((event.target as HTMLElement).matches("[data-room-view-split]")) resizeKey(event) }}
       onDoubleClick={event => { const handle = event.target as HTMLElement; if (event.button !== 0 || !handle.matches("[data-room-view-split]")) return; event.preventDefault(); event.stopPropagation(); cancelResize.current?.(); commit(handle, 0.5) }}>
       {surface(layout.main, -1)}

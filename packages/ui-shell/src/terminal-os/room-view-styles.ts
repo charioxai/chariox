@@ -318,8 +318,8 @@ line-height: 1.1;
 gap: 3px;
 }
 @media (max-width: 700px) {
-.terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen):has(.secondary-view.view-focused .workspace-terminal) > :is(.main-view, .room-view-separator),
-.terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen):has(.workspace-terminal):has(> .main-view.view-focused) > :is(.room-secondary-views, .room-view-separator) {
+.terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen)[data-has-terminal="true"][data-terminal-secondary-focused="true"] > :is(.main-view, .room-view-separator),
+.terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen)[data-has-terminal="true"][data-main-focused="true"] > :is(.room-secondary-views, .room-view-separator) {
 display: none;
 }
 }

@@ -23,6 +23,7 @@ import {
 } from "../kernel-browser/phone-keyboard-sink.js"
 import type { RoomBrowserClient, RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { Icon } from "./icon.js"
+import { useRoomLayoutTerminal } from "./room-view-layout.js"
 import { roomAgentLine } from "./room-agent-line.js"
 import { RoomRoute, type RoomMachine } from "./room-machine.js"
 import { holdRoomBrowserLink } from "./room-browser-link.js"
@@ -93,6 +94,8 @@ function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, s
   const phone = useCompact()
   useHeadStyle("phone-terminal", phoneTerminalStyles)
   const [choosing, setChoosing] = useState(false)
+  const terminalRoot = useRef<HTMLElement>(null)
+  useRoomLayoutTerminal(terminalRoot)
   const screens = useRef<HTMLDivElement>(null)
   const agentLine = useMemo(() => roomAgentLine(agents), [agents])
   const terminals = state.terminals
@@ -164,7 +167,7 @@ function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, s
           <button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void list.close(asked.terminal_id).catch(logFailure("close a Room terminal")) }}>Close</button>
         </span>
       </div> : null
-  return <section className="workspace-surface workspace-terminal" data-room-terminal aria-label="Room terminal">
+  return <section ref={terminalRoot} className="workspace-surface workspace-terminal" data-room-terminal aria-label="Room terminal">
     {phone ? <>
       <button type="button" className="phone-terminal-chooser" data-phone-service-menu aria-label="Terminals" onClick={() => setChoosing(true)}><Icon name="code" /><span data-phone-service-subtitle>{active?.title ?? "Terminals"}</span></button>
       <button type="button" hidden disabled={!back} data-phone-service-back onClick={back}>Back</button>

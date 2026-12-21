@@ -29,7 +29,7 @@ import { useDeviceTransfers } from "./programs/files/files-device-transfers.js"
 import { filesReducer, initialFilesState, type FilesView } from "./programs/files/files-state.js"
 import { referencedLocation } from "./room-file-path.js"
 import { PaneOpenFileContext, type PaneFileLocation } from "./pane-references.js"
-import { RoomViewLayout, type ViewHeading, type ViewLabel } from "./room-view-layout.js"
+import { RoomViewLayout, useRoomLayoutTerminal, type ViewHeading, type ViewLabel } from "./room-view-layout.js"
 import { RoomAgentRows } from "./room-agent-rows.js"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { useDeferredChunk } from "./deferred-chunk.js"
@@ -73,6 +73,16 @@ function RoomBrowserSlot(props: RoomBrowserProps) {
   if (state === "failed") return <div className="workflow-settings"><ChunkLoadFailed message="This view did not load." /></div>
   const RoomBrowser = state.default
   return <RoomBrowser {...props} />
+}
+
+function OfflineRoomTerminal({ terminalLine }: { readonly terminalLine: string | null }) {
+  const ref = useRef<HTMLElement>(null)
+  useRoomLayoutTerminal(ref)
+  return (
+    <section ref={ref} className="workspace-surface workspace-terminal">
+      {terminalLine ? <section className="agent-work-stack" aria-label="Terminal unavailable"><article className="agent-work-item"><span className="work-kind">Offline</span><span className="work-copy" data-terminal-unreachable><span>{terminalLine}</span></span></article></section> : null}
+    </section>
+  )
 }
 
 function RoomTerminalSlot(props: RoomTerminalProps) {
@@ -735,7 +745,7 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
         return <section className="workspace-surface workspace-browser">{browserHost ? <RoomBrowserSlot interactions={state.interactions} selectedTab={browserTab} context={interactionBrowser?.room} focused={focused && deskActive} visible={deskActive && (viewLayout.groups.some(group => group.active === "browser") || viewLayout.main === "browser" && !viewLayout.fullScreen)} showTab={showTab} onShown={showTabHandled} host={browserHost} navigator={navigator} kernelId={kernelId} roomId={roomId} name={state.title} agents={displayAgents} /> : null}</section>
       // The Terminal stays drawn on a Desk that is not shown, so its screens keep their place.
       case "terminal":
-        if (!terminalAllowed) return <section className="workspace-surface workspace-terminal">{roomBrowser !== undefined && terminalLine ? <section className="agent-work-stack" aria-label="Terminal unavailable"><article className="agent-work-item"><span className="work-kind">Offline</span><span className="work-copy" data-terminal-unreachable><span>{terminalLine}</span></span></article></section> : null}</section>
+        if (!terminalAllowed) return <OfflineRoomTerminal terminalLine={roomBrowser !== undefined ? terminalLine : null} />
         return roomBrowser ? <RoomTerminalSlot offlineLine={terminalLine} visible={deskActive && (viewLayout.groups.some(group => group.active === "terminal") || viewLayout.main === "terminal" && !viewLayout.fullScreen)} host={roomBrowser} kernelId={kernelId} roomId={roomId} name={state.title} agents={displayAgents} selectedAgent={selected} machineOf={agentId => agentMachine(listed.get(agentId), remoteKernel(listed.get(agentId)))} /> : null
       case "history":
         return <RoomTaskHistoryChunk key={roomId} navigator={navigator} room={session} agents={state.agents} />

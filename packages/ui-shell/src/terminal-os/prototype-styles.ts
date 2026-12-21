@@ -9,13 +9,14 @@
 import { layerDeclarations, structureDeclarations, tokenDeclarations } from "@chariox/terminal-os-model"
 export const prototypeStyles = `
 .terminal-os .window-drag-ghost { position: fixed !important; z-index: 10001 !important; top: 0 !important; left: 0 !important; margin: 0 !important; opacity: 0.58; pointer-events: none; }
+.terminal-os .desktop-favorite-tile > :is(.desktop-icon-bubble, .desktop-tile-caption) { position: relative; z-index: 1; pointer-events: none; }
 .terminal-os .desktop-favorite-tile .desktop-tile-caption { justify-content: center; padding-inline: 19px; }
 .terminal-os .desktop-favorite-tile .desktop-tile-caption > strong { width: 100%; text-align: center; }
-.terminal-os .desktop-tile-star { position: absolute; top: 0; right: 1px; display: grid; width: 17px; height: 17px; place-items: center; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--muted); cursor: pointer; }
+.terminal-os .desktop-tile-star { position: absolute; top: 0; right: 1px; display: grid; width: 17px; height: 17px; place-items: center; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--muted); cursor: pointer; pointer-events: auto; }
 .terminal-os .desktop-tile-star:hover, .terminal-os .desktop-tile-star:focus-visible { background: var(--surface-hover); color: var(--ink); outline: 0; }
-.terminal-os .desktop-tile-open { position: absolute; z-index: 1; inset: 0; padding: 0; border: 0; border-radius: inherit; background: transparent; cursor: pointer; }
+.terminal-os .desktop-tile-open { position: absolute; z-index: 0; inset: 0; padding: 0; border: 0; border-radius: inherit; background: transparent; cursor: pointer; }
 .terminal-os .desktop-favorite-tile .desktop-tile-star { z-index: 2; }
-.terminal-os .desktop-favorite-tile:has(> .desktop-tile-open:focus-visible) { background: color-mix(in srgb, var(--panel) 48%, transparent); }
+.terminal-os .desktop-favorite-tile > .desktop-tile-open:focus-visible { background: color-mix(in srgb, var(--panel) 48%, transparent); }
 .terminal-os .desktop-tile-star .icon { width: 12px; height: 12px; fill: currentColor; }
 .terminal-os .inner-panel-head-actions, .terminal-os .inner-panel-layout-actions { display: flex; align-items: center; gap: 1px; }
 .terminal-os .inner-panel-head-actions { margin-left: auto; }
@@ -627,13 +628,15 @@ export const prototypeStyles = `
 @keyframes toast-in{ from { opacity: 0; transform: translateY(-5px); } }
 @keyframes overlay-in{ from { opacity: 0; } }
 @keyframes room-card-spin{ from { transform: rotate(0deg); } to { transform: rotate(1turn); } }
+.terminal-os .transient-chrome-reveal { display: none; }
+@media (min-width: 701px) {
 .terminal-os .topbar-auto-hide.variant-a { --system-row-h: 0px; }
 .terminal-os .topbar-auto-hide.variant-a .system-bar { grid-area: auto; position: absolute; top: 0; right: 0; left: 0; height: var(--top-h); border-bottom-color: transparent; background: transparent; backdrop-filter: none; transform: translateY(calc(-100% + 6px)); transition: transform 160ms ease 260ms, background-color 0ms linear 420ms, border-color 0ms linear 420ms; }
-.terminal-os .transient-chrome-reveal { display: none; }
 .terminal-os .topbar-auto-hide .transient-chrome-reveal { position: absolute; z-index: 100; top: 0; right: 0; left: 0; display: grid; width: auto; height: 8px; padding: 0; border: 0; background: transparent; cursor: default; place-items: start center; }
 .terminal-os .topbar-auto-hide .transient-chrome-pill { width: 28px; height: 2px; margin-top: 2px; border-radius: 999px; background: var(--muted); opacity: .55; transition: opacity 120ms ease; }
 .terminal-os .topbar-auto-hide .system-bar:has(.calendar-clock[aria-expanded=true]), .terminal-os .topbar-auto-hide .system-bar:hover, .terminal-os .topbar-auto-hide .system-bar:has(:focus-visible), .terminal-os .topbar-auto-hide.provider-menu-open .system-bar, .terminal-os .topbar-auto-hide.top-bar-menu-open .system-bar, .terminal-os .topbar-auto-hide:has(.transient-chrome-reveal:hover) .system-bar, .terminal-os .topbar-auto-hide:has(.transient-chrome-reveal:focus-visible) .system-bar { border-bottom-color: var(--line); background: var(--chrome); transform: translateY(0); transition-delay: 0ms; }
-.terminal-os .topbar-auto-hide:has(.transient-chrome-reveal:hover) .transient-chrome-pill, .terminal-os .topbar-auto-hide:has(.transient-chrome-reveal:focus-visible) .transient-chrome-pill, .terminal-os .topbar-auto-hide:has(.system-bar:hover) .transient-chrome-pill, .terminal-os .topbar-auto-hide:has(.system-bar :focus-visible) .transient-chrome-pill, .terminal-os .topbar-auto-hide.provider-menu-open .transient-chrome-pill, .terminal-os .topbar-auto-hide.top-bar-menu-open .transient-chrome-pill { opacity: 0; }
+.terminal-os .topbar-auto-hide .transient-chrome-reveal:is(:hover, :focus-visible) .transient-chrome-pill, .terminal-os .topbar-auto-hide .system-bar:hover ~ .transient-chrome-reveal .transient-chrome-pill, .terminal-os .topbar-auto-hide .system-bar:has(:focus-visible) ~ .transient-chrome-reveal .transient-chrome-pill, .terminal-os .topbar-auto-hide.provider-menu-open .transient-chrome-pill, .terminal-os .topbar-auto-hide.top-bar-menu-open .transient-chrome-pill { opacity: 0; }
+}
 .terminal-os .topbar-pin .icon { transition: transform 140ms ease; }
 .terminal-os .topbar-pin.pinned .icon { transform: rotate(90deg); }
 .terminal-os .system-bar .calendar-clock { border: 0; background: transparent; padding: 0; color: inherit; font: inherit; cursor: var(--cursor-pointer); border-radius: var(--density-radius); }

@@ -10571,3 +10571,137 @@ test("1394 Wave 104: sameOutlineKernelChoices tracks shared/stale and root kerne
   assert.match(indexSource, /useReachableStores\(navigator, kernelChoicesOutline\)/)
   assert.match(indexSource, /useComponentUpdates\(navigator, kernelChoicesOutline, storage\)/)
 })
+
+test("1394 Wave 105: remove :has() selectors from prototype favorite tiles, phone topbar auto-hide, and narrow room terminal layout", async () => {
+  const { roomViewStyles } = await import("./room-view-styles.js")
+  const { RoomViewLayout, useRoomLayoutTerminal } = await import("./room-view-layout.js")
+
+  assert.doesNotMatch(prototypeStyles, /\.desktop-favorite-tile:has\(/)
+  assert.match(prototypeStyles, /\.desktop-favorite-tile > \.desktop-tile-open:focus-visible/)
+  assert.match(prototypeStyles, /@media \(min-width: 701px\) \{\s*\.terminal-os \.topbar-auto-hide\.variant-a/)
+  assert.doesNotMatch(prototypeStyles, /\.topbar-auto-hide:has\(\.transient-chrome-reveal:hover\) \.transient-chrome-pill/)
+  assert.doesNotMatch(roomViewStyles, /:has\(/)
+  assert.match(roomViewStyles, /\[data-has-terminal="true"\]\[data-terminal-secondary-focused="true"\]/)
+  assert.match(roomViewStyles, /\[data-has-terminal="true"\]\[data-main-focused="true"\]/)
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+
+  function FakeTerminal() {
+    const ref = useRef<HTMLElement>(null)
+    useRoomLayoutTerminal(ref)
+    return <section ref={ref} className="workspace-surface workspace-terminal" />
+  }
+
+  const tiles = {
+    select: () => {},
+    close: () => {},
+    arrange: () => {},
+    move: () => {},
+    fullScreen: () => {},
+    resize: () => {},
+  }
+  const views = {
+    agents: { label: "Agents", icon: "room" },
+    terminal: { label: "Terminal", icon: "code" },
+    browser: { label: "Browser", icon: "browser" },
+  }
+  const heading = (id: string) => ({ name: id })
+  const tabFor = (panelSection: string, secondaryViewGroups: { ids: string[]; active: string }[]) => ({
+    id: "room-1",
+    kind: "room" as const,
+    title: "Room 1",
+    kernelId: "k1" as never,
+    roomId: "r1",
+    panelSection,
+    openViews: secondaryViewGroups.flatMap(g => g.ids),
+    secondaryViewGroups,
+  }) as unknown as Parameters<typeof RoomViewLayout>[0]["tab"]
+
+  try {
+    // Secondary terminal not mounted yet (simulating deferred chunk load) -> data-has-terminal stays unset.
+    await act(async () => {
+      root.render(
+        <RoomViewLayout
+          tab={tabFor("terminal", [{ ids: ["terminal"], active: "terminal" }])}
+          views={views}
+          heading={heading}
+          tiles={tiles}
+          content={() => null}
+        />,
+      )
+    })
+    const layoutEl = host.querySelector<HTMLElement>("[data-room-views-layout]")!
+    assert.equal(layoutEl.dataset.hasTerminal, undefined)
+    assert.equal(layoutEl.dataset.mainFocused, undefined)
+    assert.equal(layoutEl.dataset.terminalSecondaryFocused, "true")
+
+    // Mounting FakeTerminal sets data-has-terminal="true" and tracks secondary focus.
+    await act(async () => {
+      root.render(
+        <RoomViewLayout
+          tab={tabFor("terminal", [{ ids: ["terminal"], active: "terminal" }])}
+          views={views}
+          heading={heading}
+          tiles={tiles}
+          content={id => (id === "terminal" ? <FakeTerminal /> : <div />)}
+        />,
+      )
+    })
+    assert.equal(layoutEl.dataset.hasTerminal, "true")
+    assert.equal(layoutEl.dataset.mainFocused, undefined)
+    assert.equal(layoutEl.dataset.terminalSecondaryFocused, "true")
+
+    // Focusing main view flips data-main-focused="true" and clears data-terminal-secondary-focused while keeping data-has-terminal="true".
+    await act(async () => {
+      root.render(
+        <RoomViewLayout
+          tab={tabFor("agents", [{ ids: ["terminal"], active: "terminal" }])}
+          views={views}
+          heading={heading}
+          tiles={tiles}
+          content={id => (id === "terminal" ? <FakeTerminal /> : <div />)}
+        />,
+      )
+    })
+    assert.equal(layoutEl.dataset.hasTerminal, "true")
+    assert.equal(layoutEl.dataset.mainFocused, "true")
+    assert.equal(layoutEl.dataset.terminalSecondaryFocused, undefined)
+
+    // Focusing a different secondary tile clears both focus flags while terminal remains mounted.
+    await act(async () => {
+      root.render(
+        <RoomViewLayout
+          tab={tabFor("browser", [{ ids: ["terminal"], active: "terminal" }, { ids: ["browser"], active: "browser" }])}
+          views={views}
+          heading={heading}
+          tiles={tiles}
+          content={id => (id === "terminal" ? <FakeTerminal /> : <div />)}
+        />,
+      )
+    })
+    assert.equal(layoutEl.dataset.hasTerminal, "true")
+    assert.equal(layoutEl.dataset.mainFocused, undefined)
+    assert.equal(layoutEl.dataset.terminalSecondaryFocused, undefined)
+
+    // Closing/unmounting terminal clears data-has-terminal.
+    await act(async () => {
+      root.render(
+        <RoomViewLayout
+          tab={tabFor("agents", [{ ids: ["browser"], active: "browser" }])}
+          views={views}
+          heading={heading}
+          tiles={tiles}
+          content={() => <div />}
+        />,
+      )
+    })
+    assert.equal(layoutEl.dataset.hasTerminal, undefined)
+    assert.equal(layoutEl.dataset.mainFocused, "true")
+    assert.equal(layoutEl.dataset.terminalSecondaryFocused, undefined)
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})
