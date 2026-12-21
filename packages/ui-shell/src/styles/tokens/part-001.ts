@@ -359,10 +359,6 @@ html[data-route-shell="terminal"] .terminal-document-loading[role="alert"] {
   color: var(--text);
 }
 
-html[data-route-shell="terminal"] .workspace:has(.terminal-workspace) .terminal-document-loading {
-  display: none;
-}
-
 html[data-route-shell="terminal"] .app-shell,
 html[data-route-shell="terminal"] .main-panel,
 html[data-route-shell="terminal"] .workspace,

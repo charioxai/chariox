@@ -11118,3 +11118,58 @@ test("1394 Wave 110: sameOutlineKernelChoices ignores connected heartbeat lastSe
     host.remove()
   }
 })
+
+test("1394 Wave 111: remove last non-desktop :has() selectors in tokens, screenshot, and phone-keyboard via explicit data attributes", async () => {
+  const { phoneKeyboardStyles } = await import("./phone-keyboard/keyboard-styles.js")
+  const { Mirror2Navigation } = await import("../kernel/browser-mirror2-navigation.js")
+  const { readFileSync } = await import("node:fs")
+
+  const tokensPart001 = readFileSync(new URL("../../src/styles/tokens/part-001.ts", import.meta.url), "utf8")
+  const screenshotStyles = readFileSync(new URL("../../src/styles/screenshot.ts", import.meta.url), "utf8")
+  const keyboardViewSource = readFileSync(new URL("../../src/terminal-os/phone-keyboard/keyboard-view.tsx", import.meta.url), "utf8")
+  const mirror2Source = readFileSync(new URL("../../src/kernel/browser-mirror2.ts", import.meta.url), "utf8")
+
+  assert.doesNotMatch(tokensPart001, /:has\(/)
+  assert.doesNotMatch(screenshotStyles, /:has\(/)
+  assert.doesNotMatch(phoneKeyboardStyles, /:has\(/)
+  assert.match(screenshotStyles, /\.kernel-browser-mirror\[data-mirror-busy\]\s*\{\s*cursor:\s*progress;\s*\}/)
+  assert.match(phoneKeyboardStyles, /dialog\.ds-modal\[data-phone-kbd-open="true"\] > \.ds-modal-inner\[data-phone-sheet\]/)
+  assert.match(keyboardViewSource, /modalHost\.dataset\.phoneKbdOpen = "true"/)
+  assert.match(keyboardViewSource, /delete modalHost\.dataset\.phoneKbdOpen/)
+  assert.match(mirror2Source, /this\.navigation\.syncBusyCursor\(\)/)
+
+  // Verify Mirror2Navigation.syncBusyCursor() matches the former :has(> iframe[inert][data-mirror-visible]:not([data-mirror-history-parked])) semantics.
+  const container = document.createElement("div")
+  container.className = "kernel-browser-mirror"
+  document.body.appendChild(container)
+  const nav = new Mirror2Navigation(container)
+  try {
+    assert.equal(container.hasAttribute("data-mirror-busy"), false)
+
+    // Visible interactive iframe -> not busy.
+    nav.frame.setAttribute("data-mirror-visible", "")
+    nav.frame.inert = false
+    nav.syncBusyCursor()
+    assert.equal(container.hasAttribute("data-mirror-busy"), false)
+
+    // Visible inert non-parked iframe -> busy.
+    nav.frame.inert = true
+    nav.syncBusyCursor()
+    assert.equal(container.hasAttribute("data-mirror-busy"), true)
+
+    // Parked history iframe -> not busy.
+    nav.frame.setAttribute("data-mirror-history-parked", "1")
+    nav.syncBusyCursor()
+    assert.equal(container.hasAttribute("data-mirror-busy"), false)
+
+    // Unparked again -> busy, then close() clears busy.
+    nav.frame.removeAttribute("data-mirror-history-parked")
+    nav.syncBusyCursor()
+    assert.equal(container.hasAttribute("data-mirror-busy"), true)
+    nav.close()
+    assert.equal(container.hasAttribute("data-mirror-busy"), false)
+  } finally {
+    nav.close()
+    container.remove()
+  }
+})

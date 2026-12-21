@@ -137,6 +137,17 @@ export class Mirror2Navigation {
   private cancelEmpty(): void { clearTimeout(this.emptyTimer); this.emptyTimer = undefined }
   private cancelSparse(): void { clearTimeout(this.sparseTimer); this.sparseTimer = undefined }
   constructor(private container: HTMLElement, private onEmptyPaint?: () => void) { [this.frame, this.loaded, this.mode] = this.create('no-quirks') }
+  /** Reflects whether a visible non-parked mirror iframe is inert so screenshot.ts avoids `:has()` on `.kernel-browser-mirror`. */
+  syncBusyCursor(): void {
+    let busy = false
+    for (const child of this.container.children) {
+      if (child.tagName === 'IFRAME' && (child as HTMLIFrameElement).inert && child.hasAttribute('data-mirror-visible') && !child.hasAttribute('data-mirror-history-parked')) {
+        busy = true
+        break
+      }
+    }
+    this.container.toggleAttribute('data-mirror-busy', busy)
+  }
   private parkHistoryFrame(frame: HTMLIFrameElement): void {
     frame.inert = true
     frame.setAttribute('data-mirror-history-parked', '1')
@@ -150,6 +161,7 @@ export class Mirror2Navigation {
     frame.style.opacity = '0'
     frame.style.pointerEvents = 'none'
     frame.style.zIndex = '0'
+    this.syncBusyCursor()
   }
   private showHistoryFrame(frame: HTMLIFrameElement): void {
     frame.inert = true
@@ -162,11 +174,12 @@ export class Mirror2Navigation {
     frame.style.opacity = '1'
     frame.style.pointerEvents = 'auto'
     frame.style.zIndex = '1'
+    this.syncBusyCursor()
   }
   private retireFrame(frame: HTMLIFrameElement | undefined): void {
     if (!frame) return
     if (this.historyFrames.has(frame)) this.parkHistoryFrame(frame)
-    else frame.remove()
+    else { frame.remove(); this.syncBusyCursor() }
   }
   private evictEntry(entry: HistoryEntry): void {
     this.historyFrames.delete(entry.frame)
@@ -237,6 +250,7 @@ export class Mirror2Navigation {
     this.frame.style.zIndex = '1'
     // Keep the outgoing frame inert until commit/handover confirms it is authoritative again.
     this.frame.inert = true
+    this.syncBusyCursor()
     return true
   }
   cancelHistoryPreview(interactive = true): boolean {
@@ -252,6 +266,7 @@ export class Mirror2Navigation {
     this.frame.style.pointerEvents = 'auto'
     this.frame.style.zIndex = '1'
     this.frame.inert = !interactive
+    this.syncBusyCursor()
     return true
   }
   clearHistory(keepFrame?: HTMLIFrameElement): void {
@@ -321,6 +336,7 @@ export class Mirror2Navigation {
       this.cancelLoad = this.cancelSpareLoad; this.cancelSpareLoad = undefined
       this.frame.inert = false; this.frame.style.display = 'block'
     } else [this.frame, this.loaded, this.mode] = this.create(mode)
+    this.syncBusyCursor()
     await this.loaded
   }
   present(complete = false): void {
@@ -381,6 +397,7 @@ export class Mirror2Navigation {
     if (this.held !== this.frame) this.retireFrame(this.held)
     this.held = undefined; this.historyShown = false
     this.spare ??= this.create(this.mode, true)
+    this.syncBusyCursor()
   }
   private dropSpare(): void {
     this.cancelSpareLoad?.(); this.cancelSpareLoad = undefined
@@ -393,8 +410,9 @@ export class Mirror2Navigation {
     if (this.held) { if (this.held !== this.frame) this.retireFrame(this.frame); this.frame = this.held; this.held = undefined; this.painted = true }
     this.clearHistory(this.frame)
     this.frame.inert = true; this.frame.style.pointerEvents = 'none'
+    this.syncBusyCursor()
   }
-  close(): void { this.dropSpare(); this.cancelEmpty(); this.cancelSparse(); this.cancelLoad?.(); this.clearHistory(); for (const url of this.preservedBlobs.splice(0)) URL.revokeObjectURL(url); this.frame.remove(); this.held?.remove(); this.held = undefined }
+  close(): void { this.dropSpare(); this.cancelEmpty(); this.cancelSparse(); this.cancelLoad?.(); this.clearHistory(); for (const url of this.preservedBlobs.splice(0)) URL.revokeObjectURL(url); this.frame.remove(); this.held?.remove(); this.held = undefined; this.syncBusyCursor() }
 }
 
 /** Whether a click on this node presses a link. The mirror keeps an anchor's href only as '#' (its :link style; it never

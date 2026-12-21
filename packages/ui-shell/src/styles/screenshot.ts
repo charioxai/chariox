@@ -123,7 +123,7 @@ export const screenshotStyles = `
 .kernel-browser-scroll-thumb[data-shown][data-axis="x"]:hover { height: calc(var(--px) * 8); }
 .kernel-browser-scroll-thumb[hidden] { display: none; }
 /* The previous page stays visible but inert while the next document fills (handover): a click there is not delivered, so the cursor says the page is busy. */
-.kernel-browser-mirror:has(> iframe[inert][data-mirror-visible]:not([data-mirror-history-parked])) { cursor: progress; }
+.kernel-browser-mirror[data-mirror-busy] { cursor: progress; }
 .kernel-browser-recovery { position: absolute; bottom: var(--ap-gap); left: var(--ap-gap); right: var(--ap-gap); z-index: calc(var(--z-raised) + 1); margin: 0; padding: var(--ap-kind) calc(var(--px) * 14); background: var(--panel); color: var(--text); box-shadow: var(--window-shadow); }
 .screenshot-capture-overlay {
   position: fixed; inset: 0; z-index: calc(var(--z-toast) * 21474836 + 47); margin: 0; padding: 0; border: 0;

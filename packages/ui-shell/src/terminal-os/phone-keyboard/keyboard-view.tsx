@@ -348,11 +348,14 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     if (!el || !modalHost) return
     if (visible && activeTarget) {
       try { el.showPopover?.() } catch { /* already open or unsupported */ }
+      modalHost.dataset.phoneKbdOpen = "true"
     } else {
       try { el.hidePopover?.() } catch { /* already closed or unsupported */ }
+      delete modalHost.dataset.phoneKbdOpen
     }
     return () => {
       try { el.hidePopover?.() } catch { /* ignore */ }
+      delete modalHost.dataset.phoneKbdOpen
     }
   }, [visible, activeTarget, modalHost])
 

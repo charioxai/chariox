@@ -23,7 +23,7 @@ export const phoneKeyboardStyles = `
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="window"] .provider-menu[role="menu"][data-phone-sheet] {
   max-height: calc(100dvh - (var(--px) * 284 + env(safe-area-inset-bottom))) !important;
 }
-dialog.ds-modal:has(> .phone-inapp-kbd:popover-open) > .ds-modal-inner[data-phone-sheet] {
+dialog.ds-modal[data-phone-kbd-open="true"] > .ds-modal-inner[data-phone-sheet] {
   align-self: start;
   height: calc(100% - calc(var(--px) * 284 + env(safe-area-inset-bottom)));
   max-height: calc(100% - calc(var(--px) * 284 + env(safe-area-inset-bottom)));
