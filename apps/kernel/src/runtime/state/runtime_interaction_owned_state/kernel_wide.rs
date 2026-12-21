@@ -21,7 +21,7 @@ impl KernelRuntimeOwnedState {
 
     /// The interaction backing a pending kernel operation. An ended or deleted Room
     /// cannot deliver an answer, even when the original caller is still waiting.
-    pub(super) fn kernel_operation_card(
+    pub(in crate::runtime::state) fn kernel_operation_card(
         &self,
         id: &str,
         pending: &PendingInteraction,

@@ -97,7 +97,16 @@ async function acquire(argv: string[]): Promise<void> {
 
 async function status(argv: string[]): Promise<void> {
   const { flags, positionals: [allocationRef] } = parseArguments("machine status", argv)
-  await acquisition(flags, REQUEST_SECONDS, { action: "status", ...(allocationRef === undefined ? {} : { allocation_ref: allocationRef }) })
+  const requestId = flags.get("--request-id")
+  const requestIdText = typeof requestId === "string" ? requestId : undefined
+  if (allocationRef !== undefined && requestIdText !== undefined) {
+    throw new CommandFailure("usage", "Pass ALLOCATION_REF or --request-id, not both")
+  }
+  await acquisition(flags, REQUEST_SECONDS, {
+    action: "status",
+    ...(allocationRef === undefined ? {} : { allocation_ref: allocationRef }),
+    ...(requestIdText === undefined ? {} : { request_id: requestIdText }),
+  })
 }
 
 async function release(argv: string[]): Promise<void> {

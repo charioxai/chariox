@@ -59,6 +59,8 @@ pub(crate) enum AcquireChoiceState {
 pub(crate) struct AcquireChoice {
     pub(crate) option: AcquireOption,
     pub(crate) state: AcquireChoiceState,
+    /// True once the connected service refused and closed this `request_id` with no allocation.
+    pub(crate) closed: bool,
 }
 
 /// One compare-and-set on the row of `agent_id` and `request_id`.
@@ -94,12 +96,25 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
             class_id TEXT, region TEXT CHECK (class_id IS NOT NULL OR region IS NULL),
             state TEXT NOT NULL CHECK (state IN ('pending', 'accepted')),
             allocation_ref TEXT CHECK ((state = 'accepted') = (allocation_ref IS NOT NULL)),
+            closed INTEGER NOT NULL DEFAULT 0,
             touched_ms INTEGER NOT NULL,
             PRIMARY KEY (agent_id, request_id)
         );
         CREATE INDEX IF NOT EXISTS durable_acquire_choices_touched
             ON durable_acquire_choices (touched_ms);",
     )?;
+    let has_closed = connection
+        .prepare("PRAGMA table_info(durable_acquire_choices)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|column| column == "closed");
+    if !has_closed {
+        connection.execute(
+            "ALTER TABLE durable_acquire_choices ADD COLUMN closed INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     // Rows a restart left past their window: their try is long over.
     connection.execute(
         "DELETE FROM durable_acquire_choices WHERE touched_ms <= ?1",
@@ -117,7 +132,7 @@ impl DurableKernelStateStore {
     ) -> Result<Option<AcquireChoice>, DaemonError> {
         self.lock_connection("acquire_choices.read")?
             .query_row(
-                "SELECT class_id, region, state, allocation_ref FROM durable_acquire_choices
+                "SELECT class_id, region, state, allocation_ref, closed FROM durable_acquire_choices
                 WHERE agent_id = ?1 AND request_id = ?2 AND touched_ms > ?3",
                 params![agent_id, request_id, expired_before(now_ms)],
                 |row| {
@@ -133,7 +148,12 @@ impl DurableKernelStateStore {
                         (None, None) => AcquireOption::ServiceDefault,
                         (None, Some(_)) => return Err(rusqlite::Error::InvalidQuery),
                     };
-                    Ok(AcquireChoice { option, state })
+                    let closed = row.get::<_, i64>(4)? != 0;
+                    Ok(AcquireChoice {
+                        option,
+                        state,
+                        closed,
+                    })
                 },
             )
             .optional()
@@ -180,8 +200,8 @@ pub(super) fn apply(
     let changed = match write {
         AcquireChoiceWrite::Choose { option } => transaction.execute(
             "INSERT INTO durable_acquire_choices
-                (agent_id, request_id, class_id, region, state, touched_ms)
-            VALUES (?1, ?2, ?3, ?4, 'pending', ?5)
+                (agent_id, request_id, class_id, region, state, closed, touched_ms)
+            VALUES (?1, ?2, ?3, ?4, 'pending', 0, ?5)
             ON CONFLICT (agent_id, request_id) DO NOTHING",
             params![
                 agent_id,
@@ -196,11 +216,11 @@ pub(super) fn apply(
             allocation_ref,
         } => transaction.execute(
             "INSERT INTO durable_acquire_choices
-                (agent_id, request_id, class_id, region, state, allocation_ref, touched_ms)
-            VALUES (?1, ?2, ?3, ?4, 'accepted', ?5, ?6)
+                (agent_id, request_id, class_id, region, state, allocation_ref, closed, touched_ms)
+            VALUES (?1, ?2, ?3, ?4, 'accepted', ?5, 0, ?6)
             ON CONFLICT (agent_id, request_id) DO UPDATE SET
                 class_id = excluded.class_id, region = excluded.region, state = 'accepted',
-                allocation_ref = excluded.allocation_ref, touched_ms = excluded.touched_ms
+                allocation_ref = excluded.allocation_ref, closed = 0, touched_ms = excluded.touched_ms
             WHERE durable_acquire_choices.state != 'accepted'
                 OR (durable_acquire_choices.allocation_ref = excluded.allocation_ref
                     AND durable_acquire_choices.class_id IS excluded.class_id
@@ -215,7 +235,7 @@ pub(super) fn apply(
             ],
         )?,
         AcquireChoiceWrite::Closed { option } => transaction.execute(
-            "UPDATE durable_acquire_choices SET touched_ms = ?5
+            "UPDATE durable_acquire_choices SET closed = 1, touched_ms = ?5
             WHERE agent_id = ?1 AND request_id = ?2 AND class_id IS ?3 AND region IS ?4
                 AND state = 'pending'",
             params![
@@ -349,6 +369,7 @@ mod tests {
             Some(AcquireChoice {
                 option: AcquireOption::ServiceDefault,
                 state: AcquireChoiceState::Pending,
+                closed: false,
             })
         );
         assert!(store
@@ -487,7 +508,12 @@ mod tests {
         assert!(store
             .write_acquire_choice("agent", "r1", closed(), start + REPLAY_WINDOW_MS - 1)
             .unwrap());
-        assert!(state_at(&store, "agent", start + REPLAY_WINDOW_MS + 1).is_some());
+        let row = store
+            .acquire_choice("agent", "r1", start + REPLAY_WINDOW_MS + 1)
+            .unwrap()
+            .expect("closed row stays for its new window");
+        assert_eq!(row.state, AcquireChoiceState::Pending);
+        assert!(row.closed);
     }
 
     /// A try waits for the service or the owner's decision while its row ages out, and another

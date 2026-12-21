@@ -37,10 +37,14 @@ pub enum MachineAcquisitionRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         purpose: Option<String>,
     },
-    /// One allocation's state; without `allocation_ref`, every allocation of the owner that is not deleted.
+    /// One allocation's state by `allocation_ref`, one local acquire request's state by
+    /// `request_id` (without contacting the remote machine service), or with neither, every
+    /// allocation of the owner that is not deleted. Passing both is refused.
     Status {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allocation_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     Release {
         allocation_ref: String,
@@ -133,6 +137,44 @@ pub enum MachineAcquisitionResult {
     Machine(ControlPlaneResponse),
     /// Both sets of limits, after a read or a change.
     Limits { limits: MachineLimitsReading },
+    /// Local status of one acquisition `request_id`, read without calling the connected service.
+    RequestStatus(MachineAcquisitionRequestStatus),
+}
+
+/// Local status of a caller's machine acquisition request identified by `request_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineAcquisitionRequestState {
+    Allocated,
+    WaitingForOwner,
+    Approved,
+    Denied,
+    TimedOut,
+    Closed,
+    Pending,
+    Unknown,
+}
+
+/// Answer to `MachineAcquisitionRequest::Status { request_id: Some(..) }`, read locally without
+/// contacting the connected machine service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineAcquisitionRequestStatus {
+    pub request_id: String,
+    pub status: MachineAcquisitionRequestState,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocation_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
 }
 
 /// What the acquisition was made under: the named option, or the service's default offer. The answer

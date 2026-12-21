@@ -29,6 +29,10 @@ fn machine_acquire_snapshot_and_hash() {
         serde_json::json!({"MachineAcquisition":{"action":"options","token":"must-not-travel"}})
     )
     .is_err());
+    assert!(serde_json::from_value::<LocalDaemonResponse>(
+        serde_json::json!({"MachineAcquisition":{"result":{"request_id":"try-1","status":"allocated","message":"ok","unexpected":true}}})
+    )
+    .is_err());
 }
 
 /// A response carries exactly one of `option` (a named choice) and `offer` (the service's default);
