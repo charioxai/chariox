@@ -7,7 +7,7 @@ import { flushSync } from "react-dom"
 
 import type { ClientStorage, ClientStorageKey } from "@chariox/terminal-domain"
 import {
-  columnIndexOf, cycleWidth, emptyStrip, loadRoomLayout, moveColumn, neighbourPane, reconcileStrip, reorderColumn, revealColumn, revealPane, saveRoomLayout, resizeView, setFullScreen,
+  columnIndexOf, cycleWidth, emptyStrip, loadRoomLayout, moveColumn, neighbourPane, planStrip, reconcileStrip, reorderColumn, revealColumn, revealPane, saveRoomLayout, resizeView, setFullScreen,
   stackNeighbour, stackOrUnstack, stepStrip, stripGeometry, viewFromColumn, type StripGeometry, type StripLayout, type StripSize,
 } from "@chariox/terminal-os-model"
 import { reportUiError } from "./ui-error.js"
@@ -203,7 +203,16 @@ export function useRoomStrip({ storage, principal, rememberedPrincipal = null, k
       scroll: (direction: number) => {
         const { layout: current, size: measured, selected: focused, select: choose } = now()
         if (current.fullScreen) { const next = neighbourPane(current, focused, direction, measured); if (next && next !== focused) choose(next); return }
-        setLayout(stepStrip(current, direction, measured))
+        const beforePlan = planStrip(current, measured)
+        const stepped = stepStrip(current, direction, measured)
+        setLayout(stepped)
+        const afterPlan = planStrip(stepped, measured)
+        const focusedCol = focused ? columnIndexOf(stepped, focused) : -1
+        const focusedVisible = focusedCol >= afterPlan.first && focusedCol < afterPlan.first + afterPlan.count
+        if (afterPlan.first !== beforePlan.first || !focusedVisible) {
+          const primary = stepped.columns[afterPlan.first]?.panes[0] ?? null
+          if (primary && primary !== focused) choose(primary)
+        }
       },
       // Choosing the selected pane again changes no selection, so the reveal that follows a selection runs here.
       focusPane: (agentId: string) => {

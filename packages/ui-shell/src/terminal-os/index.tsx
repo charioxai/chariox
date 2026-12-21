@@ -18,7 +18,7 @@ import { multidomainEnabled } from "../platform/multidomain-feature.js"
 import { Fragment, lazy, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react"
 import { createRoot } from "react-dom/client"
 
-import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
 import {
   deskName, activeDesk, forgetRoomPlaces, savePanePlace, tabsForFrame, addDesk, favoriteRoomKey, arrangeRoomViewTiles, arrangeWindowTabs, closeRoomViewTile, closeRoomWindows, moveRoomView, removeRoomView, resizeRoomViews, selectRoomView, selectRoomSubAgent, setRoomSubAgents, toggleRoomViewsFullScreen, closeWindowTab, detachWindowTab, focusWindow, minimizeWindow, moveWindowTab, mostRecentlyFocused, openOrRevealRoomWindow, openRoomView, openWindow, removeDesk, retitleWindowTab, resizeSplit, setFloatRect, revealWindow, selectRoomWorkflow, setWorkflowSurface, takeRoomBrowserPage, takeRoomRevealHit, showWorkflowRun, selectWindowPromptTarget, selectWindowTab, shellPromptContext, switchDesk, switchShellMachine, isFrameVisibleOnDesk, isTabPutAway,
   loadHeadersHidden, saveHeadersHidden, loadTopBarAutoHide, saveTopBarAutoHide, type ShellState, type WindowFrame, type WindowTab,
@@ -621,6 +621,13 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const pinnedProjects = outline.flatMap(kernel => kernel.projects.flatMap(project => project.pinned && project.id !== null ? [`${kernel.id}/${project.id}`] : []))
   const panePlaces = useMemo(() => session.status === "ready" ? { storage, principal: session.principal } : null, [storage, session.status === "ready" ? session.principal : null])
   const shown = popouts.child ? popouts.state : session.status === "ready" ? session.state : session.status === "loading" ? session.preview : null
+  const promptWindow = shown ? shellPromptContext(shown).window : null
+  const focusedAgentId = promptWindow?.kind === "room"
+    ? promptWindow.activeAgentId ?? agents[promptWindow.room.kernelId]?.[promptWindow.room.sessionId]?.find(agent => !agent.hidden)?.id ?? null
+    : null
+  const focusedAgentKey = promptWindow?.kind === "room" && focusedAgentId
+    ? personAgentKey({ kernel_id: promptWindow.room.kernelId, room_id: promptWindow.room.sessionId, agent_id: focusedAgentId })
+    : null
   const desk = shown ? activeDesk(shown) : null
   const phoneFrame = compact ? desk?.windows.find(frame => frame.id === desk.focusedWindowId && !frame.minimized) : undefined
   const windowClose = useWindowClose(shown, change ? popouts.close : null)
@@ -991,7 +998,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         deleteInstalledApp={requestAppUninstall}
         openSettings={() => openSettings()} toggleAgentsPanel={agentsPanel.toggle} />
       <AgentsPanelSlot compact={compact} panel={agentsPanel} start={startButton}>{controls => shellPrincipal
-        ? <AgentsPanelHost place={controls} choice={panelChoice} choiceApplied={applied => setPanelChoice(current => current === applied ? null : current)} navigator={navigator} layout={layout} openRoom={openRoomByPerson} startButton={startButton} usageSummaries={providerUsage.accountSummaries} onUsageVisible={setPanelUsageOpen}
+        ? <AgentsPanelHost place={controls} focusedAgent={focusedAgentKey} choice={panelChoice} choiceApplied={applied => setPanelChoice(current => current === applied ? null : current)} navigator={navigator} layout={layout} openRoom={openRoomByPerson} startButton={startButton} usageSummaries={providerUsage.accountSummaries} onUsageVisible={setPanelUsageOpen}
           assistants={assistantRows} assistantMachines={assistantMachines} selectedAssistant={phoneAssistant?.key ?? assistantFocus?.key ?? null} onOpenAssistant={openAssistant} onCreateAssistant={createAssistant} onNewRoom={() => requestPrompt("newRoom")}
           favoriteRooms={roomFavorites} toggleFavorite={room => toggleRoomFavoriteAt(room.kernel_id, room.room_id)} pinnedProjects={pinnedProjects}
           openProject={project => atProject(project.kernel_id, project.project_id, actions.openProject)} toggleProjectPin={project => atProject(project.kernel_id, project.project_id, actions.toggleProjectPin)} />

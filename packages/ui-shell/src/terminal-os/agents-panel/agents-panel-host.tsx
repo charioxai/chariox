@@ -34,8 +34,10 @@ function useChoices({ device, section, change }: PersonLayout) {
   return [choices, setChoices] as const
 }
 
-export function AgentsPanelHost({ place, navigator, layout, openRoom, assistants = [], assistantMachines = [], selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, startButton, favoriteRooms, toggleFavorite, openProject, pinnedProjects, toggleProjectPin, choice, choiceApplied, usageSummaries, onUsageVisible }: {
+export function AgentsPanelHost({ place, focusedAgent = null, navigator, layout, openRoom, assistants = [], assistantMachines = [], selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, startButton, favoriteRooms, toggleFavorite, openProject, pinnedProjects, toggleProjectPin, choice, choiceApplied, usageSummaries, onUsageVisible }: {
   readonly place: AgentsPanelPlace
+  /** The currently focused agent across the shell, so the sidebar highlight matches the active Room pane and composer. */
+  readonly focusedAgent?: string | null
   /** New filters, grouping or search an agent chose (`panel.filter`, `panel.search`); applied once each, like the person's own choice. */
   readonly choice?: PanelChoice | null
   /** The choice is in the panel now: the shell lets go of it, so a panel that opens again starts from the person's own choices. */
@@ -86,7 +88,11 @@ export function AgentsPanelHost({ place, navigator, layout, openRoom, assistants
   const panel = useDeferredChunk<typeof import("./agents-panel.js")>(panelChunk)
   // The search field takes the focus when the person opens the panel, not when the panel takes over from its first paint.
   const [takeFocus] = useState(() => !place.phone && typeof panelChunk.state() === "object")
-  const [selected, setSelected] = useState<string | null>(null)
+  const [openedAgent, setOpenedAgent] = useState<string | null>(null)
+  const selected = focusedAgent ?? openedAgent
+  useEffect(() => {
+    if (focusedAgent !== null) setOpenedAgent(null)
+  }, [focusedAgent])
   const onBack = place.phone ? () => { place.close(); startButton()?.focus() } : undefined
   // An unpinned panel closes; an expanded one goes back to compact, beside what it opened.
   const leave = () => {
@@ -96,7 +102,7 @@ export function AgentsPanelHost({ place, navigator, layout, openRoom, assistants
   const onOpen = (row: PersonAgentRow, revealHit: RevealHit | null) => {
     if (place.phone) place.phone.opened = { kernel: row.kernel_id, room: row.room_id }
     leave()
-    setSelected(personAgentKey(row))
+    setOpenedAgent(personAgentKey(row))
     const opened = openRoom({ kernelId: row.kernel_id, sessionId: row.room_id, title: row.room_name, agentId: row.agent_id, ...(revealHit ? { revealHit } : {}) })
     if (row.status === "done") void opened.then(() => navigator.acknowledgeAgentOutputSeen(row.kernel_id, row.room_id, row.agent_id)).catch(() => {})
     void opened.catch(error => reportUiError("agents-panel.open", error))
