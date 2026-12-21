@@ -43,6 +43,9 @@ export type PromptLifecycleTransition = {
 }
 
 export function sessionActivePromptLifecycleRecords(session: RuntimeSession): ActivePromptLifecycleRecord[] {
+  if (!session || typeof session !== "object") {
+    return []
+  }
   if (sessionHasAgentActivityProjection(session)) {
     const records: ActivePromptLifecycleRecord[] = []
     for (const [agentId, projection] of sessionProjectedPromptActivityEntriesForSessionAgents(session)) {
@@ -242,7 +245,7 @@ function compareActivePromptLifecycleRecords(
   left: ActivePromptLifecycleRecord,
   right: ActivePromptLifecycleRecord,
 ): number {
-  return left.id.localeCompare(right.id)
+  return String(left.id ?? "").localeCompare(String(right.id ?? ""))
 }
 
 function normalizeExternalProviderLifecycleProvider(value: string | null | undefined): string {

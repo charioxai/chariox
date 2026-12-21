@@ -122,6 +122,7 @@ type MutableTranscriptStreamEntry =
   }
 
 export function normalizeTranscriptProviderChunk(chunk: string): string {
+  if (typeof chunk !== "string") return ""
   return chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
 }
 
@@ -141,9 +142,14 @@ export function transcriptStreamRuntimeTransition<TEntry extends TranscriptStrea
 export function transcriptStreamRuntimeOptions(
   state: TranscriptStreamRuntimeState,
 ): TranscriptStreamRuntimeOptions {
+  const counter = Number.isSafeInteger(state?.entryCounter) && state.entryCounter >= 0
+    ? state.entryCounter
+    : 0
   return {
-    nextEntryId: state.entryCounter + 1,
-    currentTurnId: state.currentTurnId,
+    nextEntryId: counter + 1,
+    currentTurnId: typeof state?.currentTurnId === "number" && Number.isSafeInteger(state.currentTurnId)
+      ? state.currentTurnId
+      : null,
   }
 }
 
@@ -168,7 +174,8 @@ export function applyTranscriptProviderChunk<TEntry extends TranscriptStreamEntr
   // Deduplicate within the stream identity before searching for a merge target;
   // tool boundaries continue to separate unseen text in output order.
   if ((options.role === "assistant" || options.role === "reasoning")
-    && metadata.historySequence !== undefined
+    && typeof metadata.historySequence === "number"
+    && Number.isSafeInteger(metadata.historySequence)
     && nextEntries.some(entry => entry.role === options.role
       && sameStreamingMergeIdentity(entry, { currentTurnId, providerRunId: options.providerRunId, metadata })
       && entry.historySequenceRanges?.some(([start, end]) => metadata.historySequence! >= start && metadata.historySequence! <= end))) {
@@ -517,7 +524,9 @@ function createTranscriptEntry(
   },
 ): MutableTranscriptStreamEntry {
   const nextEntry: MutableTranscriptStreamEntry = {
-    id: options.nextEntryId ?? computeNextTranscriptEntryId(entries),
+    id: typeof options.nextEntryId === "number" && Number.isSafeInteger(options.nextEntryId) && options.nextEntryId > 0
+      ? options.nextEntryId
+      : computeNextTranscriptEntryId(entries),
     role: options.role,
     text: options.normalized,
   }
@@ -544,7 +553,7 @@ function applyStreamMetadata(
 ): void {
   applyExternalProviderObservedTranscriptMetadata(entry, metadata)
   applyTranscriptPromptMetadata(entry, metadata, options)
-  if (metadata.historySequence !== undefined) {
+  if (typeof metadata.historySequence === "number" && Number.isSafeInteger(metadata.historySequence)) {
     const ranges = entry.historySequenceRanges ?? []
     const last = ranges.at(-1)
     entry.historySequenceRanges = last && last[1] + 1 === metadata.historySequence
@@ -554,5 +563,5 @@ function applyStreamMetadata(
 }
 
 function cloneEntries<TEntry extends TranscriptStreamEntry>(entries: readonly TEntry[]): TEntry[] {
-  return entries.map((entry) => ({ ...entry }))
+  return Array.isArray(entries) ? entries.map((entry) => ({ ...entry })) : []
 }
