@@ -25,6 +25,7 @@ export function validateMirror2Css(text: unknown): void {
   if (/(?:[a-zA-Z_-]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n0-9a-fA-F])*\\(?:[0-9a-fA-F]{1,6}\s?|[^\n0-9a-fA-F])(?:[a-zA-Z_-]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n0-9a-fA-F])*\(/.test(css)) fail('CSS')
 }
 function validateAttrs(record: Mirror2Record): void {
+  if (record.attrs !== undefined && (!record.attrs || typeof record.attrs !== 'object' || Array.isArray(record.attrs))) fail('attribute')
   for (const [name, value] of Object.entries(record.attrs ?? {})) {
     const lower = name.toLowerCase()
     if (!/^[a-zA-Z_:][-a-zA-Z0-9_:.]*$/.test(name) || name.length > 256 || typeof value !== 'string' || value.length > 65536 || lower.startsWith('on') || /javascript:/i.test(value)) fail('attribute')
@@ -88,27 +89,40 @@ export function decodeMirror2Records(rows: unknown, context: string | null): Mir
 // Stylesheet digests resolve against this snapshot epoch's sheet table (the
 // texts are validated wherever they are used, like inline texts).
 export function resolveMirror2Sheets(packet: Mirror2Packet, known: Map<string, string>, retained?: ReadonlyMap<string, string>): Mirror2Packet {
+  if (!packet || typeof packet !== 'object' || Array.isArray(packet)) fail('packet')
   if (packet.reset) { known.clear(); for (const [digest, text] of retained ?? []) known.set(digest, text) }
   if (packet.sheets !== undefined) {
     if (!packet.sheets || typeof packet.sheets !== 'object' || Array.isArray(packet.sheets) || Object.keys(packet.sheets).length > 4096) fail('sheets')
     for (const [digest, text] of Object.entries(packet.sheets)) { if (!/^[a-f0-9]{24}$/.test(digest) || typeof text !== 'string') fail('sheets'); known.set(digest, text) }
   }
   const text = (ref: unknown): string => { if (typeof ref !== 'string' || !known.has(ref)) fail('sheet reference'); return known.get(ref as string)! }
-  const sheet = (item: string | { ref: string }): string => typeof item === 'string' ? item : item && typeof item === 'object' && Object.keys(item).length === 1 ? text(item.ref) : fail('sheet reference')
+  const sheet = (item: string | { ref: string }): string => typeof item === 'string' ? item : item && typeof item === 'object' && !Array.isArray(item) && Object.keys(item).length === 1 ? text(item.ref) : fail('sheet reference')
   const record = (r: Mirror2Record): Mirror2Record => {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) fail('node')
+    if (r.adopted !== undefined && !Array.isArray(r.adopted)) fail('adopted')
     if (r.css_ref === undefined && !r.adopted?.some(item => typeof item !== 'string')) return r
     const { css_ref, ...rest } = r
     return { ...rest, ...(css_ref !== undefined ? { css: text(css_ref) } : {}), ...(r.adopted ? { adopted: r.adopted.map(sheet) } : {}) }
   }
   const { sheets: _sheets, ...out } = packet
-  if (packet.nodes) out.nodes = packet.nodes.map(record)
-  if (packet.ops) out.ops = packet.ops.map(op => op.op === 'children' ? { ...op, nodes: op.nodes.map(record) } : op.op === 'css' && op.css_ref !== undefined ? { op: 'css', id: op.id, css: text(op.css_ref) } : op.op === 'adopted' ? { ...op, sheets: op.sheets.map(sheet) } : op)
+  if (packet.nodes !== undefined) { if (!Array.isArray(packet.nodes)) fail('snapshot'); out.nodes = packet.nodes.map(record) }
+  if (packet.ops !== undefined) {
+    if (!Array.isArray(packet.ops)) fail('ops')
+    out.ops = packet.ops.map(op => {
+      if (!op || typeof op !== 'object' || Array.isArray(op)) fail('op')
+      if (op.op === 'children') { if (!Array.isArray(op.nodes)) fail('op'); return { ...op, nodes: op.nodes.map(record) } }
+      if (op.op === 'css' && op.css_ref !== undefined) return { op: 'css', id: op.id, css: text(op.css_ref) }
+      if (op.op === 'adopted') { if (!Array.isArray(op.sheets)) fail('op'); return { ...op, sheets: op.sheets.map(sheet) } }
+      return op
+    })
+  }
   return out
 }
 export function decodeMirror2Packet(packet: Mirror2Packet): Mirror2Packet {
+  if (!packet || typeof packet !== 'object' || Array.isArray(packet)) fail('packet')
   const decoded = { ...packet }
   if (packet.nodes !== undefined) decoded.nodes = decodeMirror2Records(packet.nodes, null)
-  if (packet.ops !== undefined) { if (!Array.isArray(packet.ops)) fail('ops'); decoded.ops = packet.ops.map(op => op?.op === 'children' ? { ...op, nodes: decodeMirror2Records(op.nodes, op.id) } : op) }
+  if (packet.ops !== undefined) { if (!Array.isArray(packet.ops)) fail('ops'); decoded.ops = packet.ops.map(op => op && typeof op === 'object' && !Array.isArray(op) && op.op === 'children' ? { ...op, nodes: decodeMirror2Records(op.nodes, op.id) } : op) }
   return decoded
 }
 const RECORD_KEYS = new Set(['id', 'parent', 'kind', 'tag', 'ns', 'attrs', 'text', 'css', 'res', 'form', 'scroll', 'size', 'display', 'reason', 'adopted', 'state', 'fragment', 'document_mode'])
@@ -129,7 +143,7 @@ export function validateMirror2Record(record: Mirror2Record): void {
   if (record.res !== undefined && !/^r[0-9]{1,9}$/.test(record.res)) fail('resource')
   if (record.scroll !== undefined && (!Array.isArray(record.scroll) || record.scroll.length !== 2 || !finite(record.scroll))) fail('scroll')
   if (record.size !== undefined && (!Array.isArray(record.size) || record.size.length !== 2 || !finite(record.size))) fail('geometry')
-  if (record.form !== undefined && (typeof record.form.value !== 'string' || record.form.value.length > 65536 || typeof record.form.checked !== 'boolean' || !Number.isInteger(record.form.selected_index))) fail('form')
+  if (record.form !== undefined && (!record.form || typeof record.form !== 'object' || Array.isArray(record.form) || typeof record.form.value !== 'string' || record.form.value.length > 65536 || typeof record.form.checked !== 'boolean' || !Number.isInteger(record.form.selected_index))) fail('form')
   if (record.adopted !== undefined) { if (!Array.isArray(record.adopted) || record.adopted.length > 256 || !['document', 'shadow'].includes(record.kind)) fail('adopted'); record.adopted.forEach(validateMirror2Css) }
   if (record.kind === 'mask' && (record.text !== undefined || record.res !== undefined || record.form !== undefined || record.css !== undefined || Object.keys(record.attrs ?? {}).some(name => !['class', 'id'].includes(name)) || !record.size)) fail('protected payload')
   if (record.kind === 'tile' && !record.size) fail('tile')
@@ -175,7 +189,7 @@ function validateOp(op: Mirror2Op, known: (id: string) => Mirror2Record | undefi
   }
 }
 export function validateMirror2Packet(packet: Mirror2Packet, previous: ReadonlyMap<string, Mirror2Record>): void {
-  if (packet.wire !== 2 || !Number.isSafeInteger(packet.sequence) || packet.sequence <= 0 || !layoutSize(packet.css_width, 320, 3840) || !layoutSize(packet.css_height, 200, 3840) || packet.css_width * packet.css_height > 3840 * 2400 || ![1, 2].includes(packet.device_scale_factor) || !Array.isArray(packet.resources) || !Array.isArray(packet.tiles) || packet.resources.length > 4096 || packet.tiles.length > 256) throw Error('MP-11: mirror packet bounds')
+  if (!packet || typeof packet !== 'object' || Array.isArray(packet) || packet.wire !== 2 || !Number.isSafeInteger(packet.sequence) || packet.sequence <= 0 || !layoutSize(packet.css_width, 320, 3840) || !layoutSize(packet.css_height, 200, 3840) || packet.css_width * packet.css_height > 3840 * 2400 || ![1, 2].includes(packet.device_scale_factor) || !Array.isArray(packet.resources) || !Array.isArray(packet.tiles) || packet.resources.length > 4096 || packet.tiles.length > 256) throw Error('MP-11: mirror packet bounds')
   if (packet.url !== undefined && (typeof packet.url !== 'string' || !packet.url || packet.url.length > 8192)) fail('header')
   if (packet.focus_visible !== undefined && typeof packet.focus_visible !== 'boolean' || packet.page_wheel !== undefined && typeof packet.page_wheel !== 'boolean' || packet.media_playing !== undefined && typeof packet.media_playing !== 'boolean' || packet.snapshot_complete !== undefined && typeof packet.snapshot_complete !== 'boolean') fail('header')
   if (packet.font_failures !== undefined && (!Array.isArray(packet.font_failures) || packet.font_failures.length > 128 || new Set(packet.font_failures).size !== packet.font_failures.length || packet.font_failures.some(value => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)))) fail('header')
@@ -184,16 +198,17 @@ export function validateMirror2Packet(packet: Mirror2Packet, previous: ReadonlyM
   const fresh = new Map<string, Mirror2Record>()
   const known = (key: string): Mirror2Record | undefined => fresh.get(key) ?? (packet.reset ? undefined : previous.get(key))
   if (packet.reset) {
-    if (!Array.isArray(packet.nodes) || !packet.nodes.length || packet.nodes.length > 200000 || packet.nodes[0]!.kind !== 'document' || packet.nodes[0]!.parent !== null || packet.root !== packet.nodes[0]!.id) fail('snapshot')
+    if (!Array.isArray(packet.nodes) || !packet.nodes.length || packet.nodes.length > 200000 || !packet.nodes[0] || typeof packet.nodes[0] !== 'object' || Array.isArray(packet.nodes[0]) || packet.nodes[0].kind !== 'document' || packet.nodes[0].parent !== null || packet.root !== packet.nodes[0].id) fail('snapshot')
     validateTree(packet.nodes!, () => undefined, null)
     for (const record of packet.nodes!) fresh.set(record.id, record)
   }
+  if (packet.ops !== undefined && !Array.isArray(packet.ops)) fail('op')
   for (const op of packet.ops ?? []) { validateOp(op, known); if (op.op === 'children') for (const record of op.nodes) fresh.set(record.id, record) }
   // A slice: offset/total in base64 characters (4-aligned), the whole within the resource bound.
   const slice = (r: typeof packet.resources[number]): boolean => r.offset === undefined && r.total === undefined || Number.isSafeInteger(r.offset) && Number.isSafeInteger(r.total) && r.offset! >= 0 && r.offset! % 4 === 0 && r.data_base64.length > 0 && r.offset! + r.data_base64.length <= r.total! && r.total! <= 6 * 1024 * 1024
   // A retained font carries its digest alone.
   const retained = (r: typeof packet.resources[number]): boolean => r.retained === undefined || r.retained === true && r.data_base64 === '' && r.offset === undefined && r.total === undefined && r.mime_type.startsWith('font/')
-  for (const resource of packet.resources) if (!/^r[0-9]{1,9}$/.test(resource.key) || !/^[a-f0-9]{64}$/.test(resource.resource_id) || !MIME.has(resource.mime_type) || typeof resource.data_base64 !== 'string' || resource.data_base64.length > 6 * 1024 * 1024 || !retained(resource) || !slice(resource)) throw Error('MP-11: executable/oversized mirror resource')
-  for (const tile of packet.tiles) if (!id.test(tile.node_id) || !finite([tile.x, tile.y, tile.width, tile.height]) || tile.width <= 0 || tile.height <= 0 || typeof tile.data_base64 !== 'string' || tile.data_base64.length > 8 * 1024 * 1024 || known(tile.node_id) && known(tile.node_id)!.kind !== 'tile') throw Error('MP-11: invalid mirror tile')
-  if (packet.selection) { const s = packet.selection; if (!id.test(s.anchor_id) || !id.test(s.focus_id) || !Number.isInteger(s.anchor_offset) || !Number.isInteger(s.focus_offset) || s.anchor_offset < 0 || s.focus_offset < 0) fail('selection') }
+  for (const resource of packet.resources) if (!resource || typeof resource !== 'object' || Array.isArray(resource) || !/^r[0-9]{1,9}$/.test(resource.key) || !/^[a-f0-9]{64}$/.test(resource.resource_id) || !MIME.has(resource.mime_type) || typeof resource.data_base64 !== 'string' || resource.data_base64.length > 6 * 1024 * 1024 || !retained(resource) || !slice(resource)) throw Error('MP-11: executable/oversized mirror resource')
+  for (const tile of packet.tiles) if (!tile || typeof tile !== 'object' || Array.isArray(tile) || !id.test(tile.node_id) || !finite([tile.x, tile.y, tile.width, tile.height]) || tile.width <= 0 || tile.height <= 0 || typeof tile.data_base64 !== 'string' || tile.data_base64.length > 8 * 1024 * 1024 || known(tile.node_id) && known(tile.node_id)!.kind !== 'tile') throw Error('MP-11: invalid mirror tile')
+  if (packet.selection !== undefined && packet.selection !== null) { const s = packet.selection; if (typeof s !== 'object' || Array.isArray(s) || !id.test(s.anchor_id) || !id.test(s.focus_id) || !Number.isInteger(s.anchor_offset) || !Number.isInteger(s.focus_offset) || s.anchor_offset < 0 || s.focus_offset < 0) fail('selection') }
 }

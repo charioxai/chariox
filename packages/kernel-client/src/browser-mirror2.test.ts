@@ -839,3 +839,28 @@ test('MP-08/MP-10/MP-11 native font requirements are bounded and target a known 
  validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],absent:['-apple-system','segoe ui']}]}),new Map())
  for(const absent of ['x',[1],['a"b'],['a\\b'],['a{b'],[''],['x'.repeat(129)],['a','a'],Array.from({length:65},(_,i)=>`f${i}`)])assert.throws(()=>validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],absent}]}as any),new Map()),/unsafe mirror fonts/)
 })
+
+test('MP-11 resolveMirror2Sheets and validateMirror2Packet fail closed with MP-11 errors on malformed entries instead of TypeError', () => {
+ const known = new Map<string, string>()
+ // resolveMirror2Sheets malformed packet/nodes/ops/adopted/sheets
+ assert.throws(() => resolveMirror2Sheets(null as any, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree()), nodes: 'bad' as any }, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree()), nodes: [null as any] }, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree({ id: 'n3', parent: 'n2', kind: 'shadow', adopted: 'bad' as any })), }, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree()), ops: 'bad' as any }, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree()), ops: [null as any] }, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree()), ops: [{ op: 'children', id: 'n1', children: [], nodes: 'bad' }] as any }, known), /MP-11: unsafe mirror/)
+ assert.throws(() => resolveMirror2Sheets({ ...base(tree()), ops: [{ op: 'adopted', id: 'n1', sheets: 'bad' }] as any }, known), /MP-11: unsafe mirror/)
+
+ // validateMirror2Packet malformed packet/root/ops/resources/tiles/selection/attrs/form
+ assert.throws(() => validateMirror2Packet(null as any, new Map()), /MP-11: mirror packet bounds/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), nodes: [null as any] }, new Map()), /MP-11: unsafe mirror snapshot/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), ops: 'bad' as any }, new Map()), /MP-11: unsafe mirror op/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), resources: [null as any] }, new Map()), /MP-11: executable\/oversized mirror resource/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), tiles: [null as any] }, new Map()), /MP-11: invalid mirror tile/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), selection: false as any }, new Map()), /MP-11: unsafe mirror selection/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), selection: '' as any }, new Map()), /MP-11: unsafe mirror selection/)
+ assert.throws(() => validateMirror2Packet({ ...base(tree()), selection: [] as any }, new Map()), /MP-11: unsafe mirror selection/)
+ assert.throws(() => validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'element', tag: 'div', attrs: null as any }), /MP-11: unsafe mirror attribute/)
+ assert.throws(() => validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'element', tag: 'input', form: null as any }), /MP-11: unsafe mirror form/)
+})
