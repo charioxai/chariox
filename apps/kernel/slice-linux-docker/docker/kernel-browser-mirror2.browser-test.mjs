@@ -4359,3 +4359,80 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10 Row 1449: fullscreenOccluded handles Shadow DOM fullscreenElement, slotted canvases, and cross-realm iframes', () => mirrored(
+  `<style>body{margin:0}canvas{display:block;width:120px;height:80px}</style>
+   <div id="host"><canvas id="slottedPlayer" width="120" height="80"></canvas></div>
+   <canvas id="outsideCanvas" width="120" height="80"></canvas>
+   <iframe id="fr" allowfullscreen style="width:200px;height:140px;border:0" srcdoc="<!doctype html><style>body{margin:0}canvas{display:block;width:120px;height:80px}</style><div id=ifHost></div>"></iframe>
+   <script>
+     const draw = c => { const g = c.getContext('2d'); g.fillStyle = '#08c'; g.fillRect(0, 0, c.width, c.height); };
+     draw(document.getElementById('slottedPlayer'));
+     draw(document.getElementById('outsideCanvas'));
+     const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+     sr.innerHTML = '<div id="fsBox"><slot></slot></div><canvas id="ambient" style="position:fixed;left:0;top:0;width:120px;height:80px" width="120" height="80"></canvas>';
+     draw(sr.getElementById('ambient'));
+     window.addEventListener('load', () => {
+       const fdoc = document.getElementById('fr').contentDocument;
+       const fsr = fdoc.getElementById('ifHost').attachShadow({ mode: 'open' });
+       fsr.innerHTML = '<canvas id="ifShadowCanvas" width="120" height="80"></canvas>';
+       draw(fsr.getElementById('ifShadowCanvas'));
+     });
+   </script>`,
+  async ({ host, subscription_id, tab_id, next }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(tab_id).target_id);
+    const userEval = async expression => {
+      const reply = await connection.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, userGesture: true }, sessionId);
+      assert(!reply.exceptionDetails, `userEval failed: ${reply.exceptionDetails?.exception?.description}`);
+      return reply.result.value;
+    };
+
+    // 1) Enter real fullscreen on #fsBox INSIDE #host.shadowRoot:
+    //    - #slottedPlayer (slotted into #fsBox) must stay visible (NOT occluded)
+    //    - #ambient (sibling inside SAME #host.shadowRoot outside #fsBox) MUST be occluded
+    //    - #outsideCanvas (outside #host) MUST be occluded
+    const fs1 = await userEval(`(async () => {
+      const sr = document.getElementById('host').shadowRoot;
+      await sr.getElementById('fsBox').requestFullscreen();
+      return { docFs: document.fullscreenElement?.id ?? null, srFs: sr.fullscreenElement?.id ?? null };
+    })()`);
+    assert.equal(fs1.docFs, 'host');
+    assert.equal(fs1.srFs, 'fsBox');
+    const boxes1 = await host.mirror.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const ids = new Set(obs.regionBoxes().map(b => b.id));
+      const sr = document.getElementById('host').shadowRoot;
+      return {
+        slottedIn: ids.has(obs.idOfNode.call(document.getElementById('slottedPlayer'))),
+        ambientIn: ids.has(obs.idOfNode.call(sr.getElementById('ambient'))),
+        outsideIn: ids.has(obs.idOfNode.call(document.getElementById('outsideCanvas'))),
+      };
+    })()`);
+    assert.equal(boxes1.slottedIn, true, 'slotted canvas inside Shadow DOM fullscreenElement must NOT be occluded');
+    assert.equal(boxes1.ambientIn, false, 'sibling canvas inside same ShadowRoot outside fullscreenElement MUST be occluded');
+    assert.equal(boxes1.outsideIn, false, 'outside canvas MUST be occluded');
+    await userEval(`document.exitFullscreen()`);
+
+    // 2) Enter real fullscreen on #ifHost inside same-origin <iframe>:
+    //    - #ifShadowCanvas inside #ifHost.shadowRoot (cross-realm ShadowRoot!) must NOT be occluded
+    const fs2 = await userEval(`(async () => {
+      const fdoc = document.getElementById('fr').contentDocument;
+      await fdoc.getElementById('ifHost').requestFullscreen();
+      return { fFs: fdoc.fullscreenElement?.id ?? null };
+    })()`);
+    assert.equal(fs2.fFs, 'ifHost');
+    const boxes2 = await host.mirror.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const ids = new Set(obs.regionBoxes().map(b => b.id));
+      const fdoc = document.getElementById('fr').contentDocument;
+      const c = fdoc.getElementById('ifHost').shadowRoot.getElementById('ifShadowCanvas');
+      return { ifShadowIn: ids.has(obs.idOfNode.call(c)) };
+    })()`);
+    assert.equal(boxes2.ifShadowIn, true, 'canvas inside cross-realm iframe ShadowRoot under iframe fullscreenElement must NOT be occluded');
+    await userEval(`document.getElementById('fr').contentDocument.exitFullscreen()`);
+  },
+  {},
+));
+

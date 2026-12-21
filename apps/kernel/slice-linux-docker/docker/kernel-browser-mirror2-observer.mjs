@@ -1746,14 +1746,19 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const inSubtree = (root, target) => {
       for (let at = target, depth = 0; at && depth < DEPTH; depth++) {
         if (at === root) return true;
-        at = at.parentElement ?? (at.parentNode instanceof ShadowRoot ? at.parentNode.host : null);
+        at = at.assignedSlot ?? at.parentElement ?? (at.parentNode?.nodeType === 11 ? at.parentNode.host : null);
       }
       return false;
     };
     const fullscreenOccluded = node => {
       for (let at = node, depth = 0; at && depth < DEPTH; depth++) {
         const doc = at.ownerDocument;
-        const fs = doc?.fullscreenElement ?? doc?.webkitFullscreenElement ?? null;
+        let fs = doc?.fullscreenElement ?? doc?.webkitFullscreenElement ?? null;
+        for (let d = 0; fs && d < DEPTH; d++) {
+          const deeper = fs.shadowRoot?.fullscreenElement ?? null;
+          if (!deeper || deeper === fs) break;
+          fs = deeper;
+        }
         if (fs && !inSubtree(fs, at)) return true;
         const frame = doc?.defaultView?.frameElement;
         if (!frame || doc === document) break;
