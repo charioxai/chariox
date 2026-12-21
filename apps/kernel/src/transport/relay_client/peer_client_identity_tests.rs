@@ -840,3 +840,322 @@ async fn direct_stale_identity_error_drops_link_and_replays_over_relay() {
         } if code == "unauthorized"
     ));
 }
+
+// Row 979: when a Cloud-enrolled kernel's relay peer request (e.g. account/Environment copy to a
+// newly rented machine) is rejected over the relay with "relay machine identity has expired", it
+// must refresh its Cloud relay token, reauthenticate the live socket in-order via DaemonHeartbeat,
+// and replay the exact encrypted request once — then fail closed if the refreshed token is also
+// rejected.
+#[tokio::test]
+async fn row979_relay_peer_request_refreshes_cloud_identity_and_replays_once_on_expired_identity() {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn synthetic_jwt(thumbprint: &str, machine_id: &str, exp_secs: u64, jti: &str) -> String {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::json!({
+                "exp": exp_secs,
+                "jti": jti,
+                "public_key_thumbprint": thumbprint,
+                "machine_id": machine_id,
+            })
+            .to_string(),
+        );
+        format!("{header}.{payload}.sig-{jti}")
+    }
+
+    let dir = crate::test_temp_dir::TestTempDir::new("row979-relay-refresh");
+    let mut home = crate::config::DaemonConfig::for_tests();
+    home.user_config_path = dir.path().join("config.toml");
+    home.user_config.state.path = Some(dir.path().join("state.db").display().to_string());
+    home.user_config.history.operational.path =
+        Some(dir.path().join("history.db").display().to_string());
+    let home = home.with_session_history_root(dir.path().join("sessions"));
+    let worker = crate::config::DaemonConfig::for_tests();
+
+    let thumbprint =
+        crate::runtime::terminal_pairings::public_key_thumbprint(&home.relay_public_key);
+    let now_secs = crate::session::unix_epoch_ms() / 1_000;
+    let stale_token = synthetic_jwt(
+        &thumbprint,
+        &home.host_machine_id,
+        now_secs + 120,
+        "stale-1",
+    );
+    let fresh_token_1 = synthetic_jwt(
+        &thumbprint,
+        &home.host_machine_id,
+        now_secs + 300,
+        "fresh-1",
+    );
+    let fresh_token_2 = synthetic_jwt(
+        &thumbprint,
+        &home.host_machine_id,
+        now_secs + 600,
+        "fresh-2",
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let tokens = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+        fresh_token_1.clone(),
+        fresh_token_2.clone(),
+    ])));
+    let tokens_for_server = Arc::clone(&tokens);
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0_u8; 8192];
+            let _ = stream.read(&mut buf).await;
+            let next_token = tokens_for_server
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "exhausted".into());
+            let body = serde_json::json!({
+                "token": next_token,
+                "expiresAt": "2030-01-01T00:00:00Z",
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let mut home = home;
+    home.relay_url = Some("ws://fixture".into());
+    home.relay_token = Some(stale_token.clone());
+    home.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        api_url,
+        email: "owner@example.test".into(),
+        account_id: "acct-979".into(),
+        user_id: "user-979".into(),
+        account_slug: "acct".into(),
+        realm_id: "realm-979".into(),
+        relay_url: "ws://fixture".into(),
+        issuer_id: "issuer-979".into(),
+        kernel_id: Some(home.daemon_id.clone()),
+        machine_id: Some(home.host_machine_id.clone()),
+        kernel_credential: Some("synthetic-kernel-cred".into()),
+        kernel_public_key_thumbprint: Some(thumbprint),
+        token_expires_at_ms: Some((now_secs + 120) * 1_000),
+        ..Default::default()
+    });
+
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(home.clone()).unwrap()));
+    let router = Arc::new(
+        crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            app,
+            INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ),
+    );
+    let state = Arc::new(RwLock::new(RelayClientState::default()));
+    let (sender, mut priority_rx, _event_rx) = RelayOutgoingSender::channel(16);
+    {
+        let mut guard = state.write().await;
+        guard.test_set_connected_sender(sender, "ws://fixture");
+        guard.router_weak = Some(Arc::downgrade(&router));
+    }
+
+    async fn recv_next_ping_request(
+        priority_rx: &mut tokio::sync::mpsc::Receiver<RelayEnvelope>,
+        worker_private_key: &str,
+        expected_value: &str,
+    ) -> String {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                match priority_rx.recv().await.expect("channel open") {
+                    RelayEnvelope::DaemonPeerRequest {
+                        request_id,
+                        encrypted_request,
+                        ..
+                    } => {
+                        let decrypted = relay_crypto::decrypt_payload_for_private_key(
+                            worker_private_key,
+                            &encrypted_request,
+                        )
+                        .expect("decrypt peer request");
+                        if let Ok(RelayPeerRequest::Ping { value }) =
+                            crate::transport::relay_peer::open_peer_plaintext::<RelayPeerRequest>(
+                                &decrypted.plaintext,
+                            )
+                        {
+                            if value == expected_value {
+                                return request_id;
+                            }
+                        }
+                    }
+                    other => panic!("unexpected envelope while waiting for Ping: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for expected Ping DaemonPeerRequest")
+    }
+
+    async fn recv_reauth_then_replay(
+        priority_rx: &mut tokio::sync::mpsc::Receiver<RelayEnvelope>,
+        expected_request_id: &str,
+        expected_token: &str,
+    ) {
+        let mut saw_reauth = false;
+        timeout(Duration::from_secs(3), async {
+            loop {
+                match priority_rx.recv().await.expect("channel open") {
+                    RelayEnvelope::DaemonHeartbeat {
+                        registration: Some(reauth_reg),
+                        ..
+                    } => {
+                        assert_eq!(reauth_reg.auth_token, expected_token);
+                        saw_reauth = true;
+                    }
+                    RelayEnvelope::DaemonPeerRequest { request_id, .. }
+                        if request_id == expected_request_id =>
+                    {
+                        assert!(
+                            saw_reauth,
+                            "DaemonHeartbeat reauthentication must precede replayed DaemonPeerRequest"
+                        );
+                        return;
+                    }
+                    RelayEnvelope::DaemonPeerRequest { .. } => {
+                        // Ignore unrelated background PeerDirectConnect signaling frames.
+                    }
+                    other => panic!("unexpected envelope during reauth+replay: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for DaemonHeartbeat + replayed DaemonPeerRequest");
+    }
+
+    // 1. First request over relay receives "relay machine identity has expired", refreshes the
+    // Cloud relay token, reauthenticates the socket with DaemonHeartbeat, and replays once.
+    let waiter = peer_client::enqueue_peer_request_to_known_kernel_via_relay_with_timeout(
+        &home,
+        &state,
+        ClientTarget {
+            daemon_id: Some("worker".into()),
+            daemon_alias: None,
+        },
+        &worker.relay_public_key,
+        RelayPeerRequest::Ping {
+            value: "row979-copy".into(),
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let waiter_task = tokio::spawn(async move { waiter.wait().await });
+
+    let first_id =
+        recv_next_ping_request(&mut priority_rx, &worker.relay_private_key, "row979-copy").await;
+
+    peer_client::resolve_pending_peer_response(
+        &state,
+        first_id.clone(),
+        RelayPeerResponseEnvelope {
+            from_daemon_id: "worker".into(),
+            encrypted_response: None,
+            error: Some(chariox_relay::protocol::RelayError {
+                code: "unauthorized".into(),
+                message: "relay machine identity has expired".into(),
+                retryable: false,
+            }),
+        },
+    )
+    .await;
+
+    recv_reauth_then_replay(&mut priority_rx, &first_id, &fresh_token_1).await;
+
+    let response = RelayPeerResponse::Pong {
+        value: "row979-copy".into(),
+        daemon_id: "worker".into(),
+        relay_peer_protocol_version: Some(
+            crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+        ),
+    };
+    let encrypted = relay_crypto::encrypt_payload_for_peer(
+        &worker.relay_private_key,
+        &home.relay_public_key,
+        &serde_json::to_vec(&response).unwrap(),
+    )
+    .unwrap();
+    resolve_pending_peer_response_for_test(&state, first_id, "worker".into(), encrypted).await;
+    assert!(matches!(
+        waiter_task.await.unwrap().unwrap(),
+        RelayPeerResponse::Pong { value, .. } if value == "row979-copy"
+    ));
+
+    // 2. If the replay AFTER refreshing ALSO returns expired identity, fail closed without looping.
+    let waiter2 = peer_client::enqueue_peer_request_to_known_kernel_via_relay_with_timeout(
+        &home,
+        &state,
+        ClientTarget {
+            daemon_id: Some("worker".into()),
+            daemon_alias: None,
+        },
+        &worker.relay_public_key,
+        RelayPeerRequest::Ping {
+            value: "row979-still-expired".into(),
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let waiter2_task = tokio::spawn(async move { waiter2.wait().await });
+
+    let second_id = recv_next_ping_request(
+        &mut priority_rx,
+        &worker.relay_private_key,
+        "row979-still-expired",
+    )
+    .await;
+    peer_client::resolve_pending_peer_response(
+        &state,
+        second_id.clone(),
+        RelayPeerResponseEnvelope {
+            from_daemon_id: "worker".into(),
+            encrypted_response: None,
+            error: Some(chariox_relay::protocol::RelayError {
+                code: "unauthorized".into(),
+                message: "relay machine identity has expired".into(),
+                retryable: false,
+            }),
+        },
+    )
+    .await;
+
+    recv_reauth_then_replay(&mut priority_rx, &second_id, &fresh_token_2).await;
+    peer_client::resolve_pending_peer_response(
+        &state,
+        second_id,
+        RelayPeerResponseEnvelope {
+            from_daemon_id: "worker".into(),
+            encrypted_response: None,
+            error: Some(chariox_relay::protocol::RelayError {
+                code: "unauthorized".into(),
+                message: "relay machine identity has expired".into(),
+                retryable: false,
+            }),
+        },
+    )
+    .await;
+
+    let err = waiter2_task.await.unwrap().unwrap_err();
+    assert!(matches!(
+        err,
+        DaemonError::RelayTransport {
+            ref code,
+            retryable: false,
+            ..
+        } if code == "unauthorized"
+    ));
+    server_task.abort();
+}
