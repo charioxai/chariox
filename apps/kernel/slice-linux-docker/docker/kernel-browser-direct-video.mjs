@@ -87,10 +87,16 @@ function installDirectVideoController(world, args) {
     const canCaptureAspect = () => getPosition().ok && (!needsFitCanvas() || typeof OffscreenCanvas !== 'undefined');
     if (!canCaptureAspect()) return { ok: false, reason: 'aspect_mismatch' };
     let fitCanvas = null, fitCtx = null;
+    const isTransparentBg = bg => !bg || bg === 'transparent'
+      || /^rgba\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*(?:0+(?:\.0*)?|\.0+)\s*\)$/i.test(bg)
+      || /\/\s*(?:0+(?:\.0*)?|\.0+)%?\s*\)$/.test(bg);
     const effectiveBg = () => {
-      for (let at = el, d = 0; at && d < 16; d++, at = at.parentElement) {
-        const bg = getComputedStyle(at).backgroundColor;
-        if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') return bg;
+      for (let at = el, d = 0; at && d < 64; d++) {
+        const readStyle = at.ownerDocument?.defaultView?.getComputedStyle ?? getComputedStyle;
+        const bg = readStyle(at)?.backgroundColor;
+        if (!isTransparentBg(bg)) return bg;
+        const root = typeof at.getRootNode === 'function' ? at.getRootNode() : null;
+        at = at.assignedSlot ?? at.parentElement ?? (root && root.nodeType === 11 ? root.host ?? null : null);
       }
       return '#000';
     };
@@ -177,10 +183,11 @@ function installDirectVideoController(world, args) {
       controlsObserver = null;
       if (typeof el.textTracks?.removeEventListener === 'function') {
         el.textTracks.removeEventListener('change', onOverlayCheck);
+        el.textTracks.removeEventListener('addtrack', onOverlayCheck);
       }
       el.removeEventListener('playing', onMediaWake);
-      el.removeEventListener('seeked', onMediaWake);
-      el.removeEventListener('loadeddata', onMediaWake);
+      el.removeEventListener('seeked', onImmediateMediaWake);
+      el.removeEventListener('loadeddata', onImmediateMediaWake);
       el.removeEventListener('canplay', onMediaWake);
       el.removeEventListener('resize', onVideoResize);
     };
@@ -317,6 +324,11 @@ function installDirectVideoController(world, args) {
       if (performance.now() - lastEncodedAt > 100) encodeCurrent(false);
       arm();
     };
+    const onImmediateMediaWake = () => {
+      if (closed || paused) return;
+      encodeCurrent(false);
+      arm();
+    };
     const onVideoResize = () => {
       if (closed) return;
       if (!canCaptureAspect()) { fail('aspect_changed'); return; }
@@ -372,10 +384,11 @@ function installDirectVideoController(world, args) {
     }
     if (typeof el.textTracks?.addEventListener === 'function') {
       el.textTracks.addEventListener('change', onOverlayCheck);
+      el.textTracks.addEventListener('addtrack', onOverlayCheck);
     }
     el.addEventListener('playing', onMediaWake);
-    el.addEventListener('seeked', onMediaWake);
-    el.addEventListener('loadeddata', onMediaWake);
+    el.addEventListener('seeked', onImmediateMediaWake);
+    el.addEventListener('loadeddata', onImmediateMediaWake);
     el.addEventListener('canplay', onMediaWake);
     el.addEventListener('resize', onVideoResize);
 
