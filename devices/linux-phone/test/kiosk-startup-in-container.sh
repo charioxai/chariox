@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # No network outside the container. Start without DNS, then make the test origin reachable.
 set -euo pipefail
 url='https://app.example.test:8443/terminal?ui=os&top_inset=32#start'

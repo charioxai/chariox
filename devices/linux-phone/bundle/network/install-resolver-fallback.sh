@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Provisioning step 3j (row 1309): a persistent fallback resolver, so a restart never leaves the phone without DNS.
 # Writes /etc/systemd/resolved.conf.d/90-chariox-fallback.conf from chariox-resolver-fallback.conf next to this
 # script and restarts systemd-resolved only when it changed. CHARIOX_RESOLVED_CONF_DIR replaces the directory (tests).

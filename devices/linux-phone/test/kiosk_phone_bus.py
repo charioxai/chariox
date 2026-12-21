@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Model the phone services on the test session bus, never on a real system bus."""
 from gi.repository import Gio, GLib
 

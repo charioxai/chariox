@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # nm-connectivity.sh [--dry-run] — provisioning step 3e (row 1086): NetworkManager checks that each network
 # reaches the internet. A Wi-Fi without upstream is then "limited" and gives the default route to a network
 # that has one (mobile data), so the phone's Chariox connection follows. Writes

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Run under a display (xvfb-run -a python3 -B test/kiosk-wifi.py)."""
 import runpy
 import sys

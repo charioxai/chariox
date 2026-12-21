@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Minimal Wayland zwlr_foreign_toplevel_manager_v1 client for zero-AT-SPI kiosk startup."""
 import errno
 import os

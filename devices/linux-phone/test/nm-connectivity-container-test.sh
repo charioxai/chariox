@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Row 1086: provisioning step 3e writes NetworkManager's connectivity check. Runs the step script in a Debian
 # trixie container the way provision-phone.sh runs it (from the unpacked image layout), plus static checks that
 # provisioning calls it and requires it. Usage: test/nm-connectivity-container-test.sh [image]

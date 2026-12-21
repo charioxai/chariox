@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Row 1309: the link watch and the mobile data step against a real NetworkManager (the phone's version, 1.52) in a
 # Debian trixie container: the output formats the watch parses, the gsm connection the step creates, and the route
 # priority that makes Wi-Fi win and mobile data take over. No modem or Wi-Fi chip is needed.

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Protect the local touchscreen while a cellular conversation is at the ear."""
 import sys
 

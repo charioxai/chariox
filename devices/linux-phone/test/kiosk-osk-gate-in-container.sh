@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Prove on real phoc + squeekboard + Chromium that kiosk-osk-gate keeps squeekboard open on
 # external sign-in pages, stops it while Chariox's in-app keyboard sentinel (U+2060) is active,
 # and brings squeekboard back when navigating from Chariox back to an external sign-in page.

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Inside the test container (lockdown-container-test.sh). Prints PASS/FAIL per check, exits 1 on any FAIL.
 set -uo pipefail
 L=(bash /src/lockdown.sh --user mobian --app-url https://app.example.test)

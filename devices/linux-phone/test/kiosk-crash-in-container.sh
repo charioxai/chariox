@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Run in a private mount namespace. Exercise the installed session, including its absolute Chromium path.
 set -euo pipefail
 work=$(mktemp -d)

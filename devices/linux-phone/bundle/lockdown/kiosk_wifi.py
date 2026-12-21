@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Render the Wi-Fi panel from the local terminal client, without a web origin."""
 import json
 from pathlib import Path

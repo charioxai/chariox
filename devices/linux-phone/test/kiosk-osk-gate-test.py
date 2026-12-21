@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Verify kiosk-osk-gate against real phoc, squeekboard, and Chromium."""
 import http.server
 import subprocess

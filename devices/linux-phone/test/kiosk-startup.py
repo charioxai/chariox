@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Exercise the installed kiosk on headless phoc with real Chromium and a local HTTPS origin."""
 import io
 import os

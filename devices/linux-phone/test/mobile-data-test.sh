@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Row 1309: provisioning step 3h creates the mobile data connection with a route priority below Wi-Fi. Runs the
 # step script against a stand-in nmcli that keeps its connections in a file and logs every change.
 # Usage: test/mobile-data-test.sh

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # lockdown.sh — the phone boots from the Chariox boot screen straight into full-screen Chariox with the on-screen
 # keyboard: no phone shell, no consoles, no password login, and on a product phone no SSH. Recovery stays physical
 # (fastboot). provision-phone.sh --lockdown runs it; it is idempotent, and a second run changes nothing.

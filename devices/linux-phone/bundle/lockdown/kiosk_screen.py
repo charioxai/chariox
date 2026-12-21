@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Control kiosk screen power, power-button lock/wake, and locked idle auto-off (Rows 1385 & 1387)."""
 import errno
 import json

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Unit tests for kiosk_toplevel.py and wide-spacebar squeekboard layouts (Row 1365)."""
 import pathlib
 import re

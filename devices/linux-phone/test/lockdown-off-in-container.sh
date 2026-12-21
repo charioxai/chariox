@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Inside the test container (lockdown-container-test.sh), a fresh one: a dev lockdown, then off, puts back the state
 # before it, apart from what off reports it leaves (packages, SSH, the boot backup). Prints PASS/FAIL per check.
 set -uo pipefail

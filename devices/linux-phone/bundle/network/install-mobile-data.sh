@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Provisioning step 3h (row 1309): the phone keeps its Chariox connection without Wi-Fi, so a mobile data
 # connection must exist before the first time anyone switches data on. Creates NetworkManager's gsm connection
 # "Mobile data" (the one the kernel's data switch and the phone shell use, its APN chosen from the SIM's carrier)

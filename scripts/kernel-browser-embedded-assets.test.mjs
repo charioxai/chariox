@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-10 / MP-11: the native browser must boot without a source checkout.
 import test from "node:test";
 import assert from "node:assert/strict";

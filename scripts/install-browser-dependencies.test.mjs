@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: the installer must give the pinned kernel Chromium its shared libraries.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'

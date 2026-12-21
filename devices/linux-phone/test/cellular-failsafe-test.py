@@ -1,4 +1,6 @@
 #!/usr/bin/python3
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Unit tests for devices/linux-phone/bundle/network/chariox-cellular-failsafe."""
 import importlib.machinery
 import importlib.util

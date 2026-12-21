@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Exercise the installed service against ModemManager and timedated on a private bus."""
 import os
 import subprocess

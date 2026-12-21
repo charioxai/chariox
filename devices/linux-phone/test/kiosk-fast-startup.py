@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Exercise the default zero-AT-SPI kiosk mode on headless phoc with real Chromium."""
 import io
 import os

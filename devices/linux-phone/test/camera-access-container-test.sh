@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Row 1157: provisioning step 2b puts the kernel's owner in the groups that open the cameras (video) and the torch
 # (feedbackd). Runs the step script in a Debian trixie container the way provision-phone.sh runs it, plus static
 # checks that provisioning calls it and requires it. Usage: test/camera-access-container-test.sh [image]

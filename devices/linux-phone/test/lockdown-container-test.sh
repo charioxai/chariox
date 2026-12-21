@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # lockdown.sh against a scratch Debian trixie root (a container: no systemd running, no phone). Proves that --dry-run
 # changes nothing, a first run applies every part, a second run changes nothing, for both profiles; that off takes a
 # dev lockdown back to the state before it; the keymap without Ctrl+Alt+Fn; GRUB's command line; autologin.sh

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Row 1309: provisioning step 3j keeps a resolver across restarts. In a Debian trixie container: the step writes the
 # drop-in once, systemd reads it, a DNS server set on a link at run time is lost when systemd-resolved restarts (the
 # failure this fixes) while the fallback servers are still there afterwards.
