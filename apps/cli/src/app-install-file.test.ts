@@ -602,3 +602,28 @@ test("readiness cancellation and deadline stay distinct in operation output", ()
     else assert.doesNotMatch(text, /cancelled/)
   }
 })
+
+test("KernelFailure, formatInstallOperation, and formatInstallProgress guard prototype keys and non-positive totals", async () => {
+  const { KernelFailure, formatInstallProgress } = await import("./app-install-file.js")
+  assert.equal(new KernelFailure("toString").message, "App request failed: toString")
+  assert.equal(formatInstallProgress({ phase: "uploading", bytes: 0, total: 0 }), "Uploading App: 0%")
+  assert.equal(formatInstallProgress({ phase: "hashing", bytes: 200, total: 100 }), "Checking App file: 100%")
+  assert.equal(formatInstallProgress({ phase: "uploading", bytes: -5, total: 100 }), "Uploading App: 0%")
+  assert.equal(formatInstallProgress({ phase: "uploading", bytes: Number.NaN, total: 100 }), "Uploading App: 0%")
+  const unknownPhase = formatInstallOperation({
+    request_id: "op-1",
+    phase: "toString" as any,
+    installation_id: "inst-1",
+    generation: "1",
+    package_digest: `sha256:${"a".repeat(64)}`,
+    interaction_id: null,
+    failure: null,
+  })
+  assert.match(unknownPhase, /^App operation: inst-1\./)
+
+  const { AppFileInstaller } = await import("./app-install-file.js")
+  const op = { request_id: "op-poll", phase: "preparing" as const, installation_id: "inst-1", generation: "1", package_digest: `sha256:${"a".repeat(64)}`, interaction_id: null, failure: null }
+  const installer = new AppFileInstaller(async () => ({ AppInstallOperationStatus: { operation: { ...op, phase: "committed" } } }))
+  const done = await installer.follow(op, () => {}, { pollMs: -10 })
+  assert.equal(done.phase, "committed")
+})
