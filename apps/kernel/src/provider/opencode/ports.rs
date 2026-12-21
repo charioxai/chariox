@@ -8,12 +8,13 @@ const OPENCODE_PORT_OVERRIDE: &str = "CHARIOX_OPENCODE_PORT";
 const OPENCODE_PORT_RANGE_OVERRIDE: &str = "CHARIOX_OPENCODE_PORT_RANGE";
 static OPENCODE_MANAGED_CATALOG_PORT: OnceLock<Mutex<Option<u16>>> = OnceLock::new();
 
+pub(super) fn resolve_opencode_port_range_override() -> Result<Option<u16>, DaemonError> {
+    reserve_unused_port_from_range(OPENCODE_PORT_RANGE_OVERRIDE, "opencode_reserve_port_range")
+}
+
 pub(super) fn resolve_opencode_launch_port(is_session_launch: bool) -> Result<u16, DaemonError> {
     if is_session_launch {
-        return match reserve_unused_port_from_range(
-            OPENCODE_PORT_RANGE_OVERRIDE,
-            "opencode_reserve_port_range",
-        )? {
+        return match resolve_opencode_port_range_override()? {
             Some(port) => Ok(port),
             None => reserve_unused_port(),
         };

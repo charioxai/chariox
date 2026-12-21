@@ -20,6 +20,7 @@ pub(super) struct ManagedAccountEndpoint {
     pending_login: std::sync::Weak<()>,
     last_used: Instant,
     pub opencode_startup: Option<super::opencode::OpenCodeCatalogStartup>,
+    pub announced_endpoint: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 }
 
 impl ManagedAccountEndpoint {
@@ -48,7 +49,30 @@ impl ManagedAccountEndpoint {
             pending_login: Default::default(),
             last_used: Instant::now(),
             opencode_startup: None,
+            announced_endpoint: None,
         })
+    }
+
+    fn refresh_announced_endpoint(&mut self) {
+        if !self.endpoint.is_empty() {
+            return;
+        }
+        let Some(announced) = self.announced_endpoint.as_ref() else {
+            return;
+        };
+        if let Ok(guard) = announced.lock() {
+            if let Some(url) = guard.as_ref() {
+                self.endpoint = url.clone();
+                if let Some(startup) = self.opencode_startup.as_mut() {
+                    if let Some(port) = url
+                        .rsplit_once(':')
+                        .and_then(|(_, port)| port.parse::<u16>().ok())
+                    {
+                        startup.set_port(port);
+                    }
+                }
+            }
+        }
     }
 
     fn tree_rss_bytes(&mut self) -> u64 {
@@ -349,7 +373,8 @@ fn ensure(
     let mut startup_exit = None;
     let deadline = Instant::now() + timeout;
     let failure = loop {
-        if healthy(&endpoint.endpoint) {
+        endpoint.refresh_announced_endpoint();
+        if !endpoint.endpoint.is_empty() && healthy(&endpoint.endpoint) {
             endpoint.last_used = Instant::now();
             let address = endpoint.endpoint.clone();
             endpoints.insert(key, endpoint);

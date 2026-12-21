@@ -6,7 +6,7 @@ use crate::error::DaemonError;
 use crate::provider::{AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult};
 
 use self::mcp_config::runtime_mcp_env;
-use self::ports::resolve_opencode_launch_port;
+use self::ports::{resolve_opencode_launch_port, resolve_opencode_port_range_override};
 use super::executable_resolution::ExecutableResolutionState;
 
 mod catalog_cache;
@@ -127,6 +127,47 @@ pub fn plan_opencode_launch(
     plan_opencode_launch_unlocked(request)
 }
 
+/// Plans an isolated OpenCode catalog helper launch. When no explicit
+/// `CHARIOX_OPENCODE_PORT_RANGE` is configured, passes `--port 0` and leaves
+/// `structured_endpoint` empty so OpenCode binds a free loopback port
+/// atomically itself instead of racing a pre-reserved ephemeral port during
+/// cold Bun startup (Row 1427).
+pub(super) fn plan_opencode_catalog_launch(
+    request: &LaunchProviderRequest,
+) -> Result<ProviderLaunchResult, DaemonError> {
+    #[cfg(test)]
+    let _guard = crate::env_lock::lock();
+    plan_opencode_catalog_launch_unlocked(request)
+}
+
+pub(super) fn plan_opencode_catalog_launch_unlocked(
+    request: &LaunchProviderRequest,
+) -> Result<ProviderLaunchResult, DaemonError> {
+    let port = resolve_opencode_port_range_override()?.unwrap_or(0);
+    plan_opencode_request_with_port(request, port)
+}
+
+fn plan_opencode_request_with_port(
+    request: &LaunchProviderRequest,
+    port: u16,
+) -> Result<ProviderLaunchResult, DaemonError> {
+    let executable = resolve_opencode_executable_for_launch(Some(request))?;
+    let base_url = (port > 0).then(|| format!("http://127.0.0.1:{port}"));
+    let mut environment = runtime_mcp_env(Some(request))?;
+    environment.extend(request.provider_account_env.clone());
+    request
+        .provider_cli_env
+        .apply_to_process_env(&mut environment, request.working_directory.as_deref());
+    Ok(managed_launch(
+        executable,
+        port,
+        resolve_opencode_bind_host(),
+        base_url,
+        environment,
+        request.provider_env_remove.clone(),
+    ))
+}
+
 fn plan_opencode_launch_unlocked(
     request: Option<&LaunchProviderRequest>,
 ) -> Result<ProviderLaunchResult, DaemonError> {
@@ -147,31 +188,13 @@ fn plan_opencode_launch_unlocked(
         });
     }
 
-    if request.is_some() {
-        let executable = resolve_opencode_executable_for_launch(request)?;
+    if let Some(request) = request {
         let port = resolve_opencode_launch_port(true)?;
-        let base_url = format!("http://127.0.0.1:{port}");
-        let mut environment = runtime_mcp_env(request)?;
-        if let Some(request) = request {
-            environment.extend(request.provider_account_env.clone());
-            request
-                .provider_cli_env
-                .apply_to_process_env(&mut environment, request.working_directory.as_deref());
-        }
-        return Ok(managed_launch(
-            executable,
-            port,
-            resolve_opencode_bind_host(),
-            base_url,
-            environment,
-            request
-                .map(|request| request.provider_env_remove.clone())
-                .unwrap_or_default(),
-        ));
+        return plan_opencode_request_with_port(request, port);
     }
 
     let port = resolve_opencode_launch_port(false)?;
-    let base_url = format!("http://127.0.0.1:{port}");
+    let base_url = Some(format!("http://127.0.0.1:{port}"));
     let executable = resolve_opencode_executable_unlocked()?;
 
     let mut environment = runtime_mcp_env(request)?;
@@ -194,7 +217,7 @@ fn managed_launch(
     executable: PathBuf,
     port: u16,
     bind_host: String,
-    base_url: String,
+    base_url: Option<String>,
     pty_env: BTreeMap<String, String>,
     pty_env_remove: Vec<String>,
 ) -> ProviderLaunchResult {
@@ -231,7 +254,7 @@ fn managed_launch(
         pty_env,
         pty_env_remove,
         working_directory: None,
-        structured_endpoint: Some(base_url),
+        structured_endpoint: base_url,
     }
 }
 
@@ -285,7 +308,7 @@ mod tests {
             std::path::PathBuf::from("opencode"),
             4096,
             "127.0.0.1".into(),
-            "http://127.0.0.1:4096".into(),
+            Some("http://127.0.0.1:4096".into()),
             std::collections::BTreeMap::new(),
             Vec::new(),
         );
