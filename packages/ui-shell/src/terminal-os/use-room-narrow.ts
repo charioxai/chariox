@@ -8,13 +8,19 @@ import { shouldCollapseInnerPanel } from "@chariox/terminal-os-model"
 /** Narrow by the panel's own rule; a window not measured yet, or not laid out, counts as wide. */
 const narrowAt = (width: number) => width > 0 && shouldCollapseInnerPanel({ width })
 
+/** When the viewport itself is already narrow (e.g. a phone), start collapsed so ResizeObserver does not force a frame-1 flushSync double render. */
+const initialNarrow = (): boolean => {
+  const win = globalThis.document?.defaultView
+  return win ? narrowAt(win.innerWidth) : false
+}
+
 // R1-D: the decision is taken in the browser's resize step, which comes after layout and before paint, so reading the width there lays
 // nothing out again. Measured in this layout effect, a reload laid out the page React had just built inside the commit (10-15 ms per
-// reload). A window not measured yet counts as wide, as the first commit always assumed: a wide window then redraws nothing, and a narrow
-// one is redrawn with its panel collapsed in that same step, before the frame paints. Without ResizeObserver (a test DOM) the width is
-// read here, as before.
+// reload). A window not measured yet counts as wide unless the viewport itself is narrow: a wide desktop window redraws nothing, a phone
+// window starts collapsed on frame 1, and a narrow desktop window is redrawn with its panel collapsed in that same step, before the frame
+// paints. Without ResizeObserver (a test DOM) the width is read here, as before.
 export function useRoomNarrow(shell: RefObject<HTMLElement | null>): boolean {
-  const [narrow, setNarrow] = useState(false)
+  const [narrow, setNarrow] = useState(initialNarrow)
   const current = useRef(narrow)
   current.current = narrow
   useLayoutEffect(() => {

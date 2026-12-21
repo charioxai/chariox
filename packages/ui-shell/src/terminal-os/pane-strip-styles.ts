@@ -10,6 +10,9 @@ export const paneStripStyles = `
 .terminal-os .strip-still .strip-inner { transition: none; }
 .terminal-os .strip-pane { position: absolute; display: grid; min-width: 0; min-height: 0; transition: left 200ms cubic-bezier(.2, 0, 0, 1), top 200ms cubic-bezier(.2, 0, 0, 1), width 200ms cubic-bezier(.2, 0, 0, 1), height 200ms cubic-bezier(.2, 0, 0, 1), opacity 160ms ease; }
 .terminal-os .strip-still .strip-pane { transition: none; }
+/* Skip style/layout/paint for off-screen inert panes during initial Room open (strip-still) and continuously on phone viewports. */
+.terminal-os .room-strip.strip-still:not(.strip-over) > .strip-inner > .strip-pane[inert] { content-visibility: hidden; }
+@media (max-width: 700px) { .terminal-os .room-strip:not(.strip-over) > .strip-inner > .strip-pane[inert] { content-visibility: hidden; } }
 .terminal-os .strip-pane > .agent-pane { min-height: 0; }
 .terminal-os .strip-pane.dragging-src { opacity: .35; }
 .terminal-os .strip-pane .agent-head { cursor: grab; }

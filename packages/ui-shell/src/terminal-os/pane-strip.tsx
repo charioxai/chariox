@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room's agent panes laid out as a strip of columns. Each pane is drawn by `renderPane`; this places it, takes the
 // pointer for moving the view and the panes, and zooms the whole strip out for the Overview.
-import { useMemo, useState, type ReactNode } from "react"
+import { memo, useMemo, useState, type ReactNode } from "react"
 
 import { overviewMetrics } from "@chariox/terminal-os-model"
 import { PaneOverview, type OverviewAgent } from "./pane-overview.js"
@@ -19,7 +19,7 @@ function hasSinglePane(layout: RoomStrip["layout"]): boolean {
   return count === 1
 }
 
-export function PaneStrip({ strip, agents, renderPane, label, overviewAgents }: {
+export const PaneStrip = memo(function PaneStrip({ strip, agents, renderPane, label, overviewAgents }: {
   readonly strip: RoomStrip
   /** The agents whose panes the strip draws, in the Room's order. */
   readonly agents: readonly string[]
@@ -71,4 +71,4 @@ export function PaneStrip({ strip, agents, renderPane, label, overviewAgents }: 
       {overview && metrics ? <PaneOverview strip={strip} metrics={metrics} agents={overviewAgents} /> : null}
     </div>
   )
-}
+})

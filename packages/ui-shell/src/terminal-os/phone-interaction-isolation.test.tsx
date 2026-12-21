@@ -6436,3 +6436,73 @@ test("1394 Wave 69: phone overview sheet cards use content-visibility:auto witho
   assert.equal(renders, afterMount + 1, "RoomWindows must re-render when an open room's kernel name changes")
   assert.match(shellHost.textContent ?? "", /Phone Beta/)
 })
+
+test("1394 Wave 70: useRoomNarrow starts collapsed on phone viewports without frame-1 flushSync, off-screen inert strip panes use content-visibility:hidden, and RoomWindow/PaneStrip are memoized", async t => {
+  const { paneStripStyles } = await import("./pane-strip-styles.js")
+  const { PaneStrip } = await import("./pane-strip.js")
+  const { RoomWindow } = await import("./room-window.js")
+  const { useRoomNarrow } = await import("./use-room-narrow.js")
+  const { useRef } = await import("react")
+
+  // 1) Off-screen inert panes skip style/layout/paint during initial Room open (strip-still) and continuously on phone viewports.
+  assert.match(
+    paneStripStyles,
+    /\.room-strip\.strip-still:not\(\.strip-over\)\s*>\s*\.strip-inner\s*>\s*\.strip-pane\[inert\]\s*\{\s*content-visibility:\s*hidden;\s*\}/,
+    "initial strip-still off-screen inert panes must set content-visibility:hidden",
+  )
+  assert.match(
+    paneStripStyles,
+    /@media\s*\(max-width:\s*700px\)\s*\{\s*\.terminal-os\s+\.room-strip:not\(\.strip-over\)\s*>\s*\.strip-inner\s*>\s*\.strip-pane\[inert\]\s*\{\s*content-visibility:\s*hidden;\s*\}\s*\}/,
+    "phone off-screen inert strip panes must set content-visibility:hidden",
+  )
+
+  // 2) RoomWindow and PaneStrip are wrapped in React.memo.
+  assert.equal((RoomWindow as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "RoomWindow must be memoized")
+  assert.equal((PaneStrip as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PaneStrip must be memoized")
+
+  // 3) useRoomNarrow initializes to true on phone viewport widths (<= 455px) so ResizeObserver causes zero extra render on mount.
+  const prevInnerWidth = window.innerWidth
+  const prevRO = window.ResizeObserver
+  let roCallback: ResizeObserverCallback | null = null
+  class FakeRO {
+    constructor(cb: ResizeObserverCallback) { roCallback = cb }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 432 })
+  window.ResizeObserver = FakeRO as unknown as typeof ResizeObserver
+
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: prevInnerWidth })
+    window.ResizeObserver = prevRO
+  })
+
+  const seen: boolean[] = []
+  function Probe() {
+    const ref = useRef<HTMLDivElement>(null)
+    const narrow = useRoomNarrow(ref)
+    seen.push(narrow)
+    return <div ref={ref} data-narrow={String(narrow)} />
+  }
+  await act(async () => root.render(<Probe />))
+  assert.deepEqual(seen, [true], "useRoomNarrow must start narrow on phone viewport on first render")
+
+  // Firing ResizeObserver at phone width 432px must NOT trigger a second render.
+  assert.ok(roCallback, "ResizeObserver must be registered")
+  await act(async () => {
+    roCallback!([{ borderBoxSize: [{ inlineSize: 432 }] } as unknown as ResizeObserverEntry], {} as ResizeObserver)
+  })
+  assert.deepEqual(seen, [true], "ResizeObserver reporting phone width must not force a redundant flushSync render")
+
+  // Resizing to wide (900px) MUST flip narrow to false.
+  await act(async () => {
+    roCallback!([{ borderBoxSize: [{ inlineSize: 900 }] } as unknown as ResizeObserverEntry], {} as ResizeObserver)
+  })
+  assert.deepEqual(seen, [true, false], "ResizeObserver widening past collapse threshold must update narrow to false")
+})
