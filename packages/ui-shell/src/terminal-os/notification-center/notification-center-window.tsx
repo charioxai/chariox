@@ -2,7 +2,7 @@
 // The Notification center (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 4, 9 and 17): the one Inbox merging every listed machine,
 // independent of which machine is currently selected, with per-card origin icon + name, origin & machine filters, Seen tracking on
 // open (24h seen / 7d unseen), Clear per dismissible group + individual Dismiss, and per-App delivery settings.
-import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
 import type { RoomBrowserPage } from "@chariox/terminal-os-model"
 import { personInboxResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 import { useNotificationPreferences } from "../data/use-notification-preferences.js"
@@ -19,6 +19,7 @@ import {
 import { usePersonInboxAppRules, useUnconfirmedInboxes } from "../data/use-notification-center-inbox.js"
 import { subscriptionLink, usePersonSubscriptions, type SubscriptionEntry } from "../data/use-person-subscriptions.js"
 import { useCompact } from "../use-compact.js"
+import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { DictationMenu } from "../dictation-menu.js"
 import { Icon } from "../icon.js"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
@@ -86,6 +87,99 @@ const PHONE_CARD_BATCH_INTERVAL_MS = 24
 const PHONE_CARD_BATCH_STEP = 5
 const PHONE_HIDDEN_TRIM_DELAY_MS = 220
 
+interface NotificationCenterCardActions {
+  readonly change: ReturnType<typeof useInboxCardState>["change"]
+  readonly mute: ReturnType<typeof useInboxMute>
+  readonly answer: ReturnType<typeof useInboxAnswer>
+  readonly passkeys: ReturnType<typeof usePasskeyHub>
+  readonly openRoom: (entry: InboxEntry) => void
+  readonly openPage: (entry: InboxEntry, page: RoomBrowserPage) => void
+  readonly openTargetAndMarkRead: (entry: InboxEntry) => void
+}
+
+/** Memoized per-card wrapper so active toggles and progressive batch flushes skip already-mounted cards (Row 1394). */
+export const NotificationCenterCard = memo(function NotificationCenterCard({ entry, grouped, kernelsById, roomBrowser, hasOpenAssistant, actionsRef }: {
+  readonly entry: InboxEntry
+  readonly grouped: boolean
+  readonly kernelsById: Readonly<Record<string, OutlineKernel | undefined>>
+  readonly roomBrowser: RoomBrowserHost | undefined
+  readonly hasOpenAssistant: boolean
+  readonly actionsRef: RefObject<NotificationCenterCardActions>
+}) {
+  const item = (action: string, label: string, run: () => void) => (close: () => void) => <button key={action} type="button" role="menuitem" className="agent-option-choice" data-action={action} disabled={!entry.answerable} onClick={() => { close(); run() }}>{label}</button>
+  const snooze = [
+    item("snooze-hour", "Snooze for 1 hour", () => void actionsRef.current.change.run([entry], { snoozeUntilMs: Date.now() + 3_600_000 })),
+    item("snooze-tomorrow", "Snooze until tomorrow", () => void actionsRef.current.change.run([entry], { snoozeUntilMs: tomorrowMorning(Date.now()) })),
+  ]
+  const isAssistantCard = entry.card.origin.kind === "assistant" || entry.card.origin.itemTarget?.kind === "open_assistant"
+  const openOrigin = (close: () => void) => isAssistantCard && hasOpenAssistant
+    ? <button key="open-assistant" type="button" role="menuitem" className="agent-option-choice" data-action="open-assistant" onClick={() => { close(); actionsRef.current.openTargetAndMarkRead(entry) }}>Open Assistant</button>
+    : <button key="open-in-room" type="button" role="menuitem" className="agent-option-choice" data-action="open-in-room" onClick={() => { close(); actionsRef.current.openRoom(entry) }}>Open in Room</button>
+  const rowMenu = (items: readonly ((close: () => void) => ReactNode)[]) => <MachineRowMenu label="More for this card">{close => items.map(render => render(close))}</MachineRowMenu>
+  const originBadge = <OriginBadge origin={entry.card.origin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={entry.appIcon} showMachine={!grouped} />
+  if (entry.card.kind === "notice") {
+    const { notice } = entry.card
+    const agent = notice.agentName ?? "this agent"
+    const isAppCard = entry.card.origin.kind === "app"
+      || entry.card.origin.itemTarget?.kind === "open_app"
+      || entry.card.origin.itemTarget?.kind === "open_phone"
+      || entry.card.origin.itemTarget?.kind === "open_messages"
+      || notice.agentId.startsWith("app-notify:")
+    const hasDirectTarget = isAppCard || isAssistantCard
+    const appLabel = entry.card.origin.appName ?? entry.card.origin.label
+    const openAppMenu = (close: () => void) => (
+      <button key="open-app" type="button" role="menuitem" className="agent-option-choice" data-action="open-app" onClick={() => { close(); actionsRef.current.openTargetAndMarkRead(entry) }}>
+        {`Open ${appLabel}`}
+      </button>
+    )
+    const items = [
+      item("dismiss", "Dismiss", () => void actionsRef.current.change.run([entry], { dismiss: true })),
+      item("read", notice.read ? "Mark unread" : "Mark read", () => void actionsRef.current.change.run([entry], { read: !notice.read })),
+      ...snooze,
+      ...(notice.origin === "agent" && entry.card.roomId !== "" ? [item("mute", entry.muted ? `Unmute ${agent}` : `Mute ${agent}`, () => void actionsRef.current.mute.run(entry, !entry.muted))] : []),
+      ...(entry.card.roomId === "" ? (isAppCard ? [openAppMenu] : []) : [openOrigin]),
+    ]
+    const origin = (grouped ? [] : [entry.roomTitle, machineDisplayName(entry.kernel)]).filter(Boolean).join(" · ")
+    return <NoticeRow
+      cardId={entry.card.cardId}
+      notice={notice}
+      origin={origin}
+      originBadge={originBadge}
+      kindLabel={entry.card.origin.kind === "app" ? (entry.card.origin.appName ?? entry.card.origin.label) : undefined}
+      held={!entry.answerable}
+      onOpenLink={() => { if (!notice.read) void actionsRef.current.change.run([entry], { read: true }) }}
+      onMarkRead={() => void actionsRef.current.change.run([entry], { read: true })}
+      onDismiss={() => void actionsRef.current.change.run([entry], { dismiss: true })}
+      onAction={notice.action ? () => { actionsRef.current.openTargetAndMarkRead(entry) } : undefined}
+      onOpenTarget={hasDirectTarget ? () => { actionsRef.current.openTargetAndMarkRead(entry) } : undefined}
+      menu={rowMenu(items)}
+    />
+  }
+  const actions: InteractionActions = {
+    answer: async (_interaction, choiceId, reply) => { if (!(await actionsRef.current.answer.run(entry, choiceId, reply))) throw new Error("The machine did not take your answer. Try again.") },
+    sudo: async () => undefined,
+    passkey: (sessionId, interactionId) => actionsRef.current.passkeys?.show(sessionId, interactionId, entry.kernel.id) ?? false,
+    // Every Inbox card is the person's own, so the live page it asks about is theirs to see; the full tab is in its Room.
+    browser: roomBrowser ? { host: roomBrowser, kernelId: entry.kernel.id, openFullTab: (tabId, generation, interactionId) => actionsRef.current.openPage(entry, { tabId, generation, ...(interactionId ? { interactionId } : {}) }) } : undefined,
+  }
+  const rawInteraction = entry.card.interaction
+  const resolvedCopy = rawInteraction.cardType === "kernel_access_grant"
+    ? resolveAccessCardCopy(rawInteraction.title ?? undefined, rawInteraction.message, entry.kernel.name)
+    : null
+  const interaction = resolvedCopy
+    ? { ...rawInteraction, title: "", message: resolvedCopy.message }
+    : rawInteraction
+  const menu = (_interaction: unknown, overflowActions: readonly ((close: () => void) => ReactNode)[] = []) => rowMenu([
+    ...overflowActions,
+    ...(overflowActions.length ? [() => <hr key="overflow-sep" className="center-menu-divider" />] : []),
+    ...snooze,
+    ...(entry.card.roomId === "kernel-access" ? [] : [openOrigin]),
+  ])
+  const roomName = grouped ? undefined : (entry.roomTitle ?? undefined)
+  const machineName = grouped ? undefined : entry.kernel.name
+  return <InteractionCards roomId={entry.card.roomId} interactions={[interaction]} actions={actions} roomTitle={entry.roomTitle ?? undefined} machineName={entry.kernel.name} held={!entry.answerable} renderCard={ctx => renderCenterInteractionCard(ctx, { origin: originBadge, roomName, machineName, held: !entry.answerable, actions, menu })} />
+})
+
 export const NotificationCenterWindow = memo(function NotificationCenterWindow({ navigator, kernels, machines, entries, openRoom, openPage, openTurn, roomBrowser, notify, storage, principal = null, active = true }: {
   readonly navigator: Navigator
   readonly kernels: readonly OutlineKernel[]
@@ -102,6 +196,8 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
 }) {
   const phone = useCompact()
   useHeadStyle("notification-center", notificationCenterHeadStyles)
+  const viewRef = useRef<HTMLDivElement | null>(null)
+  useFastTouchTap(viewRef, Boolean(phone && active), ".view-tab, .center-filter-menu-button, .center-group-toggle", ".window-body")
   const listRef = useRef<HTMLDivElement | null>(null)
   const scrollTopRef = useRef(0)
   const activeRef = useRef(active)
@@ -334,82 +430,21 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
       void change.run([entry], { read: true })
     }
   }
+  const cardActionsRef = useRef<NotificationCenterCardActions>({ change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead })
+  cardActionsRef.current = { change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead }
+  const hasOpenAssistant = Boolean(openAssistant)
 
-  const card = (entry: InboxEntry) => {
-    const item = (action: string, label: string, run: () => void) => (close: () => void) => <button key={action} type="button" role="menuitem" className="agent-option-choice" data-action={action} disabled={!entry.answerable} onClick={() => { close(); run() }}>{label}</button>
-    const snooze = [
-      item("snooze-hour", "Snooze for 1 hour", () => void change.run([entry], { snoozeUntilMs: Date.now() + 3_600_000 })),
-      item("snooze-tomorrow", "Snooze until tomorrow", () => void change.run([entry], { snoozeUntilMs: tomorrowMorning(Date.now()) })),
-    ]
-    const isAssistantCard = entry.card.origin.kind === "assistant" || entry.card.origin.itemTarget?.kind === "open_assistant"
-    const openOrigin = (close: () => void) => isAssistantCard && openAssistant
-      ? <button key="open-assistant" type="button" role="menuitem" className="agent-option-choice" data-action="open-assistant" onClick={() => { close(); openTargetAndMarkRead(entry) }}>Open Assistant</button>
-      : <button key="open-in-room" type="button" role="menuitem" className="agent-option-choice" data-action="open-in-room" onClick={() => { close(); openRoom(entry) }}>Open in Room</button>
-    const rowMenu = (items: readonly ((close: () => void) => ReactNode)[]) => <MachineRowMenu label="More for this card">{close => items.map(render => render(close))}</MachineRowMenu>
-    const originBadge = <OriginBadge origin={entry.card.origin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={entry.appIcon} showMachine={!grouped} />
-    if (entry.card.kind === "notice") {
-      const { notice } = entry.card
-      const agent = notice.agentName ?? "this agent"
-      const isAppCard = entry.card.origin.kind === "app"
-        || entry.card.origin.itemTarget?.kind === "open_app"
-        || entry.card.origin.itemTarget?.kind === "open_phone"
-        || entry.card.origin.itemTarget?.kind === "open_messages"
-        || notice.agentId.startsWith("app-notify:")
-      const hasDirectTarget = isAppCard || isAssistantCard
-      const appLabel = entry.card.origin.appName ?? entry.card.origin.label
-      const openAppMenu = (close: () => void) => (
-        <button key="open-app" type="button" role="menuitem" className="agent-option-choice" data-action="open-app" onClick={() => { close(); openTargetAndMarkRead(entry) }}>
-          {`Open ${appLabel}`}
-        </button>
-      )
-      const items = [
-        item("dismiss", "Dismiss", () => void change.run([entry], { dismiss: true })),
-        item("read", notice.read ? "Mark unread" : "Mark read", () => void change.run([entry], { read: !notice.read })),
-        ...snooze,
-        ...(notice.origin === "agent" && entry.card.roomId !== "" ? [item("mute", entry.muted ? `Unmute ${agent}` : `Mute ${agent}`, () => void mute.run(entry, !entry.muted))] : []),
-        ...(entry.card.roomId === "" ? (isAppCard ? [openAppMenu] : []) : [openOrigin]),
-      ]
-      const origin = (grouped ? [] : [entry.roomTitle, machineDisplayName(entry.kernel)]).filter(Boolean).join(" · ")
-      return <NoticeRow
-        key={entry.key}
-        cardId={entry.card.cardId}
-        notice={notice}
-        origin={origin}
-        originBadge={originBadge}
-        kindLabel={entry.card.origin.kind === "app" ? (entry.card.origin.appName ?? entry.card.origin.label) : undefined}
-        held={!entry.answerable}
-        onOpenLink={() => { if (!notice.read) void change.run([entry], { read: true }) }}
-        onMarkRead={() => void change.run([entry], { read: true })}
-        onDismiss={() => void change.run([entry], { dismiss: true })}
-        onAction={notice.action ? () => { openTargetAndMarkRead(entry) } : undefined}
-        onOpenTarget={hasDirectTarget ? () => { openTargetAndMarkRead(entry) } : undefined}
-        menu={rowMenu(items)}
-      />
-    }
-    const actions: InteractionActions = {
-      answer: async (_interaction, choiceId, reply) => { if (!(await answer.run(entry, choiceId, reply))) throw new Error("The machine did not take your answer. Try again.") },
-      sudo: async () => undefined,
-      passkey: (sessionId, interactionId) => passkeys?.show(sessionId, interactionId, entry.kernel.id) ?? false,
-      // Every Inbox card is the person's own, so the live page it asks about is theirs to see; the full tab is in its Room.
-      browser: roomBrowser ? { host: roomBrowser, kernelId: entry.kernel.id, openFullTab: (tabId, generation, interactionId) => openPage(entry, { tabId, generation, ...(interactionId ? { interactionId } : {}) }) } : undefined,
-    }
-    const rawInteraction = entry.card.interaction
-    const resolvedCopy = rawInteraction.cardType === "kernel_access_grant"
-      ? resolveAccessCardCopy(rawInteraction.title ?? undefined, rawInteraction.message, entry.kernel.name)
-      : null
-    const interaction = resolvedCopy
-      ? { ...rawInteraction, title: "", message: resolvedCopy.message }
-      : rawInteraction
-    const menu = (_interaction: unknown, overflowActions: readonly ((close: () => void) => ReactNode)[] = []) => rowMenu([
-      ...overflowActions,
-      ...(overflowActions.length ? [() => <hr key="overflow-sep" className="center-menu-divider" />] : []),
-      ...snooze,
-      ...(entry.card.roomId === "kernel-access" ? [] : [openOrigin]),
-    ])
-    const roomName = grouped ? undefined : (entry.roomTitle ?? undefined)
-    const machineName = grouped ? undefined : entry.kernel.name
-    return <InteractionCards key={entry.key} roomId={entry.card.roomId} interactions={[interaction]} actions={actions} roomTitle={entry.roomTitle ?? undefined} machineName={entry.kernel.name} held={!entry.answerable} renderCard={ctx => renderCenterInteractionCard(ctx, { origin: originBadge, roomName, machineName, held: !entry.answerable, actions, menu })} />
-  }
+  const card = (entry: InboxEntry) => (
+    <NotificationCenterCard
+      key={entry.key}
+      entry={entry}
+      grouped={grouped}
+      kernelsById={kernelsById}
+      roomBrowser={roomBrowser}
+      hasOpenAssistant={hasOpenAssistant}
+      actionsRef={cardActionsRef}
+    />
+  )
 
   const clearableEntries = (items: readonly InboxEntry[]) => items.filter(entry => entry.card.kind === "notice" && entry.answerable)
 
@@ -461,11 +496,12 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   }
 
   const hasActiveFilter = effectiveMachineFilter !== "all" || originFilter !== "all"
+  const inboxWaitingCount = useMemo(() => waitingCount(visibleEntries), [visibleEntries])
 
-  return <div className="machines-view workflow-settings center-view" data-notification-center {...cachedViewMarks("notifications", inboxReady)}>
+  return <div ref={viewRef} className="machines-view workflow-settings center-view" data-notification-center {...cachedViewMarks("notifications", inboxReady)}>
     {Inbox ? <Inbox kernels={kernels} onChange={setExtraCards} /> : null}
     <div className="view-tabs machines-tabs"><div className="machines-tablist" role="tablist" aria-label="Notification center">
-      <button type="button" className="view-tab" role="tab" data-center-tab="inbox" aria-selected={tab === "inbox"} onClick={() => { setOpenFilter(null); setTab("inbox") }}><span>Inbox</span>{waitingCount(visibleEntries) ? <small className="nav-row-count">{waitingCount(visibleEntries)}</small> : null}</button>
+      <button type="button" className="view-tab" role="tab" data-center-tab="inbox" aria-selected={tab === "inbox"} onClick={() => { setOpenFilter(null); setTab("inbox") }}><span>Inbox</span>{inboxWaitingCount ? <small className="nav-row-count">{inboxWaitingCount}</small> : null}</button>
       <button type="button" className="view-tab" role="tab" data-center-tab="subscriptions" aria-selected={tab === "subscriptions"} onClick={() => { setOpenFilter(null); setTab("subscriptions") }}><span>Subscriptions</span></button>
       <button type="button" className="view-tab" role="tab" data-center-tab="sources" aria-selected={tab === "sources"} onClick={() => { setOpenFilter(null); setTab("sources"); setSources({ kind: "list" }) }}><span>Sources</span></button></div>
       {tab === "sources" ? <button type="button" className="window-action machines-action" aria-label="New source" data-tooltip="New source" data-phone-section="new-source" data-action="new-source" aria-pressed={sources.kind !== "list"} onClick={() => setSources(sources.kind === "list" ? { kind: "prompt" } : { kind: "list" })}><Icon name="plus" /></button> : null}

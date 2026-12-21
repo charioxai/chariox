@@ -3460,3 +3460,141 @@ test("1394 Wave 50: empty locateAudibleSources, useAgentsPanel state, and Notifi
   assert.equal(observed.length, 2)
   assert.equal(observed[0], observed[1], "useAgentsPanel must return a referentially stable state object across unrelated parent rerenders")
 })
+
+test("1394 Wave 51: NotificationCenterCard is memoized and phone NotificationCenterWindow fast-taps tabs, filters, and group toggle", async t => {
+  const { NotificationCenterWindow, NotificationCenterCard } = await import("./notification-center/notification-center-window.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+
+  assert.equal((NotificationCenterCard as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "NotificationCenterCard must be memoized")
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  host.className = "window-body"
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  const kernel = {
+    id: "k1",
+    name: "Phone",
+    machineName: "OnePlus 6",
+    shared: false,
+    availability: { listed: true, state: "ready" as const },
+    connectivity: { state: "connected", protocol: 1041 },
+    projects: [],
+  } as unknown as Parameters<typeof NotificationCenterWindow>[0]["kernels"][number]
+  const navigator = {
+    data: {
+      subscribe: () => () => {},
+      view: () => undefined,
+      invalidate() {},
+      command: async () => ({ ok: true }),
+    },
+    forKernel: () => undefined,
+  } as unknown as Parameters<typeof NotificationCenterWindow>[0]["navigator"]
+  const entries = Array.from({ length: 4 }, (_, idx) => ({
+    key: `k1:n-${idx}`,
+    kernel,
+    roomTitle: "Desk",
+    appIcon: null,
+    answerable: true,
+    muted: false,
+    reconnecting: false,
+    card: {
+      kind: "notice" as const,
+      cardId: `n-${idx}`,
+      roomId: "r1",
+      origin: { kind: "room_agent" as const, label: "Agent", appId: null, appName: null, agentId: "a1", agentName: "Agent", roomTitle: "Desk", itemTarget: null },
+      notice: {
+        id: `n-${idx}`,
+        cardType: "agent_notice",
+        origin: "agent" as const,
+        agentId: "a1",
+        agentName: "Agent",
+        title: `Notice ${idx}`,
+        body: null,
+        link: null,
+        read: false,
+        seenAtMs: 1,
+        createdAtMs: Date.now() - idx * 60_000,
+        folded: 0,
+        action: null,
+      },
+    },
+  })) as unknown as Parameters<typeof NotificationCenterWindow>[0]["entries"]
+
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <NotificationCenterWindow
+        navigator={navigator}
+        kernels={[kernel]}
+        machines={undefined}
+        entries={entries}
+        openRoom={() => {}}
+        openPage={() => {}}
+        openTurn={() => {}}
+        roomBrowser={undefined}
+        notify={() => {}}
+        active
+      />
+    </DataProvider>,
+  ))
+
+  const fireTouch = (target: HTMLElement, type: string, x: number, y: number, idNum: number) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const listTouches = [{ clientX: x, clientY: y, identifier: idNum }]
+    Object.assign(ev, { touches: type === "touchend" ? [] : listTouches, changedTouches: listTouches })
+    target.dispatchEvent(ev)
+    return ev.defaultPrevented
+  }
+
+  // Group toggle fast-taps synchronously on clean touchend.
+  const groupBtn = host.querySelector<HTMLButtonElement>(".center-group-toggle")!
+  assert.ok(groupBtn, "expected phone group toggle button")
+  assert.equal(groupBtn.getAttribute("aria-pressed"), "false")
+  let prevented = false
+  await act(async () => {
+    fireTouch(groupBtn, "touchstart", 200, 120, 61)
+    prevented = fireTouch(groupBtn, "touchend", 201, 121, 61)
+  })
+  assert.equal(prevented, true, "group toggle must suppress delayed compatibility click on clean touchend")
+  assert.equal(groupBtn.getAttribute("aria-pressed"), "true", "group toggle must flip synchronously on fast touch tap")
+
+  // Scrolling .window-body cancels fast touch tap on filter button.
+  const machineBtn = host.querySelector<HTMLButtonElement>('[data-filter-menu="machine"]')!
+  let bodyScrollTop = 0
+  Object.defineProperty(host, "scrollTop", { configurable: true, get: () => bodyScrollTop, set: v => { bodyScrollTop = v } })
+  await act(async () => {
+    fireTouch(machineBtn, "touchstart", 80, 120, 62)
+    bodyScrollTop = 28
+    prevented = fireTouch(machineBtn, "touchend", 80, 120, 62)
+  })
+  assert.equal(prevented, false, "scrolling .window-body must cancel fast touch tap on filter button")
+  assert.equal(machineBtn.getAttribute("aria-expanded"), "false")
+
+  // Switching tab via .view-tab fast-taps synchronously on clean touchend.
+  const sourcesTab = host.querySelector<HTMLButtonElement>('[data-center-tab="sources"]')!
+  await act(async () => {
+    fireTouch(sourcesTab, "touchstart", 300, 70, 63)
+    prevented = fireTouch(sourcesTab, "touchend", 301, 71, 63)
+  })
+  assert.equal(prevented, true, "Notification center tab must suppress delayed compatibility click on clean touchend")
+  assert.equal(sourcesTab.getAttribute("aria-selected"), "true", "Sources tab must activate synchronously on fast touch tap")
+})
