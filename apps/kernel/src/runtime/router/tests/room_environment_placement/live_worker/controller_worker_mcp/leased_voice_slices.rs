@@ -46,7 +46,7 @@ async fn leased_voice_slices_scenario() {
     .unwrap();
     dispatch_json(
         &fixture.home,
-        json!({"Dictation": {"command": {"op": "set_language", "language": "fr"}}}),
+        json!({"Dictation": {"command": {"op": "set_languages", "languages": ["fr"], "auto_detect": false}}}),
     )
     .await
     .unwrap();
@@ -71,7 +71,7 @@ async fn leased_voice_slices_scenario() {
     .unwrap();
     dispatch_json(
         &worker,
-        json!({"Dictation": {"command": {"op": "set_language", "language": "de"}}}),
+        json!({"Dictation": {"command": {"op": "set_languages", "languages": ["de"], "auto_detect": false}}}),
     )
     .await
     .unwrap();
@@ -152,7 +152,8 @@ async fn leased_voice_slices_scenario() {
             .await
             .unwrap();
     assert_eq!(
-        worker_dict_still_de["Dictation"]["result"]["status"]["language"], "de",
+        worker_dict_still_de["Dictation"]["result"]["status"]["languages"],
+        json!(["de"]),
         "worker dictation settings must never be mutated by a leased agent's home call"
     );
 
@@ -189,8 +190,8 @@ async fn leased_voice_slices_scenario() {
         "openai"
     );
     assert_eq!(
-        home_voice.payload["dictation"]["Dictation"]["result"]["status"]["language"],
-        "fr"
+        home_voice.payload["dictation"]["Dictation"]["result"]["status"]["languages"],
+        json!(["fr"])
     );
     assert_eq!(
         home_voice.payload["voice"]["Voice"]["result"]["status"]["service"],
@@ -211,13 +212,16 @@ async fn leased_voice_slices_scenario() {
     )
     .await
     .unwrap();
-    assert_eq!(home_dict["Dictation"]["result"]["status"]["language"], "es");
+    assert_eq!(
+        home_dict["Dictation"]["result"]["status"]["languages"],
+        json!(["es"])
+    );
     let worker_dict = dispatch_json(&worker, json!({"Dictation": {"command": {"op": "status"}}}))
         .await
         .unwrap();
     assert_eq!(
-        worker_dict["Dictation"]["result"]["status"]["language"],
-        "de"
+        worker_dict["Dictation"]["result"]["status"]["languages"],
+        json!(["de"])
     );
 
     let home_slices = Box::pin(home_for_leased.dispatch_forwarded_meta_runtime_tool_call(
