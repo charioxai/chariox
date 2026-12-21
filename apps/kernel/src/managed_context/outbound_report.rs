@@ -99,6 +99,19 @@ pub(super) struct ReportTarget {
     managed_environment: bool,
 }
 
+/// Controls whether a transient `CopyBlock::Stopped` failure is reported to Cloud immediately or
+/// deferred while an automatic retry driver (such as `agent_machine_install`) is still retrying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReportPolicy {
+    /// Report every failure immediately (direct / interactive transfers).
+    Immediate,
+    /// Suppress transient `CopyBlock::Stopped` while retries remain; terminal and explicit blocks
+    /// (`not_copyable`, `needs_vault`, `source_locked`, `source_unreachable`) still report at once.
+    DeferTransientStopped,
+    /// Report only a deferred `CopyBlock::Stopped` after automatic retries exhaust.
+    DeferredStoppedOnly,
+}
+
 impl ReportTarget {
     pub(super) fn new(
         config: &DaemonConfig,
@@ -116,14 +129,31 @@ impl ReportTarget {
         }
     }
 
-    /// The failed copy's outcome, read now and logged with its full error; `None` when the copy did not fail or has no machine row.
-    pub(super) fn capture(self) -> Option<FailedCopy> {
+    /// The failed copy's outcome, read now and logged with its full error; `None` when the copy
+    /// did not fail, has no machine row, or is deferred by `policy`.
+    pub(super) fn capture(self, policy: ReportPolicy) -> Option<FailedCopy> {
         let status = self.store.get(&self.context_id)?;
         if !self.managed_environment || status.phase != ManagedContextOutboundOperationPhase::Failed
         {
             return None;
         }
         let block = CopyBlock::of(&status);
+        match policy {
+            ReportPolicy::DeferTransientStopped if block == CopyBlock::Stopped => {
+                tracing::info!(
+                    context_id = %self.context_id,
+                    environment_id = %self.environment_id,
+                    code = status.failure_code.as_deref().unwrap_or("unknown"),
+                    message = status.failure_message.as_deref().unwrap_or(""),
+                    "managed context copy hit a retryable error; deferring Cloud stopped report while retries continue"
+                );
+                return None;
+            }
+            ReportPolicy::DeferredStoppedOnly if block != CopyBlock::Stopped => {
+                return None;
+            }
+            _ => {}
+        }
         tracing::warn!(
             context_id = %self.context_id,
             environment_id = %self.environment_id,
@@ -300,7 +330,7 @@ mod tests {
             (headers, String::from_utf8(body).unwrap())
         });
         ReportTarget::new(&config, &store, &ticket)
-            .capture()
+            .capture(ReportPolicy::Immediate)
             .expect("the copy failed")
             .send()
             .await;
@@ -318,5 +348,78 @@ mod tests {
             !body.to_string().contains("LFS"),
             "the error text stays in the kernel log"
         );
+    }
+
+    #[test]
+    fn defer_transient_stopped_suppresses_only_retryable_stopped_until_exhausted() {
+        let config = DaemonConfig::for_tests();
+        let ticket = ManagedContextTransferTicket {
+            environment_id: "environment-1".to_string(),
+            context_plan: ManagedKernelContextPlan::source_project_for_tests(
+                "context-1",
+                "realm-1",
+                &config.daemon_id,
+                &public_key_thumbprint(&config.relay_public_key),
+                "project-1",
+            ),
+            target: ManagedContextTransferTarget {
+                relay_realm_id: "realm-1".to_string(),
+                machine_id: "target-machine".to_string(),
+                kernel_id: "target-kernel".to_string(),
+                key_thumbprint: public_key_thumbprint("target-key"),
+                relay_public_key: "target-key".to_string(),
+            },
+        };
+        let store = ManagedContextOutboundOperationStore::default();
+        store
+            .start(
+                "context-1",
+                &ticket.context_plan.package_binding().plan_digest,
+                false,
+                1,
+            )
+            .unwrap();
+
+        // Transient retryable Stopped is suppressed while retries continue and reported on exhaustion.
+        for code in [
+            Some("target_import_failed"),
+            Some("managed_context_target_stopped"),
+        ] {
+            store.update("context-1", |status| *status = failed(code, true));
+            assert!(
+                ReportTarget::new(&config, &store, &ticket)
+                    .capture(ReportPolicy::DeferTransientStopped)
+                    .is_none(),
+                "transient retryable {code:?} must be deferred during active retries"
+            );
+            let exhausted = ReportTarget::new(&config, &store, &ticket)
+                .capture(ReportPolicy::DeferredStoppedOnly)
+                .expect("exhausted transient retryable failure must report stopped");
+            assert_eq!(exhausted.block, CopyBlock::Stopped);
+        }
+
+        // Terminal refusals and explicit blocks still report immediately and never duplicate on exhaustion.
+        for (code, retryable, expected) in [
+            (Some("target_import_failed"), false, CopyBlock::NotCopyable),
+            (Some("target_vault_locked"), true, CopyBlock::NeedsVault),
+            (Some(SOURCE_VAULT_LOCKED), true, CopyBlock::SourceLocked),
+            (
+                Some(SOURCE_CLOUD_UNREACHABLE),
+                true,
+                CopyBlock::SourceUnreachable,
+            ),
+        ] {
+            store.update("context-1", |status| *status = failed(code, retryable));
+            let immediate = ReportTarget::new(&config, &store, &ticket)
+                .capture(ReportPolicy::DeferTransientStopped)
+                .expect("terminal/explicit block must report immediately");
+            assert_eq!(immediate.block, expected);
+            assert!(
+                ReportTarget::new(&config, &store, &ticket)
+                    .capture(ReportPolicy::DeferredStoppedOnly)
+                    .is_none(),
+                "already-reported block {expected:?} must not report again on exhaustion"
+            );
+        }
     }
 }

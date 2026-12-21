@@ -788,8 +788,10 @@ fn a_failed_provider_check_leaves_no_profile_folder_or_session_files_on_the_targ
     assert!(
         matches!(
             failed,
-            DaemonError::LocalTransport {
+            DaemonError::ManagedContext {
+                code: "provider_account_login_check_unavailable",
                 operation: "verify provider account login",
+                retryable: true,
                 ..
             }
         ),
@@ -1829,8 +1831,10 @@ fn a_retry_after_a_rollback_that_left_files_behind_imports_the_same_package() {
     assert!(
         matches!(
             retried,
-            DaemonError::LocalTransport {
+            DaemonError::ManagedContext {
+                code: "provider_account_login_check_unavailable",
                 operation: "verify provider account login",
+                retryable: true,
                 ..
             }
         ),
@@ -1871,5 +1875,94 @@ fn a_retry_after_a_rollback_that_left_files_behind_imports_the_same_package() {
         leftovers().is_empty(),
         "nothing stays on disk: {:?}",
         leftovers()
+    );
+}
+
+#[test]
+fn provider_check_distinguishes_rejected_login_from_inconclusive_check() {
+    crate::test_support::isolated_env_test!();
+    let transfer = Transfer::new("provider-check-rejected-vs-inconclusive");
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    let exported = transfer.export("context-provider-check-classification", &[&profile_id]);
+
+    let executable = PathBuf::from(std::env::var_os("CHARIOX_CLAUDE_BIN").expect("test claude"));
+    let working_check = fs::read_to_string(&executable).expect("read the test claude executable");
+    let write_check_response = |response: &str, exit_code: u8| {
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = --version ]; then echo 2.2.0; exit 0; fi\n\
+             if [ \"$1\" = -p ]; then\n\
+               printf '%s\\n' '{response}'\n\
+               exit {exit_code}\n\
+             fi\n\
+             while IFS= read -r line; do :; done\n"
+        );
+        fs::write(&executable, script).expect("rewrite the test claude executable");
+    };
+
+    // 1. HTTP 401 rejected login must be a non-retryable terminal refusal, not transport_error.
+    write_check_response(
+        r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"api_error_status":401,"usage":{"output_tokens":0},"result":"API Error: 401 Invalid authentication credentials"}"#,
+        1,
+    );
+    let rejected = transfer
+        .apply(&exported)
+        .expect_err("a rejected login must fail the import");
+    assert!(
+        matches!(
+            rejected,
+            DaemonError::ManagedContext {
+                code: "provider_account_login_rejected",
+                operation: "verify provider account login",
+                retryable: false,
+                ..
+            }
+        ),
+        "HTTP 401 rejected login must return non-retryable provider_account_login_rejected, got {rejected:?}"
+    );
+    assert!(
+        transfer
+            .target
+            .registry
+            .get(OWNER, "claude", &profile_id)
+            .is_err(),
+        "rejected login leaves no registered profile"
+    );
+    assert!(
+        transfer.target.vault_token(&profile_id).is_none(),
+        "rejected login writes no Vault credential"
+    );
+
+    // 2. HTTP 529 inconclusive check must remain retryable with its own distinct code.
+    write_check_response(
+        r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"api_error_status":529,"usage":{"output_tokens":0},"result":"API Error: 529 Overloaded"}"#,
+        1,
+    );
+    let inconclusive = transfer
+        .apply(&exported)
+        .expect_err("an inconclusive check must fail the import");
+    assert!(
+        matches!(
+            inconclusive,
+            DaemonError::ManagedContext {
+                code: "provider_account_login_check_unavailable",
+                operation: "verify provider account login",
+                retryable: true,
+                ..
+            }
+        ),
+        "HTTP 529 inconclusive check must return retryable provider_account_login_check_unavailable, got {inconclusive:?}"
+    );
+
+    // 3. Once the provider check recovers, retrying the same package succeeds.
+    fs::write(&executable, working_check).expect("restore working test claude");
+    transfer
+        .apply(&exported)
+        .expect("retrying after an inconclusive check succeeds once verified");
+    assert_eq!(
+        transfer.target.vault_token(&profile_id).as_deref(),
+        Some(FIRST_TOKEN)
     );
 }

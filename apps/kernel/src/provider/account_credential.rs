@@ -277,14 +277,18 @@ pub(crate) fn verify_account_login(
     environment.insert(CLAUDE_OAUTH_TOKEN_ENV.into(), secret.trim().into());
     let checked = super::resolve_claude_executable().and_then(|executable| {
         super::verify_claude_setup_token(&executable, &environment).map_err(|error| match error {
-            super::ClaudeCredentialCheckError::Rejected => DaemonError::LocalTransport {
+            super::ClaudeCredentialCheckError::Rejected => DaemonError::ManagedContext {
+                code: "provider_account_login_rejected",
                 operation: "verify provider account login",
                 message: "the provider rejected this login; sign in to the account again"
                     .to_string(),
+                retryable: false,
             },
-            super::ClaudeCredentialCheckError::Inconclusive(_) => DaemonError::LocalTransport {
+            super::ClaudeCredentialCheckError::Inconclusive(_) => DaemonError::ManagedContext {
+                code: "provider_account_login_check_unavailable",
                 operation: "verify provider account login",
                 message: "the provider could not check this login yet; try again".to_string(),
+                retryable: true,
             },
         })
     });
