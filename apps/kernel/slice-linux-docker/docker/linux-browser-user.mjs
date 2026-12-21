@@ -3,7 +3,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { constants, readFileSync } from 'node:fs';
-import { lstat, mkdir, open, readdir, readlink, realpath, rename } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, readlink, realpath, rename, unlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { browserUserMessages } from './kernel-browser-error-label.mjs';
@@ -29,7 +29,8 @@ export async function ensureBrowserAccount(run = execute) {
   const lookup = async () => {
     const {stdout} = await run('/usr/bin/getent', ['passwd', browserAccount], {timeout:5000});
     const fields = stdout.trim().split(':');
-    const uid = Number(fields[2]), gid = Number(fields[3]);
+    const validId = raw => /^[1-9][0-9]*$/.test(raw);
+    const uid = validId(fields[2]) ? Number(fields[2]) : NaN, gid = validId(fields[3]) ? Number(fields[3]) : NaN;
     if (fields.length !== 7 || fields[0] !== browserAccount || ![uid,gid].every(n=>Number.isSafeInteger(n)&&n>0) || !['/usr/sbin/nologin','/sbin/nologin','/bin/false'].includes(fields[6])) throw browserUserFailure();
     return Object.freeze({uid,gid});
   };
@@ -62,8 +63,13 @@ const rootDigest=root=>createHash('sha256').update(root).digest('hex');
 async function writeOwnerRecord(directory, root) {
   const file=path.join(directory,ownerRecord), temporary=`${file}.${process.pid}.tmp`;
   const handle=await open(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_TRUNC|constants.O_NOFOLLOW,0o600);
-  try { await handle.chmod(0o600); await handle.writeFile(JSON.stringify({version:1,root})); } finally { await handle.close(); }
-  await rename(temporary,file);
+  try {
+    try { await handle.chmod(0o600); await handle.writeFile(JSON.stringify({version:1,root})); } finally { await handle.close(); }
+    await rename(temporary,file);
+  } catch (error) {
+    await unlink(temporary).catch(()=>{});
+    throw error;
+  }
 }
 // A record counts only if it is a regular file of the kernel's account, not a
 // link, and names a root that hashes to this very dir.
@@ -79,8 +85,9 @@ async function recordedRoot(directory, owner) {
 }
 async function profileInUse(directory) {
   const lock=await readlink(path.join(directory,'profile','SingletonLock')).catch(()=>'');
-  const pid=Number(lock.slice(lock.lastIndexOf('-')+1));
-  if(!lock||!Number.isSafeInteger(pid)||pid<=1)return false;
+  const match=/-([1-9][0-9]*)$/.exec(lock);
+  const pid=match?Number(match[1]):NaN;
+  if(!Number.isSafeInteger(pid)||pid<=1)return false;
   try { process.kill(pid,0); return true; } catch (error) { return error.code==='EPERM'; }
 }
 // The browser account owns the profile trees (and every kernel's Chromium runs

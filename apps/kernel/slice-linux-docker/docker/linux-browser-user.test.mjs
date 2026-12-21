@@ -157,6 +157,30 @@ test('row 61 U3 a missing, forged or foreign record never removes a dir',async t
  }finally{await rm(top,{recursive:true,force:true});}
 });
 
+test('row 1449: malformed SingletonLock without host-pid delimiter does not block reclaim and failed owner.json rename cleans tmp', async () => {
+ const { top, base, kernel } = await reclaimFixture();
+ try {
+  const a = await kernel('home-malformed-lock');
+  const profile = await a.user.directory('profile');
+  // A symlink without Chromium's "<host>-<pid>" format must not be treated as a live process lock.
+  await symlink(String(process.pid), nodePath.join(profile, 'SingletonLock'));
+  await rm(nodePath.join(top, 'home-malformed-lock'), { recursive: true });
+  const swept = await sweepBrowserHomes(base, { owner: me.uid });
+  assert.deepEqual(swept.removed, [nodePath.basename(a.dir)]);
+
+  // If owner.json is a directory so rename(tmp, owner.json) fails, prepare() must clean up owner.json.<pid>.tmp.
+  const bRoot = nodePath.join(top, 'home-bad-owner', 'state', 'kernel-browser', 'k');
+  await mkdirP(bRoot, { recursive: true });
+  const bUser = new LinuxBrowserUser(bRoot, me, base, { owner: me.uid, group: me.gid });
+  await mkdirP(nodePath.join(bUser.root, 'owner.json'), { recursive: true });
+  await assert.rejects(bUser.prepare(), { code: 'browser_user_unavailable' });
+  const leftover = (await readdir(bUser.root)).filter(name => name.endsWith('.tmp'));
+  assert.deepEqual(leftover, [], 'failed writeOwnerRecord must unlink its temporary file');
+ } finally {
+  await rm(top, { recursive: true, force: true });
+ }
+});
+
 test('row 61 U4 reclaiming never follows a symlink inside the browser dir',async()=>{
  const {top,base,kernel}=await reclaimFixture();
  try{
