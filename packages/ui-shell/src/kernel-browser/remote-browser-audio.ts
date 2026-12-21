@@ -208,6 +208,16 @@ export function createWebCodecsOpusAudioPlayer(): RemoteBrowserAudioPlayer {
     resumeContext(ctx)
   }
 
+  const releaseContext = () => {
+    detachUnlock()
+    nextStartRef.value = -1
+    if (ctx) {
+      const closing = ctx
+      ctx = null
+      void closing.close().catch(() => {})
+    }
+  }
+
   const ensureContext = (sampleRateHz: number): AudioContext | null => {
     if (closed) return null
     if (!ctx) {
@@ -236,29 +246,33 @@ export function createWebCodecsOpusAudioPlayer(): RemoteBrowserAudioPlayer {
       configuredKey = ""
       return
     }
-    const nextDecoder = new DecoderCtor({
-      output: audioData => {
-        try {
-          if (closed || !ctx) return
-          if (ctx.state !== "running") {
-            resumeContext(ctx)
-            return
-          }
-          detachUnlock()
-          scheduleAudioData(ctx, audioData, nextStartRef)
-        } finally {
-          audioData.close()
-        }
-      },
-      error: () => {
-        configuredKey = ""
-        if (decoder === nextDecoder) {
-          try { if (nextDecoder.state !== "closed") nextDecoder.close() } catch { /* already closed */ }
-          decoder = null
-        }
-      },
-    })
+    let nextDecoder: AudioDecoder | null = null
     try {
+      nextDecoder = new DecoderCtor({
+        output: audioData => {
+          try {
+            if (closed || !ctx || decoder !== nextDecoder) return
+            if (ctx.state !== "running") {
+              resumeContext(ctx)
+              return
+            }
+            detachUnlock()
+            scheduleAudioData(ctx, audioData, nextStartRef)
+          } finally {
+            audioData.close()
+          }
+        },
+        error: () => {
+          if (nextDecoder) {
+            try { if (nextDecoder.state !== "closed") nextDecoder.close() } catch { /* already closed */ }
+          }
+          if (decoder === nextDecoder || decoder === null) {
+            decoder = null
+            configuredKey = ""
+            releaseContext()
+          }
+        },
+      })
       nextDecoder.configure({
         codec: config.codec,
         sampleRate: config.sampleRateHz,
@@ -267,7 +281,11 @@ export function createWebCodecsOpusAudioPlayer(): RemoteBrowserAudioPlayer {
       decoder = nextDecoder
     } catch {
       configuredKey = ""
-      try { if (nextDecoder.state !== "closed") nextDecoder.close() } catch { /* already closed */ }
+      decoder = null
+      if (nextDecoder) {
+        try { if (nextDecoder.state !== "closed") nextDecoder.close() } catch { /* already closed */ }
+      }
+      releaseContext()
     }
   }
 
@@ -291,17 +309,12 @@ export function createWebCodecsOpusAudioPlayer(): RemoteBrowserAudioPlayer {
     stop() {
       if (closed) return
       closed = true
-      detachUnlock()
       configuredKey = ""
       if (decoder) {
         try { if (decoder.state !== "closed") decoder.close() } catch { /* already closed */ }
         decoder = null
       }
-      if (ctx) {
-        const closing = ctx
-        ctx = null
-        void closing.close().catch(() => {})
-      }
+      releaseContext()
     },
   }
 }
@@ -409,16 +422,29 @@ function reconcileKernelAudio(kernelId: KernelId): void {
     player: null,
     localOnly: false,
   }
+  let sessionStopped = false
+  let unsubscribeFeed: (() => void) | null = null
+  const teardownSession = () => {
+    if (sessionStopped) return
+    sessionStopped = true
+    if (coordinator.active === session) coordinator.active = null
+    session.player?.stop()
+    session.player = null
+    const stop = unsubscribeFeed
+    unsubscribeFeed = null
+    stop?.()
+  }
+  session.stopFeed = teardownSession
   coordinator.active = session
   const createPlayer = winner.participant.createPlayer
 
-  session.stopFeed = winner.participant.watchKernelFeed(
+  const unsub = winner.participant.watchKernelFeed(
     kernelId,
     BROWSER_AUDIO_RESOURCE,
     { tab_id: winner.target.tabId, generation: winner.target.generation },
     {
       snapshot(data) {
-        if (coordinator.active !== session) return
+        if (sessionStopped || coordinator.active !== session) return
         const event = parseBrowserAudioFeedEvent(data)
         if (!event) return
         if (event.kind === "local_audio") {
@@ -461,8 +487,17 @@ function reconcileKernelAudio(kernelId: KernelId): void {
           session.player = null
         }
       },
+      refused() {
+        if (sessionStopped || coordinator.active !== session) return
+        teardownSession()
+      },
     },
   )
+  if (sessionStopped) {
+    unsub()
+  } else {
+    unsubscribeFeed = unsub
+  }
 }
 
 export interface RemoteBrowserAudioAttachment {
