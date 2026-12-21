@@ -20,10 +20,6 @@
     "why": "fixture app that prints a fake leaked secret to exercise redaction"
   },
   {
-    "path": "apps/browser-display/drill-fixtures.mjs",
-    "why": "fixture page whose sample text says \"invoice\""
-  },
-  {
     "path": "apps/cli/scripts/lib/drill-child-process.mjs",
     "why": "matches the AI provider's own \"manage your billing\" error text to classify a blocked drill"
   },
@@ -48,16 +44,8 @@
     "why": "reads a \"price\" field from a sample vendor-research page"
   },
   {
-    "path": "apps/cli/scripts/lib/wp07p-extra-provider-drills.mjs",
-    "why": "fixture page with a \"price\" column for a research drill"
-  },
-  {
     "path": "apps/cli/scripts/live-external-provider-live-parity-drill.mjs",
     "why": "matches AI provider usage-limit and billing messages"
-  },
-  {
-    "path": "apps/cli/scripts/live-semantic-url-renderer-drill.mjs",
-    "why": "fixture website with a /pricing page for a rendering drill"
   },
   {
     "path": "apps/cli/src/provider-command-handlers.ts",
