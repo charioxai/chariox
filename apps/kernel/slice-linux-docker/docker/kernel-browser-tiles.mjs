@@ -6,11 +6,18 @@ export function dirtyTiles(previous, current, region = null, all = false) {
   const { width, height, pixels } = current;
   // Small native damage gets small exact tiles, reducing collateral text and
   // narrow-link serialization. Whole-screen repair retains bounded128px tiles.
-  const block = !all && region && region.width<=256 && region.height<=256 && region.width*region.height<=32768 ? 32 : 128;
-  const left = region ? Math.floor(region.x / block) * block : 0;
-  const top = region ? Math.floor(region.y / block) * block : 0;
-  const right = region ? Math.min(width, region.x + region.width) : width;
-  const bottom = region ? Math.min(height, region.y + region.height) : height;
+  let left = 0, top = 0, right = width, bottom = height, block = 128;
+  if (region) {
+    if (![region.x, region.y, region.width, region.height].every(Number.isFinite) || region.width <= 0 || region.height <= 0) return tiles;
+    const startX = Math.max(0, region.x), startY = Math.max(0, region.y);
+    right = Math.min(width, region.x + region.width);
+    bottom = Math.min(height, region.y + region.height);
+    if (right <= startX || bottom <= startY) return tiles;
+    const clippedW = right - startX, clippedH = bottom - startY;
+    block = !all && clippedW <= 256 && clippedH <= 256 && clippedW * clippedH <= 32768 ? 32 : 128;
+    left = Math.floor(startX / block) * block;
+    top = Math.floor(startY / block) * block;
+  }
   for (let y = top; y < bottom; y += block) for (let x = left; x < right; x += block) {
     const w = Math.min(block, width - x), h = Math.min(block, height - y);
     let changed = all;
@@ -49,9 +56,14 @@ export function nativeDamageTiles(raw, checkOnly = false, adjacent = false) {
   const tiles=[];
   for(let y=Math.floor(top/32)*32;y<bottom;y+=32)for(let x=Math.floor(left/32)*32;x<right;x+=32){
     const width=Math.min(32,raw.width-x),height=Math.min(32,raw.height-y),pixels=Buffer.alloc(width*height*4);
-    const region=raw.readRegion?.(x,y,width,height);
+    const hasReader = typeof raw.readRegion === 'function';
+    const region = hasReader ? raw.readRegion(x, y, width, height) : null;
+    if (hasReader && (!Buffer.isBuffer(region) || region.length !== width * height * 4)) {
+      throw Error('MP-11: native damage read bound');
+    }
+    const data = hasReader ? region : raw.pixels;
     for(let row=0;row<height;row++)for(let col=0;col<width;col++){
-      const src=region?(row*width+col)*4:((y+row)*raw.width+x+col)*4,dst=(row*width+col)*4,data=region??raw.pixels;
+      const src=hasReader?(row*width+col)*4:((y+row)*raw.width+x+col)*4,dst=(row*width+col)*4;
       pixels[dst]=data[src+2];pixels[dst+1]=data[src+1];pixels[dst+2]=data[src];pixels[dst+3]=255;
     }
     tiles.push({x,y,width,height,format:'png',data_base64:encodePng(width,height,pixels)});
