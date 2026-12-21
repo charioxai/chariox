@@ -266,3 +266,22 @@ test('MP-08 polled terminal replies also cross the native and browser decrypt bo
   const sealed = native.encryptRelayPayload(nativeRecipient.publicKeyBase64, wire);
   assert.deepEqual(JSON.parse(native.decryptRelayPayload(nativeRecipient.privateKey, sealed.payload)), expected);
 });
+
+test('MP-11 decodeTerminalOutput rejects bad UTF-8, invalid JSON, and malformed RoomTerminal/KernelBrowser shapes with invalid terminal output event', () => {
+  const mk = (headerBytes: Uint8Array, payload = new Uint8Array(0)) => {
+    const out = new Uint8Array(8 + headerBytes.length + payload.length);
+    out.set(new TextEncoder().encode('CXT1'));
+    new DataView(out.buffer).setUint32(4, headerBytes.length);
+    out.set(headerBytes, 8);
+    out.set(payload, 8 + headerBytes.length);
+    return out;
+  };
+  for (const bad of [
+    mk(new TextEncoder().encode('{bad')),
+    mk(new Uint8Array([0xff, 0xfe, 0xfd])),
+    mk(new TextEncoder().encode(JSON.stringify({ RoomTerminal: { result: { result: 'snapshot', snapshot: { screen_ansi_base64: [0, 0], screen_text: [0, 2], scrollback_text: [2, 0] } } } })), new Uint8Array([0xff, 0xfe])),
+    mk(new TextEncoder().encode(JSON.stringify({ KernelBrowser: { result: { resources: 'not-array' } } }))),
+  ]) {
+    assert.throws(() => decodeTerminalOutput(bad), /invalid terminal output event/);
+  }
+});

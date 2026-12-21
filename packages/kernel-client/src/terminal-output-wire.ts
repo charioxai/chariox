@@ -9,11 +9,14 @@ export function decodeTerminalOutput(bytes: Uint8Array, rawPacket = false): Reco
   if (bytes.length < 8) throw invalid()
   const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4)
   if (size < 2 || size > 1024 * 1024 || size > bytes.length - 8) throw invalid()
-  const event: unknown = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(bytes.subarray(8, 8 + size)))
+  let event: unknown
+  try { event = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(8, 8 + size))) }
+  catch { throw invalid() }
   if (!event || typeof event !== "object" || Array.isArray(event)) throw invalid()
   const output = event as Record<string, unknown>
   const payload = bytes.subarray(8 + size)
   if (Object.keys(output).length === 1 && output.RoomTerminal) {
+    if (typeof output.RoomTerminal !== "object" || Array.isArray(output.RoomTerminal)) throw invalid()
     const room = output.RoomTerminal as { result?: { result?: string; output?: Record<string, unknown>; snapshot?: Record<string, unknown> } }
     const result = room.result
     const body = result?.result === "output" ? result.output : result?.result === "snapshot" ? result.snapshot : null
@@ -28,8 +31,10 @@ export function decodeTerminalOutput(bytes: Uint8Array, rawPacket = false): Reco
       const [offset, length] = range
       if (offset !== cursor || !Number.isSafeInteger(length) || length < 0 || length > payload.length - cursor) throw invalid()
       const data = payload.subarray(cursor, cursor + length)
-      if (encoding === "text") body[key] = new TextDecoder("utf-8", { fatal: true }).decode(data)
-      else {
+      if (encoding === "text") {
+        try { body[key] = new TextDecoder("utf-8", { fatal: true }).decode(data) }
+        catch { throw invalid() }
+      } else {
         body[key] = base64Of(data)
       }
       cursor += length
@@ -40,11 +45,13 @@ export function decodeTerminalOutput(bytes: Uint8Array, rawPacket = false): Reco
   // A Browser reply keeps its bytes raw, in this order: a mirror packet's deflated body (handed on as bytes, `packet`),
   // each whole resource, an inline subscribe `initial_packet` in the same order, then a picture's pixels.
   if (Object.keys(output).length === 1 && output.KernelBrowser) {
+    if (typeof output.KernelBrowser !== "object" || Array.isArray(output.KernelBrowser)) throw invalid()
     const result = (output.KernelBrowser as { result?: Record<string, unknown> }).result
     if (!result || typeof result !== "object" || Array.isArray(result)) throw invalid()
     const holders: [Record<string, unknown>, string][] = []
     const collectPacket = (packet: Record<string, unknown>) => {
       holders.push([packet, "packet_base64"])
+      if (packet.resources !== undefined && !Array.isArray(packet.resources)) throw invalid()
       if (Array.isArray(packet.resources)) {
         for (const resource of packet.resources) {
           if (resource && typeof resource === "object" && !Array.isArray(resource)) {
