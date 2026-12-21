@@ -1680,6 +1680,7 @@ export class KernelBrowserHost {
     clearTimeout(stream.timer);
     if(stream.source_kind==='desktop')return this.desktopDisplay.remove(stream);
     this.displays.delete(stream.subscription_id);
+    this.cpuGovernor?.unregister(stream.subscription_id);
     const last=![...this.displays.values()].some(s=>s.tab_id===stream.tab_id);
     // Detachment ends delivery immediately; the host owns reaping until stop.
     // The Tab's compositor serves only its displays: its captures stop alongside the stream's slower close, never behind it.
@@ -2133,7 +2134,7 @@ export class KernelBrowserHost {
       // binding's 60 s expiry. A viewer's own park (DOM mirror painting) is the Tab's next commit to clear.
       if(stream.source_kind==='desktop')await this.desktopDisplay.park(stream,command.parked);
       else stream.park(command.parked,command.watch===true);
-      this.cpuGovernor.setParked(stream.subscription_id, Boolean(stream.parked));
+      this.cpuGovernor?.setParked(stream.subscription_id, Boolean(stream.parked));
       if (command.parked) this.noteTabUnwatched(stream.tab_id);
       else if (stream.tab_id) await this.wakeTarget(this.tabs.get(stream.tab_id)?.target_id);
       stream.lastCreditAt=Date.now();stream.expires=Date.now()+60_000;this.armDisplayExpiry(stream);
@@ -2145,7 +2146,7 @@ export class KernelBrowserHost {
       const stream=this.displaySessions.require(command.subscription_id,scope,command.generation);
       if(typeof command.focused!=='boolean')throw new UserDomainRefusal('stale_reference','display_retired');
       stream.viewFocused=command.focused;
-      this.cpuGovernor.setFocused(stream.subscription_id, command.focused);
+      this.cpuGovernor?.setFocused(stream.subscription_id, command.focused);
       return {generation:this.generation,focused:stream.viewFocused};
     }
     if (command.op === 'display_subscribe' && typeof command.tab_id === 'string') {
@@ -2251,7 +2252,9 @@ export class KernelBrowserHost {
       // Row 332: the Tab's whole-page video sizes its rate by its picture (areaBitrate).
       const size = this.pageSize(tab.tab_id);
       const stream = new DisplayStream({ whole_page: true, relay_binary:command.codecs.includes('chariox-relay-binary-v96'), subscription_id: id, tab_id: tab.tab_id, observed_by: scope, bitrate: command.bitrate, device_scale_factor: scale, codec, css_width:size.width, css_height:size.height, dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:command.codecs.includes('chariox-stripes-v1')&&['avc1.420033','vp8'].includes(codec) }, { timing:this.timing,encoder:new BrowserEncoder(this.browser,tab.target_id) });
+      stream.viewFocused = command.focused !== false;
       this.displays.set(id, stream);
+      this.cpuGovernor?.register(id, { focused: stream.viewFocused, parked: Boolean(stream.parked) });
       this.timing('display_subscribe_whole_page', timestamp());
       this.armDisplayExpiry(stream);
       return { generation: this.generation, subscription_id: id, codec, bitrate: command.bitrate, device_scale_factor: scale, css_width: size.width, css_height: size.height };
@@ -2262,7 +2265,7 @@ export class KernelBrowserHost {
       if (intent && intent.tab_id === tab.tab_id) this.pendingActive = null;
       this.mirror.removeTab(tab.tab_id);this.tabHistory.delete(tab.tab_id);this.layouts.delete(tab.tab_id);this.layoutRevisions.delete(tab.tab_id);this.watchedWindows.delete(tab.tab_id);
       await this.audio.retireTarget(tab.target_id, "tab_closed");
-      for (const [id, stream] of this.displays) if (stream.tab_id === tab.tab_id && !['browser_chrome', 'browser_auxiliary', 'browser_window'].includes(stream.regionTarget?.kind)) { await stream.close(); this.displays.delete(id); }
+      for (const [id, stream] of [...this.displays]) if (stream.tab_id === tab.tab_id && !['browser_chrome', 'browser_auxiliary', 'browser_window'].includes(stream.regionTarget?.kind)) { clearTimeout(stream.timer); this.displays.delete(id); this.cpuGovernor?.unregister(id); await stream.close(); }
       await this.closeCompositors(tab.tab_id);if(this.foreground.tab===tab.tab_id)this.foreground.reset();
       this.sampleLanes.delete(tab.tab_id);
       this.scales.delete(tab.tab_id);
