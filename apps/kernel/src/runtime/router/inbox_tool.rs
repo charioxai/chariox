@@ -559,10 +559,12 @@ fn action_request(
                 action.label
             )))
         }
-        (false, Some(_), _) => return Err(refused(format!(
+        (false, Some(_), _) => {
+            return Err(refused(format!(
             "\"{}\" takes no typed answer: leave `reply` out, or choose the action that takes one.",
             action.label
-        ))),
+        )))
+        }
         _ => {}
     }
     Ok(request)

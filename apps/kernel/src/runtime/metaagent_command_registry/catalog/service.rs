@@ -12,6 +12,13 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         description: "Ended Rooms outside archived Projects: list; restore {session_id} (a Room of an archived Project comes back with its Project). Each takes machine?.",
     },
     MetaCommandDoc {
+        name: "files", aliases: &[], usage: "files <mkdir|move|empty_trash|sync_create|sync_list|sync_status|sync_pause|sync_resume|sync_remove> ['<json>']",
+        examples: &[r#"files mkdir '{"path":"~/work/reports"}'"#, r#"files empty_trash '{"all":true}'"#, "files sync_list", r#"files sync_create '{"path":"~/docs","machines":[{"machine":"laptop","path":"~/docs"}]}'"#],
+        tags: &["files", "folder", "move", "rename", "trash", "sync"], intents: &["create a folder", "move or rename a file", "empty the trash", "sync a folder between machines"],
+        scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
+        description: "mkdir {path, machine?}; move {source, destination_folder, name?, conflict: fail|replace|keep_both|skip, source_machine?, destination_machine?, wait_seconds?}; empty_trash {trash_paths} on this machine, or {all: true} for the whole Trash; sync_create {path, machines:[{machine,path}], name?, ignore_patterns?, machine?}; sync_list {machine?}; sync_status|sync_pause|sync_resume|sync_remove {sync_id, machine?}. Fields of other actions are refused.",
+    },
+    MetaCommandDoc {
         name: "notifications", aliases: &["inbox"], usage: "notifications <list|list_inbox|show|act|clear_group|mark_read|mark_unread|dismiss|snooze|mute|unmute|...> [card_id] ['<json>']",
         examples: &["notifications list", "notifications list_inbox", r#"notifications act '{"card_ids":["c1"],"choice":"Approve"}'"#, "notifications mark_read <card_id>", r#"notifications snooze '{"card_ids":["c1"],"until_ms":1800000000000}'"#],
         tags: &["notifications", "inbox", "cards", "alerts", "unread", "snooze", "mute", "subscription"], intents: &["read pending notifications and inbox cards", "answer or clear a notification card", "snooze or dismiss a notification", "manage notification subscriptions"],

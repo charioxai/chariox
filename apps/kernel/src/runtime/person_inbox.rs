@@ -25,10 +25,10 @@ pub(crate) mod cloud_machine;
 #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 mod device;
 pub(crate) mod kernel_presence;
+pub(crate) mod listing;
 pub(crate) mod phone;
 mod provider_account;
 mod sms;
-pub(crate) mod listing;
 
 /// What an agent sends with `chariox.notify_person`.
 pub(crate) struct PersonNotice {

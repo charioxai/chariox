@@ -849,9 +849,7 @@ async fn row_1247_app_confirmation_is_person_only_for_notifications_and_inbox_cl
             .await
             .unwrap_err();
         assert!(
-            refused.contains(
-                "Only the person can answer this card (it confirms an App action)"
-            ),
+            refused.contains("Only the person can answer this card (it confirms an App action)"),
             "{choice}: {refused}"
         );
     }
@@ -908,7 +906,7 @@ async fn row_1247_app_confirmation_is_person_only_for_notifications_and_inbox_cl
             .expect_err("external grant must not answer an App confirmation");
         assert_eq!(
             crate::runtime::kernel_access::Refusal::exact(&error),
-            Some(crate::runtime::kernel_access::Refusal::HumanOnly),
+            Some(crate::runtime::kernel_access::Refusal::PersonCard),
             "{choice}: {error}"
         );
     }
