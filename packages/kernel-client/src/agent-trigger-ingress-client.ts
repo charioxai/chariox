@@ -5,7 +5,7 @@ import { relayPublicKeyFromPrivateKey } from "./relay-crypto.js"
 import { RelayFrameReceiver, relayTransportUrl } from "./relay-frame-transport.js"
 
 export type AgentTriggerRelayBootstrap = { relayUrl: string; relayToken: string; relayTokenExpiresAt: string | Date; target: { daemonId?: string; kernelRef: string } }
-type Pending = { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+type Pending = { resolve(value: unknown): void; reject(error: Error): void; lost(): Error; timer: ReturnType<typeof setTimeout> }
 
 class DeliveryUnconfirmed extends Error {
   readonly statusCode = 502
@@ -13,8 +13,10 @@ class DeliveryUnconfirmed extends Error {
 }
 
 function refusal(value: unknown): Error {
-  const error = value && typeof value === "object" ? value as {code?: string; message?: string} : {}
-  const reason = `${error.code ?? ""} ${error.message ?? ""}`
+  const error = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
+  const code = Object.hasOwn(error, "code") && typeof error.code === "string" ? error.code : ""
+  const message = Object.hasOwn(error, "message") && typeof error.message === "string" ? error.message : ""
+  const reason = `${code} ${message}`
   const statusCode = /authorization_denied|unauthoriz|forbidden|permission|admission|not a member|cannot perform.*owned by/i.test(reason) ? 403
     : /not_found|was not found|no longer exists/i.test(reason) ? 404 : 409
   return Object.assign(Error(statusCode === 403 ? "agent access denied" : statusCode === 404 ? "trigger not found" : "agent request refused"), { statusCode })
@@ -22,6 +24,9 @@ function refusal(value: unknown): Error {
 
 /** A long-lived relay key (the 32 raw private bytes a paired terminal stores) for an ingress the kernel has paired. */
 export async function relayKeypairFromPrivateKey(privateKey: Uint8Array): Promise<RelayKeypair> {
+  if (!(privateKey instanceof Uint8Array) || privateKey.byteLength !== 32) {
+    throw new Error("relay private key must be 32 bytes")
+  }
   const publicKeyBase64 = relayPublicKeyFromPrivateKey(Buffer.from(privateKey))
   const point = Buffer.from(publicKeyBase64, "base64")
   const jwk = { kty: "EC", crv: "P-256", d: Buffer.from(privateKey).toString("base64url"), x: point.subarray(1, 33).toString("base64url"), y: point.subarray(33, 65).toString("base64url") }
@@ -30,8 +35,15 @@ export async function relayKeypairFromPrivateKey(privateKey: Uint8Array): Promis
 
 /** A relay is reached over wss://; a relay on this machine (self-hosted, loopback) may use ws://. */
 export function isSecureRelayUrl(value: string): boolean {
-  if (value.startsWith("wss://")) return true
-  try { const url = new URL(value); return url.protocol === "ws:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) } catch { return false }
+  if (typeof value !== "string") return false
+  try {
+    const url = new URL(value)
+    if (!url.hostname || url.username || url.password) return false
+    if (url.protocol === "wss:") return true
+    return url.protocol === "ws:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
+  } catch {
+    return false
+  }
 }
 
 /** A request is sent once. A lost reply must never replay an HTTP firing. */
@@ -77,7 +89,7 @@ export class AgentTriggerIngressClient {
 
   /** An ingress invokes its trigger and reads only what routing it and a sync reply need. */
   async send<T = Record<string, unknown>>(request: unknown): Promise<T> {
-    const kind = request && typeof request === "object" && Object.keys(request).length === 1 ? Object.keys(request)[0]! : ""
+    const kind = request && typeof request === "object" && !Array.isArray(request) && Object.keys(request).length === 1 ? Object.keys(request)[0]! : ""
     if (!["InvokeAgentTrigger", "ReadAgentTriggerHttpOptions", "ReadAgentTriggerReply"].includes(kind)) throw Error("Only HTTP trigger invocation is admitted")
     const id = randomUUID()
     if (!this.peer || this.closed) throw Error("agent offline")
@@ -91,7 +103,7 @@ export class AgentTriggerIngressClient {
     return new Promise<T>((resolve, reject) => {
       if (this.closed) { reject(Error("agent offline")); return }
       const timer = setTimeout(() => { this.pending.delete(id); reject(lost()) }, 15_000)
-      this.pending.set(id, { resolve: value => resolve(value as T), reject, timer })
+      this.pending.set(id, { resolve: value => resolve(value as T), reject, lost, timer })
       this.socket.send(JSON.stringify(frame), error => {
         if (!error) return
         clearTimeout(timer); this.pending.delete(id); reject(lost())
@@ -104,31 +116,32 @@ export class AgentTriggerIngressClient {
     return JSON.parse(await decryptRelayPayload(this.keypair.privateKey, payload))
   }
 
-  private async message(frame: Record<string, unknown>): Promise<void> {
-    if (this.closed) return
-    if (frame.kind === "client_connected") {
-      const target = frame.target as {daemon_id?: string} | undefined
-      if (target?.daemon_id !== this.kernelId || typeof frame.daemon_public_key !== "string" || (this.peer && this.peer !== frame.daemon_public_key)) throw Error("agent relay identity mismatch")
-      this.peer = frame.daemon_public_key
+  private async message(frame: unknown): Promise<void> {
+    if (this.closed || !frame || typeof frame !== "object" || Array.isArray(frame)) return
+    const record = frame as Record<string, unknown>
+    if (record.kind === "client_connected") {
+      const target = record.target as {daemon_id?: string} | undefined
+      if (target?.daemon_id !== this.kernelId || typeof record.daemon_public_key !== "string" || (this.peer && this.peer !== record.daemon_public_key)) throw Error("agent relay identity mismatch")
+      this.peer = record.daemon_public_key
       this.resolveConnected()
-    } else if (frame.kind === "client_response") {
-      const pending = this.pending.get(String(frame.request_id))
+    } else if (record.kind === "client_response") {
+      const pending = this.pending.get(String(record.request_id))
       if (!pending) return
-      this.pending.delete(String(frame.request_id)); clearTimeout(pending.timer)
-      if (frame.error) { pending.reject(refusal(frame.error)); return }
+      this.pending.delete(String(record.request_id)); clearTimeout(pending.timer)
+      if (record.error) { pending.reject(refusal(record.error)); return }
       try {
-        const value = frame.encrypted_response ? await this.decrypt(frame.encrypted_response as EncryptedRelayPayload) : null
-        if (value && typeof value === "object" && "Error" in value) pending.reject(refusal(value.Error))
+        const value = record.encrypted_response ? await this.decrypt(record.encrypted_response as EncryptedRelayPayload) : null
+        if (value && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, "Error")) pending.reject(refusal((value as Record<string, unknown>).Error))
         else pending.resolve(value)
-      } catch { pending.reject(new DeliveryUnconfirmed()) }
-    } else if (frame.kind === "close") await this.close()
+      } catch { pending.reject(pending.lost()) }
+    } else if (record.kind === "close") await this.close()
   }
 
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
     this.rejectConnected(Error("agent offline"))
-    for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new DeliveryUnconfirmed()) }
+    for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(pending.lost()) }
     this.pending.clear()
     this.socket.terminate()
   }
