@@ -1,6 +1,6 @@
 // Use the existing card geometry/verification engine on the already-leased Room browser.
 // This adapter never starts a browser or chooses a different target.
-import { readFile, mkdir, open, rename } from 'node:fs/promises';
+import { readFile, mkdir, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { rememberCardReferences, resolveCardRegion, forgetCardAnchor } from './kernel-browser-card-region.mjs';
@@ -38,9 +38,14 @@ async function roomCardHost(browser, params, scope) {
             const bytes = JSON.stringify([...host.cardFrames]);
             await mkdir(path.dirname(statePath), { recursive:true, mode:0o700 });
             const temporary = `${statePath}.${randomUUID()}.tmp`;
-            const file = await open(temporary, 'wx', 0o600);
-            try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
-            await rename(temporary, statePath);
+            try {
+              const file = await open(temporary, 'wx', 0o600);
+              try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
+              await rename(temporary, statePath);
+            } catch (error) {
+              await unlink(temporary).catch(() => undefined);
+              throw error;
+            }
             const directory = await open(path.dirname(statePath), 'r');
             try { await directory.sync(); } finally { await directory.close(); }
           };
@@ -113,7 +118,7 @@ export async function roomCardRegion(browser, params, { signal } = {}) {
   const previous = request.previous;
   if (previous && previous.tab_id !== request.tab_id) throw new UserDomainRefusal('stale_reference');
   let snapshot;
-  try { snapshot = await browser.snapshot({ target_id: params.target_id, document_id: params.document_id }); }
+  try { snapshot = await browser.snapshot({ target_id: params.target_id, document_id: params.document_id }, { signal }); }
   catch (error) {
     // Only an already-bound card can observe closure; registration on a missing target still fails.
     if (previous && error?.code === 'browser_target_not_found') return {

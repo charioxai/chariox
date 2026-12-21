@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -247,5 +247,39 @@ test('late rejected initialization cannot erase a replacement owner or a newer a
     assert.deepEqual(await load(),{released:true});
     assert.equal(browser.reads,0);
     disposeRoomCardRegions(browser);
+  });
+});
+
+test('Row 1449: roomCardRegion forwards AbortSignal to browser.snapshot and save() removes orphaned tmp file on rename failure', async () => {
+  await withRegistry(async state_path => {
+    const controller = new AbortController();
+    let seenSignal;
+    const browser = {
+      async snapshot(_params, options) {
+        seenSignal = options?.signal;
+        throw Object.assign(new Error('cancelled'), { code: 'browser_action_cancelled' });
+      },
+    };
+    await assert.rejects(
+      roomCardRegion(browser, {
+        session_id: 'room-sig',
+        state_path,
+        target_id: 't1',
+        document_id: 'd1',
+        request: { card_id: 'c1', tab_id: 'tab-1', node_ref: 'backend:1' },
+      }, { signal: controller.signal }),
+      error => error.code === 'browser_action_cancelled',
+    );
+    assert.equal(seenSignal, controller.signal, 'roomCardRegion must forward AbortSignal to browser.snapshot');
+
+    const saveBrowser = noDomBrowser();
+    await releaseRoomCardRegion(saveBrowser, { ...retained(), state_path });
+    const registryPath = roomFile(state_path);
+    await rm(registryPath, { force: true });
+    await mkdir(registryPath);
+    await assert.rejects(saveBrowser.roomCardRegionHost.save());
+    const leftover = (await readdir(path.dirname(state_path))).filter(name => name.endsWith('.tmp'));
+    assert.deepEqual(leftover, [], 'failed save() must unlink temporary file instead of leaking .tmp files');
+    disposeRoomCardRegions(saveBrowser);
   });
 });
