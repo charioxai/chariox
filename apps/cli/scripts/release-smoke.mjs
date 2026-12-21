@@ -55,7 +55,8 @@ async function smokeAccessNoWait() {
       { encoding: "utf8", env, timeout: 15_000 }).catch(error => error)
     assert.equal(result.code, 6, result.stderr)
     assert.deepEqual(JSON.parse(result.stdout), { status: "pending", holder_pid: 4242,
-      message: "Waiting for the owner.", note: "Run chariox access status to check the decision." })
+      message: "Waiting for the owner.",
+      note: "Keep holder PID 4242 running while waiting for approval (if it exits, the request is withdrawn). Run chariox access status to check the decision." })
     // The kernel owns the pending request and picks the holder: no pid, no waiter process.
     assert.deepEqual(received.request, { RequestKernelAccess: { term: "until_holder_exits", no_wait: true } })
   } finally {

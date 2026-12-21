@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs"
 import { kernelUnixClient } from "./kernel-unix-client.js"
 import { LocalIpcClient } from "@chariox/kernel-client/ipc"
 import type { KernelAccessCoveredResponse, KernelAccessGrantedResponse, KernelAccessGrantsListedResponse, KernelAccessJobCoveredResponse, KernelAccessRevokedResponse, KernelAccessStatus, KernelAccessStatusResponse } from "@chariox/kernel-client/kernel-types"
@@ -37,13 +38,30 @@ export function parseAccessRequest(argv: string[]) {
 function followsFields(follows: number | undefined): { follows?: number; note?: string } {
   return follows === undefined ? {} : { follows, ...(follows === 0 ? { note: FOLLOWS_NOTHING_NOTE } : {}) }
 }
+function pendingHolderNote(holderPid: number, includeStatusCommand: boolean): string {
+  const hold = `Keep holder PID ${holderPid} running while waiting for approval (if it exits, the request is withdrawn).`
+  return includeStatusCommand ? `${hold} Run chariox access status to check the decision.` : hold
+}
+
+function isExitingSelfHolder(status: KernelAccessStatus): boolean {
+  if (status.holder_pid !== process.pid) return false
+  if (!status.holder_executable) return true
+  try {
+    return realpathSync(status.holder_executable) === realpathSync(process.execPath)
+  } catch {
+    return status.holder_executable === process.execPath
+  }
+}
+
 function printStatus(status: KernelAccessStatus): void {
   const { state, holder_pid, reason, follows, kernels } = status
+  const note = state === "pending" ? pendingHolderNote(holder_pid, false) : undefined
   console.log(JSON.stringify({
     status: state,
     holder_pid,
     ...followsFields(follows),
     ...(reason ? { reason: reason.code, message: reason.message } : {}),
+    ...(note ? { note } : {}),
     ...(kernels?.length ? { kernels } : {}),
   }))
 }
@@ -65,15 +83,22 @@ async function requestAccess(argv: string[]): Promise<void> {
       if (status.state !== "pending") {
         throw new CommandFailure(
           status.reason?.code ?? "kernel_access_ended",
-          status.reason?.message ?? "The access request ended before the owner could approve it.",
+          status.reason?.message ?? "The access request was withdrawn before the owner could approve it.",
         )
       }
-      // The kernel waits for the owner and binds the answer to the holder: this process may exit.
+      if (isExitingSelfHolder(status)) {
+        throw new CommandFailure(
+          "kernel_access_holder_unavailable",
+          `This short-lived CLI process (PID ${status.holder_pid}) was chosen as the holder and is exiting now, so the access request will be withdrawn. Run from a persistent shell or agent, or pass --holder-pid with a long-lived host PID.`,
+        )
+      }
+      // The kernel waits for the owner and binds the answer to the holder: this process may exit,
+      // while the holder process itself must stay running or the kernel withdraws the request.
       console.log(JSON.stringify({
         status: status.state,
         holder_pid: status.holder_pid,
         message: status.reason?.message ?? "Waiting for the owner.",
-        note: "Run chariox access status to check the decision.",
+        note: pendingHolderNote(status.holder_pid, true),
       }))
       process.exitCode = 6
       return

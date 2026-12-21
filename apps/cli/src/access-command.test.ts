@@ -49,7 +49,12 @@ const status = (state: string, extra: Record<string, unknown> = {}) => ({ respon
 test("--no-wait leaves the pending request with the kernel: exit 6 and no process left behind", async () => {
   const pending = await run(["access", "request", "--until-exit", "--no-wait"], status("pending"))
   assert.deepEqual(pending.requests, [{ RequestKernelAccess: { term: "until_holder_exits", no_wait: true } }])
-  assert.deepEqual(JSON.parse(pending.out), { status: "pending", holder_pid: 4242, message: "Waiting for the owner.", note: "Run chariox access status to check the decision." })
+  assert.deepEqual(JSON.parse(pending.out), {
+    status: "pending",
+    holder_pid: 4242,
+    message: "Waiting for the owner.",
+    note: "Keep holder PID 4242 running while waiting for approval (if it exits, the request is withdrawn). Run chariox access status to check the decision.",
+  })
   assert.equal(pending.exit, 6)
   const grant = { grant_id: "access-1", owner_user_id: "local", holder_pid: 4242, holder_executable: "/usr/bin/codex", term: "until_holder_exits" }
   const standing = await run(["access", "request", "--until-exit", "--no-wait"], status("granted", { grant }))
@@ -401,6 +406,62 @@ test("row 1352: access request --no-wait fails cleanly instead of exiting 6 when
     const unavailableErr = JSON.parse(stderr.trim().split("\n").pop()!) as { error: { code: string; message: string } }
     assert.equal(unavailableErr.error.code, "kernel_access_holder_unavailable")
     assert.match(unavailableErr.error.message, /--holder-pid/)
+  } finally {
+    process.stderr.write = previousErr
+  }
+})
+
+test("access request --no-wait and access status warn that holder exit withdraws a pending request and refuse self-bound --no-wait", async () => {
+  const pendingReq = await run(["access", "request", "--until-exit", "--no-wait"], status("pending"))
+  assert.equal(pendingReq.exit, 6)
+  const pendingReqJson = JSON.parse(pendingReq.out) as { status: string; holder_pid: number; note: string }
+  assert.equal(pendingReqJson.status, "pending")
+  assert.match(pendingReqJson.note, /Keep holder PID 4242 running.*withdrawn.*chariox access status/)
+
+  const pendingStatus = await run(["access", "status"], status("pending", {
+    reason: { code: "kernel_access_pending", message: "Waiting for the owner. This request expires at 2026-12-21T10:00Z." },
+  }))
+  assert.equal(pendingStatus.exit, undefined)
+  const pendingStatusJson = JSON.parse(pendingStatus.out) as { status: string; holder_pid: number; note: string; reason: string }
+  assert.equal(pendingStatusJson.status, "pending")
+  assert.equal(pendingStatusJson.reason, "kernel_access_pending")
+  assert.match(pendingStatusJson.note, /Keep holder PID 4242 running.*withdrawn/)
+
+  const previousErr = process.stderr.write
+  let stderr = ""
+  process.stderr.write = ((chunk: string) => { stderr += chunk; return true }) as typeof process.stderr.write
+  try {
+    const selfBound = await run(
+      ["access", "request", "--until-exit", "--no-wait"],
+      status("pending", { holder_pid: process.pid, holder_executable: process.execPath }),
+    )
+    assert.equal(selfBound.out, "")
+    assert.equal(selfBound.exit, 3)
+    const selfErr = JSON.parse(stderr.trim().split("\n").pop()!) as { error: { code: string; message: string } }
+    assert.equal(selfErr.error.code, "kernel_access_holder_unavailable")
+    assert.match(selfErr.error.message, /withdrawn/i)
+
+    // In a nested PID namespace, a different host harness may share this numeric PID.
+    const samePidDifferentExecutable = await run(
+      ["access", "request", "--until-exit", "--no-wait"],
+      status("pending", { holder_pid: process.pid, holder_executable: "/usr/bin/codex" }),
+    )
+    assert.equal(samePidDifferentExecutable.exit, 6)
+    const nsPending = JSON.parse(samePidDifferentExecutable.out) as { status: string; holder_pid: number; note: string }
+    assert.equal(nsPending.status, "pending")
+    assert.equal(nsPending.holder_pid, process.pid)
+    assert.match(nsPending.note, /withdrawn/)
+
+    stderr = ""
+    const withdrawnNoReason = await run(
+      ["access", "request", "--until-exit", "--no-wait"],
+      status("ended"),
+    )
+    assert.equal(withdrawnNoReason.out, "")
+    assert.equal(withdrawnNoReason.exit, 3)
+    const withdrawnErr = JSON.parse(stderr.trim().split("\n").pop()!) as { error: { code: string; message: string } }
+    assert.equal(withdrawnErr.error.code, "kernel_access_ended")
+    assert.match(withdrawnErr.error.message, /withdrawn before the owner could approve/)
   } finally {
     process.stderr.write = previousErr
   }
