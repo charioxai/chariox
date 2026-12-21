@@ -226,8 +226,9 @@ export async function issueKernelCloudRelayClientToken(
 // MP-11: a Cloud-free home kernel signs its terminals' tokens with EdDSA;
 // Cloud grants are HS256. The relay verifies either signature.
 export function isKernelIssuedRelayToken(token: string): boolean {
+  if (typeof token !== "string" || token.length > 16_384) return false
   const header = token.trim().split(".")[0]
-  if (!header || token.length > 16_384) return false
+  if (!header) return false
   try {
     return JSON.parse(Buffer.from(header, "base64url").toString("utf8"))?.alg === "EdDSA"
   } catch {
@@ -301,6 +302,9 @@ export async function joinKernelTerminalPairingLink(
 }
 
 export function requireRelayTokenKeyBinding(token: string, expectedThumbprint: string, capability: string): void {
+  if (typeof expectedThumbprint !== "string" || expectedThumbprint.trim().length === 0) {
+    throw new Error(`${capability} requires a non-empty CLI public key thumbprint`)
+  }
   const payload = relayTokenPayload(token)
   if (!payload) {
     throw new Error(`${capability} requires a relay token bound to this CLI's public key`)
@@ -320,7 +324,7 @@ function relayTokenCanonicalTarget(token: string, requestedAlias: string): strin
 }
 
 function relayTokenPayload(token: string): Record<string, unknown> | undefined {
-  if (token.length > 16_384) return undefined
+  if (typeof token !== "string" || token.length > 16_384) return undefined
   const segments = token.trim().split(".")
   if (segments.length !== 3 || !segments[0] || !segments[1] || !segments[2]) return undefined
   try {
@@ -398,6 +402,7 @@ export function formatTerminalTypeLabel(value: TerminalTypeView) {
 }
 
 export function formatPairingExpiry(expiresAtMs: number) {
+  if (!Number.isFinite(expiresAtMs)) return "-"
   return new Date(expiresAtMs).toLocaleTimeString(undefined, {
     hour: "2-digit",
     minute: "2-digit",
@@ -406,7 +411,7 @@ export function formatPairingExpiry(expiresAtMs: number) {
 }
 
 export function wrapPairingLink(value: string, width: number) {
-  const normalizedWidth = Math.max(24, width)
+  const normalizedWidth = Number.isFinite(width) ? Math.max(24, Math.floor(width)) : 24
   const lines: string[] = []
   for (let index = 0; index < value.length; index += normalizedWidth) {
     lines.push(value.slice(index, index + normalizedWidth))

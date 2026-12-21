@@ -1,7 +1,7 @@
 import { cloudControlFetch } from "./cloud-control-auth.js"
 import { execFile } from "node:child_process"
-import { readFile, mkdtemp, rm, stat } from "node:fs/promises"
-import { dirname, join, resolve } from "node:path"
+import { readFile, mkdtemp, realpath, rm, stat } from "node:fs/promises"
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { tmpdir } from "node:os"
 import { pathToFileURL } from "node:url"
 import {
@@ -95,11 +95,19 @@ export async function createPublicationDeploymentFromPackage(input: {
   return uploaded.deployment
 }
 
+function requireNonBlankDeploymentId(deploymentId: string): string {
+  if (typeof deploymentId !== "string" || deploymentId.trim().length === 0) {
+    throw new Error("publication deployment id must not be empty")
+  }
+  return deploymentId
+}
+
 export async function reuploadPublicationDeploymentPackage(input: {
   readonly profile: RelayCloudProfile
   readonly deploymentId: string
   readonly packagePath: string
 }): Promise<PublicationDeploymentSummary> {
+  requireNonBlankDeploymentId(input.deploymentId)
   const metadata = await readPublicationPackageMetadata(input.packagePath)
   assertManagedCloudPackagePolicy(metadata.agentApp)
   const uploaded = await uploadPublicationDeploymentPackage({
@@ -121,7 +129,7 @@ async function uploadPublicationDeploymentPackage(input: {
 }): Promise<{ readonly deployment: PublicationDeploymentSummary }> {
   return postJson<{ readonly deployment: PublicationDeploymentSummary }>(
     input.profile,
-    `/publication-deployments/${encodeURIComponent(input.deploymentId)}/package`,
+    `/publication-deployments/${encodeURIComponent(requireNonBlankDeploymentId(input.deploymentId))}/package`,
     {
       accountId: input.profile.accountId,
       packageDigest: input.digest,
@@ -137,18 +145,22 @@ export async function listPublicationDeployments(profile: RelayCloudProfile): Pr
   url.searchParams.set("accountId", profile.accountId)
   const response = await cloudControlFetch(profile, url)
   const body = await readJson<{ readonly deployments?: readonly PublicationDeploymentSummary[] }>(response)
-  return body.deployments ?? []
+  return Array.isArray(body.deployments) ? body.deployments : []
 }
 
 export async function getPublicationDeployment(profile: RelayCloudProfile, deploymentId: string): Promise<PublicationDeploymentSummary> {
-  const url = new URL(`${normalizeApiUrl(profile.apiUrl)}/publication-deployments/${encodeURIComponent(deploymentId)}`)
+  const url = new URL(`${normalizeApiUrl(profile.apiUrl)}/publication-deployments/${encodeURIComponent(requireNonBlankDeploymentId(deploymentId))}`)
   url.searchParams.set("accountId", profile.accountId)
   const response = await cloudControlFetch(profile, url)
-  return (await readJson<{ readonly deployment: PublicationDeploymentSummary }>(response)).deployment
+  const body = await readJson<{ readonly deployment?: PublicationDeploymentSummary }>(response)
+  if (!objectRecord(body.deployment)) {
+    throw new Error("publication deployment response is missing deployment payload")
+  }
+  return body.deployment as unknown as PublicationDeploymentSummary
 }
 
 export async function changePublicationDeployment(profile: RelayCloudProfile, deploymentId: string, action: "stop" | "restart"): Promise<void> {
-  await postJson(profile, `/publication-deployments/${encodeURIComponent(deploymentId)}/${action}`, {
+  await postJson(profile, `/publication-deployments/${encodeURIComponent(requireNonBlankDeploymentId(deploymentId))}/${action}`, {
     accountId: profile.accountId,
   })
 }
@@ -161,7 +173,7 @@ export async function registerPublicationDeploymentLocalBackend(input: {
 }): Promise<void> {
   await postJson(
     input.profile,
-    `/publication-deployments/${encodeURIComponent(input.deploymentId)}/local-backend`,
+    `/publication-deployments/${encodeURIComponent(requireNonBlankDeploymentId(input.deploymentId))}/local-backend`,
     {
       accountId: input.profile.accountId,
       status: "ready",
@@ -176,11 +188,29 @@ export async function registerPublicationDeploymentLocalBackend(input: {
 }
 
 export async function listPublicationDeploymentLogs(profile: RelayCloudProfile, deploymentId: string): Promise<readonly { readonly level: string; readonly message: string; readonly occurredAt: string }[]> {
-  const url = new URL(`${normalizeApiUrl(profile.apiUrl)}/publication-deployments/${encodeURIComponent(deploymentId)}/logs`)
+  const url = new URL(`${normalizeApiUrl(profile.apiUrl)}/publication-deployments/${encodeURIComponent(requireNonBlankDeploymentId(deploymentId))}/logs`)
   url.searchParams.set("accountId", profile.accountId)
   const response = await cloudControlFetch(profile, url)
   const body = await readJson<{ readonly logs?: readonly { readonly level: string; readonly message: string; readonly occurredAt: string }[] }>(response)
-  return body.logs ?? []
+  return Array.isArray(body.logs) ? body.logs : []
+}
+
+async function resolveContainedPackagePath(packageRoot: string, candidatePath: string): Promise<string> {
+  if (candidatePath.includes("\0")) {
+    throw new Error("publication deployment contract path must stay inside the package directory")
+  }
+  const fullPath = resolve(packageRoot, candidatePath)
+  const rel = relative(packageRoot, fullPath)
+  if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
+    throw new Error("publication deployment contract path must stay inside the package directory")
+  }
+  const realRoot = await realpath(packageRoot)
+  const realTarget = await realpath(fullPath)
+  const realRel = relative(realRoot, realTarget)
+  if (!realRel || isAbsolute(realRel) || realRel === ".." || realRel.startsWith(`..${sep}`)) {
+    throw new Error("publication deployment contract path must stay inside the package directory")
+  }
+  return realTarget
 }
 
 export async function readPublicationPackageMetadata(packagePath: string): Promise<PublicationPackageMetadata> {
@@ -188,7 +218,11 @@ export async function readPublicationPackageMetadata(packagePath: string): Promi
   const pathStat = await stat(resolved)
   const packageRoot = pathStat.isDirectory() ? resolved : dirname(resolved)
   const publicationPath = pathStat.isDirectory() ? resolve(packageRoot, "publication.json") : resolved
-  const publicationPackage = JSON.parse(await readFile(publicationPath, "utf8")) as {
+  const parsedPublication = JSON.parse(await readFile(publicationPath, "utf8")) as unknown
+  if (!objectRecord(parsedPublication)) {
+    throw new Error("publication package manifest must be a JSON object")
+  }
+  const publicationPackage = parsedPublication as {
     package_version?: number
     publication_id?: string
     alias?: string | null
@@ -204,7 +238,7 @@ export async function readPublicationPackageMetadata(packagePath: string): Promi
   }
   const deploymentContractPath = workflowPublicationDeploymentContractPath(publicationPackage)
   const deploymentContractValue = deploymentContractPath
-    ? JSON.parse(await readFile(resolve(packageRoot, deploymentContractPath), "utf8")) as unknown
+    ? JSON.parse(await readFile(await resolveContainedPackagePath(packageRoot, deploymentContractPath), "utf8")) as unknown
     : undefined
   const deploymentContract = resolveWorkflowPublicationDeploymentContract(
     publicationPackage,
@@ -261,11 +295,14 @@ async function publicationPackageDigest(packageRoot: string): Promise<string> {
   const { createHash } = await import("node:crypto")
   const { readdir } = await import("node:fs/promises")
   const hash = createHash("sha256")
-  const files = await readdir(packageRoot, { recursive: true, withFileTypes: true })
-  for (const file of files.filter((entry) => entry.isFile()).sort((a, b) => a.name.localeCompare(b.name))) {
-    const path = resolve(file.parentPath, file.name)
-    hash.update(path.slice(packageRoot.length))
-    hash.update(await readFile(path))
+  const entries = await readdir(packageRoot, { recursive: true, withFileTypes: true })
+  const filePaths = entries
+    .filter((entry) => entry.isFile())
+    .map((entry) => resolve(entry.parentPath, entry.name))
+    .sort((a, b) => relative(packageRoot, a).localeCompare(relative(packageRoot, b)))
+  for (const fullPath of filePaths) {
+    hash.update(fullPath.slice(packageRoot.length))
+    hash.update(await readFile(fullPath))
   }
   return `sha256:${hash.digest("hex")}`
 }
