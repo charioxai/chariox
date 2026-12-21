@@ -11286,3 +11286,75 @@ test("1394 Wave 113: singletonKernelChoice stabilizes TerminalWindow kernels and
   assert.match(indexSource, /<windows\.MessagesWindow[^>]*kernels=\{outline\}/)
   assert.match(indexSource, /<windows\.NotificationCenterView[^>]*kernels=\{outline\}/)
 })
+
+test("1394 Wave 114: settingsBase consumes kernelChoicesOutline while Machines and DictationSection read live navigator stores only when mounted", async () => {
+  const { useLiveSettingsOutline } = await import("./settings-pages.js")
+  const { readFileSync } = await import("node:fs")
+
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /const settingsBase = useMemo\(\(\) => \(\{[^}]*kernels: kernelChoicesOutline/)
+  assert.match(indexSource, /\[phoneKernel, storage, noticePrincipal, look, device, kernelChoicesOutline,/)
+
+  const k1 = "k1" as Parameters<typeof useLiveSettingsOutline>[1][number]["id"]
+  const fallback = [{ id: k1, name: "Phone", heartbeatAt: 1000, projects: [] }] as unknown as Parameters<typeof useLiveSettingsOutline>[1]
+  const listeners = new Set<() => void>()
+  let kernelsState = {
+    order: [k1],
+    byId: {
+      [k1]: {
+        id: k1,
+        name: "Phone",
+        machineId: "m1",
+        machineName: "oneplus6",
+        presence: "online",
+        machinePresence: "online",
+        heartbeatAt: 5000,
+        lastSeenAt: 5000,
+        connectivity: { state: "connected", protocol: 1041 },
+        link: { state: "ready", protocol: 1041 },
+      },
+    },
+  }
+  const roomsState = {
+    [k1]: {
+      phase: { state: "ready" as const },
+      projects: [],
+      rooms: [{ id: "r1", title: "Room 1", projectId: null, lastActiveMs: 1000, unreadAgentCount: 0, workflows: [], agents: [] }],
+    },
+  }
+  const agentsState = { [k1]: { r1: [{ id: "a1", name: "Agent 1", status: "idle", hidden: false }] } }
+  const navigator = {
+    kernels: { get: () => kernelsState, subscribe: (fn: () => void) => { listeners.add(fn); return () => listeners.delete(fn) } },
+    rooms: { get: () => roomsState, subscribe: () => () => {} },
+    agents: { get: () => agentsState, subscribe: () => () => {} },
+  } as unknown as Parameters<typeof useLiveSettingsOutline>[0]
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  let latest: readonly { readonly heartbeatAt?: number | null; readonly projects: readonly { readonly rooms: readonly unknown[] }[] }[] = []
+  function Probe({ nav }: { readonly nav: Parameters<typeof useLiveSettingsOutline>[0] }) {
+    latest = useLiveSettingsOutline(nav, fallback)
+    return null
+  }
+  try {
+    await act(async () => { root.render(<Probe nav={navigator} />) })
+    assert.equal(latest.length, 1)
+    assert.equal(latest[0]!.heartbeatAt, 5000)
+    assert.equal(latest[0]!.projects.reduce((n, p) => n + p.rooms.length, 0), 1)
+
+    // Live heartbeat updates propagate while Machines is mounted.
+    await act(async () => {
+      kernelsState = { ...kernelsState, byId: { [k1]: { ...kernelsState.byId[k1], heartbeatAt: 9000, lastSeenAt: 9000 } } }
+      for (const fn of listeners) fn()
+    })
+    assert.equal(latest[0]!.heartbeatAt, 9000)
+
+    // Synthetic test callers without live navigator stores fall back to services.kernels cleanly.
+    await act(async () => { root.render(<Probe nav={undefined} />) })
+    assert.strictEqual(latest, fallback)
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})

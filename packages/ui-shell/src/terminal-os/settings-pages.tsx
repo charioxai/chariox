@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { Fragment, lazy, memo, Suspense, useEffect, useState, type ComponentType, type FormEvent } from "react"
+import { Fragment, lazy, memo, Suspense, useEffect, useMemo, useState, useSyncExternalStore, type ComponentType, type FormEvent } from "react"
 import { clientTokenPlaceholder, parseTerminalPairingLink } from "@chariox/control-plane-none"
-import { listedKernels, type KernelId, type OutlineKernel } from "@chariox/terminal-domain"
+import { agentsOfRoom, listedKernels, navigatorOutline, roomsOf, type AgentsState, type KernelId, type KernelsState, type Navigator, type OutlineKernel, type RoomsState } from "@chariox/terminal-domain"
 import type { KernelVoice } from "@chariox/terminal-domain/voice"
 import type { SettingsSection } from "@chariox/terminal-os-model"
 import { AppearancePage } from "./appearance/appearance-page.js"
@@ -29,6 +29,68 @@ const LazyNotificationsSettingsPage = lazy(() => import("./settings-notification
 const LazyCallAgentSettings = lazy(() =>
   import("./programs/phone/call-agent-settings.js").then(module => ({ default: module.CallAgentSettings })),
 )
+
+const noopSubscribe = () => () => {}
+const emptyKernels: KernelsState = { order: [], byId: {} }
+const emptyRooms: RoomsState = {}
+const emptyAgents: AgentsState = {}
+const getEmptyKernels = () => emptyKernels
+const getEmptyRooms = () => emptyRooms
+const getEmptyAgents = () => emptyAgents
+
+/** Subscribes to live kernel/room/agent stores only while a settings section needing fresh heartbeatAt or projects is mounted. */
+export function useLiveSettingsOutline(navigator: Navigator | undefined, fallback: readonly OutlineKernel[]): readonly OutlineKernel[] {
+  const hasStores = Boolean(navigator?.kernels && navigator?.rooms && navigator?.agents)
+  const kernels = useSyncExternalStore(hasStores ? navigator!.kernels.subscribe : noopSubscribe, hasStores ? navigator!.kernels.get : getEmptyKernels)
+  const rooms = useSyncExternalStore(hasStores ? navigator!.rooms.subscribe : noopSubscribe, hasStores ? navigator!.rooms.get : getEmptyRooms)
+  const agents = useSyncExternalStore(hasStores ? navigator!.agents.subscribe : noopSubscribe, hasStores ? navigator!.agents.get : getEmptyAgents)
+  return useMemo(() => {
+    if (!hasStores) return fallback
+    const live = navigatorOutline(kernels, rooms, agents)
+    return live.length === 0 && fallback.length > 0 ? fallback : live
+  }, [hasStores, kernels, rooms, agents, fallback])
+}
+
+function DictationSection({ services, programs, kernels, shown, dictationRequest, voice, voiceKernel }: {
+  readonly services: SettingsServices
+  readonly programs: SettingsPrograms
+  readonly kernels: readonly OutlineKernel[]
+  readonly shown: KernelId | null
+  readonly dictationRequest: SettingsRequest | null
+  readonly voice: KernelVoice | undefined
+  readonly voiceKernel: OutlineKernel | null
+}) {
+  const callKernelId = (dictationRequest?.kernelId ?? services.dictationKernel ?? shown) as KernelId | null
+  const callKernel = kernels.find(kernel => kernel.id === callKernelId) ?? voiceKernel
+  const hasRoomStores = Boolean(callKernelId && programs.navigator?.rooms && programs.navigator?.agents)
+  const rooms = useSyncExternalStore(hasRoomStores ? programs.navigator.rooms.subscribe : noopSubscribe, hasRoomStores ? programs.navigator.rooms.get : getEmptyRooms)
+  const agents = useSyncExternalStore(hasRoomStores ? programs.navigator.agents.subscribe : noopSubscribe, hasRoomStores ? programs.navigator.agents.get : getEmptyAgents)
+  const callAgents = useMemo(() => {
+    if (hasRoomStores && callKernelId) {
+      const liveRooms = roomsOf(rooms, callKernelId).rooms
+      if (liveRooms.length > 0) {
+        return liveRooms.flatMap(room =>
+          agentsOfRoom(agents, callKernelId, room.id).map(agent => ({
+            id: agent.id,
+            label: room.title ? `${agent.name} · ${room.title}` : agent.name,
+          })),
+        )
+      }
+    }
+    return callKernel?.projects.flatMap(project =>
+      project.rooms.flatMap(entry =>
+        entry.agents.map(agent => ({
+          id: agent.id,
+          label: entry.room.title ? `${agent.name} · ${entry.room.title}` : agent.name,
+        })),
+      ),
+    )
+  }, [hasRoomStores, callKernelId, rooms, agents, callKernel])
+  return <>
+    <DictationSettings key={dictationRequest?.sequence ?? "dictation"} dictation={services.dictation} voice={voice} voiceNavigator={services.voiceNavigator} storage={services.storage} principal={services.principal} vaults={services.accounts.registry} kernels={services.kernels} focus={dictationRequest !== null} />
+    {services.callNavigator ? <Suspense fallback={null}><LazyCallAgentSettings navigator={services.callNavigator} kernelId={callKernelId} machineName={callKernel?.name ?? null} openVault={callKernel ? () => services.accounts.openVault(callKernel) : undefined} agents={callAgents} /></Suspense> : null}
+  </>
+}
 
 const SettingsSectionPage = memo(function SettingsSectionPage({
   section,
@@ -63,7 +125,7 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
 }) {
   if (section === "appearance") return <AppearancePage services={services} onCustomize={onCustomize} phone={phone} PhoneBack={PhoneBack} />
   if (section === "notification-settings") return <Suspense fallback={null}><LazyNotificationsSettingsPage navigator={programs.navigator} kernels={kernels} storage={services.storage} principal={services.principal} /></Suspense>
-  if (section === "machines") return <Machines services={services} phone={phone} updateKernelId={updateRequest?.kernelId ?? null} />
+  if (section === "machines") return <Machines services={services} navigator={programs.navigator} phone={phone} updateKernelId={updateRequest?.kernelId ?? null} />
   if (section === "updates") return <SoftwareUpdate updates={services.updates} />
   if (section === "lock" && services.accounts.navigator) {
     return <Suspense fallback={null}><LazyLockSettingsPage key={shown} navigator={services.accounts.navigator} kernels={selectedTargets} storage={services.storage} principal={services.principal} /></Suspense>
@@ -72,29 +134,17 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
   if (section === "accounts") return <Accounts services={services.accounts} kernels={kernels} kernel={selectedKernel} />
   if (section === "extensions" || section === "skills") return <KernelProgramSection program={section} title={section === "skills" ? "Skills" : "Extensions"} programs={programs} kernelId={shown} />
   if (section === "slices") return <SlicesSection />
-  const callKernelId = (dictationRequest?.kernelId ?? services.dictationKernel ?? shown) as KernelId | null
-  const callKernel = kernels.find(kernel => kernel.id === callKernelId) ?? voiceKernel
-  const callAgents = callKernel?.projects.flatMap(project =>
-    project.rooms.flatMap(entry =>
-      entry.agents.map(agent => ({
-        id: agent.id,
-        label: entry.room.title ? `${agent.name} · ${entry.room.title}` : agent.name,
-      })),
-    ),
-  )
-  return <>
-    <DictationSettings key={dictationRequest?.sequence ?? "dictation"} dictation={services.dictation} voice={voice} voiceNavigator={services.voiceNavigator} storage={services.storage} principal={services.principal} vaults={services.accounts.registry} kernels={services.kernels} focus={dictationRequest !== null} />
-    {services.callNavigator ? <Suspense fallback={null}><LazyCallAgentSettings navigator={services.callNavigator} kernelId={callKernelId} machineName={callKernel?.name ?? null} openVault={callKernel ? () => services.accounts.openVault(callKernel) : undefined} agents={callAgents} /></Suspense> : null}
-  </>
+  return <DictationSection services={services} programs={programs} kernels={kernels} shown={shown} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} />
 })
 
 export default SettingsSectionPage
 
 const unpaired = (setup: SetupKernel | undefined) => setup !== undefined && setup.status.state !== "paired"
 
-function Machines({ services, phone, updateKernelId }: { readonly services: SettingsServices; readonly phone: boolean; readonly updateKernelId: KernelId | null }) {
+function Machines({ services, navigator, phone, updateKernelId }: { readonly services: SettingsServices; readonly navigator: Navigator; readonly phone: boolean; readonly updateKernelId: KernelId | null }) {
   const selected = useSelectedMachine().kernel
-  const { kernels, machineEnrollment } = services
+  const { machineEnrollment } = services
+  const kernels = useLiveSettingsOutline(navigator, services.kernels)
   const linked = kernels.filter(kernel => !kernel.shared)
   const ordered = listedKernels(linked)
   const kernelSetup = machineEnrollment?.kind === "pairing" ? machineEnrollment.setup : undefined
