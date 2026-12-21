@@ -320,6 +320,7 @@ struct Row {
     float *offsets; /* MP-11: per-macroblock x264 quant offsets of protected rows. */
     size_t packet_capacity;
     uint64_t sequence;
+    int64_t pts;
     /* x264 reconstruction (NV12) of the last encoded frame: bit-exact with
      * normative H.264 decoding; valid until this row's next encode/close. */
     const uint8_t *recon_y,*recon_uv;
@@ -437,6 +438,14 @@ struct Codec *cx_codec_open(int width,int height,int bitrate,int row_count,int r
  * protected region; any other state (unknown, stale, protected) leaves it 0. */
 void cx_codec_unprotected(struct Codec *c,int unprotected) {c->unprotected=unprotected!=0;}
 uint64_t cx_codec_guard_decodes(struct Codec *c) {return c->guard_decodes;}
+int cx_codec_recon_luma(const struct Codec *c,int x,int y) {
+    if (!c||x<0||y<0||x>=c->width||y>=c->height) return -1;
+    int r=0;while (r+1<c->row_count && y>=cx_codec_row_y(c->height,c->row_count,r+1))r++;
+    const struct Row *row=&c->rows[r];
+    if (!row->recon_y||row->width!=c->width) return -1;
+    int local=y-cx_codec_row_y(c->height,c->row_count,r);
+    return row->recon_y[(size_t)local*row->recon_y_stride+x];
+}
 int cx_codec_reduced(struct Codec *c) {return c->row_count==1&&c->enc_width!=c->width;}
 static int codec_hardware_active(const struct Codec *c) {
     if(!c->hardware_requested||c->fallback)return 0;
@@ -567,12 +576,12 @@ static int row_open(struct Codec *c,struct Row *row,int h,int protected) {
         p.i_keyint_max=X264_KEYINT_MAX_INFINITE;p.i_scenecut_threshold=0;p.i_bframe=0;p.b_repeat_headers=1;p.b_annexb=1;p.i_log_level=X264_LOG_NONE;
         p.vui.b_fullrange=0;p.vui.i_colorprim=1;p.vui.i_transfer=1;p.vui.i_colmatrix=6;p.i_level_idc=51;
         row_rate_control(&p,rate);
-        /* Quant offsets need AQ; x264 disables AQ at zero strength, so a
-         * negligible strength keeps the offsets and leaves rate control as is.
-         * x264's VBV emergency QPs (52..69) zero coefficients, so masked
-         * macroblocks decode grey whatever their offset: protected rows stay
-         * within QP 51 and may overshoot the VBV instead. */
-        if (protected){p.rc.i_aq_mode=X264_AQ_VARIANCE;p.rc.f_aq_strength=0.01f;p.rc.i_qp_max=51;}
+        /* MP-08/MP-10: match Selkies/pixelflux (:qpmax=51) for all x264 streams.
+         * x264's VBV emergency QPs (52..69) zero all coefficients to flat grey
+         * (Y=128, U=V=128), blanking unprotected pages on congested IDRs too.
+         * Quant offsets need AQ; protected rows keep minimal AQ strength. */
+        p.rc.i_qp_max=51;
+        if (protected){p.rc.i_aq_mode=X264_AQ_VARIANCE;p.rc.f_aq_strength=0.01f;}
         if (x264_param_apply_profile(&p,"baseline")) return -1;
         row->codec=x264_encoder_open(&p);
         if (!row->codec || x264_picture_alloc(&row->picture,X264_CSP_I420,ew,eh)) return -1;
@@ -989,10 +998,14 @@ int cx_codec_encode(struct Codec *c,const uint8_t *source,unsigned resets,const 
         int protected=0;
         for (size_t n=0;n<count;n++) if (regions[n].top<bottom && regions[n].bottom>y)protected=1;
         int moved=row->width!=c->enc_width || row->height!=(c->row_count==1?c->enc_height:h);
-        /* MP-08/MP-10: every stripes<->video switch resets; recreating an
-         * OpenH264 encoder and its decoder cost more than the IDR itself
-         * (~40 ms at Retina). Same geometry and protection restart with an IDR. */
-        if ((resets&(1u<<r)) && row->openh264 && !moved && row->protected==protected) { if(cx_openh264_restart(row->openh264))return -1;row->sequence=0; }
+        /* MP-08/MP-10: every stripes<->video or lease reset asks for an IDR;
+         * recreating the encoder and its worker threads costs ~30-40 ms.
+         * Same geometry and protection emit an in-place IDR (matching
+         * Selkies/pixelflux request_idr_frame). */
+        if ((resets&(1u<<r)) && (row->openh264 || row->codec) && !moved && row->protected==protected) {
+            if (row->openh264 && cx_openh264_restart(row->openh264)) return -1;
+            row->sequence=0;
+        }
         else if ((resets&(1u<<r)) || (!row->codec&&!row->hardware&&!row->hardware_v4l2&&!row->openh264) || moved || (row->hardware_v4l2 && protected && !row->rgb)) { row_close(row);if(row_open(c,row,h,protected))return -1; }
         int v4l2_idle_drain=row->hardware_v4l2 && row->v4l2_pending_count>0 && row->previous && !memcmp(row->previous,data,size) &&
             v4l2_regions_equal(&row->v4l2_pending[row->v4l2_pending_count-1],regions,count);
@@ -1013,7 +1026,7 @@ int cx_codec_encode(struct Codec *c,const uint8_t *source,unsigned resets,const 
             } else if (ARGBToI420(data,c->width*4,plane[0],stride[0],plane[1],stride[1],plane[2],stride[2],c->width,h))return -1;
         }
         c->cpu[2]+=cpu_ms()-at;
-        row->picture.i_pts=(int64_t)row->sequence;row->picture.i_type=row->sequence?X264_TYPE_AUTO:X264_TYPE_IDR;
+        row->picture.i_pts=row->pts++;row->picture.i_type=row->sequence?X264_TYPE_AUTO:X264_TYPE_IDR;
         x264_nal_t *nals;int n=0,key=0; x264_picture_t out;
         at=cpu_ms();
         AVPacket *hardware_packet=NULL;int length=0;
