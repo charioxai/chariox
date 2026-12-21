@@ -29,3 +29,16 @@ for(const [name,options,paced] of [['visible page crop',{},true],['mirror region
  const stream=await attachBrowserDisplay(canvas,transport,{tab_id:'t',generation:2},{codec:'avc1.420033',...options});
  try{assert.equal(stream.presenter.videoSink.paced,paced)}finally{await stream.close()}
 });
+for(const [name,options,extra] of [['requested tabDisplay',{tabDisplay:true},{}],['negotiated tab_display',{},{tab_display:true}]])test(`MP-08/MP-10/MP-11 ${name} draws immediately and is never paced`,async()=>{
+ const binding={subscription_id:'s',tab_id:'t',generation:2,source_kind:'region',binding_id:'lease',document_id:'d',sequence:7,css_width:320,css_height:180,device_scale_factor:1,...extra};
+ let draws=0;const canvas={width:320,height:180,isConnected:true,getContext:()=>({drawImage(){draws++}}),ownerDocument:{hidden:false,defaultView:{requestAnimationFrame(){assert.fail('a Tab display must not queue frames behind rAF pacing')},cancelAnimationFrame(){}}}};
+ const transport={kernelProtocolVersion:720,displayEventEncoding:'CXD1',onEvent:()=>()=>{},request:async({KernelBrowser:{command}})=>({KernelBrowser:{result:command.op==='display_subscribe'?binding:{push:'running'}}})};
+ const stream=await attachBrowserDisplay(canvas,transport,{tab_id:'t',generation:2},{codec:'avc1.420033',...options});
+ try{
+  assert.equal(stream.presenter.videoSink.direct,true);
+  assert.equal(stream.presenter.videoSink.paced,false);
+  const first=await stream.presenter.videoSink.commit({image:{close(){},clone(){return {close(){}}}},decodedAt:1},{...binding,sequence:1,width:320,height:180});
+  const second=await stream.presenter.videoSink.commit({image:{close(){},clone(){return {close(){}}}},decodedAt:2},{...binding,sequence:2,width:320,height:180});
+  assert.equal(first.drawn,true);assert.equal(second.drawn,true);assert.equal(draws,2);
+ }finally{await stream.close()}
+});
