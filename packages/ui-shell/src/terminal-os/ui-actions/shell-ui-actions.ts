@@ -448,7 +448,7 @@ function filterKeys(context: ShellUiContext, input: Input): Partial<AgentsPanelC
 
 type Value = Readonly<Record<string, unknown>>
 
-const builtinDockApps: readonly DockAppId[] = ["desktop", "apps", "room", "machines", "workflows", "files", "vault", "terminal", "notifications", "browser", "settings"]
+const builtinDockApps: readonly DockAppId[] = ["desktop", "apps", "room", "machines", "workflows", "files", "vault", "terminal", "notifications", "browser", "settings", "phone", "messages", "contacts", "store"]
 const builtinDockAppSet = new Set<string>(builtinDockApps)
 const availableSettingsSections: readonly SettingsSection[] = [...settingsSections, "archived"]
 
