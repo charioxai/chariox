@@ -103,11 +103,21 @@ export async function rememberCardReferences(host, scope, tab, snapshot) {
   tabs.set(tab.tab_id, { generation: host.generation, document_id: tab.document_id, refs, children, frameOwners, frameRoots, frameIdentities });
 }
 
+async function waitCardDelay(ms, signal) {
+  if (signal?.aborted) throw new Error('Browser card observation cancelled');
+  try {
+    await delay(ms, undefined, signal ? { signal } : undefined);
+  } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') throw new Error('Browser card observation cancelled');
+    throw error;
+  }
+}
+
 // DOM box quads already place same-renderer children in their renderer's
 // viewport. Isolated renderers use the same affine frame-owner mapping as the
 // browser's protected-field geometry, through the shared frame ownership walk.
-async function childFrameBox(browser, connection, sessionId, tab, command) {
-  if (command.after) await delay(100);
+async function childFrameBox(browser, connection, sessionId, tab, command, signal) {
+  if (command.after) await waitCardDelay(100, signal);
   return withBrowserFrames(connection, sessionId, tab.target_id, tab.document_id, async frames => {
     const entry = frames.find(f => f.prefix && command.ref.startsWith(f.prefix)) ?? (command.ref.startsWith('backend:') ? frames[0] : null);
     if (!entry) return null;
@@ -452,9 +462,33 @@ export async function resolveCardRegion(host, command, scope, signal, recovering
         frameRoots: new Set(remembered.frameRoots?.has(command.ref) ? [command.ref] : []),
       } };
       if (config) anchor.verification = await BrowserCardVerification.create(connection, sessionId, frame, config);
-      host.cardAnchors.set(key, anchor);
-      rememberCardFrame(host, key, command.tab_id, remembered.frameIdentities?.get(command.ref));
-      anchor.recoverFrame = recovering && host.cardFrames.get(key)?.tab_id === command.tab_id;
+      if (signal?.aborted) {
+        anchor.verification?.close();
+        throw new Error('Browser card observation cancelled');
+      }
+      const existing = host.cardAnchors.get(key);
+      if (existing) {
+        anchor.verification?.close();
+        anchor = existing;
+        if (anchor.tab_id !== command.tab_id || anchor.ref !== command.ref
+          || JSON.stringify(anchor.verification?.config ?? null) !== JSON.stringify(config)
+          || anchor.doneText !== (command.done_text ?? null)) {
+          throw new UserDomainRefusal('stale_reference');
+        }
+      } else {
+        if (host.cardAnchors.size >= maxAnchors) {
+          anchor.verification?.close();
+          throw new Error('Browser card limit reached; close an existing browser card and try again');
+        }
+        try {
+          rememberCardFrame(host, key, command.tab_id, remembered.frameIdentities?.get(command.ref));
+        } catch (error) {
+          anchor.verification?.close();
+          throw error;
+        }
+        host.cardAnchors.set(key, anchor);
+        anchor.recoverFrame = recovering && host.cardFrames.get(key)?.tab_id === command.tab_id;
+      }
     }
     anchor.expires = Date.now() + anchorLifetimeMs;
   }
@@ -484,6 +518,7 @@ export async function resolveCardRegion(host, command, scope, signal, recovering
     }
     let frameOwnerRef = anchor?.frameOwnerRef ?? (remembered.frameRoots?.has(command.ref) ? remembered.frameOwners.get(command.ref) : null);
     const readBox = async after => {
+      if (signal?.aborted) throw new Error('Browser card observation cancelled');
       if (anchor?.recoverFrame) {
         const found = await resolveCardFrame(connection, sessionId, world.contextId, host.cardFrames.get(key).frame);
         if (found) {
@@ -494,17 +529,18 @@ export async function resolveCardRegion(host, command, scope, signal, recovering
       }
       if (remembered.children.has(command.ref) && !frameOwnerRef) {
         let child;
-        try { child = await childFrameBox(browser, connection, sessionId, tab, { ...command, after }); }
+        try { child = await childFrameBox(browser, connection, sessionId, tab, { ...command, after }, signal); }
         catch (error) {
           if (!/No node with given id|Could not find node with given id|Could not find object with given id/.test(error?.message ?? '')) throw error;
           child = null;
         }
+        if (signal?.aborted) throw new Error('Browser card observation cancelled');
         if (child !== null) return child?.visible === false ? emptyCrop(child.viewport_width, child.viewport_height) : child;
         frameOwnerRef = remembered.frameOwners?.get(command.ref);
         if (!frameOwnerRef) return null;
         if (anchor) anchor.frameOwnerRef = frameOwnerRef;
       }
-      if (frameOwnerRef && after) await delay(100);
+      if (frameOwnerRef && after) await waitCardDelay(100, signal);
       if (!objectId) {
         const resolved = await connection.send('DOM.resolveNode', { backendNodeId: Number((frameOwnerRef ?? command.ref).slice(8)), executionContextId: world.contextId }, sessionId);
         objectId = resolved.object?.objectId;
@@ -520,7 +556,8 @@ export async function resolveCardRegion(host, command, scope, signal, recovering
     box = await readBox(command.after !== undefined && anchor?.anchorBox ? anchor.anchorBox : command.after);
     // Row 655: at registration an element without visible area (a challenge frame not opened yet) gets the
     // existing geometry window to appear; after it the card is the empty crop and the kernel tells the agent so.
-    for (const deadline = Date.now() + registrationWaitMs; command.after === undefined && box && box.done !== true && !hasArea(box) && Date.now() < deadline;) box = await readBox(box);
+    for (const deadline = Date.now() + registrationWaitMs; command.after === undefined && !signal?.aborted && box && box.done !== true && !hasArea(box) && Date.now() < deadline;) box = await readBox(box);
+    if (signal?.aborted) throw new Error('Browser card observation cancelled');
     // Row 666: a visible anchor in a challenge widget shows the whole widget (its challenge frame grows the card when it opens).
     if (anchor && box && box.done !== true && box.rect) anchor.anchorBox = { rect: box.rect, viewport_width: box.viewport_width, viewport_height: box.viewport_height };
     // A card bound again to a page waits on its anchor's own box (above) but shows the whole page; a restored iframe crop stays one.
