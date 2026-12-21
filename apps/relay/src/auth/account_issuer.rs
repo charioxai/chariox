@@ -107,6 +107,43 @@ mod tests {
     }
 
     #[test]
+    fn verifies_the_account_service_wire_vector() {
+        // Generated once by the account service with an ephemeral key.
+        let vector: serde_json::Value =
+            serde_json::from_str(include_str!("account-grant-vector.json")).unwrap();
+        let key = vector["publicKey"].as_str().unwrap();
+        let issuer = AccountIssuer::parse(ISSUER, key, URL, "realm-1").unwrap();
+        let claims = issuer.verify(vector["token"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            claims,
+            RelayTokenClaims {
+                issuer: ISSUER.into(),
+                subject: "client-1".into(),
+                subject_kind: crate::auth::RelaySubjectKind::Client,
+                realm_id: "realm-1".into(),
+                allowed_actions: vec![
+                    RelayAction::ClientConnect,
+                    RelayAction::ClientMetadataRead,
+                    RelayAction::PacketRoute,
+                ],
+                allowed_targets: Some(vec!["daemon-1".into()]),
+                issued_at_ms: 1_000_000_000_000,
+                expires_at_ms: 1_000_000_300_000,
+                token_id: "conformance-token-1".into(),
+                account_id: Some("account-1".into()),
+                organization_id: None,
+                user_id: Some("user-1".into()),
+                device_id: None,
+                machine_id: None,
+                client_id: Some("client-1".into()),
+                session_id: Some("session-1".into()),
+                public_key_thumbprint: Some("thumb-1".into()),
+                entitlements_version: None,
+            }
+        );
+    }
+
+    #[test]
     fn only_the_configured_issuer_audience_realm_and_keys_are_accepted() {
         let keys = [
             SigningKey::from_bytes(&[1; 32]),

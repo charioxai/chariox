@@ -2,18 +2,33 @@
 import assert from "node:assert/strict"
 import { relayTestIssuer } from "../../../../scripts/lib/relay-test-issuer.mjs"
 import test from "node:test"
+import { createPublicKey, verify } from "node:crypto"
 import { roomDrillRelayToken } from "./room-drill-relay-token.mjs"
 
 const testIssuer = relayTestIssuer()
+const publicKey = createPublicKey({
+  format: "jwk",
+  key: { kty: "OKP", crv: "Ed25519", x: testIssuer.env.CHARIOX_RELAY_ISSUER_PUBLIC_KEYS },
+})
+
+function verifiedClaims(token) {
+  const parts = token.split(".")
+  assert.equal(parts.length, 3)
+  const [header, payload, signature] = parts
+  assert.equal(JSON.parse(Buffer.from(header, "base64url")).alg, "EdDSA")
+  assert.ok(verify(null, Buffer.from(header + "." + payload), publicKey, Buffer.from(signature, "base64url")))
+  const claims = JSON.parse(Buffer.from(payload, "base64url"))
+  assert.equal(claims.aud, testIssuer.env.CHARIOX_RELAY_PUBLIC_URL)
+  return claims
+}
+
 const setupAllowanceMs = 15 * 60_000
 function issue(subjectKind, env = {}) {
   const token = roomDrillRelayToken({ issuer: "fixture", testIssuer,
     machineId: "machine", subject: subjectKind, subjectKind,
     actions: ["packet_route"], userId: subjectKind === "client" ? "local" : null,
     nowMs: 1_000, env })
-  const [header, payload] = token.split(".")
-  assert.equal(JSON.parse(Buffer.from(header, "base64url")).alg, "EdDSA")
-  return JSON.parse(Buffer.from(payload, "base64url").toString())
+  return verifiedClaims(token)
 }
 
 test("ordinary Room drill credentials keep their fifteen-minute lifetime", () => {
@@ -25,7 +40,7 @@ test("MP-08/MP-10 display observers preserve the product-generated viewer key bi
     machineId: "machine", subject: "viewer", subjectKind: "client",
     actions: ["client_connect", "packet_route"], userId: "local",
     publicKeyThumbprint: "fixture-public-thumbprint", nowMs: 1_000 })
-  const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString())
+  const claims = verifiedClaims(token)
   assert.equal(claims.public_key_thumbprint, "fixture-public-thumbprint")
   assert.equal(issue("client").public_key_thumbprint, null)
 })
@@ -57,7 +72,7 @@ test("a bounded local observer lifetime does not change ordinary token defaults"
     subject: "kernel", subjectKind: "kernel", actions: ["daemon_register"], nowMs: 1_000 }
   const issueWithLifetime = (minimumLifetimeMs) => {
     const token = roomDrillRelayToken({ ...common, minimumLifetimeMs })
-    return JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"))
+    return verifiedClaims(token)
   }
   assert.equal(issueWithLifetime(2 * 60 * 60_000).exp * 1000, 1_000 + 2 * 60 * 60_000)
   assert.equal(issueWithLifetime(0).exp * 1000, 1_000 + setupAllowanceMs)
