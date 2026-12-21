@@ -84,7 +84,8 @@ function knownCause(reason: string): string | null {
   if (http) return `Chariox Cloud answered with an error (${http[1]})`
   if (reason.startsWith("MD-DISPLAY: push pump ")) return "the browser video stopped"
   if (reason === "MD-DISPLAY: invalid geometry/binding") return "the browser display size changed"
-  if (/^MP-\d+: (?:mirror closed|closed attachment|region surface retired|region closed)/.test(reason)) return "the page view was closed"
+  // The mirrors and regions no longer add the tracker prefix to their fixed closed messages; older builds did.
+  if (/^MP-\d+: (?:mirror closed|closed attachment|region surface retired|region closed)/.test(reason) || /^(?:mirror closed(?: during (?:navigation|validation|transfer))?|region surface retired|region closed before its input was sent)$/.test(reason)) return "the page view was closed"
   // The mirror v2 validator no longer adds the tracker prefix to these; older builds did.
   if (/^MP-\d+: (?:stale or foreign mirror|foreign mirror packet|mirror lost base)/.test(reason) || /^(?:stale or foreign mirror|foreign mirror packet|mirror lost base)$/.test(reason)) return "the page changed under the view"
   if (/^MP-\d+: /.test(reason)) return "the page could not be shown safely"
