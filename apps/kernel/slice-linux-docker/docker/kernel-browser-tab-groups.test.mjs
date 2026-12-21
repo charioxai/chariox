@@ -754,3 +754,90 @@ test('Row 1347 offscreen frameHasSignal checks all stereo channels (encodes righ
   // 2 initial right-only + 4 trailing silent + 1 resumed right-only = 7 frames
   assert.equal(frames.length, 7, `expected 2 right-only + 4 trailing silent + 1 resumed right-only = 7 frames, got ${frames.length}`);
 });
+
+test('Row 1347 worker ensureAudioOffscreen deduplicates concurrent createDocument, recovers orphaned document, and cleans up postMessage errors', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-audio-sw-'));
+  try {
+    const source = await readFile(path.join(await writeTabGroupsExtension(root), 'sw.js'), 'utf8');
+    let onConnect = null;
+    let hasDoc = false;
+    let createCalls = 0;
+    let closeCalls = 0;
+    let failNextPost = false;
+    const posted = [];
+    const connectPort = () => {
+      const msgListeners = [];
+      const discListeners = [];
+      const port = {
+        name: 'chariox-audio',
+        onMessage: { addListener: fn => msgListeners.push(fn) },
+        onDisconnect: { addListener: fn => discListeners.push(fn) },
+        postMessage(msg) {
+          if (failNextPost) { failNextPost = false; throw new Error('port disconnected'); }
+          posted.push(msg);
+        },
+        disconnect() { for (const fn of [...discListeners]) fn(); },
+      };
+      onConnect?.(port);
+      return port;
+    };
+    const chrome = {
+      runtime: {
+        getPlatformInfo() {},
+        onConnect: { addListener: fn => { onConnect = fn; } },
+      },
+      debugger: { getTargets: async () => [{ id: 'target-a', tabId: 11 }, { id: 'target-b', tabId: 12 }] },
+      tabCapture: {
+        getMediaStreamId: ({ targetTabId }, cb) => queueMicrotask(() => cb(`stream-${targetTabId}`)),
+      },
+      offscreen: {
+        hasDocument: async () => hasDoc,
+        createDocument: async () => {
+          createCalls++;
+          if (hasDoc) throw new Error('Only a single offscreen document may be created.');
+          await new Promise(r => setTimeout(r, 15));
+          if (hasDoc) throw new Error('Only a single offscreen document may be created.');
+          hasDoc = true;
+          queueMicrotask(() => connectPort());
+        },
+        closeDocument: async () => {
+          closeCalls++;
+          hasDoc = false;
+        },
+      },
+      windows: { onBoundsChanged: { addListener() {} }, onRemoved: { addListener() {} } },
+      tabs: { onCreated: { addListener() {} }, onAttached: { addListener() {} }, onActivated: { addListener() {} }, onRemoved: { addListener() {} }, onUpdated: { addListener() {} }, onZoomChange: { addListener() {} } },
+    };
+    const worker = {};
+    new Function('chrome', 'setInterval', 'setTimeout', 'clearTimeout', 'globalThis', source)(chrome, () => {}, setTimeout, clearTimeout, worker);
+
+    // 1. Two concurrent startAudioCapture calls must coalesce into one createDocument().
+    await Promise.all([
+      worker.charioxTabs.startAudioCapture('target-a'),
+      worker.charioxTabs.startAudioCapture('target-b'),
+    ]);
+    assert.equal(createCalls, 1, 'concurrent startAudioCapture calls must create only one offscreen document');
+    assert.deepEqual(posted.map(m => m.target).sort(), ['target-a', 'target-b']);
+
+    await worker.charioxTabs.stopAllAudioCaptures();
+    assert.equal(hasDoc, false, 'idle offscreen document closes cleanly');
+
+    // 2. Orphaned offscreen document (hasDocument() === true with no live port) is replaced instead of timing out 5s.
+    hasDoc = true;
+    const prevCloses = closeCalls;
+    await worker.charioxTabs.startAudioCapture('target-a');
+    assert.equal(closeCalls, prevCloses + 1, 'orphaned offscreen document must be closed before recreating');
+    assert.equal(createCalls, 2, 'fresh offscreen document created after closing orphan');
+
+    await worker.charioxTabs.stopAudioCapture('target-a');
+    assert.equal(hasDoc, false);
+
+    // 3. Throwing port.postMessage cleans up audioCaptures and closes idle offscreen document.
+    failNextPost = true;
+    await assert.rejects(worker.charioxTabs.startAudioCapture('target-a'), /port disconnected/);
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(hasDoc, false, 'failed postMessage must remove target from audioCaptures and close idle offscreen doc');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

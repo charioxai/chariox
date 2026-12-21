@@ -133,6 +133,7 @@ const favicon = async target => {
 // Row 1347: per-tab Opus capture via MV3 offscreen document (tab-only audio, never host mic).
 let audioPort = null;
 let closingAudioOffscreen = null;
+let creatingAudioOffscreen = null;
 const audioPortWaiters = [];
 const audioCaptures = new Set();
 const closeAudioOffscreenIfIdle = () => {
@@ -166,27 +167,38 @@ chrome.runtime?.onConnect?.addListener?.(port => {
   });
   while (audioPortWaiters.length) audioPortWaiters.shift()(port);
 });
-const ensureAudioOffscreen = async () => {
-  if (closingAudioOffscreen) await closingAudioOffscreen;
-  if (audioPort) return audioPort;
-  const has = await chrome.offscreen?.hasDocument?.()?.catch?.(() => false);
-  if (!has) {
-    await chrome.offscreen.createDocument({
-      url: "offscreen.html",
-      reasons: ["USER_MEDIA"],
-      justification: "Stream owned browser tab audio to an authenticated remote viewer",
+const ensureAudioOffscreen = () => {
+  if (audioPort) return Promise.resolve(audioPort);
+  if (creatingAudioOffscreen) return creatingAudioOffscreen;
+  const run = (async () => {
+    if (closingAudioOffscreen) await closingAudioOffscreen;
+    if (audioPort) return audioPort;
+    const has = await chrome.offscreen?.hasDocument?.()?.catch?.(() => false);
+    if (has && !audioPort) {
+      await Promise.resolve(chrome.offscreen?.closeDocument?.()).catch(() => {});
+    }
+    if (!audioPort) {
+      await chrome.offscreen.createDocument({
+        url: "offscreen.html",
+        reasons: ["USER_MEDIA"],
+        justification: "Stream owned browser tab audio to an authenticated remote viewer",
+      });
+    }
+    if (audioPort) return audioPort;
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = audioPortWaiters.indexOf(onPort);
+        if (idx >= 0) audioPortWaiters.splice(idx, 1);
+        reject(new Error("audio_offscreen_timeout"));
+      }, 5000);
+      const onPort = port => { clearTimeout(timer); resolve(port); };
+      audioPortWaiters.push(onPort);
     });
-  }
-  if (audioPort) return audioPort;
-  return await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      const idx = audioPortWaiters.indexOf(onPort);
-      if (idx >= 0) audioPortWaiters.splice(idx, 1);
-      reject(new Error("audio_offscreen_timeout"));
-    }, 5000);
-    const onPort = port => { clearTimeout(timer); resolve(port); };
-    audioPortWaiters.push(onPort);
+  })().finally(() => {
+    if (creatingAudioOffscreen === run) creatingAudioOffscreen = null;
   });
+  creatingAudioOffscreen = run;
+  return run;
 };
 globalThis.charioxTabs = {
   revision: __CHARIOX_TABS_REVISION__,
@@ -202,15 +214,14 @@ globalThis.charioxTabs = {
       });
     });
     audioCaptures.add(target);
-    let port;
     try {
-      port = await ensureAudioOffscreen();
+      const port = await ensureAudioOffscreen();
+      port.postMessage({ op: "start", target, streamId, sampleRate: 48000, channels: 2, bitrate: 64000 });
     } catch (error) {
       audioCaptures.delete(target);
       void closeAudioOffscreenIfIdle();
       throw error;
     }
-    port.postMessage({ op: "start", target, streamId, sampleRate: 48000, channels: 2, bitrate: 64000 });
     return { codec: "opus", sample_rate_hz: 48000, channels: 2, frame_duration_us: 20000 };
   },
   async stopAudioCapture(target) {
