@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {runInNewContext} from 'node:vm';
-import {snapshotCardFrames, resolveCardFrame, restoreCardFrames} from './kernel-browser-card-frame.mjs';
+import {snapshotCardFrames, resolveCardFrame, restoreCardFrames, saveCardFrames, rememberCardFrame} from './kernel-browser-card-frame.mjs';
 
 test('restoring a card follows only one matching iframe on its original page origin', async () => {
   const identity = {page_origin:'https://example.com',frame_origin:'https://challenge.example',id:'',name:'',title:'Challenge'};
@@ -35,4 +35,51 @@ test('saved frame origins use the observed owner document base URI', () => {
   const frames = snapshotCardFrames(snapshot, 'https://example.com/page', 'https://challenge.example/base/');
   assert.equal(frames.get('frame:child:doc:backend:1').frame_origin, 'https://challenge.example');
   assert.equal(frames.get('frame:child:doc:backend:1').page_origin, 'https://example.com');
+});
+
+test('Row 1449: resolveCardFrame finds a unique matching iframe inside open Shadow DOM', async () => {
+  const identity = { page_origin: 'https://example.com', frame_origin: 'https://challenge.example', id: 'chk', name: '', title: 'Widget' };
+  const shadowIframe = { id: 'chk', name: '', title: 'Widget', getAttribute: () => 'https://challenge.example/embed' };
+  const shadowRoot = {
+    querySelectorAll: sel => sel === 'iframe' ? [shadowIframe] : [shadowIframe],
+  };
+  const hostEl = { shadowRoot };
+  const connection = {
+    async send(method, params) {
+      if (method === 'Runtime.callFunctionOn') {
+        const document = {
+          baseURI: 'https://example.com/',
+          querySelectorAll: sel => sel === 'iframe' ? [] : [hostEl],
+        };
+        const node = runInNewContext(`(${params.functionDeclaration})`, { location: { origin: 'https://example.com' }, document, URL })(params.arguments[0].value);
+        return { result: node ? { objectId: 'shadow-frame' } : { subtype: 'null' } };
+      }
+      if (method === 'DOM.describeNode') return { node: { backendNodeId: 99 } };
+      if (method === 'Runtime.releaseObject') return {};
+    },
+  };
+  assert.equal(await resolveCardFrame(connection, 'session', 1, identity), 'backend:99');
+});
+
+test('Row 1449: overlapping saveCardFrames calls never regress savedCardFrameRevision', async () => {
+  let releaseFirst;
+  const firstGate = new Promise(r => { releaseFirst = r; });
+  let saves = 0;
+  const host = {
+    cardFrames: new Map(),
+    cardFrameRevision: 0,
+    savedCardFrameRevision: 0,
+    async save() {
+      saves++;
+      if (saves === 1) await firstGate;
+    },
+  };
+  rememberCardFrame(host, 'c1', 'tab-1', { page_origin: 'https://a.example', frame_origin: 'https://b.example', id: '', name: '', title: 'one' });
+  const p1 = saveCardFrames(host);
+  rememberCardFrame(host, 'c2', 'tab-1', { page_origin: 'https://a.example', frame_origin: 'https://b.example', id: '', name: '', title: 'two' });
+  await saveCardFrames(host);
+  assert.equal(host.savedCardFrameRevision, 2);
+  releaseFirst();
+  await p1;
+  assert.equal(host.savedCardFrameRevision, 2, 'slower save for revision 1 must not regress savedCardFrameRevision from 2 to 1');
 });

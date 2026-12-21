@@ -43,13 +43,26 @@ export async function saveCardFrames(host) {
   const revision = host.cardFrameRevision;
   if (revision === host.savedCardFrameRevision) return;
   await host.save();
-  host.savedCardFrameRevision = revision;
+  host.savedCardFrameRevision = Math.max(host.savedCardFrameRevision ?? 0, revision);
 }
 
 // Only a unique iframe with the observed identity in the same page origin is followed.
 function findCardFrame(frame) {
   if (location.origin !== frame.page_origin) return null;
-  const matches = [...document.querySelectorAll('iframe')].filter(node => {
+  const iframes = [];
+  const seen = new Set();
+  const collect = root => {
+    if (!root || seen.has(root)) return;
+    seen.add(root);
+    for (const node of root.querySelectorAll('iframe')) {
+      if (!seen.has(node)) { seen.add(node); iframes.push(node); }
+    }
+    for (const host of root.querySelectorAll('*')) {
+      if (host?.shadowRoot) collect(host.shadowRoot);
+    }
+  };
+  collect(document);
+  const matches = iframes.filter(node => {
     try { return node.id === frame.id && node.name === frame.name && node.title === frame.title
       && new URL(node.getAttribute('src') || 'about:blank', document.baseURI).origin === frame.frame_origin; }
     catch { return false; }
