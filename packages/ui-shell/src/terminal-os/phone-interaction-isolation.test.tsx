@@ -2831,3 +2831,156 @@ test("1394 Wave 44: windowPreview preserves remembered scroll offsets on hidden 
   await act(async () => { idles.shift()!() })
   assert.equal(previews[1]?.dataset.hasPreview, "true", "card #2 hydrates cleanly on next idle")
 })
+
+test("1394 Wave 45: PhoneWindowSwitcher skips offsetHeight on tap, coalesces scroll selection to rAF, and skips single-card scrollLeft touch reads", async t => {
+  const prevMatchMedia = window.matchMedia
+  const prevRaf = window.requestAnimationFrame
+  const prevCancelRaf = window.cancelAnimationFrame
+
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("prefers-reduced-motion: no-preference"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const rafs = new Map<number, FrameRequestCallback>()
+  const cancelled: number[] = []
+  let nextRaf = 1
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    const id = nextRaf++
+    rafs.set(id, cb)
+    return id
+  }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = (id: number) => {
+    cancelled.push(id)
+    rafs.delete(id)
+  }
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"></div>`
+  const mountNode = document.createElement("div")
+  host.querySelector(".shell")!.appendChild(mountNode)
+  document.body.appendChild(host)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCancelRaf
+  })
+
+  // 1) Single-card switcher: zero track.scrollLeft reads on scroll/touch and zero layer.offsetHeight reads on tap.
+  const win1 = { id: "w1", activeTabId: "w1", minimized: false, tabs: [{ id: "w1", kind: "feature", title: "Settings", feature: { id: "settings" } }] }
+  const singleDesk = { id: "d1", name: "Desk 1", focusedWindowId: "w1", windows: [win1], splits: [] }
+  const chosen: Array<[string, string]> = []
+  await act(async () => root.render(
+    <PhoneWindowSwitcher
+      desk={singleDesk as never}
+      name="Desk 1"
+      onDesk={() => {}}
+      onChoose={(w, tab) => { chosen.push([w, tab]) }}
+      closeWindow={() => {}}
+      dismiss={() => {}}
+      start={() => {}}
+      totals={{ working: 0, waiting: 0, idle: 0, unread: 0, total: 0 } as never}
+      status={() => undefined}
+    />,
+  ))
+
+  const track1 = host.querySelector<HTMLElement>(".phone-cards")!
+  const layer1 = host.querySelector<HTMLElement>(".phone-switcher-layer")!
+  const card1 = host.querySelector<HTMLElement>("[data-phone-card='w1']")!
+  const openBtn1 = host.querySelector<HTMLButtonElement>(".phone-card-open")!
+  let scrollLeftReads1 = 0
+  let offsetHeightReads1 = 0
+  Object.defineProperty(track1, "scrollLeft", {
+    configurable: true,
+    get() { scrollLeftReads1 += 1; return 0 },
+    set() {},
+  })
+  Object.defineProperty(layer1, "offsetHeight", {
+    configurable: true,
+    get() { offsetHeightReads1 += 1; return 912 },
+  })
+
+  await act(async () => { track1.dispatchEvent(new window.Event("scroll")) })
+  const fireCardTouch = (type: string, x: number, y: number) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const list = [{ clientX: x, clientY: y, identifier: 11 }]
+    Object.assign(ev, { touches: type === "touchend" ? [] : list, changedTouches: list })
+    openBtn1.dispatchEvent(ev)
+  }
+  await act(async () => {
+    fireCardTouch("touchstart", 120, 200)
+    fireCardTouch("touchmove", 121, 201)
+    fireCardTouch("touchend", 121, 201)
+  })
+  assert.equal(scrollLeftReads1, 0, "single-card switcher must not read track.scrollLeft on scroll or touch")
+  assert.equal(offsetHeightReads1, 0, "chooseCard must not force layout via layer.offsetHeight")
+  assert.equal(card1.style.transform, "scale(1.22)", "chooseCard still starts compositor zoom without offsetHeight")
+  assert.equal(layer1.style.opacity, "0")
+  await act(async () => {
+    const ev = new window.Event("transitionend", { bubbles: true })
+    Object.assign(ev, { propertyName: "opacity" })
+    layer1.dispatchEvent(ev)
+  })
+  assert.deepEqual(chosen, [["w1", "w1"]])
+
+  // 2) Two-card switcher: multiple scroll events coalesce into one rAF and cancel cleanly on unmount.
+  const win2 = { id: "w2", activeTabId: "w2", minimized: true, tabs: [{ id: "w2", kind: "feature", title: "Notifications", feature: { id: "notifications" } }] }
+  const twoDesk = { id: "d1", name: "Desk 1", focusedWindowId: "w1", windows: [win1, win2], splits: [] }
+  await act(async () => root.render(null))
+  rafs.clear()
+  cancelled.length = 0
+  await act(async () => root.render(
+    <PhoneWindowSwitcher
+      desk={twoDesk as never}
+      name="Desk 1"
+      onDesk={() => {}}
+      onChoose={() => {}}
+      closeWindow={() => {}}
+      dismiss={() => {}}
+      start={() => {}}
+      totals={{ working: 0, waiting: 0, idle: 0, unread: 0, total: 0 } as never}
+      status={() => undefined}
+    />,
+  ))
+
+  const track2 = host.querySelector<HTMLElement>(".phone-cards")!
+  const cards2 = [...host.querySelectorAll<HTMLElement>("[data-phone-card]")]
+  let cardOffsetReads = 0
+  Object.defineProperty(track2, "clientWidth", { configurable: true, value: 400 })
+  Object.defineProperty(track2, "scrollLeft", { configurable: true, value: 320, writable: true })
+  Object.defineProperty(cards2[0]!, "offsetLeft", { configurable: true, get() { cardOffsetReads += 1; return 56 } })
+  Object.defineProperty(cards2[0]!, "offsetWidth", { configurable: true, value: 288 })
+  Object.defineProperty(cards2[1]!, "offsetLeft", { configurable: true, get() { cardOffsetReads += 1; return 360 } })
+  Object.defineProperty(cards2[1]!, "offsetWidth", { configurable: true, value: 288 })
+
+  const beforeScrollRafs = rafs.size
+  await act(async () => {
+    track2.dispatchEvent(new window.Event("scroll"))
+    track2.dispatchEvent(new window.Event("scroll"))
+    track2.dispatchEvent(new window.Event("scroll"))
+  })
+  assert.equal(cardOffsetReads, 0, "scroll events must not synchronously read card offsetLeft")
+  assert.equal(rafs.size - beforeScrollRafs, 1, "burst of scroll events must schedule at most one rAF")
+
+  const scrollRafEntry = [...rafs.entries()].at(-1)!
+  rafs.delete(scrollRafEntry[0])
+  await act(async () => { scrollRafEntry[1](16) })
+  assert.ok(cardOffsetReads > 0, "coalesced rAF computes centered card")
+  assert.equal(host.querySelector<HTMLButtonElement>("[data-reveal-window='w2']")?.getAttribute("aria-current"), "true")
+
+  // Pending scroll rAF is cancelled on unmount.
+  await act(async () => { track2.dispatchEvent(new window.Event("scroll")) })
+  const pendingScrollId = [...rafs.keys()].at(-1)!
+  await act(async () => root.render(null))
+  assert.ok(cancelled.includes(pendingScrollId), "unmounting PhoneWindowSwitcher must cancel pending scroll rAF")
+})

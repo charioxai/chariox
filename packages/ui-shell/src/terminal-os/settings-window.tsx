@@ -207,15 +207,6 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
       ? !selectedKernel ? "appearance" : deviceHost.sections.includes(section) ? section : "about"
       : section
   const [deviceModule, setDeviceModule] = useState<DeviceSettingsModule | null>(null)
-  useEffect(() => {
-    if (!selectedKernel || !isDeviceSettingsSection(effectiveSection) || deviceModule) return
-    let active = true
-    import("./device-settings/device-settings-page.js").then(
-      module => { if (active) setDeviceModule(() => module) },
-      error => reportUiError("device-settings.load", error),
-    )
-    return () => { active = false }
-  }, [selectedKernel, effectiveSection, deviceModule])
   const editor = customizing && effectiveSection === "appearance" ? customize : null
   const exitCustomize = () => { returned.current = "appearance"; setNodeDetail(false); setCustomizing(false) }
   const selectNode = (next: string) => { setNode(next); setNodeDetail(true) }
@@ -283,6 +274,15 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   }, [request, destination, acknowledgeRequest, select])
   const showList = !phone || (editor ? !nodeDetail : !detail)
   const showWorkspace = !phone || (editor ? nodeDetail : detail)
+  useEffect(() => {
+    if (!showWorkspace || !selectedKernel || !isDeviceSettingsSection(effectiveSection) || deviceModule) return
+    let active = true
+    import("./device-settings/device-settings-page.js").then(
+      module => { if (active) setDeviceModule(() => module) },
+      error => reportUiError("device-settings.load", error),
+    )
+    return () => { active = false }
+  }, [showWorkspace, selectedKernel, effectiveSection, deviceModule])
   const phoneBack = phone ? PhoneBackTrap : undefined
   // While updates wait on the selected machine, Software Update sits at the very top of Settings (above the device sections, with no Chariox break above it).
   const selectedUpdateCount = services.updates.countForKernel(shown as KernelId | null)

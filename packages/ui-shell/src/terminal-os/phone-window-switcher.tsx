@@ -68,12 +68,27 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
   onDeskRef.current = onDesk
   const closingRef = useRef(false)
   const closeCleanupRef = useRef<(() => void) | null>(null)
-  useEffect(() => () => { closeCleanupRef.current?.(); closeCleanupRef.current = null }, [])
+  const scrollRafRef = useRef<{ readonly view: Window; readonly id: number } | null>(null)
+  useEffect(() => () => {
+    closeCleanupRef.current?.()
+    closeCleanupRef.current = null
+    if (scrollRafRef.current) {
+      scrollRafRef.current.view.cancelAnimationFrame(scrollRafRef.current.id)
+      scrollRafRef.current = null
+    }
+  }, [])
   const chooseCard = (winId: string, tabId: string, cardEl: HTMLElement | null) => {
     if (closingRef.current) return
     const layer = surface.current?.closest<HTMLElement>(".phone-switcher-layer") ?? null
     const view = layer?.ownerDocument.defaultView
-    const motion = Boolean(layer && cardEl && view?.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches && layer.offsetHeight > 0)
+    const motion = Boolean(
+      layer
+      && cardEl
+      && layer.isConnected
+      && !layer.hidden
+      && !layer.inert
+      && view?.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches,
+    )
     if (!motion || !layer || !cardEl) {
       onChoose(winId, tabId)
       return
@@ -190,10 +205,26 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
     if (!target || target.closest("[data-phone-card], button")) return
     onDesk()
   }
+  const onTrackScroll = () => {
+    const row = track.current
+    if (!row || row.children.length <= 1) return
+    const sync = () => {
+      scrollRafRef.current = null
+      const id = centered()?.card.dataset.phoneCard
+      if (id) setSelected(prev => prev === id ? prev : id)
+    }
+    const view = row.ownerDocument.defaultView
+    if (typeof view?.requestAnimationFrame !== "function") {
+      sync()
+      return
+    }
+    if (scrollRafRef.current) return
+    scrollRafRef.current = { view, id: view.requestAnimationFrame(sync) }
+  }
   return <Overlay label="All windows" className="phone-switcher" layer="phone-switcher-layer" deferFocus prewarm={prewarm} onClose={dismiss}>
     <div className="phone-switcher-surface" ref={surface} onClick={onSurfaceClick}>
       <button type="button" className="phone-switch-desk" onClick={onDesk}><Icon name="desktop" />{name}</button>
-      <div className="phone-cards" ref={track} onScroll={() => { const id = centered()?.card.dataset.phoneCard; if (id) setSelected(prev => prev === id ? prev : id) }}
+      <div className="phone-cards" ref={track} onScroll={onTrackScroll}
         onPointerDown={e => {
           if (e.pointerType === "touch" || !e.isPrimary || e.button !== 0) return
           const card = (e.target as HTMLElement).closest<HTMLElement>("[data-phone-card]")

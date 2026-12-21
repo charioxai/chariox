@@ -77,6 +77,8 @@ export function useOverviewSwipeClose(
     const track = trackRef.current
     if (!surface || !track) return
     let active: TouchTrack | null = null
+    // A single-card overview cannot scroll horizontally; skip forced scrollLeft layout reads on touch.
+    const readScrollLeft = () => (track.children.length > 1 ? track.scrollLeft : 0)
 
     const cancel = () => {
       if (active?.kind === "card") clearCardFeedback(track, active.card)
@@ -97,7 +99,7 @@ export function useOverviewSwipeClose(
           id: touch.identifier,
           x: touch.clientX,
           y: touch.clientY,
-          scrollLeft: track.scrollLeft,
+          scrollLeft: readScrollLeft(),
           card,
           cardId,
           button: card.querySelector<HTMLButtonElement>(".phone-card-open"),
@@ -113,7 +115,7 @@ export function useOverviewSwipeClose(
         id: touch.identifier,
         x: touch.clientX,
         y: touch.clientY,
-        scrollLeft: track.scrollLeft,
+        scrollLeft: readScrollLeft(),
         moved: false,
       }
     }
@@ -128,14 +130,14 @@ export function useOverviewSwipeClose(
       if (Math.hypot(dx, dy) >= TAP_SLOP_PX) active.moved = true
 
       if (active.kind === "outside") {
-        if (active.moved || Math.abs(track.scrollLeft - active.scrollLeft) > SCROLL_CANCEL_PX) cancel()
+        if (active.moved || Math.abs(readScrollLeft() - active.scrollLeft) > SCROLL_CANCEL_PX) cancel()
         return
       }
 
       if (!active.locked) {
         // Horizontal scroll owns this gesture: never fight native scrolling of the overview.
         if (!event.cancelable) return cancel()
-        if (Math.abs(track.scrollLeft - active.scrollLeft) > SCROLL_CANCEL_PX) return cancel()
+        if (Math.abs(readScrollLeft() - active.scrollLeft) > SCROLL_CANCEL_PX) return cancel()
         if (Math.abs(dx) > SWIPE_CANCEL_X_PX && Math.abs(dx) > Math.abs(dy)) return cancel()
         if (dy > SWIPE_CANCEL_X_PX) return cancel()
         if (!isUpwardSwipeLock(dx, dy)) return
@@ -162,7 +164,7 @@ export function useOverviewSwipeClose(
 
       const dx = touch.clientX - origin.x
       const dy = touch.clientY - origin.y
-      const scrolled = Math.abs(track.scrollLeft - origin.scrollLeft) > SCROLL_CANCEL_PX
+      const scrolled = Math.abs(readScrollLeft() - origin.scrollLeft) > SCROLL_CANCEL_PX
 
       if (origin.kind === "outside") {
         if (event.touches.length === 0 && !origin.moved && !scrolled && Math.hypot(dx, dy) < TAP_SLOP_PX) {
