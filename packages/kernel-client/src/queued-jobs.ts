@@ -16,16 +16,25 @@ export type QueuedJob = {
 
 type Waiting = Exclude<SessionProcessState, { kind: "running" }>
 
+function compareFinite(a: number, b: number): number {
+  const fa = Number.isFinite(a)
+  const fb = Number.isFinite(b)
+  if (fa && fb) return a - b
+  if (fa) return -1
+  if (fb) return 1
+  return 0
+}
+
 /** The agent's waiting commands in line order: held commands first by place in
  * line, then paused commands. A row leaves when its command runs. */
 export function queuedJobsForAgent(processes: readonly SessionProcess[] | undefined, agentId: string | null | undefined): QueuedJob[] {
   if (!agentId) return []
-  const order = (state: Waiting) => [state.kind === "held" ? 0 : 1, state.position]
+  const order = (state: Waiting) => [state.kind === "held" ? 0 : 1, state.position] as const
   return (processes ?? [])
     .filter((row): row is SessionProcess & { state: Waiting } => row.owner.kind === "agent" && row.owner.id === agentId && row.state?.kind !== undefined && row.state.kind !== "running")
     .sort((a, b) => {
       const [x, y] = [order(a.state), order(b.state)]
-      return x[0]! - y[0]! || x[1]! - y[1]! || a.pid - b.pid
+      return (x[0] - y[0]) || compareFinite(x[1], y[1]) || compareFinite(a.pid, b.pid)
     })
     .map(row => ({
       processId: row.process_id,
@@ -37,27 +46,42 @@ export function queuedJobsForAgent(processes: readonly SessionProcess[] | undefi
 }
 
 export function queuedJobWaitLabel(state: Waiting): string {
-  const place = state.position === 1 ? `needs ${gigabytes(state.need_bytes)}` : `${ordinal(Math.max(1, state.position))} in line`
+  const position = Number.isFinite(state.position) ? Math.max(1, Math.trunc(state.position)) : 1
+  const place = state.position === 1 ? `needs ${gigabytes(state.need_bytes)}` : `${ordinal(position)} in line`
   if (state.kind === "paused" && state.reason === "memory") return "paused at the memory limit"
   return `waiting for ${state.reason === "disk" ? "disk space" : "memory"}, ${place}`
 }
 
 export function queuedJobRate(estimate: NonNullable<SessionProcess["estimate"]>): { rate: string; rateDetail: string } {
-  const money = (amount: number) => new Intl.NumberFormat("en-US", { style: "currency", currency: estimate.currency, maximumSignificantDigits: 2 }).format(amount)
-  const amount = estimate.amount_micros / 1_000_000
+  const money = (amount: number) => {
+    const safe = Number.isFinite(amount) && amount >= 0 ? amount : 0
+    try {
+      return new Intl.NumberFormat("en-US", { style: "currency", currency: estimate.currency, maximumSignificantDigits: 2 }).format(safe)
+    } catch {
+      const code = typeof estimate.currency === "string" && estimate.currency.trim() ? estimate.currency.trim() : "USD"
+      return `${safe.toFixed(2)} ${code}`
+    }
+  }
+  const amount = Number.isFinite(estimate.amount_micros) && estimate.amount_micros >= 0 ? estimate.amount_micros / 1_000_000 : 0
   const rate = estimate.kind === "estimate" && amount < 0.01 ? `< ${money(0.01)}` : money(amount)
-  const memory = `${Math.ceil(estimate.memory_mib / 1024)} GB`
+  const memoryGb = Number.isFinite(estimate.memory_mib) && estimate.memory_mib > 0 ? Math.max(1, Math.ceil(estimate.memory_mib / 1024)) : 1
+  const memory = `${memoryGb} GB`
+  const minutes = typeof estimate.minutes === "number" && Number.isFinite(estimate.minutes) && estimate.minutes >= 0
+    ? `, about ${Math.round(estimate.minutes)} min`
+    : ""
   return estimate.kind === "estimate"
-    ? { rate: `≈ ${rate}`, rateDetail: `About ${rate} on a VM (${memory}${estimate.minutes !== undefined ? `, about ${estimate.minutes} min` : ""})` }
+    ? { rate: `≈ ${rate}`, rateDetail: `About ${rate} on a VM (${memory}${minutes})` }
     : { rate: `${rate}/min`, rateDetail: `No estimate yet: a ${memory} VM costs ${rate} a minute` }
 }
 
 function gigabytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "1 GB"
   return `${Math.max(1, Math.round(bytes / 2 ** 30))} GB`
 }
 
 function ordinal(n: number): string {
-  const tens = n % 100
-  const suffix = tens >= 11 && tens <= 13 ? "th" : ({ 1: "st", 2: "nd", 3: "rd" } as Record<number, string>)[n % 10] ?? "th"
-  return `${n}${suffix}`
+  const whole = Number.isFinite(n) ? Math.max(1, Math.trunc(n)) : 1
+  const tens = whole % 100
+  const suffix = tens >= 11 && tens <= 13 ? "th" : ({ 1: "st", 2: "nd", 3: "rd" } as Record<number, string>)[whole % 10] ?? "th"
+  return `${whole}${suffix}`
 }

@@ -40,3 +40,44 @@ test("an agent's waiting commands read as queued-job rows in line order", () => 
   ])
   assert.deepEqual(queuedJobsForAgent(processes, null), [])
 })
+
+test("handles invalid currency codes, non-finite sizes, and malformed queue positions without throwing", () => {
+  const bad = row(Number.NaN, "a", {
+    kind: "held",
+    reason: "memory",
+    position: Number.NaN,
+    need_bytes: Number.NaN,
+    free_bytes: Number.POSITIVE_INFINITY,
+    command_line: "cargo test",
+    since_ms: 1,
+  })
+  const good = row(2, "a", {
+    kind: "held",
+    reason: "memory",
+    position: 2.8,
+    need_bytes: 2 * GIB,
+    free_bytes: GIB,
+    command_line: "pnpm build",
+    since_ms: 1,
+  })
+  const jobs = queuedJobsForAgent([
+    {
+      ...bad,
+      remote_available: true,
+      estimate: {
+        amount_micros: Number.NaN,
+        currency: "INVALID_CURRENCY",
+        kind: "estimate",
+        memory_mib: Number.NaN,
+        minutes: Number.POSITIVE_INFINITY,
+      },
+    },
+    good,
+  ], "a")
+  assert.deepEqual(jobs.map(job => job.command), ["pnpm build", "cargo test"])
+  assert.equal(jobs[0]!.wait, "waiting for memory, 2nd in line")
+  assert.equal(jobs[1]!.wait, "waiting for memory, 1st in line")
+  assert.equal(jobs[1]!.detail, "Needs about 1 GB; 1 GB free")
+  assert.equal(jobs[1]!.rate, "≈ < 0.01 INVALID_CURRENCY")
+  assert.equal(jobs[1]!.rateDetail, "About < 0.01 INVALID_CURRENCY on a VM (1 GB)")
+})
