@@ -35,8 +35,10 @@ const MIN_PIN_LEN = 4
 const MAX_PIN_LEN = 12
 const SWIPE_UP_THRESHOLD_PX = 48
 const LOCK_FOCUSABLE = 'button:not(:disabled), [href], [tabindex]:not([tabindex="-1"])'
-// Row 1387: return the visible lock screen to pure AMOLED black after ~6 s with no action.
+// Row 1387: return the visible cover sheet to pure AMOLED black after ~6 s with no action;
+// give the person longer (30 s) while actively entering a PIN so typed digits are not wiped mid-entry.
 const LOCK_IDLE_BLANK_MS = 6_000
+const LOCK_PIN_IDLE_BLANK_MS = 30_000
 
 type LockStage = "cover" | "pin" | "emergency"
 
@@ -94,6 +96,13 @@ const LOCK_CARD_META: Record<LockScreenCardKind, { readonly label: string }> = {
   notice: { label: "Chariox" },
 }
 
+/** Row 1386: show the kernel-supplied non-PII source label (`origin_label`: Call agent, Assistant, App name) when present; never render private `title` or `body` while locked (Row 1156). */
+export function lockCardOriginLabel(card: Pick<LockScreenCard, "kind" | "origin_label">): string {
+  const origin = card.origin_label?.trim()
+  if (origin) return origin
+  return LOCK_CARD_META[card.kind].label
+}
+
 export type LockScreenNotificationTarget =
   | { readonly kind: "card_kind"; readonly cardKind: LockScreenCardKind; readonly cardId: string; readonly originLabel: string }
   | { readonly kind: "summary_kind"; readonly summaryKind: LockNotificationKind; readonly originLabel: string }
@@ -102,6 +111,7 @@ export interface LockNotificationTargetHandlers {
   readonly openMessages: (kernelId: KernelId, threadId?: string) => void
   readonly openPhone: (kernelId: KernelId) => void
   readonly openNotifications: () => void
+  readonly openCard?: (kernelId: KernelId, cardId: string, cardKind: LockScreenCardKind) => void
 }
 
 interface LockNotifItem {
@@ -137,6 +147,10 @@ function openLockNotificationTarget(
   handlers: LockNotificationTargetHandlers | undefined,
 ): void {
   if (!handlers) return
+  if (target.kind === "card_kind" && handlers.openCard) {
+    handlers.openCard(kernelId, target.cardId, target.cardKind)
+    return
+  }
   if ((target.kind === "card_kind" && target.cardKind === "message") || (target.kind === "summary_kind" && target.summaryKind === "messages")) {
     handlers.openMessages(kernelId)
     return
@@ -157,7 +171,7 @@ export function DeviceLockScreen({
   onOpenCamera,
   onUnlocked,
   onEmergencyCallChange,
-  idleBlankMs = LOCK_IDLE_BLANK_MS,
+  idleBlankMs,
 }: {
   readonly navigator: Navigator
   readonly kernelId: KernelId
@@ -250,18 +264,19 @@ export function DeviceLockScreen({
     }
   }, [blanked])
 
-  // Auto-blank the visible lock screen to pure black after idleBlankMs without action (Row 1387).
+  // Auto-blank the visible lock screen to pure black after idle delay without action (Row 1387).
+  const effectiveIdleBlankMs = idleBlankMs ?? (stage === "pin" ? LOCK_PIN_IDLE_BLANK_MS : LOCK_IDLE_BLANK_MS)
   useEffect(() => {
-    if (blanked || emergencyActive || lock.busy || idleBlankMs <= 0) return
+    if (blanked || emergencyActive || lock.busy || effectiveIdleBlankMs <= 0) return
     const timer = window.setTimeout(() => {
       setPin("")
       setError(null)
       setTalkMode(false)
       setStage("cover")
       setIdleBlanked(true)
-    }, idleBlankMs)
+    }, effectiveIdleBlankMs)
     return () => window.clearTimeout(timer)
-  }, [blanked, emergencyActive, lock.busy, idleBlankMs, activityTick])
+  }, [blanked, emergencyActive, lock.busy, effectiveIdleBlankMs, activityTick])
 
   // Keep clock fresh on the minute boundary only while awake; zero timer wakeups while blanked.
   useEffect(() => {
@@ -650,8 +665,8 @@ export function DeviceLockScreen({
   const summaries: readonly LockNotificationSummary[] = suppressedByDnd || cards.length > 0 ? [] : (state.notifications ?? [])
   const items: readonly LockNotifItem[] = cards.length > 0
     ? cards.map(card => {
-      // Show origin only while locked: rely solely on the kernel's redacted device_area(lock) projection.
-      const originLabel = LOCK_CARD_META[card.kind].label
+      // Show source label only while locked: rely solely on the kernel's redacted device_area(lock) projection.
+      const originLabel = lockCardOriginLabel(card)
       return {
         id: card.card_id,
         originLabel,

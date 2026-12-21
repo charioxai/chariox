@@ -24,9 +24,12 @@ export function parseLockScreenCards(value: unknown): readonly LockScreenCard[] 
     const createdAtMs = item.created_at_ms
     if (typeof createdAtMs !== "number" || !Number.isSafeInteger(createdAtMs) || createdAtMs < 0) continue
     const body = typeof item.body === "string" && item.body.trim() ? item.body : undefined
+    const rawOrigin = typeof item.origin_label === "string" ? item.origin_label.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 80) : ""
+    const originLabel = rawOrigin || undefined
     out.push({
       card_id: item.card_id,
       kind: item.kind as LockScreenCardKind,
+      ...(originLabel !== undefined ? { origin_label: originLabel } : {}),
       title: item.title,
       ...(body !== undefined ? { body } : {}),
       created_at_ms: createdAtMs,

@@ -29,6 +29,7 @@ export type LockScreenCardKind = "needs_you" | "message" | "call" | "notice"
 export interface LockScreenCard {
   readonly card_id: string
   readonly kind: LockScreenCardKind
+  readonly origin_label?: string
   readonly title: string
   readonly body?: string
   readonly created_at_ms: number

@@ -18,7 +18,7 @@ import { multidomainEnabled } from "../platform/multidomain-feature.js"
 import { Fragment, lazy, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react"
 import { createRoot } from "react-dom/client"
 
-import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
 import {
   deskName, activeDesk, forgetRoomPlaces, savePanePlace, tabsForFrame, addDesk, favoriteRoomKey, arrangeRoomViewTiles, arrangeWindowTabs, closeRoomViewTile, closeRoomWindows, moveRoomView, removeRoomView, resizeRoomViews, selectRoomView, selectRoomSubAgent, setRoomSubAgents, toggleRoomViewsFullScreen, closeWindowTab, detachWindowTab, focusWindow, minimizeWindow, moveWindowTab, mostRecentlyFocused, openOrRevealRoomWindow, openRoomView, openWindow, removeDesk, retitleWindowTab, resizeSplit, setFloatRect, revealWindow, selectRoomWorkflow, setWorkflowSurface, takeRoomBrowserPage, takeRoomRevealHit, showWorkflowRun, selectWindowPromptTarget, selectWindowTab, shellPromptContext, switchDesk, switchShellMachine, isFrameVisibleOnDesk, isTabPutAway,
   loadHeadersHidden, saveHeadersHidden, loadTopBarAutoHide, saveTopBarAutoHide, type ShellState, type WindowFrame, type WindowTab,
@@ -830,6 +830,86 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     // it records that choice (assistants-window.tsx) at once.
     return navTab && featureId(navTab) === "assistants" ? focus(selectedAssistantKey(navTab) ?? (assistantRows.length ? assistantKey(defaultAssistantOf(assistantRows)!) : null)) : null
   }, [navTab, assistantRows, floating, phoneAssistant])
+  const [pendingLockCard, setPendingLockCard] = useState<{
+    readonly kernelId: KernelId
+    readonly cardId: string
+    readonly cardKind: LockScreenCardKind
+    readonly deadlineMs: number
+  } | null>(null)
+  const [focusedInboxCardId, setFocusedInboxCardId] = useState<string | null>(null)
+  const clearFocusedInboxCard = useCallback(() => setFocusedInboxCardId(null), [])
+  useEffect(() => {
+    if (!pendingLockCard || screenLocked) return
+    let cancelled = false
+    const fallbackByKind = (target: typeof pendingLockCard) => {
+      if (target.cardKind === "message") openMessages(target.kernelId)
+      else if (target.cardKind === "call") openPhone(target.kernelId, "recents")
+      else actions.openApp("notifications")
+    }
+    const remainingMs = Math.max(0, pendingLockCard.deadlineMs - Date.now())
+    const timer = remainingMs > 0 ? window.setTimeout(() => {
+      if (cancelled) return
+      setPendingLockCard(current => {
+        if (!current || current.cardId !== pendingLockCard.cardId) return current
+        fallbackByKind(current)
+        return null
+      })
+    }, remainingMs) : null
+    void import("./lock-notification-routing.js").then(async ({ findLockCardInboxEntry, openUnlockedLockCard }) => {
+      if (cancelled) return
+      const match = await findLockCardInboxEntry(inbox, pendingLockCard.kernelId, pendingLockCard.cardId)
+      if (cancelled) return
+      if (!match) {
+        if (inboxLoadedKernels.has(pendingLockCard.kernelId) || remainingMs === 0) {
+          if (timer !== null) window.clearTimeout(timer)
+          setPendingLockCard(current => (current?.cardId === pendingLockCard.cardId ? null : current))
+          fallbackByKind(pendingLockCard)
+        }
+        return
+      }
+      if (timer !== null) window.clearTimeout(timer)
+      setPendingLockCard(current => (current?.cardId === pendingLockCard.cardId ? null : current))
+      openUnlockedLockCard(match, {
+        openRoom: entry => {
+          void openRoom({
+            kernelId: entry.kernel.id,
+            sessionId: entry.card.roomId,
+            title: entry.roomTitle ?? "Room",
+            agentId: entry.card.kind === "needs_you" ? entry.card.interaction.shownInAgentId ?? undefined : entry.card.kind === "notice" ? entry.card.notice.agentId : undefined,
+          }).catch(error => reportUiError("room.open", error))
+        },
+        openAssistant: (kernelId, sessionId) => {
+          if (openAssistantForInbox(kernelId, sessionId)) return true
+          if (!sessionId) return false
+          void openRoom({ kernelId, sessionId, title: "Assistant" }).catch(error => reportUiError("room.open", error))
+          return true
+        },
+        openPhone,
+        openMessages,
+        openApp: (kernelId, appId, item) => bannerOpenAppRef.current?.(kernelId, appId, item) ?? false,
+        openAccounts,
+        openNotifications: focusCardId => {
+          if (focusCardId) setFocusedInboxCardId(focusCardId)
+          actions.openApp("notifications")
+        },
+        onMarkRead: entry => {
+          if (entry.card.kind === "notice" && !entry.card.notice.read && entry.answerable) {
+            void inboxCardState.change.run([entry], { read: true })
+          }
+        },
+      })
+    }).catch(error => {
+      if (cancelled) return
+      reportUiError("lock-notification-routing", error instanceof Error ? error.message : String(error))
+      setPendingLockCard(current => (current?.cardId === pendingLockCard.cardId ? null : current))
+      fallbackByKind(pendingLockCard)
+    })
+    return () => {
+      cancelled = true
+      if (timer !== null) window.clearTimeout(timer)
+    }
+  }, [pendingLockCard, screenLocked, inbox, inboxLoadedKernels])
+
   const incomingCallSurface = (enforcedLock
         ? (incomingCalls.some(entry => entry.kernel.id === enforcedLock.kernel.id) || activeAgentCalls.answered.some(entry => entry.kernel.id === enforcedLock.kernel.id))
         : (incomingCalls.length > 0 || activeAgentCalls.entries.length > 0 || activeAgentCalls.answered.length > 0 || claimedRemoteCall !== null)
@@ -1005,7 +1085,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         : null}</AgentsPanelSlot>
       {shellOverlays.map(item => <Fragment key={item.id}>{item.render(shellOverlayContext)}</Fragment>)}
       {needsEnvironmentBridge ? <Suspense fallback={null}><LazyEnvironmentPopoutsBridge navigator={navigator} kernels={outline} state={environmentState} onState={handleEnvironmentState} /></Suspense> : null}
-      {shown ? <ReadyDesktop directoryReady={directory.state === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} dictationRecorder={dictation} openDictationSettings={openDictationSettings} viewerUserId={identity.userId()} favorites={favoriteEntries(outline, roomFavorites)} favoriteActions={actions} builtins={{ kept: dock.preferences.kept, badges, open: app => actions.openApp(app.id), menu: dock.setMenu, beginDrag: dock.beginDrag }} machineApps={machineApps} roomViews={roomViews} openRoom={openRoom} onPrepared={onPrepared} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={compact ? (deskId, id) => change?.(state => revealWindow(switchDesk(state, deskId), id)) : popouts.open} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} navigator={navigator} data={data} outline={outline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} files={filesRegistry} inbox={inbox} onNewRoom={() => requestPrompt("newRoom")} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={fn => { bannerOpenAppRef.current = fn }} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
+      {shown ? <ReadyDesktop directoryReady={directory.state === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} dictationRecorder={dictation} openDictationSettings={openDictationSettings} viewerUserId={identity.userId()} favorites={favoriteEntries(outline, roomFavorites)} favoriteActions={actions} builtins={{ kept: dock.preferences.kept, badges, open: app => actions.openApp(app.id), menu: dock.setMenu, beginDrag: dock.beginDrag }} machineApps={machineApps} roomViews={roomViews} openRoom={openRoom} onPrepared={onPrepared} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={compact ? (deskId, id) => change?.(state => revealWindow(switchDesk(state, deskId), id)) : popouts.open} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} navigator={navigator} data={data} outline={outline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} files={filesRegistry} inbox={inbox} focusedInboxCardId={focusedInboxCardId} clearFocusedInboxCard={clearFocusedInboxCard} onNewRoom={() => requestPrompt("newRoom")} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={fn => { bannerOpenAppRef.current = fn }} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
       {session.status === "ready" && (!popouts.child || shown) ? <PromptBar machineContributions={machines} assistants={assistantRows} assistantFocus={assistantFocus} shellPerson={shellPerson}
         canEnsureDefaultAssistant={canEnsureDefaultAssistant}
         onEnsureDefaultAssistant={ensureDefaultAssistant}
@@ -1088,8 +1168,11 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
           initialState={enforcedLock.state}
           notificationTargets={{
             openMessages,
-            openPhone: kernelId => { change?.(state => openProgram(state, { programId: "phone", kernelId })) },
+            openPhone: kernelId => openPhone(kernelId, "recents"),
             openNotifications: () => actions.openApp("notifications"),
+            openCard: (kernelId, cardId, cardKind) => {
+              setPendingLockCard({ kernelId, cardId, cardKind, deadlineMs: Date.now() + 5_000 })
+            },
           }}
           onOpenCamera={cameraBuiltIn ? () => actions.openApp(cameraBuiltIn.id) : undefined}
           onEmergencyCallChange={handleLockEmergencyCallChange}
@@ -1240,7 +1323,7 @@ type Change = (update: (state: ShellState) => ShellState) => void
 // Nothing is changed or saved until the session confirms whose Desk the preview is.
 const previewChange: Change = () => {}
 
-function ReadyDesktop({ directoryReady, rememberedPrincipal, environment, machines, machinesFocus, extensions, viewerUserId, focusPopout, changeWindows, popOutWindow, returnWindow, favorites, favoriteActions, builtins, machineApps, roomViews, openRoom, onPrepared, onCloseWindow, state, change, compact, sidePanelOpen, navigator, data, outline, roomBrowser, storage, look, principal, settingsRequest, hasEnrollment, settingsFor, files, inbox, onNewRoom, onOpenMachineUpdate, onClaimRemoteCall, onReleaseRemoteCall, notify, dictationRecorder, openDictationSettings, tabAudio, assistants, onCreateAssistant, onSetDefaultAssistant, onRenameAssistant, onDeleteAssistant, onOpenAssistantBrowserTab, registerOpenApp }: { /** Whose saved Room layouts the Desks draw until the session confirms the person. */ readonly rememberedPrincipal: string | null; readonly directoryReady: boolean; readonly files: FilesRegistryApi | undefined; readonly inbox: readonly InboxEntry[]; readonly environment: EnvironmentPopoutsState; readonly machines?: MachineContributions; readonly machinesFocus: MachinesFocus | null; readonly extensions?: TerminalOsExtensions; readonly viewerUserId: string | null; readonly focusPopout: (frameId: string) => boolean; readonly changeWindows: (action: WindowPopoutAction) => void; readonly popOutWindow: (deskId: string, frameId: string) => void; readonly returnWindow?: () => void; readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly builtins: DesktopBuiltins; readonly machineApps: readonly MachineAppEntry[]; readonly roomViews: RoomViewRegistry; readonly openRoom: (room: RoomLaunch) => Promise<void>; readonly onPrepared: () => void; readonly onCloseWindow: (windowId: string) => void; readonly outline: readonly OutlineKernel[]; readonly storage: ClientStorage; readonly look: SettingsServices["look"]; readonly principal: string | null; readonly settingsRequest: SettingsRequest | null; readonly hasEnrollment: boolean; readonly settingsFor: (accountRegistry: ProviderAccountsRegistry) => SettingsServices; readonly state: ShellState; readonly change: Change; readonly compact: boolean; readonly sidePanelOpen: boolean; readonly navigator: Navigator; readonly data: DataStore; readonly roomBrowser: RoomBrowserHost | undefined; readonly onNewRoom: () => void; readonly onOpenMachineUpdate?: (kernelId: KernelId) => void; readonly onClaimRemoteCall: (claim: { readonly kernelId: KernelId; readonly callId: string; readonly streamId?: string }) => void; readonly onReleaseRemoteCall: (kernelId: KernelId, callId: string) => void; readonly notify: (message: string) => void; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined; readonly assistants: readonly PersonAssistantRow[]; readonly onCreateAssistant: (machineId: KernelId | null) => void; readonly onSetDefaultAssistant: (key: string) => void; readonly onRenameAssistant: (key: string, name: string) => void; readonly onDeleteAssistant: (key: string) => void; readonly onOpenAssistantBrowserTab?: ((kernelId: KernelId, tabId: string) => void) | undefined; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly registerOpenApp?: (fn: ((kernelId: KernelId, appId: string, item?: { readonly itemId?: string | null; readonly itemData?: unknown }) => boolean) | null) => void }) {
+function ReadyDesktop({ directoryReady, rememberedPrincipal, environment, machines, machinesFocus, extensions, viewerUserId, focusPopout, changeWindows, popOutWindow, returnWindow, favorites, favoriteActions, builtins, machineApps, roomViews, openRoom, onPrepared, onCloseWindow, state, change, compact, sidePanelOpen, navigator, data, outline, roomBrowser, storage, look, principal, settingsRequest, hasEnrollment, settingsFor, files, inbox, focusedInboxCardId, clearFocusedInboxCard, onNewRoom, onOpenMachineUpdate, onClaimRemoteCall, onReleaseRemoteCall, notify, dictationRecorder, openDictationSettings, tabAudio, assistants, onCreateAssistant, onSetDefaultAssistant, onRenameAssistant, onDeleteAssistant, onOpenAssistantBrowserTab, registerOpenApp }: { /** Whose saved Room layouts the Desks draw until the session confirms the person. */ readonly rememberedPrincipal: string | null; readonly directoryReady: boolean; readonly files: FilesRegistryApi | undefined; readonly inbox: readonly InboxEntry[]; readonly focusedInboxCardId: string | null; readonly clearFocusedInboxCard: () => void; readonly environment: EnvironmentPopoutsState; readonly machines?: MachineContributions; readonly machinesFocus: MachinesFocus | null; readonly extensions?: TerminalOsExtensions; readonly viewerUserId: string | null; readonly focusPopout: (frameId: string) => boolean; readonly changeWindows: (action: WindowPopoutAction) => void; readonly popOutWindow: (deskId: string, frameId: string) => void; readonly returnWindow?: () => void; readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly builtins: DesktopBuiltins; readonly machineApps: readonly MachineAppEntry[]; readonly roomViews: RoomViewRegistry; readonly openRoom: (room: RoomLaunch) => Promise<void>; readonly onPrepared: () => void; readonly onCloseWindow: (windowId: string) => void; readonly outline: readonly OutlineKernel[]; readonly storage: ClientStorage; readonly look: SettingsServices["look"]; readonly principal: string | null; readonly settingsRequest: SettingsRequest | null; readonly hasEnrollment: boolean; readonly settingsFor: (accountRegistry: ProviderAccountsRegistry) => SettingsServices; readonly state: ShellState; readonly change: Change; readonly compact: boolean; readonly sidePanelOpen: boolean; readonly navigator: Navigator; readonly data: DataStore; readonly roomBrowser: RoomBrowserHost | undefined; readonly onNewRoom: () => void; readonly onOpenMachineUpdate?: (kernelId: KernelId) => void; readonly onClaimRemoteCall: (claim: { readonly kernelId: KernelId; readonly callId: string; readonly streamId?: string }) => void; readonly onReleaseRemoteCall: (kernelId: KernelId, callId: string) => void; readonly notify: (message: string) => void; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined; readonly assistants: readonly PersonAssistantRow[]; readonly onCreateAssistant: (machineId: KernelId | null) => void; readonly onSetDefaultAssistant: (key: string) => void; readonly onRenameAssistant: (key: string, name: string) => void; readonly onDeleteAssistant: (key: string) => void; readonly onOpenAssistantBrowserTab?: ((kernelId: KernelId, tabId: string) => void) | undefined; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly registerOpenApp?: (fn: ((kernelId: KernelId, appId: string, item?: { readonly itemId?: string | null; readonly itemData?: unknown }) => boolean) | null) => void }) {
   const { drafts: environmentDrafts, models: environmentModels } = environment
   const { kernel: machine, select: selectMachine } = useSelectedMachine()
   const selectAppMachine = useCallback((kernelId: KernelId) => {
@@ -1328,7 +1411,7 @@ function ReadyDesktop({ directoryReady, rememberedPrincipal, environment, machin
       ? <ChunkedWindow key={tab.id} cached="environment" render={windows => <windows.EnvironmentWindow navigator={navigator} drafts={environmentDrafts(tab.id)} models={environmentModels(tab.id)} vaults={windows.accountRegistryFor(navigator)} kernels={outline} machine={tabKernel} kernelId={tab.kernel as KernelId} projectId={tab.projectId as string} title={String(tab.title)} />} />
     : key === "machines" ? <ChunkedWindow key={tab.id} cached="machines" render={windows => extensions?.machines?.renderWindow ? extensions.machines.renderWindow({ navigator, outline, focus: machinesFocus, notify, accountRegistry: windows.accountRegistryFor(navigator) }) : <windows.MachinesWindow navigator={navigator} outline={outline} focus={machinesFocus} notify={notify} />} />
     : key === "files" ? <ChunkedWindow key={tab.id} cached="files" render={windows => <windows.FilesWindow files={windows.filesRegistryFor(navigator, data)} kernel={tabKernel} initial={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} kernels={outline} directoryReady={directoryReady} place={{ saved: filesLocationOf(tab), save: place => change(current => setFilesLocation(current, windowId, tab.id, place)) }} split={{ ratio: filesSplitOf(tab), set: ratio => change(current => setFilesSplit(current, windowId, tab.id, ratio)) }} />} />
-    : key === "notifications" ? <ChunkedWindow key={tab.id} cached="notifications" render={windows => <windows.NotificationCenterView navigator={navigator} kernels={outline} machines={machines} entries={inbox} storage={storage} principal={principal} roomBrowser={roomBrowser} notify={notify} openRoom={entry => { void openInboxRoom(entry).catch(error => reportUiError("room.open", error)) }} openPage={(entry, page) => { void openInboxRoom(entry).then(() => changeWindows({ kind: "browser-page", kernel: entry.kernel.id, roomId: entry.card.roomId, page })).catch(error => reportUiError("room.open", error)) }}
+    : key === "notifications" ? <ChunkedWindow key={tab.id} cached="notifications" render={windows => <windows.NotificationCenterView navigator={navigator} kernels={outline} machines={machines} entries={inbox} storage={storage} principal={principal} roomBrowser={roomBrowser} notify={notify} focusedCardId={focusedInboxCardId} onFocusedCardHandled={clearFocusedInboxCard} openRoom={entry => { void openInboxRoom(entry).catch(error => reportUiError("room.open", error)) }} openPage={(entry, page) => { void openInboxRoom(entry).then(() => changeWindows({ kind: "browser-page", kernel: entry.kernel.id, roomId: entry.card.roomId, page })).catch(error => reportUiError("room.open", error)) }}
       openTurn={(entry, turn) => {
         // The agent's pane opens at the delivered turn the way it returns to a reader's place, paging older history back to it.
         const placed = panePlaces ? savePanePlace(panePlaces.storage, panePlaces.principal, { kernelId: entry.kernel.id, roomId: entry.roomId, agentId: turn.agentId }, { turnId: turn.promptId, offset: 0 }) : { saved: true as const }

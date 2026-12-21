@@ -77,7 +77,7 @@ function machineDisplayName(machine: OutlineKernel): string {
   return "Machine"
 }
 
-export function NotificationCenterWindow({ navigator, kernels, machines, entries, openRoom, openPage, openTurn, roomBrowser, notify, storage, principal = null }: {
+export function NotificationCenterWindow({ navigator, kernels, machines, entries, openRoom, openPage, openTurn, roomBrowser, notify, storage, principal = null, focusedCardId = null, onFocusedCardHandled }: {
   readonly navigator: Navigator
   readonly kernels: readonly OutlineKernel[]
   readonly machines: MachineContributions | undefined
@@ -89,7 +89,10 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
   readonly notify: (message: string) => void
   readonly storage?: ClientStorage
   readonly principal?: string | null
+  readonly focusedCardId?: string | null
+  readonly onFocusedCardHandled?: (() => void) | undefined
 }) {
+  const rootRef = useRef<HTMLDivElement | null>(null)
   const phone = useCompact()
   const [folded, setFolded] = useState<ReadonlySet<string>>(new Set())
   const [grouped, setGrouped] = useState(false)
@@ -185,6 +188,26 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
   const appCards = live.filter(entry => isAppNotification(entry))
   const information = live.filter(entry => !needsYou.includes(entry) && !appCards.includes(entry))
   const unread = information.filter(entry => entry.card.kind === "notice" && !entry.card.notice.read)
+
+  // Row 1386: unlocking from a lock-screen notification card without an external app/room target
+  // opens Notifications focused directly on that card rather than the top of Inbox.
+  useEffect(() => {
+    if (!focusedCardId) return
+    if (tab !== "inbox") setTab("inbox")
+    if (machineFilter !== "all" || originFilter !== "all") {
+      setMachineFilter("all")
+      setOriginFilter("all")
+    }
+    const root = rootRef.current
+    if (!root) return
+    const target = [...root.querySelectorAll<HTMLElement>("[data-card-id]")].find(el => el.getAttribute("data-card-id") === focusedCardId)
+    if (!target) return
+    target.setAttribute("data-focused-card", "true")
+    if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" })
+    if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1")
+    target.focus({ preventScroll: true })
+    onFocusedCardHandled?.()
+  }, [focusedCardId, tab, machineFilter, originFilter, filtered, onFocusedCardHandled])
 
   // Opening the Notification Center records `seen_at_ms` once on visible unseen non-App notices (starting 24h retention without dismissing).
   const markedSeenRef = useRef<Set<string>>(new Set())
@@ -341,7 +364,7 @@ export function NotificationCenterWindow({ navigator, kernels, machines, entries
 
   const hasActiveFilter = effectiveMachineFilter !== "all" || originFilter !== "all"
 
-  return <div className="machines-view workflow-settings center-view" data-notification-center {...cachedViewMarks("notifications", inboxReady)}>
+  return <div ref={rootRef} className="machines-view workflow-settings center-view" data-notification-center {...cachedViewMarks("notifications", inboxReady)}>
     {Inbox ? <Inbox kernels={kernels} onChange={setExtraCards} /> : null}
     <style>{machinesStyles + notificationCenterStyles + sourcesStyles}</style>
     <div className="view-tabs machines-tabs"><div className="machines-tablist" role="tablist" aria-label="Notification center">
