@@ -48,6 +48,14 @@ pub(crate) enum VoiceCommandArgs {
         #[serde(default)]
         machine: Option<String>,
     },
+    /// Dictation only: the recognition languages, main first, as on the person's settings page.
+    SetLanguages {
+        languages: Vec<String>,
+        #[serde(default)]
+        auto_detect: bool,
+        #[serde(default)]
+        machine: Option<String>,
+    },
     /// Speech output only: dictation has no voice.
     SetVoice {
         voice: Option<String>,

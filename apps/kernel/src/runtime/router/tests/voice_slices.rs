@@ -692,3 +692,72 @@ async fn voice_settings_are_refused_to_every_caller_but_the_owners_agent() {
     assert!(configured);
     assert_eq!(service, DictationProvider::Openai);
 }
+
+/// Row 1246 through `voice`: dictation recognizes a list of languages, as on the person's settings
+/// page. `set_languages` sets that list; `set_language null` turns on detecting any language and
+/// keeps the list the person chose instead of erasing it.
+#[tokio::test]
+async fn voice_dictation_languages_follow_the_persons_language_list() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture("languages");
+    let dictation = |response: LocalDaemonResponse| match response {
+        LocalDaemonResponse::Dictation {
+            result: DictationResult::Status { status },
+        } => (status.languages, status.auto_detect),
+        other => panic!("unexpected dictation response: {other:?}"),
+    };
+    let status = || {
+        LocalDaemonRequest::Dictation(DictationRequest {
+            command: DictationCommand::Status,
+        })
+    };
+    let service = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_service", "service": "openai", "target": "dictation" }),
+        )
+        .await
+        .unwrap();
+    assert!(service.ok, "{:?}", service.payload);
+
+    let set = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_languages", "languages": ["es", "en"] }),
+        )
+        .await
+        .unwrap();
+    assert!(set.ok, "{:?}", set.payload);
+    assert!(set.payload.get("voice").is_none(), "{:?}", set.payload);
+    assert_eq!(
+        dictation(f.person_request(status()).await.unwrap()),
+        (vec!["es".to_string(), "en".to_string()], false)
+    );
+
+    let any = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_language", "language": null, "target": "dictation" }),
+        )
+        .await
+        .unwrap();
+    assert!(any.ok, "{:?}", any.payload);
+    assert_eq!(
+        dictation(f.person_request(status()).await.unwrap()),
+        (vec!["es".to_string(), "en".to_string()], true),
+        "detecting any language keeps the person's list"
+    );
+
+    // `set_languages` is dictation only: speech output has one language.
+    let refused = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_languages", "languages": ["fr"], "target": "voice" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("unknown field") && refused.contains("target"),
+        "{refused}"
+    );
+}

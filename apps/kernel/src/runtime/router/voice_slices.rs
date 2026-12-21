@@ -30,6 +30,9 @@ impl CommandRouter {
     ) -> Result<serde_json::Value, DaemonError> {
         let args: VoiceCommandArgs =
             serde_json::from_value(arguments).map_err(|e| bad_args(VOICE, e))?;
+        // `set_language null` turns dictation to detecting any language and keeps the person's list.
+        let keep_dictation_languages =
+            matches!(&args, VoiceCommandArgs::SetLanguage { language: None, .. });
         // Each action names the Dictation and the Voice request it sends; `None` skips that side.
         let (target, machine, dictation, voice) = match args {
             VoiceCommandArgs::Get { target, machine } => (
@@ -71,6 +74,19 @@ impl CommandRouter {
                 }),
                 Some(VoiceCommand::SetLanguage { language }),
             ),
+            VoiceCommandArgs::SetLanguages {
+                languages,
+                auto_detect,
+                machine,
+            } => (
+                VoiceTarget::Dictation,
+                machine,
+                Some(DictationCommand::SetLanguages {
+                    languages,
+                    auto_detect,
+                }),
+                None,
+            ),
             VoiceCommandArgs::SetVoice { voice, machine } => (
                 VoiceTarget::Voice,
                 machine,
@@ -85,9 +101,15 @@ impl CommandRouter {
             ),
         };
         let mut out = serde_json::Map::new();
-        if let Some(command) =
+        if let Some(mut command) =
             dictation.filter(|_| matches!(target, VoiceTarget::Dictation | VoiceTarget::Both))
         {
+            if keep_dictation_languages {
+                command = DictationCommand::SetLanguages {
+                    languages: self.dictation_languages(reach, machine.as_deref()).await?,
+                    auto_detect: true,
+                };
+            }
             let reply = self
                 .dispatch_owner_parity_request(
                     reach,
@@ -112,6 +134,33 @@ impl CommandRouter {
             out.insert("voice".into(), reply);
         }
         Ok(serde_json::Value::Object(out))
+    }
+
+    /// The person's current dictation languages, read the way the settings page reads them.
+    async fn dictation_languages(
+        &self,
+        reach: &ReachCaller,
+        machine: Option<&str>,
+    ) -> Result<Vec<String>, DaemonError> {
+        let status = self
+            .dispatch_owner_parity_request(
+                reach,
+                VOICE,
+                machine,
+                LocalDaemonRequest::Dictation(DictationRequest {
+                    command: DictationCommand::Status,
+                }),
+            )
+            .await?;
+        Ok(status["Dictation"]["result"]["status"]["languages"]
+            .as_array()
+            .map(|languages| {
+                languages
+                    .iter()
+                    .filter_map(|code| code.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     pub(super) async fn slices_command(

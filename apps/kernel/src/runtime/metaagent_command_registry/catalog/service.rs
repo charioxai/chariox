@@ -38,13 +38,13 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         examples: &["voice get", r#"voice set_language '{"target":"dictation","language":"fr"}'"#],
         tags: &["voice", "dictation", "speech", "language", "settings"], intents: &["change the dictation or speech language", "choose the voice service", "read voice settings"],
         scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
-        description: "get|clear_service|download_model {target?}; set_service {service: local|openai|elevenlabs, target?}; set_language {language: code or null, target?}; set_voice {voice} (speech only). target: dictation|voice|both (default both). Each takes machine?. API keys stay with the person.",
+        description: "get|clear_service|download_model {target?}; set_service {service: local|openai|elevenlabs, target?}; set_language {language: code, or null to detect any language and keep the list, target?}; set_languages {languages: [codes, main first], auto_detect?} (dictation only); set_voice {voice} (speech only). target: dictation|voice|both (default both). Each takes machine?. API keys stay with the person.",
     },
     MetaCommandDoc {
         name: "slices", aliases: &[], usage: "slices <action> ['<json>']",
         examples: &["slices list", r#"slices stop '{"slice_ref":"dev"}'"#],
         tags: &["slices", "slice", "start", "stop", "delete"], intents: &["list saved slices", "start or stop a slice", "delete a slice"],
         scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
-        description: "The person's Slices page: list; inspect|start|stop|delete {slice_ref}. Each takes machine?.",
+        description: "The person's Slices page on any of the owner's machines: list (every saved Slice; `slice list` shows only the Slices this Room may use); inspect|start|stop|delete {slice_ref}. Each takes machine?.",
     },
 ];
