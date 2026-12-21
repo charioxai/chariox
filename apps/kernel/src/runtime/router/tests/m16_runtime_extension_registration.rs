@@ -193,9 +193,49 @@ async fn mcp_proxy_rejects_ambiguous_provider_run_tokens() {
     );
 }
 
+/// Drain an HTTP/1.1 request (headers through `\r\n\r\n` plus full `Content-Length` body)
+/// before replying so closing the socket never leaves unread bytes in the kernel receive
+/// buffer and triggers Linux TCP RST (`os error 104: Connection reset by peer`).
+fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    use std::io::Read;
+    let mut request = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length = 0_usize;
+    loop {
+        if header_end.is_some_and(|end| request.len() >= end.saturating_add(content_length)) {
+            break;
+        }
+        let read = stream.read(&mut chunk).expect("request should read");
+        if read == 0 {
+            break;
+        }
+        request.extend_from_slice(&chunk[..read]);
+        if header_end.is_none() {
+            let Some(pos) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let end = pos + 4;
+            let headers = std::str::from_utf8(&request[..pos]).expect("utf8 http headers");
+            content_length = headers
+                .lines()
+                .skip(1)
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            header_end = Some(end);
+        }
+    }
+    request
+}
+
 /// A one-shot streamable HTTP MCP server that answers `tools/call` with the given result.
 fn serve_one_mcp_reply(result: serde_json::Value) -> (String, std::thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("test listener should bind");
     let url = format!(
         "http://{}/mcp",
@@ -203,8 +243,8 @@ fn serve_one_mcp_reply(result: serde_json::Value) -> (String, std::thread::JoinH
     );
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("proxy should connect");
-        let mut buffer = [0_u8; 4096];
-        let _ = stream.read(&mut buffer).expect("request should read");
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = read_http_request(&mut stream);
         let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string();
         write!(
             stream,
@@ -213,6 +253,8 @@ fn serve_one_mcp_reply(result: serde_json::Value) -> (String, std::thread::JoinH
             body
         )
         .expect("response should write");
+        stream.flush().expect("response should flush");
+        let _ = stream.shutdown(std::net::Shutdown::Write);
     });
     (url, server)
 }
@@ -378,6 +420,58 @@ async fn extension_audit_keeps_old_events_behind_newer_unrelated_ones() {
     assert!(
         events.iter().all(|event| event.kind != "agent.activity"),
         "only extension events are listed"
+    );
+}
+
+#[test]
+fn m16_serve_one_mcp_reply_drains_full_http_post_without_connection_reset() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let (url, server) = serve_one_mcp_reply(serde_json::json!({
+        "content": [{"type": "text", "text": "ok"}]
+    }));
+    let addr = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .expect("loopback mcp url");
+    let mut client = TcpStream::connect(addr).expect("client should connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    // Send headers + >4096-byte JSON body in one burst so unread request bytes remain in
+    // the server receive buffer if serve_one_mcp_reply only calls read(&mut [0; 4096]) once,
+    // deterministically triggering Linux TCP RST (os error 104: Connection reset by peer).
+    let large_arg = "x".repeat(6144);
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "search", "arguments": {"query": large_arg}},
+    })
+    .to_string();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    client
+        .write_all(request.as_bytes())
+        .expect("write full HTTP POST request");
+    client.flush().expect("flush HTTP POST request");
+
+    let mut response = String::new();
+    client
+        .read_to_string(&mut response)
+        .expect("server must drain full POST body before replying so client gets HTTP 200 without ECONNRESET");
+    server.join().expect("test server should finish");
+    assert!(
+        response.starts_with("HTTP/1.1 200 OK\r\n"),
+        "expected HTTP 200 response, got: {response:?}"
+    );
+    assert!(
+        response.contains("\"text\":\"ok\""),
+        "expected JSON-RPC result body, got: {response:?}"
     );
 }
 
