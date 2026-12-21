@@ -938,3 +938,93 @@ fn peer_uid_is_read_from_the_peer_socket_row_only() {
    0: 0000000000000000FFFF00000100007F:C350 0000000000000000FFFF00000100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 5 1 0 20 4 30 10 -1\n";
     assert_eq!(peer_uid_in_tcp_table(table6, peer, local), Some(1000));
 }
+
+#[test]
+fn local_ui_html_csp_allows_blob_fonts_and_pdf_frames_without_remote_sources() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+        let expected_connect = format!("'self' ws://127.0.0.1:{port}");
+
+        for path in ["/", "/terminal"] {
+            let resp = raw_http(
+                port,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(parse_http_status(&resp), 200, "{path}: {resp}");
+            let csp = parse_header_value(&resp, "content-security-policy")
+                .expect("SPA HTML must send CSP");
+            let directives: std::collections::HashMap<&str, &str> = csp
+                .split(';')
+                .filter_map(|part| {
+                    let trimmed = part.trim();
+                    let (name, value) = trimmed.split_once(' ')?;
+                    Some((name, value.trim()))
+                })
+                .collect();
+            assert_eq!(
+                directives.get("default-src").copied(),
+                Some("'self'"),
+                "{path}: {csp}"
+            );
+            assert_eq!(
+                directives.get("connect-src").copied(),
+                Some(expected_connect.as_str()),
+                "{path}: {csp}"
+            );
+            assert_eq!(
+                directives.get("font-src").copied(),
+                Some("'self' data: blob:"),
+                "{path}: Mirror2 webfonts require blob: in font-src: {csp}"
+            );
+            assert_eq!(
+                directives.get("frame-src").copied(),
+                Some("'self' blob:"),
+                "{path}: Files PDF preview requires blob: in frame-src without remote origins: {csp}"
+            );
+            assert_eq!(
+                directives.get("media-src").copied(),
+                Some("'self' blob: data:"),
+                "{path}: {csp}"
+            );
+            assert_eq!(
+                directives.get("worker-src").copied(),
+                Some("'self' blob:"),
+                "{path}: {csp}"
+            );
+            assert_eq!(
+                directives.get("frame-ancestors").copied(),
+                Some("'none'"),
+                "{path}: {csp}"
+            );
+        }
+
+        // Sandboxed iframe hosts keep their strict minimal header unchanged.
+        let host_resp = raw_http(
+            port,
+            &format!(
+                "GET /assets/app-view-host/host.html HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(parse_http_status(&host_resp), 200, "{host_resp}");
+        assert_eq!(
+            parse_header_value(&host_resp, "content-security-policy").as_deref(),
+            Some("frame-ancestors 'self'"),
+            "sandboxed app-view host must not inherit shell CSP"
+        );
+    });
+}

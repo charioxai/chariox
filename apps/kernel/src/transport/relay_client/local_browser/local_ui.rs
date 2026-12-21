@@ -778,7 +778,7 @@ fn handle_static_asset(state: &LocalUiState, req: &Request<Incoming>) -> Respons
         builder = builder.header("content-security-policy", "frame-ancestors 'self'");
     } else if content_type.starts_with("text/html") {
         let csp = format!(
-            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:{}; img-src 'self' data: blob:; media-src 'self' blob: data:; font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'none'",
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:{}; img-src 'self' data: blob:; media-src 'self' blob: data:; font-src 'self' data: blob:; frame-src 'self' blob:; worker-src 'self' blob:; frame-ancestors 'none'",
             state.port
         );
         builder = builder.header("content-security-policy", csp);
