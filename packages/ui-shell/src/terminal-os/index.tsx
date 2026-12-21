@@ -14,7 +14,7 @@ import { multidomainEnabled } from "../platform/multidomain-feature.js"
 // The OS-shaped Web terminal.
 // It takes the signed-in person and client storage from the composition root,
 // so it runs the same over Chariox Cloud or without it.
-import { Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react"
+import { Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react"
 import { createRoot } from "react-dom/client"
 
 import { cloudSignedOut, createStore, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type PersonAssistantRow } from "@chariox/terminal-domain"
@@ -240,7 +240,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const kernels = useStore(navigator.kernels)
   const rooms = useStore(navigator.rooms)
   const agents = useStore(navigator.agents)
-  const directory = useStore(navigator.directoryPhase)
+  const directoryState = useSyncExternalStore(navigator.directoryPhase.subscribe, () => navigator.directoryPhase.get().state)
   const outline = useMemo(() => navigatorOutline(kernels, rooms, agents), [kernels, rooms, agents])
   const kernelChoicesOutlineRef = useRef<readonly OutlineKernel[]>([])
   if (!sameOutlineKernelChoices(kernelChoicesOutlineRef.current, outline)) {
@@ -360,10 +360,10 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   }, [needsEnvironmentBridge, fallbackEnvironment])
   const popouts = useWindowPopouts(session, href, environment.content)
   const passkeys = useMemo(() => createDeferredPasskeyHub({ openLink: navigator.openViewLink, retryPolicy: id => kernelRetryPolicy(navigator.kernels, id), userAppViews: multidomainEnabled }), [navigator])
-  const signedOut = cloudSignedOut(outline)
+  const signedOut = cloudSignedOut(kernelChoicesOutline)
   useEffect(() => () => passkeys.close(), [passkeys])
   // An App install waits for its owner on the kernel it was started on, wherever that owner looks: every machine that answers is followed, not only those with an open Room.
-  const answering = outline.filter(kernel => kernel.connectivity.state === "connected").map(kernel => kernel.id).join("\n")
+  const answering = kernelChoicesOutline.filter(kernel => kernel.connectivity.state === "connected").map(kernel => kernel.id).join("\n")
   useEffect(() => {
     const stops = answering.split("\n").filter(Boolean).map(id => passkeys.retain(id as KernelId))
     return () => { for (const stop of stops) stop() }
@@ -409,7 +409,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     if (!storage.read(deviceKindKey)) storage.write(deviceKindKey, device)
   }, [storage, device])
   const layout = usePersonLayout(device, look.changeLayout)
-  const machineApps = useMachineApps(navigator, outline)
+  const machineApps = useMachineApps(navigator, kernelChoicesOutline)
   const calendarFor = (id: KernelId | null) => machineApps.find(app => app.kernelId === id && app.appId === "com.chariox.calendar" && app.channel === "release")
   const dock = useDock(layout, machineApps)
   const [uninstallTarget, setUninstallTarget] = useState<UninstallAppTarget | null>(null)
@@ -484,10 +484,10 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   }, [])
   const onNewRoom = useCallback(() => requestPrompt("newRoom"), [requestPrompt])
   // A person with no kernel yet starts in Settings, at the section that adds one: Add this machine on Chariox Cloud, the pairing form without it.
-  const { inviteUnavailable, dismissInvite } = useStartupTarget({ href, ready: session.status === "ready", navigator, outline, directoryLoading: directory.state === "loading", invites, openRoom, openWorkflow: workflow => change?.(state => openWorkflowWindow(state, { id: "", title: workflow.title, kernel: workflow.kernelId, roomId: workflow.sessionId, workflowId: workflow.workflowId })), announce, openSettings, leaveAddress: () => host.ownerDocument.defaultView?.history.replaceState(null, "", "/terminal") })
+  const { inviteUnavailable, dismissInvite } = useStartupTarget({ href, ready: session.status === "ready", navigator, outline, directoryLoading: directoryState === "loading", invites, openRoom, openWorkflow: workflow => change?.(state => openWorkflowWindow(state, { id: "", title: workflow.title, kernel: workflow.kernelId, roomId: workflow.sessionId, workflowId: workflow.workflowId })), announce, openSettings, leaveAddress: () => host.ownerDocument.defaultView?.history.replaceState(null, "", "/terminal") })
   const firstScreen = useRef(false)
-  const noKernels = directory.state === "ready" && outline.length === 0
-  const listing = useMemo(() => ({ directory: directory.state === "loading", kernels: new Set(kernelChoicesOutline.filter(kernel => kernel.roomList.state === "loading" && (kernel.connectivity.state === "unknown" || kernel.connectivity.state === "connecting" || kernel.connectivity.state === "connected")).map(kernel => kernel.id)) }), [directory.state, kernelChoicesOutline])
+  const noKernels = directoryState === "ready" && kernelChoicesOutline.length === 0
+  const listing = useMemo(() => ({ directory: directoryState === "loading", kernels: new Set(kernelChoicesOutline.filter(kernel => kernel.roomList.state === "loading" && (kernel.connectivity.state === "unknown" || kernel.connectivity.state === "connecting" || kernel.connectivity.state === "connected")).map(kernel => kernel.id)) }), [directoryState, kernelChoicesOutline])
   const hasEnrollment = Boolean(machineEnrollment) || hasContributedEnrollment(extensions)
   useEffect(() => {
     if (!hasEnrollment || !noKernels || session.status !== "ready" || firstScreen.current) return
@@ -551,7 +551,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   // Its empty initial list is not evidence that they have no machine.
   useEffect(() => {
     if (!pendingApp || !change || session.status !== "ready") return
-    const outcome = openDockApp(session.state, pendingApp, selectedMachine.kernel, directory.state === "ready")
+    const outcome = openDockApp(session.state, pendingApp, selectedMachine.kernel, directoryState === "ready")
     if (outcome.kind === "waiting") return
     setPendingApp(null)
     if (outcome.kind === "problem") reportUiError("dock-app", outcome.message)
@@ -559,7 +559,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
       const latest = openDockApp(current, pendingApp, selectedMachine.kernel)
       return latest.kind === "changed" ? latest.state : current
     })
-  }, [pendingApp, change, session, selectedMachine.kernel, directory.state])
+  }, [pendingApp, change, session, selectedMachine.kernel, directoryState])
   const openShellAppView = useAppViews(popouts.changeWindows)
   const chooseOverviewWindow = useCallback((deskId: string, windowId: string, tabId: string) => {
     setOverlay(null)
@@ -595,7 +595,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
       const eligible = feature === "messages" ? smsKernels : feature === "store" ? stores : null
       const target = eligible ? eligible.find(entry => entry.id === selectedMachine.kernel?.id) ?? eligible[0] ?? null : selectedMachine.kernel
       if (feature === "store" && !target) return
-      const outcome = openDockApp(session.state, feature, target, directory.state === "ready")
+      const outcome = openDockApp(session.state, feature, target, directoryState === "ready")
       if (outcome.kind === "overview") setOverlay(outcome.of === "room" ? "rooms" : "workflows")
       else if (outcome.kind === "new-workflow") newWorkflowWindow()
       else if (outcome.kind === "apps") setOverlay("apps")
@@ -688,12 +688,11 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   }, [])
   const [uiPresence] = useState(() => createStore(noPresence))
   // The Apps an agent may open by name (`app.open_installed`): the machines' own lists, the ones the Apps launcher shows.
-  const machineAppsForAgents = useMachineApps(navigator, outline)
   const uiSurface = <UiSurface host={host} navigator={navigator} outline={outline} enabled={session.status === "ready" && !popouts.child} presence={uiPresence}
     onSurfaceOpened={floating ? parkPhoneAssistant : undefined}
     context={session.status === "ready" && change ? {
       state: session.state, change, outline, currentKernel: selectedMachine.kernel, openers: actions,
-      installedApps: machineAppsForAgents, openInstalledApp: app => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode),
+      installedApps: machineApps, openInstalledApp: app => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode),
       closeWindow: windowClose.requestClose,
       focusWindow: windowId => { if (!popouts.focus(windowId)) change(current => focusWindow(current, windowId)) },
       dock: { kept: dock.preferences.kept, hidden: dock.preferences.hidden, keep: dock.keep, remove: dock.remove, toggleHidden: dock.toggleHidden },
@@ -1156,7 +1155,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
       <AgentsPanelSlot compact={compact} panel={agentsPanel} start={startButton}>{renderAgentsPanel}</AgentsPanelSlot>
       {shellOverlays.map(item => <Fragment key={item.id}>{item.render(shellOverlayContext)}</Fragment>)}
       {needsEnvironmentBridge ? <Suspense fallback={null}><LazyEnvironmentPopoutsBridge navigator={navigator} kernels={outline} state={environmentState} onState={handleEnvironmentState} /></Suspense> : null}
-      {shown ? <ReadyDesktop directoryReady={directory.state === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} dictationRecorder={dictation} openDictationSettings={openDictationSettings} viewerUserId={identity.userId()} favorites={favorites} favoriteActions={stableFavoriteActions} builtins={desktopBuiltins} machineApps={machineApps} roomViews={roomViews} openRoom={openRoom} onPrepared={onPrepared} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={popOutWindowForDesktop} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} navigator={navigator} data={data} outline={outline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} providerUsageState={providerUsageState} files={filesRegistry} inbox={inbox} onNewRoom={onNewRoom} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={registerBannerOpenApp} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
+      {shown ? <ReadyDesktop directoryReady={directoryState === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} dictationRecorder={dictation} openDictationSettings={openDictationSettings} viewerUserId={identity.userId()} favorites={favorites} favoriteActions={stableFavoriteActions} builtins={desktopBuiltins} machineApps={machineApps} roomViews={roomViews} openRoom={openRoom} onPrepared={onPrepared} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={popOutWindowForDesktop} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} navigator={navigator} data={data} outline={outline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} providerUsageState={providerUsageState} files={filesRegistry} inbox={inbox} onNewRoom={onNewRoom} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={registerBannerOpenApp} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
       {session.status === "ready" && (!popouts.child || shown) ? <PromptBar machineContributions={machines} assistants={assistantRows} assistantFocus={assistantFocus} shellPerson={shellPerson}
         canEnsureDefaultAssistant={canEnsureDefaultAssistant}
         onEnsureDefaultAssistant={ensureDefaultAssistant}

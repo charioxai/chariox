@@ -11173,3 +11173,89 @@ test("1394 Wave 111: remove last non-desktop :has() selectors in tokens, screens
     container.remove()
   }
 })
+
+test("1394 Wave 112: useMachineApps memoizes output and deduplicates root watcher, while directoryState and useSettingsAccountsReady narrow store subscriptions", async () => {
+  const { useMachineApps } = await import("./machine-apps.js")
+  const { useSettingsAccountsReady } = await import("./settings-window.js")
+  const { readFileSync } = await import("node:fs")
+
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /const directoryState = useSyncExternalStore\(navigator\.directoryPhase\.subscribe, \(\) => navigator\.directoryPhase\.get\(\)\.state\)/)
+  assert.match(indexSource, /const machineApps = useMachineApps\(navigator, kernelChoicesOutline\)/)
+  assert.doesNotMatch(indexSource, /machineAppsForAgents/)
+  assert.match(indexSource, /cloudSignedOut\(kernelChoicesOutline\)/)
+  assert.match(indexSource, /const answering = kernelChoicesOutline\.filter\(/)
+
+  const k1 = "k1" as Parameters<typeof useMachineApps>[1][number]["id"]
+  const kernels = [{ id: k1, name: "Phone" }] as unknown as Parameters<typeof useMachineApps>[1]
+  let onApps: ((apps: readonly { installationId: string; appId: string; name: string; icon: string | null }[]) => void) | null = null
+  const navigator = {
+    watchKernelResource: (_id: unknown, _res: unknown, _p: unknown, _opts: unknown, cb: typeof onApps) => {
+      onApps = cb
+      return () => { onApps = null }
+    },
+  } as unknown as Parameters<typeof useMachineApps>[0]
+
+  const accountListeners = new Set<() => void>()
+  let accountState = { phase: "loading" as "loading" | "ready", providers: [] as { id: string }[] }
+  const accountModel = {
+    state: {
+      get: () => accountState,
+      subscribe: (fn: () => void) => { accountListeners.add(fn); return () => accountListeners.delete(fn) },
+    },
+  }
+  const registry = { forKernel: () => accountModel } as unknown as Parameters<typeof useSettingsAccountsReady>[0]
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  const appSnapshots: ReturnType<typeof useMachineApps>[] = []
+  let accountsReadyRenders = 0
+  let latestReady = false
+  function AppsProbe({ tick }: { readonly tick: number }) {
+    void tick
+    appSnapshots.push(useMachineApps(navigator, kernels))
+    return null
+  }
+  function AccountsProbe() {
+    accountsReadyRenders += 1
+    latestReady = useSettingsAccountsReady(registry, kernels[0]!)
+    return null
+  }
+  try {
+    await act(async () => {
+      root.render(<><AppsProbe tick={1} /><AccountsProbe /></>)
+    })
+    assert.equal(accountsReadyRenders, 1)
+    assert.equal(latestReady, false)
+
+    // Emit initial apps array, then re-emit the identical array reference and force an unrelated parent re-render.
+    const initialApps = [{ installationId: "i1", appId: "com.chariox.mail", name: "Mail", icon: null }]
+    await act(async () => { onApps?.(initialApps) })
+    const afterApps = appSnapshots.at(-1)!
+    assert.equal(afterApps.length, 1)
+    await act(async () => { onApps?.(initialApps) })
+    await act(async () => {
+      root.render(<><AppsProbe tick={2} /><AccountsProbe /></>)
+    })
+    assert.strictEqual(appSnapshots.at(-1), afterApps)
+
+    // Accounts transitions loading -> ready once, then subsequent ready provider refreshes must not re-render AccountsProbe.
+    const rendersBeforeReady = accountsReadyRenders
+    await act(async () => {
+      accountState = { phase: "ready", providers: [{ id: "p1" }] }
+      for (const fn of accountListeners) fn()
+    })
+    assert.equal(latestReady, true)
+    assert.equal(accountsReadyRenders, rendersBeforeReady + 1)
+    const rendersAfterReady = accountsReadyRenders
+    await act(async () => {
+      accountState = { phase: "ready", providers: [{ id: "p1" }, { id: "p2" }] }
+      for (const fn of accountListeners) fn()
+    })
+    assert.equal(accountsReadyRenders, rendersAfterReady)
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})

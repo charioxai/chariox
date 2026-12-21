@@ -7,7 +7,7 @@ warmHeadStyle("settings-device", settingsDeviceStyles)
 // rows to pick a section and open machine setup.
 import type { KernelAccessGrantsService } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
-import { lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { KioskWifiContext } from "./shell-link.js"
 import { LocalWifiButton } from "./local-wifi.js"
 import { useSelectedMachine } from "./selected-machine.js"
@@ -25,7 +25,6 @@ import { Icon } from "./icon.js"
 import { TileBadge } from "./dock.js"
 import type { AccountsServices } from "./settings-accounts.js"
 import type { KernelSetup } from "./kernel-setup.js"
-import { useStore } from "./use-store.js"
 import { useHolders } from "./data/use-resource.js"
 import type { UninstallAppRequest } from "./settings-apps.js"
 import type { SettingsPrograms } from "./settings-kernel-programs.js"
@@ -38,7 +37,6 @@ import { OptionChooser } from "./option-chooser.js"
 import type { ComponentUpdates } from "./data/use-component-updates.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
 import { ProviderAccountsModel } from "@chariox/terminal-domain/dist/provider-accounts/model.js"
-import type { ProviderAccountsState, Store } from "@chariox/terminal-domain"
 
 export type { SettingsSection } from "@chariox/terminal-os-model"
 
@@ -125,13 +123,18 @@ function PhoneBackTrap({ onBack }: { readonly onBack: () => void }) {
 
 const OVERLAY_FOCUS_SELECTOR = '[role="menu"], [role="dialog"], [role="alertdialog"], [role="listbox"], [aria-modal="true"], .account-menu-layer, .provider-menu, .session-flyout-panel, .app-popup-layer'
 
-const nullAccountStore: Pick<Store<ProviderAccountsState | null>, "get" | "subscribe"> = { get: () => null, subscribe: () => () => {} }
+const noopSubscribe = () => () => {}
 
-function useSettingsAccountsReady(registry: ProviderAccountsRegistry, kernel: OutlineKernel | null): boolean {
+export function useSettingsAccountsReady(registry: ProviderAccountsRegistry, kernel: OutlineKernel | null): boolean {
   const model = useMemo(() => kernel ? registry.forKernel(kernel.id, ProviderAccountsModel) : null, [registry, kernel?.id])
-  const state = useStore(model?.state ?? nullAccountStore)
-  if (!kernel || !state) return true
-  return state.providers.length > 0 || state.phase === "ready" || state.phase === "failed"
+  return useSyncExternalStore(
+    model ? model.state.subscribe : noopSubscribe,
+    () => {
+      if (!kernel || !model) return true
+      const state = model.state.get()
+      return state.providers.length > 0 || state.phase === "ready" || state.phase === "failed"
+    },
+  )
 }
 
 export const SettingsWindow = memo(function SettingsWindow({ services, programs, request, section: initial }: { readonly services: SettingsServices; readonly programs: SettingsPrograms; readonly request: SettingsRequest | null; readonly section: SettingsSection }) {
