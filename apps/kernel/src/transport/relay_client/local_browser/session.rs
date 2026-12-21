@@ -123,7 +123,6 @@ pub(super) async fn run<S, E>(
                     if !still_admitted {
                         break "local browser authority revoked";
                     }
-                    identity = lease.borrow().identity.clone();
                 }
                 identity = lease.borrow().identity.clone();
                 let envelope = match serde_json::from_str::<RelayEnvelope>(&payload) {

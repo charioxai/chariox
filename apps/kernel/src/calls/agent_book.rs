@@ -1003,6 +1003,7 @@ impl CallService {
                 tracked.snapshot.direction,
                 &binding.owner_id,
                 &binding.context,
+                binding.system_prompt_additions.as_deref(),
             )
             .await;
         let bridge = Arc::clone(&self.bridge);
@@ -1066,6 +1067,8 @@ impl CallService {
                     owner_id: binding.owner_id.clone(),
                     context: binding.context.clone(),
                     requester: None,
+                    binding: binding.clone(),
+                    system_prompt_additions: binding.system_prompt_additions.clone(),
                 },
             );
         let Some(snapshot) = self.finish_action(call_id, Some(snapshot)) else {

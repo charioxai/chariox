@@ -201,7 +201,7 @@ fn row_1256_hide_sub_agents_persists_hidden_in_list_descendants_and_reopens_on_u
     let h = LocalRouterTestHarness::new();
     let LocalDaemonResponse::SessionCreated {
         session,
-        agent: root,
+        agent: Some(root),
         ..
     } = h
         .dispatch(LocalDaemonRequest::CreateSession(
