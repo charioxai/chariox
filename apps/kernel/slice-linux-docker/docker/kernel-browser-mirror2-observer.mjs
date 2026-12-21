@@ -1878,10 +1878,20 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     const opaqueElementColor = color => {
       if (!color || color === 'transparent') return false;
-      const rgba = /^rgba?\(\s*[\d.]+\s*[,\s]\s*[\d.]+\s*[,\s]\s*[\d.]+\s*(?:[,/]\s*([\d.]+%?)\s*)?\)$/.exec(color.trim());
-      if (!rgba) return false;
-      if (rgba[1] === undefined) return true;
-      const alpha = rgba[1].endsWith('%') ? parseFloat(rgba[1]) / 100 : parseFloat(rgba[1]);
+      const trimmed = color.trim();
+      const rgba = /^rgba?\(\s*[\d.]+\s*[,\s]\s*[\d.]+\s*[,\s]\s*[\d.]+\s*(?:[,/]\s*([\d.]+%?)\s*)?\)$/.exec(trimmed);
+      if (rgba) {
+        if (rgba[1] === undefined) return true;
+        const alpha = rgba[1].endsWith('%') ? parseFloat(rgba[1]) / 100 : parseFloat(rgba[1]);
+        return Number.isFinite(alpha) && alpha >= 0.999;
+      }
+      const color4 = /^(?:ok(?:lab|lch)|lab|lch|color)\(([^()]+)\)$/i.exec(trimmed);
+      if (!color4) return false;
+      const slash = color4[1].indexOf('/');
+      if (slash < 0) return true;
+      const rawAlpha = color4[1].slice(slash + 1).trim();
+      if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/i.test(rawAlpha)) return false;
+      const alpha = rawAlpha.endsWith('%') ? parseFloat(rawAlpha) / 100 : parseFloat(rawAlpha);
       return Number.isFinite(alpha) && alpha >= 0.999;
     };
     const makesContext = e => {

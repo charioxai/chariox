@@ -4359,3 +4359,54 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: opaque CSS Color 4 overlays (oklch, display-p3) exclude covered canvases while translucent and /none overlays do not', () => mirrored(
+  `<style>
+     body { margin: 0; position: relative; }
+     canvas, .cover { position: absolute; width: 100px; height: 80px; display: block; }
+     #cOklch, #ovOklch { left: 10px; top: 10px; }
+     #cP3, #ovP3 { left: 130px; top: 10px; }
+     #cSemi, #ovSemi { left: 250px; top: 10px; }
+     #cNone, #ovNone { left: 370px; top: 10px; }
+     #ovOklch { background: oklch(0.25 0.05 260); }
+     #ovP3 { background: color(display-p3 0.1 0.2 0.3); }
+     #ovSemi { background: oklch(0.25 0.05 260 / 0.5); }
+     #ovNone { background: oklch(0.25 0.05 260 / none); }
+   </style>
+   <canvas id="cOklch" width="100" height="80"></canvas><div id="ovOklch" class="cover"></div>
+   <canvas id="cP3" width="100" height="80"></canvas><div id="ovP3" class="cover"></div>
+   <canvas id="cSemi" width="100" height="80"></canvas><div id="ovSemi" class="cover"></div>
+   <canvas id="cNone" width="100" height="80"></canvas><div id="ovNone" class="cover"></div>
+   <script>
+     for (const id of ['cOklch', 'cP3', 'cSemi', 'cNone']) {
+       const g = document.getElementById(id).getContext('2d');
+       g.fillStyle = '#08a'; g.fillRect(0, 0, 100, 80);
+     }
+   </script>`,
+  async ({ host, subscription_id, tab_id, next }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = host.tabs.get(tab_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        oklch: obs.idOfNode.call(document.getElementById('cOklch')),
+        p3: obs.idOfNode.call(document.getElementById('cP3')),
+        semi: obs.idOfNode.call(document.getElementById('cSemi')),
+        noneAlpha: obs.idOfNode.call(document.getElementById('cNone')),
+      };
+    })()`);
+    assert.ok(ids.oklch && ids.p3 && ids.semi && ids.noneAlpha);
+
+    const rOklch = await host.mirror.v2.regionBox(stream, tab, ids.oklch);
+    const rP3 = await host.mirror.v2.regionBox(stream, tab, ids.p3);
+    const rSemi = await host.mirror.v2.regionBox(stream, tab, ids.semi);
+    const rNone = await host.mirror.v2.regionBox(stream, tab, ids.noneAlpha);
+
+    assert.equal(rOklch?.missing, 'excluded', 'opaque oklch() overlay must exclude covered canvas');
+    assert.equal(rP3?.missing, 'excluded', 'opaque color(display-p3 ...) overlay must exclude covered canvas');
+    assert.equal(rSemi?.box?.id, ids.semi, 'translucent oklch(... / 0.5) overlay must keep canvas visible');
+    assert.equal(rNone?.box?.id, ids.noneAlpha, 'transparent oklch(... / none) overlay must keep canvas visible');
+  },
+  {},
+));
