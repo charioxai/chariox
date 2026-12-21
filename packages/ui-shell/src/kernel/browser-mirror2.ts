@@ -1507,18 +1507,34 @@ export class BrowserMirror2Renderer {
     if (!root) return null
     const texts: Array<{ id: string; node: Text }> = []
     let state: 0 | 1 | 2 = 0
-    const hostOffsetAfter = (container: Node, offset: number): Set<Node> | null => {
-      if (container.nodeType !== 1 || offset <= 0 || offset >= container.childNodes.length) return null
-      const sr = (container as Element).shadowRoot
-      return sr && this.ids.has(sr) ? new Set(Array.from(container.childNodes).slice(offset)) : null
+    const isMirroredHost = (node: Node): node is Element =>
+      node.nodeType === 1 && !!(node as Element).shadowRoot && this.ids.has((node as Element).shadowRoot!)
+    let partialHost: Element | null = null, includedHostChildren: Set<Node> | null = null, excludedHostChildren: Set<Node> | null = null
+    if (isMirroredHost(range.startContainer) && range.startContainer === range.endContainer) {
+      const len = range.startContainer.childNodes.length
+      if (range.startOffset > 0 || range.endOffset < len) {
+        partialHost = range.startContainer
+        includedHostChildren = new Set(Array.from(partialHost.childNodes).slice(range.startOffset, range.endOffset))
+      }
+    } else {
+      if (isMirroredHost(range.startContainer) && range.startOffset > 0 && range.startOffset < range.startContainer.childNodes.length) {
+        partialHost = range.startContainer
+        includedHostChildren = new Set(Array.from(partialHost.childNodes).slice(range.startOffset))
+      }
+      if (isMirroredHost(range.endContainer) && range.endOffset > 0 && range.endOffset < range.endContainer.childNodes.length) {
+        excludedHostChildren = new Set(Array.from(range.endContainer.childNodes).slice(range.endOffset))
+      }
     }
-    const startHostAfter = hostOffsetAfter(range.startContainer, range.startOffset)
-    const endHostAfter = hostOffsetAfter(range.endContainer, range.endOffset)
     const visit = (node: Node, depth: number): void => {
       if (state === 2 || depth > 512) return
       if (node === doc.head && !doc.head.contains(range.startContainer) && !doc.head.contains(range.endContainer)) return
-      if (state === 0 && startHostAfter?.has(node)) state = 1
-      if (endHostAfter?.has(node)) { state = 2; return }
+      if (excludedHostChildren?.has(node)) return
+      if (state === 0 && includedHostChildren?.has(node)) {
+        state = 1
+        visit(node, depth)
+        if (state < 2) state = 0
+        return
+      }
       if (node.nodeType === 3) {
         const text = node as Text
         const isStart = text === range.startContainer, isEnd = text === range.endContainer
@@ -1540,7 +1556,7 @@ export class BrowserMirror2Renderer {
       if (isEnd && range.endOffset === 0) { state = 2; return }
       const shadow = node.nodeType === 1 ? (node as Element).shadowRoot : null
       if (shadow && this.ids.has(shadow)) {
-        if (isStart && range.startOffset === 0) state = 1
+        if (isStart && range.startOffset === 0 && node !== partialHost) state = 1
         visit(shadow, depth + 1)
         if (isStart && state === 0) state = 1
         if (isEnd) state = 2

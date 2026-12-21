@@ -162,6 +162,41 @@ test('MP-08/MP-10 Row 1449: flat-tree elementBoundSelection and slotted Shadow D
     range4.setEnd(dhost, 2)
     const case4 = r.elementBoundSelection(doc4, range4, 'forward')
 
+    // 4b) Partial host ranges when named slots reorder light children ([slot=b "B", slot=a "A"] rendered a, Mid, b)
+    const doc4b = await applyNodes([
+      { id: 'n20', kind: 'element', tag: 'span', parent: 'n4' },
+      { id: 'n21', kind: 'text', parent: 'n20', text: 'Pre' },
+      { id: 'n5', kind: 'element', tag: 'div', parent: 'n4' },
+      { id: 'n6', kind: 'shadow', parent: 'n5' },
+      { id: 'n7', kind: 'element', tag: 'slot', parent: 'n6', attrs: { name: 'a' } },
+      { id: 'n8', kind: 'element', tag: 'span', parent: 'n6' },
+      { id: 'n9', kind: 'text', parent: 'n8', text: 'Mid' },
+      { id: 'n10', kind: 'element', tag: 'slot', parent: 'n6', attrs: { name: 'b' } },
+      { id: 'n11', kind: 'element', tag: 'span', parent: 'n5', attrs: { slot: 'b' } },
+      { id: 'n12', kind: 'text', parent: 'n11', text: 'B' },
+      { id: 'n13', kind: 'element', tag: 'span', parent: 'n5', attrs: { slot: 'a' } },
+      { id: 'n14', kind: 'text', parent: 'n13', text: 'A' },
+      { id: 'n22', kind: 'element', tag: 'span', parent: 'n4' },
+      { id: 'n23', kind: 'text', parent: 'n22', text: 'Post' },
+    ])
+    const rhost = r.dom.get('n5')
+    const range4bFirst = doc4b.createRange()
+    range4bFirst.setStart(rhost, 0)
+    range4bFirst.setEnd(rhost, 1)
+    const case4bFirst = r.elementBoundSelection(doc4b, range4bFirst, 'forward')
+    const range4bSecond = doc4b.createRange()
+    range4bSecond.setStart(rhost, 1)
+    range4bSecond.setEnd(rhost, 2)
+    const case4bSecond = r.elementBoundSelection(doc4b, range4bSecond, 'forward')
+    const range4bToPost = doc4b.createRange()
+    range4bToPost.setStart(rhost, 1)
+    range4bToPost.setEnd(r.dom.get('n23'), 4)
+    const case4bToPost = r.elementBoundSelection(doc4b, range4bToPost, 'forward')
+    const range4bFromPre = doc4b.createRange()
+    range4bFromPre.setStart(r.dom.get('n21'), 0)
+    range4bFromPre.setEnd(rhost, 1)
+    const case4bFromPre = r.elementBoundSelection(doc4b, range4bFromPre, 'forward')
+
     // 5) Editable caret inside light-DOM contenteditable slotted into a Shadow DOM mask
     const doc5 = await applyNodes([
       { id: 'n5', kind: 'element', tag: 'div', parent: 'n4', attrs: { contenteditable: 'true' } },
@@ -177,7 +212,7 @@ test('MP-08/MP-10 Row 1449: flat-tree elementBoundSelection and slotted Shadow D
     sel5.collapse(r.dom.get('n10'), 3)
     const case5Caret = r.editableCaretAction(doc5)
 
-    return { case1, case1b, case2ElementBound, case2IsMasked, case2Context, case3IntersectsSlottedMask, case3BeforeSlot, case4, case5Caret }
+    return { case1, case1b, case2ElementBound, case2IsMasked, case2Context, case3IntersectsSlottedMask, case3BeforeSlot, case4, case4bFirst, case4bSecond, case4bToPost, case4bFromPre, case5Caret }
   })
 
   assert.equal(out.case1?.anchor_id, 'n19', 'flat-tree Ctrl+A must start at slot[name="a"] assigned text (First), not fallback/middle')
@@ -191,5 +226,13 @@ test('MP-08/MP-10 Row 1449: flat-tree elementBoundSelection and slotted Shadow D
   assert.equal(out.case3BeforeSlot, false, 'rangeIntersectsMask must not false-positive before the slotted mask')
   assert.equal(out.case4?.anchor_id, 'n11', 'mid-host range [host, 1..2] must start at child 1 (One)')
   assert.equal(out.case4?.focus_id, 'n11', 'mid-host range [host, 1..2] must end at child 1 (One)')
+  assert.equal(out.case4bFirst?.anchor_id, 'n12', 'reordered-slot [host, 0..1] must select B even though slot[name="a"] visits A first')
+  assert.equal(out.case4bFirst?.focus_id, 'n12', 'reordered-slot [host, 0..1] must end at B')
+  assert.equal(out.case4bSecond?.anchor_id, 'n14', 'reordered-slot [host, 1..2] must select only A (not Mid or B)')
+  assert.equal(out.case4bSecond?.focus_id, 'n14', 'reordered-slot [host, 1..2] must end at A')
+  assert.equal(out.case4bToPost?.anchor_id, 'n14', 'reordered-slot [host, 1..Post] must start at A')
+  assert.equal(out.case4bToPost?.focus_id, 'n23', 'reordered-slot [host, 1..Post] must continue past host to Post')
+  assert.equal(out.case4bFromPre?.anchor_id, 'n21', 'reordered-slot [Pre..host, 1] must start at Pre')
+  assert.equal(out.case4bFromPre?.focus_id, 'n12', 'reordered-slot [Pre..host, 1] must include B while skipping excluded A')
   assert.equal(out.case5Caret, null, 'editableCaretAction must not sync carets inside light DOM slotted through a Shadow DOM mask')
 })
