@@ -298,3 +298,10 @@ function eventHarness(options: {
   })
   return harness as typeof harness & { controller: ReturnType<typeof createTranscriptEventController> }
 }
+
+test("transcript event controller ignores non-string provider errors safely", () => {
+  const harness = eventHarness()
+  harness.controller.appendProviderError(null as unknown as string)
+  harness.controller.appendProviderError(undefined as unknown as string)
+  assert.equal(harness.entries.length, 0)
+})

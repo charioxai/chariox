@@ -130,6 +130,9 @@ export function createTranscriptEventController(deps: TranscriptEventControllerD
   }
 
   const appendProviderError = (text: string) => {
+    if (typeof text !== "string") {
+      return
+    }
     const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim()
     if (!normalized) {
       return

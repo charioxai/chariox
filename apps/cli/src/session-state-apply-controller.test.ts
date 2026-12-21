@@ -511,3 +511,13 @@ test("archive snapshots hide panes on initial load, activity refresh and reconne
   }
   assert.equal(incoming.agents.length, 2, "wire snapshot remains available to history readers")
 })
+
+test("session state apply tolerates malformed room_workflows.workflows payload", () => {
+  const harness = createHarness({ session: session({ workflows: [], workflow_runs: [] }) })
+  const malformed = {
+    ...session(),
+    room_workflows: { session_id: "session-1", home_kernel_id: "home", revision: "r1", workflow_count: 0, workflows: null as never },
+  }
+  const applied = harness.controller.apply(malformed)
+  assert.equal(applied.id, "session-1")
+})
