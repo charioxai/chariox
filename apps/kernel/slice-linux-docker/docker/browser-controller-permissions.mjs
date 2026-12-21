@@ -50,16 +50,20 @@ export async function setBrowserPermission({
     );
   }
   const frameTree = await connection.send("Page.getFrameTree", {}, sessionId);
-  if (frameTree?.frameTree?.frame?.loaderId !== documentId) {
+  const liveFrame = frameTree?.frameTree?.frame;
+  if (typeof documentId !== "string" || !documentId || liveFrame?.loaderId !== documentId) {
     throw new BrowserPermissionError(
       "stale_document_reference",
       `browser target ${JSON.stringify(targetId)} moved away from the requested document`,
     );
   }
+  const effectiveUrl = typeof liveFrame?.url === "string" && liveFrame.url.length > 0 ? liveFrame.url : targetUrl;
   let origin;
   try {
-    const url = new URL(targetUrl);
-    if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("unsafe scheme");
+    const url = new URL(effectiveUrl);
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.origin === "null") {
+      throw new Error("unsafe scheme");
+    }
     origin = url.origin;
   } catch {
     throw new BrowserPermissionError(

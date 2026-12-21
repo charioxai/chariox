@@ -95,6 +95,67 @@ test("row 1346: kernel browser refuses granted/prompt for microphone, camera, an
   assert.equal(geo.setting, "granted");
 });
 
+test("row 1449: permission control rejects empty documentId and binds origin to live frame URL when present", async () => {
+  const connection = new FakePermissionConnection();
+  connection.loaderId = undefined;
+  await assert.rejects(
+    setBrowserPermission({
+      connection,
+      sessionId: "session-a",
+      targetId: "target-a",
+      documentId: undefined,
+      targetUrl: "https://app.example.test/",
+      permission: "geolocation",
+      setting: "granted",
+    }),
+    (error) => error.code === "stale_document_reference",
+  );
+
+  // When live Page.getFrameTree reports a different URL than stale targetUrl, use the live frame origin.
+  const liveConn = {
+    calls: [],
+    async send(method, params = {}, sessionId) {
+      this.calls.push({ method, params, sessionId });
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { loaderId: "loader-a", url: "https://live.example.test/page" } } };
+      }
+      if (method === "Browser.setPermission") return {};
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  await setBrowserPermission({
+    connection: liveConn,
+    sessionId: "session-a",
+    targetId: "target-a",
+    documentId: "loader-a",
+    targetUrl: "https://stale.example.test/old",
+    permission: "geolocation",
+    setting: "granted",
+  });
+  assert.equal(
+    liveConn.calls.find((c) => c.method === "Browser.setPermission").params.origin,
+    "https://live.example.test",
+  );
+
+  // If live frame URL is non-HTTP(S) (e.g. about:blank), refuse even if stale targetUrl was https.
+  liveConn.send = async (method) => {
+    if (method === "Page.getFrameTree") return { frameTree: { frame: { loaderId: "loader-a", url: "about:blank" } } };
+    throw new Error(`unexpected ${method}`);
+  };
+  await assert.rejects(
+    setBrowserPermission({
+      connection: liveConn,
+      sessionId: "session-a",
+      targetId: "target-a",
+      documentId: "loader-a",
+      targetUrl: "https://stale.example.test/old",
+      permission: "geolocation",
+      setting: "granted",
+    }),
+    (error) => error.code === "browser_permission_origin_denied",
+  );
+});
+
 class FakePermissionConnection {
   constructor() {
     this.calls = [];
