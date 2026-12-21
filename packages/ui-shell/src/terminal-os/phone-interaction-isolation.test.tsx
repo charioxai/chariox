@@ -12322,3 +12322,79 @@ test("1394 Wave 132: Overlay with deferFocus='after-transition' defers unmount f
     window.cancelAnimationFrame = prevCAF
   }
 })
+
+test("1394 Wave 133: useComposerSize skips 0-width hidden ResizeObserver reads and usePhonePrompt defers mount measurement to ResizeObserver", async () => {
+  const { useComposerSize } = await import("./use-composer-size.js")
+  const { usePhonePrompt } = await import("./use-phone-prompt.js")
+  const prevRO = window.ResizeObserver
+  const prevMatchMedia = window.matchMedia
+  const roCallbacks: Array<(entries: Array<{ contentBoxSize?: Array<{ inlineSize: number }>; borderBoxSize?: Array<{ blockSize: number }> }>) => void> = []
+  window.ResizeObserver = class {
+    constructor(cb: (typeof roCallbacks)[number]) { roCallbacks.push(cb) }
+    observe() {}
+    disconnect() {}
+    unobserve() {}
+  } as unknown as typeof ResizeObserver
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  const shell = document.createElement("div")
+  shell.className = "shell"
+  const desktop = document.createElement("div")
+  desktop.className = "desktop"
+  const mount = document.createElement("div")
+  shell.append(desktop, mount)
+  host.appendChild(shell)
+  document.body.appendChild(host)
+
+  let offsetHeightReads = 0
+  let clientWidthReads = 0
+  const fakeStorage = { read: () => undefined, write: () => {} } as unknown as Parameters<typeof usePhonePrompt>[0]
+
+  function Harness() {
+    const prompt = usePhonePrompt(fakeStorage, "person-1")
+    const area = useRef<HTMLTextAreaElement>(null)
+    useComposerSize(area, "hello", false, true, false)
+    return (
+      <div
+        ref={el => {
+          (prompt.bar as { current: HTMLDivElement | null }).current = el
+          if (el) Object.defineProperty(el, "offsetHeight", { configurable: true, get() { offsetHeightReads += 1; return 56 } })
+        }}
+      >
+        <textarea
+          ref={el => {
+            (area as { current: HTMLTextAreaElement | null }).current = el
+            if (el) Object.defineProperty(el, "clientWidth", { configurable: true, get() { clientWidthReads += 1; return 320 } })
+          }}
+          defaultValue="hello"
+        />
+      </div>
+    )
+  }
+
+  const root = createRoot(mount)
+  try {
+    await act(async () => { root.render(<Harness />) })
+    assert.strictEqual(offsetHeightReads, 0, "usePhonePrompt must skip synchronous mount offsetHeight when ResizeObserver is available")
+    const widthReadsAfterMount = clientWidthReads
+    // Trigger 0-width hidden composer ResizeObserver entry; must not read clientWidth or trigger re-measure.
+    for (const cb of roCallbacks) cb([{ contentBoxSize: [{ inlineSize: 0 }], borderBoxSize: [{ blockSize: 0 }] }])
+    assert.strictEqual(clientWidthReads, widthReadsAfterMount, "0-width ResizeObserver entry must skip element.clientWidth layout read")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.ResizeObserver = prevRO
+    window.matchMedia = prevMatchMedia
+  }
+})

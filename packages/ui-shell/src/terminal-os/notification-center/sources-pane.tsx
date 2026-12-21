@@ -2,12 +2,14 @@
 // NC-13 / NC-18: the Notification center's Sources: the table of every watcher, the screen that makes
 // one with a utility agent, and Change / Fix, which continue that agent's conversation.
 import { useCompact } from "../use-compact.js"
+import { useHeadStyle } from "../head-style.js"
 import { Overlay } from "../overlay.js"
 import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { useNotificationSources } from "../data/use-notification-sources.js"
 import { reportUiError } from "../ui-error.js"
 import { SourceBuild, SourcePrompt, type Building } from "./source-create.js"
 import { fixPrompt, type SourceRow } from "./sources-model.js"
+import { sourcesStyles } from "./sources-styles.js"
 import { SourcesTable } from "./sources-table.js"
 
 /** What the Sources tab shows; the window's + toggles between the list and a new source. */
@@ -21,6 +23,7 @@ export function sourceBuilder(outline: readonly OutlineKernel[], row: SourceRow)
 }
 
 export function SourcesPane({ navigator, outline, notify, view, show }: { readonly navigator: Navigator; readonly outline: readonly OutlineKernel[]; readonly notify: (message: string) => void; readonly view: SourcesView; readonly show: (view: SourcesView) => void }) {
+  useHeadStyle("notification-sources", sourcesStyles)
   const { inventory, change: sources, pause, remove } = useNotificationSources(navigator, outline)
   const list = () => show({ kind: "list" })
   const open = async (row: SourceRow, fix: boolean) => {

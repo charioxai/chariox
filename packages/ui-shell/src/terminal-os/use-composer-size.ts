@@ -185,7 +185,10 @@ export function useComposerSize(
       ? new view.ResizeObserver(entries => {
           const boxSize = entries?.[entries.length - 1]?.contentBoxSize
           const inline = Array.isArray(boxSize) ? boxSize[0]?.inlineSize : (boxSize as unknown as ResizeObserverSize | undefined)?.inlineSize
+          // Hidden composers report inlineSize 0; skip clientWidth/scrollHeight layout reads until visible again (Row 1394).
+          if (typeof inline === "number" && inline <= 0) return
           const nextWidth = typeof inline === "number" && inline > 0 ? Math.round(inline) : element.clientWidth
+          if (nextWidth <= 0) return
           if (measureRef.current.observedWidth < 0) { measureRef.current.observedWidth = nextWidth; return }
           if (nextWidth !== measureRef.current.observedWidth) {
             measureRef.current.observedWidth = nextWidth

@@ -38,21 +38,26 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
       target.style.setProperty("--phone-prompt-height", next)
     }
     const measure = () => applyHeight(element.offsetHeight)
-    measure()
-    const observer = view.ResizeObserver && new view.ResizeObserver(entries => {
+    const observer = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(entries => {
       if (focusedRef.current) return
       const box = entries?.[entries.length - 1]?.borderBoxSize
       const block = Array.isArray(box) ? box[0]?.blockSize : (box as unknown as ResizeObserverSize | undefined)?.blockSize
       // Coalesce collapse/expand transitions into the next frame so intermediate expanded heights during blur are skipped.
-      if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
-      pendingFrame = view.requestAnimationFrame(() => {
+      const commit = () => {
         pendingFrame = 0
         if (focusedRef.current) return
         if (typeof block === "number" && block > 0) applyHeight(block)
         else measure()
-      })
-    })
-    observer?.observe(element)
+      }
+      if (typeof view.requestAnimationFrame === "function") {
+        if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
+        pendingFrame = view.requestAnimationFrame(commit)
+      } else {
+        commit()
+      }
+    }) : null
+    if (observer) observer.observe(element)
+    else measure()
     return () => {
       if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
       observer?.disconnect()

@@ -41,9 +41,8 @@ import { openInboxTarget } from "./open-inbox-target.js"
 import { OriginBadge, originIconName } from "./origin-badge.js"
 import { SourcesPane, type SourcesView } from "./sources-pane.js"
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
-import { sourcesStyles } from "./sources-styles.js"
 
-const notificationCenterHeadStyles = machinesStyles + notificationCenterStyles + sourcesStyles
+const notificationCenterHeadStyles = machinesStyles + notificationCenterStyles
 warmHeadStyle("notification-center", notificationCenterHeadStyles)
 import { SubscriptionsView } from "./subscriptions-view.js"
 
@@ -403,7 +402,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     if (!phone || !hasInboxList) return
     const scroller = listRef.current?.closest<HTMLElement>(".window-body") ?? listRef.current
     if (!scroller) return
-    if (activeRef.current) scrollTopRef.current = scroller.scrollTop
+    if (activeRef.current && scrollTopRef.current > 0) scrollTopRef.current = scroller.scrollTop
     const onScroll = () => {
       if (!activeRef.current) return
       scrollTopRef.current = scroller.scrollTop
