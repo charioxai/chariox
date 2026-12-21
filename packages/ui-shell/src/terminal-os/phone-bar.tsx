@@ -36,7 +36,9 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
   const [switcher, setSwitcher] = useState(false)
   const switcherButton = useRef<HTMLButtonElement>(null)
   const controlsRef = useRef<HTMLDivElement>(null)
+  const barRef = useRef<HTMLElement>(null)
   useFastTouchTap(controlsRef, Boolean(frame), '[data-action="window-switcher"]')
+  useFastTouchTap(barRef, !frame, '[data-action="window-switcher"], [data-action="desk-overview"]')
   const returnToSwitcherButton = useRef(false)
   const gesture = useRef<number | null>(null)
   const navigation = usePhoneNavigation(frame, onChoose)
@@ -104,7 +106,7 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
         onPointerDown={e => { gesture.current = e.clientX; e.currentTarget.setPointerCapture(e.pointerId) }}
         onPointerUp={e => { if (gesture.current !== null && gesture.current - e.clientX > 35) setSwitcher(true); gesture.current = null }}
         onPointerCancel={() => { gesture.current = null }} />
-    </div> : <header className="phone-bar" inert={switcher && !!desk} aria-label="System bar">
+    </div> : <header ref={barRef} className="phone-bar" inert={switcher && !!desk} aria-label="System bar">
       <button className="bar-button" data-action="desk-overview" aria-label={`Desks, ${name}`} onClick={onDesks}><Icon name="desks" /><span>{name}</span></button>
       {allWindows}{cameraIndicator}{audioIndicator}{machine}{usage}
       <button className="bar-button" aria-label="More" aria-haspopup="menu" aria-expanded={menu === "more"} onClick={e => toggle("more", e.currentTarget)}><Icon name="more-vertical" /></button>

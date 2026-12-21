@@ -359,13 +359,14 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   useIdleWindowsLoad(host, compact ? phoneWarmup : undefined)
   usePhoneKeyboard(host)
   const favoriteRooms = useFavoriteRooms(storage, session.status === "ready" ? session.principal : null)
-  const roomFavorites = outline.flatMap(kernel => {
+  const roomFavorites = useMemo(() => outline.flatMap(kernel => {
     const synced = kernelPinsRooms(kernel)
     return kernel.projects.flatMap(project => project.rooms.filter(entry => synced
       ? entry.room.pinned === true
       : favoriteRooms.favorites.includes(favoriteRoomKey(kernel.id, entry.room.id)))
       .map(entry => favoriteRoomKey(kernel.id, entry.room.id)))
-  })
+  }), [outline, favoriteRooms.favorites])
+  const favorites = useMemo(() => favoriteEntries(outline, roomFavorites), [outline, roomFavorites])
   const [creatingWorkflow, setCreatingWorkflow] = useState(false)
   const [panelChoice, setPanelChoice] = useState<PanelChoice | null>(null)
   const [overlay, setOverlay] = useState<Overlay | null>(null)
@@ -898,6 +899,28 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   }), [signedOut, compact, popouts.child])
 
   const hasPhoneWindow = Boolean(phoneFrame)
+  const openDockRef = useRef<ReadonlySet<string>>(new Set())
+  const nextOpenDock = openDockApps(shown)
+  if (nextOpenDock.size !== openDockRef.current.size || [...nextOpenDock].some(id => !openDockRef.current.has(id))) {
+    openDockRef.current = nextOpenDock
+  }
+  const openDock = openDockRef.current
+  const dockHandlersRef = useRef({
+    openApp: (app: { readonly id: DockAppId }) => { if (compact && app.id === "desktop") returnToDesk(); else actions.openApp(app.id) },
+    openInstalledApp: (app: MachineAppEntry) => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode),
+    openSettings: () => openSettings(),
+    toggleAgentsPanel: agentsPanel.toggle,
+  })
+  dockHandlersRef.current = {
+    openApp: app => { if (compact && app.id === "desktop") returnToDesk(); else actions.openApp(app.id) },
+    openInstalledApp: app => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode),
+    openSettings: () => openSettings(),
+    toggleAgentsPanel: agentsPanel.toggle,
+  }
+  const onDockOpenApp = useCallback((app: { readonly id: DockAppId }) => dockHandlersRef.current.openApp(app), [])
+  const onDockOpenInstalled = useCallback((app: MachineAppEntry) => dockHandlersRef.current.openInstalledApp(app), [])
+  const onDockOpenSettings = useCallback(() => dockHandlersRef.current.openSettings(), [])
+  const onDockToggleAgentsPanel = useCallback(() => dockHandlersRef.current.toggleAgentsPanel(), [])
   useLayoutEffect(() => {
     if (!hasPhoneWindow) return
     host.dataset.phoneWindow = "true"
@@ -968,12 +991,12 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         topBarAutoHide={topBarAutoHide} onToggleTopBar={toggleTopBar} headersHidden={headersHidden} onToggleHeaders={toggleHeaders} fullscreen={fullscreen.active} onToggleFullscreen={fullscreen.toggle}
         onClose={windowClose.requestClose} onReveal={windowId => { if (!popouts.focus(windowId)) change?.(state => revealWindow(state, windowId)) }} onDesks={() => setOverlay("desks")} onShortcuts={() => setOverlay("shortcuts")} dockHidden={dock.preferences.hidden} onToggleDock={dock.toggleHidden} topBarRight={topBarRight} topBarSlotContext={topBarSlotContext} />}
       {!compact && topBarAutoHide ? <button type="button" className="transient-chrome-reveal" aria-label="Show top bar"><span className="transient-chrome-pill" /></button> : null}
-      <DockLayer dock={dock} host={host} open={openDockApps(shown)} badges={badges} audioApps={dockAudioApps} totals={totals} panelOpen={agentsPanel.open}
+      <DockLayer dock={dock} host={host} open={openDock} badges={badges} audioApps={dockAudioApps} totals={totals} panelOpen={agentsPanel.open}
         installedApps={machineApps}
-        openApp={app => compact && app.id === "desktop" ? returnToDesk() : actions.openApp(app.id)}
-        openInstalledApp={app => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode)}
+        openApp={onDockOpenApp}
+        openInstalledApp={onDockOpenInstalled}
         deleteInstalledApp={requestAppUninstall}
-        openSettings={() => openSettings()} toggleAgentsPanel={agentsPanel.toggle} />
+        openSettings={onDockOpenSettings} toggleAgentsPanel={onDockToggleAgentsPanel} />
       <AgentsPanelSlot compact={compact} panel={agentsPanel} start={startButton}>{controls => shellPrincipal
         ? <AgentsPanelHost place={controls} choice={panelChoice} choiceApplied={applied => setPanelChoice(current => current === applied ? null : current)} navigator={navigator} layout={layout} openRoom={openRoomByPerson} startButton={startButton} usageSummaries={providerUsage.accountSummaries} onUsageVisible={setPanelUsageOpen}
           assistants={assistantRows} assistantMachines={assistantMachines} selectedAssistant={phoneAssistant?.key ?? assistantFocus?.key ?? null} onOpenAssistant={openAssistant} onCreateAssistant={createAssistant} onNewRoom={() => requestPrompt("newRoom")}
@@ -982,7 +1005,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         : null}</AgentsPanelSlot>
       {shellOverlays.map(item => <Fragment key={item.id}>{item.render(shellOverlayContext)}</Fragment>)}
       {needsEnvironmentBridge ? <Suspense fallback={null}><LazyEnvironmentPopoutsBridge navigator={navigator} kernels={outline} state={environmentState} onState={handleEnvironmentState} /></Suspense> : null}
-      {shown ? <ReadyDesktop directoryReady={directory.state === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} dictationRecorder={dictation} openDictationSettings={openDictationSettings} viewerUserId={identity.userId()} favorites={favoriteEntries(outline, roomFavorites)} favoriteActions={actions} builtins={{ kept: dock.preferences.kept, badges, open: app => actions.openApp(app.id), menu: dock.setMenu, beginDrag: dock.beginDrag }} machineApps={machineApps} roomViews={roomViews} openRoom={openRoom} onPrepared={onPrepared} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={compact ? (deskId, id) => change?.(state => revealWindow(switchDesk(state, deskId), id)) : popouts.open} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} navigator={navigator} data={data} outline={outline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} files={filesRegistry} inbox={inbox} onNewRoom={() => requestPrompt("newRoom")} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={fn => { bannerOpenAppRef.current = fn }} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
+      {shown ? <ReadyDesktop directoryReady={directory.state === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} dictationRecorder={dictation} openDictationSettings={openDictationSettings} viewerUserId={identity.userId()} favorites={favorites} favoriteActions={actions} builtins={{ kept: dock.preferences.kept, badges, open: app => actions.openApp(app.id), menu: dock.setMenu, beginDrag: dock.beginDrag }} machineApps={machineApps} roomViews={roomViews} openRoom={openRoom} onPrepared={onPrepared} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={compact ? (deskId, id) => change?.(state => revealWindow(switchDesk(state, deskId), id)) : popouts.open} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} navigator={navigator} data={data} outline={outline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} files={filesRegistry} inbox={inbox} onNewRoom={() => requestPrompt("newRoom")} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={fn => { bannerOpenAppRef.current = fn }} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
       {session.status === "ready" && (!popouts.child || shown) ? <PromptBar machineContributions={machines} assistants={assistantRows} assistantFocus={assistantFocus} shellPerson={shellPerson}
         canEnsureDefaultAssistant={canEnsureDefaultAssistant}
         onEnsureDefaultAssistant={ensureDefaultAssistant}
@@ -999,7 +1022,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         }} openRoom={openRoom} /> : null}
       {session.status === "ready" && !popouts.child && !screenLocked ? <ShellKeys onCloseWindow={windowClose.requestClose} closingWindow={windowClose.confirmation !== null || uninstallTarget !== null} session={session} storage={storage} overlay={overlay} setOverlay={setOverlay} requestPrompt={requestPrompt} focusPrompt={focusPrompt} toggleDock={dock.toggleHidden} toggleTopBar={toggleTopBar} toggleHeaders={toggleHeaders} toggleFullscreen={fullscreen.toggle} audioSources={audibleSources} onMuteDesk={muteDeskAudio} /> : null}
       {session.status === "ready" && overlay === "workflows" ? <WorkflowWindows state={session.state} navigator={navigator} close={() => setOverlay(null)} newWorkflow={newWorkflowWindow} choose={chooseOverviewWindow} /> : null}
-      {session.status === "ready" && overlay === "apps" ? <AppsLauncher kernel={selectedMachine.kernel} kept={dock.preferences.kept} badges={badges} open={openDockApps(shown)} openApp={app => actions.openApp(app.id)} keep={dock.keep} remove={dock.remove}
+      {session.status === "ready" && overlay === "apps" ? <AppsLauncher kernel={selectedMachine.kernel} kept={dock.preferences.kept} badges={badges} open={openDock} openApp={app => actions.openApp(app.id)} keep={dock.keep} remove={dock.remove}
         onDeleteApp={requestAppUninstall} modalOpen={uninstallTarget !== null}
         onClose={opened => { setOverlay(null); if (opened) openShellAppView(opened.kernelId, opened.installationId, opened.name) }} /> : null}
       {session.status === "ready" && overlay === "rooms" ? <RoomWindows state={session.state} navigator={navigator} outline={outline} close={() => setOverlay(null)} newRoom={() => { setOverlay(null); requestPrompt("newRoom") }} choose={chooseOverviewWindow} openRoom={room => { setOverlay(null); void openRoom(room).catch(error => reportUiError("room.open", error)) }} /> : null}

@@ -27,6 +27,41 @@ function remember(trail: Trail, place: Place) {
   trail.index++
 }
 
+const emptyService: ServiceNavigation = { actions: [] }
+
+function readButtonLabel(button: HTMLButtonElement): string {
+  const aria = button.getAttribute("aria-label")
+  if (aria !== null) return aria
+  let firstSpan: Element | null = null
+  let needsQuery = false
+  for (let child = button.firstElementChild; child; child = child.nextElementSibling) {
+    if (child.localName === "span") {
+      if (child.classList.contains("room-agent-primary") || child.firstElementChild !== null) {
+        needsQuery = true
+        break
+      }
+      if (!firstSpan && !child.classList.contains("compact-item-initial") && !child.classList.contains("room-agent-content")) {
+        firstSpan = child
+      }
+    } else if (child.localName !== "svg") {
+      needsQuery = true
+      break
+    }
+  }
+  if (needsQuery) {
+    return button.querySelector(".room-agent-primary strong, span:not(.compact-item-initial):not(.room-agent-content)")?.textContent ?? button.textContent ?? ""
+  }
+  return firstSpan?.textContent ?? button.textContent ?? ""
+}
+
+function findWindowElement(frameId: string | undefined): HTMLElement | undefined {
+  if (!frameId) return undefined
+  for (const node of document.querySelectorAll<HTMLElement>(".desktop [data-window-id]")) {
+    if (node.dataset.windowId === frameId) return node
+  }
+  return undefined
+}
+
 /** Use each window's own section controls, including keyboard-initiated changes.
  * Replaying history clicks the current control for the same identity. */
 export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: string, tab: string) => void) {
@@ -35,16 +70,22 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
   const tabId = frame && activeTabForFrame(frame).id
   const [sections, setSections] = useState<PhoneChoice[]>([])
   const [windowActions, setWindowActions] = useState<PhoneChoice[]>([])
-  const [service, setService] = useState<ServiceNavigation>({actions: []})
+  const [service, setService] = useState<ServiceNavigation>(emptyService)
   const [pageBack, setPageBack] = useState<HTMLButtonElement | null>(null)
   useEffect(() => {
-    const source = [...document.querySelectorAll<HTMLElement>(".desktop [data-window-id]")].find(node => node.dataset.windowId === frameId)
-    if (!source || !frameId || !tabId) { setSections([]); setWindowActions([]); setPageBack(null); setService({actions: []}); return }
+    const source = findWindowElement(frameId)
+    if (!source || !frameId || !tabId) {
+      setSections(previous => previous.length === 0 ? previous : [])
+      setWindowActions(previous => previous.length === 0 ? previous : [])
+      setPageBack(previous => previous === null ? previous : null)
+      setService(previous => previous.subtitle === undefined && !previous.back && !previous.forward && previous.actions.length === 0 ? previous : emptyService)
+      return
+    }
     const trail: Trail = trails.current.get(frameId) ?? {entries: [], index: -1}
     trails.current.set(frameId, trail)
     let last: PhoneChoice[] = []
     let lastButtons: HTMLButtonElement[] = []
-    let lastService: ServiceNavigation = { actions: [] }
+    let lastService: ServiceNavigation = emptyService
     let lastActionButtons: HTMLButtonElement[] = []
     let lastPageBack: HTMLButtonElement | null = null
     let lastWindowActions: PhoneChoice[] = []
@@ -52,14 +93,75 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
     let hasSubtitle = false
     let synced = false
     const refresh = () => {
-      const markerNodes = [...source.querySelectorAll<HTMLElement>(serviceMarkers)]
-      hasSubtitle = markerNodes.some(el => el.hasAttribute("data-phone-service-subtitle"))
-      const controls = markerNodes.filter(activeSurface)
-      const actionButtons = controls.filter((el): el is HTMLButtonElement => el.matches("button[data-phone-service-action]"))
+      let subtitle: string | undefined
+      const firstSubtitle = source.querySelector<HTMLElement>("[data-phone-service-subtitle]")
+      hasSubtitle = firstSubtitle !== null
+      if (firstSubtitle) {
+        if (activeSurface(firstSubtitle)) {
+          subtitle = firstSubtitle.textContent?.trim() || undefined
+        } else {
+          for (const el of source.querySelectorAll<HTMLElement>("[data-phone-service-subtitle]")) {
+            if (activeSurface(el)) { subtitle = el.textContent?.trim() || undefined; break }
+          }
+        }
+      }
+      let serviceBack: HTMLButtonElement | undefined
+      let serviceForward: HTMLButtonElement | undefined
+      const actionButtons: HTMLButtonElement[] = []
+      let nextPageBack: HTMLButtonElement | null = null
+      const nextButtons: HTMLButtonElement[] = []
+      const next: PhoneChoice[] = []
+      const nextWindowActionButtons: HTMLButtonElement[] = []
+      const nextWindowActions: PhoneChoice[] = []
+      const allButtons = source.getElementsByTagName("button")
+      for (let i = 0; i < allButtons.length; i++) {
+        const button = allButtons[i]!
+        if (!nextPageBack && button.hasAttribute("data-phone-page-back")) nextPageBack = button
+        const isServiceAction = button.hasAttribute("data-phone-service-action")
+        const isServiceBack = !serviceBack && button.hasAttribute("data-phone-service-back") && !button.disabled
+        const isServiceForward = !serviceForward && button.hasAttribute("data-phone-service-forward") && !button.disabled
+        const windowActionValue = button.getAttribute("data-phone-window-action")
+        let choiceAttr: string | undefined
+        for (let a = 0; a < attributes.length; a++) {
+          const candidate = attributes[a]!
+          if (button.hasAttribute(candidate)) { choiceAttr = candidate; break }
+        }
+        if (!isServiceAction && !isServiceBack && !isServiceForward && windowActionValue === null && choiceAttr === undefined) continue
+        if (!activeSurface(button)) continue
+        if (isServiceAction) actionButtons.push(button)
+        if (isServiceBack) serviceBack = button
+        if (isServiceForward) serviceForward = button
+        if (windowActionValue !== null || choiceAttr !== undefined) {
+          if (button.disabled || button.getAttribute("aria-disabled") === "true" || source.contains(button.closest("[inert]"))) continue
+          if (choiceAttr !== undefined) {
+            const value = button.getAttribute(choiceAttr)!
+            nextButtons.push(button)
+            next.push({
+              attribute: choiceAttr,
+              value,
+              id: JSON.stringify([choiceAttr, value]),
+              label: readButtonLabel(button),
+              selected: button.getAttribute("aria-current") === "true" || button.getAttribute("aria-selected") === "true",
+              open: () => button.click(),
+            })
+          }
+          if (windowActionValue !== null) {
+            nextWindowActionButtons.push(button)
+            nextWindowActions.push({
+              attribute: "data-phone-window-action",
+              value: windowActionValue,
+              id: JSON.stringify(["data-phone-window-action", windowActionValue]),
+              label: button.getAttribute("aria-label") ?? button.textContent ?? windowActionValue,
+              selected: button.getAttribute("aria-pressed") === "true",
+              open: () => button.click(),
+            })
+          }
+        }
+      }
       const nextService: ServiceNavigation = {
-        subtitle: controls.find(el => el.hasAttribute("data-phone-service-subtitle"))?.textContent?.trim() || undefined,
-        back: controls.find((el): el is HTMLButtonElement => el.matches("button[data-phone-service-back]:enabled")),
-        forward: controls.find((el): el is HTMLButtonElement => el.matches("button[data-phone-service-forward]:enabled")),
+        subtitle,
+        back: serviceBack,
+        forward: serviceForward,
         actions: actionButtons.map(button => ({ label: button.getAttribute("aria-label") ?? button.textContent ?? "", disabled: button.disabled, run: () => button.click() })),
       }
       const sameService = lastService.subtitle === nextService.subtitle
@@ -80,22 +182,9 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
             : nextService,
         )
       }
-      const nextPageBack = source.querySelector<HTMLButtonElement>("button[data-phone-page-back]")
       if (!synced || nextPageBack !== lastPageBack) {
         lastPageBack = nextPageBack
         setPageBack(nextPageBack)
-      }
-      const nextButtons: HTMLButtonElement[] = []
-      const next: PhoneChoice[] = []
-      for (const button of source.querySelectorAll<HTMLButtonElement>(selector)) {
-        if (!activeSurface(button) || source.contains(button.closest("[inert]")) || button.disabled || button.getAttribute("aria-disabled") === "true") continue
-        const attr = attributes.find(name => button.hasAttribute(name))!
-        nextButtons.push(button)
-        next.push({
-          attribute: attr, value: button.getAttribute(attr)!, id: JSON.stringify([attr, button.getAttribute(attr)]),
-          label: button.getAttribute("aria-label") ?? button.querySelector(".room-agent-primary strong, span:not(.compact-item-initial):not(.room-agent-content)")?.textContent ?? button.textContent ?? "",
-          selected: button.getAttribute("aria-current") === "true" || button.getAttribute("aria-selected") === "true", open: () => button.click(),
-        })
       }
       const selected = next.find(choice => choice.selected && !last.some(previous => previous.id === choice.id && previous.selected))
         ?? next.find(choice => choice.selected && choice.id === trail.entries[trail.index]?.section)
@@ -118,19 +207,6 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
       if (!synced || !sameSections) {
         setSections(previous => previous.length === 0 && next.length === 0 ? previous : next)
       }
-      const nextWindowActionButtons = [...source.querySelectorAll<HTMLButtonElement>("button[data-phone-window-action]")]
-        .filter(button => activeSurface(button) && !source.contains(button.closest("[inert]")) && !button.disabled && button.getAttribute("aria-disabled") !== "true")
-      const nextWindowActions: PhoneChoice[] = nextWindowActionButtons.map(button => {
-        const value = button.getAttribute("data-phone-window-action")!
-        return {
-          attribute: "data-phone-window-action",
-          value,
-          id: JSON.stringify(["data-phone-window-action", value]),
-          label: button.getAttribute("aria-label") ?? button.textContent ?? value,
-          selected: button.getAttribute("aria-pressed") === "true",
-          open: () => button.click(),
-        }
-      })
       const sameWindowActions = lastWindowActions.length === nextWindowActions.length
         && nextWindowActions.every((action, index) =>
           nextWindowActionButtons[index] === lastWindowActionButtons[index]

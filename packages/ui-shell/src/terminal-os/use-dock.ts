@@ -36,7 +36,10 @@ export function useDock({ device, section, change }: PersonLayout, installedApps
   const { drag, begin } = useDockDrag(list, dock, drop)
   const [menu, setMenu] = useState<DockMenu | null>(null)
   const reveal = useDockReveal(preferences.hidden, menu?.place === "dock" || drag !== null, dock)
-  return { preferences, keep, remove, toggleHidden, list, element, drag, beginDrag: begin, menu, setMenu, reveal }
+  return useMemo(
+    () => ({ preferences, keep, remove, toggleHidden, list, element, drag, beginDrag: begin, menu, setMenu, reveal }),
+    [preferences, keep, remove, toggleHidden, drag, begin, menu, reveal],
+  )
 }
 
 export type DockState = ReturnType<typeof useDock>

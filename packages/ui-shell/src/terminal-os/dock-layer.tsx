@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The dock with what opens from it: the edge strip that reveals a hidden dock, a tile's menu, and the tile being dragged.
+import { memo } from "react"
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
 
 import type { MachineAppEntry } from "./machine-apps.js"
@@ -7,7 +8,7 @@ import { removableFromDock, settingsApp, type DockApp } from "./dock-apps.js"
 import { Dock, DragGhost, TileMenu, dockMenuId } from "./dock.js"
 import type { DockState } from "./use-dock.js"
 
-export function DockLayer({ dock, host, open, badges, audioApps, totals, panelOpen, installedApps = [], openApp, openInstalledApp, deleteInstalledApp, openSettings, toggleAgentsPanel }: {
+export const DockLayer = memo(function DockLayer({ dock, host, open, badges, audioApps, totals, panelOpen, installedApps = [], openApp, openInstalledApp, deleteInstalledApp, openSettings, toggleAgentsPanel }: {
   readonly dock: DockState
   /** The shell, which holds the menus and the dragged tile above everything else. */
   readonly host: HTMLElement
@@ -37,4 +38,4 @@ export function DockLayer({ dock, host, open, badges, audioApps, totals, panelOp
       onClose={() => setMenu(null)} /> : null}
     {drag ? <DragGhost drag={drag} host={host} /> : null}
   </>
-}
+})

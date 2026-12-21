@@ -78,17 +78,20 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
     }
     return { card: best, index: bestIndex }
   }
+  const hasOpenPhoneWindow = Boolean(desk.focusedWindowId && !desk.windows.find(win => win.id === desk.focusedWindowId)?.minimized)
   useWindowPreviews(track, desk, { defer: true })
   useLayoutEffect(() => {
     const shell = surface.current?.closest<HTMLElement>(".shell")
     if (!shell) return
     // Mark only the floating chrome children (not .desktop) so opening/closing the switcher avoids
     // recalculating styles across the entire app DOM and keeps the window visible under the zoom-in exit.
+    // When a phone window is already open, .dock is off-screen with content-visibility: hidden
+    // (excluded from focus, hit-testing, and accessibility); skip mutating inert across ~98 dock nodes.
     const hidden: HTMLElement[] = []
     const marked: HTMLElement[] = []
     for (const child of shell.children) {
       const el = child as HTMLElement
-      const isChrome = el.classList.contains("prompt-bar") || el.classList.contains("dock")
+      const isChrome = el.classList.contains("prompt-bar") || (!hasOpenPhoneWindow && el.classList.contains("dock"))
       if (isChrome) {
         el.setAttribute("data-phone-switcher", "true")
         hidden.push(el)
@@ -102,7 +105,7 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
       for (const el of hidden) el.removeAttribute("data-phone-switcher")
       for (const el of marked) el.inert = false
     }
-  }, [])
+  }, [hasOpenPhoneWindow])
   useLayoutEffect(() => {
     const row = track.current
     if (!row || !initial.current) return

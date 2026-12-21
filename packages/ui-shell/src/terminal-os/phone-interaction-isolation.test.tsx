@@ -1360,7 +1360,7 @@ test("1394 Wave 24: PhoneWindowSwitcher isolates .desktop, animates zoom on card
   const dock = host.querySelector<HTMLElement>(".dock")!
   assert.equal(desktop.getAttribute("data-phone-switcher"), null, ".desktop must not be invalidated when Switcher opens")
   assert.equal(promptBar.getAttribute("data-phone-switcher"), "true")
-  assert.equal(dock.getAttribute("data-phone-switcher"), "true")
+  assert.equal(dock.getAttribute("data-phone-switcher"), null, ".dock is already content-visibility:hidden under an open phone window")
 
   // Card tap starts compositor zoom immediately and commits onChoose on opacity transitionend.
   const layer = host.querySelector<HTMLElement>(".phone-switcher-layer")!
@@ -1638,4 +1638,69 @@ test("1394 Wave 28: phone shell grid height and window-layer prompt reserve stay
   assert.match(phoneShellStyles, /\.desktop-home\[inert\]\[data-home-dragging="true"\]\s*\{[^}]*visibility:\s*visible;[^}]*opacity:\s*1/)
   assert.equal(phonePromptStyles.includes('[data-phone-window="true"] > .desktop > .window-layer'), false, "--phone-prompt-reserve on .window-layer must not flip on [data-phone-window]")
   assert.match(phonePromptStyles, /\.shell\s*>\s*\.desktop\s*>\s*\.window-layer\s*\{\s*--phone-prompt-reserve:/)
+})
+
+test("1394 Wave 29: Switcher skips hidden .dock on open phone windows, marks .dock from Desk, and usePhoneNavigation scans buttons in one pass", async t => {
+  const prevRaf = window.requestAnimationFrame
+  const prevCancelRaf = window.cancelAnimationFrame
+  window.requestAnimationFrame = (() => 1) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><div class="desktop"><div class="window-frame" data-window-id="w29"><button type="button" data-settings-section="appearance" aria-current="true"><svg></svg><span>Appearance</span></button><button type="button" data-room-agent="a1"><span class="room-agent-primary"><strong>Sol</strong></span></button><button type="button" data-phone-window-action="refresh" aria-label="Refresh">R</button><button type="button" data-phone-page-back>Back</button></div></div><div class="prompt-bar"></div><aside class="dock"></aside></div>`
+  document.body.appendChild(host)
+  const mountNode = document.createElement("div")
+  host.querySelector(".shell")!.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCancelRaf
+  })
+
+  const { usePhoneNavigation } = await import("./use-phone-navigation.js")
+  const navRef: { current: ReturnType<typeof usePhoneNavigation> | null } = { current: null }
+  const deskWithoutOpen = {
+    id: "desk-1",
+    name: "Desk",
+    focusedWindowId: null,
+    windows: [{ id: "w29", title: "Settings", kind: "feature" as const, feature: { id: "settings" } }],
+    splits: [],
+  }
+  const frame29 = deskWithoutOpen.windows[0]!
+  function Harness({ focusedWindowId }: { readonly focusedWindowId: string | null }) {
+    const desk = { ...deskWithoutOpen, focusedWindowId }
+    navRef.current = usePhoneNavigation(focusedWindowId ? frame29 as never : undefined, () => {})
+    return (
+      <PhoneWindowSwitcher
+        desk={desk as never}
+        name="Desk"
+        onDesk={() => {}}
+        onChoose={() => {}}
+        closeWindow={() => {}}
+        dismiss={() => {}}
+        start={() => {}}
+        totals={{ working: 0, waiting: 0, unread: 0, total: 0 } as never}
+        status={() => undefined}
+      />
+    )
+  }
+
+  const dock = host.querySelector<HTMLElement>(".dock")!
+  const promptBar = host.querySelector<HTMLElement>(".prompt-bar")!
+
+  await act(async () => root.render(<Harness focusedWindowId={null} />))
+  assert.equal(promptBar.getAttribute("data-phone-switcher"), "true")
+  assert.equal(dock.getAttribute("data-phone-switcher"), "true", "Switcher opened from Desk must hide and inert .dock")
+  assert.equal(dock.inert, true)
+
+  await act(async () => root.render(<Harness focusedWindowId="w29" />))
+  assert.equal(dock.getAttribute("data-phone-switcher"), null, "Switcher over an open phone window must not mutate .dock")
+  assert.equal(dock.inert, false)
+  assert.ok(navRef.current)
+  assert.deepEqual(navRef.current.choices.map(c => c.label), ["Appearance", "Sol"])
+  assert.deepEqual(navRef.current.windowActions.map(a => a.label), ["Refresh"])
+  assert.ok(navRef.current.pageBack)
+  assert.match(phoneShellStyles, /:is\(\.phone-controls,\s*\.phone-bar\)\s+\[data-action="window-switcher"\]/)
 })
