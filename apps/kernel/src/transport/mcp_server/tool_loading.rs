@@ -4,6 +4,7 @@
 //! discovers the rest on demand through `chariox.tools.find` (`lean_tools.rs`).
 use std::sync::OnceLock;
 
+use crate::config::{ToolLoadingMode, UserAgentsConfig};
 use crate::transport::runtime_tools::RuntimeToolSpec;
 
 /// The one list of tools a provider's agent holds before its first call
@@ -37,6 +38,14 @@ impl ToolLoadingRole {
             Self::Agent => "agent",
             Self::SubAgent => "sub_agent",
             Self::Assistant => "assistant",
+        }
+    }
+
+    pub(super) fn tool_loading_mode(self, agents: &UserAgentsConfig) -> ToolLoadingMode {
+        match self {
+            Self::Assistant => agents.assistant_tool_loading_mode(),
+            Self::Agent => agents.room_agent_tool_loading_mode(),
+            Self::SubAgent => ToolLoadingMode::OnDemand,
         }
     }
 }

@@ -177,6 +177,18 @@ impl CharioxUserConfig {
                     &value,
                 )?)
             }
+            "agents.assistant_tool_loading" => {
+                self.agents.assistant_tool_loading = Some(super::ToolLoadingMode::parse(
+                    "agents.assistant_tool_loading",
+                    &value,
+                )?)
+            }
+            "agents.room_agent_tool_loading" => {
+                self.agents.room_agent_tool_loading = Some(super::ToolLoadingMode::parse(
+                    "agents.room_agent_tool_loading",
+                    &value,
+                )?)
+            }
             "history.operational.backend" => {
                 self.history.operational.backend =
                     HistoryOperationalBackend::parse("history.operational.backend", &value)?
@@ -617,6 +629,8 @@ impl CharioxUserConfig {
             "agents.offload_without_asking" => self.agents.offload_without_asking = None,
             "agents.offload_daily_cap_micros" => self.agents.offload_daily_cap_micros = None,
             "agents.usage_limit_resume" => self.agents.usage_limit_resume = None,
+            "agents.assistant_tool_loading" => self.agents.assistant_tool_loading = None,
+            "agents.room_agent_tool_loading" => self.agents.room_agent_tool_loading = None,
             "history.operational.backend" => {
                 return Err(DaemonError::InvalidConfig {
                     field: "history.operational.backend",
