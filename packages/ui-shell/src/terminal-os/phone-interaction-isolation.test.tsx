@@ -8199,3 +8199,243 @@ test("1394 Wave 83: useFilteredStore, RoomWork, DeleteAgentConfirm, and PasskeyP
   assert.equal(passkeyHost.querySelector<HTMLButtonElement>("[data-passkey-popup-approve]")?.disabled, false)
   void noop
 })
+
+test("1394 Wave 84: PhonePromptSettings skips kernel heartbeats, AgentPane narrows passkey stripes, and RoomWindow/SubAgentsStripe narrow deletes and agents", async t => {
+  const { Profiler } = await import("react")
+  const { readFileSync } = await import("node:fs")
+  const promptSettingsMod = await import("./prompt-settings.js")
+  const agentPaneMod = await import("./agent-pane.js")
+  const carryMod = await import("./carry-state.js")
+  const passkeyCtxMod = await import("./passkey-context.js")
+
+  // Structural verification for RoomWindow pendingDeletes & SubAgentsStripe agentsOfRoom.
+  const roomWindowSrc = readFileSync(new URL("../../src/terminal-os/room-window.tsx", import.meta.url), "utf8")
+  assert.doesNotMatch(roomWindowSrc, /useStore\(navigator\.prompts\.pendingDeletes\)/)
+  assert.match(roomWindowSrc, /useFilteredStore\(\s*navigator\.prompts\.pendingDeletes/)
+  const subAgentsSrc = readFileSync(new URL("../../src/terminal-os/sub-agents-stripe.tsx", import.meta.url), "utf8")
+  assert.doesNotMatch(subAgentsSrc, /useStore\(navigator\.agents\)/)
+  assert.match(subAgentsSrc, /agentsOfRoom\(navigator\.agents\.get\(\)/)
+
+  const kernelListeners = new Set<() => void>()
+  const launchListeners = new Set<() => void>()
+  const passkeyListeners = new Set<() => void>()
+
+  const k1Entry = { id: "k1", name: "Phone", link: { state: "ready", protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" } }
+  let kState = {
+    byId: {
+      k1: k1Entry,
+      k2: { id: "k2", name: "Cloud", link: { state: "ready", protocol: 1040 }, availability: { listed: true }, connectivity: { state: "connected" } },
+    } as Record<string, typeof k1Entry>,
+    order: ["k1", "k2"] as readonly string[],
+  }
+  const k1Launch = {
+    catalog: null,
+    defaults: null,
+    projects: null,
+    target: null,
+    worktrees: null,
+    refreshing: false,
+    agentConfigurations: {
+      [JSON.stringify(["r1", "a1"])]: { provider: "codex", model: "gpt-5", effort: "high", mode: "build", permission: "yolo", accountProfile: "default", worktree: "" },
+    },
+  }
+  let launchState = {
+    byKernel: {
+      k1: k1Launch,
+      k2: { catalog: null, defaults: null, projects: null, target: null, worktrees: null, refreshing: false },
+    } as Record<string, typeof k1Launch | { catalog: null; defaults: null; projects: null; target: null; worktrees: null; refreshing: boolean }>,
+  }
+  let passkeyState = { entries: [] as readonly { readonly key: string; readonly origin?: string; readonly remainingMs: number; readonly confirmed: boolean; readonly prompt: { readonly interactionId: string; readonly kind: string; readonly sessionId: string; readonly title: string; readonly message: string; readonly approveChoiceId: string; readonly refuseChoiceId: string } }[], focus: null }
+
+  const emptyArr: readonly unknown[] = []
+  const emptyObj = {}
+  const emptySubArr = { get: () => emptyArr, subscribe: () => () => {} }
+  const emptySubObj = { get: () => emptyObj, subscribe: () => () => {} }
+  const fakeNav = {
+    kernels: {
+      get: () => kState,
+      subscribe: (fn: () => void) => { kernelListeners.add(fn); return () => { kernelListeners.delete(fn) } },
+    },
+    launch: {
+      get: () => launchState,
+      subscribe: (fn: () => void) => { launchListeners.add(fn); return () => { launchListeners.delete(fn) } },
+    },
+    stops: { turns: emptySubArr, ends: emptySubArr, stop: async () => {} },
+    prompts: {
+      creationIssues: emptySubObj,
+      pending: emptySubArr,
+      failures: emptySubArr,
+      settingRefusals: emptySubArr,
+      queueChanges: emptySubArr,
+      configurationChanges: { get: () => null, subscribe: () => () => {} },
+      pendingSettings: emptySubObj,
+      afterTurn: emptySubObj,
+      configurationSnapshot: () => null,
+      withPendingSettings: (_a: unknown, c: unknown) => c,
+      configuration: async () => k1Launch.agentConfigurations[JSON.stringify(["r1", "a1"])],
+    },
+    warmLaunch: () => {},
+    rememberAgentConfiguration: () => {},
+  } as unknown as Parameters<typeof promptSettingsMod.PromptSettings>[0]["navigator"]
+
+  const fakePasskeyHub = {
+    state: {
+      get: () => passkeyState,
+      subscribe: (fn: () => void) => { passkeyListeners.add(fn); return () => { passkeyListeners.delete(fn) } },
+    },
+    installFailures: emptySubArr,
+  } as unknown as NonNullable<ReturnType<typeof passkeyCtxMod.usePasskeyHub>>
+
+  const roomStateVal = {
+    agents: [
+      { id: "a1", name: "Primary", provider: "codex", model: "gpt-5", hidden: false, status: "idle" as const, unread: false, banners: [] },
+      { id: "a2", name: "Secondary", provider: "codex", model: "gpt-5", hidden: false, status: "idle" as const, unread: false, banners: [] },
+    ],
+    transcripts: { a1: { turns: [], blobErrors: {} }, a2: { turns: [], blobErrors: {} } },
+    interactions: [],
+    decisions: [],
+    operationStatuses: [],
+    trees: [],
+    waits: [],
+    sudoWindows: [],
+    setup: [],
+  }
+  const fakeSession = {
+    state: { get: () => roomStateVal, subscribe: () => () => {} },
+    stops: { get: () => ({ waits: [], prompts: [] }), subscribe: () => () => {} },
+    refreshHistory: async () => {},
+  } as unknown as Parameters<typeof agentPaneMod.AgentPane>[0]["session"]
+
+  const prevRaf = window.requestAnimationFrame
+  const prevCancelRaf = window.cancelAnimationFrame
+  window.requestAnimationFrame = (() => 1) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCancelRaf
+  })
+
+  let phoneSettingsCommits = 0
+  let primaryPaneCommits = 0
+  let secondaryPaneCommits = 0
+  const targetAgent = { kernelId: "k1" as never, sessionId: "r1", agentId: "a1" }
+  const roomTab = { id: "t-r1", kind: "room", title: "Room 1", kernel: "k1", roomId: "r1" } as unknown as Parameters<typeof agentPaneMod.AgentPane>[0]["tab"]
+  const emptyAudit: Parameters<typeof agentPaneMod.AgentPane>[0]["audit"] = []
+
+  await act(async () => root.render(
+    <carryMod.CarryProvider state={null} change={undefined} navigator={fakeNav as never}>
+      <passkeyCtxMod.PasskeyContext.Provider value={fakePasskeyHub}>
+        <Profiler id="phone-prompt-settings" onRender={() => { phoneSettingsCommits += 1 }}>
+          <promptSettingsMod.PromptSettings
+            navigator={fakeNav}
+            agent={targetAgent}
+            kernelName="Phone"
+            working={false}
+            phone={true}
+          />
+        </Profiler>
+        <Profiler id="primary-pane" onRender={() => { primaryPaneCommits += 1 }}>
+          <agentPaneMod.AgentPane
+            navigator={fakeNav}
+            session={fakeSession}
+            kernelId={"k1" as never}
+            roomId="r1"
+            agent={roomStateVal.agents[0]!}
+            transcript={roomStateVal.transcripts.a1 as never}
+            focused={false}
+            active={false}
+            ready={true}
+            deskActive={true}
+            tab={roomTab}
+            audit={emptyAudit}
+            refreshing={false}
+          />
+        </Profiler>
+        <Profiler id="secondary-pane" onRender={() => { secondaryPaneCommits += 1 }}>
+          <agentPaneMod.AgentPane
+            navigator={fakeNav}
+            session={fakeSession}
+            kernelId={"k1" as never}
+            roomId="r1"
+            agent={roomStateVal.agents[1]!}
+            transcript={roomStateVal.transcripts.a2 as never}
+            focused={false}
+            active={false}
+            ready={true}
+            deskActive={true}
+            tab={roomTab}
+            audit={emptyAudit}
+            refreshing={false}
+          />
+        </Profiler>
+      </passkeyCtxMod.PasskeyContext.Provider>
+    </carryMod.CarryProvider>,
+  ))
+
+  const basePhoneSettings = phoneSettingsCommits
+  const basePrimaryPane = primaryPaneCommits
+  const baseSecondaryPane = secondaryPaneCommits
+
+  // 1) Kernel heartbeats (both k2 and k1 non-service-tier status changes) + k2 launch refresh + unrelated k2/r2 passkey prompt must produce ZERO commits.
+  await act(async () => {
+    kState = {
+      byId: {
+        k1: { ...k1Entry, name: "Phone-Heartbeat" },
+        k2: { ...kState.byId.k2!, connectivity: { state: "offline" } },
+      },
+      order: ["k1", "k2"],
+    }
+    for (const fn of kernelListeners) fn()
+
+    launchState = {
+      byKernel: {
+        k1: k1Launch,
+        k2: { ...launchState.byKernel.k2!, refreshing: true },
+      },
+    }
+    for (const fn of launchListeners) fn()
+
+    passkeyState = {
+      entries: [{ key: "pk-other", origin: "k2", remainingMs: 50_000, confirmed: true, prompt: { interactionId: "i-other", kind: "sudo", sessionId: "r2", title: "Sudo", message: "Other", approveChoiceId: "a", refuseChoiceId: "r" } }],
+      focus: null,
+    }
+    for (const fn of passkeyListeners) fn()
+  })
+
+  assert.equal(phoneSettingsCommits, basePhoneSettings, "PhonePromptSettings must not commit on kernel heartbeats or unrelated launch updates")
+  assert.equal(primaryPaneCommits, basePrimaryPane, "Primary AgentPane must not commit on unrelated room passkey prompts")
+  assert.equal(secondaryPaneCommits, baseSecondaryPane, "Secondary AgentPane must not commit on unrelated passkey prompts")
+
+  // 2) Target k1/r1 passkey prompt commits ONLY the primary AgentPane, never the secondary pane.
+  await act(async () => {
+    passkeyState = {
+      entries: [
+        ...passkeyState.entries,
+        { key: "pk-target", origin: "k1", remainingMs: 50_000, confirmed: true, prompt: { interactionId: "i-target", kind: "sudo", sessionId: "r1", title: "Sudo", message: "Target", approveChoiceId: "a", refuseChoiceId: "r" } },
+      ],
+      focus: null,
+    }
+    for (const fn of passkeyListeners) fn()
+  })
+
+  assert.ok(primaryPaneCommits > basePrimaryPane, "Primary AgentPane must commit when a matching room passkey prompt arrives")
+  assert.equal(secondaryPaneCommits, baseSecondaryPane, "Secondary AgentPane must still not commit on room passkey prompts")
+
+  // 3) Target k1 launch update commits PhonePromptSettings.
+  await act(async () => {
+    launchState = {
+      byKernel: {
+        k1: { ...k1Launch, refreshing: true },
+        k2: launchState.byKernel.k2!,
+      },
+    }
+    for (const fn of launchListeners) fn()
+  })
+  assert.ok(phoneSettingsCommits > basePhoneSettings, "PhonePromptSettings must commit when target k1 launch state changes")
+})

@@ -3,12 +3,11 @@
 // the sub-agents as a list, status only. Both reuse the other stripes and the navigator's tree rows. A decision a
 // sub-agent holds for the person is an ordinary question card of the room agent, never shown here.
 import { memo, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
-import type { AgentRef, Navigator } from "@chariox/terminal-domain"
+import { agentsOfRoom, type AgentRef, type Navigator } from "@chariox/terminal-domain"
 import { useDeferredChunk } from "./deferred-chunk.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
 import { PromptSettings } from "./prompt-settings.js"
-import { useStore } from "./use-store.js"
 import { livenessNeedsClock } from "./pane-activity.js"
 import { usePaneNow } from "./pane-tick.js"
 import { useKernelUnreachable } from "./kernel-unreachable.js"
@@ -86,7 +85,13 @@ function SubAgentsCardHost({ navigator, room, tree, unreachable, onOpenSubAgent,
   )
   const deps: SubAgentsCardHostDeps = useMemo(() => ({
     useChoiceMenu,
-    useAgents: () => useStore(navigator.agents),
+    useAgents: () => {
+      const roomAgents = useSyncExternalStore(
+        navigator.agents.subscribe,
+        () => agentsOfRoom(navigator.agents.get(), room.kernelId, room.sessionId),
+      )
+      return useMemo(() => ({ [room.kernelId]: { [room.sessionId]: roomAgents } }), [roomAgents])
+    },
     renderConfig: (row: SubAgentRow) => <PromptSettings navigator={navigator} agent={{ ...room, agentId: row.id }} reported={row.config} kernelName={kernelName} working={false} />,
     reportError: reportUiError,
   }), [navigator, room, kernelName])

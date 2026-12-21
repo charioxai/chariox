@@ -157,15 +157,39 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
     () => stopTurnOf(navigator.stops.turns.get(), { kernelId, sessionId: roomId, agentId: agent.id }) !== undefined,
   )
   const hub = usePasskeyHub()
-  const prompts = useStore(hub?.state ?? idlePasskeys).entries
+  const passkeyStore = hub?.state ?? idlePasskeys
   // A critical choice of a request card opens its own prompt; the rest (sudo, access) would otherwise have no way back once closed.
   // A kernel-scoped access request (routing id "kernel-access") or a detached user-domain one (no session) belongs to no Room, so each Room of that kernel holds a stripe for it.
   const isPrimaryAgent = agent.id === room.agents[0]?.id
+  const passkeyScope = `${isPrimaryAgent ? "1" : "0"}\0${kernelId}\0${roomId}`
+  const passkeyCache = useRef<{ source: PasskeyPopupState | null; scope: string; result: PasskeyPopupState["entries"] }>({ source: null, scope: passkeyScope, result: EMPTY_PASSKEYS })
+  const roomPasskeys = useSyncExternalStore(passkeyStore.subscribe, () => {
+    const source = passkeyStore.get()
+    if (source === passkeyCache.current.source && passkeyScope === passkeyCache.current.scope) return passkeyCache.current.result
+    let next: PasskeyPopupState["entries"][number][] | null = null
+    if (isPrimaryAgent && source.entries.length > 0) {
+      for (let i = 0; i < source.entries.length; i++) {
+        const entry = source.entries[i]!
+        if (entry.origin === kernelId && (entry.prompt.sessionId === roomId || entry.prompt.kernelScopedAccess || entry.prompt.sessionId === "")) {
+          if (!next) next = []
+          next.push(entry)
+        }
+      }
+    }
+    const prev = passkeyCache.current.result
+    const result = !next
+      ? EMPTY_PASSKEYS
+      : next.length === prev.length && next.every((item, index) => item === prev[index])
+        ? prev
+        : next
+    passkeyCache.current = { source, scope: passkeyScope, result }
+    return result
+  })
   const passkeyStripes = useMemo(() => {
-    if (!isPrimaryAgent || prompts.length === 0) return EMPTY_PASSKEYS
-    const filtered = prompts.filter(entry => entry.origin === kernelId && (entry.prompt.sessionId === roomId || entry.prompt.kernelScopedAccess || entry.prompt.sessionId === "") && !room.interactions.some(interaction => interaction.id === entry.prompt.interactionId))
+    if (roomPasskeys.length === 0) return EMPTY_PASSKEYS
+    const filtered = roomPasskeys.filter(entry => !room.interactions.some(interaction => interaction.id === entry.prompt.interactionId))
     return filtered.length > 0 ? filtered : EMPTY_PASSKEYS
-  }, [isPrimaryAgent, prompts, kernelId, roomId, room.interactions])
+  }, [roomPasskeys, room.interactions])
   const operationStatuses = useMemo(() => {
     const all = room.operationStatuses
     if (!all || all.length === 0) return EMPTY_OPERATIONS

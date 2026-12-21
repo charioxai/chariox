@@ -263,7 +263,11 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
   // Hide and Unhide show at once; the kernel's answer settles them (UI-OPTIMISTIC-01).
   const pendingSettings = useStore(navigator.prompts.pendingSettings)
   // A deleted agent is gone from every view at once; Undo (shown below) brings it back until the delete is sent.
-  const deletes = useStore(navigator.prompts.pendingDeletes)
+  const deletes = useFilteredStore(
+    navigator.prompts.pendingDeletes,
+    `${kernelId}\0${roomId}`,
+    row => row.agent.kernelId === kernelId && row.agent.sessionId === roomId,
+  )
   const roomAgents = useMemo(() => state.agents.filter(agent => !navigator.prompts.removedNow({ kernelId, sessionId: roomId, agentId: agent.id })), [state.agents, deletes, navigator, kernelId, roomId])
   const isHidden = (agent: RoomAgent) => navigator.prompts.hiddenNow({ kernelId, sessionId: roomId, agentId: agent.id }, agent.hidden)
   const shownAgents = roomAgents.filter(agent => !isHidden(agent))
