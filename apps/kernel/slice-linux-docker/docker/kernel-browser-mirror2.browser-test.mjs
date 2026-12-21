@@ -4364,6 +4364,8 @@ test('Row 1449: SVG stack :target pinning handles dotted/colon fragment IDs and 
   const stack = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><style>/* :target comment */
 svg > [id] { display: none; }
 svg > [id]:target { display: inline; }
+.icon\\: { display: none; }
+.icon\\::target { display: inline; }
 ::target-text { fill: red; }
 g:target-within { opacity: 0.5; }
 .lbl::after { content: ":target"; }
@@ -4388,6 +4390,8 @@ g:target-within { opacity: 0.5; }
       const dot = bodies.find(s => s.includes('svg > [id][id="ui:dot"]'));
       assert.ok(home, 'dotted fragment #icon.home must pin :target to [id="icon.home"]');
       assert.ok(dot, 'colon fragment #ui:dot must pin :target to [id="ui:dot"]');
+      assert.ok(home.includes('.icon\\:[id="icon.home"] { display: inline; }'), ':target after escaped colon must pin for #icon.home');
+      assert.ok(dot.includes('.icon\\:[id="ui:dot"] { display: inline; }'), ':target after escaped colon must pin for #ui:dot');
       for (const svg of [home, dot]) {
         assert.ok(svg.includes('/* :target comment */'), 'CSS comment must stay untouched');
         assert.ok(svg.includes('::target-text { fill: red; }'), '::target-text pseudo-element must stay untouched');

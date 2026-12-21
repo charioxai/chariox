@@ -175,12 +175,13 @@ export function transcodableImageType(bytes) {
 const isCssIdentChar = ch => !!ch && (/[a-zA-Z0-9_-]/.test(ch) || ch.charCodeAt(0) >= 0x80 || ch === '\\');
 
 function replaceTargetPseudo(css, pinned) {
-  let out = '', last = 0, i = 0;
+  let out = '', last = 0, i = 0, prevColon = false;
   while (i < css.length) {
     const c = css[i];
     if (c === '/' && css[i + 1] === '*') {
       const end = css.indexOf('*/', i + 2);
       i = end < 0 ? css.length : end + 2;
+      prevColon = false;
       continue;
     }
     if (c === '"' || c === "'") {
@@ -190,9 +191,10 @@ function replaceTargetPseudo(css, pinned) {
         if (css[i] === c) { i++; break; }
         i++;
       }
+      prevColon = false;
       continue;
     }
-    if (c === '\\') { i += 2; continue; }
+    if (c === '\\') { i += 2; prevColon = false; continue; }
     if ((c === 'u' || c === 'U') && !isCssIdentChar(css[i - 1]) && css.slice(i, i + 4).toLowerCase() === 'url(') {
       let j = i + 4;
       while (j < css.length && /\s/.test(css[j])) j++;
@@ -202,18 +204,21 @@ function replaceTargetPseudo(css, pinned) {
           j++;
         }
         i = j < css.length ? j + 1 : css.length;
+        prevColon = false;
         continue;
       }
     }
-    if (c === ':' && css[i - 1] !== ':' && css.slice(i, i + 7).toLowerCase() === ':target') {
+    if (c === ':' && !prevColon && css.slice(i, i + 7).toLowerCase() === ':target') {
       const next = css[i + 7];
       if (!isCssIdentChar(next) && next !== '(') {
         out += css.slice(last, i) + pinned;
         i += 7;
         last = i;
+        prevColon = false;
         continue;
       }
     }
+    prevColon = c === ':';
     i++;
   }
   return last ? out + css.slice(last) : css;

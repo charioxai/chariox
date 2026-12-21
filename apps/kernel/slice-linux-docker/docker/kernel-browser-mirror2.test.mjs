@@ -1866,11 +1866,11 @@ test('W0-T1: an SVG stack pins its :target rules to the fragment the resource wa
   assert.equal(svgTargetPinned(outside, 'x'), outside, 'only style elements change');
   assert.equal(svgTargetPinned(stack, 'icon.home'), stack.replace('svg>[id]:target', 'svg>[id][id="icon.home"]'), 'dotted fragment id');
   assert.equal(svgTargetPinned(stack, 'ui:arrow'), stack.replace('svg>[id]:target', 'svg>[id][id="ui:arrow"]'), 'colon fragment id');
-  const rich = '<svg><style>/* :target */ ::target-text{fill:red} g:target-within{opacity:.5} .a::after{content:":target";fill:url(#g:target);background:URL( #h:target )} .b\\:target{fill:blue} .c\\\\:target{fill:green} svg>[id]:TARGET{display:inline}</style></svg>';
+  const rich = '<svg><style>/* :target */ ::target-text{fill:red} g:target-within{opacity:.5} .a::after{content:":target";fill:url(#g:target);background:URL( #h:target )} .b\\:target{fill:blue} .c\\\\:target{fill:green} .icon\\::target{display:inline} .d\\\\::target{display:none} svg>[id]:TARGET{display:inline}</style></svg>';
   assert.equal(
     svgTargetPinned(rich, 'icon.1'),
-    '<svg><style>/* :target */ ::target-text{fill:red} g:target-within{opacity:.5} .a::after{content:":target";fill:url(#g:target);background:URL( #h:target )} .b\\:target{fill:blue} .c\\\\[id="icon.1"]{fill:green} svg>[id][id="icon.1"]{display:inline}</style></svg>',
-    'leaves comments, ::target-text, :target-within, quoted strings, url(), and escaped colons untouched while rewriting real :target pseudo-classes',
+    '<svg><style>/* :target */ ::target-text{fill:red} g:target-within{opacity:.5} .a::after{content:":target";fill:url(#g:target);background:URL( #h:target )} .b\\:target{fill:blue} .c\\\\[id="icon.1"]{fill:green} .icon\\:[id="icon.1"]{display:inline} .d\\\\::target{display:none} svg>[id][id="icon.1"]{display:inline}</style></svg>',
+    'leaves comments, ::target-text, :target-within, quoted strings, url(), and escaped colons untouched while rewriting real :target pseudo-classes including after escaped colons',
   );
 });
 
