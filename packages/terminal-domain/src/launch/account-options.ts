@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Which provider accounts a launch offers, how each reads (signed out, usage limit) and when a choice must wait.
 
-import { providerFamilyId } from "./provider-catalog.js"
+import { providerFamilyId, providerHostsThirdPartyModels } from "./provider-catalog.js"
 import type { ProviderAccountProfile } from "../provider-accounts/types.js"
 export type { ProviderAccountProfile } from "../provider-accounts/types.js"
 
@@ -49,6 +49,10 @@ export type ProviderAccountCapacity = {
   readonly detail: string
 }
 
+function providerUsesCreditFallback(provider: string, family: string): boolean {
+  return family !== "opencode" && !providerHostsThirdPartyModels(provider)
+}
+
 export function providerAccountCapacity(
   profile: ProviderAccountProfile,
   nowMs = Date.now(),
@@ -71,7 +75,7 @@ export function providerAccountCapacity(
   const selectedOpenCodeService = family === "opencode" ? openCodeServiceFromModel(model) : null
   const relevantMeters = providerAccountModelMeters(profile, model)
   const exhausted = relevantMeters.filter(currentlyExhausted)
-  if (family === "codex" || family === "claude") {
+  if (providerUsesCreditFallback(profile.provider, family)) {
     const exhaustedUsage = exhausted.filter((meter) => meter.kind !== "credit_balance" && meter.kind !== "spend_limit")
     const creditCapacity = meters.filter((meter) => meter.kind === "credit_balance" || meter.kind === "spend_limit")
     if (exhaustedUsage.length && creditCapacity.length && creditCapacity.every(currentlyExhausted)) {
@@ -263,9 +267,9 @@ export function providerAccountCapacityResetLabel(profile: ProviderAccountProfil
 
 /**
  * First scheduled instant an exhausted account is admitted again, from the same
- * condition as providerAccountCapacity: Codex/Claude reopen when every exhausted
- * allowance window resets or any credit/spend meter resets; other providers when
- * every exhausted meter resets. Null when nothing is scheduled.
+ * condition as providerAccountCapacity: first-party providers reopen when every
+ * exhausted allowance window resets or any credit/spend meter resets; multi-service
+ * hosts when every exhausted meter resets. Null when nothing is scheduled.
  */
 function providerAccountRecoveryMs(profile: ProviderAccountProfile, nowMs: number, model?: string | null): number | null {
   if (providerAccountCapacity(profile, nowMs, model).state !== "exhausted") return null
@@ -278,7 +282,7 @@ function providerAccountRecoveryMs(profile: ProviderAccountProfile, nowMs: numbe
   const isCredit = (meter: UsageMeter): boolean => meter.kind === "credit_balance" || meter.kind === "spend_limit"
   const modelMeters = providerAccountModelMeters(profile, model)
   const family = providerAccountFamily(profile.provider)
-  if (family !== "codex" && family !== "claude") return reopens(modelMeters)
+  if (!providerUsesCreditFallback(profile.provider, family)) return reopens(modelMeters)
   const credits = (profile.usage?.meters ?? []).filter(isCredit)
   const options = [reopens(modelMeters.filter(meter => !isCredit(meter))), ...credits.map(meter => reopens([meter]))]
     .filter((reset): reset is number => reset !== null)

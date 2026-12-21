@@ -3,6 +3,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import { providerAccountCapacity, providerAccountCapacityResetLabel } from "./account-options.js"
 import { readCatalogReply } from "./launch-data.js"
 import {
   formatBackendProviderLabel,
@@ -18,6 +19,7 @@ import {
   type ProviderCatalog,
 } from "./provider-catalog.js"
 import { recordedKernelReply, registerRecordedKernelProviders } from "../kernel-wire/recorded-kernel-wire.fixture.js"
+import { kernelAccessRequester, kernelAccessRequesterHarnessLabel, kernelAccessRequesterLabels } from "../passkeys/kernel-access-requester.js"
 import { providerAccountProviders } from "../provider-accounts/accounts.js"
 import { providerName } from "../provider-accounts/copy-wording.js"
 import { providerFamily, providerLabel } from "../skills/skills-references.js"
@@ -188,5 +190,88 @@ test("a fifth provider sent in a kernel catalog snapshot reaches every web consu
   assert.deepEqual(
     providerCatalogModelOptions(reply.catalog, "fifth-cli").map((option) => option.id),
     ["fifth/fifth-1"],
+  )
+
+  // 7. Kernel access requester validation and labels use the kernel provider registry for a 5th provider.
+  const fifthRequester = kernelAccessRequester({
+    executable: "/usr/local/bin/fifth",
+    pid: 91,
+    process_start_id: "303",
+    process_exec_version: 1,
+    provider_harness: "fifth",
+  })
+  assert.ok(fifthRequester, "kernelAccessRequester accepts a 5th provider harness id")
+  assert.equal(fifthRequester.provider_harness, "fifth")
+  assert.equal(kernelAccessRequesterLabels(fifthRequester)[0], "Requester: Fifth · PID 91")
+  assert.equal(kernelAccessRequesterHarnessLabel("fifth", "External process"), "Fifth")
+  assert.equal(kernelAccessRequesterHarnessLabel(null, "External process"), "External process")
+  assert.equal(
+    kernelAccessRequester({
+      executable: "/usr/local/bin/fifth",
+      pid: 91,
+      process_start_id: "303",
+      process_exec_version: 1,
+      provider_harness: "bad harness!\n",
+    }),
+    undefined,
+    "kernelAccessRequester rejects malformed provider_harness values",
+  )
+
+  // 8. Account capacity and recovery apply first-party credit fallback to a 5th provider.
+  const nowMs = 1_700_000_000_000
+  const fifthAccount = {
+    owner_user_id: "owner",
+    provider: "fifth",
+    profile_id: "default",
+    label: "Fifth Default",
+    origin: "default" as const,
+    is_default: true,
+    auth_state: "authenticated" as const,
+    materializations: [],
+    usage: {
+      availability: "available" as const,
+      source: "test",
+      meters: [
+        {
+          meter_id: "weekly",
+          label: "Weekly",
+          kind: "rolling_limit" as const,
+          scope: "plan" as const,
+          state: "exhausted" as const,
+          resets_at_ms: nowMs + 3_600_000,
+          observed_at_ms: nowMs,
+        },
+        {
+          meter_id: "credits",
+          label: "Credits",
+          kind: "credit_balance" as const,
+          scope: "account" as const,
+          state: "healthy" as const,
+          observed_at_ms: nowMs,
+        },
+      ],
+    },
+  }
+  assert.deepEqual(providerAccountCapacity(fifthAccount, nowMs), {
+    state: "warning",
+    detail: "usage allowance exhausted · credits available",
+  })
+  const fifthAllExhausted = {
+    ...fifthAccount,
+    usage: {
+      ...fifthAccount.usage,
+      meters: [
+        fifthAccount.usage.meters[0]!,
+        { ...fifthAccount.usage.meters[1]!, state: "exhausted" as const, resets_at_ms: nowMs + 600_000 },
+      ],
+    },
+  }
+  assert.deepEqual(providerAccountCapacity(fifthAllExhausted, nowMs), {
+    state: "exhausted",
+    detail: "usage allowance and credits exhausted",
+  })
+  assert.equal(
+    providerAccountCapacityResetLabel(fifthAllExhausted, nowMs),
+    `resets ${new Date(nowMs + 600_000).toISOString().slice(0, 16).replace("T", " ")} UTC`,
   )
 })

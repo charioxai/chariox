@@ -1,6 +1,17 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { kernelSupportsProviderAccounts } from "./provider-account-requests.js"
+
+const defaultNormalizeModelForBackend = (model: string, provider: string): string =>
+  model.startsWith(`${provider}/`) ? model.slice(provider.length + 1) : model
+
+let normalizeModelForBackend: (model: string, provider: string) => string = defaultNormalizeModelForBackend
+
+export function setLaunchModelNormalizer(
+  normalizer: ((model: string, provider: string) => string) | null,
+): void {
+  normalizeModelForBackend = normalizer ?? defaultNormalizeModelForBackend
+}
 export {
   providerAccountsMinimumProtocolVersion,
   providerLoginMethodMinimumProtocolVersion,
@@ -37,9 +48,7 @@ export function launchProviderRunRequest(
     readonly nativeTui?: boolean | null
   } | null,
 ) {
-  const normalizedModel = (provider === "codex" || provider === "antigravity") && model.startsWith(`${provider}/`)
-    ? model.slice(provider.length + 1)
-    : model
+  const normalizedModel = normalizeModelForBackend(model, provider)
   const request: Record<string, unknown> = {
     session_id: sessionId,
     agent_id: agentId ?? null,

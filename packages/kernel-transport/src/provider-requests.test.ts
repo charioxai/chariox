@@ -10,6 +10,8 @@ import {
   kernelSupportsProviderAccounts,
   kernelSupportsProviderLoginMethod,
   kernelSupportsNativeProviderAccountImport,
+  launchProviderRunRequest,
+  setLaunchModelNormalizer,
   startProviderLoginRequest,
 } from "./provider-requests.js"
 
@@ -81,4 +83,17 @@ test("Claude setup-token capture has no credential input and rejects old machine
     SetProviderAccountCredential: { provider: "claude", account_profile: "work", value: "", run: true, overwrite: true, session_id: "session-1" },
   })
   assert.throws(() => providerRequestsForSetup.runClaudeSetupTokenRequest("work", false, 410), /protocol 411/)
+})
+
+test("launchProviderRunRequest normalizes model ids via the registered normalizer for any first-party provider", (t) => {
+  const hostsThirdParty = new Set(["opencode"])
+  setLaunchModelNormalizer((model, provider) =>
+    hostsThirdParty.has(provider) || !model.startsWith(`${provider}/`) ? model : model.slice(provider.length + 1),
+  )
+  t.after(() => setLaunchModelNormalizer(null))
+
+  assert.equal(launchProviderRunRequest("s1", "codex", "default", "codex/gpt-5.5", "").LaunchProviderRun.model, "gpt-5.5")
+  assert.equal(launchProviderRunRequest("s1", "antigravity", "default", "antigravity/gemini-4", "").LaunchProviderRun.model, "gemini-4")
+  assert.equal(launchProviderRunRequest("s1", "fifth", "default", "fifth/fifth-1", "").LaunchProviderRun.model, "fifth-1")
+  assert.equal(launchProviderRunRequest("s1", "opencode", "default", "opencode/gpt-5.4", "").LaunchProviderRun.model, "opencode/gpt-5.4")
 })

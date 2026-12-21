@@ -7,15 +7,13 @@
 import { useEffect, useState } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { reportUiError } from "./ui-error.js"
-import type { RoomInteraction, RoomSudoWindow } from "@chariox/terminal-domain"
-
-import type { PasskeyPopupEntry } from "@chariox/terminal-domain"
+import { kernelAccessRequesterHarnessLabel, type PasskeyPopupEntry, type RoomInteraction, type RoomSudoWindow } from "@chariox/terminal-domain"
 import type { InteractionBrowser } from "./interaction-browser-region.js"
 import { formatLocaleTime } from "./locale-format.js"
 
 /** What a passkey prompt asks, as its stripe names it. A sudo approval keeps the kernel's registered title, which says what it covers. */
 const passkeyKindLabel = (prompt: PasskeyPopupEntry["prompt"]): string => {
-  const who = prompt.requester?.provider_harness === "claude" ? "Claude Code" : prompt.requester?.provider_harness === "codex" ? "Codex" : prompt.requester?.provider_harness === "opencode" ? "OpenCode" : prompt.requester?.provider_harness === "antigravity" ? "Antigravity" : "External process"
+  const who = kernelAccessRequesterHarnessLabel(prompt.requester?.provider_harness, "External process")
   const whoWithPid = prompt.requester?.pid ? `${who} (PID ${prompt.requester.pid})` : who
   const cleanTitle = (prompt.title || "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 120)
   const copy = runtimeCardCopy.kernel_access_grant

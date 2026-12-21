@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { ProviderCatalog, ProviderInfo, ProviderModel, ProviderModelServiceTier } from "@chariox/kernel-transport/provider-types"
 export type { ProviderCatalog, ProviderInfo, ProviderModel, ProviderModelServiceTier } from "@chariox/kernel-transport/provider-types"
+import { setLaunchModelNormalizer } from "@chariox/kernel-transport/provider-requests"
 // The provider catalog a kernel reports and the rules for what a launch offers from it: which
 // providers are connected, which models each offers, and which model and variant stand when a
 // choice is no longer in the catalog. Classic and the new UI read these rules from here.
@@ -307,6 +308,7 @@ export function modelIdForBackend(modelId: string, backendProviderId: string): s
   }
   return modelId
 }
+setLaunchModelNormalizer(modelIdForBackend)
 
 export function providerCatalogBackendOptions(catalog: ProviderCatalog | null): BackendProviderId[] {
   if (!catalog) {
