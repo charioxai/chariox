@@ -202,6 +202,30 @@ class VolumeKeysTest(unittest.TestCase):
         self.assertEqual(ctrl.call_volumes["speaker"], 15)
         self.assertEqual(self.hw_calls, [("speaker", 15)])
 
+    def test_row_1492_the_media_level_comes_back_after_a_speaker_call(self):
+        # The Speaker port is shared by the call and media, so WirePlumber keeps the last call level as the media
+        # level (live 06:16Z: a call ended at 0% left media at 0). The media level before the call comes back.
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"earpiece": 30, "speaker": 15}, f)
+        self.wpctl_pct = 65
+        self.card_route = "speaker"
+        ctrl = self.make_ctrl()
+        ctrl.on_audio_mode(1)
+        self.now += 2.0
+        ctrl.maybe_run_pending_sync()
+        ctrl.on_volume_key(-1)
+        ctrl.on_volume_key(-1)
+        self.assertEqual(self.wpctl_pct, 0, "the call level is on the shared sink during the call")
+        self.card_route = None
+        ctrl.on_audio_mode(0)
+        self.now += 0.1
+        ctrl.maybe_run_pending_sync()
+        self.assertEqual(self.wpctl_pct, 0, "not before the media profile is back")
+        self.now += 0.5
+        ctrl.maybe_run_pending_sync()
+        self.assertEqual(self.wpctl_pct, 65, "media is back at its level from before the call")
+        self.assertEqual(ctrl.call_volumes["speaker"], 0, "the call level stays saved for the next call")
+
     def test_row_1491_speaker_route_opens_at_the_quietest_level(self):
         with open(VOICECALL_UCM_PATH, "r", encoding="utf-8") as f:
             ucm = f.read()

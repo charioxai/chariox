@@ -616,6 +616,9 @@ class CallVolumeController:
     # onto the call sink. The Speaker port is shared with HiFi, so that restore carries the media level. A sink
     # change inside this window is not the person's choice: ringd puts its own saved level back.
     ROUTE_SETTLE_S = 1.5
+    # Row 1492: the Speaker port is shared by the call and media, so WirePlumber keeps the last call level as the
+    # media level. The media level from before the call is put back once the call has ended and HiFi is back.
+    MEDIA_RESTORE_AFTER_S = 0.5
 
     def __init__(
         self,
@@ -646,6 +649,8 @@ class CallVolumeController:
         self._last_wpctl_write_at = -10.0
         self._expected_call_pct = None
         self.route_settle_until = None
+        self._media_before_call = None
+        self._media_restore_pending = False
 
     def _load_state(self):
         defaults = {"earpiece": DEFAULT_CALL_VOLUME_PCT, "speaker": DEFAULT_CALL_VOLUME_PCT}
@@ -709,6 +714,9 @@ class CallVolumeController:
         prev_mode = self.audio_mode
         self.audio_mode = new_mode
         if new_mode == 1 and prev_mode != 1:
+            media_pct, _muted = self._read_wpctl()
+            self._media_before_call = media_pct
+            self._media_restore_pending = False
             self._refresh_card_route()
             route = self.active_route()
             pct = self.call_volumes[route]
@@ -722,6 +730,9 @@ class CallVolumeController:
             self._expected_call_pct = None
             if prev_mode == 1:
                 self._restore_hifi_hw()
+                if self._media_before_call is not None:
+                    self._media_restore_pending = True
+                    self.pending_sync_at = self._clock() + self.MEDIA_RESTORE_AFTER_S
 
     def on_speaker_state(self, speaker_state):
         new_state = int(speaker_state)
@@ -761,6 +772,11 @@ class CallVolumeController:
         if self._clock() < self.pending_sync_at:
             return
         self.pending_sync_at = None
+        if self.audio_mode != 1 and self._media_restore_pending:
+            self._media_restore_pending = False
+            self._write_wpctl(self._media_before_call, unmute=False)
+            self._log(f"chariox-ringd: media volume back to {self._media_before_call}% after the call")
+            return
         if self.audio_mode == 1:
             self._refresh_card_route()
             route = self.active_route()
