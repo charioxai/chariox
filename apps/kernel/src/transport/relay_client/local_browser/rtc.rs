@@ -550,8 +550,22 @@ fn invalid_offer(message: &str) -> RelayError {
 }
 
 /// Unicast interface addresses a peer could reach: LAN, public and VPN
-/// (Tailscale is an interface like any other). Loopback and link-local are
-/// left out; a same-machine browser reaches the LAN address.
+/// (Tailscale is an interface like any other). Loopback, link-local, and
+/// links without an active carrier (`IFF_RUNNING` unset — e.g. unplugged
+/// SDM845 USB gadget `usb0` that stays latched `IFF_UP` with `NO-CARRIER`)
+/// are left out, while active USB tethering links (`IFF_UP | IFF_RUNNING`)
+/// stay reachable.
+fn is_usable_host_interface(flags: u32, ip: IpAddr) -> bool {
+    let required = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
+    if flags & required != required {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified(),
+        IpAddr::V6(ip) => !ip.is_loopback() && !ip.is_unspecified() && !ip.is_unicast_link_local(),
+    }
+}
+
 pub(in crate::transport::relay_client) fn host_addresses() -> Vec<IpAddr> {
     let mut addresses = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -564,7 +578,7 @@ pub(in crate::transport::relay_client) fn host_addresses() -> Vec<IpAddr> {
         // SAFETY: `cursor` walks the list returned by getifaddrs.
         let entry = unsafe { &*cursor };
         cursor = entry.ifa_next;
-        if entry.ifa_addr.is_null() || entry.ifa_flags & libc::IFF_UP as u32 == 0 {
+        if entry.ifa_addr.is_null() {
             continue;
         }
         // SAFETY: the family tag says which sockaddr layout follows.
@@ -581,13 +595,7 @@ pub(in crate::transport::relay_client) fn host_addresses() -> Vec<IpAddr> {
                 _ => continue,
             }
         };
-        let usable = match ip {
-            IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified(),
-            IpAddr::V6(ip) => {
-                !ip.is_loopback() && !ip.is_unspecified() && !ip.is_unicast_link_local()
-            }
-        };
-        if usable && !addresses.contains(&ip) {
+        if is_usable_host_interface(entry.ifa_flags, ip) && !addresses.contains(&ip) {
             addresses.push(ip);
         }
     }
@@ -1253,5 +1261,28 @@ mod tests {
     #[test]
     fn mp08_host_addresses_leave_out_loopback() {
         assert!(host_addresses().iter().all(|ip| !ip.is_loopback()));
+    }
+
+    #[test]
+    fn host_addresses_require_running_carrier_and_preserve_active_usb_links() {
+        let up_no_carrier = libc::IFF_UP as u32;
+        let up_running = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
+        let usb_ip = IpAddr::V4(std::net::Ipv4Addr::new(10, 66, 0, 1));
+        let lan_ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 20));
+        let lte_ip = IpAddr::V4(std::net::Ipv4Addr::new(100, 126, 90, 10));
+        let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let link_local = IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 1, 10));
+
+        // Unplugged gadget or no-carrier links latched IFF_UP without IFF_RUNNING are skipped.
+        assert!(!is_usable_host_interface(up_no_carrier, usb_ip));
+        assert!(!is_usable_host_interface(up_no_carrier, lan_ip));
+        // Active connected USB tethering and routable links with IFF_UP | IFF_RUNNING stay usable.
+        assert!(is_usable_host_interface(up_running, usb_ip));
+        assert!(is_usable_host_interface(up_running, lan_ip));
+        assert!(is_usable_host_interface(up_running, lte_ip));
+        // Administratively down, loopback, and link-local addresses are excluded.
+        assert!(!is_usable_host_interface(0, lan_ip));
+        assert!(!is_usable_host_interface(up_running, loopback));
+        assert!(!is_usable_host_interface(up_running, link_local));
     }
 }
