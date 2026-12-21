@@ -5316,3 +5316,123 @@ test("1394 Wave 62: useFastTouchTap tracks all matching ancestor scrollers, Phon
   assert.equal(prevented, true, "PhoneBar menu row must fast-tap on clean touchend")
   assert.equal(shortcutsCount, 1)
 })
+
+test("1394 Wave 63: PhoneModelSheet is memoized, skips Frame-1 scrim inline styles when visualViewport matches default, and fast-taps rows/close", async t => {
+  const { default: PhoneModelSheet } = await import("./phone-model-sheet.js")
+  assert.equal((PhoneModelSheet as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PhoneModelSheet must be memoized")
+
+  const prevVV = window.visualViewport
+  const listeners = new Map<string, Set<EventListener>>()
+  const vvState = { offsetTop: 0, height: window.innerHeight }
+  let scrollPassive = false
+  const mockVV = {
+    get offsetTop() { return vvState.offsetTop },
+    get height() { return vvState.height },
+    addEventListener(type: string, fn: EventListener, opts?: AddEventListenerOptions | boolean) {
+      if (type === "scroll" && typeof opts === "object" && opts?.passive === true) scrollPassive = true
+      let set = listeners.get(type)
+      if (!set) { set = new Set(); listeners.set(type, set) }
+      set.add(fn)
+    },
+    removeEventListener(type: string, fn: EventListener) { listeners.get(type)?.delete(fn) },
+  }
+  Object.defineProperty(window, "visualViewport", { configurable: true, value: mockVV })
+
+  const shellHost = document.createElement("div")
+  shellHost.className = "terminal-os"
+  shellHost.innerHTML = `<div class="shell"></div>`
+  document.body.appendChild(shellHost)
+  const shellEl = shellHost.querySelector<HTMLElement>(".shell")!
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+    shellHost.remove()
+    Object.defineProperty(window, "visualViewport", { configurable: true, value: prevVV })
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  const kernelsSnapshot = { order: ["k1"], byId: { k1: { id: "k1", name: "Phone", availability: { listed: true, shown: true, state: "ready" }, connectivity: { state: "connected", protocol: 1041 } } } }
+  const launchSnapshot = { byKernel: {} }
+  const navigator = {
+    kernels: { get: () => kernelsSnapshot, subscribe: () => () => {} },
+    launch: { get: () => launchSnapshot, subscribe: () => () => {} },
+    data: { subscribe: () => () => {}, view: () => undefined, invalidate() {} },
+    observeResource: () => () => {},
+  } as unknown as Extract<Parameters<typeof PhoneModelSheet>[0], { mode: "newRoom" }>["navigator"]
+
+  let closed = 0
+  await act(async () => root.render(
+    <PhoneModelSheet
+      mode="newRoom"
+      host={shellEl}
+      navigator={navigator}
+      kernel={"k1" as never}
+      selection={{ kernel: "k1" as never, picks: {} }}
+      change={() => {}}
+      picked={() => {}}
+      openNewRoom={() => {}}
+      onClose={() => { closed += 1 }}
+    />,
+  ))
+
+  const scrim = shellEl.querySelector<HTMLElement>("[data-phone-model-sheet-scrim]")!
+  const body = shellEl.querySelector<HTMLElement>(".phone-model-sheet-body")!
+  const accessRow = shellEl.querySelector<HTMLButtonElement>('[data-sheet-setting="access"]')!
+  const closeBtn = shellEl.querySelector<HTMLButtonElement>('[data-action="close-phone-model-sheet"]')!
+  assert.ok(scrim && body && accessRow && closeBtn)
+  assert.equal(scrollPassive, true, "visualViewport scroll listener must be passive")
+  assert.equal(scrim.style.height, "", "default visualViewport must skip Frame-1 inline scrim height writes")
+
+  // When OS keyboard shrinks visualViewport, inline scrim geometry applies and clears again on dismiss.
+  vvState.height = 460
+  for (const fn of listeners.get("resize") ?? []) fn(new window.Event("resize"))
+  assert.equal(scrim.style.height, "460px", "shrunk visualViewport must size scrim above keyboard")
+  vvState.height = window.innerHeight
+  for (const fn of listeners.get("resize") ?? []) fn(new window.Event("resize"))
+  assert.equal(scrim.style.height, "", "restored visualViewport must clear inline scrim height")
+
+  // Scrolling .phone-model-sheet-body cancels fast-tap; clean tap opens sub-view and Back/Close fast-tap cleanly.
+  let bodyScrollTop = 0
+  Object.defineProperty(body, "scrollTop", { configurable: true, get: () => bodyScrollTop, set: v => { bodyScrollTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(accessRow, "touchstart", 160, 400, 171)
+    bodyScrollTop = 30
+    prevented = fireTouch(accessRow, "touchend", 160, 400, 171)
+  })
+  assert.equal(prevented, false, "scrolling .phone-model-sheet-body must cancel row fast tap")
+  assert.equal(shellEl.querySelector('[data-action="back-phone-model-sheet"]'), null)
+
+  await act(async () => {
+    fireTouch(accessRow, "touchstart", 160, 400, 172)
+    prevented = fireTouch(accessRow, "touchend", 161, 401, 172)
+  })
+  assert.equal(prevented, true, "PhoneModelSheet setting row must fast-tap on clean touchend")
+  const backBtn = shellEl.querySelector<HTMLButtonElement>('[data-action="back-phone-model-sheet"]')!
+  assert.ok(backBtn, "Access sub-view must open synchronously")
+
+  await act(async () => {
+    fireTouch(backBtn, "touchstart", 36, 120, 173)
+    prevented = fireTouch(backBtn, "touchend", 36, 120, 173)
+  })
+  assert.equal(prevented, true, "PhoneModelSheet Back button must fast-tap on clean touchend")
+  const closeAgain = shellEl.querySelector<HTMLButtonElement>('[data-action="close-phone-model-sheet"]')!
+  assert.ok(closeAgain)
+
+  await act(async () => {
+    fireTouch(closeAgain, "touchstart", 36, 120, 174)
+    prevented = fireTouch(closeAgain, "touchend", 36, 120, 174)
+  })
+  assert.equal(prevented, true, "PhoneModelSheet Close button must fast-tap on clean touchend")
+  assert.equal(closed, 1)
+})

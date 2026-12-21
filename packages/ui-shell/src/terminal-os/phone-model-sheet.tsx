@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import {
   accessModeChoices,
@@ -36,6 +36,7 @@ import { pickNewRoomOption } from "./new-room-selection.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { reportUiError } from "./ui-error.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useStore } from "./use-store.js"
 import { useWorkspaceDirectories } from "./use-workspace-directories.js"
@@ -437,38 +438,50 @@ function SheetBody({
   }
 
   const target = host ?? (typeof document !== "undefined" ? document.body : null)
+  useFastTouchTap(sheetRef, Boolean(target), ".phone-model-sheet-row, .phone-model-sheet-close", ".phone-model-sheet-body")
   useLayoutEffect(() => {
     ensureHeadStyle(target?.ownerDocument, "phone-model-sheet", phoneModelSheetStyles)
   }, [target])
 
   // Size the fixed scrim directly to the visual viewport so the bottom-aligned sheet (and its workspace path input) stays above
   // the on-screen keyboard under both resizes-visual and kiosk resizes-content (where .shell has contain: layout and .terminal-os
-  // stays locked at its pre-keyboard height).
+  // stays locked at its pre-keyboard height). Skip redundant Frame-1 inline writes when visualViewport matches the CSS default (Row 1394).
   useLayoutEffect(() => {
     const scrim = scrimRef.current
     const view = scrim?.ownerDocument.defaultView, viewport = view?.visualViewport
     if (!scrim || !view || !viewport) return
+    let fitted = false
+    const clear = () => {
+      if (!fitted) return
+      fitted = false
+      scrim.style.removeProperty("top")
+      scrim.style.removeProperty("bottom")
+      scrim.style.removeProperty("height")
+    }
     const fit = () => {
-      const host = scrim.closest<HTMLElement>(".terminal-os")
-      const inlineStatus = host?.style.getPropertyValue("--phone-status-height")
-      const status = parseFloat(inlineStatus || (host ? "" : view.getComputedStyle(scrim).getPropertyValue("--phone-status-height"))) || 0
+      if (viewport.offsetTop <= 0 && Math.abs(viewport.height - view.innerHeight) <= 1) {
+        clear()
+        return
+      }
+      const hostEl = scrim.closest<HTMLElement>(".terminal-os")
+      const inlineStatus = hostEl?.style.getPropertyValue("--phone-status-height")
+      const status = parseFloat(inlineStatus || (hostEl ? "" : view.getComputedStyle(scrim).getPropertyValue("--phone-status-height"))) || 0
       const top = scrim.closest(".shell") ? Math.max(0, viewport.offsetTop - status) : Math.max(status, viewport.offsetTop)
       const height = Math.max(0, viewport.height - Math.max(0, status - viewport.offsetTop))
       scrim.style.top = top + "px"
       scrim.style.bottom = "auto"
       scrim.style.height = height + "px"
+      fitted = true
     }
     fit()
     viewport.addEventListener("resize", fit)
-    viewport.addEventListener("scroll", fit)
+    viewport.addEventListener("scroll", fit, { passive: true })
     view.addEventListener("resize", fit)
     return () => {
       viewport.removeEventListener("resize", fit)
       viewport.removeEventListener("scroll", fit)
       view.removeEventListener("resize", fit)
-      scrim.style.removeProperty("top")
-      scrim.style.removeProperty("bottom")
-      scrim.style.removeProperty("height")
+      clear()
     }
   }, [target])
 
@@ -899,8 +912,10 @@ function NewRoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "new
   )
 }
 
-export default function PhoneModelSheet(props: PhoneModelSheetProps) {
+const PhoneModelSheet = memo(function PhoneModelSheet(props: PhoneModelSheetProps) {
   return props.mode === "room" ? <RoomSheet {...props} /> : <NewRoomSheet {...props} />
-}
+})
+
+export default PhoneModelSheet
 
 warmHeadStyle("phone-model-sheet", phoneModelSheetStyles)
