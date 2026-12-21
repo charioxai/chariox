@@ -89,5 +89,12 @@ for (const installId of ["local", "second"]) {
     await assert.rejects(startLocalKernelSetup(profile), /marker is missing/)
     symlinkSync(join(bin, "chariox"), join(root, "install.json"))
     await assert.rejects(startLocalKernelSetup(profile), /regular file/)
+    rmSync(join(root, "install.json"))
+    writeFileSync(join(root, "install.json"), "{not-json", { mode: 0o600 })
+    await assert.rejects(startLocalKernelSetup(profile), /invalid identity or port/)
+    writeFileSync(join(root, "install.json"), "null", { mode: 0o600 })
+    await assert.rejects(startLocalKernelSetup(profile), /invalid identity or port/)
+    await assert.rejects(startLocalKernelSetup({ apiUrl: "ftp://bad.test", userId: "owner" } as RelayCloudProfile), /valid http\(s\) Cloud API URL/)
+    await assert.rejects(startLocalKernelSetup({ apiUrl: "https://chariox.test", userId: "--evil" } as RelayCloudProfile), /valid user ID/)
   })
 }

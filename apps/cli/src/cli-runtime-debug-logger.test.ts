@@ -104,3 +104,15 @@ function focusedBadge(label: string, tone: "idle" | "working"): SessionFocusedSt
     parts: [{ label, tone }],
   }
 }
+
+test("runtime debug logger handles non-string transcript text and missing badge parts safely", () => {
+  const records: string[] = []
+  const logger = createLogger(records, true)
+  logger.logVisibleTranscriptOutput("assistant", null as unknown as string, false)
+  logger.logFocusedBadgeChange({ label: "IDLE", tone: "idle", parts: null as unknown as SessionFocusedStatusBadge["parts"] })
+  logger.logFocusedBadgeChange(null as unknown as SessionFocusedStatusBadge)
+  assert.deepEqual(records, [
+    "info:applied visible transcript output:assistant::agent-1:agent-2:null:false",
+    "info:focused status badge changed:IDLE:agent-1:agent-2",
+  ])
+})

@@ -67,7 +67,8 @@ export function shouldCycleFocusOnTabEvent(
   if (!context.attached || context.hotkeysOpen) {
     return false
   }
-  if (context.promptFocused && (context.commandCenterOpen || context.commandCenterQuery.startsWith("/"))) {
+  const query = typeof context.commandCenterQuery === "string" ? context.commandCenterQuery : ""
+  if (context.promptFocused && (context.commandCenterOpen || query.startsWith("/"))) {
     return false
   }
   return true
@@ -77,13 +78,14 @@ export function shouldHandleWaitingRoomKeyEvent(
   event: ShortcutEvent,
   context: WaitingRoomKeyContext,
 ) {
-  if (context.attached || context.hotkeysOpen) {
+  if (event.eventType === "release" || context.attached || context.hotkeysOpen) {
     return false
   }
   if (context.commandCenterOpen) {
     return false
   }
-  if (context.promptFocused && context.commandCenterQuery.trim().length > 0) {
+  const query = typeof context.commandCenterQuery === "string" ? context.commandCenterQuery : ""
+  if (context.promptFocused && query.trim().length > 0) {
     return false
   }
   return true

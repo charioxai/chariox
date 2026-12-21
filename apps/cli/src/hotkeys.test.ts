@@ -67,11 +67,16 @@ test("shouldHandleWaitingRoomKeyEvent yields to prompt-owned command input", () 
     commandCenterQuery: "/cloud status",
   }), false)
 
-  assert.equal(shouldHandleWaitingRoomKeyEvent({ name: "enter" }, {
-    attached: false,
-    hotkeysOpen: false,
-    promptFocused: false,
-    commandCenterOpen: false,
-    commandCenterQuery: "",
-  }), true)
+  for (const [event, expected] of [
+    [{ name: "enter" }, true],
+    [{ name: "enter", eventType: "release" as const }, false],
+  ] as const) {
+    assert.equal(shouldHandleWaitingRoomKeyEvent(event, {
+      attached: false,
+      hotkeysOpen: false,
+      promptFocused: false,
+      commandCenterOpen: false,
+      commandCenterQuery: "",
+    }), expected)
+  }
 })

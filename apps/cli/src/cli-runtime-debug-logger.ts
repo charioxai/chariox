@@ -67,18 +67,23 @@ export function createCliRuntimeDebugLogger(deps: CliRuntimeDebugLoggerDeps) {
     if (!["assistant", "reasoning", "tool", "error", "status"].includes(role)) {
       return
     }
+    const safeText = typeof text === "string" ? text : ""
     deps.logger?.info?.("applied visible transcript output", {
       role,
       merged,
       merge_key: mergeKey ?? null,
       focused_agent_id: deps.getFocusedAgentId(),
       visible_agent_id: deps.getVisibleTranscriptAgentId(),
-      preview: text.replace(/\s+/g, " ").trim().slice(0, 160),
+      preview: safeText.replace(/\s+/g, " ").trim().slice(0, 160),
     })
   }
 
   const logFocusedBadgeChange = (badge: SessionFocusedStatusBadge) => {
-    const nextState = `${badge.label}:${badge.parts.map((part) => `${part.label}:${part.tone}`).join("|")}`
+    if (!badge || typeof badge !== "object") {
+      return
+    }
+    const parts = Array.isArray(badge.parts) ? badge.parts : []
+    const nextState = `${badge.label}:${parts.map((part) => `${part.label}:${part.tone}`).join("|")}`
     if (lastFocusedBadgeState === nextState) {
       return
     }
@@ -86,7 +91,7 @@ export function createCliRuntimeDebugLogger(deps: CliRuntimeDebugLoggerDeps) {
     deps.logger?.info?.("focused status badge changed", {
       label: badge.label,
       tone: badge.tone,
-      parts: badge.parts,
+      parts,
       focused_agent_id: deps.getFocusedAgentId(),
       visible_agent_id: deps.getVisibleTranscriptAgentId(),
     })
