@@ -2675,6 +2675,104 @@ test('Row 954: clean window closes, launch failures and normal restarts never qu
   assert.equal(afterLaunchFail.tabs.find(t=>t.tab_id===active.tab_id)?.url,'https://www.wikipedia.org/','1 crash + 1 launch failure must not quarantine');
 }));
 
+test('Row 1322: mid-restore browser crash preserves crash count across stopNow(recovering) and quarantines the crashing tab instead of looping', {timeout:10000}, () => using(async ({host,chromium,handlers}) => {
+  const safe=await host.request({op:'open',url:'https://example.com/'});
+  const bad=await host.request({op:'open',url:'https://console.cloud.google.com/auth/clients'});
+  const logged=[];
+  const origWrite=process.stderr.write.bind(process.stderr);
+  process.stderr.write=(chunk,...rest)=>{const text=String(chunk);if(text.includes('CHARIOX-LOG '))logged.push(text.trim());return origWrite(chunk,...rest);};
+  try {
+    // 1st crash -> recovery starts restoring tabs, and Chrome crashes AGAIN mid-restore while opening console.cloud.google.com
+    // BEFORE save() completes, forcing startNow() into catch -> stopNow({ recovering: true }).
+    chromium.child.signalCode='SIGSEGV';
+    for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+    await new Promise(r=>setTimeout(r,300));
+    const origCreateTab=host.createTab.bind(host);
+    let crashedMidRestore=false;
+    host.createTab=async(url,tabId,opts)=>{
+      if(!crashedMidRestore && url==='https://console.cloud.google.com/auth/clients'){
+        crashedMidRestore=true;
+        chromium.child.signalCode='SIGSEGV';
+        chromium.connection.closeReason='cdp_pipe_eof';
+        chromium.connection.open=false;
+        throw new Error('MD-2: private CDP pipe closed');
+      }
+      return origCreateTab(url,tabId,opts);
+    };
+    await assert.rejects(host.request({op:'state'}));
+    // Next recovery must NOT reset rapidCrashes to 0; it must recognize the mid-restore crash (count=2) and quarantine console.cloud.google.com.
+    await new Promise(r=>setTimeout(r,550));
+    const afterMidRestoreCrash=await host.request({op:'state'});
+    assert.equal(afterMidRestoreCrash.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/','safe tab still restored');
+    assert.equal(afterMidRestoreCrash.tabs.find(t=>t.tab_id===bad.tab_id)?.url,'about:blank','mid-restore crashing tab must be quarantined on 2nd crash');
+    assert.equal(host.rapidCrashes,2,'rapid crash count must increment across mid-restore crash');
+    assert.ok(logged.some(l=>l.includes('browser_restore_quarantined scope=active count=1 rapid_crashes=2')),`expected quarantine log, got ${JSON.stringify(logged)}`);
+  } finally {
+    process.stderr.write=origWrite;
+  }
+}));
+
+test('Row 1322: renderer-quarantined tab reports clear title and recovers via toolbar BrowserReload', {timeout:10000}, () => using(async ({host,connection,pages,handlers}) => {
+  const origSend=connection.send.bind(connection);
+  connection.send=async(method,params,session)=>{
+    if(method==='Page.reload'){
+      const target=session?.replace('session-','');
+      if(pages.has(target))pages.set(target,{...pages.get(target),document_id:'loader-reloaded'});
+      return {};
+    }
+    if(method==='Page.navigate'){
+      const target=session?.replace('session-','');
+      if(pages.has(target))pages.set(target,{...pages.get(target),url:params.url,document_id:'loader-navigated'});
+      return {frameId:'frame',loaderId:'loader-navigated'};
+    }
+    return origSend(method,params,session);
+  };
+  const opened=await host.request({op:'open',url:'https://console.cloud.google.com/'});
+  const tab=opened.tabs.find(t=>t.tab_id===opened.tab_id);
+  const targetId=host.tabs.get(tab.tab_id).target_id;
+  const sessionId=host.browser.sessionsByTarget.get(targetId);
+  const emit=msg=>{for(const h of [...handlers])h(msg);};
+  // 3 rapid renderer crashes enter renderer quarantine.
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  emit({method:'Page.frameNavigated',sessionId,params:{frame:{loaderId:'loader-r1'}}});
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  emit({method:'Page.frameNavigated',sessionId,params:{frame:{loaderId:'loader-r2'}}});
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  assert.equal(host.browser.rendererRecovery.isQuarantined(targetId),true);
+  const quarantinedState=await host.request({op:'state'});
+  const qTab=quarantinedState.tabs.find(t=>t.tab_id===tab.tab_id);
+  assert.equal(qTab.title,'Tab crashed repeatedly (reload or navigate to restore)');
+  // Human toolbar BrowserReload clears quarantine and reloads the tab cleanly.
+  const reloaded=await host.request({
+    op:'input',
+    tab_id:tab.tab_id,
+    generation:quarantinedState.generation,
+    document_id:qTab.document_id,
+    input:{kind:'key',key:'BrowserReload'},
+  });
+  assert.equal(host.browser.rendererRecovery.isQuarantined(targetId),false);
+  assert.notEqual(reloaded.tabs.find(t=>t.tab_id===tab.tab_id)?.title,'Tab crashed repeatedly (reload or navigate to restore)');
+
+  // Re-quarantine and verify address-bar navigate also escapes renderer quarantine cleanly.
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  emit({method:'Page.frameNavigated',sessionId,params:{frame:{loaderId:'loader-n1'}}});
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  emit({method:'Page.frameNavigated',sessionId,params:{frame:{loaderId:'loader-n2'}}});
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  assert.equal(host.browser.rendererRecovery.isQuarantined(targetId),true);
+  const q2=await host.request({op:'state'});
+  const q2Tab=q2.tabs.find(t=>t.tab_id===tab.tab_id);
+  const navigated=await host.request({
+    op:'navigate',
+    tab_id:tab.tab_id,
+    generation:q2.generation,
+    document_id:q2Tab.document_id,
+    url:'https://example.com/',
+  });
+  assert.equal(host.browser.rendererRecovery.isQuarantined(targetId),false);
+  assert.equal(navigated.tabs.find(t=>t.tab_id===tab.tab_id)?.url,'https://example.com/');
+}, { realCdp: true }));
+
 test('MP-08/MP-10 a cancelled viewer does not cancel shared browser recovery', () => using(async ({host,chromium}) => {
   const opened=await host.request({op:'open',url:'about:blank'});chromium.child.exitCode=139;
   const start=chromium.start,began=Promise.withResolvers(),gate=Promise.withResolvers();

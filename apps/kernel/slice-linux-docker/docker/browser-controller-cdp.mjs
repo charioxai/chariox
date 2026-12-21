@@ -122,7 +122,11 @@ export class BrowserCdpClient {
     passwordCapture = false,
   } = {}) {
     this.memory = memory;
-    this.rendererRecovery = new BrowserRendererRecovery(this);
+    this.rendererRecovery = new BrowserRendererRecovery(this, {
+      onQuarantine: ({ rapidCrashes, reason }) => {
+        process.stderr.write(`CHARIOX-LOG browser_renderer_quarantined rapid_crashes=${rapidCrashes} reason=${reason}\n`);
+      },
+    });
     this.wedgedTargets = new Map();
     this.applyCanonicalDisplay = applyCanonicalDisplay;
     this.focusWorldSource = focusWorldSource;
@@ -1120,11 +1124,18 @@ export class BrowserCdpClient {
     }
   }
 
+  crashedRendererError(targetId) {
+    if (this.rendererRecovery.isQuarantined(targetId)) {
+      return new BrowserControllerError('browser_renderer_crashed', 'Browser tab crashed repeatedly and automatic reload was paused. Navigate elsewhere, reload, or close the tab.');
+    }
+    return new BrowserControllerError('browser_renderer_crashed', 'Browser tab crashed; recovery waits for available memory. Close the tab to stop recovery.');
+  }
+
   async snapshot(rawRequest) {
     await this.memory.requireHeadroom();
     const targetId = requiredIdentity(rawRequest?.target_id, "target_id");
     if (this.rendererRecovery.crashed.has(targetId)) {
-      throw new BrowserControllerError('browser_renderer_crashed', 'Browser tab crashed; recovery waits for available memory. Close the tab to stop recovery.');
+      throw this.crashedRendererError(targetId);
     }
     const documentId = requiredIdentity(
       rawRequest?.document_id,
@@ -1282,7 +1293,14 @@ export class BrowserCdpClient {
     await this.memory.requireHeadroom();
     const targetId = requiredIdentity(rawRequest?.target_id, "target_id");
     const documentId = requiredIdentity(rawRequest?.document_id, "document_id");
-    const { connection, sessionId } = await this.resolvePageTarget(targetId);
+    const recoveringCrashed = this.rendererRecovery.crashed.has(targetId);
+    if (recoveringCrashed && this.documentIdsByTarget.get(targetId) !== documentId) {
+      throw new BrowserControllerError(
+        "stale_document_reference",
+        `browser target ${JSON.stringify(targetId)} moved away from the requested document`,
+      );
+    }
+    const { connection, sessionId } = await this.resolvePageTarget(targetId, { allowCrashed: recoveringCrashed });
     try {
       const result = await navigateBrowser({
         connection,
@@ -1291,7 +1309,9 @@ export class BrowserCdpClient {
         documentId,
         url: rawRequest?.url,
         signal,
+        skipDocumentCheck: recoveringCrashed,
       });
+      if (recoveringCrashed) this.rendererRecovery.forget(targetId);
       this.documentIdsByTarget.set(targetId, result.document_id);
       if (result.document_id !== documentId && typeof result.url === "string" && result.url) {
         this.pendingNavigationByTarget.set(targetId, { document_id: result.document_id, url: result.url });
@@ -1312,7 +1332,17 @@ export class BrowserCdpClient {
     assertNotCancelled(signal);
     const targetId = requiredIdentity(rawRequest?.target_id, "target_id");
     const documentId = requiredIdentity(rawRequest?.document_id, "document_id");
-    const { connection, sessionId } = await this.resolvePageTarget(targetId);
+    const recoveringCrashed = rawRequest?.action === "reload" && this.rendererRecovery.crashed.has(targetId);
+    if (recoveringCrashed) {
+      await this.memory.requireHeadroom();
+      if (this.documentIdsByTarget.get(targetId) !== documentId) {
+        throw new BrowserControllerError(
+          "stale_document_reference",
+          `browser target ${JSON.stringify(targetId)} moved away from the requested document`,
+        );
+      }
+    }
+    const { connection, sessionId } = await this.resolvePageTarget(targetId, { allowCrashed: recoveringCrashed });
     try {
       const result = await navigateBrowserHistory({
         connection,
@@ -1321,7 +1351,9 @@ export class BrowserCdpClient {
         documentId,
         action: rawRequest?.action,
         signal,
+        skipDocumentCheck: recoveringCrashed,
       });
+      if (recoveringCrashed) this.rendererRecovery.forget(targetId);
       this.documentIdsByTarget.set(targetId, result.document_id);
       if (result.document_id !== documentId && typeof result.url === "string" && result.url) {
         this.pendingNavigationByTarget.set(targetId, { document_id: result.document_id, url: result.url });
@@ -1630,9 +1662,9 @@ export class BrowserCdpClient {
   }
   async paymentInputTarget(tab, input) { return paymentInputTarget(this, tab, input); }
 
-  async resolvePageTarget(targetId) {
-    if (this.rendererRecovery.crashed.has(targetId)) {
-      throw new BrowserControllerError('browser_renderer_crashed', 'Browser tab crashed; recovery waits for available memory. Close the tab to stop recovery.');
+  async resolvePageTarget(targetId, { allowCrashed = false } = {}) {
+    if (!allowCrashed && this.rendererRecovery.crashed.has(targetId)) {
+      throw this.crashedRendererError(targetId);
     }
     const connection = await this.ensureConnection();
     const { targetInfos = [] } = await connection.send("Target.getTargets");

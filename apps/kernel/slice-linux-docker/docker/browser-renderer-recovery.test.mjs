@@ -25,3 +25,70 @@ for (const repeatedCrash of [true, false]) test(`MP-08/MP-10/MP-11: acknowledged
     assert.equal(recovery.crashed.size, 0);
   } finally { recovery.close(); }
 });
+
+test('Row 1322: repeated rapid renderer crashes quarantine the tab instead of reloading forever, and forget clears quarantine', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let reloads = 0;
+  const quarantined = [];
+  const connection = { send: async method => { assert.equal(method, 'Page.reload'); reloads++; } };
+  const browser = { connection, memory: { requireHeadroom: async () => {} },
+    targetsBySession: new Map([['s', 't']]), sessionsByTarget: new Map([['t', 's']]),
+    documentIdsByTarget: new Map([['t', 'old']]), pageFramesByTarget: new Map(),
+    focusWorldsByTarget: new Map(), snapshotStateByTarget: new Map() };
+  const recovery = new BrowserRendererRecovery(browser, { onQuarantine: info => quarantined.push(info) });
+  const crash = () => recovery.observe({ method: 'Inspector.targetCrashed', sessionId: 's' });
+  const commit = id => recovery.observe({ method: 'Page.frameNavigated', sessionId: 's', params: { frame: { loaderId: id } } });
+  try {
+    // 1st rapid crash -> reloads automatically and commits.
+    crash(); t.mock.timers.tick(1000); await new Promise(setImmediate);
+    assert.equal(reloads, 1);
+    commit('l1');
+    assert.equal(recovery.crashed.size, 0);
+
+    // 2nd rapid crash within 60s -> reloads once more and commits.
+    t.mock.timers.tick(5000);
+    crash(); t.mock.timers.tick(2000); await new Promise(setImmediate);
+    assert.equal(reloads, 2);
+    commit('l2');
+    assert.equal(recovery.crashed.size, 0);
+
+    // 3rd rapid crash within 60s -> quarantines the tab and stops automatic Page.reload.
+    t.mock.timers.tick(5000);
+    crash();
+    t.mock.timers.tick(300_000); await new Promise(setImmediate);
+    assert.equal(reloads, 2, 'quarantined tab must stop automatic Page.reload loops');
+    assert.equal(recovery.isQuarantined('t'), true);
+    assert.equal(recovery.crashed.has('t'), true);
+    assert.equal(quarantined.length, 1);
+    assert.equal(quarantined[0].rapidCrashes, 3);
+
+    // Explicit forget (navigate away or close) clears quarantine and backoff.
+    recovery.forget('t');
+    assert.equal(recovery.isQuarantined('t'), false);
+    assert.equal(recovery.crashed.has('t'), false);
+  } finally { recovery.close(); }
+});
+
+test('Row 1322: repeated uncommitted reload retries quarantine instead of spinning Page.reload every 5s forever', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let reloads = 0;
+  const quarantined = [];
+  const connection = { send: async method => { assert.equal(method, 'Page.reload'); reloads++; } };
+  const browser = { connection, memory: { requireHeadroom: async () => {} },
+    targetsBySession: new Map([['s', 't']]), sessionsByTarget: new Map([['t', 's']]),
+    documentIdsByTarget: new Map([['t', 'old']]), pageFramesByTarget: new Map(),
+    focusWorldsByTarget: new Map(), snapshotStateByTarget: new Map() };
+  const recovery = new BrowserRendererRecovery(browser, { onQuarantine: info => quarantined.push(info) });
+  try {
+    recovery.observe({ method: 'Inspector.targetCrashed', sessionId: 's' });
+    t.mock.timers.tick(1000); await new Promise(setImmediate);
+    assert.equal(reloads, 1);
+    t.mock.timers.tick(5000); await new Promise(setImmediate);
+    assert.equal(reloads, 2);
+    // After the bounded uncommitted retries fail to commit, quarantine instead of reloading every 5s forever.
+    t.mock.timers.tick(120_000); await new Promise(setImmediate);
+    assert.equal(reloads, 2, 'must stop reloading after bounded uncommitted retries');
+    assert.equal(recovery.isQuarantined('t'), true);
+    assert.equal(quarantined.length, 1);
+  } finally { recovery.close(); }
+});
