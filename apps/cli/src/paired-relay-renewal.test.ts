@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
 
@@ -6,11 +7,11 @@ import { startPairedRelayRenewal } from "./paired-relay-renewal.js"
 
 const thumbprint = "a".repeat(64)
 
-function token(alg: string, expiresInSeconds: number) {
+function token(iss: string, expiresInSeconds: number) {
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url")
   return [
-    encode({ alg, typ: "JWT" }),
-    encode({ sub: "cli-1", exp: Math.floor(Date.now() / 1000) + expiresInSeconds, allowed_targets: ["home"], public_key_thumbprint: thumbprint }),
+    encode({ alg: "EdDSA", typ: "JWT" }),
+    encode({ iss, ...(iss === "account" ? { aud: "wss://relay.test/" } : {}), sub: "cli-1", exp: Math.floor(Date.now() / 1000) + expiresInSeconds, allowed_targets: ["home"], public_key_thumbprint: thumbprint }),
     "signature",
   ].join(".")
 }
@@ -19,7 +20,7 @@ test("MP-11 a kernel-issued (EdDSA) terminal grant renews through IssueRelayClie
   const sent: unknown[] = []
   let renew: (() => Promise<{ token: string; expiresAtMs: number }>) | undefined
   const visible = { startRelayAuthRenewal: (_expiry: number, callback: typeof renew) => { renew = callback } } as unknown as LocalIpcClient
-  const fresh = token("EdDSA", 900)
+  const fresh = token("chariox-kernel:home", 900)
   const issuer = {
     send: async (request: unknown) => {
       sent.push(request)
@@ -28,7 +29,7 @@ test("MP-11 a kernel-issued (EdDSA) terminal grant renews through IssueRelayClie
     close: async () => {},
   } as unknown as LocalIpcClient
   startPairedRelayRenewal(visible, {
-    token: token("EdDSA", 600), subject: "cli-1", endpoint: "ws://relay.test", target: "home", terminalId: "",
+    token: token("chariox-kernel:home", 600), subject: "cli-1", endpoint: "ws://relay.test", target: "home", terminalId: "",
     identity: { publicKeyThumbprint: thumbprint } as RelayClientIdentity,
     createClient: () => issuer,
   })
@@ -37,7 +38,7 @@ test("MP-11 a kernel-issued (EdDSA) terminal grant renews through IssueRelayClie
   assert.deepEqual(sent, [{ IssueRelayClientToken: { client_id: "cli-1", public_key_thumbprint: thumbprint, scope: "attach" } }])
 })
 
-test("MP-11 a Cloud (HS256) terminal grant keeps renewing through IssueCloudRelayClientToken", async () => {
+test("MP-11 a Cloud (EdDSA) terminal grant keeps renewing through IssueCloudRelayClientToken", async () => {
   const sent: Array<Record<string, unknown>> = []
   let renew: (() => Promise<unknown>) | undefined
   const visible = { startRelayAuthRenewal: (_expiry: number, callback: typeof renew) => { renew = callback } } as unknown as LocalIpcClient
@@ -49,7 +50,7 @@ test("MP-11 a Cloud (HS256) terminal grant keeps renewing through IssueCloudRela
     close: async () => {},
   } as unknown as LocalIpcClient
   startPairedRelayRenewal(visible, {
-    token: token("HS256", 600), subject: "cli-1", endpoint: "ws://relay.test", target: "home", terminalId: "cli-1",
+    token: token("account", 600), subject: "cli-1", endpoint: "ws://relay.test", target: "home", terminalId: "cli-1",
     identity: { publicKeyThumbprint: thumbprint } as RelayClientIdentity,
     createClient: () => issuer,
   })

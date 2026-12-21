@@ -1,18 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import type { LocalIpcClient, RelayClientIdentity } from "./ipc.js"
-import { isKernelIssuedRelayToken, issueKernelCloudRelayClientToken, issueKernelRelayClientToken, requireRelayTokenKeyBinding } from "./relay-api.js"
+import { issueKernelCloudRelayClientToken, issueKernelRelayClientToken, requireRelayTokenKeyBinding } from "./relay-api.js"
 
 // Read only scheduling/binding metadata. The relay verifies the signature.
 function grantMetadata(token: string, identity: RelayClientIdentity, target: string) {
   requireRelayTokenKeyBinding(token, identity.publicKeyThumbprint, "paired terminal renewal")
-  const parts = token.split(".")
-  const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"))
-  const expiry = parts[0] === "chariox-scoped-v1" ? claims.expires_at_ms : claims.exp * 1_000
-  const subject = claims.sub ?? claims.subject
+  const claims = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString("utf8"))
+  const expiry = claims.exp * 1_000
+  const subject = claims.sub
+  // Both issuers sign with Ed25519. Only a standalone home issues a grant
+  // for its own machine without an account relay audience.
+  const standalone = claims.iss === `chariox-kernel:${target}` && claims.aud === undefined
   if (!Number.isFinite(expiry) || expiry <= Date.now() || typeof subject !== "string" || !subject
       || !Array.isArray(claims.allowed_targets) || !claims.allowed_targets.includes(target)) {
     throw new Error("paired terminal grant has invalid expiry, subject or target")
   }
-  return {expiry, subject}
+  return {expiry, subject, standalone}
 }
 
 export function startPairedRelayRenewal(client: LocalIpcClient, input: {
@@ -36,11 +39,13 @@ export function startPairedRelayRenewal(client: LocalIpcClient, input: {
     const issuer = input.createClient(input.endpoint, {relayAuthToken: authToken, targetDaemonId: input.target, relayIdentity: input.identity})
     try {
       // A self-hosted home kernel renews its own grant for the paired subject.
-      const fresh = isKernelIssuedRelayToken(token)
+      const fresh = initial.standalone
         ? await issueKernelRelayClientToken(issuer, initial.subject, input.identity.publicKeyThumbprint)
         : await issueKernelCloudRelayClientToken(issuer, input.target, input.terminalId, null, input.identity.publicKeyThumbprint)
       const metadata = grantMetadata(fresh.relayToken, input.identity, input.target)
-      if (metadata.subject !== initial.subject || fresh.relayUrl !== input.endpoint) throw new Error("paired terminal renewal changed its subject or relay")
+      if (metadata.standalone !== initial.standalone || metadata.subject !== initial.subject || fresh.relayUrl !== input.endpoint) {
+        throw new Error("paired terminal renewal changed its issuer type, subject or relay")
+      }
       token = fresh.relayToken
       expiry = Math.min(metadata.expiry, fresh.tokenExpiresAtMs)
       return {token, expiresAtMs: expiry}

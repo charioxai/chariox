@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import { clearClientViews } from "./client-view-cache.js"
 import { invalidateClientInventories } from "./client-inventory-cache.js"
 import type {
@@ -220,18 +221,6 @@ export async function issueKernelCloudRelayClientToken(
     ...(targetDaemonId ? { targetDaemonId } : {}),
     ...(typeof grantSessionId === "string" && grantSessionId ? { sessionId: grantSessionId } : {}),
     profile: relayCloudProfileFromKernel(payload.profile),
-  }
-}
-
-// MP-11: a Cloud-free home kernel signs its terminals' tokens with EdDSA;
-// Cloud grants are HS256. The relay verifies either signature.
-export function isKernelIssuedRelayToken(token: string): boolean {
-  const header = token.trim().split(".")[0]
-  if (!header || token.length > 16_384) return false
-  try {
-    return JSON.parse(Buffer.from(header, "base64url").toString("utf8"))?.alg === "EdDSA"
-  } catch {
-    return false
   }
 }
 
