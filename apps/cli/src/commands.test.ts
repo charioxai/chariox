@@ -519,3 +519,86 @@ test("/trigger add rejects ambiguous or malformed options before sending", () =>
   assert.equal(parsed?.kind, "trigger")
   assert.deepEqual((parsed as { action: unknown }).action, { type: "add", source: { kind: "http", methods: ["GET", "POST"], parser: { kind: "path_template", template: "/:id" } }, busyPolicy: "queue" })
 })
+
+test("parseSlashCommand enforces slash-command word boundaries and accepts tab separators", () => {
+  for (const input of [
+    "/attachments list",
+    "/sessions list",
+    "/providers list",
+    "/accounts list",
+    "/models list",
+    "/variants list",
+    "/modes list",
+    "/permissionsx",
+    "/viewport 100",
+    "/undone",
+    "/forks list",
+    "/agents list",
+    "/kernels list",
+    "/machines list",
+    "/slices list",
+    "/rooms list",
+    "/relays list",
+    "/clouds list",
+    "/collaborate",
+    "/configure",
+    "/workspaces",
+    "/worktrees",
+    "/workflows",
+    "/mcpx",
+    "/skillful",
+    "/envelope",
+    "/scripts",
+    "/credentials",
+    "/connectors",
+    "/extensions",
+  ]) {
+    assert.equal(parseSlashCommand(input), null, input)
+  }
+
+  assert.deepEqual(parseSlashCommand("/model\topenai/gpt-5"), {
+    kind: "model",
+    raw: "/model\topenai/gpt-5",
+    value: "openai/gpt-5",
+  })
+  assert.deepEqual(parseSlashCommand("/room\tstatus"), {
+    kind: "room",
+    raw: "/room\tstatus",
+    args: ["status"],
+  })
+  assert.deepEqual(parseSlashCommand("/skills\tlist"), {
+    kind: "skill",
+    raw: "/skills\tlist",
+    args: ["list"],
+  })
+  assert.deepEqual(parseSlashCommand("/environment\tstatus"), {
+    kind: "env",
+    raw: "/environment\tstatus",
+    args: ["status"],
+  })
+  assert.equal(sharedShellCommandForSlashCommand("/workflow notifications\ton"), "workflow notifications\ton")
+})
+
+test("parseSlashCommand rejects non-decimal schedule trigger minutes", () => {
+  for (const raw of [
+    "/wait-in 0x10 Check",
+    "/wait-in 1e2 Check",
+    "/wait-in +5 Check",
+    "/wait-every 0b10 Check",
+    "/trigger every 0o10 Check",
+    "/trigger in 1e-1 Check",
+  ]) {
+    const parsed = parseSlashCommand(raw)
+    assert.equal(parsed?.kind, "trigger", raw)
+    assert.equal(parsed?.kind === "trigger" ? parsed.action : "unexpected", null, raw)
+    assert.ok(parsed?.kind === "trigger" && parsed.error, raw)
+  }
+
+  const decimal = parseSlashCommand("/wait-in .5 Check")
+  assert.deepEqual(decimal, {
+    kind: "trigger",
+    raw: "/wait-in .5 Check",
+    action: { type: "create", repeat: "once", minutes: 0.5, busyPolicy: "queue", prompt: "Check" },
+    error: null,
+  })
+})
