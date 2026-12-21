@@ -1184,6 +1184,7 @@ impl KernelRuntimeState {
         if let Some(remote_dispatch) = submission.remote_dispatch.take() {
             self.spawn_remote_prompt_dispatch(remote_dispatch);
         }
+        self.watch_call_agent(&binding.session_id, &binding.agent_id, &call.call_id);
         Ok(())
     }
 

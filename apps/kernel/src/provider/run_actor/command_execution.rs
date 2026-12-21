@@ -658,6 +658,7 @@ pub(super) fn execute_output_poll_command(
         return Ok(Some(ProviderPromptSignalBatch {
             provider_own_turn: ProviderOwnTurnSignal::None,
             provider_activity: false,
+            provider_api_retry: None,
             background_notifications: Vec::new(),
             process_memory_limit_bytes: None,
             process_outside_ended: false,
@@ -798,6 +799,7 @@ pub(super) fn execute_output_poll_command(
     Ok(Some(ProviderPromptSignalBatch {
         provider_own_turn: ProviderOwnTurnSignal::None,
         provider_activity: false,
+        provider_api_retry: None,
         background_notifications: Vec::new(),
         process_memory_limit_bytes: None,
         process_outside_ended: false,
