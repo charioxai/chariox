@@ -150,3 +150,62 @@ test('MP-08/MP-10 a parked Room display stops the shared source, renews its bind
   assert.notEqual(frame.display_frame,null,'watching again yields a real frame');assert.deepEqual(f.counts(),{sources:2,closes:1});
  }finally{await f.display.close()}
 });
+
+test('Row 1449: surface switch clears expiry timers, expiry errors stay handled, and concurrent close() runs once',async()=>{
+ // 1. Surface replacement clears old stream expiry timers.
+ {
+  const f=fixture();
+  try{
+   await f.request(offer);
+   assert.equal(f.display.timers.size,1);
+   f.replace();
+   await assert.rejects(f.request({op:'display_attach',subscription_id:'stale',generation:1,observed_by:offer.observed_by}));
+   assert.equal(f.display.timers.size,0,'surface replacement must clear old expiry timers');
+  }finally{await f.display.close()}
+ }
+
+ // 2. Concurrent close() callers share teardown and flush timing only once.
+ {
+  const f=fixture();
+  await f.request(offer);
+  let flushes=0,displayCloses=0,unblockClose;
+  f.display.timing.flush=()=>{flushes++;};
+  const origClose=f.display.display.close.bind(f.display.display);
+  f.display.display.close=async()=>{
+   displayCloses++;
+   await new Promise(resolve=>{unblockClose=resolve;});
+   return origClose();
+  };
+  let c1Done=false,c2Done=false;
+  const p1=f.display.close().then(()=>{c1Done=true;});
+  const p2=f.display.close().then(()=>{c2Done=true;});
+  await new Promise(r=>setImmediate(r));
+  await new Promise(r=>setImmediate(r));
+  assert.equal(c1Done,false);
+  assert.equal(c2Done,false);
+  unblockClose();
+  await Promise.all([p1,p2]);
+  assert.equal(displayCloses,1,'concurrent close() must close underlying DesktopDisplay once');
+  assert.equal(flushes,1,'concurrent close() must flush timing once');
+ }
+
+ // 3. Expiry timer swallows removeDisplay rejection instead of emitting unhandledRejection.
+ {
+  const f=fixture();
+  const unhandled=[];
+  const onUnhandled=reason=>unhandled.push(reason);
+  process.on('unhandledRejection',onUnhandled);
+  try{
+   const a=await f.request(offer);
+   const stream=f.display.displays.get(a.subscription_id);
+   f.display.removeDisplay=async()=>{throw new Error('expiry teardown failed');};
+   stream.expires=Date.now()+5;
+   f.display.armDisplayExpiry(stream);
+   await new Promise(r=>setTimeout(r,30));
+   assert.equal(unhandled.length,0,'expiry timer must not emit unhandledRejection');
+  }finally{
+   process.off('unhandledRejection',onUnhandled);
+   await f.display.close();
+  }
+ }
+});
