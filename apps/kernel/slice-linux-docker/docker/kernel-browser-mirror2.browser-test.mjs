@@ -1228,6 +1228,18 @@ test("MP-10: review #941-4 a CDP-read cross-origin sheet keeps its already-loade
     "/themes/icon.svg": { type: "image/svg+xml", body: svg("#030104") },
   }));
 
+test("Row 1449: CDP-read cross-origin sheet inlines minified @charset/@import strings and packed layer/supports/media conditions", () => mirrored(
+  '<link rel="stylesheet" href="http://localhost:PORT/cdn/min.css"><div class="m">ok</div>', async ({ next }) => {
+    await new Promise(resolve => setTimeout(resolve, 600));
+    const snapshot = await next();
+    const css = JSON.stringify([...snapshot.ops, ...snapshot.nodes]);
+    assert.match(css, /rgb\(7, 8, 9\)/, `importing minified sheet own rules (${css.slice(0, 1200)})`);
+    assert.match(css, /rgb\(11, 22, 33\)/, `minified @import"..." under packed layer/supports/media must be inlined (${css.slice(0, 1200)})`);
+  }, {
+    "/cdn/min.css": { type: "text/css", body: '@charset"utf-8";@layer base;@import"../themes/packed.css"layer(base)supports(display:grid)(min-width:1px);.y{color:rgb(7,8,9)}' },
+    "/themes/packed.css": { type: "text/css", body: '.m{color:rgb(11,22,33)}' },
+  }));
+
 test("MP-10: review #941-5 property-only changes of controls beyond the first reconciliation batch reach the viewer; unchanged ones stay silent", () => mirrored(
   '<button id="f">f</button>' + Array.from({ length: 2100 }, (_, i) => `<input type="checkbox" id="c${i}">`).join(""), async ({ next, evaluate }) => {
     const snapshot = await next();
