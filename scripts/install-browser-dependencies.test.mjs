@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: the installer must give the pinned kernel Chromium its shared libraries.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -94,12 +96,4 @@ test('a desktop with all libraries still installs the AT-SPI bus service', async
     const install = (await readFile(f.calls, 'utf8')).split('\n').find(line => line.startsWith('install'))
     assert(install.split(' ').includes('at-spi2-core'))
   } finally { await rm(f.root, { recursive: true, force: true }) }
-})
-
-test('OnePlus provisioning includes the private browser desktop even without recommended packages', async () => {
-  const provision = await readFile(new URL('../devices/oneplus6/provision-phone.sh', import.meta.url), 'utf8')
-  const packages = new Set(provision.match(/^PACKAGES=\(([^)]*)\)/m)?.[1].trim().split(/\s+/))
-  const required = ['chromium', 'xvfb', 'openbox', 'bubblewrap', 'dbus-daemon', 'x11-xkb-utils',
-    'python3-xlib', 'python3-pil', 'python3-gi', 'python3-pyatspi', 'at-spi2-core']
-  assert.deepEqual(required.filter(name => !packages.has(name)), [])
 })

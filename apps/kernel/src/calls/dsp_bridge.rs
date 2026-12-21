@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Call audio of a Qualcomm q6 phone. A device pack asks for it with `builtin:qcom-q6-dsp` and gives its names in
 //! its `audio` data ([`DspProfile`]); the constants below are the values of the first such device (the OnePlus 6
-//! with the call-audio modules of `devices/oneplus6`), kept until the pack serves this bridge itself.
+//! with the call-audio modules of its BSP), kept until the pack serves this bridge itself.
 //!
 //! Cellular call audio never reaches the application processor: the modem talks to the audio DSP and the DSP to
 //! the codec. The call-audio modules let the DSP copy the call to pseudo ports and mix a PCM into the uplink. For
@@ -30,7 +30,7 @@ pub const CALLER_CAPTURE_PCM: &str = "hw:0,5";
 /// MultiMedia4 playback: mixed into what the caller hears.
 pub const CALL_PLAYBACK_PCM: &str = "hw:0,3";
 
-/// The DSP records and plays in a call only while these are on (patch 0004 of `devices/oneplus6`).
+/// The DSP records and plays in a call only while these are on (call-audio patch 0004 of the OnePlus 6 BSP).
 pub const IN_CALL_SWITCHES: [&str; 3] = [
     "VoiceMMode1 Incall Record Downlink Switch",
     "VoiceMMode1 Incall Record Uplink Switch",

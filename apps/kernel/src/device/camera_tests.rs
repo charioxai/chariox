@@ -1461,10 +1461,10 @@ async fn preview_frame_is_rejected_when_viewfinder_is_closed_or_stopped() {
     );
 }
 
-/// The camera values the OnePlus 6 device pack declares in its manifest (`devices/oneplus6/bundle/devices`).
+/// The camera values the OnePlus 6 device pack declares in its manifest (test copy in `packages/device-interface/fixtures`).
 fn reference_pack_quirks() -> super::camera_linux::CameraQuirks {
     let manifest = crate::device_interface::Manifest::parse(include_bytes!(
-        "../../../../devices/oneplus6/bundle/devices/oneplus6.json"
+        "../../../../packages/device-interface/fixtures/reference-phone.json"
     ))
     .expect("the OnePlus 6 manifest parses");
     let registry = crate::device_interface::DeviceRegistry::empty().with_manifest(manifest);

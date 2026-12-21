@@ -79,20 +79,17 @@ class PolicyTests(unittest.TestCase):
             raise AssertionError(f"Unmapped path {rel_path}")
 
         self.assertEqual(
-            resolve("devices/oneplus6/call-audio/patches/0001-soc-qcom-apr-keep-a-service-registered-when-its-driv.patch"),
-            "GPL-2.0-only",
-        )
-        self.assertEqual(
-            resolve("devices/oneplus6/bundle/ucm2/OnePlus/enchilada/VoiceCall.conf"),
-            "BSD-3-Clause",
-        )
-        self.assertEqual(
-            resolve("devices/oneplus6/bundle/lockdown/squeekboard/us.yaml"),
+            resolve("devices/linux-phone/bundle/lockdown/squeekboard/us.yaml"),
             "GPL-3.0-or-later",
         )
         self.assertEqual(
-            resolve("devices/oneplus6/bundle/lockdown/squeekboard/email/us.yaml"),
+            resolve("devices/linux-phone/bundle/lockdown/squeekboard/email/us.yaml"),
             "GPL-3.0-or-later",
+        )
+        self.assertEqual(resolve("devices/linux-phone/lockdown.sh"), "AGPL-3.0-only")
+        self.assertEqual(
+            resolve("packages/device-interface/fixtures/reference-phone.json"),
+            "MIT OR Apache-2.0",
         )
         self.assertEqual(
             resolve("packages/device-interface/src/lib.rs"),

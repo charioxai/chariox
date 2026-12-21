@@ -17,3 +17,5 @@ it, or just speak the documented JSON, without becoming a work based on the kern
 - `src/fake.rs`, `src/bin/chariox-fake-device-pack.rs`: a fake pack serving every service, for tests and drills
   on machines without the hardware.
 - `schema/`: JSON Schema of the manifest and the message envelope.
+- `fixtures/reference-phone.json`: a test copy of the OnePlus 6 device pack's manifest (the pack owns the real one);
+  the kernel's tests check that it carries the values the kernel had built in.
