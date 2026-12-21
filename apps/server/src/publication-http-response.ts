@@ -42,20 +42,28 @@ export function forwardWorkflowResult(
   }
 }
 
+const VALID_HTTP_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+
 function parseTransportResponse(message: string | undefined | null): { status: number; headers: Record<string, string>; body: unknown } | null {
   if (!message) return null
   try {
-    const parsed = JSON.parse(message) as {
-      kind?: string
-      status?: number
-      headers?: Record<string, string>
-      body?: unknown
+    const parsed = JSON.parse(message) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+    const record = parsed as Record<string, unknown>
+    if (record.kind !== "http_response") return null
+    const status = record.status === undefined ? 200 : record.status
+    if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 599) return null
+    const rawHeaders = record.headers === undefined ? {} : record.headers
+    if (!rawHeaders || typeof rawHeaders !== "object" || Array.isArray(rawHeaders)) return null
+    const headers: Record<string, string> = {}
+    for (const [name, value] of Object.entries(rawHeaders as Record<string, unknown>)) {
+      if (!VALID_HTTP_HEADER_NAME.test(name) || typeof value !== "string" || /[\r\n\0]/.test(value)) return null
+      Object.defineProperty(headers, name, { value, enumerable: true, configurable: true, writable: true })
     }
-    if (parsed.kind !== "http_response") return null
     return {
-      status: parsed.status ?? 200,
-      headers: parsed.headers ?? {},
-      body: parsed.body ?? "",
+      status,
+      headers,
+      body: record.body ?? "",
     }
   } catch {
     return null
