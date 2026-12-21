@@ -19,6 +19,8 @@ export type RegisteredKernelRequest<TResponse> = {
   readonly reject: (error: LocalIpcError) => void
 }
 
+const MAX_TIMEOUT_MS = 2_147_483_647
+
 export class KernelPendingRequestRegistry {
   private readonly pending = new Map<string, PendingKernelRequest>()
 
@@ -31,9 +33,23 @@ export class KernelPendingRequestRegistry {
     maximumWaitMs = timeoutMs,
     socket?: object,
   ): RegisteredKernelRequest<TResponse> {
+    if (typeof requestId !== "string" || !requestId) {
+      throw new Error("requestId must be a non-empty string")
+    }
+    if (this.pending.has(requestId)) {
+      throw new Error(`duplicate pending kernel request: ${requestId}`)
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new Error("timeoutMs must be a non-negative finite number")
+    }
+    if (!Number.isFinite(maximumWaitMs) || maximumWaitMs < 0) {
+      throw new Error("maximumWaitMs must be a non-negative finite number")
+    }
+
+    let entry!: PendingKernelRequest
     const promise = new Promise<TResponse>((resolve, reject) => {
       // Zero disables the response timer for kernel-owned authorization waits.
-      const pending: PendingKernelRequest = {
+      entry = {
         resolve: resolve as (value: unknown) => void,
         reject,
         timeout: null,
@@ -43,19 +59,21 @@ export class KernelPendingRequestRegistry {
         stallTimeoutMs: timeoutMs,
         deadlineMs: Date.now() + Math.max(timeoutMs, maximumWaitMs),
       }
-      this.pending.set(requestId, pending)
-      if (timeoutMs !== 0) this.armTimeout(requestId, pending)
+      this.pending.set(requestId, entry)
+      if (timeoutMs !== 0) this.armTimeout(requestId, entry)
     })
 
     return {
       promise,
       setRelayDecryptResponse: (decryptResponse) => {
-        const pending = this.pending.get(requestId)
-        if (pending) {
-          pending.relayDecryptResponse = decryptResponse
+        if (this.pending.get(requestId) === entry) {
+          entry.relayDecryptResponse = decryptResponse
         }
       },
       reject: (error) => {
+        if (this.pending.get(requestId) !== entry) {
+          return
+        }
         const pending = this.take(requestId)
         if (pending) {
           pending.reject(error)
@@ -81,13 +99,22 @@ export class KernelPendingRequestRegistry {
     }
   }
 
-  private armTimeout(requestId: string, pending: PendingKernelRequest): void {
-    const remainingMs = Math.max(0, pending.deadlineMs - Date.now())
+  private armTimeout(
+    requestId: string,
+    pending: PendingKernelRequest,
+    fireAtMs = Math.min(Date.now() + pending.stallTimeoutMs, pending.deadlineMs),
+  ): void {
+    const remainingMs = Math.max(0, fireAtMs - Date.now())
+    const delayMs = Math.min(remainingMs, MAX_TIMEOUT_MS)
     pending.timeout = setTimeout(() => {
       if (this.pending.get(requestId) !== pending) return
+      if (Date.now() < fireAtMs) {
+        this.armTimeout(requestId, pending, fireAtMs)
+        return
+      }
       this.pending.delete(requestId)
       pending.reject(new LocalIpcError("handle kernel response", "timed out", "request_timeout", true))
-    }, Math.min(pending.stallTimeoutMs, remainingMs))
+    }, delayMs)
   }
 
   take(requestId: string, socket?: object): PendingKernelRequest | null {
