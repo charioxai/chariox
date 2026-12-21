@@ -494,6 +494,7 @@ async fn finished_cleanup_preserves_scheduled_wake() {
     world.ids.insert("wtimer", wtimer.clone());
 
     let store = world.app.lock().await.durable_state_store();
+    let armed_at_ms = crate::session::unix_epoch_ms();
     store
         .agent_lifecycle(Operation::Begin {
             owner: "owner".into(),
@@ -501,7 +502,7 @@ async fn finished_cleanup_preserves_scheduled_wake() {
             agent: wtimer.clone(),
             prompt: "p-timer".into(),
             run: Some("run-timer".into()),
-            now: 1,
+            now: armed_at_ms,
         })
         .unwrap();
     store
@@ -517,10 +518,12 @@ async fn finished_cleanup_preserves_scheduled_wake() {
                 kind: "timer".into(),
                 label: "timer wake-heartbeat".into(),
                 state: String::new(),
-                created_at_ms: 10,
-                verified_at_ms: Some(10),
-                next_due_ms: Some(60_000),
-                interval_ms: Some(60_000),
+                created_at_ms: armed_at_ms,
+                verified_at_ms: Some(armed_at_ms),
+                // Use a real future wall-clock due time so background lifecycle sweeps triggered
+                // by sibling agent deletion do not treat the timer as overdue and fire it.
+                next_due_ms: Some(armed_at_ms + 3_600_000),
+                interval_ms: Some(3_600_000),
                 command: vec![],
                 match_text: None,
                 matched_at_ms: None,
@@ -547,7 +550,7 @@ async fn finished_cleanup_preserves_scheduled_wake() {
             run: "run-timer".into(),
             has_answer: true,
             cancelled: false,
-            now: 30,
+            now: crate::session::unix_epoch_ms(),
         })
         .unwrap()
     else {
@@ -619,7 +622,7 @@ async fn finished_cleanup_preserves_scheduled_wake() {
             agent: wtimer.clone(),
             prompt: "p-cancel".into(),
             run: Some("run-cancel".into()),
-            now: 40,
+            now: crate::session::unix_epoch_ms(),
         })
         .unwrap();
     store
@@ -638,7 +641,7 @@ async fn finished_cleanup_preserves_scheduled_wake() {
             run: "run-cancel".into(),
             has_answer: true,
             cancelled: false,
-            now: 50,
+            now: crate::session::unix_epoch_ms(),
         })
         .unwrap();
     let after_cancel =
