@@ -45,6 +45,28 @@ impl Pack {
     }
 }
 
+/// Runs an async socket test on its own runtime, bounded twice: a watchdog ends the process with the test's name
+/// and its last step if the test hangs, and the runtime's blocking threads get 10 s to finish at the end.
+fn run_bounded<F: std::future::Future<Output = ()>>(name: &'static str, test: F) {
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if finished.recv_timeout(Duration::from_secs(120)).is_err() {
+            eprintln!("device_interface test `{name}` hung for 120 s; ending the test process");
+            std::process::abort();
+        }
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    runtime.block_on(test);
+    eprintln!("device_interface test `{name}`: body done");
+    runtime.shutdown_timeout(Duration::from_secs(10));
+    eprintln!("device_interface test `{name}`: runtime down");
+    let _ = done.send(());
+}
+
 /// One step of an async test, bounded: a hang fails the test and names the step.
 async fn step<T>(name: &str, work: impl std::future::Future<Output = T>) -> T {
     eprintln!("device_interface test step: {name}");
@@ -219,32 +241,37 @@ fn a_missing_pack_is_unreachable_and_an_unserved_method_is_unsupported() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn telephony_over_the_socket_places_answers_and_ends_calls() {
-    let pack = Pack::all();
-    let backend = SocketModemBackend::new(pack.client(Service::Telephony));
-    let modems = backend.list_modems().await.unwrap();
-    assert_eq!(modems.len(), 1);
-    assert!(modems[0].voice_capable);
-    assert_eq!(modems[0].state, "registered");
-    let placed = backend
-        .create_and_start_call("0", "+15550001111")
-        .await
-        .unwrap();
-    assert_eq!(placed.state, ModemCallState::Dialing);
-    let incoming = pack.fake().ring_in("+15550002222");
-    let calls = backend.list_calls("0").await.unwrap();
-    assert_eq!(calls.len(), 2);
-    let accepted = backend.accept_call("0", &incoming).await.unwrap();
-    assert_eq!(accepted.state, ModemCallState::Active);
-    backend.send_dtmf("0", &incoming, "12#").await.unwrap();
-    assert!(backend.send_dtmf("0", &incoming, "x").await.is_err());
-    backend.hangup_call("0", &incoming).await.unwrap();
-    backend.hangup_call("0", &placed.id).await.unwrap();
-    assert!(backend.list_calls("0").await.unwrap().is_empty());
-    assert_eq!(
-        pack.fake().state().dtmf,
-        [(incoming.clone(), "12#".to_string())]
+#[test]
+fn telephony_over_the_socket_places_answers_and_ends_calls() {
+    run_bounded(
+        "telephony_over_the_socket_places_answers_and_ends_calls",
+        async {
+            let pack = Pack::all();
+            let backend = SocketModemBackend::new(pack.client(Service::Telephony));
+            let modems = backend.list_modems().await.unwrap();
+            assert_eq!(modems.len(), 1);
+            assert!(modems[0].voice_capable);
+            assert_eq!(modems[0].state, "registered");
+            let placed = backend
+                .create_and_start_call("0", "+15550001111")
+                .await
+                .unwrap();
+            assert_eq!(placed.state, ModemCallState::Dialing);
+            let incoming = pack.fake().ring_in("+15550002222");
+            let calls = backend.list_calls("0").await.unwrap();
+            assert_eq!(calls.len(), 2);
+            let accepted = backend.accept_call("0", &incoming).await.unwrap();
+            assert_eq!(accepted.state, ModemCallState::Active);
+            backend.send_dtmf("0", &incoming, "12#").await.unwrap();
+            assert!(backend.send_dtmf("0", &incoming, "x").await.is_err());
+            backend.hangup_call("0", &incoming).await.unwrap();
+            backend.hangup_call("0", &placed.id).await.unwrap();
+            assert!(backend.list_calls("0").await.unwrap().is_empty());
+            assert_eq!(
+                pack.fake().state().dtmf,
+                [(incoming.clone(), "12#".to_string())]
+            );
+        },
     );
 }
 
@@ -265,49 +292,59 @@ fn telephony_events_reach_the_kernel() {
     assert_eq!(event, wire::services::telephony::EVENT_CALLS);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_call_service_on_a_pack_answers_bridges_and_hangs_up() {
-    let pack = Pack::all();
-    let dir = tempfile::tempdir().unwrap();
-    let service = CallService::with_parts(
-        dir.path().to_path_buf(),
-        std::sync::Arc::new(SocketModemBackend::new(pack.client(Service::Telephony))),
-        std::sync::Arc::new(SocketCallAudioBridge::new(pack.client(Service::Audio))),
-    );
-    service
-        .update_policy(CallPolicy {
-            inbound_mode: InboundCallMode::AutoAnswerAllowed,
-            allowed_numbers: vec!["+1 (415) 555-0101".to_string()],
-            ..CallPolicy::default()
-        })
-        .unwrap();
-    let incoming = pack.fake().ring_in("+14155550101");
-    let outcome = step(
-        "handle the incoming call",
-        service.handle_incoming_call("0", &incoming, 10 * 60),
-    )
-    .await
-    .unwrap();
-    let IncomingCallOutcome::Answered { call, bridge } = outcome else {
-        panic!("expected an answered call, got {outcome:?}");
-    };
-    assert_eq!(call.state, ModemCallState::Active);
-    assert_eq!(bridge.playback_target, format!("fake:playback/{incoming}"));
-    assert_eq!(
-        bridge.call_audio_mode,
-        crate::calls::CallAudioModeState::Call
-    );
-    step("keypad tones", service.send_dtmf("0", &incoming, "5"))
-        .await
-        .unwrap();
-    step("hang up", service.hangup_call("0", &incoming))
-        .await
-        .unwrap();
-    let state = pack.fake().state();
-    assert!(state.calls.is_empty());
-    assert_eq!(
-        state.audio_log,
-        [format!("start {incoming}"), format!("stop {incoming}")]
+#[test]
+fn a_call_service_on_a_pack_answers_bridges_and_hangs_up() {
+    run_bounded(
+        "a_call_service_on_a_pack_answers_bridges_and_hangs_up",
+        async {
+            eprintln!("device_interface test: listening");
+            let pack = Pack::all();
+            let dir = tempfile::tempdir().unwrap();
+            eprintln!("device_interface test: building the call service");
+            let service = CallService::with_parts(
+                dir.path().to_path_buf(),
+                std::sync::Arc::new(SocketModemBackend::new(pack.client(Service::Telephony))),
+                std::sync::Arc::new(SocketCallAudioBridge::new(pack.client(Service::Audio))),
+            );
+            service
+                .update_policy(CallPolicy {
+                    inbound_mode: InboundCallMode::AutoAnswerAllowed,
+                    allowed_numbers: vec!["+1 (415) 555-0101".to_string()],
+                    ..CallPolicy::default()
+                })
+                .unwrap();
+            eprintln!("device_interface test: ringing");
+            let incoming = pack.fake().ring_in("+14155550101");
+            let outcome = step(
+                "handle the incoming call",
+                service.handle_incoming_call("0", &incoming, 10 * 60),
+            )
+            .await
+            .unwrap();
+            let IncomingCallOutcome::Answered { call, bridge } = outcome else {
+                panic!("expected an answered call, got {outcome:?}");
+            };
+            assert_eq!(call.state, ModemCallState::Active);
+            assert_eq!(bridge.playback_target, format!("fake:playback/{incoming}"));
+            assert_eq!(
+                bridge.call_audio_mode,
+                crate::calls::CallAudioModeState::Call
+            );
+            step("keypad tones", service.send_dtmf("0", &incoming, "5"))
+                .await
+                .unwrap();
+            step("hang up", service.hangup_call("0", &incoming))
+                .await
+                .unwrap();
+            let state = pack.fake().state();
+            assert!(state.calls.is_empty());
+            assert_eq!(
+                state.audio_log,
+                [format!("start {incoming}"), format!("stop {incoming}")]
+            );
+            drop(state);
+            eprintln!("device_interface test: body done, dropping");
+        },
     );
 }
 
@@ -351,26 +388,31 @@ fn call_audio_over_the_socket_routes_hands_over_and_plays_feedback() {
     assert_eq!(state.feedback[0].event, "phone-incoming-call");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sms_over_the_socket_sends_lists_deletes_and_delivers_new_texts() {
-    let pack = Pack::all();
-    let backend = crate::messages::sms_backend::sms_backend_for(&pack.registry());
-    assert!(backend.sms_capable_hint());
-    assert!(backend.status().await.unwrap().sms_capable);
-    let handle = backend.send_sms("+15550004444", "hello").await.unwrap();
-    assert_eq!(handle, "out/1");
-    let mut incoming = backend.subscribe_incoming().await.unwrap().unwrap();
-    pack.fake().receive_sms("+15550005555", "hi there");
-    let received = tokio::time::timeout(Duration::from_secs(5), incoming.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(received.text, "hi there");
-    let listed = backend.list_received().await.unwrap();
-    assert_eq!(listed.len(), 1);
-    backend.delete_sms(&listed[0].dbus_path).await.unwrap();
-    assert!(backend.list_received().await.unwrap().is_empty());
-    assert_eq!(pack.fake().state().sent[0].text, "hello");
+#[test]
+fn sms_over_the_socket_sends_lists_deletes_and_delivers_new_texts() {
+    run_bounded(
+        "sms_over_the_socket_sends_lists_deletes_and_delivers_new_texts",
+        async {
+            let pack = Pack::all();
+            let backend = crate::messages::sms_backend::sms_backend_for(&pack.registry());
+            assert!(backend.sms_capable_hint());
+            assert!(backend.status().await.unwrap().sms_capable);
+            let handle = backend.send_sms("+15550004444", "hello").await.unwrap();
+            assert_eq!(handle, "out/1");
+            let mut incoming = backend.subscribe_incoming().await.unwrap().unwrap();
+            pack.fake().receive_sms("+15550005555", "hi there");
+            let received = tokio::time::timeout(Duration::from_secs(5), incoming.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received.text, "hi there");
+            let listed = backend.list_received().await.unwrap();
+            assert_eq!(listed.len(), 1);
+            backend.delete_sms(&listed[0].dbus_path).await.unwrap();
+            assert!(backend.list_received().await.unwrap().is_empty());
+            assert_eq!(pack.fake().state().sent[0].text, "hello");
+        },
+    );
 }
 
 #[test]
