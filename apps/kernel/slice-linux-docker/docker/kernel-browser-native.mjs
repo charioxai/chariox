@@ -56,12 +56,12 @@ export class LinuxCapture {
  constructor({size=geometry,pageWindow,display,pid,connection,sessionId,tab,scale,hostScale=1,policy,browser,screenshot,allowed,frames,attestation=null,followsDocument=false,timing=()=>{}}){
   Object.assign(this,{size,pageWindow,display,pid,connection,sessionId,tab,scale,hostScale,policy,browser,screenshot,allowed,frames,attestation,followsDocument,timing});this.followers=new Set();this.native=true;this.listeners=new Set();this.closed=false;this.attested=false;this.regionRevision=0;this.changedAt=performance.now();this.motionStreak=0;this.ignoreIdleUntil=-Infinity;
  }
- subscribe(fn){this.listeners.add(fn);return()=>this.listeners.delete(fn)}
+ subscribe(fn){if(this.closed)return()=>{};this.listeners.add(fn);return()=>this.listeners.delete(fn)}
  async createRasterPool(){return mkdtemp(path.join(nativeWorkerResource()?.root??this.display.root,'raster-'));}
  valid(){return !this.closed&&this.connection?.isOpen?.()!==false&&ownsDisplay(this.display)&&this.allowed(this.policy)}
  rejected(reason){this.nativeWorker?.rejected?.(reason);}
  onCdp(m){
-  if(m.method==='Chariox.browserDisconnected'||m.method==='Target.detachedFromTarget'&&m.params?.sessionId===this.sessionId||m.method==='Target.targetDestroyed'&&m.params?.targetId===this.tab?.target_id||m.sessionId===this.sessionId&&m.method==='Inspector.detached'){this.rejected('stale_document');this.fence();return;}
+  if(m.method==='Chariox.browserDisconnected'||m.method==='Target.detachedFromTarget'&&m.params?.sessionId===this.sessionId||(m.method==='Target.targetDestroyed'||m.method==='Target.targetCrashed')&&m.params?.targetId===this.tab?.target_id||m.sessionId===this.sessionId&&(m.method==='Inspector.detached'||m.method==='Inspector.targetCrashed')){this.rejected('stale_document');this.fence();return;}
   if(m.sessionId===this.sessionId&&m.method==='Page.frameNavigated'&&!m.params?.frame?.parentId){
    if(this.latest||this.pending||this.publishingRaw)this.rejected('stale_document');
    const loaderId=m.params?.frame?.loaderId;
@@ -128,9 +128,9 @@ export class LinuxCapture {
   const hold={document:documentId,at:performance.timeOrigin+performance.now(),prevSample};hold.timer=setTimeout(()=>this.endPaintHold(hold),PAINT_HOLD_MS);hold.timer.unref?.();this.paintHold=hold;
   this.retireFrames();
   this.timing('native_followed frame_navigated',performance.timeOrigin+performance.now());
-  for(const fn of this.followers)fn(documentId);
+  for(const fn of [...this.followers])fn(documentId);
  }
- onDocument(fn){this.followers.add(fn);return()=>this.followers.delete(fn);}
+ onDocument(fn){if(this.closed)return()=>{};this.followers.add(fn);return()=>this.followers.delete(fn);}
  endPaintHold(hold){
   if(this.paintHold!==hold)return;
   clearTimeout(hold.timer);clearTimeout(hold.recheck);this.paintHold=null;this.paintedAt=performance.timeOrigin+performance.now();
@@ -181,7 +181,9 @@ export class LinuxCapture {
    // real pages); retry a bounded number of times instead of refusing.
    this.regions=new NativeRegionProtection(this.connection,this.sessionId,{policy:this.policy,browser:this.browser,tab:this.tab,scale:this.scale,record:reason=>this.timing('region_frame_masked '+reason,performance.timeOrigin+performance.now())});
    for(let attempt=0;;attempt++){try{await this.regions.refresh();break}catch(error){if(attempt>=4||!/region fence retired/.test(error?.message??''))throw error;}}
-   this.poolRoot=await this.createRasterPool();
+   const poolRoot=await this.createRasterPool();
+   if(this.closed){await rm(poolRoot,{recursive:true,force:true});throw Error('native attestation retired');}
+   this.poolRoot=poolRoot;
    await startNativeReadback(this,readback);
    if(!await this.waitForCurrentSample())throw nativeReadbackFailure(this,'MD-DISPLAY: native readback unavailable');
    this.phase='attestation';await this.admitSurface();
@@ -294,7 +296,7 @@ export class LinuxCapture {
    this.latest={raw,revision,signature:raw.signature,data_base64:raw.signature,width:raw.width,height:raw.height,serial:raw.serial,captured_ms:raw.captured_ms,published_ms:performance.timeOrigin+performance.now(),motion:true,tab_id:this.tab.tab_id,document_id:this.tab.document_id};
    this.publishingRaw=null;
    this.timing.event?.('native_frame_published',{at:raw.captured_ms,source_kind:this.captureKind??0,width:raw.width,height:raw.height,serial:raw.serial});
-   if(this.attested)for(const fn of this.listeners)fn(this.latest);
+   if(this.attested)for(const fn of [...this.listeners])fn(this.latest);
   }}catch(error){this.timing(`native_publish_failed ${String(error?.message).replace(/[^a-z_ -]/gi,'').slice(0,60)}`,performance.timeOrigin+performance.now());this.fence()}finally{this.publishingRaw?.release?.();this.publishingRaw=null;this.publishing=false}
  }
  // MP-08/MP-10: notch wheel input on the owned private X display (native
@@ -364,8 +366,11 @@ export class LinuxCapture {
  pause(){} resume(){} // CDP exact reads do not mutate the native display.
  async close(){this.fence();return this.closing}
  async cleanup(){
-  this.off?.();this.nativeWorker?.close();const child=this.child;this.child=null;
-  await closeDisplayChild(child,1000);
-  if(this.poolRoot){await rm(this.poolRoot,{recursive:true,force:true});this.poolRoot=null}
+  const off=this.off;this.off=null;off?.();
+  this.nativeWorker?.close();
+  const child=this.child;this.child=null;
+  const poolRoot=this.poolRoot;this.poolRoot=null;
+  try{await closeDisplayChild(child,1000);}
+  finally{if(poolRoot)await rm(poolRoot,{recursive:true,force:true});}
  }
 }
