@@ -255,7 +255,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const assistantsController = providedAssistants ?? ownedAssistantsController!
   const assistantRows = useStore(assistantsController.rows)
   const assistantMachinesRef = useRef<readonly { readonly id: KernelId; readonly name: string }[]>([])
-  const nextAssistantMachines = useMemo(() => outline.map(kernel => ({ id: kernel.id, name: kernel.name })), [outline])
+  const nextAssistantMachines = useMemo(() => kernelChoicesOutline.map(kernel => ({ id: kernel.id, name: kernel.name })), [kernelChoicesOutline])
   if (nextAssistantMachines.length !== assistantMachinesRef.current.length || nextAssistantMachines.some((m, i) => m.id !== assistantMachinesRef.current[i]!.id || m.name !== assistantMachinesRef.current[i]!.name)) {
     assistantMachinesRef.current = nextAssistantMachines
   }
@@ -295,7 +295,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const topInset = phone?.height
   const localKernelId = local ?? (phone?.machine as KernelId | undefined) ?? null
   const handset = compact && topInset ? localKernelId : null
-  const rawSelectedMachine = useSelectedMachineState(storage, shellPrincipal, outline, localKernelId, !!handset)
+  const rawSelectedMachine = useSelectedMachineState(storage, shellPrincipal, kernelChoicesOutline, localKernelId, !!handset)
   const change = session.status === "ready" ? session.change : null
   const selectMachine = useCallback((id: KernelId) => {
     rawSelectedMachine.select(id)
@@ -487,7 +487,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const { inviteUnavailable, dismissInvite } = useStartupTarget({ href, ready: session.status === "ready", navigator, outline, directoryLoading: directory.state === "loading", invites, openRoom, openWorkflow: workflow => change?.(state => openWorkflowWindow(state, { id: "", title: workflow.title, kernel: workflow.kernelId, roomId: workflow.sessionId, workflowId: workflow.workflowId })), announce, openSettings, leaveAddress: () => host.ownerDocument.defaultView?.history.replaceState(null, "", "/terminal") })
   const firstScreen = useRef(false)
   const noKernels = directory.state === "ready" && outline.length === 0
-  const listing = useMemo(() => ({ directory: directory.state === "loading", kernels: new Set(outline.filter(kernel => kernel.roomList.state === "loading" && (kernel.connectivity.state === "unknown" || kernel.connectivity.state === "connecting" || kernel.connectivity.state === "connected")).map(kernel => kernel.id)) }), [directory.state, outline])
+  const listing = useMemo(() => ({ directory: directory.state === "loading", kernels: new Set(kernelChoicesOutline.filter(kernel => kernel.roomList.state === "loading" && (kernel.connectivity.state === "unknown" || kernel.connectivity.state === "connecting" || kernel.connectivity.state === "connected")).map(kernel => kernel.id)) }), [directory.state, kernelChoicesOutline])
   const hasEnrollment = Boolean(machineEnrollment) || hasContributedEnrollment(extensions)
   useEffect(() => {
     if (!hasEnrollment || !noKernels || session.status !== "ready" || firstScreen.current) return
@@ -1128,7 +1128,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
           onOpenBrowserTab={openAssistantBrowserTab}
           onSelect={onSelectPhoneAssistant}
           onClose={onClosePhoneAssistant} />}
-      {ownerViewTab && <Suspense fallback={null}><LazyOwnerViewIndicator tabIdentity={ownerViewTab} navigator={navigator} kernelIds={outline.filter(kernel => kernel.availability.listed).map(kernel => kernel.id).join("\n")} principal={session.status === "ready" ? session.principal : null} host={host} /></Suspense>}
+      {ownerViewTab && <Suspense fallback={null}><LazyOwnerViewIndicator tabIdentity={ownerViewTab} navigator={navigator} kernelIds={kernelChoicesOutline.filter(kernel => kernel.availability.listed).map(kernel => kernel.id).join("\n")} principal={session.status === "ready" ? session.principal : null} host={host} /></Suspense>}
       {compact && !popouts.child ? <PhoneBarSlot key={desk?.id} desk={desk} frame={phoneFrame} name={shown && desk ? deskName(shown, desk) : "Desk"} totals={totals}
         cameraIndicator={phoneCameraIndicator}
         agentPresence={phoneAgentPresence}

@@ -137,6 +137,7 @@ export function sameOutlineKernelChoices(prev: readonly OutlineKernel[], next: r
       || a.availability.machineUp !== b.availability.machineUp
       || a.availability.shown !== b.availability.shown
       || a.availability.listed !== b.availability.listed
+      || a.roomList.state !== b.roomList.state
       || kernelConnectivitySignature(a.connectivity) !== kernelConnectivitySignature(b.connectivity)
     ) return false
   }

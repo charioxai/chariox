@@ -10951,3 +10951,38 @@ test("1394 Wave 108: remove last :has() from phoneShellStyles, browser tab divid
     host.remove()
   }
 })
+
+test("1394 Wave 109: sameOutlineKernelChoices tracks roomList.state and root selectedMachine, listing, assistantMachines, and ownerViewIndicator consume kernelChoicesOutline", async () => {
+  const { sameOutlineKernelChoices } = await import("./kernel-status.js")
+  const { readFileSync } = await import("node:fs")
+
+  const baseKernel = {
+    id: "k1",
+    name: "Phone",
+    machineName: "oneplus6",
+    lastSeenAt: 1000,
+    heartbeatAt: 1000,
+    connectivity: { state: "connected", protocol: 1041 },
+    connectivityLabel: "Connected",
+    machinePresence: "online",
+    availability: { machineUp: true, shown: true, listed: true },
+    roomList: { state: "loading" },
+    unreadAgentCount: 0,
+    projects: [],
+  } as unknown as Parameters<typeof sameOutlineKernelChoices>[0][number]
+
+  assert.equal(sameOutlineKernelChoices([baseKernel], [{ ...baseKernel, roomList: { state: "ready" } }]), false)
+  assert.equal(
+    sameOutlineKernelChoices(
+      [{ ...baseKernel, roomList: { state: "ready" } }],
+      [{ ...baseKernel, roomList: { state: "ready" }, unreadAgentCount: 5, projects: [{ id: "p1", name: "P1", rooms: [] }] as never }],
+    ),
+    true,
+  )
+
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /useSelectedMachineState\(storage, shellPrincipal, kernelChoicesOutline, localKernelId, !!handset\)/)
+  assert.match(indexSource, /kernelChoicesOutline\.map\(kernel => \(\{ id: kernel\.id, name: kernel\.name \}\)\)/)
+  assert.match(indexSource, /kernelChoicesOutline\.filter\(kernel => kernel\.roomList\.state === "loading"/)
+  assert.match(indexSource, /kernelIds=\{kernelChoicesOutline\.filter\(kernel => kernel\.availability\.listed\)/)
+})
