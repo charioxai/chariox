@@ -204,3 +204,33 @@ test("row 1430: status and append_audio pass bounded timeouts, replace reconnect
   assert.equal(opens, 3, "link that failed with kernelUnreachable must be dropped for next attempt")
   assert.equal(link2.closed(), true)
 })
+
+test("KernelDictation.setLanguages sends bilingual EN/ES selection and clears stale problems", async () => {
+  const { link, commands } = dictationLink(command => ({
+    Dictation: {
+      result: {
+        event: "status",
+        status: {
+          configured: true,
+          key_state: "not_required",
+          service: "local",
+          vault_key: null,
+          model_id: "parakeet-tdt-0.6b-v3-int8",
+          model_size_bytes: 5,
+          languages: command.languages ?? ["en"],
+          auto_detect: command.auto_detect ?? false,
+          languages_chosen: true,
+          model: { state: "ready" },
+        },
+      },
+    },
+  }))
+  const dictation = startKernelDictation(() => link)
+  dictation.setProblem("prompt", "previous dictation issue")
+  const updated = await dictation.setLanguages(kernel, ["en", "es"], false)
+  assert.deepEqual(commands, [{ op: "set_languages", languages: ["en", "es"], auto_detect: false }])
+  assert.deepEqual(updated.languages, ["en", "es"])
+  assert.equal(updated.autoDetect, false)
+  assert.equal(updated.languagesChosen, true)
+  assert.deepEqual(dictation.problems.get(), {})
+})

@@ -54,6 +54,7 @@ export interface KernelDictation {
   readonly problems: Store<Readonly<Record<string, string | null>>>
   setProblem(target: string, message: string | null): void
   setService(kernelId: KernelId, service: DictationProvider | null): Promise<DictationStatus>
+  setLanguages(kernelId: KernelId, languages: readonly string[], autoDetect: boolean): Promise<DictationStatus>
   saveKey(kernelId: KernelId, vaultKey: string, value: string): Promise<DictationStatus>
   status(kernelId: KernelId): Promise<DictationStatus>
   downloadModel(kernelId: KernelId): Promise<DictationStatus>
@@ -95,6 +96,7 @@ export function startKernelDictation(open: (kernelId: KernelId) => KernelLink): 
     problems,
     setProblem: (target, message) => problems.update(current => ({ ...current, [target]: message })),
     setService: (kernelId, service) => use(kernelId, async calls => { const status = await calls.setService(service); problems.update(() => ({})); return status }),
+    setLanguages: (kernelId, languages, autoDetect) => use(kernelId, async calls => { const status = await calls.setLanguages(languages, autoDetect); problems.update(() => ({})); return status }),
     saveKey: (kernelId, vaultKey, value) => use(kernelId, calls => calls.saveKey(vaultKey, value)),
     status: kernelId => use(kernelId, calls => calls.status()),
     downloadModel: kernelId => use(kernelId, calls => calls.downloadModel()),

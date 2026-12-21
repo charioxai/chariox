@@ -41,6 +41,62 @@ const dictationLabel = (status: DictationStatus | null): string => {
   }
 }
 
+const languageNames: Readonly<Record<string, string>> = {
+  en: "English",
+  es: "Spanish",
+  fr: "French",
+  de: "German",
+  pt: "Portuguese",
+  it: "Italian",
+  nl: "Dutch",
+  sv: "Swedish",
+  da: "Danish",
+  no: "Norwegian",
+  fi: "Finnish",
+  pl: "Polish",
+  cs: "Czech",
+  ro: "Romanian",
+  hu: "Hungarian",
+  tr: "Turkish",
+  ja: "Japanese",
+  zh: "Chinese",
+  ko: "Korean",
+  ru: "Russian",
+  ar: "Arabic",
+}
+
+const languagePresets: readonly { readonly value: string; readonly label: string }[] = [
+  { value: "en,es", label: "English + Spanish" },
+  { value: "auto", label: "Detect any language" },
+  { value: "en", label: "English" },
+  { value: "es", label: "Spanish" },
+  { value: "fr", label: "French" },
+  { value: "de", label: "German" },
+  { value: "pt", label: "Portuguese" },
+  { value: "it", label: "Italian" },
+]
+
+const languageValueOf = (status: Pick<DictationStatus, "languages" | "autoDetect"> | null): string => {
+  if (!status) return ""
+  if (status.autoDetect) return "auto"
+  const normalized = status.languages.map(code => code.trim().toLowerCase()).filter(Boolean)
+  if (normalized.length === 2 && normalized.includes("en") && normalized.includes("es")) return "en,es"
+  return normalized.join(",")
+}
+
+const languageLabelOf = (codes: readonly string[], autoDetect: boolean): string => {
+  if (autoDetect) return "Detect any language"
+  const normalized = codes.map(code => code.trim().toLowerCase()).filter(Boolean)
+  if (normalized.length === 0) return "English"
+  return normalized.map(code => languageNames[code] ?? code.toUpperCase()).join(" + ")
+}
+
+const languageOptionsFor = (status: Pick<DictationStatus, "languages" | "autoDetect"> | null) => {
+  const currentValue = languageValueOf(status)
+  if (!currentValue || languagePresets.some(option => option.value === currentValue)) return languagePresets
+  return [{ value: currentValue, label: languageLabelOf(status?.languages ?? [], Boolean(status?.autoDetect)) }, ...languagePresets]
+}
+
 const voiceLabel = (status: VoiceStatus | null): string => {
   if (!status?.configured) return "Not set up"
   switch (status.service) {
@@ -107,6 +163,7 @@ function KernelSettings({ dictation, vaults, kernel, focus }: { readonly dictati
   const kernelId = kernel.id
   const { status, unreadable, setStatus, pause, refresh } = useSpeechStatus(dictation, kernelId, "dictation.status")
   const [predictedService, setPredictedService] = useState<{ readonly configured: boolean; readonly service: DictationProvider | null } | null>(null)
+  const [predictedLanguages, setPredictedLanguages] = useState<{ readonly languages: readonly string[]; readonly autoDetect: boolean; readonly languagesChosen: boolean } | null>(null)
   const [busy, setBusy] = useState(false)
   const [replace, setReplace] = useState(false)
   const select = useRef<HTMLButtonElement | null>(null)
@@ -136,6 +193,27 @@ function KernelSettings({ dictation, vaults, kernel, focus }: { readonly dictati
     failureMessage: "Couldn’t change dictation provider",
     failureDetails: () => ({ machineName: kernel.name, revertedTo: dictationLabel(statusRef.current) }),
   })
+  const chooseLanguages = useOptimisticAction<[{ readonly languages: readonly string[]; readonly autoDetect: boolean }], DictationStatus>("dictation.languages", {
+    apply: next => {
+      pause()
+      setPredictedLanguages({ languages: next.languages, autoDetect: next.autoDetect, languagesChosen: true })
+      return () => {
+        if (alive.current) { setPredictedLanguages(null); refresh() }
+      }
+    },
+    send: next => dictation.setLanguages(kernelId, next.languages, next.autoDetect),
+    onConfirmed: confirmed => {
+      if (!alive.current) return
+      setStatus(confirmed)
+      setPredictedLanguages(null)
+      refresh()
+    },
+    failureMessage: "Couldn’t change dictation languages",
+    failureDetails: () => ({
+      machineName: kernel.name,
+      revertedTo: languageLabelOf(statusRef.current?.languages ?? ["en"], Boolean(statusRef.current?.autoDetect)),
+    }),
+  })
   const perform = async (work: () => Promise<DictationStatus>, failureMessage: string) => {
     if (busy) return
     pause()
@@ -154,12 +232,30 @@ function KernelSettings({ dictation, vaults, kernel, focus }: { readonly dictati
   }
   // A kernel that cannot answer has no setup to wait for or choose.
   if (!status && unreadable) return null
-  const activeStatus = status && predictedService ? { ...status, configured: predictedService.configured, service: predictedService.service } : status
+  const activeStatus = status
+    ? {
+      ...status,
+      ...(predictedService ? { configured: predictedService.configured, service: predictedService.service } : {}),
+      ...(predictedLanguages ?? {}),
+    }
+    : status
   const service = activeStatus?.configured ? activeStatus.service : ""
+  const languageValue = languageValueOf(activeStatus)
+  const languageOptions = languageOptionsFor(activeStatus)
+  const selectLanguages = (value: string) => {
+    const current = activeStatus?.languages.length ? activeStatus.languages : ["en"]
+    if (value === "auto") {
+      void chooseLanguages.run({ languages: current, autoDetect: true })
+      return
+    }
+    const next = value.split(",").map(code => code.trim().toLowerCase()).filter(Boolean)
+    if (next.length > 0) void chooseLanguages.run({ languages: next, autoDetect: false })
+  }
   return <>
     <ChoiceRow label="Dictation" value={service ?? ""} buttonRef={select} disabled={!status || busy} options={[
       { value: "", label: status ? "Not set up" : "Checking dictation…" }, { value: "local", label: "On this machine" }, { value: "openai", label: "OpenAI" }, { value: "elevenlabs", label: "ElevenLabs" },
     ]} change={value => { void chooseService.run(value ? value as DictationProvider : null) }} />
+    {activeStatus?.configured ? <ChoiceRow label="Dictation languages" value={languageValue} note={!activeStatus.languagesChosen && !activeStatus.autoDetect ? "device default" : undefined} disabled={!status || busy} options={languageOptions} change={selectLanguages} /> : null}
     {!status ? <div className="status-row" role="status">Checking dictation…</div> : null}
     {activeStatus?.configured && activeStatus.service === "local" ? <>
       {activeStatus.model.state === "ready" ? <div className="status-row" role="status"><Icon name="mic" /><span>Speech model downloaded ({formatSize(activeStatus.modelSizeBytes)})</span></div>

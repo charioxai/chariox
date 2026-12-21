@@ -15,6 +15,7 @@ const marks: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   Account: { "data-call-agent-account": "" },
   "Prompt for": { "data-call-agent-prompt-target": "" },
   Dictation: { "data-dictation-service": "" },
+  "Dictation languages": { "data-dictation-languages": "" },
   "Speech output": { "data-voice-service": "" },
   "Default remote jobs": { "data-offload-default-policy-choice": "" },
   "Machine acquisition": { "data-machine-acquisition-choice": "" },
