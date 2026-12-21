@@ -1,16 +1,34 @@
 import type { FastifyRequest } from "fastify"
 
-const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/i
+const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i
+const DUPLICATE_HEADER = Symbol("duplicate-header")
 
-const header = (request: FastifyRequest, name: string) => {
+function isValidLoopbackHost(host: string): boolean {
+  const match = LOOPBACK_HOST.exec(host)
+  if (!match) return false
+  const port = match[2]
+  if (port === undefined) return true
+  if (/^0\d/.test(port)) return false
+  const numericPort = Number(port)
+  return Number.isInteger(numericPort) && numericPort >= 1 && numericPort <= 65535
+}
+
+const singleHeader = (request: FastifyRequest, name: string): string | undefined | typeof DUPLICATE_HEADER => {
   const value = request.headers[name]
-  return Array.isArray(value) ? value[0] : value
+  if (Array.isArray(value)) {
+    return value.length === 1 ? value[0] : DUPLICATE_HEADER
+  }
+  return value
 }
 
 export function invokesTrigger(request: FastifyRequest, base: string): boolean {
-  if (request.method === "POST") return true
+  const method = request.method.toUpperCase()
+  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") return true
   const path = request.url.split("?")[0]
-  return request.method === "GET" && path === base && Object.hasOwn(request.query as Record<string, unknown>, "prompt")
+  const query = request.query
+  return method === "GET"
+    && path === base
+    && Boolean(query && typeof query === "object" && !Array.isArray(query) && Object.hasOwn(query as Record<string, unknown>, "prompt"))
 }
 
 /**
@@ -21,12 +39,13 @@ export function invokesTrigger(request: FastifyRequest, base: string): boolean {
  * Returns the refusal reason, or null to let the request through.
  */
 export function foreignRequestReason(request: FastifyRequest, base: string): string | null {
-  const host = header(request, "host")
-  if (!host || !LOOPBACK_HOST.test(host)) return "foreign host"
-  const origin = header(request, "origin")
-  if (origin !== undefined && origin !== `http://${host}`) return "foreign origin"
-  const site = header(request, "sec-fetch-site")
+  const host = singleHeader(request, "host")
+  if (typeof host !== "string" || !isValidLoopbackHost(host)) return "foreign host"
+  const origin = singleHeader(request, "origin")
+  if (origin === DUPLICATE_HEADER || (origin !== undefined && origin !== `http://${host}`)) return "foreign origin"
+  const site = singleHeader(request, "sec-fetch-site")
+  if (site === DUPLICATE_HEADER) return "cross-site fetch"
   if (site === undefined || site === "same-origin" || site === "none") return null
   if (invokesTrigger(request, base)) return "cross-site invocation"
-  return header(request, "sec-fetch-mode") === "navigate" ? null : "cross-site fetch"
+  return singleHeader(request, "sec-fetch-mode") === "navigate" ? null : "cross-site fetch"
 }
