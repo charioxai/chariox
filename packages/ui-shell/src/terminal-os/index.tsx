@@ -296,7 +296,8 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     if (change && selectedUpdateKernel) change(current => switchShellMachine(current, selectedUpdateKernel))
   }, [change, selectedUpdateKernel])
   const settingsUpdateBadgeCount = componentUpdates.countForKernel(selectedUpdateKernel)
-  const badges = useMemo(() => ({ notifications: waitingCount(inbox), settings: settingsUpdateBadgeCount, messages: messagesUnread }), [inbox, settingsUpdateBadgeCount, messagesUnread])
+  const notificationsBadgeCount = waitingCount(inbox)
+  const badges = useMemo(() => ({ notifications: notificationsBadgeCount, settings: settingsUpdateBadgeCount, messages: messagesUnread }), [notificationsBadgeCount, settingsUpdateBadgeCount, messagesUnread])
   const dismissNotice = useCallback((entry: InboxEntry) => inboxCardState.change.run([entry], { dismiss: true }), [inboxCardState.change])
   const personNotices = usePersonNotices(inbox, dismissNotice)
   const browserLinkNonce = useRef(Date.now())
@@ -403,7 +404,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     })
   }, [])
   const agentsPanel = useAgentsPanel(layout, compact, shellPrincipal, panelOverlay)
-  const totals = usePersonAgentTotals(navigator)
+  const totals = usePersonAgentTotals(navigator, { outline, kernels })
   const startButton = useCallback(() => host.querySelector<HTMLElement>(".shell[data-phone-window=true] [data-window-start], [data-dock-start]"), [host])
   const selectedMachineRef = useRef(selectedMachine)
   selectedMachineRef.current = selectedMachine

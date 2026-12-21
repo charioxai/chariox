@@ -9339,3 +9339,166 @@ test("1394 Wave 89: ShellToasts, ShellPasskeyPopup, and useWaitingAssistantSessi
   assert.equal(waitingCommits, afterAdded, "WaitingConsumer must not commit on remainingMs countdown ticks or listed changes")
   assert.equal(parentRenders, baseParent, "countdown ticks must not re-render shell parent")
 })
+
+test("1394 Wave 90: usePersonAgentTotals reuses outline without duplicate store subscriptions and preserves reference identity across unchanged counts", async t => {
+  const { readFileSync } = await import("node:fs")
+  const { JSDOM } = await import("jsdom")
+  const { memo } = await import("react")
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.match(indexSource, /usePersonAgentTotals\(navigator,\s*\{\s*outline,\s*kernels\s*\}\)/, "TerminalOs must pass existing { outline, kernels } to usePersonAgentTotals")
+  assert.match(indexSource, /const notificationsBadgeCount = waitingCount\(inbox\)/, "TerminalOs must stabilize badges by scalar notificationsBadgeCount")
+
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevNode = globalThis.Node
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window as unknown as Window & typeof globalThis
+  globalThis.document = dom.window.document
+  globalThis.Node = dom.window.Node
+  globalThis.HTMLElement = dom.window.HTMLElement
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+  const mountNode = dom.window.document.getElementById("root") as HTMLElement
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.Node = prevNode
+    globalThis.HTMLElement = prevHTMLElement
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+    dom.window.close()
+  })
+
+  const { personAgents, personInboxResource } = await import("@chariox/terminal-domain")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { usePersonAgentTotals } = await import("./data/use-person-agents.js")
+
+  let kernelSubs = 0
+  let roomSubs = 0
+  let agentSubs = 0
+  let dirSubs = 0
+  const fakeNav = {
+    kernels: { get: () => ({ order: [], byId: {} }), subscribe: () => { kernelSubs += 1; return () => {} } },
+    rooms: { get: () => ({ byKernel: {} }), subscribe: () => { roomSubs += 1; return () => {} } },
+    agents: { get: () => ({}), subscribe: () => { agentSubs += 1; return () => {} } },
+    directoryPhase: { get: () => ({ state: "ready" }), subscribe: () => { dirSubs += 1; return () => {} } },
+  } as never
+
+  let inboxCards: unknown[] = []
+  const dataListeners = new Set<() => void>()
+  const makeHolders = () => [{
+    key: "inbox:k1",
+    resource: personInboxResource,
+    kernel: "k1",
+    data: { cards: inboxCards },
+  }]
+  let currentHolders = makeHolders()
+  const fakeDataStore = {
+    holders: () => currentHolders,
+    subscribe: (fn: () => void) => { dataListeners.add(fn); return () => { dataListeners.delete(fn) } },
+  } as never
+
+  let kernelsState: Record<string, unknown> = {
+    order: ["k1", "k2"],
+    byId: {
+      k1: { id: "k1", name: "Phone", status: "online", connectivity: { state: "connected" }, droppedAt: null, lastSeenAt: 1000 },
+      k2: { id: "k2", name: "OfflineBox", status: "offline", connectivity: { state: "offline" }, droppedAt: 1, lastSeenAt: 1 },
+    },
+  }
+  const makeOutline = (a1Status: string, hiddenStatus: string, offlineStatus: string) => ([
+    {
+      id: "k1",
+      name: "Phone",
+      roomList: { state: "ready" },
+      projects: [{
+        id: "p1",
+        name: "Proj",
+        rooms: [{
+          room: { id: "r1", title: "Room 1" },
+          agents: [
+            { id: "a1", name: "Primary", status: a1Status, hidden: false },
+            { id: "a2", name: "Hidden", status: hiddenStatus, hidden: true },
+          ],
+        }],
+      }],
+    },
+    {
+      id: "k2",
+      name: "OfflineBox",
+      roomList: { state: "ready" },
+      projects: [{
+        id: "p2",
+        name: "Off",
+        rooms: [{
+          room: { id: "r2", title: "Room 2" },
+          agents: [{ id: "a3", name: "Ghost", status: offlineStatus, hidden: false }],
+        }],
+      }],
+    },
+  ])
+
+  let leafRenders = 0
+  let seenTotals: unknown = null
+  const TotalsLeaf = memo(function TotalsLeaf({ totals }: { readonly totals: { readonly working: number; readonly waiting: number; readonly blocked: number; readonly done: number; readonly idle: number } }) {
+    leafRenders += 1
+    seenTotals = totals
+    return <span data-totals={`${totals.working}/${totals.waiting}/${totals.blocked}/${totals.done}/${totals.idle}`} />
+  })
+
+  function TotalsProbe({ outline, kernels }: { readonly outline: unknown; readonly kernels: unknown }) {
+    const totals = usePersonAgentTotals(fakeNav, { outline: outline as never, kernels: kernels as never })
+    return <TotalsLeaf totals={totals} />
+  }
+
+  const outline1 = makeOutline("idle", "working", "error")
+  await act(async () => root.render(
+    <DataProvider store={fakeDataStore}>
+      <TotalsProbe outline={outline1} kernels={kernelsState} />
+    </DataProvider>,
+  ))
+
+  assert.equal(kernelSubs, 0, "existing outline mode must not subscribe to navigator.kernels")
+  assert.equal(roomSubs, 0, "existing outline mode must not subscribe to navigator.rooms")
+  assert.equal(agentSubs, 0, "existing outline mode must not subscribe to navigator.agents")
+  assert.equal(dirSubs, 0, "existing outline mode must not subscribe to navigator.directoryPhase")
+  const ref1 = seenTotals
+  const expected1 = personAgents({ outline: outline1 as never, kernels: kernelsState as never, inboxes: new Map([["k1" as never, { cards: inboxCards } as never]]) }).totals
+  assert.deepEqual(seenTotals, expected1, "initial totals must match personAgents().totals")
+  const baseLeafRenders = leafRenders
+
+  // 1) Heartbeat + hidden/offline agent churn + non-needs_you inbox notice must keep the exact same totals reference and skip leaf re-renders.
+  const outline2 = makeOutline("idle", "error", "working")
+  kernelsState = {
+    ...kernelsState,
+    byId: {
+      ...(kernelsState.byId as Record<string, Record<string, unknown>>),
+      k1: { ...(kernelsState.byId as Record<string, Record<string, unknown>>).k1, lastSeenAt: 2000 },
+    },
+  }
+  inboxCards = [{ kind: "notice", roomId: "r1", notice: { read: false, agentId: "a1" } }]
+  currentHolders = makeHolders()
+  await act(async () => {
+    for (const fn of dataListeners) fn()
+    root.render(
+      <DataProvider store={fakeDataStore}>
+        <TotalsProbe outline={outline2} kernels={kernelsState} />
+      </DataProvider>,
+    )
+  })
+  assert.equal(seenTotals, ref1, "unchanged counts must return the exact same totals object reference")
+  assert.equal(leafRenders, baseLeafRenders, "memoized TotalsLeaf must not re-render when totals counts are unchanged")
+
+  // 2) An unanswered needs_you card on visible idle agent a1 promotes idle -> waiting and re-renders TotalsLeaf once.
+  inboxCards = [{ kind: "needs_you", roomId: "r1", interaction: { agentId: "a1", title: "Confirm" } }]
+  currentHolders = makeHolders()
+  await act(async () => {
+    for (const fn of dataListeners) fn()
+  })
+  const expected2 = personAgents({ outline: outline2 as never, kernels: kernelsState as never, inboxes: new Map([["k1" as never, { cards: inboxCards } as never]]) }).totals
+  assert.deepEqual(seenTotals, expected2, "needs_you card must promote idle -> waiting identically to personAgents")
+  assert.notEqual(seenTotals, ref1, "changed counts must emit a new totals object")
+  assert.equal(leafRenders, baseLeafRenders + 1, "TotalsLeaf must re-render once when counts change")
+})
