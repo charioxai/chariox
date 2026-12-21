@@ -2637,20 +2637,39 @@ export class BrowserMirror2Renderer {
     // `:defined` is rewritten to :not([chariox-undefined]) by the kernel's sanitizer: no viewer registry
     // definition outlives its source document (a reset or replaced frame document reuses the viewer's).
     if (element.localName.includes('-')) element.toggleAttribute('chariox-undefined', state.defined === false)
-    try {
-      let raised = false
-      if (element.hasAttribute('popover') && html.matches(':popover-open') !== Boolean(state.popover_open)) { if (state.popover_open) { html.showPopover(); raised = true } else html.hidePopover() }
-      if (element.localName === 'dialog') {
+    let raised = false
+    if (element.hasAttribute('popover')) {
+      try {
+        const open = html.matches(':popover-open')
+        if (state.popover_open && !open) {
+          if (element.localName === 'dialog' && (element as HTMLDialogElement).open) (element as HTMLDialogElement).close()
+          html.showPopover(); raised = true
+        } else if (!state.popover_open && open) html.hidePopover()
+      } catch { /* a popover state the viewer cannot take stays at its default */ }
+    }
+    if (element.localName === 'dialog') {
+      try {
         const dialog = element as HTMLDialogElement
-        if (state.modal && !dialog.matches(':modal')) { if (dialog.open) dialog.close(); dialog.showModal(); raised = true }
-        else if (!state.modal && dialog.matches(':modal')) { if (!dialog.open) dialog.setAttribute('open', ''); dialog.close(); if (record.attrs?.open !== undefined) dialog.show() }
-      }
-      // Row 497: the page's own top-layer element just opened above the region patches; they show its composited pixels.
-      if (raised && this.doc) raisePatches(this.doc)
+        if (state.modal && !dialog.matches(':modal')) {
+          if (element.hasAttribute('popover') && html.matches(':popover-open')) html.hidePopover()
+          if (dialog.open) dialog.close()
+          dialog.showModal(); raised = true
+        } else if (!state.modal && dialog.matches(':modal')) {
+          if (!dialog.open) dialog.setAttribute('open', '')
+          dialog.close()
+          if (record.attrs?.open !== undefined) dialog.show()
+        }
+      } catch { /* a modal state the viewer cannot take stays at its default */ }
+    }
+    // Row 497: the page's own top-layer element just opened above the region patches; they show its composited pixels.
+    if (raised && element.ownerDocument) raisePatches(element.ownerDocument)
+    try {
       if (element.localName === 'input') (element as HTMLInputElement).indeterminate = Boolean(state.indeterminate)
+    } catch { /* a checkbox state the viewer cannot take stays at its default */ }
+    try {
       // Protocol 501: the kernel's custom validity, without its message (the viewer never reports it).
       if ('setCustomValidity' in element) (element as HTMLInputElement).setCustomValidity(state.custom_invalid ? 'invalid' : '')
-    } catch { /* a state the viewer cannot take stays at its default */ }
+    } catch { /* a validity state the viewer cannot take stays at its default */ }
   }
   // `:target` (rewritten to [chariox-target] by the kernel's sanitizer) marks the element a document's fragment
   // names: the top document's from the packet header, a frame document's from its record (protocol 503).
