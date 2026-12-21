@@ -127,11 +127,14 @@ impl CommandRouter {
                 Ok(LocalDaemonResponse::Dictation { result })
             }),
             LocalDaemonRequest::Device(request) => boxed_handler(|| async move {
+                let from_device_screen =
+                    self.is_device_screen_caller(&command.caller, command.same_computer);
                 let mut result = self
                     .runtime_state
-                    .device_request_for_caller(
-                        self.runtime_state.device_services(),
+                    .device_request_for_caller_arc(
+                        self.runtime_state.device_services_arc(),
                         &command,
+                        from_device_screen,
                         request.command,
                     )
                     .await?;

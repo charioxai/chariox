@@ -62,6 +62,9 @@ impl KernelRuntimeState {
     /// Runs for as long as the kernel does on a machine with a system bus, and ends at once on
     /// a machine without one.
     pub(crate) async fn run_device_events(&self) {
+        let connectivity_recovery = self
+            .device_services_arc()
+            .recover_pending_connectivity_revert();
         let (signals, mut reported) = mpsc::channel(SIGNALS_QUEUED);
         let watch = self.device_services().watch_events(signals);
         let take = async {
@@ -97,7 +100,7 @@ impl KernelRuntimeState {
                 was_locked = locked;
             }
         };
-        tokio::join!(watch, take, lock_watch, lock_cleanup);
+        tokio::join!(watch, take, lock_watch, lock_cleanup, connectivity_recovery);
     }
 
     /// Puts one report of the device services where it belongs.

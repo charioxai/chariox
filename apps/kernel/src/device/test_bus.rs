@@ -88,6 +88,8 @@ impl PrivateBus {
                 bluetooth_scan: Duration::from_secs(120),
                 shell_notify: wait,
                 event_hold: Duration::from_secs(5),
+                connectivity_revert: super::connectivity_guard::DEFAULT_CONNECTIVITY_REVERT_WAIT,
+                connectivity_revert_retry: Duration::from_millis(10),
             },
         }
     }

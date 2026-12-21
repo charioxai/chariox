@@ -136,7 +136,24 @@
       "camera_access_action_read_media": "read a captured camera file",
       "camera_access_action_delete_media": "delete a captured camera file",
       "camera_access_action_set_policy": "change camera rules",
-      "camera_access_action_status": "read camera status"
+      "camera_access_action_status": "read camera status",
+      "connectivity_agent_title": "Allow {actor} to {action}?",
+      "connectivity_agent_message": "{actor} wants to {action} on this machine. If allowed, connectivity will turn back on automatically in {seconds} seconds unless you confirm.",
+      "connectivity_agent_allow": "Allow",
+      "connectivity_agent_deny": "Deny",
+      "connectivity_revert_title": "Keep {state}?",
+      "connectivity_revert_message": "{summary} Confirm to keep this change, or connectivity will turn back on automatically in {seconds} seconds.",
+      "connectivity_revert_keep": "Keep changes",
+      "connectivity_revert_now": "Revert now",
+      "connectivity_action_wifi_off": "turn off Wi-Fi",
+      "connectivity_action_mobile_off": "turn off mobile data",
+      "connectivity_action_airplane_on": "turn on airplane mode",
+      "connectivity_state_wifi_off": "Wi-Fi off",
+      "connectivity_state_mobile_off": "mobile data off",
+      "connectivity_state_airplane_on": "airplane mode on",
+      "connectivity_state_multiple": "connectivity off",
+      "connectivity_summary_remote": "A remote session changed connectivity on this machine.",
+      "connectivity_summary_agent": "{actor} changed connectivity on this machine."
     }
   },
   {
