@@ -21,7 +21,7 @@ export function mirror2AbsentFont(): Blob {
 // or `-webkit-mask-position-x: ;`). Writing that lossy cssText back through CSSOM drops the
 // shorthand declaration, and identical lossy cssText hides URL updates inside it.
 const LOSSY_CSSOM = /(?:^|[;{])\s*(?!--)[a-z-][a-z0-9-]*:\s*;/i
-type MutableRule = CSSRule & { style?: CSSStyleDeclaration; selectorText?: string }
+type MutableRule = CSSRule & { style?: CSSStyleDeclaration; selectorText?: string; cssRules?: CSSRuleList }
 export function patchMirror2FontSheet(sheet: CSSStyleSheet, text: string, view: Window & typeof globalThis): boolean {
   try {
     const parsed = new view.CSSStyleSheet(); parsed.replaceSync(text)
@@ -30,7 +30,8 @@ export function patchMirror2FontSheet(sheet: CSSStyleSheet, text: string, view: 
     for (let i = 0; i < next.length; i++) {
       const before = sheet.cssRules[i] as MutableRule, after = next[i] as MutableRule
       if (before.cssText === after.cssText) continue
-      if (before.type === after.type && before.style && after.style && before.selectorText === after.selectorText) before.style.cssText = after.style.cssText
+      const nested = Boolean(before.cssRules?.length || after.cssRules?.length)
+      if (!nested && before.type === after.type && before.style && after.style && before.selectorText === after.selectorText) before.style.cssText = after.style.cssText
       else { sheet.deleteRule(i); sheet.insertRule(after.cssText, i) }
     }
     return true

@@ -52,7 +52,8 @@ test('Row 1449: adoptedStyleSheets preserve CSSStyleSheet instances and loaded @
       css_width: 600, css_height: 400, device_scale_factor: 2,
       scroll: [0, 0], focused: null, selection: null, resources: [], tiles: [],
     }
-    const sheetA = '@font-face{font-family:"AdoptedOne";src:url("mr:r1") format("truetype")} @font-face{font-family:"AdoptedTwo";src:url("mr:r4") format("truetype")} .hero{font-family:"AdoptedOne",sans-serif;background-image:url("mr:r2")}'
+    const sheetA = '@font-face{font-family:"AdoptedOne";src:url("mr:r1") format("truetype")} @font-face{font-family:"AdoptedTwo";src:url("mr:r4") format("truetype")} .hero{font-family:"AdoptedOne",sans-serif;background-image:url("mr:r2");& .nested{background-image:url("mr:r2");color:rgb(1, 2, 3)}}'
+    const sheetAUpdated = '@font-face{font-family:"AdoptedOne";src:url("mr:r1") format("truetype")} @font-face{font-family:"AdoptedTwo";src:url("mr:r4") format("truetype")} .hero{font-family:"AdoptedOne",sans-serif;background-image:url("mr:r2");& .nested{background-image:url("mr:r2");color:rgb(4, 5, 6)}}'
     const sheetB = '.card{color:rgb(10, 20, 30)}'
     const shadowSheet = '@font-face{font-family:"ShadowOne";src:url("mr:r1") format("truetype")} .badge{font-family:"ShadowOne",sans-serif;background-image:url("mr:r3")}'
     await r.apply({
@@ -65,6 +66,8 @@ test('Row 1449: adoptedStyleSheets preserve CSSStyleSheet instances and loaded @
         { id: 'n4', kind: 'element', tag: 'body', parent: 'n2' },
         { id: 'n5', kind: 'element', tag: 'div', parent: 'n4', attrs: { id: 'hero', class: 'hero' } },
         { id: 'n6', kind: 'text', parent: 'n5', text: 'Hero' },
+        { id: 'n14', kind: 'element', tag: 'span', parent: 'n5', attrs: { id: 'nested', class: 'nested' } },
+        { id: 'n15', kind: 'text', parent: 'n14', text: 'Nested' },
         { id: 'n7', kind: 'element', tag: 'div', parent: 'n4', attrs: { id: 'card', class: 'card' } },
         { id: 'n8', kind: 'text', parent: 'n7', text: 'Card' },
         { id: 'n9', kind: 'element', tag: 'div', parent: 'n4', attrs: { id: 'extra', class: 'extra' } },
@@ -83,7 +86,7 @@ test('Row 1449: adoptedStyleSheets preserve CSSStyleSheet instances and loaded @
     const shadowSheet0 = shadow.adoptedStyleSheets[shadow.adoptedStyleSheets.length - 1]
     const loadedBefore = faceBefore?.status
 
-    // Packet 2: unrelated image resources r2 (document) and r3 (shadow) hydrate.
+    // Packet 2: unrelated image resources r2 (document + nested CSS rule) and r3 (shadow) hydrate.
     await r.apply({ ...base, base_sequence: 1, sequence: 2, reset: false, resources: [rImg1, rImg2], ops: [] })
     const faceAfterHydrate = [...d.fonts].find(f => f.family.includes('AdoptedOne'))
     const afterHydrate = {
@@ -93,6 +96,8 @@ test('Row 1449: adoptedStyleSheets preserve CSSStyleSheet instances and loaded @
       sameFace: faceAfterHydrate === faceBefore,
       faceStatus: faceAfterHydrate?.status ?? null,
       heroBgHasData: d.defaultView.getComputedStyle(d.getElementById('hero')).backgroundImage.includes('data:image/svg+xml'),
+      nestedBgHasData: d.defaultView.getComputedStyle(d.getElementById('nested')).backgroundImage.includes('data:image/svg+xml'),
+      nestedColorBefore: d.defaultView.getComputedStyle(d.getElementById('nested')).color,
       badgeBgHasData: d.defaultView.getComputedStyle(shadow.getElementById('badge')).backgroundImage.includes('data:image/svg+xml'),
     }
 
@@ -121,13 +126,15 @@ test('Row 1449: adoptedStyleSheets preserve CSSStyleSheet instances and loaded @
       cardColor: d.defaultView.getComputedStyle(d.getElementById('card')).color,
     }
 
-    // Packet 5: op 'adopted' drops sheetB, keeping sheetA and sheetC.
-    await r.apply({ ...base, base_sequence: 4, sequence: 5, reset: false, ops: [{ op: 'adopted', id: 'n1', sheets: [sheetA, sheetC] }] })
+    // Packet 5: op 'adopted' updates a nested declaration inside sheetA while dropping sheetB.
+    await r.apply({ ...base, base_sequence: 4, sequence: 5, reset: false, ops: [{ op: 'adopted', id: 'n1', sheets: [sheetAUpdated, sheetC] }] })
     const faceAfterDrop = [...d.fonts].find(f => f.family.includes('AdoptedOne'))
     const afterDrop = {
       sameDocSheet0: d.adoptedStyleSheets[0] === docSheet0,
       sameFace: faceAfterDrop === faceOneAfterSibling,
       faceStatus: faceAfterDrop?.status ?? null,
+      nestedColorAfter: d.defaultView.getComputedStyle(d.getElementById('nested')).color,
+      nestedBgStillData: d.defaultView.getComputedStyle(d.getElementById('nested')).backgroundImage.includes('data:image/svg+xml'),
       cardColor: d.defaultView.getComputedStyle(d.getElementById('card')).color,
       extraOpacity: d.defaultView.getComputedStyle(d.getElementById('extra')).opacity,
     }
@@ -145,6 +152,8 @@ test('Row 1449: adoptedStyleSheets preserve CSSStyleSheet instances and loaded @
     sameFace: true,
     faceStatus: 'loaded',
     heroBgHasData: true,
+    nestedBgHasData: true,
+    nestedColorBefore: 'rgb(1, 2, 3)',
     badgeBgHasData: true,
   })
   assert.deepEqual(out.afterSiblingFont, {
@@ -165,6 +174,8 @@ test('Row 1449: adoptedStyleSheets preserve CSSStyleSheet instances and loaded @
     sameDocSheet0: true,
     sameFace: true,
     faceStatus: 'loaded',
+    nestedColorAfter: 'rgb(4, 5, 6)',
+    nestedBgStillData: true,
     cardColor: 'rgb(0, 0, 0)',
     extraOpacity: '0.5',
   })
