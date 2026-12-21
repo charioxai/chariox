@@ -1,4 +1,4 @@
-import { readFile, stat } from "node:fs/promises"
+import { readFile, realpath, stat } from "node:fs/promises"
 import {
   closeSync,
   constants as fsConstants,
@@ -8,7 +8,7 @@ import {
   readFileSync,
   unlinkSync,
 } from "node:fs"
-import { randomUUID } from "node:crypto"
+import { randomUUID, timingSafeEqual } from "node:crypto"
 import { extname, normalize, resolve, sep } from "node:path"
 import { canonicalUtcInstant } from "@chariox/kernel-client/time"
 
@@ -290,6 +290,13 @@ async function invokeSelectedAgentAppRoute(options: {
   }
 }
 
+function constantTimeTokenEquals(candidate: unknown, expected: string): boolean {
+  if (typeof candidate !== "string") return false
+  const a = Buffer.from(candidate, "utf8")
+  const b = Buffer.from(expected, "utf8")
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+
 async function appendAgentAppAuditLog(
   request: AgentAppRequest,
   reply: AgentAppReply,
@@ -297,7 +304,7 @@ async function appendAgentAppAuditLog(
   const body = request.body && typeof request.body === "object" && !Array.isArray(request.body)
     ? request.body as { token?: unknown; entries?: unknown }
     : null
-  if (body?.token !== AGENT_APP_AUDIT_TOKEN) {
+  if (!body || !constantTimeTokenEquals(body.token, AGENT_APP_AUDIT_TOKEN)) {
     reply.code(403)
     return { error: "agent app audit token is invalid" }
   }
@@ -393,7 +400,16 @@ async function invokeHttpAction(
   if (transport?.kind !== "http" || !transport.url) {
     throw new Error("agent app action requires http transport url")
   }
-  const response = await fetch(transport.url, {
+  let targetUrl: URL
+  try {
+    targetUrl = new URL(transport.url)
+  } catch {
+    throw new Error("agent app action transport url must be a valid HTTP(S) URL")
+  }
+  if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
+    throw new Error("agent app action transport url must use http:// or https://")
+  }
+  const response = await fetch(targetUrl.href, {
     method: transport.method ?? "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(input),
@@ -446,12 +462,29 @@ async function readBoundedAgentAppActionResponse(response: Response, maxBytes: n
   return new TextDecoder().decode(bytes)
 }
 
+function splitRequestUrl(requestUrl: string): { pathname: string; searchParams: URLSearchParams } {
+  const queryIdx = requestUrl.indexOf("?")
+  const pathname = queryIdx === -1 ? requestUrl : requestUrl.slice(0, queryIdx)
+  const searchParams = queryIdx === -1 ? new URLSearchParams() : new URLSearchParams(requestUrl.slice(queryIdx + 1))
+  return { pathname, searchParams }
+}
+
+function safeDecodePath(raw: string): string | null {
+  try {
+    const decoded = decodeURIComponent(raw)
+    return decoded.includes("\0") ? null : decoded
+  } catch {
+    return null
+  }
+}
+
 function promptFromRoute(requestUrl: string, route: AgentAppRouteConfig): string {
   if (route.prompt_source !== "path_tail") return ""
-  const path = new URL(requestUrl, "http://agent-app.local").pathname
+  const { pathname: path } = splitRequestUrl(requestUrl)
   const routePrefix = route.path.endsWith("*") ? route.path.slice(0, -1) : route.path
   if (!path.startsWith(routePrefix)) return ""
-  return decodeURIComponent(path.slice(routePrefix.length).replace(/^\/+/, ""))
+  const tail = path.slice(routePrefix.length).replace(/^\/+/, "")
+  return safeDecodePath(tail) ?? tail
 }
 
 function allowedAgentAppActions(publication: WorkflowPublicationConfig): Set<string> {
@@ -481,7 +514,8 @@ async function serveAgentAppAsset(
   reply: AgentAppReply,
   publication: WorkflowPublicationConfig,
 ) {
-  if (request.url.startsWith("/.well-known/chariox/")) {
+  const { pathname, searchParams } = splitRequestUrl(request.url)
+  if (pathname.startsWith("/.well-known/chariox/")) {
     reply.code(404)
     return { error: "not found" }
   }
@@ -493,31 +527,38 @@ async function serveAgentAppAsset(
   const assets = publication.agent_app?.assets ?? {}
   const publicDir = assets.public_dir ?? "app"
   const index = assets.index ?? "index.html"
-  const parsedUrl = new URL(request.url, "http://agent-app.local")
-  const pathname = parsedUrl.pathname
   const effectAsset = resolveAgentAppEffectAsset(publication, pathname, {
     sessionKey: agentAppCallerKey(request.headers, publicationCallerForRequest(request)),
-    invocationRequestId: parsedUrl.searchParams.get("chariox_invocation"),
+    invocationRequestId: searchParams.get("chariox_invocation"),
   })
   if (effectAsset) {
     reply.type(effectAsset.mimeType)
     return effectAsset.content
   }
-  const relativePath = pathname === "/" ? index : decodeURIComponent(pathname.replace(/^\/+/, ""))
+  const decodedRelative = pathname === "/" ? index : safeDecodePath(pathname.replace(/^\/+/, ""))
+  if (decodedRelative === null) {
+    reply.code(400)
+    return { error: "invalid asset request path" }
+  }
   const assetRoot = resolve(packageRoot, publicDir)
-  const assetPath = resolve(assetRoot, normalize(relativePath))
+  const assetPath = resolve(assetRoot, normalize(decodedRelative))
   if (!isPathInside(assetRoot, assetPath)) {
     reply.code(403)
     return { error: "asset path is outside the agent app root" }
   }
   try {
-    const fileStat = await stat(assetPath)
+    const [realAssetRoot, realAssetPath] = await Promise.all([realpath(assetRoot), realpath(assetPath)])
+    if (!isPathInside(realAssetRoot, realAssetPath)) {
+      reply.code(403)
+      return { error: "asset path is outside the agent app root" }
+    }
+    const fileStat = await stat(realAssetPath)
     if (!fileStat.isFile()) {
       reply.code(404)
       return { error: "not found" }
     }
-    reply.type(contentTypeForPath(assetPath))
-    return await readFile(assetPath)
+    reply.type(contentTypeForPath(realAssetPath))
+    return await readFile(realAssetPath)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       reply.code(404)

@@ -210,7 +210,9 @@ function isHumanRootGetPublication(publication: WorkflowPublicationConfig) {
 }
 
 function hasHumanHttpPromptQuery(url: string) {
-  return new URL(url, "http://publication.local").searchParams.has("prompt")
+  const queryIdx = url.indexOf("?")
+  if (queryIdx === -1) return false
+  return new URLSearchParams(url.slice(queryIdx + 1)).has("prompt")
 }
 
 function parseHumanHttpFormBody(body: unknown): { ok: true; input: Record<string, unknown> } | { ok: false; error: string } {
@@ -235,9 +237,13 @@ function isHumanHttpArtifact(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const record = value as Record<string, unknown>
   return typeof record.name === "string"
+    && record.name.trim().length > 0
     && typeof record.type === "string"
     && typeof record.size_bytes === "number"
+    && Number.isFinite(record.size_bytes)
+    && record.size_bytes >= 0
     && typeof record.data_url === "string"
+    && record.data_url.startsWith("data:")
 }
 
 export async function invokePublicationInput(
@@ -307,6 +313,10 @@ function schedulePublicationRuntimePump(
 ) {
   if (!publication) return
   let pumping = false
+  const rawPollMs = publication.poll_ms
+  const pumpIntervalMs = typeof rawPollMs === "number" && Number.isFinite(rawPollMs)
+    ? Math.min(Math.max(250, rawPollMs), 60_000)
+    : 500
   const interval = setInterval(() => {
     if (pumping) return
     pumping = true
@@ -321,9 +331,9 @@ function schedulePublicationRuntimePump(
       })
       .finally(() => {
         pumping = false
-        void client.close().catch(() => {})
+        void client.close().catch(() => { /* Teardown after runtime pump tick. */ })
       })
-  }, Math.max(250, publication.poll_ms ?? 500))
+  }, pumpIntervalMs)
   interval.unref?.()
 }
 
