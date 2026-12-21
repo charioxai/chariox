@@ -20,8 +20,9 @@ use super::agent_loop::{
     CallFuture, CallLoopEvent, CallTranscriber, CallTranscriptEvent, CallTranscriptObserver,
     CallTranscriptSpeaker, DuplexConversation, LoopStage,
 };
-use super::alsa_bridge::{AlsaCallBridge, CallAudioCapture};
+use super::alsa_bridge::CallAudioCapture;
 use super::bridge::BridgeHandle;
+use super::bridge::CallAudioBridge;
 use super::live_voice::{run_live_voice, LiveCall, LiveEnd};
 use super::turn_timing::TurnTimer;
 
@@ -126,9 +127,9 @@ impl CallVoiceKit for NoCallVoice {
     }
 }
 
-/// The phone's voice: the DSP call streams (`arecord`/`aplay`), local recognition and the warm Piper worker.
+/// The phone's voice: the call streams its audio bridge opens, local recognition and the warm Piper worker.
 pub struct PhoneVoiceKit {
-    streams: AlsaCallBridge,
+    bridge: Arc<dyn CallAudioBridge>,
     dictation: Arc<crate::dictation::DictationService>,
     voice_dir: PathBuf,
     tts: Arc<super::PersistentPiperEngine>,
@@ -139,9 +140,10 @@ impl PhoneVoiceKit {
     pub fn new(
         state_root: &std::path::Path,
         dictation: Arc<crate::dictation::DictationService>,
+        bridge: Arc<dyn CallAudioBridge>,
     ) -> Self {
         Self {
-            streams: AlsaCallBridge::new(),
+            bridge,
             dictation,
             voice_dir: state_root.join("voice"),
             tts: Arc::new(super::PersistentPiperEngine::new()),
@@ -151,9 +153,10 @@ impl PhoneVoiceKit {
 
 impl CallVoiceKit for PhoneVoiceKit {
     fn open(&self, handle: &BridgeHandle, owner: &str) -> Result<CallVoiceParts, DaemonError> {
+        let (capture, sink) = self.bridge.open_streams(handle)?;
         Ok(CallVoiceParts {
-            capture: Box::new(self.streams.open_capture(handle)?),
-            sink: Arc::new(self.streams.open_sink(handle)?),
+            capture,
+            sink,
             transcriber: Arc::new(super::LocalCallTranscriber::for_phone_call(
                 self.dictation.clone(),
                 owner,
