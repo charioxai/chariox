@@ -68,7 +68,7 @@ function InstalledAppRow({ kernel, app, openApp, onUninstallApp }: {
           <button type="button" className="button-secondary settings-app-action" data-action="open-installed-app" aria-label={`Open ${name}`} onClick={() => openApp!(kernel.id, { installationId: app.installationId, name, ...(app.windowMode ? { windowMode: app.windowMode } : {}) })}>Open</button>
           <button ref={moreRef} type="button" className="button-secondary settings-app-action settings-app-more" data-action="app-row-menu" data-installation-id={app.installationId} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`More actions for ${name}`} onClick={() => setMenuOpen(open => !open)}><Icon name="more-vertical" /></button>
           {menuOpen && moreRef.current ? (
-            <DictationMenu trigger={moreRef.current} label={`${name} actions`} below close={() => setMenuOpen(false)}>
+            <DictationMenu trigger={moreRef.current} label={`${name} actions`} className="settings-app-uninstall-menu" below close={() => setMenuOpen(false)}>
               <button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}><Icon name="trash" /><span>Uninstall</span></button>
             </DictationMenu>
           ) : null}

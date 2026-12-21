@@ -182,6 +182,7 @@ export function SoftwareUpdate({ updates }: { readonly updates: ComponentUpdates
         className="settings-kernel-management-row software-update-row"
         data-update-line={entry.installId}
         data-update-status={entry.status}
+        data-update-has-error={failure ? "true" : undefined}
       />
     )
   }

@@ -9502,3 +9502,65 @@ test("1394 Wave 90: usePersonAgentTotals reuses outline without duplicate store 
   assert.notEqual(seenTotals, ref1, "changed counts must emit a new totals object")
   assert.equal(leafRenders, baseLeafRenders + 1, "TotalsLeaf must re-render once when counts change")
 })
+
+test("1394 Wave 91: styles.ts, dockStyles, and settingsDeviceStyles remove all remaining :has() selectors in favor of explicit attributes and classes", async t => {
+  const { readFileSync } = await import("node:fs")
+  const stylesSource = readFileSync(new URL("../../src/terminal-os/styles.ts", import.meta.url), "utf8")
+  const { terminalOsStyles } = await import("./styles.js")
+  const { dockStyles } = await import("./dock-styles.js")
+  const { settingsDeviceStyles } = await import("./settings-device-styles.js")
+  assert.doesNotMatch(stylesSource, /:has\(/, "styles.ts must not contain :has() selectors")
+  assert.doesNotMatch(terminalOsStyles, /\.system-bar:has\(\.provider-slot\.open\)/)
+  assert.doesNotMatch(terminalOsStyles, /\.settings-accounts-kernel:has\(select:disabled\)/)
+  assert.doesNotMatch(dockStyles, /:has\(/, "dockStyles must not contain :has() selectors")
+  assert.doesNotMatch(settingsDeviceStyles, /:has\(/, "settingsDeviceStyles must not contain :has() selectors")
+  assert.match(terminalOsStyles, /\.topbar-auto-hide \.system-bar\[data-provider-menu-open="true"\]/)
+  assert.match(terminalOsStyles, /\.settings-accounts-kernel\[data-select-disabled="true"\]/)
+  assert.match(dockStyles, /\.provider-menu\.settings-app-uninstall-menu/)
+  assert.match(settingsDeviceStyles, /\.software-update-row\[data-update-has-error="true"\] \.kernel-choice-name/)
+
+  const { JSDOM } = await import("jsdom")
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevNode = globalThis.Node
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window as unknown as Window & typeof globalThis
+  globalThis.document = dom.window.document
+  globalThis.Node = dom.window.Node
+  globalThis.HTMLElement = dom.window.HTMLElement
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+  const mountNode = dom.window.document.getElementById("root") as HTMLElement
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.Node = prevNode
+    globalThis.HTMLElement = prevHTMLElement
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+    dom.window.close()
+  })
+
+  const { SettingsRow } = await import("./settings-row.js")
+  await act(async () => root.render(
+    <>
+      <SettingsRow
+        label="Codex 1.0 → 1.1"
+        detail={<span role="status" className="software-update-error">Disk full</span>}
+        className="settings-kernel-management-row software-update-row"
+        data-update-has-error="true"
+      />
+      <SettingsRow
+        label="Claude 1.0 → 1.1"
+        className="settings-kernel-management-row software-update-row"
+      />
+    </>,
+  ))
+  const rows = mountNode.querySelectorAll<HTMLElement>(".software-update-row")
+  assert.equal(rows.length, 2)
+  assert.equal(rows[0]!.getAttribute("data-update-has-error"), "true", "failing update row must set data-update-has-error")
+  assert.equal(rows[1]!.getAttribute("data-update-has-error"), null, "healthy update row must not set data-update-has-error")
+})

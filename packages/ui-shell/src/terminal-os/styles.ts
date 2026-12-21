@@ -90,7 +90,7 @@ const shellStyles = `
 .terminal-os .provider-usage-menu .provider-account-usage { grid-column: 2; }
 .terminal-os .provider-usage-track > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 .terminal-os .provider-usage-menu .provider-account { cursor: default; }
-.terminal-os .topbar-auto-hide .system-bar:has(.provider-slot.open) { transform: none; }
+.terminal-os .topbar-auto-hide .system-bar[data-provider-menu-open="true"] { transform: none; }
 
 .terminal-os, .terminal-os * { scrollbar-width: none; }
 .terminal-os .freeform-terminal-code pre { scrollbar-width: none; }
@@ -357,7 +357,7 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .room-setup-row.settings-accounts-kernel select { grid-area: 1 / 3; width: auto; max-width: 100%; justify-self: end; margin: 0; padding: 0; border: 0; background: transparent; color: var(--muted); font: inherit; text-align: right; text-align-last: right; appearance: none; cursor: pointer; }
 .terminal-os .room-setup-row.settings-accounts-kernel select:disabled { cursor: default; opacity: 1; }
 .terminal-os .settings-accounts-kernel > .icon:last-child { grid-area: 1 / 4; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
-.terminal-os .settings-accounts-kernel:has(select:disabled) { cursor: default; }
+.terminal-os .settings-accounts-kernel[data-select-disabled="true"] { cursor: default; }
 .terminal-os .settings-accounts-kernel select:disabled { grid-column: 3 / -1; }
 .terminal-os .settings-accounts-kernel > select:disabled + .icon:last-child { display: none; }
 .terminal-os .settings-accounts-note { margin: 0; color: var(--muted); }

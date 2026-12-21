@@ -15,17 +15,22 @@ const placeholders = ["first", "second", "third"]
 const PendingSlots = () => <div className="system-providers pending" aria-hidden="true">{placeholders.map(slot => <span className="provider-slot" key={slot}><span className="bar-button provider-button" /></span>)}</div>
 
 /** The principal names whose last values are shown; until it is known the slots only keep their room. */
-export const ProviderUsage = memo(function ProviderUsage({ principal, ...rest }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string | null }) {
+export const ProviderUsage = memo(function ProviderUsage({ principal, ...rest }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string | null; readonly onOpenChange?: (open: boolean) => void }) {
   return principal === null ? (rest.compact ? null : <PendingSlots />) : <KnownProviderUsage principal={principal} {...rest} />
 })
 
 
-function KnownProviderUsage({ compact, navigator, storage, principal }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string }) {
+function KnownProviderUsage({ compact, navigator, storage, principal, onOpenChange }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly onOpenChange?: (open: boolean) => void }) {
   useProviderRegistry()
   const { reading: { providers, stale, pending }, setMenuOpen } = useProviderUsage(navigator, storage, principal)
   const [open, setOpen] = useState<string | null>(null)
   const now = useHalfMinuteNow(open !== null)
-  useEffect(() => { setMenuOpen(open !== null); return () => setMenuOpen(false) }, [open, setMenuOpen])
+  useEffect(() => {
+    const isOpen = open !== null
+    setMenuOpen(isOpen)
+    onOpenChange?.(isOpen)
+    return () => { setMenuOpen(false); onOpenChange?.(false) }
+  }, [open, setMenuOpen, onOpenChange])
   const root = useRef<HTMLDivElement>(null)
   useMenuKeys(open ? root.current?.querySelector<HTMLElement>(`[data-provider-usage='${open}']`) ?? null : null, root, () => setOpen(null), false)
   const orderedGroups = useMemo(() => {

@@ -140,9 +140,10 @@ export function SystemBar({ clock, status, isPoppedOut = () => false, navigator,
   const dockAction = dockHidden ? "Show dock" : "Hide dock"
   const close = (frame: WindowFrame) => { setMenuOpen(false); onClose(frame.id) }
   const reveal = (frame: WindowFrame) => { setMenuOpen(false); onReveal(frame.id) }
+  const [providerMenuOpen, setProviderMenuOpen] = useState(false)
   const visibleWindows = desk ? visibleDeskWindows(desk) : []
   return (
-    <header className="system-bar" aria-label="System bar" {...cachedViewMarks("system-bar", true)}>
+    <header className="system-bar" aria-label="System bar" data-provider-menu-open={providerMenuOpen ? "true" : undefined} {...cachedViewMarks("system-bar", true)}>
       <span className="system-dock-slot"><button type="button" className="bar-button" data-action="toggle-dock" data-tooltip-shortcut="toggleDock" data-tooltip={dockAction} data-tooltip-placement="bottom" aria-label={dockAction} aria-expanded={!dockHidden} onClick={onToggleDock}><Icon name="panel" /></button></span>
       <div ref={area} className={`system-window-area${collapsed ? " collapsed" : ""}${menuOpen ? " open" : ""}`}>
         <nav ref={strip} className="system-window-strip" aria-label="Open windows">
@@ -196,7 +197,7 @@ export function SystemBar({ clock, status, isPoppedOut = () => false, navigator,
       <button type="button" className={`bar-button desks-button${deskOverviewOpen ? " active" : ""}${hiddenDeskAudio ? " has-audio" : ""}`} data-action="desk-overview" data-hidden-desk-audio={hiddenDeskAudio ? "true" : undefined} data-tooltip-shortcut="deskOverview" data-tooltip-placement="bottom" data-tooltip={hiddenDeskAudio ? "Desks · Audio playing on another desk" : "Desks"} aria-label={hiddenDeskAudio ? "Desks, audio playing on another desk" : "Desks"} aria-pressed={deskOverviewOpen} onClick={onDesks}><Icon name="desks" />{hiddenDeskAudio ? <span className="desks-audio-dot" aria-hidden="true" /> : null}</button>
       <span className="system-divider provider-divider" aria-hidden="true" />
       <div className="system-accounts">
-        <ProviderUsage navigator={navigator} storage={storage} principal={principal} />
+        <ProviderUsage navigator={navigator} storage={storage} principal={principal} onOpenChange={setProviderMenuOpen} />
         <span className="system-divider" aria-hidden="true" />
         <button type="button" className={`bar-button topbar-pin${topBarAutoHide ? "" : " active pinned"}`} data-action="toggle-topbar" data-tooltip-shortcut="toggleTopBar" data-tooltip-placement="bottom" data-tooltip={topBarAction} aria-label={topBarAction} aria-pressed={!topBarAutoHide} onClick={onToggleTopBar}><Icon name="pin" /></button>
         <button type="button" className={`bar-button${headersHidden ? " active" : ""}`} data-action="toggle-headers" data-tooltip-shortcut="toggleHeaders" data-tooltip-placement="bottom" data-tooltip={headersAction} aria-label={headersAction} aria-pressed={headersHidden} onClick={onToggleHeaders}><Icon name={headersHidden ? "eye" : "eye-closed"} /></button>

@@ -36,7 +36,7 @@ export function RoomInvite({ navigator, kernelId, roomId, title, close }: { read
             <div className="room-setup-row room-invite-access"><Icon name="people" /><span className="room-setup-label">Access</span>
               <div className="agent-option-choices" role="radiogroup" aria-label="Access">{levels.map(item => <button key={item.level} type="button" role="radio" aria-checked={item.level === level} className={`agent-option-choice${item.level === level ? " selected" : ""}`} onClick={() => choose(setLevel)(item.level)}><span>{item.name}</span><span>{item.line}</span></button>)}</div>
             </div>
-            <label className="room-setup-row settings-accounts-kernel"><Icon name="history" /><span className="room-setup-label">Expires in</span>
+            <label className="room-setup-row settings-accounts-kernel" data-select-disabled={busy ? "true" : undefined}><Icon name="history" /><span className="room-setup-label">Expires in</span>
               <select aria-label="Expires in" value={expiresInMs} onChange={event => choose(setExpiresInMs)(Number(event.target.value))}>{expiries.map(item => <option key={item.ms} value={item.ms}>{item.label}</option>)}</select><Icon name="chevron" /></label>
           </div>
         </fieldset>
