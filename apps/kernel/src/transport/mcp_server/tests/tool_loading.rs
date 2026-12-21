@@ -6,11 +6,13 @@ use super::*;
 const TOKEN: &str = "claude-print-tool-loading-token";
 const BUDGET: &str = include_str!("../../../../agent_context_budget.json");
 
-/// The one list of upfront tools (`agent_upfront_tools.json`): what a Claude agent must have in
-/// context before its first call, and what an agent another agent started has; every other
-/// runtime tool is found through Claude Code's tool search.
-fn core_tools(role: &str) -> Vec<String> {
-    super::super::tool_loading::upfront_names("claude", role).to_vec()
+/// The one list of upfront tools (`agent_upfront_tools.json`): what a provider's agent holds in
+/// context before its first call; every other runtime tool is loaded on demand through
+/// `chariox.tools.find`.
+fn core_tools(provider: &str, role: &str) -> Vec<String> {
+    let mut names = super::super::tool_loading::upfront_names(provider, role).to_vec();
+    names.sort_unstable();
+    names
 }
 
 fn always_load(tool: &Value) -> bool {
@@ -51,24 +53,27 @@ async fn listing(router: &Arc<CommandRouter>, token: &str) -> (Value, Vec<Value>
     (initialize, tools)
 }
 
-fn provider_router(
-    provider: &str,
-    model: &str,
-    sub_agent: bool,
-    token: &str,
-) -> Arc<CommandRouter> {
-    let root = std::env::temp_dir().join(format!(
-        "chariox-tool-loading-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&root).expect("test root should be created");
+struct TestRouter {
+    router: Arc<CommandRouter>,
+    _root: crate::test_support::TestTempDir,
+}
+
+impl std::ops::Deref for TestRouter {
+    type Target = Arc<CommandRouter>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.router
+    }
+}
+
+fn provider_router(provider: &str, model: &str, sub_agent: bool, token: &str) -> TestRouter {
+    let root = crate::test_support::TestTempDir::new("tool-loading");
     let mut config = DaemonConfig::for_tests();
     config.room_agent_tools = true;
     let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(
-            CreateSessionRequest::new(root.to_string_lossy(), root.to_string_lossy())
+            CreateSessionRequest::new(root.path().to_string_lossy(), root.path().to_string_lossy())
                 .with_agent_defaults(crate::session::SessionAgentDefaults {
                     execution_mode: Some(crate::provider::AgentExecutionMode::Build),
                     permission_level: Some(crate::provider::AgentPermissionLevel::Required),
@@ -93,76 +98,193 @@ fn provider_router(
     ))
     .with_sub_agent(sub_agent);
     insert_run_for_request(&mut app, "provider-run-tool-loading", &request);
-    Arc::new(CommandRouter::with_interactive_capacity(
-        Arc::new(Mutex::new(app)),
-        8,
-    ))
+    TestRouter {
+        router: Arc::new(CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(app)),
+            8,
+        )),
+        _root: root,
+    }
+}
+
+async fn discoverable_names(
+    router: &Arc<CommandRouter>,
+    token: &str,
+) -> std::collections::BTreeSet<String> {
+    let (_, initial) = listing(router, token).await;
+    let mut all: std::collections::BTreeSet<String> = initial
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect();
+    all.remove("chariox.tools.find");
+    let available = rpc(
+        router,
+        token,
+        "tools/call",
+        serde_json::json!({"name": "chariox.tools.find", "arguments": {}}),
+    )
+    .await;
+    if let Some(names) = available["result"]["structuredContent"]["available"].as_array() {
+        for name in names.iter().filter_map(Value::as_str) {
+            all.insert(name.to_owned());
+        }
+    }
+    all
+}
+
+async fn full_authoritative_tools(router: &Arc<CommandRouter>, token: &str) -> Vec<Value> {
+    let tools = router
+        .runtime_tool_specs_for_auth_token_async(token.to_owned())
+        .await
+        .expect("authoritative catalog should load");
+    let mut tools = super::super::tool_loading::without_alias_twins(tools);
+    tools.push(super::super::lean_tools::find_spec());
+    tools
+        .into_iter()
+        .map(|tool| {
+            serde_json::json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": crate::transport::runtime_tools::normalize_provider_tool_input_schema(tool.input_schema),
+            })
+        })
+        .collect()
 }
 
 #[tokio::test]
 async fn claude_run_loads_its_core_tools_upfront_and_finds_the_rest_on_demand() {
-    let (initialize, tools) = claude_catalog(false).await;
-    let mut upfront: Vec<&str> = tools
-        .iter()
-        .filter(|tool| always_load(tool))
-        .filter_map(|tool| tool["name"].as_str())
-        .collect();
-    upfront.sort_unstable();
-    assert_eq!(upfront, core_tools("agent"));
+    let token = "claude-lean-agent-token";
+    let router = provider_router("claude", "sonnet", false, token);
+    let (initialize, tools) = listing(&router, token).await;
+    let expected_core = vec![
+        "chariox.agents.run".to_owned(),
+        "chariox.events.ack".to_owned(),
+        "chariox.events.inbox".to_owned(),
+        "chariox.permission_prompt".to_owned(),
+        "chariox.tools.find".to_owned(),
+    ];
+    assert_eq!(listed_names(&tools), expected_core);
+    assert_eq!(listed_names(&tools), core_tools("claude", "agent"));
+    assert!(
+        tools.iter().all(|tool| !always_load(tool)),
+        "lean Claude runs list only upfront tools without anthropic/alwaysLoad metadata"
+    );
 
-    let names: Vec<&str> = tools
-        .iter()
-        .filter_map(|tool| tool["name"].as_str())
-        .collect();
-    for name in &names {
-        assert!(
-            name.starts_with("chariox.") || !names.contains(&format!("chariox.{name}").as_str()),
-            "{name} is listed next to its canonical twin"
-        );
-    }
+    let full = full_authoritative_tools(&router, token).await;
+    let bytes = |items: &[Value]| items.iter().map(model_visible_bytes).sum::<usize>();
+    assert!(
+        bytes(&tools) * 10 < bytes(&full),
+        "{} of {}",
+        bytes(&tools),
+        bytes(&full)
+    );
 
     let instructions = initialize["result"]["instructions"]
         .as_str()
-        .expect("the server must say that more tools exist and how to load them");
-    assert!(instructions.contains("ToolSearch"), "{instructions}");
-    assert!(instructions.len() <= 1_000, "{} bytes", instructions.len());
+        .expect("the server must explain how to load other tools");
+    assert!(
+        instructions.contains("chariox.tools.find"),
+        "{instructions}"
+    );
+    assert!(!instructions.contains("ToolSearch"), "{instructions}");
+    assert!(instructions.len() <= 368, "{} bytes", instructions.len());
+
+    let found = call_text(
+        &router,
+        token,
+        "chariox.tools.find",
+        serde_json::json!({"names": ["chariox.vault.use_env"]}),
+    )
+    .await;
+    assert!(
+        found
+            .find("notifications/tools/list_changed")
+            .expect("list_changed")
+            < found.find("loaded").expect("result"),
+        "{found}"
+    );
+    assert!(found.contains("chariox.vault.use_env"), "{found}");
+    let (_, after) = listing(&router, token).await;
+    let mut expected = expected_core.clone();
+    expected.push("chariox.vault.use_env".into());
+    expected.sort_unstable();
+    assert_eq!(listed_names(&after), expected);
+
+    // Same-turn call on an unloaded tool executes it, loads it, and emits list_changed.
+    let called = call_text(
+        &router,
+        token,
+        "chariox.tools.find",
+        serde_json::json!({
+            "call": {
+                "name": "chariox.list_session_agents",
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert!(
+        called.contains("notifications/tools/list_changed")
+            && called.contains("\"isError\":false")
+            && called.contains("agent-1"),
+        "{called}"
+    );
+    let (_, after_call) = listing(&router, token).await;
+    assert!(
+        listed_names(&after_call).contains(&"chariox.list_session_agents".to_owned()),
+        "tool called via chariox.tools.find(call) must be listed for direct calling next turn"
+    );
+
+    let other = "claude-lean-agent-token-two";
+    let second = provider_router("claude", "sonnet", false, other);
+    let (_, again) = listing(&second, other).await;
+    assert_eq!(
+        listed_names(&again),
+        expected_core,
+        "a second Claude session starts lean again"
+    );
 }
 
 #[tokio::test]
 async fn a_sub_agent_loads_only_its_inbox_tools_and_finds_the_rest_on_demand() {
-    let (initialize, tools) = claude_catalog(true).await;
-    let mut upfront: Vec<&str> = tools
-        .iter()
-        .filter(|tool| always_load(tool))
-        .filter_map(|tool| tool["name"].as_str())
-        .collect();
-    upfront.sort_unstable();
-    assert_eq!(upfront, core_tools("sub_agent"));
+    let token = "claude-lean-worker-token";
+    let router = provider_router("claude", "sonnet", true, token);
+    let (initialize, tools) = listing(&router, token).await;
+    let expected_core = vec![
+        "chariox.events.ack".to_owned(),
+        "chariox.events.blocked".to_owned(),
+        "chariox.events.inbox".to_owned(),
+        "chariox.permission_prompt".to_owned(),
+        "chariox.tools.find".to_owned(),
+    ];
+    assert_eq!(listed_names(&tools), expected_core);
+    assert_eq!(listed_names(&tools), core_tools("claude", "sub_agent"));
+    assert!(tools.iter().all(|tool| !always_load(tool)));
 
-    let (_, agent_tools) = claude_catalog(false).await;
-    assert_eq!(
-        tools.len(),
-        agent_tools.len(),
-        "a sub-agent keeps every tool; they load when it asks"
-    );
     let instructions = initialize["result"]["instructions"]
         .as_str()
         .expect("a sub-agent is told how to load the other tools");
-    assert!(instructions.contains("ToolSearch"), "{instructions}");
+    assert!(
+        instructions.contains("chariox.tools.find"),
+        "{instructions}"
+    );
+    assert!(!instructions.contains("ToolSearch"), "{instructions}");
     assert!(
         instructions.contains("chariox.send_agent_message"),
         "{instructions}"
     );
-    assert!(instructions.len() <= 1_000, "{} bytes", instructions.len());
-    assert!(
-        !instructions.contains("grouped by purpose"),
-        "a worker is told about its own tools, not the whole catalog: {instructions}"
-    );
-    let vault_generate = tools
-        .iter()
-        .find(|tool| tool["name"] == "chariox.vault.generate")
-        .expect("a tool the worker note does not name is still listed for ToolSearch");
-    assert!(!always_load(vault_generate));
+    assert!(instructions.len() <= 538, "{} bytes", instructions.len());
+
+    let found = call_text(
+        &router,
+        token,
+        "chariox.tools.find",
+        serde_json::json!({"names": ["chariox.vault.generate"]}),
+    )
+    .await;
+    assert!(found.contains("chariox.vault.generate"), "{found}");
+    let (_, after) = listing(&router, token).await;
+    assert!(listed_names(&after).contains(&"chariox.vault.generate".to_owned()));
 }
 
 /// Row 1248: a voice conversation adds nothing to an agent's catalog. Ending one comes with the
@@ -307,18 +429,115 @@ async fn voice_and_slices_commands_add_no_tool_to_any_provider_catalog() {
     }
 }
 
-/// Budget for what a Claude agent's context pays for the runtime catalog. A
+#[tokio::test]
+async fn codex_starts_lean_and_a_found_tool_is_listed_in_the_same_session() {
+    let token = "codex-lean-agent-token";
+    let router = provider_router("codex", "gpt-6.2-sol", false, token);
+    let (initialize, start) = listing(&router, token).await;
+    let expected_core = vec![
+        "chariox.agents.run".to_owned(),
+        "chariox.events.ack".to_owned(),
+        "chariox.events.inbox".to_owned(),
+        "chariox.tools.find".to_owned(),
+    ];
+    assert_eq!(listed_names(&start), expected_core);
+    assert_eq!(listed_names(&start), core_tools("codex", "agent"));
+    let full = full_authoritative_tools(&router, token).await;
+    let bytes = |items: &[Value]| items.iter().map(model_visible_bytes).sum::<usize>();
+    assert!(
+        bytes(&start) * 10 < bytes(&full),
+        "{} of {}",
+        bytes(&start),
+        bytes(&full)
+    );
+    let instructions = initialize["result"]["instructions"]
+        .as_str()
+        .expect("codex initialize should explain chariox.tools.find");
+    assert!(
+        instructions.contains("chariox.tools.find") && instructions.contains("call:"),
+        "{instructions}"
+    );
+
+    let found = call_text(
+        &router,
+        token,
+        "chariox.tools.find",
+        serde_json::json!({"names": ["chariox.vault.use_env"]}),
+    )
+    .await;
+    assert!(
+        found
+            .find("notifications/tools/list_changed")
+            .expect("list_changed")
+            < found.find("loaded").expect("result"),
+        "{found}"
+    );
+    assert!(found.contains("chariox.vault.use_env"), "{found}");
+    assert!(found.contains("call_in_this_turn"), "{found}");
+    let (_, after) = listing(&router, token).await;
+    let mut expected = expected_core.clone();
+    expected.push("chariox.vault.use_env".into());
+    expected.sort_unstable();
+    assert_eq!(listed_names(&after), expected);
+
+    // Same-turn execution via chariox.tools.find(call: ...) works even without reload.
+    let called = call_text(
+        &router,
+        token,
+        "chariox.tools.find",
+        serde_json::json!({
+            "call": {
+                "name": "chariox.list_session_agents",
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert!(
+        called.contains("notifications/tools/list_changed")
+            && called.contains("\"isError\":false")
+            && called.contains("agent-1"),
+        "{called}"
+    );
+    let (_, after_call) = listing(&router, token).await;
+    assert!(
+        listed_names(&after_call).contains(&"chariox.list_session_agents".to_owned()),
+        "tool called via chariox.tools.find(call) must be listed for direct calling next turn"
+    );
+
+    let other = "codex-lean-agent-token-two";
+    let second = provider_router("codex", "gpt-6.2-sol", false, other);
+    let (_, again) = listing(&second, other).await;
+    assert_eq!(
+        listed_names(&again),
+        expected_core,
+        "a second Codex session starts lean again"
+    );
+}
+
+#[tokio::test]
+async fn a_codex_worker_starts_with_its_inbox_tools_and_find() {
+    let token = "codex-lean-worker-token";
+    let router = provider_router("codex", "gpt-6.2-sol", true, token);
+    let (_, start) = listing(&router, token).await;
+    let expected_core = vec![
+        "chariox.events.ack".to_owned(),
+        "chariox.events.blocked".to_owned(),
+        "chariox.events.inbox".to_owned(),
+        "chariox.tools.find".to_owned(),
+    ];
+    assert_eq!(listed_names(&start), expected_core);
+    assert_eq!(listed_names(&start), core_tools("codex", "sub_agent"));
+}
+
+/// Budget for what each provider's agent context pays for the runtime catalog. A
 /// change that grows it must raise the committed number with its reason.
 #[tokio::test]
 async fn claude_runtime_catalog_matches_the_committed_context_budget() {
     let (initialize, tools) = claude_catalog(false).await;
     let (worker_initialize, worker_tools) = claude_catalog(true).await;
-    let core: Vec<&Value> = tools.iter().filter(|tool| always_load(tool)).collect();
-    let worker_core: Vec<&Value> = worker_tools
-        .iter()
-        .filter(|tool| always_load(tool))
-        .collect();
     let (_, codex_tools) = provider_catalog("codex", "gpt-6.2-sol", false).await;
+    let (_, codex_worker_tools) = provider_catalog("codex", "gpt-6.2-sol", true).await;
     let (_, opencode_tools) = provider_catalog("opencode", OPENCODE, false).await;
     let (_, opencode_worker_tools) = provider_catalog("opencode", OPENCODE, true).await;
     let (_, antigravity_tools) = provider_catalog("antigravity", ANTIGRAVITY, false).await;
@@ -331,19 +550,16 @@ async fn claude_runtime_catalog_matches_the_committed_context_budget() {
         "antigravity_worker_tools_list_json_bytes": bytes(&antigravity_worker_tools),
         "codex_tools_listed": codex_tools.len(),
         "codex_tools_list_json_bytes": bytes(&codex_tools),
+        "codex_worker_tools_listed": codex_worker_tools.len(),
+        "codex_worker_tools_list_json_bytes": bytes(&codex_worker_tools),
         "opencode_tools_listed": opencode_tools.len(),
         "opencode_tools_list_json_bytes": bytes(&opencode_tools),
         "opencode_worker_tools_listed": opencode_worker_tools.len(),
         "opencode_worker_tools_list_json_bytes": bytes(&opencode_worker_tools),
         "claude_tools_listed": tools.len(),
-        "claude_tools_list_json_bytes": tools.iter().map(model_visible_bytes).sum::<usize>(),
-        "claude_core_tools": core.len(),
-        "claude_core_json_bytes": core.iter().map(|tool| model_visible_bytes(tool)).sum::<usize>(),
-        "claude_worker_core_tools": worker_core.len(),
-        "claude_worker_core_json_bytes": worker_core
-            .iter()
-            .map(|tool| model_visible_bytes(tool))
-            .sum::<usize>(),
+        "claude_tools_list_json_bytes": bytes(&tools),
+        "claude_worker_tools_listed": worker_tools.len(),
+        "claude_worker_tools_list_json_bytes": bytes(&worker_tools),
         "claude_worker_server_instructions_bytes": worker_initialize["result"]["instructions"]
             .as_str()
             .map(str::len),
@@ -373,67 +589,33 @@ async fn claude_runtime_catalog_matches_the_committed_context_budget() {
     );
 }
 
-/// Every provider is told each tool once, by its canonical name: a Codex or OpenCode run lists
-/// the tools a Claude run does (Claude alone adds its permission prompt), with no bare twin.
-/// The startup size per provider is printed for the record.
+/// Every provider exposes each runtime tool once, by its canonical name: Codex and OpenCode
+/// discover the same catalog as Claude (Claude alone adds its permission prompt), with no bare twin.
 #[tokio::test]
 async fn every_provider_lists_each_runtime_tool_once_by_its_canonical_name() {
-    let names = |tools: &[Value]| -> std::collections::BTreeSet<String> {
-        tools
-            .iter()
-            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-            .collect()
-    };
-    let (_, claude) = provider_catalog("claude", "sonnet", false).await;
-    let mut expected = names(&claude);
-    expected.remove("chariox.permission_prompt");
-    for (provider, model) in [("codex", "gpt-6.2-sol")] {
+    let claude_router = provider_router("claude", "sonnet", false, TOKEN);
+    let mut expected = discoverable_names(&claude_router, TOKEN).await;
+    assert!(expected.remove("chariox.permission_prompt"));
+    for (provider, model) in [("codex", "gpt-6.2-sol"), ("opencode", OPENCODE)] {
         for sub_agent in [false, true] {
-            let (initialize, tools) = provider_catalog(provider, model, sub_agent).await;
-            eprintln!(
-                "STARTUP {provider} sub_agent={sub_agent} tools={} json_bytes={} instructions_bytes={}",
-                tools.len(),
-                tools.iter().map(model_visible_bytes).sum::<usize>(),
-                initialize["result"]["instructions"]
-                    .as_str()
-                    .map_or(0, str::len),
+            let router = provider_router(provider, model, sub_agent, TOKEN);
+            let (_, initial) = listing(&router, TOKEN).await;
+            assert!(
+                initial.iter().all(|tool| !always_load(tool)),
+                "{provider} should not emit anthropic/alwaysLoad metadata"
             );
-            if !sub_agent {
-                let mut sizes: Vec<(usize, &str)> = tools
-                    .iter()
-                    .map(|tool| {
-                        (
-                            model_visible_bytes(tool),
-                            tool["name"].as_str().unwrap_or(""),
-                        )
-                    })
-                    .collect();
-                sizes.sort_unstable_by(|a, b| b.cmp(a));
-                for (bytes, name) in sizes {
-                    eprintln!("TOOLBYTES {bytes} {name}");
-                }
-            }
-            let listed = names(&tools);
-            assert_eq!(
-                listed.len(),
-                tools.len(),
-                "{provider}: a tool is listed twice"
-            );
-            let twins: Vec<&String> = listed
+            let discovered = discoverable_names(&router, TOKEN).await;
+            let twins: Vec<&String> = discovered
                 .iter()
                 .filter(|name| {
-                    !name.starts_with("chariox.") && listed.contains(&format!("chariox.{name}"))
+                    !name.starts_with("chariox.") && discovered.contains(&format!("chariox.{name}"))
                 })
                 .collect();
             assert!(
                 twins.is_empty(),
                 "{provider} sub_agent={sub_agent}: {twins:?}"
             );
-            assert_eq!(listed, expected, "{provider} sub_agent={sub_agent}");
-            assert!(
-                tools.iter().all(|tool| !always_load(tool)),
-                "{provider} has no deferred loading, so it marks nothing"
-            );
+            assert_eq!(discovered, expected, "{provider} sub_agent={sub_agent}");
         }
     }
 }
@@ -486,7 +668,7 @@ async fn opencode_starts_lean_and_a_found_tool_is_listed_in_the_same_session() {
     let mut core = super::super::tool_loading::upfront_names("opencode", "agent").to_vec();
     core.sort_unstable();
     assert_eq!(listed_names(&start), core);
-    let (_, full) = provider_catalog("codex", "gpt-6.2-sol", false).await;
+    let full = full_authoritative_tools(&router, token).await;
     let bytes = |tools: &[Value]| tools.iter().map(model_visible_bytes).sum::<usize>();
     eprintln!(
         "STARTUP opencode lean json_bytes={} (full {})",
@@ -552,7 +734,8 @@ async fn an_opencode_worker_starts_with_its_inbox_tools_and_find() {
 
 #[tokio::test]
 async fn every_listed_mcp_tool_schema_satisfies_strict_provider_rules() {
-    let (_, tools) = claude_catalog(false).await;
+    let router = provider_router("claude", "sonnet", false, TOKEN);
+    let tools = full_authoritative_tools(&router, TOKEN).await;
     assert!(!tools.is_empty());
     let mut failures = Vec::new();
     for tool in &tools {
@@ -582,7 +765,7 @@ async fn antigravity_starts_lean_and_a_found_tool_is_listed_in_the_same_session(
         .collect();
     core.sort_unstable();
     assert_eq!(listed_names(&start), core);
-    let (_, full) = provider_catalog("codex", "gpt-6.2-sol", false).await;
+    let full = full_authoritative_tools(&router, token).await;
     let bytes = |tools: &[Value]| tools.iter().map(model_visible_bytes).sum::<usize>();
     assert!(
         bytes(&start) * 10 < bytes(&full),
@@ -829,22 +1012,8 @@ async fn claude_assistant_loads_ui_invoke_and_app_tools_upfront_without_tool_sea
     let token = "claude-assistant-upfront-token";
     let (_dir, router) = assistant_router("claude", "sonnet", token);
     let (initialize, tools) = listing(&router, token).await;
-    let mut upfront: Vec<&str> = tools
-        .iter()
-        .filter(|tool| always_load(tool))
-        .filter_map(|tool| tool["name"].as_str())
-        .collect();
-    upfront.sort_unstable();
-
-    let listed: std::collections::HashSet<&str> = tools
-        .iter()
-        .filter_map(|tool| tool["name"].as_str())
-        .collect();
-    let mut expected: Vec<String> = core_tools("assistant")
-        .into_iter()
-        .filter(|name| listed.contains(name.as_str()))
-        .collect();
-    expected.sort_unstable();
+    let upfront = listed_names(&tools);
+    let expected = core_tools("claude", "assistant");
     assert_eq!(upfront, expected);
     for required in [
         "chariox.ui_invoke",
@@ -852,24 +1021,26 @@ async fn claude_assistant_loads_ui_invoke_and_app_tools_upfront_without_tool_sea
         "chariox.request_extension",
         "chariox.load_kernel_browser",
         "chariox.permission_prompt",
+        "chariox.tools.find",
     ] {
         assert!(
-            upfront.contains(&required),
-            "Claude Assistant must load `{required}` upfront without ToolSearch; got {upfront:?}"
+            upfront.iter().any(|name| name == required),
+            "Claude Assistant must load `{required}` upfront without a discovery hop; got {upfront:?}"
         );
     }
+    let discoverable = discoverable_names(&router, token).await;
     for room_only in [
         "chariox.agents.run",
         "chariox.events.inbox",
         "chariox.events.ack",
     ] {
         assert!(
-            !upfront.contains(&room_only),
+            !upfront.iter().any(|name| name == room_only),
             "Claude Assistant should defer Room-agent tool `{room_only}`; got {upfront:?}"
         );
         assert!(
-            listed.contains(room_only),
-            "deferred tool `{room_only}` must remain discoverable via ToolSearch"
+            discoverable.contains(room_only),
+            "deferred tool `{room_only}` must remain discoverable via chariox.tools.find"
         );
     }
 
@@ -877,7 +1048,7 @@ async fn claude_assistant_loads_ui_invoke_and_app_tools_upfront_without_tool_sea
         .as_str()
         .expect("Claude Assistant must receive assistant server instructions");
     assert!(instructions.contains("chariox.ui_invoke"), "{instructions}");
-    assert!(instructions.contains("ToolSearch"), "{instructions}");
+    assert!(instructions.contains("chariox.tools.find"), "{instructions}");
     assert!(
         !instructions.contains("chariox.agents.run"),
         "Assistant server instructions must not advertise Room-agent delegation upfront: {instructions}"
@@ -906,7 +1077,7 @@ async fn claude_assistant_loads_ui_invoke_and_app_tools_upfront_without_tool_sea
 /// `tools/list` so "Open Messages" runs without a `chariox.tools.find` hop, while staying lean.
 #[tokio::test]
 async fn antigravity_and_opencode_assistants_start_with_ui_invoke_without_tools_find() {
-    let (_, full) = provider_catalog("codex", "gpt-6.2-sol", false).await;
+    let (_, full) = provider_catalog("dev-stub", "dev-stub", false).await;
     let bytes = |tools: &[Value]| tools.iter().map(model_visible_bytes).sum::<usize>();
 
     for (provider, model, wire_underscores) in [

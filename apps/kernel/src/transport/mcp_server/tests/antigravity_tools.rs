@@ -151,7 +151,7 @@ async fn antigravity_tools_list_emits_only_agy_valid_names_and_covers_full_runti
         .as_array()
         .expect("antigravity tools should be an array")
         .clone();
-    let codex_tools = rpc(
+    let codex_initial = rpc(
         &codex_router,
         CODEX_TOKEN,
         "tools/list",
@@ -161,6 +161,11 @@ async fn antigravity_tools_list_emits_only_agy_valid_names_and_covers_full_runti
         .as_array()
         .expect("codex tools should be an array")
         .clone();
+    assert_eq!(
+        codex_initial.len(),
+        4,
+        "codex should start with its 4 lean upfront tools"
+    );
 
     assert_eq!(
         agy_tools.len(),
@@ -210,12 +215,10 @@ async fn antigravity_tools_list_emits_only_agy_valid_names_and_covers_full_runti
         .iter()
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
-    // Antigravity can always find the Room-state tools; Codex lists them only once its Room has a wait or sub-agent.
-    let room_state_tools =
-        crate::transport::runtime_tools::on_demand_agent_event_tool_specs().len();
+    let codex_tools = full_lean_catalog(&codex_router, CODEX_TOKEN, "chariox.tools.find").await;
     assert_eq!(
         (agy_tools.len() - 1) + available.len(),
-        codex_tools.len() + room_state_tools,
+        codex_tools.len() - 1,
         "antigravity upfront + discoverable tools should cover the full Chariox runtime catalog"
     );
 
@@ -883,24 +886,28 @@ fn find_agy_schema_defect(value: &Value, path: &str) -> Option<String> {
 
 // Antigravity starts lean (o#2067): load every remaining tool on demand so a check sees the whole
 // catalog Antigravity can reach, as an agent that loads them would.
-async fn full_agy_catalog(router: &Arc<CommandRouter>) -> Vec<Value> {
+async fn full_lean_catalog(
+    router: &Arc<CommandRouter>,
+    token: &str,
+    find_tool: &str,
+) -> Vec<Value> {
     let available: Vec<Value> = rpc(
         router,
-        AGY_TOKEN,
+        token,
         "tools/call",
-        serde_json::json!({"name": "chariox_tools_find", "arguments": {}}),
+        serde_json::json!({"name": find_tool, "arguments": {}}),
     )
     .await["result"]["structuredContent"]["available"]
         .as_array()
-        .expect("chariox_tools_find should list the tools Antigravity can still load")
+        .unwrap_or_else(|| panic!("{find_tool} should list the tools this run can still load"))
         .clone();
     assert!(!available.is_empty());
-    // chariox_tools_find loads at most 8 tools per call.
+    // chariox.tools.find loads at most 8 tools per call.
     for batch in available.chunks(8) {
         let loaded = super::tool_loading::call_text(
             router,
-            AGY_TOKEN,
-            "chariox_tools_find",
+            token,
+            find_tool,
             serde_json::json!({"names": batch}),
         )
         .await;
@@ -909,10 +916,14 @@ async fn full_agy_catalog(router: &Arc<CommandRouter>) -> Vec<Value> {
             "loading tools should change the listing, got: {loaded}"
         );
     }
-    rpc(router, AGY_TOKEN, "tools/list", serde_json::json!({})).await["result"]["tools"]
+    rpc(router, token, "tools/list", serde_json::json!({})).await["result"]["tools"]
         .as_array()
-        .expect("antigravity tools should be an array")
+        .expect("tools/list should return an array")
         .clone()
+}
+
+async fn full_agy_catalog(router: &Arc<CommandRouter>) -> Vec<Value> {
+    full_lean_catalog(router, AGY_TOKEN, "chariox_tools_find").await
 }
 
 #[tokio::test]
@@ -993,22 +1004,10 @@ async fn antigravity_tools_list_normalizes_schemas_and_fits_agy_wire_budget() {
     let (codex_router, _, _) = router_for_provider("codex", "gpt-6.2-sol", CODEX_TOKEN, dir.path());
 
     let agy_tools = full_agy_catalog(&agy_router).await;
-    let codex_tools = rpc(
-        &codex_router,
-        CODEX_TOKEN,
-        "tools/list",
-        serde_json::json!({}),
-    )
-    .await["result"]["tools"]
-        .as_array()
-        .expect("codex tools should be an array")
-        .clone();
+    let codex_tools = full_lean_catalog(&codex_router, CODEX_TOKEN, "chariox.tools.find").await;
 
-    // Antigravity's loaded catalog adds its `chariox_tools_find` and the Room-state tools Codex lists only once its
-    // Room has a wait or sub-agent.
-    let room_state_tools =
-        crate::transport::runtime_tools::on_demand_agent_event_tool_specs().len();
-    assert_eq!(agy_tools.len(), codex_tools.len() + 1 + room_state_tools);
+    // Both Codex and Antigravity use LeanListing with chariox.tools.find.
+    assert_eq!(agy_tools.len(), codex_tools.len());
 
     let mut total_agy_wire_bytes = 0usize;
     for tool in &agy_tools {
