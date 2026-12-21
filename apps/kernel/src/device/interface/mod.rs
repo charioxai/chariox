@@ -13,6 +13,8 @@ mod client;
 mod parts;
 #[cfg(unix)]
 mod telephony;
+#[cfg(all(test, unix))]
+mod tests;
 
 pub use chariox_device_interface as wire;
 pub use chariox_device_interface::{Manifest, Service, ServiceSource};
