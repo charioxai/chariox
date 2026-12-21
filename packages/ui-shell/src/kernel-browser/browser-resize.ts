@@ -72,11 +72,12 @@ export class BrowserResize {
         this.outcome(false,error,true)
       }
     }
-    finally{this.flight=undefined;this.schedule()}
+    finally{if(this.flight===flight){this.flight=undefined;this.schedule()}}
   }
   private cancelRetry(){if(this.retry!==undefined)this.clock.clearTimeout(this.retry);this.retry=undefined}
   deactivate(){
     this.activation++
+    this.flight=undefined
     this.pending=undefined;this.last=undefined;this.done=undefined;this.desired=undefined;this.refused=undefined;this.retries=0
     this.cancelRetry()
     if(this.frame!==undefined)this.clock.cancelAnimationFrame(this.frame)
