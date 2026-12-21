@@ -12,6 +12,8 @@ const PART_BYTES: usize = 7 * 1024;
 const OBLIGATIONS_BYTES: usize = 14 * 1024;
 /// The longest waiting-on detail a listing row carries.
 const WAITING_ON_CHARS: usize = 80;
+/// The longest failure reason a listing row carries.
+const FAILURE_REASON_CHARS: usize = 240;
 
 impl KernelRuntimeState {
     pub(super) fn handle_list_session_agents_runtime_tool(
@@ -173,6 +175,22 @@ fn agent_listing_row(description: &Value) -> Value {
     if !quiet_signal.is_empty() {
         row["liveness"] = quiet_signal.into();
     }
+    if let Some(reason) = description
+        .get("failure_reason")
+        .and_then(Value::as_str)
+        .or_else(|| description["failure"]["outcome"]["reason"].as_str())
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+    {
+        let mut chars = reason.chars();
+        let bounded: String = chars.by_ref().take(FAILURE_REASON_CHARS).collect();
+        let failure_reason = if chars.next().is_some() {
+            format!("{bounded}…")
+        } else {
+            bounded
+        };
+        row["failure_reason"] = json!(failure_reason);
+    }
     row
 }
 
@@ -252,7 +270,32 @@ mod tests {
             for liveness in [json!(null), json!({})] {
                 let row = agent_listing_row(&description(liveness));
                 assert!(row.get("liveness").is_none(), "{row}");
+                assert!(row.get("failure_reason").is_none(), "{row}");
             }
+        }
+        {
+            eprintln!("case: an_errored_agent_row_carries_bounded_failure_reason");
+            let mut failed = description(json!({}));
+            failed["state"] = json!("error");
+            failed["failure_reason"] = json!(
+                "Antigravity stopped emitting runtime events for 120 s without completing the active turn; the turn was settled so queued messages can continue."
+            );
+            let row = agent_listing_row(&failed);
+            assert_eq!(row["failure_reason"], failed["failure_reason"]);
+
+            let mut fallback = description(json!({}));
+            fallback["state"] = json!("error");
+            fallback["failure"] = json!({"outcome": {"reason": "Model overloaded"}});
+            let row = agent_listing_row(&fallback);
+            assert_eq!(row["failure_reason"], "Model overloaded");
+
+            let mut long = description(json!({}));
+            long["state"] = json!("error");
+            long["failure_reason"] = json!("x".repeat(400));
+            let row = agent_listing_row(&long);
+            let reason = row["failure_reason"].as_str().unwrap();
+            assert!(reason.ends_with('…'), "{reason}");
+            assert!(reason.chars().count() <= 241, "{reason}");
         }
     }
 }
