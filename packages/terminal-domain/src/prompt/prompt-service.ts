@@ -767,7 +767,7 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
       const reply = await link.send<Record<string, unknown>>({ UpdateAgentSubstitutes: { session_id: agent.sessionId, agent_id: agent.agentId, action } })
       const value = record(reply.AgentConfigUpdated)
       const sessionValue = record(value?.session), agentValue = record(value?.agent)
-      if (sessionValue?.id !== agent.sessionId || agentValue?.id !== agent.agentId) throw new Error("The kernel did not confirm this agent’s settings. Refresh them before retrying.")
+      if (sessionValue?.id !== agent.sessionId || agentValue?.id !== agent.agentId) throw new Error("The machine did not confirm this agent’s settings. Refresh them before retrying.")
       const substitutes = readAgentSubstitutes(agentValue.substitutes)
       confirmedSubstitutes.set(configurationKey(agent), { substitutes, answeredAt: readClock, roomReadOrder: currentRoomStateReadOrder() })
       if (Array.isArray(sessionValue.agents)) rememberConfiguration(agent, sessionValue)

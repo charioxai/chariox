@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
+import { startKernelDeviceLock } from "../device/kernel-lock.js"
+import { connectivityLabel } from "../navigator/kernels-store.js"
+import { parseKernelAccessGrants, startKernelAccessGrants } from "../passkeys/kernel-access-grants.js"
 import { promptFailureCause, promptFailureEndsWithConnection, type PromptFailure } from "./prompt-failure.js"
 import { promptFailureText } from "./prompt-failure-text.js"
 import type { KernelId } from "../platform/kernel-link.js"
@@ -33,7 +37,7 @@ test("each failure says what happened and what the person can do, in plain words
   assert.deepEqual(promptFailureText(failure("send", { kind: "offline" })), { what: "studio cannot be reached, so this prompt was not sent.", todo: "Your draft is still in the Prompt bar. It can be sent when the machine is back." })
   assert.deepEqual(promptFailureText(failure("send", { kind: "signed-out", issuer: "cloud" })), { what: "This prompt was not sent.", todo: "Your sign-in has ended. Reload the page to sign in again. Your draft is still in the Prompt bar." })
   assert.deepEqual(promptFailureText(failure("stop", { kind: "refused", reason: "the provider is not answering" })), { what: "studio did not stop this turn: the provider is not answering.", todo: "Press Stop to try again." })
-  assert.deepEqual(promptFailureText(failure("settings", { kind: "signed-out", issuer: "pasted" })), { what: "This agent’s settings could not be read or changed.", todo: "The relay token has expired. Paste a new one." })
+  assert.deepEqual(promptFailureText(failure("settings", { kind: "signed-out", issuer: "pasted" })), { what: "This agent’s settings could not be read or changed.", todo: "The connection token has expired. Paste a new one." })
 })
 
 test("dp-S1 a kernel that needs an update is its own cause, with the way to fix it", () => {
@@ -85,4 +89,57 @@ test("a kernel refusal that names who needs the account (the kernel's own wordin
     ["the room's default agent needs codex account `work: prod`: not authenticated; choose Sign in for this account in Provider Accounts, then retry", "Codex is signed out, so this prompt was not sent."],
   ] as const
   for (const [reason, expected] of cases) assert.equal(promptFailureText(failure("send", { kind: "refused", reason })).what, expected, reason)
+})
+
+test("L22 plain-words (o#2550 partner): runtimeCardCopy and disconnect/access/lock errors contain zero kernel/relay jargon", async () => {
+  const jargon = /\b(?:kernels?|relays?|relay tokens?)\b/i
+
+  // Exact 1:1 parity with OSS o#2550 (f37cab6930) docs/runtime-card-types.json.
+  assert.equal(
+    runtimeCardCopy.kernel_access_grant.durable_body,
+    "{who} wants durable access to this machine and your other machines, {scope}. Allow?",
+  )
+  assert.equal(
+    runtimeCardCopy.notify_person_notice_origin_agent.kernel_offline_body,
+    "{name} lost its connection, so nothing can reach it. This notice goes when it is back.",
+  )
+  assert.equal(
+    runtimeCardCopy.notify_person_notice_origin_agent.kernel_relay_link_lost_title,
+    "This machine lost its connection",
+  )
+  assert.equal(
+    runtimeCardCopy.notify_person_notice_origin_agent.kernel_relay_link_lost_body,
+    "Your other machines and devices cannot reach this machine. This notice goes when the connection is back.",
+  )
+  assert.equal(
+    runtimeCardCopy.notify_person_notice_origin_agent.kernel_degraded_title,
+    "This machine is degraded",
+  )
+  assert.equal(
+    runtimeCardCopy.notify_person_notice_origin_agent.kernel_degraded_body,
+    "One operation has held it too long to keep its connection alive, and nothing would start it again. Restart it to recover.",
+  )
+
+  // Every user-facing string in runtimeCardCopy must be free of kernel/relay jargon.
+  for (const [cardType, fields] of Object.entries(runtimeCardCopy)) {
+    for (const [field, value] of Object.entries(fields)) {
+      assert.doesNotMatch(value, jargon, `runtimeCardCopy.${cardType}.${field} leaked jargon: ${value}`)
+    }
+  }
+
+  // Connectivity and prompt signed-out wording never mention kernel/relay/relay token.
+  for (const issuer of ["cloud", "kernel", "pasted"] as const) {
+    const label = connectivityLabel({ state: "access-expired", issuer })
+    assert.doesNotMatch(label, jargon, `connectivityLabel(access-expired:${issuer}) leaked jargon: ${label}`)
+    const text = promptFailureText(failure("send", { kind: "signed-out", issuer }))
+    assert.doesNotMatch(text.what, jargon)
+    assert.doesNotMatch(text.todo, jargon)
+  }
+
+  // Access-grant and device-lock fallback errors say machine, never kernel.
+  assert.throws(() => parseKernelAccessGrants({}), err => err instanceof Error && !jargon.test(err.message) && /machine/i.test(err.message))
+  const grants = startKernelAccessGrants(async () => ({}))
+  await assert.rejects(() => grants.revoke("k1" as KernelId, "g1"), err => err instanceof Error && !jargon.test(err.message) && /machine/i.test(err.message))
+  const lock = startKernelDeviceLock(async () => ({}))
+  await assert.rejects(() => lock.status(), err => err instanceof Error && !jargon.test(err.message) && /machine/i.test(err.message))
 })

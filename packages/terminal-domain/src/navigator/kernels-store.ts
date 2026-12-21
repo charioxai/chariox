@@ -406,7 +406,7 @@ export function connectivityLabel(connectivity: KernelConnectivity): string {
 const accessExpiredAdvice: Readonly<Record<RelayTokenIssuer, string>> = {
   cloud: "Signed out",
   kernel: "Access ended. Pair with the machine again.",
-  pasted: "Relay token expired. Paste a new one.",
+  pasted: "Connection token expired. Paste a new one.",
 }
 
 /** Whether what a row stands for is a kernel whose state is Update needed. */

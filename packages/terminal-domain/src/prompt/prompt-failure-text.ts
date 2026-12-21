@@ -34,7 +34,7 @@ export function unauthenticatedProviderRefusal(reason: string): { readonly provi
 const signedOut: Readonly<Record<RelayTokenIssuer, (kernel: string) => string>> = {
   cloud: () => "Your sign-in has ended. Reload the page to sign in again.",
   kernel: kernel => `Access to ${kernel} has ended. Pair with the machine again.`,
-  pasted: () => "The relay token has expired. Paste a new one.",
+  pasted: () => "The connection token has expired. Paste a new one.",
 }
 
 const draft = "Your draft is still in the Prompt bar."

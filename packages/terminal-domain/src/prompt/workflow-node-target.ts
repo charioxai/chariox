@@ -15,7 +15,7 @@ async function listRoomWorkflows(link: KernelLink, roomId: string): Promise<Reco
   const reply = await link.send<Record<string, unknown>>({ ListWorkflows: { session_id: roomId } })
   const listed = rec(reply.WorkflowsListed)
   if (!listed || !Array.isArray(listed.workflows)) {
-    throw new Error("The kernel did not return this Room's workflows. Reopen the Room.")
+    throw new Error("The machine did not return this Room's workflows. Reopen the Room.")
   }
   return recs(listed.workflows)
 }

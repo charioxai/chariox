@@ -191,7 +191,7 @@ export function startKernelDeviceLock(send: DeviceLockSender): KernelDeviceLock 
   const call = async (command: DeviceLockCommand): Promise<DeviceLockState> => {
     const reply = await send(deviceLockRequest(command))
     const state = deviceLockStateOf(reply)
-    if (!state) throw new Error("Kernel returned an unexpected lock status reply.")
+    if (!state) throw new Error("The machine returned an unexpected lock status reply.")
     return state
   }
   return {

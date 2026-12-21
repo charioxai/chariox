@@ -23,7 +23,7 @@ export const sourceExamples: readonly (readonly [icon: string, title: string, pr
   ["paperclip", "An email arrives", "Tell me when the tax office writes to me"],
   ["history", "A feed has something new", "Wake Log scout when Hacker News mentions Chariox"],
   ["branch", "Someone asks for my review", "Wake Reviewer when I am asked to review a pull request"],
-  ["code", "A log shows an error", "Wake Log scout when relay.log shows a new error"],
+  ["code", "A log shows an error", "Wake Log scout when server.log shows a new error"],
   ["stop", "A program ends", "Tell me when the training run finishes or crashes"],
   ["bolt", "A machine is in trouble", "Tell me when Workstation has less than 20 GB free"],
 ]

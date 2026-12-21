@@ -94,7 +94,7 @@ export const kernelListsAccessGrants = (kernel: OutlineKernel): boolean =>
 /** Validates one `ListKernelAccessGrants` wire response at the kernel boundary. */
 export function parseKernelAccessGrants(reply: Record<string, unknown>): readonly ExternalAgentAccessGrantRecord[] {
   if (!isRecord(reply.KernelAccessGrantsListed)) {
-    throw new Error("The kernel did not return its external agent access list.")
+    throw new Error("The machine did not return its external agent access list.")
   }
   const rawGrants = reply.KernelAccessGrantsListed.grants
   if (!Array.isArray(rawGrants)) return []
@@ -160,7 +160,7 @@ export function startKernelAccessGrants(request: KernelRequester): KernelAccessG
     },
     async revoke(kernelId, grantId) {
       const reply = await request(kernelId, { RevokeKernelAccessGrant: { grant_id: grantId } } as never)
-      if (!("KernelAccessRevoked" in reply)) throw new Error("The kernel did not confirm the revocation.")
+      if (!("KernelAccessRevoked" in reply)) throw new Error("The machine did not confirm the revocation.")
     },
   }
 }
