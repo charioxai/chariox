@@ -4,7 +4,7 @@
     "MP-10"
   ],
   "local_protocol": 1045,
-  "peer_protocol": 466,
+  "peer_protocol": 468,
   "allocation": "coordinator-allocated local 593, relay peer unchanged: additive visited_links (empty href for a link visited from the page's origin)",
   "subscribe": {
     "KernelBrowser": {

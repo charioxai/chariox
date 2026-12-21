@@ -11,7 +11,7 @@ fn workflow_registry_source_is_bound_to_protocol1041() {
     let bytes = include_bytes!("workflow-registry-source-1041.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "318cd40ddf1adaeafb0de476494b8f323812e140fb3a5cd3009906474db27564"
+        "392c329559d5712ef1097bb39ccf80f997540af5fe6842f95fb5e355027512e3"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(

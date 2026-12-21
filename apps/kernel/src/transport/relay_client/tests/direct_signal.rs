@@ -47,9 +47,19 @@ fn direct_signal_paired_machines_exchange_a_real_webrtc_ping_without_relay() {
             daemon_id: Some(b.daemon_id.clone()),
             daemon_alias: None,
         };
+        // A reachable host must not contact the configured STUN service.
+        let stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        unsafe {
+            std::env::set_var(
+                "CHARIOX_DIRECT_STUN",
+                stun.local_addr().unwrap().to_string(),
+            )
+        };
         let presence = paired_worker(&a, &state, "direct-b")
             .await
             .expect("discover paired worker directly");
+        let err = stun.try_recv_from(&mut [0; 512]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(presence.machine_id, b.host_machine_id);
         assert!(presence.accepting_remote_leases);
         assert!(connections.state_for_config(&a).await.is_none());

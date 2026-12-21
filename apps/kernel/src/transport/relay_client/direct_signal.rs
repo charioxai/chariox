@@ -14,6 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, RwLock, Semaphore};
 use tokio::time::timeout;
 
+use super::rtc_dial::IcePhase;
 use super::RelayClientState;
 use crate::config::DaemonConfig;
 use crate::runtime::router::CommandRouter;
@@ -94,9 +95,10 @@ pub(super) async fn exchange(
     id: &str,
     key: &str,
     sdp: &str,
+    ice: IcePhase,
 ) -> Option<RelayPeerResponse> {
     timeout(DEADLINE, async {
-        let offer = Offer::new(config, id, sdp, unix_epoch_ms());
+        let offer = Offer::new(config, id, sdp, ice, unix_epoch_ms());
         let bytes = offer.seal(config, key)?;
         let mut stream = TcpStream::connect(addr).await.ok()?;
         write(&mut stream, &bytes).await?;
@@ -131,7 +133,7 @@ async fn respond(
             state,
             &offer.sender_id,
             &key,
-            super::peer_direct::Admission::Paired(pairing),
+            super::peer_direct::Admission::Paired(pairing, offer.ice),
             &offer.sdp,
         )
         .await

@@ -132,15 +132,7 @@ struct NewPeer {
     turn: Option<TurnClient>,
 }
 
-/// Only the final attempt may allocate a TURN relay. A reachable machine
-/// can answer a host offer even when all discovery services are offline.
-#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum IcePhase {
-    Host,
-    Stun,
-    Turn,
-}
+pub(super) use super::super::rtc_dial::IcePhase;
 
 impl RtcEndpoint {
     pub(super) fn new(port: Option<u16>, interfaces: Interfaces) -> Self {

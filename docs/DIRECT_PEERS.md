@@ -3,8 +3,8 @@
 # Connect two paired machines without a relay
 
 Use two ordinary machines you administer. Each needs a reachable TCP address
-for signalling and UDP connectivity for WebRTC. This mode uses host ICE
-candidates. It works across a LAN, a routed private network or reachable public
+for signalling and UDP connectivity for WebRTC. The first attempt uses
+host ICE candidates on a LAN, a routed private network or reachable public
 addresses. It does not open a browser endpoint or serve a UI.
 
 ## Pair offline
@@ -44,9 +44,23 @@ Configure both directions so either machine can initiate work. Select the
 worker by its exact kernel ID. Leave direct UDP enabled. The addresses only
 select where to dial. They confer no access rights.
 
+## Reachability across networks
+
+For NAT discovery, set `CHARIOX_DIRECT_STUN` to a trusted STUN server's
+IP address and UDP port on each machine. For example, a test deployment
+could use `192.0.2.12:3478`. A configured relay host also supplies a default
+STUN address. A working host route skips discovery entirely.
+
+If an authenticated exchange succeeds but the data channel cannot open,
+the machines try a fresh offer with STUN. Only the last attempt may allocate
+TURN using available ICE settings with valid credentials. A machine without
+TURN settings cannot use that path. Neither discovery service replaces the
+reachable TCP signalling endpoint. The account relay can carry work if
+direct connection fails. A later direct upgrade does not resubmit requests.
+
 A TCP exchange carries one sealed offer and one sealed answer. Each is a
 two-byte big-endian length followed by up to 16 KiB of encrypted JSON. The
-offer binds the peer protocol, sender, target, SDP, nonce and ten-second
+offer binds the peer protocol, sender, target, ICE phase, SDP, nonce and ten-second
 expiry. The receiver checks the pin and approved pairing before allocating
 a WebRTC session. The answer binds the offer nonce and the target. Mutual
 proof on the data channel precedes runtime messages. No provider account

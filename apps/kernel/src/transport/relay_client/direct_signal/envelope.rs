@@ -2,6 +2,7 @@
 
 //! Each exchange carries one sealed SDP offer and one answer. A different
 //! purpose in each direction keeps these separate from runtime RPC messages.
+use super::IcePhase;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -28,6 +29,7 @@ pub(super) struct Offer {
     pub sender_id: String,
     target_id: String,
     pub sdp: String,
+    pub(super) ice: IcePhase,
     nonce: [u8; 16],
     expires_at_ms: u64,
 }
@@ -80,12 +82,19 @@ fn open<T: DeserializeOwned>(
 }
 
 impl Offer {
-    pub(super) fn new(config: &DaemonConfig, target: &str, sdp: &str, now: u64) -> Self {
+    pub(super) fn new(
+        config: &DaemonConfig,
+        target: &str,
+        sdp: &str,
+        ice: IcePhase,
+        now: u64,
+    ) -> Self {
         Self {
             version: RELAY_PEER_PROTOCOL_VERSION,
             sender_id: config.daemon_id.clone(),
             target_id: target.to_owned(),
             sdp: sdp.to_owned(),
+            ice,
             nonce: rand::random(),
             expires_at_ms: now.saturating_add(LIFETIME_MS),
         }
@@ -178,11 +187,26 @@ mod tests {
         let mut b = DaemonConfig::for_tests();
         a.daemon_id = "sender".into();
         b.daemon_id = "target".into();
-        let offer = Offer::new(&a, "target", "private SDP", 100);
+        let offer = Offer::new(&a, "target", "private SDP", IcePhase::Host, 100);
+        let mut fields = serde_json::to_value(&offer).unwrap();
+        assert_eq!(
+            fields["ice"], "host",
+            "the paired offer must identify the ICE phase"
+        );
+        fields.as_object_mut().unwrap().remove("ice");
+        assert!(serde_json::from_value::<Offer>(fields).is_err());
         let wire = offer.seal(&a, &b.relay_public_key).unwrap();
         assert!(!String::from_utf8_lossy(&wire).contains("private SDP"));
         let (received, key) = Offer::open(&b, &wire, 101).unwrap();
         assert_eq!(key, a.relay_public_key);
+        assert_eq!(received.ice, IcePhase::Host);
+        for phase in [IcePhase::Stun, IcePhase::Turn] {
+            let retry = Offer::new(&a, "target", "new SDP", phase, 101);
+            let sealed = retry.seal(&a, &b.relay_public_key).unwrap();
+            let (opened, _) = Offer::open(&b, &sealed, 102).unwrap();
+            assert_eq!(opened.ice, phase);
+            assert_ne!(opened.nonce, received.nonce);
+        }
         let recent = RecentOffers::default();
         assert!(recent.reserve(&received, 101));
         assert!(!recent.reserve(&received, 102));
@@ -205,7 +229,7 @@ mod tests {
             .verify_answer(&a, &b.relay_public_key, &reply, 102)
             .is_some());
         assert!(offer.verify_answer(&a, "wrong", &reply, 102).is_none());
-        assert!(Offer::new(&a, "target", "private SDP", 100)
+        assert!(Offer::new(&a, "target", "private SDP", IcePhase::Host, 100)
             .verify_answer(&a, &b.relay_public_key, &reply, 102)
             .is_none());
         assert!(Offer::open(&b, &reply, 102).is_none());
@@ -220,7 +244,7 @@ mod tests {
         let mut receiver = DaemonConfig::for_tests();
         receiver.daemon_id = "receiver".into();
         let sent = 30_000;
-        let offer = Offer::new(&sender, &receiver.daemon_id, "offer", sent);
+        let offer = Offer::new(&sender, &receiver.daemon_id, "offer", IcePhase::Host, sent);
         let wire = offer.seal(&sender, &receiver.relay_public_key).unwrap();
         let receive = |now| Offer::open(&receiver, &wire, now);
         assert!(receive(sent - 1).is_some());
@@ -246,11 +270,11 @@ mod tests {
         let sender = DaemonConfig::for_tests();
         let recent = RecentOffers::default();
         for n in 0..MAX_RECENT {
-            let mut offer = Offer::new(&sender, "receiver", "offer", 5_000);
+            let mut offer = Offer::new(&sender, "receiver", "offer", IcePhase::Host, 5_000);
             offer.nonce = (n as u128).to_be_bytes();
             assert!(recent.reserve(&offer, 0));
         }
-        let mut next = Offer::new(&sender, "receiver", "offer", 15_000);
+        let mut next = Offer::new(&sender, "receiver", "offer", IcePhase::Host, 15_000);
         next.nonce = [255; 16];
         assert!(!recent.reserve(&next, 14_999));
         assert!(recent.reserve(&next, 15_000));
@@ -263,8 +287,10 @@ mod tests {
         let b = DaemonConfig::for_tests();
         assert!(Offer::open(&b, b"{}", 1).is_none());
         assert!(Offer::open(&b, &vec![0; MAX_BYTES + 1], 1).is_none());
-        assert!(Offer::new(&a, "target", &"x".repeat(MAX_BYTES), 1)
-            .seal(&a, &b.relay_public_key)
-            .is_none());
+        assert!(
+            Offer::new(&a, "target", &"x".repeat(MAX_BYTES), IcePhase::Host, 1)
+                .seal(&a, &b.relay_public_key)
+                .is_none()
+        );
     }
 }

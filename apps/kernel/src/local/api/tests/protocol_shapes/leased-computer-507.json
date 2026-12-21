@@ -60,7 +60,7 @@
       "kind": "check_leased_computer_grant"
     }
   ],
-  "peer_protocol": 466,
+  "peer_protocol": 468,
   "responses": [
     {
       "kind": "leased_computer_grant_updated"
