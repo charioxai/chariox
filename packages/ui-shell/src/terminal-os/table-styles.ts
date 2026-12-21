@@ -3,7 +3,7 @@
 // Shared desktop data table styles (Vault, Machines, Files, Notification Center).
 export const inventoryTableStyles = `
 .terminal-os .inventory-table-scroll { max-width: 100%; overflow: auto; }
-.terminal-os .inventory-table { width: 100%; min-width: 864px; table-layout: fixed; border-collapse: collapse; }
+.terminal-os .inventory-table { width: 100%; min-width: calc(var(--px) * 864); table-layout: fixed; border-collapse: collapse; }
 .terminal-os .inventory-table[data-table-compact] { min-width: 0; }
 .terminal-os .inventory-table th, .terminal-os .inventory-table td { padding: calc(var(--density-pad-block) * 2.25) var(--density-gap); border-bottom: var(--rule); text-align: left; vertical-align: middle; line-height: 1.45; overflow-wrap: anywhere; }
 .terminal-os .inventory-table thead th { color: var(--muted); font-weight: 500; white-space: nowrap; }

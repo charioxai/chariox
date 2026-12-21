@@ -6,13 +6,13 @@ export const vaultStyles = `
 .terminal-os .vault-credentials-page { flex: 1; min-height: 0; overflow: auto; padding: var(--density-gap) calc(var(--density-gap) * 2) calc(var(--density-gap) * 2.5); }
 .terminal-os .vault-filters { display: flex; gap: var(--density-gap); min-height: calc(var(--density-row) + var(--density-pad-block)); align-items: center; margin-bottom: var(--density-gap); }
 .terminal-os .vault-filters input { flex: 1; min-width: 0; }
-.terminal-os .vault-filters select { min-width: 112px; }
-.terminal-os .vault-filters > .button-inverted { height: calc(var(--density-row) + var(--density-pad-block)); min-height: calc(var(--density-row) + var(--density-pad-block)); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); border: 1px solid var(--action-fill); border-radius: var(--density-radius); background: var(--action-fill); color: var(--action-label); font-weight: 500; white-space: nowrap; }
+.terminal-os .vault-filters select { min-width: calc(var(--px) * 112); }
+.terminal-os .vault-filters > .button-inverted { height: calc(var(--density-row) + var(--density-pad-block)); min-height: calc(var(--density-row) + var(--density-pad-block)); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); border: var(--px) solid var(--action-fill); border-radius: var(--density-radius); background: var(--action-fill); color: var(--action-label); font-weight: 500; white-space: nowrap; }
 .terminal-os .vault-filters > .button-inverted:disabled { opacity: 1; background: var(--surface-selected); border-color: var(--line); color: var(--muted); }
 .terminal-os .vault-design :is(input, select) { box-sizing: border-box; min-width: 0; height: calc(var(--density-row) + var(--density-pad-block)); color: var(--ink); background: var(--panel); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); padding: 0 var(--density-pad-inline); font: inherit; }
 .terminal-os .vault-design :is(input, select):focus-visible { outline: calc(var(--density-pad-block) / 2) solid var(--accent); outline-offset: -1px; border-color: var(--accent); }
-.terminal-os .vault-design select { appearance: none; padding-right: 28px; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: calc(100% - 12.48px) 50%, calc(100% - 8.32px) 50%; background-size: 4.32px 4.32px, 4.32px 4.32px; background-repeat: no-repeat; }
-.terminal-os .vault-design button:disabled { opacity: .45; cursor: default; }
+.terminal-os .vault-design select { appearance: none; padding-right: calc(var(--px) * 28); background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: calc(100% - var(--px) * 12.48) 50%, calc(100% - var(--px) * 8.32) 50%; background-size: calc(var(--px) * 4.32) calc(var(--px) * 4.32), calc(var(--px) * 4.32) calc(var(--px) * 4.32); background-repeat: no-repeat; }
+.terminal-os .vault-design button:disabled { opacity: .45; cursor: var(--cursor-default); }
 .terminal-os .vault-table-scroll { max-width: 100%; overflow: auto; }
 .terminal-os [data-vault-table] th:first-child { padding-left: var(--density-pad-block); }
 .terminal-os [data-vault-table] tbody td:is(:nth-child(5), :nth-child(6)) { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -22,34 +22,34 @@ export const vaultStyles = `
 .terminal-os [data-vault-table] tbody tr:hover, .terminal-os [data-vault-table] tr[aria-selected=true] { background: var(--surface-selected); }
 .terminal-os [data-vault-table] tbody tr:is(.vault-detail-row, .vault-new-row), .terminal-os [data-vault-table] tbody tr:is(.vault-detail-row, .vault-new-row):hover { background: transparent; }
 .terminal-os [data-vault-table] :is(.vault-detail-row, .vault-new-row) > td { padding: 0; border-bottom: 0; }
-.terminal-os .vault-expand { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 200ms ease; }
+.terminal-os .vault-expand { display: grid; grid-template-rows: 0fr; transition: grid-template-rows calc(var(--ms) * 200) ease; }
 .terminal-os .vault-expand.grown { grid-template-rows: 1fr; }
 .terminal-os .vault-expand-clip { min-height: 0; overflow: hidden; }
 @media (prefers-reduced-motion: reduce) { .terminal-os .vault-expand { transition: none; } }
-.terminal-os .vault-entry { width: 100%; padding: 0; border: 0; background: transparent; color: var(--ink); font: inherit; font-weight: 600; text-align: left; cursor: pointer; }
-.terminal-os .vault-row-actions { position: fixed; right: auto; width: 144px; }
+.terminal-os .vault-entry { width: 100%; padding: 0; border: 0; background: transparent; color: var(--ink); font: inherit; font-weight: 600; text-align: left; cursor: var(--cursor-pointer); }
+.terminal-os .vault-row-actions { position: fixed; right: auto; width: calc(var(--px) * 144); }
 .terminal-os .vault-entry-detail { margin: var(--density-gap) 0; padding: calc(var(--density-gap) * 1.75) calc(var(--density-gap) * 2); border: var(--rule); border-radius: var(--density-radius); background: var(--paper); min-width: 0; text-align: left; }
 .terminal-os .vault-entry-detail h2 { margin: 0 0 var(--density-gap); font: inherit; font-weight: 600; color: var(--ink); text-align: left; overflow-wrap: anywhere; }
 .terminal-os .vault-entry-detail dl, .terminal-os .vault-delete-confirm dl { max-width: none; margin: 0 0 var(--density-gap); }
 .terminal-os .vault-delete-confirm { margin-top: calc(var(--density-gap) * 1.5); border-top: var(--rule); padding-top: calc(var(--density-gap) * 1.5); }
 .terminal-os .vault-delete-confirm p { margin: 0 0 var(--density-gap); font-weight: 500; }
-.terminal-os .vault-entry-detail dl > div, .terminal-os .vault-delete-confirm dl > div { display: grid; grid-template-columns: 136px minmax(0, 1fr); align-items: center; gap: var(--density-gap); min-height: var(--density-row); padding: var(--density-pad-block) 0; border-bottom: var(--rule); }
+.terminal-os .vault-entry-detail dl > div, .terminal-os .vault-delete-confirm dl > div { display: grid; grid-template-columns: calc(var(--px) * 136) minmax(0, 1fr); align-items: center; gap: var(--density-gap); min-height: var(--density-row); padding: var(--density-pad-block) 0; border-bottom: var(--rule); }
 .terminal-os .vault-entry-detail dl > div:last-child, .terminal-os .vault-delete-confirm dl > div:last-child { border-bottom: 0; }
 .terminal-os .vault-entry-detail dt, .terminal-os .vault-delete-confirm dt { color: var(--muted); }
 .terminal-os .vault-entry-detail dd, .terminal-os .vault-delete-confirm dd { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); line-height: 1.45; overflow-wrap: anywhere; }
 .terminal-os .vault-secret-line { display: grid; grid-template-columns: minmax(0, 1fr) var(--density-row-compact) repeat(4, auto); grid-template-rows: auto; min-width: 0; align-items: center; gap: var(--density-pad-block) var(--density-gap); padding-top: calc(var(--density-gap) * 1.25); border-top: var(--rule); text-align: left; }
 .terminal-os .vault-secret-line > label { color: var(--muted); grid-column: 1 / -1; text-align: left; }
 .terminal-os .vault-secret-line > button:not(.vault-reveal) { height: var(--density-row-compact); min-height: var(--density-row-compact); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); border-radius: var(--density-radius); white-space: nowrap; font-weight: 500; }
-.terminal-os .vault-secret-line > [data-vault-copy] { background: var(--action-fill); border: 1px solid var(--action-fill); color: var(--action-label); }
+.terminal-os .vault-secret-line > [data-vault-copy] { background: var(--action-fill); border: var(--px) solid var(--action-fill); color: var(--action-label); }
 .terminal-os .vault-entry-detail :is(.vault-change-use, [data-vault-activity], [data-vault-replace]) { background: transparent; border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); color: var(--ink); font-weight: 500; }
 .terminal-os .vault-entry-detail :is(.vault-change-use, [data-vault-activity], [data-vault-replace]):hover:not(:disabled) { background: var(--surface-hover); }
-.terminal-os .vault-value-field { flex: 1 1 144px; min-width: 0; height: var(--density-row-compact); display: flex; align-items: center; }
+.terminal-os .vault-value-field { flex: 1 1 calc(var(--px) * 144); min-width: 0; height: var(--density-row-compact); display: flex; align-items: center; }
 .terminal-os .vault-value-field input { width: 100%; height: 100%; }
 .terminal-os .vault-value-field input[readonly] { border: var(--rule); background: var(--panel); padding-inline: var(--density-pad-inline); color: var(--ink); }
 .terminal-os .vault-entry-actions { display: flex; gap: var(--density-gap); align-items: center; margin-top: calc(var(--density-gap) * 1.5); }
 .terminal-os .agent-option-choice.vault-danger { color: var(--danger); }
 .terminal-os .workflow-settings .vault-danger { color: var(--danger); height: var(--density-row-compact); min-height: var(--density-row-compact); border-radius: var(--density-radius); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); font-weight: 500 !important; }
-.terminal-os .vault-activity-popup .app-popup-body { max-height: min(60vh, 416px); overflow: auto; }
+.terminal-os .vault-activity-popup .app-popup-body { max-height: min(60vh, calc(var(--px) * 416)); overflow: auto; }
 .terminal-os [data-vault-value-activity] table { min-width: 0; }
 .terminal-os .vault-empty { color: var(--muted); padding: calc(var(--density-gap) * 1.5); }
 .terminal-os .vault-action-notice { color: var(--danger); padding: 0 calc(var(--density-gap) * 1.5); line-height: 1.5; }
@@ -61,7 +61,7 @@ export const vaultStyles = `
 .terminal-os .vault-window-body > .vault-design, .terminal-os .vault-window-body > .vault-placeholder { flex: 1; min-height: 0; }
 .terminal-os .vault-toolbar-spacer { flex: 1; }
 .terminal-os .vault-window-toolbar > :is(.button-secondary, .workflow-settings-button) { height: var(--density-row-compact); min-height: var(--density-row-compact); margin-right: 0; }
-.terminal-os .vault-locked-line { max-width: 304px; }
+.terminal-os .vault-locked-line { max-width: calc(var(--px) * 304); }
 .terminal-os .vault-unlock-button { margin-top: var(--density-pad-block); }
 .terminal-os .vault-secret-line > .vault-reveal { width: var(--density-row-compact); height: var(--density-row-compact); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); padding: 0; color: var(--ink); }
 .terminal-os .vault-secret-line > .vault-reveal:hover:not(:disabled) { background: var(--surface-hover); }
@@ -93,7 +93,7 @@ export const vaultStyles = `
   .terminal-os [data-vault-table] > tbody > tr > td:last-child { display: block; border: 0; }
   .terminal-os [data-vault-table] > tbody > .vault-new-row, .terminal-os [data-vault-table] > tbody > tr.vault-detail-row { display: block; border-bottom: 0; }
   .terminal-os [data-vault-table] > tbody > tr.vault-detail-row > td, .terminal-os [data-vault-table] > tbody > .vault-new-row > td { display: block; }
-  .terminal-os .vault-phone-meta { display: block; color: var(--muted); font-weight: 400; margin-top: 2px; }
+  .terminal-os .vault-phone-meta { display: block; color: var(--muted); font-weight: 400; margin-top: calc(var(--density-pad-block) / 2); }
   .terminal-os [data-vault-table] [data-vault-menu] { position: relative; }
   .terminal-os [data-vault-table] [data-vault-menu]::after { content: ""; position: absolute; inset: calc(var(--density-pad-block) * -1); }
   .terminal-os .vault-entry-detail .vault-change-use { margin-left: auto; }
@@ -108,7 +108,7 @@ export const vaultStyles = `
 @container (max-width: 560px) {
   .terminal-os .vault-credentials-page { padding-inline: var(--density-gap); }
   .terminal-os .vault-filters { flex-wrap: wrap; padding-block: var(--density-gap); }
-  .terminal-os .vault-entry-detail dl > div, .terminal-os .vault-delete-confirm dl > div { grid-template-columns: 104px minmax(0, 1fr); }
+  .terminal-os .vault-entry-detail dl > div, .terminal-os .vault-delete-confirm dl > div { grid-template-columns: calc(var(--px) * 104) minmax(0, 1fr); }
   .terminal-os .vault-secret-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); }
   .terminal-os .vault-secret-line > label { flex: 1 0 100%; }
   .terminal-os .vault-secret-line > .vault-value-field { flex: 1 1 calc(100% - var(--density-row-compact) - var(--density-gap)); min-width: 0; }

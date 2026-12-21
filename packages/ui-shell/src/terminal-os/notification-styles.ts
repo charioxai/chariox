@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export const notificationStyles = `
-.terminal-os .notification-source-menu { position: fixed; inset: auto; width: 288px; max-width: calc(100vw - 16px); padding: var(--density-pad-block); overflow-y: auto; }
-.terminal-os .agent-trigger-menu { position: fixed; inset: auto; width: 288px; max-width: calc(100vw - 16px); margin-left: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) + var(--density-pad-block)); overflow-y: auto; }
+.terminal-os .notification-source-menu { position: fixed; inset: auto; width: calc(var(--px) * 288); max-width: calc(100vw - var(--density-gap) * 2); padding: var(--density-pad-block); overflow-y: auto; }
+.terminal-os .agent-trigger-menu { position: fixed; inset: auto; width: calc(var(--px) * 288); max-width: calc(100vw - var(--density-gap) * 2); margin-left: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) + var(--density-pad-block)); overflow-y: auto; }
 .terminal-os .agent-trigger-menu > .workflow-settings-section { margin-top: 0; padding-top: 0; }
 .terminal-os .agent-trigger-menu .workflow-endpoint-field { display: grid; gap: var(--density-pad-block); margin: var(--density-gap) 0; }
 .terminal-os .agent-trigger-menu .workflow-endpoint-field > span { color: var(--muted); }
