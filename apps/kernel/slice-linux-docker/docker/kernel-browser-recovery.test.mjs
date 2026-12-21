@@ -49,3 +49,38 @@ test('an explicitly stopped browser is neither refused nor woken',async t=>{
  await f.tick(60_000);assert.equal(f.notifies(),1);
  f.recovery.schedule();assert.equal(f.notifies(),1,'a stopped recovery schedules nothing');
 });
+
+test('Row 1449: stop and watch clear stale backoff wait, and a single disconnected connection never schedules twice',async t=>{
+ const f=fixture(t);
+ f.recovery.watch(f.connection);
+ f.recovery.schedule();
+ assert.equal(f.recovery.waiting(),true);
+ f.recovery.stop();
+ assert.equal(f.recovery.waiting(),false,'stop must clear pending backoff refusal immediately');
+
+ let onEvent=null;
+ const conn={isOpen:()=>true,subscribe:fn=>{onEvent=fn;return()=>{onEvent=null;};}};
+ f.recovery.watch(conn);
+ // Crash -> 500 ms backoff begins (attempts preserved until STABLE_MS).
+ onEvent({method:'Chariox.browserDisconnected'});
+ assert.equal(f.recovery.waiting(),true);
+ // Explicit restart succeeds 50 ms later while old backoff would still have 450 ms left.
+ await f.tick(50);
+ const conn2={isOpen:()=>true,subscribe:fn=>{onEvent=fn;return()=>{onEvent=null;};}};
+ f.recovery.watch(conn2);
+ assert.equal(f.recovery.waiting(),false,'watching a new live connection must clear prior backoff wait');
+
+ // A single dead connection must unsubscribe on first disconnect and never re-schedule on a late duplicate event.
+ let onDead=null;
+ const dead={isOpen:()=>true,subscribe:fn=>{onDead=fn;return()=>{onDead=null;};}};
+ f.recovery.watch(dead);
+ const fireDead=onDead;
+ fireDead({method:'Chariox.browserDisconnected'});
+ assert.equal(onDead,null,'disconnect must unsubscribe from the dead connection');
+ const notifiesBefore=f.notifies();
+ await f.tick(1000);
+ assert.equal(f.notifies(),notifiesBefore+1,'backoff expiry wakes watchers once');
+ // Even if the transport invokes a retained listener reference late, it must not re-schedule.
+ fireDead({method:'Chariox.browserDisconnected'});
+ assert.equal(f.recovery.waiting(),false,'late duplicate disconnect on retired connection must not schedule a second backoff');
+});
