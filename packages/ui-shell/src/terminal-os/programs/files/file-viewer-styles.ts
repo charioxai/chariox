@@ -8,7 +8,7 @@ export const fileViewerStyles = `
 .terminal-os [data-files-viewer] .files-viewer-error { margin: 0; padding: calc(var(--density-gap) * 1.5); color: var(--ink); line-height: 1.6; overflow-wrap: anywhere; }
 .terminal-os [data-files-viewer] .files-viewer-empty small { color: var(--muted); }
 .terminal-os [data-files-viewer] .files-viewer-text { position: relative; flex: 1; min-height: 0; overflow: auto; padding: calc(var(--density-gap) + var(--density-pad-block)) calc(var(--density-gap) * 2); font-family: var(--font-mono); line-height: 1.55; tab-size: 2; outline: none; }
-.terminal-os [data-files-viewer] .files-viewer-text:focus-visible { outline: var(--px) solid var(--line); outline-offset: -1px; }
+.terminal-os [data-files-viewer] .files-viewer-text:focus-visible { outline: var(--px) solid var(--line); outline-offset: calc(var(--px) * -1); }
 .terminal-os [data-files-viewer] .files-viewer-text code { display: block; width: max-content; min-width: 100%; white-space: pre; font: inherit; }
 .terminal-os [data-files-viewer] code span { color: var(--hl, inherit); }
 :root[data-theme="dark"] .terminal-os [data-files-viewer] code span { color: var(--hd, inherit); }
@@ -20,7 +20,7 @@ export const fileViewerStyles = `
 .terminal-os [data-files-viewer] .files-viewer-goto-line:hover { background: var(--surface-hover); color: var(--ink); }
 .terminal-os [data-files-viewer] .files-viewer-markdown { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
 .terminal-os [data-files-viewer] .files-viewer-tabs { display: flex; flex: 0 0 auto; align-items: center; gap: var(--density-pad-block); padding: 0 calc(var(--density-gap) * 2); border-bottom: var(--rule); }
-.terminal-os [data-files-viewer] .files-viewer-tabs .window-tab { flex: 0 0 auto; height: calc(var(--density-row) + var(--density-pad-block) / 2); margin-bottom: -1px; padding: 0 var(--density-pad-inline); border: 0; border-bottom: calc(var(--density-pad-block) / 2) solid transparent; border-radius: var(--density-radius) var(--density-radius) 0 0; font: inherit; background: transparent; color: var(--muted); cursor: var(--cursor-pointer); }
+.terminal-os [data-files-viewer] .files-viewer-tabs .window-tab { flex: 0 0 auto; height: calc(var(--density-row) + var(--density-pad-block) / 2); margin-bottom: calc(var(--px) * -1); padding: 0 var(--density-pad-inline); border: 0; border-bottom: calc(var(--density-pad-block) / 2) solid transparent; border-radius: var(--density-radius) var(--density-radius) 0 0; font: inherit; background: transparent; color: var(--muted); cursor: var(--cursor-pointer); }
 .terminal-os [data-files-viewer] .files-viewer-tabs .window-tab:first-child { margin-left: calc(var(--density-pad-inline) * -1); }
 .terminal-os [data-files-viewer] .files-viewer-tabs .window-tab::before, .terminal-os [data-files-viewer] .files-viewer-tabs .window-tab::after { display: none; }
 .terminal-os [data-files-viewer] .files-viewer-tabs .window-tab:hover { background: var(--surface-hover); color: var(--ink); }

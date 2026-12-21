@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { structure } from "@chariox/terminal-os-model"
 import { FitAddon } from "@xterm/addon-fit"
 import { Unicode11Addon } from "@xterm/addon-unicode11"
 import { Terminal } from "@xterm/xterm"
@@ -17,13 +18,14 @@ function ensureStyles(): void {
 
 export const createRoomTerminalEmulator: CreateRoomTerminalEmulator = (host, handlers) => {
   ensureStyles()
+  const styles = getComputedStyle(host)
   const terminal = new Terminal({
     cursorBlink: true,
-    fontFamily: '"SFMono-Regular", Consolas, monospace',
-    fontSize: parseFloat(getComputedStyle(host).getPropertyValue("--ui-text")),
+    fontFamily: styles.getPropertyValue("--font-mono").trim() || structure["font-mono"],
+    fontSize: parseFloat(styles.getPropertyValue("--ui-text")),
     scrollback: 5000,
     allowProposedApi: true,
-    theme: terminalTheme(getComputedStyle(host)),
+    theme: terminalTheme(styles),
   })
   const fitAddon = new FitAddon()
   terminal.loadAddon(fitAddon)
