@@ -18,6 +18,11 @@ function describeResource() {
     try { return { canvas: true, url: element.toDataURL('image/png') }; } catch { return { canvas: true, url: null }; }
   }
   for (const value of [element.currentSrc, element.src, element.href]) if (typeof value === 'string' && value) return { url: value };
+  const svgHref = typeof element.href?.baseVal === 'string' ? element.href.baseVal.trim() : '';
+  if (svgHref) {
+    try { return { url: new URL(svgHref, element.baseURI || undefined).href }; }
+    catch { return { url: svgHref }; }
+  }
   return null;
 }
 
@@ -29,8 +34,8 @@ async function nodeUrl(host, connection, sessionId, nodeRef) {
       return (await connection.send('Runtime.callFunctionOn', { objectId, functionDeclaration: describeResource.toString(), returnByValue: true }, sessionId))?.result?.value;
     } finally { await connection.send('Runtime.releaseObject', { objectId }, sessionId).catch(() => {}); }
   });
-  // A canvas shows page pixels, which cannot be masked: a tainted one, or any while a protected field is on the page, stays unread.
-  if (answer?.canvas && (typeof answer.url !== 'string' || host.protection.targets.length || host.browser.fillTargets?.size)) throw new AgentToolRefusal('save_canvas_unavailable');
+  // A canvas shows page pixels, which cannot be masked: a tainted one, or any while protection is unknown or a protected field is on the page, stays unread.
+  if (answer?.canvas && (typeof answer.url !== 'string' || host.protection.unknown || host.protection.targets.length || host.browser.fillTargets?.size)) throw new AgentToolRefusal('save_canvas_unavailable');
   if (typeof answer?.url !== 'string') throw new AgentToolRefusal('save_url_unsupported');
   return answer.url;
 }
@@ -40,11 +45,26 @@ const cleanMime = value => {
   return /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/.test(media) ? media : 'application/octet-stream';
 };
 
+function decodePercentBytes(input) {
+  const chunks = [];
+  let start = 0;
+  for (let i = 0; i < input.length; i++) {
+    if (input.charCodeAt(i) === 0x25 && i + 2 < input.length && /^[0-9a-fA-F]{2}$/.test(input.slice(i + 1, i + 3))) {
+      if (i > start) chunks.push(Buffer.from(input.slice(start, i), 'utf8'));
+      chunks.push(Buffer.from([parseInt(input.slice(i + 1, i + 3), 16)]));
+      i += 2;
+      start = i + 1;
+    }
+  }
+  if (start < input.length) chunks.push(Buffer.from(input.slice(start), 'utf8'));
+  return Buffer.concat(chunks);
+}
+
 function decodeDataUrl(url) {
   const match = /^data:([^,]*),([\s\S]*)$/.exec(url);
   if (!match) throw new AgentToolRefusal('save_url_unsupported');
   const base64 = /;base64$/i.test(match[1]);
-  const bytes = base64 ? Buffer.from(match[2], 'base64') : Buffer.from(decodeURIComponent(match[2]), 'utf8');
+  const bytes = base64 ? Buffer.from(match[2], 'base64') : decodePercentBytes(match[2]);
   if (bytes.length > SAVE_LIMIT) throw new AgentToolRefusal('save_too_large');
   return { bytes, mime: cleanMime(match[1].replace(/;base64$/i, '')) };
 }
@@ -67,7 +87,10 @@ async function fetchWithPageSession(connection, sessionId, url, signal) {
   const { resource } = await untilCancelled(connection.send('Network.loadNetworkResource', {
     frameId: frameTree.frame.id, url, options: { disableCache: false, includeCredentials: true },
   }, sessionId), signal, answer => { if (typeof answer?.resource?.stream === 'string') close(answer.resource.stream); });
-  if (!resource?.success || typeof resource.stream !== 'string') throw new AgentToolRefusal('save_fetch_failed');
+  if (!resource?.success || typeof resource.stream !== 'string') {
+    if (typeof resource?.stream === 'string') await close(resource.stream);
+    throw new AgentToolRefusal('save_fetch_failed');
+  }
   if (resource.httpStatusCode !== undefined && (resource.httpStatusCode < 200 || resource.httpStatusCode > 299)) {
     await close(resource.stream);
     throw new AgentToolRefusal('save_fetch_failed');
