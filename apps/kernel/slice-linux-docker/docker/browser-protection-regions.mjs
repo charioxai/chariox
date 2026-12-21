@@ -23,7 +23,7 @@ async function withSession(connection, targetId, run) {
   try {return await run(sessionId);}
   finally {await connection.send('Target.detachFromTarget',{sessionId}).catch(()=>{});}
 }
-const visit = (tree, id) => tree.frame.id === id ? tree.frame : (tree.childFrames ?? []).map(child => visit(child,id)).find(Boolean);
+const visit = (tree, id) => !tree?.frame ? undefined : tree.frame.id === id ? tree.frame : (tree.childFrames ?? []).map(child => visit(child,id)).find(Boolean);
 const rect = quad => {
   if (!Array.isArray(quad) || quad.length !== 8 || !quad.every(Number.isFinite)) throw Error('MP-11: fill geometry unavailable');
   const xs=quad.filter((_,i)=>i%2===0),ys=quad.filter((_,i)=>i%2===1);
@@ -343,7 +343,8 @@ async function browserUiShowing(connection) {
   try {
     const {targetInfos}=await connection.send('Target.getTargets');
     const states=await Promise.all(targetInfos.filter(target=>target.type==='browser_ui').map(async target=>{
-      const {sessionId}=await connection.send('Target.attachToTarget',{targetId:target.targetId,flatten:true});
+      const {sessionId}=(await connection.send('Target.attachToTarget',{targetId:target.targetId,flatten:true}))??{};
+      if(!sessionId)return 'visible';
       try {return (await connection.send('Runtime.evaluate',{expression:'document.visibilityState',returnByValue:true},sessionId)).result?.value;}
       finally {connection.send('Target.detachFromTarget',{sessionId}).catch(()=>{});}
     }));
@@ -416,12 +417,15 @@ export async function fenceBrowserCapture(browser, policy, capture, attempts = 3
 // adopted only after two equal measurements separated by a presented frame
 // (measure() awaits one first); meanwhile serial 0 refuses release.
 export class ProtectionGate {
-  constructor(measure) { this.measure = measure; this.serial = 0; this.current = null; this.candidate = null; }
+  constructor(measure) { this.measure = measure; this.serial = 0; this.current = null; this.candidate = null; this.stepSeq = 0; this.appliedSeq = 0; }
   get protection() { return this.current?.measurement ?? null; }
   get protectionSerial() { return this.current?.serial ?? 0; }
   async step(now = Date.now) {
+    const seq = ++this.stepSeq;
     const started = now();
     const measurement = await this.measure().catch(() => null);
+    if (seq < this.appliedSeq) return { started, verified: null, changed: false };
+    this.appliedSeq = seq;
     const digest = measurement ? protectionDigest(measurement) : null;
     const verified = digest && digest === this.current?.digest ? this.current.serial : null;
     let changed = false;

@@ -123,3 +123,34 @@ test('MP-11 a fill that cannot be measured runs the capture unmeasured so the ca
   assert.equal(await fenceBrowserCapture(browser,policy,async measurement=>{seen.push(measurement);return 'covered';}),'covered');
   assert.deepEqual(seen,[null]);
 });
+
+test('row 1449: ProtectionGate ignores out-of-order older step() resolutions and browserUiShowing fails closed on missing sessionId', async () => {
+  const { ProtectionGate } = await import('./browser-protection-regions.mjs');
+  const gates = [Promise.withResolvers(), Promise.withResolvers()];
+  let call = 0;
+  const gate = new ProtectionGate(() => gates[call++].promise);
+  const older = gate.step(() => 10);
+  const newer = gate.step(() => 20);
+  // Newer resolves first with digest B; older resolves later with stale digest A.
+  gates[1].resolve({ pages: [{ url: 'https://new.test' }] });
+  await newer;
+  const candAfterNewer = gate.candidate;
+  gates[0].resolve({ pages: [{ url: 'https://old.test' }] });
+  const olderResult = await older;
+  assert.equal(gate.candidate, candAfterNewer, 'stale older step() must not overwrite newer candidate digest');
+  assert.equal(olderResult.verified, null);
+  assert.equal(olderResult.changed, false);
+
+  // Missing sessionId on browser_ui Target.attachToTarget must fail closed (overlay: true) without evaluating on browser target.
+  const conn = uiConnection({ a: 'hidden' });
+  const origSend = conn.send.bind(conn);
+  const evalSessions = [];
+  conn.send = async (method, params, sessionId) => {
+    if (method === 'Target.attachToTarget' && params?.targetId === 'a') return {};
+    if (method === 'Runtime.evaluate') evalSessions.push(sessionId);
+    return origSend(method, params, sessionId);
+  };
+  const page = await activeBrowserPage(uiBrowser(conn));
+  assert.equal(page.overlay, true, 'missing sessionId on browser_ui target must fail closed as overlay');
+  assert.equal(evalSessions.length, 0, 'must not run Runtime.evaluate without a valid sessionId');
+});
