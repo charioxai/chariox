@@ -1855,8 +1855,14 @@ fn stream_preview_uses_leaky_queue_multithreaded_scale_and_stdout_fdsink() {
         "libcamerasrc viewfinder must request stream-role=view-finder: {args}"
     );
     assert!(
-        args.contains("capsfilter caps=\"video/x-raw,format={RGB,BGR,RGBx,BGRx,NV12,I420},width=640,height=360,framerate=15/1;video/x-raw,width=640,height=360,framerate=15/1;video/x-raw,format={RGB,BGR,RGBx,BGRx,NV12,I420},width=640,height=360;video/x-raw,width=[1,640],height=[1,480],framerate=15/1;video/x-raw,width=[1,640],height=[1,480];video/x-raw,format={RGB,BGR,RGBx,BGRx,NV12,I420},framerate=15/1;video/x-raw,framerate=15/1;video/x-raw\""),
-        "{args}"
+        args.contains("capsfilter caps=video/x-raw ! identity"),
+        "the viewfinder source capsfilter must be one plain structure (row 1361): {args}"
+    );
+    // Row 1361: a multi-structure source caps list made libcamerasrc caps negotiation take ~3 s on big cores
+    // and > 10 s on the pinned little cores (OnePlus 6 front imx371 never delivered a frame).
+    assert!(
+        !args.contains(";video/x-raw") && !args.contains("format={"),
+        "viewfinder source caps must not list alternative structures or format sets: {args}"
     );
     assert!(
         args.contains(
@@ -2749,10 +2755,12 @@ fn single_stream_viewfinder_caps_size_fps_single_scaler_and_threads_without_tran
             .find("src::stream-role=view-finder")
             .unwrap_or_else(|| panic!("missing libcamerasrc view-finder role in: {args}"));
         let caps_pos = args
-            .find(&format!(
-                "width={expected_src_w},height={expected_src_h},framerate=15/1"
-            ))
-            .unwrap_or_else(|| panic!("missing upstream preview size+15fps caps in: {args}"));
+            .find("capsfilter caps=video/x-raw !")
+            .unwrap_or_else(|| panic!("missing plain viewfinder source capsfilter in: {args}"));
+        assert!(
+            !args.contains(";video/x-raw") && !args.contains("format={"),
+            "viewfinder source caps must stay one plain structure (row 1361): {args}"
+        );
         let rate_pos = args
             .find("videorate drop-only=true max-rate=15")
             .unwrap_or_else(|| panic!("missing 15 fps upstream videorate cap in: {args}"));
@@ -2767,7 +2775,16 @@ fn single_stream_viewfinder_caps_size_fps_single_scaler_and_threads_without_tran
                 && caps_pos < rate_pos
                 && rate_pos < scale_pos
                 && scale_pos < conv_pos,
-            "view-finder role + upstream size/15fps caps + videorate + videoscale must precede videoconvert: {args}"
+            "view-finder role + source caps + videorate + videoscale must precede videoconvert: {args}"
+        );
+        let size_pos = args
+            .find(&format!(
+                "video/x-raw,width={expected_src_w},height={expected_src_h}"
+            ))
+            .unwrap_or_else(|| panic!("missing post-scale preview size caps in: {args}"));
+        assert!(
+            scale_pos < size_pos && size_pos < conv_pos,
+            "the preview size must be set by videoscale before videoconvert: {args}"
         );
         assert_eq!(
             args.matches("videoscale").count(),
@@ -3373,7 +3390,7 @@ async fn thermal_guard_downshifts_live_viewfinder_to_640x360_10fps_and_stops_wit
     assert_eq!((frame_normal.width, frame_normal.height), (360, 640));
     let args_normal = std::fs::read_to_string(&args_log).unwrap();
     assert!(
-        args_normal.contains("width=960,height=540,framerate=15/1")
+        args_normal.contains("capsfilter caps=video/x-raw !")
             && args_normal.contains("videorate drop-only=true max-rate=15")
             && args_normal.contains("video/x-raw,width=960,height=540"),
         "normal 1.5x preview should run 960x540 @ 15 fps: {args_normal}"
@@ -3394,7 +3411,7 @@ async fn thermal_guard_downshifts_live_viewfinder_to_640x360_10fps_and_stops_wit
     );
     let args_down = std::fs::read_to_string(&args_log).unwrap();
     assert!(
-        args_down.contains("width=640,height=360,framerate=10/1")
+        args_down.contains("capsfilter caps=video/x-raw !")
             && args_down.contains("videorate drop-only=true max-rate=10")
             && args_down.contains("video/x-raw,width=640,height=360"),
         "thermal downshift must reconfigure viewfinder to 640x360 @ 10 fps: {args_down}"

@@ -39,13 +39,16 @@ const VIEWFINDER_IDLE: Duration = Duration::from_secs(5);
 /// A viewfinder pipeline ends itself after this many pictures (about 4-5 minutes at 30 fps), so one that outlives
 /// the kernel cannot hold the camera for good; the next request starts a new one.
 const VIEWFINDER_MAX_PICTURES: u32 = 8000;
-/// Live viewfinder frame-rate cap applied upstream on `libcamerasrc` (`framerate=15/1` -> `FrameDurationLimits`)
-/// and via `videorate` so 30 fps sensors never run software ISP debayering or pixel transforms faster than preview.
+/// Live viewfinder frame-rate cap applied by `videorate drop-only=true` before any pixel transform, so 30 fps
+/// sensors never run scaling, conversion or JPEG encoding faster than preview.
 pub(crate) const VIEWFINDER_MAX_FPS: u32 = 15;
-/// Hard upper bound on viewfinder source resolution negotiated from `libcamerasrc` so digital zoom (`> 2.0x`)
-/// never asks the software ISP to debayer full-sensor frames (e.g. 4K/12MP).
+/// Hard upper bound on the viewfinder pre-crop size `videoscale` produces, so digital zoom (`> 2.0x`) never
+/// converts or encodes full-sensor frames (e.g. 4K/12MP).
 const VIEWFINDER_MAX_SOURCE_W: u32 = 1280;
 const VIEWFINDER_MAX_SOURCE_H: u32 = 960;
+/// Viewfinder source capsfilter: one plain structure (Row 1361). Multi-structure size/rate/format preference lists
+/// made `libcamerasrc` caps negotiation exceed the 10 s preview deadline on the pinned efficiency cores.
+const VIEWFINDER_SOURCE_CAPS: &str = "caps=video/x-raw";
 /// Software thread caps for GStreamer pixel transforms: keep viewfinder and one-shot captures thermally bounded
 /// on mobile SoCs instead of spawning wide multi-stage thread pools across big cores.
 const VIEWFINDER_CONVERT_THREADS: u32 = 1;
@@ -371,11 +374,12 @@ impl LinuxCameraBackend {
             self.quirks.colour.as_ref(),
         );
         // Single lightweight viewfinder stream (Row 1443):
-        // - Request `src::stream-role=view-finder` and `framerate=15/1` directly on `libcamerasrc` so
-        //   `libgstlibcamera` sets `FrameDurationLimits` upstream inside `libcamera` SoftISP and picks the
-        //   smallest binned sensor mode matching `plan.source_res` (`<= 1280x960`) in a `jpegenc`-native format.
-        // - Keep `videorate drop-only=true max-rate=15` BEFORE `videoconvert` and `videoscale` so sensors that
-        //   ignore upstream `framerate=15/1` still drop excess frames at zero pixel cost.
+        // - Request `src::stream-role=view-finder` with one plain `video/x-raw` source capsfilter (Row 1361): a list
+        //   of preferred sizes, rates and formats made `libcamerasrc` caps negotiation take ~3 s on big cores and
+        //   > 10 s on the pinned efficiency cores, so the OnePlus 6 front imx371 never delivered a frame. Its SoftISP
+        //   ignored the preferences anyway (always 4096x2160 ABGR8888, no `FrameDurationLimits`).
+        // - `videorate drop-only=true max-rate=15` BEFORE `videoconvert` and `videoscale` caps the rate at zero pixel
+        //   cost, and `videoscale` sets the preview size (`plan.source_res`).
         // - Use one bilinear `videoscale` (`method=1`, `n-threads=2`) with a zero-copy `videocrop` for digital zoom
         //   and one `videoflip` + `jpegenc` (no dual-branch `tee`/`funnel` or Lanczos `method=3` in live preview).
         let mut args = vec![
@@ -387,7 +391,7 @@ impl LinuxCameraBackend {
         args.extend([
             "!".into(),
             "capsfilter".into(),
-            preview_source_caps(plan.source_res, plan.max_fps),
+            VIEWFINDER_SOURCE_CAPS.into(),
             "!".into(),
             "identity".into(),
             format!("eos-after={VIEWFINDER_MAX_PICTURES}"),
@@ -1166,7 +1170,7 @@ fn build_source_args(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewfinderPlan {
-    /// Pre-crop, pre-rotation resolution negotiated on `libcamerasrc` and `videoscale` (`<= 1280x960`, or
+    /// Pre-crop, pre-rotation resolution produced by `videoscale` (`<= 1280x960`, or
     /// `<= 640x360` when thermal downshift is active).
     source_res: CameraResolution,
     /// Actual post-crop, pre-rotation resolution emitted by `videocrop` (equals `source_res` at 1.0x zoom).
@@ -1311,33 +1315,6 @@ fn preview_cropped_resolution(source_res: CameraResolution, zoom_tenths: u16) ->
         width: cropped_w,
         height: cropped_h,
     }
-}
-
-/// Ordered GStreamer `capsfilter` preference string placed immediately after `libcamerasrc`:
-/// 1. Exact preview/pre-crop size in a `jpegenc`-native pixel format at `framerate={max_fps}/1`.
-/// 2. Exact preview/pre-crop size in any raw format at `framerate={max_fps}/1`.
-/// 3. Exact preview/pre-crop size in a `jpegenc`-native format at any sensor framerate (for discrete-fps cameras).
-/// 4. Bounded size (`<= 1280x960`) at `framerate={max_fps}/1` (e.g. 4:3-only sensors pick `640x480@15`).
-/// 5. Bounded size (`<= 1280x960`) at any framerate.
-/// 6. Any fixed sensor size in a `jpegenc`-native format at `framerate={max_fps}/1` (keeps upstream framerate
-///    active on fixed-mode SoftISP sensors like OnePlus 6 `imx376` `2560x1600` / `imx371` `4096x2160`).
-/// 7. Any fixed sensor size in any raw format at `framerate={max_fps}/1`.
-/// 8. Unconstrained `video/x-raw` fallback so unusual sensors never fail caps negotiation.
-fn preview_source_caps(target: CameraResolution, max_fps: u32) -> String {
-    let cap_w = target.width.clamp(640, VIEWFINDER_MAX_SOURCE_W);
-    let cap_h = target.height.clamp(480, VIEWFINDER_MAX_SOURCE_H);
-    format!(
-        "caps=\"video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},width={w},height={h},framerate={max_fps}/1;\
-video/x-raw,width={w},height={h},framerate={max_fps}/1;\
-video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},width={w},height={h};\
-video/x-raw,width=[1,{cap_w}],height=[1,{cap_h}],framerate={max_fps}/1;\
-video/x-raw,width=[1,{cap_w}],height=[1,{cap_h}];\
-video/x-raw,format={{RGB,BGR,RGBx,BGRx,NV12,I420}},framerate={max_fps}/1;\
-video/x-raw,framerate={max_fps}/1;\
-video/x-raw\"",
-        w = target.width,
-        h = target.height,
-    )
 }
 
 fn write_photo_atomic(output_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
