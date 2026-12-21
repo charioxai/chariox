@@ -13,6 +13,7 @@ import { LocalWifiButton } from "./local-wifi.js"
 import { useSelectedMachine } from "./selected-machine.js"
 
 import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { deviceLockResource, kernelRefusesDeviceLock, kernelSupportsDeviceLock, listedKernels, type ClientStorage, KernelDictation, KernelId, type Navigator, OutlineKernel, type PendingKernelRemoval, type ProviderAccountsRegistry } from "@chariox/terminal-domain"
 import { kernelVoiceFor, type KernelVoice } from "@chariox/terminal-domain/voice"
@@ -274,6 +275,8 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   }, [request, destination, acknowledgeRequest, select])
   const showList = !phone || (editor ? !nodeDetail : !detail)
   const showWorkspace = !phone || (editor ? nodeDetail : detail)
+  useFastTouchTap(list, Boolean(phone && showList), "[data-settings-section], [data-phone-page-back]", ".room-panel")
+  useFastTouchTap(workspace, Boolean(phone && showWorkspace), "[data-phone-page-back]")
   useEffect(() => {
     if (!showWorkspace || !selectedKernel || !isDeviceSettingsSection(effectiveSection) || deviceModule) return
     let active = true

@@ -3598,3 +3598,160 @@ test("1394 Wave 51: NotificationCenterCard is memoized and phone NotificationCen
   assert.equal(prevented, true, "Notification center tab must suppress delayed compatibility click on clean touchend")
   assert.equal(sourcesTab.getAttribute("aria-selected"), "true", "Sources tab must activate synchronously on fast touch tap")
 })
+
+test("1394 Wave 52: phone SettingsWindow sections/back and PhoneWindow bottom dock fast-tap on clean touchend", async t => {
+  const { SettingsWindow } = await import("./settings-window.js")
+  const { PhoneWindow } = await import("./programs/phone/phone-window.js")
+  const { phoneProgramStyles } = await import("./programs/phone/phone-styles.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { SelectedMachineContext } = await import("./selected-machine.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+
+  assert.match(phoneProgramStyles, /\.phone-bottom-dock :is\(\.phone-pill-tab, \.phone-bottom-search\) \{ touch-action: none; \}/)
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  const fireTouch = (target: HTMLElement, type: string, x: number, y: number, idNum: number) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const listTouches = [{ clientX: x, clientY: y, identifier: idNum }]
+    Object.assign(ev, { touches: type === "touchend" ? [] : listTouches, changedTouches: listTouches })
+    target.dispatchEvent(ev)
+    return ev.defaultPrevented
+  }
+
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  const kernel = {
+    id: "k1",
+    name: "Phone",
+    machineName: "OnePlus 6",
+    shared: false,
+    availability: { listed: true, state: "ready" as const },
+    connectivity: { state: "connected", protocol: 1041 },
+    projects: [],
+  } as unknown as Parameters<typeof SettingsWindow>[0]["services"]["kernels"][number]
+  const storage = { read: () => null, write: () => ({ saved: true }), remove() {} }
+  const services = {
+    phoneKernel: "k1",
+    storage,
+    principal: "person-1",
+    look: { current: () => ({ theme: "light", layout: {} }), subscribe: () => () => {}, changeLayout() {} },
+    device: "phone",
+    kernels: [kernel],
+    onShortcuts() {},
+    accounts: { registry: { forKernel: () => null }, openVault() {} },
+    dictation: {} as never,
+    dictationKernel: null,
+    request: null,
+    acknowledgeRequest() {},
+    updates: { countForKernel: () => 0 },
+  } as unknown as Parameters<typeof SettingsWindow>[0]["services"]
+  const programs = {
+    navigator: { openViewLink() {}, watchKernelResource: () => () => {} },
+    shell: { activeDeskId: "d1", desks: [{ id: "d1", name: "Desk 1", windows: [], focusedWindowId: null }] },
+    current: true,
+    openApp() {},
+  } as unknown as Parameters<typeof SettingsWindow>[0]["programs"]
+
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <SelectedMachineContext.Provider value={{ kernel, select() {}, handset: "k1" as never }}>
+        <SettingsWindow services={services} programs={programs} request={null} section="appearance" />
+      </SelectedMachineContext.Provider>
+    </DataProvider>,
+  ))
+
+  const panel = host.querySelector<HTMLElement>(".room-panel")!
+  const workspace = host.querySelector<HTMLElement>(".room-workspace")!
+  const machinesBtn = host.querySelector<HTMLButtonElement>('[data-settings-section="machines"]')!
+  assert.ok(panel && workspace && machinesBtn)
+  assert.equal(panel.hidden, false)
+  assert.equal(workspace.hidden, true)
+
+  // Scrolling .room-panel cancels fast touch tap on a settings section row.
+  let panelScrollTop = 0
+  Object.defineProperty(panel, "scrollTop", { configurable: true, get: () => panelScrollTop, set: v => { panelScrollTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(machinesBtn, "touchstart", 120, 300, 71)
+    panelScrollTop = 30
+    prevented = fireTouch(machinesBtn, "touchend", 120, 300, 71)
+  })
+  assert.equal(prevented, false, "scrolling .room-panel must cancel fast touch tap on settings section row")
+  assert.equal(workspace.hidden, true)
+
+  // Clean tap on settings section opens detail immediately, and clean tap on Back returns to sections.
+  await act(async () => {
+    fireTouch(machinesBtn, "touchstart", 120, 300, 72)
+    prevented = fireTouch(machinesBtn, "touchend", 121, 301, 72)
+  })
+  assert.equal(prevented, true, "settings section row must suppress delayed compatibility click on clean touchend")
+  assert.equal(workspace.hidden, false, "settings detail must open synchronously on fast touch tap")
+
+  const backBtn = workspace.querySelector<HTMLButtonElement>("[data-phone-page-back]")!
+  assert.ok(backBtn, "expected Settings phone back button")
+  await act(async () => {
+    fireTouch(backBtn, "touchstart", 60, 80, 73)
+    prevented = fireTouch(backBtn, "touchend", 61, 81, 73)
+  })
+  assert.equal(prevented, true, "settings back button must suppress delayed compatibility click on clean touchend")
+  assert.equal(panel.hidden, false, "settings list must return synchronously on fast touch tap")
+
+  // PhoneWindow bottom dock switches tabs and opens Search synchronously on clean touchend.
+  const phoneClient = {
+    kernelId: "k1",
+    status: async () => ({ modem_present: true, voice_capable: true, sim_present: true, sim_state: "ready", registration: "home", signal: 4, operator: "Test", open_calls: [] }),
+    history: async () => [],
+    contacts: async () => [],
+    onEvent: () => () => {},
+    dial: async () => ({ ok: true }),
+    answer: async () => ({ ok: true }),
+    decline: async () => ({ ok: true }),
+    hangUp: async () => ({ ok: true }),
+    sendDtmf: async () => ({ ok: true }),
+    setAudioRoute: async () => ({ ok: true }),
+  } as unknown as Parameters<typeof PhoneWindow>[0]["client"]
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <SelectedMachineContext.Provider value={{ kernel, select() {}, handset: null }}>
+        <PhoneWindow client={phoneClient} initial={"k1" as never} kernels={[kernel]} initialTab="keypad" />
+      </SelectedMachineContext.Provider>
+    </DataProvider>,
+  ))
+
+  const recentsTab = host.querySelector<HTMLButtonElement>('[data-phone-tab="recents"]')!
+  const searchBtn = host.querySelector<HTMLButtonElement>('[data-action="phone-search-contacts"]')!
+  assert.ok(recentsTab && searchBtn, `expected phone bottom dock tabs, got: ${host.innerHTML.slice(0, 300)}`)
+  assert.equal(recentsTab.getAttribute("aria-selected"), "false")
+  await act(async () => {
+    fireTouch(recentsTab, "touchstart", 80, 820, 74)
+    prevented = fireTouch(recentsTab, "touchend", 81, 821, 74)
+  })
+  assert.equal(prevented, true, "PhoneWindow bottom pill tab must suppress delayed compatibility click on clean touchend")
+  assert.equal(recentsTab.getAttribute("aria-selected"), "true", "PhoneWindow Calls tab must activate synchronously on fast touch tap")
+
+  await act(async () => {
+    fireTouch(searchBtn, "touchstart", 350, 820, 75)
+    prevented = fireTouch(searchBtn, "touchend", 351, 821, 75)
+  })
+  assert.equal(prevented, true, "PhoneWindow bottom search button must suppress delayed compatibility click on clean touchend")
+  assert.equal(searchBtn.getAttribute("aria-pressed"), "true", "PhoneWindow Search must activate synchronously on fast touch tap")
+})

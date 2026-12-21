@@ -2,7 +2,7 @@
 // Built-in Phone window (rows 1038, 1145): iOS-style floating bottom pill (Calls / Contacts / Keypad
 // + Search), shared iOS Contacts view on the kernel Contacts service (`Device.Contacts`), keypad
 // dialing, call log with missed badge, and live in-call screen (mute, speaker, DTMF, hang up, take over).
-import { memo, useContext, useEffect, useMemo, useState } from "react"
+import { memo, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
   type CallSnapshot,
@@ -24,6 +24,7 @@ import { readDefaultInputMuted, unmuteDefaultInput } from "@chariox/terminal-dom
 import { useAction } from "../../data/use-action.js"
 import { useRecentCallDetail } from "../../data/use-call-transcript.js"
 import { useContactsData, type ContactsDataState } from "../../data/use-contacts-client.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useHandsetService } from "../../data/use-phone-status.js"
 import { usePhoneData } from "../../data/use-phone-client.js"
 import { SelectedMachineContext } from "../../selected-machine.js"
@@ -94,6 +95,7 @@ export const PhoneWindow = memo(function PhoneWindow({
   now = Date.now,
 }: PhoneWindowProps) {
   useHeadStyle("phone-program", phoneProgramStyles)
+  const bottomDockRef = useRef<HTMLElement>(null)
   const {
     client,
     status,
@@ -138,6 +140,7 @@ export const PhoneWindow = memo(function PhoneWindow({
   }, [sharedContacts, phoneContacts, phoneContactsLoading, phoneContactsUnavailable])
 
   const lookupContacts = effectiveContactsData.contacts.length > 0 ? effectiveContactsData.contacts : phoneContacts
+  useFastTouchTap(bottomDockRef, !activeCall, ".phone-pill-tab, .phone-bottom-search")
 
   const [tab, setTab] = useState<PhoneTab>(tabRequest?.tab ?? initialTab)
   const [recent, setRecent] = useState<CallSnapshot | null>(null)
@@ -519,7 +522,7 @@ export const PhoneWindow = memo(function PhoneWindow({
       </div>
 
       {!activeCall ? (
-        <nav className="phone-bottom-dock" aria-label="Phone views" data-phone-bottom-dock>
+        <nav ref={bottomDockRef} className="phone-bottom-dock" aria-label="Phone views" data-phone-bottom-dock>
           <div className="phone-bottom-pill" role="tablist" aria-label="Phone views">
             <button
               type="button"
