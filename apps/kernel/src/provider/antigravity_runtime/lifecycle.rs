@@ -196,6 +196,7 @@ fn initialize_antigravity_runtime_inner(
         turn_emitted_assistant_output: false,
         turn_segments: AntigravityTurnSegments::default(),
         turn_error_banner: None,
+        last_turn_usage_used: None,
         cancel_requested_at: None,
         result_number: 1,
         stdout_closed: false,
@@ -319,6 +320,7 @@ pub(crate) fn submit_antigravity_prompt(
     state.turn_emitted_assistant_output = false;
     state.turn_segments.reset();
     state.turn_error_banner = None;
+    state.last_turn_usage_used = None;
     state.active_execution_mode = run.execution_mode();
     state.active_permission_level = run.permission_level();
     state.tool_calls.clear();
@@ -1135,29 +1137,19 @@ fn settle_idle_stopped_antigravity_turn(
         .as_ref()
         .map(AntigravitySteerChannel::take_unclaimed_steers)
         .unwrap_or_default();
-    let error_banner = state.turn_error_banner.take();
-    if let Some(banner) = error_banner {
+    if let Some(banner) = state.turn_error_banner.take() {
         let message_id = state
             .session_id
             .as_ref()
             .map(|session_id| format!("antigravity:{session_id}:{}", state.result_number))
             .unwrap_or_else(|| format!("antigravity:result:{}", state.result_number));
-        preserve_antigravity_resume_state(state, batch);
-        retire_antigravity_child(run, state);
-        state.result_number = state.result_number.saturating_add(1);
+        let outcome = TurnOutcome::classify("antigravity", &banner);
         batch.explicit_provider_error = true;
-        batch.terminal_failure = Some(match batch.terminal_failure.take() {
-            Some(existing) => format!("{banner}; {existing}"),
-            None => banner,
-        });
-        if !unclaimed.is_empty() {
-            report_undelivered_steers(batch, unclaimed.len(), None);
-        }
         batch.completions.push(ProviderAssistantCompletion {
             message_id,
             completed_at_ms: unix_epoch_ms(),
         });
-        batch.prompt_completed = true;
+        settle_antigravity_turn_with_outcome(run, state, batch, banner, outcome, unclaimed.len());
         return;
     }
     if state.turn_emitted_assistant_output && unclaimed.is_empty() {
@@ -1201,15 +1193,28 @@ fn settle_stalled_antigravity_turn(
     reason: String,
     unclaimed_steers: usize,
 ) {
+    if let Some(banner) = state.turn_error_banner.take() {
+        let outcome = TurnOutcome::classify("antigravity", &banner);
+        settle_antigravity_turn_with_outcome(run, state, batch, banner, outcome, unclaimed_steers);
+        return;
+    }
+    let outcome = TurnOutcome::new(TurnOutcomeKind::StreamEnded, true, &reason);
+    settle_antigravity_turn_with_outcome(run, state, batch, reason, outcome, unclaimed_steers);
+}
+
+fn settle_antigravity_turn_with_outcome(
+    run: &RuntimeProviderRun,
+    state: &mut AntigravityRuntimeState,
+    batch: &mut ProviderPromptSignalBatch,
+    reason: String,
+    outcome: TurnOutcome,
+    unclaimed_steers: usize,
+) {
     preserve_antigravity_resume_state(state, batch);
     retire_antigravity_child(run, state);
     state.result_number = state.result_number.saturating_add(1);
-    batch.terminal_failure = Some(reason.clone());
-    batch.turn_outcome = Some(TurnOutcome::new(
-        TurnOutcomeKind::StreamEnded,
-        true,
-        &reason,
-    ));
+    batch.terminal_failure = Some(reason);
+    batch.turn_outcome = Some(outcome);
     if unclaimed_steers > 0 {
         report_undelivered_steers(batch, unclaimed_steers, None);
     }
@@ -1240,6 +1245,7 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.turn_emitted_assistant_output = false;
     state.turn_segments.reset();
     state.turn_error_banner = None;
+    state.last_turn_usage_used = None;
     state.cancel_requested_at = None;
     state.tool_calls.clear();
 }
@@ -1381,6 +1387,7 @@ fn restart_antigravity_child(
     state.turn_emitted_assistant_output = false;
     state.turn_segments.reset();
     state.turn_error_banner = None;
+    state.last_turn_usage_used = None;
     state.cancel_requested_at = None;
     state.stdout_closed = false;
     state.tool_calls.clear();

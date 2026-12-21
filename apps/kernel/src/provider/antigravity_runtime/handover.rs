@@ -313,6 +313,7 @@ pub(super) unsafe fn adopt(
         turn_emitted_assistant_output: handover.turn.turn_emitted_assistant_output,
         turn_segments: handover.turn.turn_segments,
         turn_error_banner: None,
+        last_turn_usage_used: None,
         cancel_requested_at: None,
         result_number: handover.turn.result_number,
         stdout_closed: handover.turn.stdout_closed,
