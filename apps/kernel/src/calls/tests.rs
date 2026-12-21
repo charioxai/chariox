@@ -189,9 +189,48 @@ fn call_policy_validation_and_persistence_roundtrip() {
 }
 
 #[test]
-fn a_landing20_phone_policy_keeps_its_rules_and_call_agent_once_read() {
-    let dir = TestTempDir::new("calls-policy-l20");
+fn stored_call_policy_rejects_retired_l20_call_agent_fields() {
+    let dir = TestTempDir::new("calls-policy-strict");
     std::fs::create_dir_all(dir.path()).unwrap();
+
+    for (field, value) in [
+        ("voice_engine", serde_json::json!("auto")),
+        ("duplex_provider", serde_json::json!("openai")),
+        ("voice", serde_json::json!("alloy")),
+        ("require_matching_agent_provider", serde_json::json!(true)),
+        ("session_id", serde_json::json!("room-1")),
+    ] {
+        let mut agent = serde_json::json!({
+            "provider": "claude-p",
+            "model": "claude-haiku-5-5",
+            "account_id": "profile-1",
+        });
+        agent[field] = value;
+        std::fs::write(
+            policy_path(dir.path()),
+            serde_json::json!({
+                "inbound_mode": "auto_answer_allowed",
+                "allowed_numbers": ["+14155550102"],
+                "blocked_numbers": ["+14155550199"],
+                "outbound_requires_confirmation": true,
+                "outbound_allowed_numbers": [],
+                "max_call_duration_secs": 600,
+                "call_agent": agent
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let err = load_policy(dir.path()).expect_err(&format!(
+            "retired/unknown call_agent field `{field}` must fail closed"
+        ));
+        assert!(
+            err.to_string().contains("calls_policy_invalid"),
+            "unexpected error for `{field}`: {err}"
+        );
+    }
+
+    // A current policy without the retired fields loads and round-trips cleanly.
     std::fs::write(
         policy_path(dir.path()),
         serde_json::json!({
@@ -204,19 +243,14 @@ fn a_landing20_phone_policy_keeps_its_rules_and_call_agent_once_read() {
             "call_agent": {
                 "provider": "claude-p",
                 "model": "claude-haiku-5-5",
-                "account_id": "profile-1",
-                "voice_engine": "auto",
-                "require_matching_agent_provider": true
+                "account_id": "profile-1"
             }
         })
         .to_string(),
     )
     .unwrap();
-
-    let loaded = load_policy(dir.path()).expect("an L20 policy loads");
-    assert_eq!(loaded.blocked_numbers, vec!["+14155550199".to_string()]);
-    assert_eq!(loaded.allowed_numbers, vec!["+14155550102".to_string()]);
-    let agent = loaded.call_agent.clone().expect("the call agent is kept");
+    let loaded = load_policy(dir.path()).expect("current policy loads");
+    let agent = loaded.call_agent.as_ref().expect("call_agent preserved");
     assert_eq!(
         (
             agent.provider.as_str(),
@@ -225,20 +259,6 @@ fn a_landing20_phone_policy_keeps_its_rules_and_call_agent_once_read() {
         ),
         ("claude-p", "claude-haiku-5-5", Some("profile-1"))
     );
-    // The next save writes the policy without the retired fields.
-    save_policy(dir.path(), &loaded).unwrap();
-    let rewritten = std::fs::read_to_string(policy_path(dir.path())).unwrap();
-    assert!(
-        !rewritten.contains("voice_engine")
-            && !rewritten.contains("require_matching_agent_provider")
-    );
-    assert_eq!(load_policy(dir.path()).unwrap(), loaded);
-
-    // Only those four fields are tolerated.
-    let mut other: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
-    other["call_agent"]["session_id"] = serde_json::json!("room-1");
-    std::fs::write(policy_path(dir.path()), other.to_string()).unwrap();
-    assert!(load_policy(dir.path()).is_err());
 }
 
 #[test]
