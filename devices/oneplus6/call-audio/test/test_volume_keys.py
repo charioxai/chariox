@@ -84,9 +84,8 @@ class VolumeKeysTest(unittest.TestCase):
         self.assertEqual(ringd.earpiece_pct_to_rx0(70), 84)
         self.assertEqual(ringd.earpiece_pct_to_rx0(100), 94)
         self.assertLess(ringd.earpiece_pct_to_rx0(40), ringd.earpiece_pct_to_rx0(50))
-        self.assertEqual(ringd.speaker_pct_to_digital(0), 0)
-        self.assertEqual(ringd.speaker_pct_to_digital(50), 32)
-        self.assertEqual(ringd.speaker_pct_to_digital(100), 64)
+        self.assertEqual(ringd.speaker_pct_to_controls(0), (0, 0))
+        self.assertEqual(ringd.speaker_pct_to_controls(100), (3, 64))
 
     def test_row_1407_earpiece_volume_uses_analog_pa_and_loud_ucm_defaults(self):
         recorded = []
@@ -107,6 +106,75 @@ class VolumeKeysTest(unittest.TestCase):
         self.assertIn("cset \"name='RX0 Digital Volume' 84\"", ucm)
         self.assertNotIn("cset \"name='EAR PA Volume' 0\"", ucm)
         self.assertNotIn("cset \"name='RX0 Digital Volume' 58\"", ucm)
+
+    # Row 1491 (tracker#386): the MAX98927 speaker amp. "Speaker Volume" 0..6 is +3..+21 dB in 3 dB steps and
+    # "Digital Volume" 0..127 is -16..+15.75 dB in 0.25 dB steps (Linux max98927 TLVs).
+    @staticmethod
+    def speaker_db(amp, digital):
+        return (3 + 3 * amp) + (-16 + 0.25 * digital)
+
+    def speaker_controls_at(self, pct):
+        recorded = {}
+        orig_set = ringd.set_amixer_control
+        try:
+            ringd.set_amixer_control = lambda name, val: (recorded.__setitem__(name, val) or True)
+            self.assertTrue(ringd.apply_hardware_call_volume("speaker", pct))
+        finally:
+            ringd.set_amixer_control = orig_set
+        return recorded["Speaker Volume"], recorded["Digital Volume"]
+
+    def test_row_1491_speaker_volume_down_reaches_a_quiet_floor(self):
+        levels = [self.speaker_db(*self.speaker_controls_at(pct)) for pct in range(100, -1, -10)]
+        for louder, quieter in zip(levels, levels[1:]):
+            self.assertLess(quieter, louder - 1.5, f"each Volume Down step must be clearly quieter: {levels}")
+        self.assertLessEqual(levels[-1], -12, f"0% must be the quietest the amp can play: {levels}")
+
+    def test_row_1491_speaker_is_never_louder_than_before_and_keeps_the_amp_at_or_below_12_db(self):
+        for pct in range(0, 101):
+            amp, digital = self.speaker_controls_at(pct)
+            self.assertLessEqual(amp, 3, f"{pct}%: the call never drives the amp above +12 dB")
+            self.assertLessEqual(digital, 64, f"{pct}%: no digital gain above 0 dB")
+            before = self.speaker_db(3, round(pct / 100 * 64)) if pct > 0 else self.speaker_db(3, 0)
+            self.assertLessEqual(self.speaker_db(amp, digital), before + 0.25, f"{pct}% is louder than before")
+
+    def test_row_1491_speaker_route_opens_at_the_quietest_level(self):
+        with open(VOICECALL_UCM_PATH, "r", encoding="utf-8") as f:
+            ucm = f.read()
+        speaker = ucm[ucm.index('SectionDevice."Speaker"'):]
+        enable = speaker[speaker.index("EnableSequence"):speaker.index("DisableSequence")]
+        self.assertIn("cset \"name='Speaker Volume' 0\"", enable, "the call speaker must not start loud before ringd")
+        self.assertIn("cset \"name='Digital Volume' 0\"", enable)
+
+    def test_row_1491_pressing_down_on_the_speaker_lowers_the_hardware_gain_every_time(self):
+        self.card_route = "speaker"
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"earpiece": 30, "speaker": 40}, f)
+        recorded = []
+        orig_set = ringd.set_amixer_control
+        try:
+            ringd.set_amixer_control = lambda name, val: (recorded.append((name, val)) or True)
+            ctrl = ringd.CallVolumeController(
+                state_path=self.state_path,
+                read_wpctl=lambda: (40, False),
+                write_wpctl=lambda pct, unmute=False: True,
+                restore_hifi_hw=lambda: True,
+                read_card_route=lambda: self.card_route,
+                show_osd=lambda _l, _p: None,
+                clock=lambda: self.now,
+                log=lambda _m: None,
+            )
+            ctrl.on_audio_mode(1)
+            levels = []
+            for _ in range(4):
+                recorded.clear()
+                ctrl.on_volume_key(-1)
+                applied = dict(recorded)
+                levels.append(self.speaker_db(applied["Speaker Volume"], applied["Digital Volume"]))
+        finally:
+            ringd.set_amixer_control = orig_set
+        for louder, quieter in zip(levels, levels[1:]):
+            self.assertLess(quieter, louder, f"each press lowers the speaker: {levels}")
+        self.assertLessEqual(levels[-1], -12, f"four presses take 40% to 0%, the speaker's floor: {levels}")
 
     def test_row_1407_pactl_card_profile_tracks_speaker_when_callaudiod_stays_zero(self):
         self.assertEqual(

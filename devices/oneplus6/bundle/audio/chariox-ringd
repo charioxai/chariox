@@ -15,6 +15,7 @@
 """
 import glob
 import json
+import math
 import os
 import re
 import select
@@ -100,19 +101,34 @@ def earpiece_pct_to_rx0(pct):
     return int(round(60 + (pct / 100.0) * 34))
 
 
-def speaker_pct_to_digital(pct):
-    """Map 0..100% speakerphone volume to MAX98927 Digital Volume (0..64 = -16..0 dB)."""
+# MAX98927 speakerphone gain (Linux max98927 TLVs): "Speaker Volume" n is +3 + 3n dB, "Digital Volume" n is
+# -16 + n/4 dB. A call never drives the amp above +12 dB (3) or the digital stage above 0 dB (64).
+SPEAKER_CALL_AMP_MAX = 3
+SPEAKER_CALL_DIGITAL_MAX = 64
+# Row 1491: the call speaker's whole range, quietest to loudest. With the amp fixed at +12 dB the digital stage
+# alone spans only 16 dB, so 0% was still about -4 dB and Volume Down barely changed anything. Lowering the amp
+# with the level reaches -13 dB.
+SPEAKER_CALL_QUIETEST_DB = -13.0
+SPEAKER_CALL_LOUDEST_DB = 12.0
+
+
+def speaker_pct_to_controls(pct):
+    """Map 0..100% speakerphone volume to MAX98927 (Speaker Volume, Digital Volume): an even dB curve from
+    -13 dB to +12 dB, using the least amp gain that reaches each level."""
     pct = max(0, min(100, int(round(pct))))
-    if pct <= 0:
-        return 0
-    return int(round((pct / 100.0) * 64))
+    target_db = SPEAKER_CALL_QUIETEST_DB + (SPEAKER_CALL_LOUDEST_DB - SPEAKER_CALL_QUIETEST_DB) * pct / 100.0
+    amp = max(0, min(SPEAKER_CALL_AMP_MAX, math.ceil((target_db - 3) / 3)))
+    digital_db = target_db - (3 + 3 * amp)
+    digital = max(0, min(SPEAKER_CALL_DIGITAL_MAX, int(round((digital_db + 16) * 4))))
+    return amp, digital
 
 
 def apply_hardware_call_volume(route, pct):
     """Apply call volume percentage to the active OnePlus 6 codec/amplifier hardware control."""
     if route == "speaker":
-        ok_amp = set_amixer_control("Speaker Volume", 3)
-        ok_dig = set_amixer_control("Digital Volume", speaker_pct_to_digital(pct))
+        amp, digital = speaker_pct_to_controls(pct)
+        ok_amp = set_amixer_control("Speaker Volume", amp)
+        ok_dig = set_amixer_control("Digital Volume", digital)
         return ok_amp and ok_dig
     ok_pa = set_amixer_control("EAR PA Volume", EAR_PA_CALL_VOLUME)
     ok_rx = set_amixer_control("RX0 Digital Volume", earpiece_pct_to_rx0(pct))
