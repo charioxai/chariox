@@ -559,7 +559,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
-      if (root !== document && root.nodeType === 9) collectWaapiRoot(root, waapiByNode, null, true);
+      if (root !== document && (root.nodeType === 9 || root.nodeType === 11) && collectWaapiRoot(root, waapiByNode, null, true)) armWaapiTimer();
       observer.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
       // Shadow roots too: scroll, change, reset and load events do not cross their boundary.
       if (!listened.has(root)) {
@@ -915,6 +915,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (decls.length) { const cssText = decls.join(';'); targetWeak.set(target, cssText); targetMap?.set(target, cssText); }
       }
     };
+    const armWaapiTimer = () => { if (!waapiTimer) waapiTimer = setTimeout(() => { waapiTimer = 0; waapiDirty = true; wake(); }, 100); };
     const collectWaapiRoot = (root, targetWeak, targetMap, watchAnim = false) => {
       const propsByNode = new Map();
       const running = scanWaapiRoot(root, propsByNode, watchAnim);
@@ -949,7 +950,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const attrs = attributes(node, node.baseURI);
         ops.push({ op: 'attr', id, name: 'style', value: attrs.style ?? null });
       }
-      if (state.running && !waapiTimer) waapiTimer = setTimeout(() => { waapiTimer = 0; waapiDirty = true; wake(); }, 100);
+      if (state.running) armWaapiTimer();
     };
     const remember = (record, node) => { if (node.nodeType === 1 && formControl(node)) formNodes.set(record.id, node); if (node.localName === 'img') imageNodes.set(record.id, node); if (node.nodeType === 1 && ['input', 'select'].includes(node.localName)) controlShapes.set(record.id, controlShape(node)); nodes.set(record.id, node); parentOf.set(record.id, record.parent); kindOf.set(record.id, record.kind); if (record.kind !== 'mask') { const w = waapiByNode.get(node); if (w) sentWaapi.set(record.id, w); } if (record.kind === 'tile' || record.foreign) opaque.add(record.id); kids.set(record.id, []); if (record.parent && kids.has(record.parent)) kids.get(record.parent).push(record.id); };
     const opaqueRecord = (node, record, reason) => {
@@ -1461,7 +1462,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       ids = new WeakMap(); serial = 0;
       reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); nodes.clear(); kids.clear(); parentOf.clear(); kindOf.clear(); resOf.clear(); cssKeys.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); stateNodes.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
       pendingSheets = []; fullSheets.clear(); hostIterator = null; budget = { nodes: 0, bytes: 0 };
-      collectWaapi(true);
+      if (collectWaapi(true).running) armWaapiTimer();
       newResources = [...urlKeys.values()].map(({ key, kind, url }) => ({ key, url, kind }));
       // A parsing document has no settled viewport: it is walked in document order.
       deferral = viewportFirst && document.readyState !== 'loading' ? viewportScan() : null;

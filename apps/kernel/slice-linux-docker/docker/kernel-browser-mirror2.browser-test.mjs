@@ -4359,3 +4359,33 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10 Row 1449: initial snapshot collects ShadowRoot WAAPI fill:forwards styles and arms timer for running ShadowRoot WAAPI', () => mirrored(
+  `<div id="host"></div>
+   <script>
+     const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+     sr.innerHTML = '<div id="done" style="width:80px;height:40px;opacity:0">Done</div><div id="run" style="width:80px;height:40px;opacity:0">Run</div>';
+     sr.getElementById('done').animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1, fill: 'forwards' });
+     sr.getElementById('run').animate([{ opacity: 0.1 }, { opacity: 0.9 }], { duration: 2000, fill: 'forwards' });
+   </script>`,
+  async ({ next }) => {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const snap = await next(3000);
+    assert.equal(snap.reset, true);
+    const parsed = rows(snap.nodes);
+    const doneRec = parsed.find(r => r.attrs?.id === 'done');
+    const runRec = parsed.find(r => r.attrs?.id === 'run');
+    assert.ok(doneRec && runRec, 'both Shadow DOM animated elements must be in snapshot');
+    assert.match(doneRec.attrs?.style ?? '', /opacity\s*:\s*1\b/, `ShadowRoot fill:forwards WAAPI style must be present on initial snapshot (got ${JSON.stringify(doneRec.attrs?.style)})`);
+    assert.match(runRec.attrs?.style ?? '', /opacity\s*:\s*0\.[1-9]/, `ShadowRoot running WAAPI style must be present on initial snapshot (got ${JSON.stringify(runRec.attrs?.style)})`);
+
+    // Running ShadowRoot WAAPI animation must wake via armed waapiTimer (~100ms) without waiting out 500ms poll.
+    const t0 = performance.now();
+    const tick = await next(1500);
+    const dt = Math.round(performance.now() - t0);
+    const runOp = (tick.ops ?? []).find(op => op.op === 'attr' && op.id === runRec.id && op.name === 'style');
+    assert.ok(runOp, `running ShadowRoot WAAPI must emit style update op (dt=${dt} ms)`);
+    assert.ok(dt < 350, `running ShadowRoot WAAPI must tick promptly via waapiTimer instead of 500 ms poll (took ${dt} ms)`);
+  },
+  {},
+));
