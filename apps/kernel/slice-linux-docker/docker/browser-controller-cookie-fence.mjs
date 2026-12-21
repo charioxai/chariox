@@ -125,8 +125,7 @@ export async function acquireBrowserCookieWriterFence({
       unsubscribe,
     });
   } catch (error) {
-    unsubscribe();
-    await release({ connection, frozenSessions, writerSessions, pausedSessions, armed }).catch(() => {});
+    await release({ connection, frozenSessions, writerSessions, pausedSessions, armed, unsubscribe }).catch(() => {});
     throw failure("browser_cookie_writer_fence_failed", error);
   }
 }
@@ -138,35 +137,41 @@ class BrowserCookieWriterFence {
     this.writerSessions = writerSessions;
     this.pausedSessions = pausedSessions;
     this.unsubscribe = unsubscribe;
-    this.released = false;
+    this.releasing = null;
   }
 
-  async release() {
-    if (this.released) return;
-    this.released = true;
-    this.unsubscribe();
-    try {
-      await release({
-        connection: this.connection,
-        frozenSessions: this.frozenSessions,
-        writerSessions: this.writerSessions,
-        pausedSessions: this.pausedSessions,
-        armed: true,
-      });
-    } catch (error) {
-      throw failure("browser_cookie_writer_fence_release_failed", error);
-    }
+  release() {
+    if (this.releasing) return this.releasing;
+    this.releasing = (async () => {
+      try {
+        await release({
+          connection: this.connection,
+          frozenSessions: this.frozenSessions,
+          writerSessions: this.writerSessions,
+          pausedSessions: this.pausedSessions,
+          armed: true,
+          unsubscribe: this.unsubscribe,
+        });
+      } catch (error) {
+        throw failure("browser_cookie_writer_fence_release_failed", error);
+      }
+    })();
+    return this.releasing;
   }
 }
 
-async function release({ connection, frozenSessions, writerSessions = [], pausedSessions, armed }) {
+async function release({ connection, frozenSessions, writerSessions = [], pausedSessions, armed, unsubscribe }) {
   const failures = [];
-  if (armed) {
-    await connection.send("Target.setAutoAttach", {
-      autoAttach: false,
-      waitForDebuggerOnStart: false,
-      flatten: true,
-    }).catch((error) => failures.push(error));
+  try {
+    if (armed) {
+      await connection.send("Target.setAutoAttach", {
+        autoAttach: false,
+        waitForDebuggerOnStart: false,
+        flatten: true,
+      }).catch((error) => failures.push(error));
+    }
+  } finally {
+    unsubscribe?.();
   }
   for (const sessionId of [...pausedSessions].reverse()) {
     await connection.send("Runtime.runIfWaitingForDebugger", {}, sessionId)

@@ -98,6 +98,53 @@ test("cookie writer fence closes an untracked dedicated worker through its own s
   await fence.release();
 });
 
+test("Row 1449: concurrent release() callers await teardown and late workers paused before autoAttach disables are resumed", async () => {
+  const connection = new FenceConnection();
+  const fence = await acquireBrowserCookieWriterFence({
+    connection,
+    pageSessions: ["page-a"],
+    waitForNetworkIdle: async () => {},
+    waitForWriterTargetsGone: async () => {},
+  });
+
+  let unblockDisable;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Target.setAutoAttach" && params.autoAttach === false) {
+      // Simulate a worker attaching with waitingForDebugger right before autoAttach turns off.
+      for (const listener of connection.listeners) {
+        listener({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "late-worker",
+            waitingForDebugger: true,
+            targetInfo: { type: "worker" },
+          },
+        });
+      }
+      await new Promise((resolve) => { unblockDisable = resolve; });
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  let r1Done = false, r2Done = false;
+  const p1 = fence.release().then(() => { r1Done = true; });
+  const p2 = fence.release().then(() => { r2Done = true; });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(r1Done, false, "first release() awaits CDP teardown");
+  assert.equal(r2Done, false, "concurrent release() must also await CDP teardown");
+
+  unblockDisable();
+  await Promise.all([p1, p2]);
+  assert.equal(r1Done, true);
+  assert.equal(r2Done, true);
+  assert.ok(connection.calls.some(({ method, sessionId }) => method === "Runtime.runIfWaitingForDebugger" && sessionId === "late-worker"),
+    "worker paused before autoAttach disabled must be resumed");
+  assert.ok(connection.calls.some(({ method, params }) => method === "Target.detachFromTarget" && params.sessionId === "late-worker"),
+    "worker paused before autoAttach disabled must be detached");
+  assert.equal(connection.listeners.size, 0, "listener must be unsubscribed after release");
+});
+
 class FenceConnection {
   constructor() {
     this.calls = [];
