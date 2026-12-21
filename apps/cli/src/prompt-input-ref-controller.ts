@@ -35,7 +35,8 @@ export function createPromptInputRefController<TInput extends PromptInputRefRend
       return Boolean(liveInput())
     },
     height(fallback: number) {
-      return liveInput()?.height ?? fallback
+      const value = liveInput()?.height
+      return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback
     },
     isFocused() {
       return Boolean(liveInput()?.focused)
