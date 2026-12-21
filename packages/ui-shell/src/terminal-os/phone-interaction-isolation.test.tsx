@@ -10116,3 +10116,91 @@ test("1394 Wave 98: MachineChip accepts narrowed focusedRoom and PhoneBar defers
   assert.equal(barCommits, baseBar, "PhoneBar must stay idle on roomsStore updates while switcher is closed")
   assert.equal(chipCommits, baseChip, "MachineChip must stay idle when focusedRoom stays null")
 })
+
+test("1394 Wave 99: useOptionalProviderUsage avoids root subscriptions while useProviderUsageAccounts and useProviderUsageSummaries narrow leaf updates", async t => {
+  const { JSDOM } = await import("jsdom")
+  const { readFileSync } = await import("node:fs")
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevNode = globalThis.Node
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window as unknown as Window & typeof globalThis
+  globalThis.document = dom.window.document
+  globalThis.Node = dom.window.Node
+  globalThis.HTMLElement = dom.window.HTMLElement
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+  const mountNode = dom.window.document.getElementById("root") as HTMLElement
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.Node = prevNode
+    globalThis.HTMLElement = prevHTMLElement
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+    dom.window.close()
+  })
+
+  const usageRefSource = readFileSync(new URL("../../src/terminal-os/use-usage-reference.ts", import.meta.url), "utf8")
+  const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  assert.doesNotMatch(usageRefSource, /export function useOptionalProviderUsage[\s\S]*?useStore\(/, "useOptionalProviderUsage must not subscribe its caller with useStore")
+  assert.match(indexSource, /const \{ state: providerUsageState/, "TerminalOs must consume providerUsageState without subscribing at root")
+  assert.match(indexSource, /AgentsPanelUsageBridge/, "AgentsPanel must subscribe to providerUsageState only while mounted")
+
+  const { useProviderUsageAccounts, useProviderUsageSummaries } = await import("./use-usage-reference.js")
+  const listeners = new Set<() => void>()
+  const summariesA = { a1: { label: "10%" } }
+  const summariesB = { a1: { label: "20%" } }
+  const freshnessA = {}
+  const alertsA = {}
+  let reading = {
+    providers: [] as unknown[],
+    accountSummaries: summariesA,
+    accountUsageFreshness: freshnessA,
+    accountAlerts: alertsA,
+    error: null as string | null,
+    stale: false,
+    pending: true,
+  }
+  const usageStore = {
+    get: () => reading,
+    subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } },
+  } as never
+
+  let accountsRenders = 0
+  let summariesRenders = 0
+  function AccountsLeaf() {
+    accountsRenders += 1
+    const slice = useProviderUsageAccounts(usageStore)
+    return <span data-acc={String(Object.keys(slice.accountSummaries).length)} />
+  }
+  function SummariesLeaf() {
+    summariesRenders += 1
+    const summaries = useProviderUsageSummaries(usageStore)
+    return <span data-sum={String((summaries as Record<string, { label?: string }>).a1?.label ?? "")} />
+  }
+
+  await act(async () => root.render(<><AccountsLeaf /><SummariesLeaf /></>))
+  const baseAcc = accountsRenders
+  const baseSum = summariesRenders
+
+  // 1) Updating pending/stale/error without changing accountSummaries/freshness/alerts must NOT re-render either leaf.
+  await act(async () => {
+    reading = { ...reading, pending: false, stale: true, error: "timeout" }
+    for (const fn of listeners) fn()
+  })
+  assert.equal(accountsRenders, baseAcc, "useProviderUsageAccounts must ignore pending/stale/error-only updates")
+  assert.equal(summariesRenders, baseSum, "useProviderUsageSummaries must ignore pending/stale/error-only updates")
+
+  // 2) Updating accountSummaries MUST re-render both leaves with the new summary.
+  await act(async () => {
+    reading = { ...reading, accountSummaries: summariesB }
+    for (const fn of listeners) fn()
+  })
+  assert.equal(accountsRenders, baseAcc + 1, "useProviderUsageAccounts must update when accountSummaries changes")
+  assert.equal(summariesRenders, baseSum + 1, "useProviderUsageSummaries must update when accountSummaries changes")
+  assert.equal(mountNode.querySelector("[data-sum]")?.getAttribute("data-sum"), "20%")
+})
