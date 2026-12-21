@@ -38,23 +38,27 @@ export async function executeWorkflowNotificationTrigger(args: string[], context
   const response = await deps.client.send(listWorkflowNotificationsRequest(context.sessionId)) as WorkflowNotificationsResponse
   const inventory = response.WorkflowNotifications
   if (!inventory) throw new Error("unexpected notification inventory response")
+  const inventorySources = Array.isArray(inventory.sources) ? inventory.sources : []
+  const inventorySubscriptions = Array.isArray(inventory.subscriptions) ? inventory.subscriptions : []
+  const inventoryDiagnostics = Array.isArray(inventory.diagnostics) ? inventory.diagnostics : []
   if (action === "list") {
-    const labels = await notificationKernelLabels(deps.client, new Set(inventory.sources.map(s => s.kernel_id)))
+    const labels = await notificationKernelLabels(deps.client, new Set(inventorySources.map(s => s.kernel_id)))
     return { ok: true, message: [
       "Notification sources:",
-      ...inventory.sources.map(s => `${s.source_id} ${s.display_name} (${labels.get(s.kernel_id) ?? s.kernel_id})${s.available ? "" : " — kernel offline/source not available"}`),
+      ...inventorySources.map(s => `${s.source_id} ${s.display_name} (${labels.get(s.kernel_id) ?? s.kernel_id})${s.available ? "" : " — kernel offline/source not available"}`),
       "Subscribed to (detach <subscription-id>):",
-      ...inventory.subscriptions.map(s => `${s.subscription_id}: ${s.source_id} → ${s.target_kind === "agent" ? `agent ${s.agent_id ?? s.endpoint_id}` : s.publication_id}${s.source_available ? "" : " — source not available"}`),
-      ...inventory.diagnostics.map(d => `diagnostic ${d.source_id} ${d.occurrence_id}: ${d.code}`),
+      ...inventorySubscriptions.map(s => `${s.subscription_id}: ${s.source_id} → ${s.target_kind === "agent" ? `agent ${s.agent_id ?? s.endpoint_id}` : s.publication_id}${s.source_available ? "" : " — source not available"}`),
+      ...inventoryDiagnostics.map(d => `diagnostic ${d.source_id} ${d.occurrence_id}: ${d.code}`),
     ].join("\n"), data: inventory }
   }
   if (!sourceRef) return { ok: false, message: usage }
-  const sources = matchNotificationSource(inventory.sources, sourceRef)
+  const sources = matchNotificationSource(inventorySources, sourceRef)
   if (sources.length !== 1) return { ok: false, message: "source missing or ambiguous; use an id from notification list" }
   const source = sources[0]!
   if (!source.available) return { ok: false, message: "source not available: kernel offline" }
   const publicationsResponse = await deps.client.send(listWorkflowPublicationsRequest(context.sessionId))
-  const publications = (publicationsResponse.WorkflowPublicationsListed as { publications: WorkflowPublicationDefinition[] }).publications.filter(p => p.enabled && p.kind === "event_based" && p.workflow_id === context.workflowId)
+  const listedPublications = (publicationsResponse?.WorkflowPublicationsListed as { publications?: WorkflowPublicationDefinition[] } | undefined)?.publications
+  const publications = (Array.isArray(listedPublications) ? listedPublications : []).filter(p => p.enabled && p.kind === "event_based" && p.workflow_id === context.workflowId)
   if (publications.length !== 1) return { ok: false, message: "select a workflow with one enabled notification trigger" }
   const attached = await deps.client.send(attachWorkflowNotificationRequest(context.sessionId, source.source_id, publications[0]!.id)) as WorkflowNotificationAttachedResponse
   if (!attached.WorkflowNotificationAttached) throw new Error("unexpected notification attach response")

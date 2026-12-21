@@ -62,18 +62,22 @@ export function handoffActionLabel(handoff: RuntimeHandoff): string {
   return handoff.kind === "code" ? `Enter code in “${handoff.target.label}”` : `Enter secret in “${handoff.target.label}”`
 }
 
+const HANDOFF_REASON_LABELS: Record<HandoffReason, string> = {
+  model_refusal: "The agent's model refused this step",
+  automation_disallowed: "This site disallows automation",
+  human_verification: "A human verification is required",
+  owner_authorization: "Your authorization is required",
+}
+
 export function handoffReasonLabel(reason: HandoffReason): string {
-  return {
-    model_refusal: "The agent's model refused this step",
-    automation_disallowed: "This site disallows automation",
-    human_verification: "A human verification is required",
-    owner_authorization: "Your authorization is required",
-  }[reason]
+  return Object.hasOwn(HANDOFF_REASON_LABELS, reason)
+    ? HANDOFF_REASON_LABELS[reason]
+    : "Your confirmation is required"
 }
 
 /** The intended change as diff lines: `+` add, `-` remove, ` ` keep. */
 export function handoffChangeLines(handoff: RuntimeHandoff): string[] {
-  return (handoff.change ?? []).map(line => `${line.op === "add" ? "+" : line.op === "remove" ? "-" : " "} ${line.text}`)
+  return (Array.isArray(handoff.change) ? handoff.change : []).map(line => `${line.op === "add" ? "+" : line.op === "remove" ? "-" : " "} ${line.text}`)
 }
 
 export function handoffOutcomeText(outcome: HandoffOutcome): string {
