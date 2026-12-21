@@ -165,6 +165,106 @@ describe('Mail Settings Host OAuth UI payload and typed error guidance', () => {
     }
   });
 
+  // Row 1379: closing the sign-in tab makes the kernel end the flow as `cancelled`.
+  it('a sign-in whose Browser tab was closed ends quietly: no pending line, no error, ready to retry', async () => {
+    let status = { flow_id: 'oauth-flow-1', status: 'awaiting_callback' };
+    await withSettingsForm(
+      async (method) => (method === 'chariox.oauth.status' ? status : undefined),
+      async ({ oauthBtn, intervals, setupPanel }) => {
+        const statusEl = walk(setupPanel, (n) => n.className === 'setup-status')[0];
+        const errEl = walk(setupPanel, (n) => n.className === 'setup-error')[0];
+        const cancelBtn = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Cancel sign-in')[0];
+        await oauthBtn.click();
+        assert.match(statusEl.textContent, /^Finish signing in to Google/);
+        assert.equal(cancelBtn.classList.contains('hidden'), false);
+
+        status = { flow_id: 'oauth-flow-1', status: 'failed', error_code: 'cancelled' };
+        await [...intervals.values()][0]();
+
+        assert.equal(intervals.size, 0, 'the poll ends');
+        assert.equal(statusEl.textContent, 'Sign-in was cancelled.');
+        assert.equal(errEl.textContent, '', 'a cancel is no error');
+        assert.equal(cancelBtn.classList.contains('hidden'), true, 'Cancel sign-in goes away');
+        assert.equal(oauthBtn.disabled, false, 'Sign in with Google can be tapped again');
+      },
+    );
+  });
+
+  it('a sign-in whose tab was closed ends exactly as if Cancel sign-in was tapped', async () => {
+    const endState = async (end) => {
+      let status = { flow_id: 'oauth-flow-1', status: 'awaiting_callback' };
+      let out;
+      await withSettingsForm(
+        async (method) => {
+          if (method === 'chariox.oauth.status') return status;
+          if (method === 'chariox.oauth.cancel') return { flow_id: 'oauth-flow-1', status: 'failed', error_code: 'cancelled' };
+          return undefined;
+        },
+        async ({ oauthBtn, intervals, setupPanel, calls }) => {
+          await oauthBtn.click();
+          if (end === 'tab-closed') {
+            status = { flow_id: 'oauth-flow-1', status: 'failed', error_code: 'cancelled' };
+            await [...intervals.values()][0]();
+          } else {
+            await walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Cancel sign-in')[0].click();
+          }
+          out = {
+            polling: intervals.size,
+            status: walk(setupPanel, (n) => n.className === 'setup-status')[0].textContent,
+            error: walk(setupPanel, (n) => n.className === 'setup-error')[0].textContent,
+            cancelHidden: walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Cancel sign-in')[0].classList.contains('hidden'),
+            signInEnabled: !oauthBtn.disabled,
+            registered: calls.filter((c) => c.method === 'mail_account_register').length,
+          };
+        },
+      );
+      return out;
+    };
+    const closed = await endState('tab-closed');
+    assert.deepEqual(closed, await endState('cancel-tapped'));
+    assert.deepEqual(closed, { polling: 0, status: 'Sign-in was cancelled.', error: '', cancelHidden: true, signInEnabled: true, registered: 0 });
+  });
+
+  it('a failed sign-in no longer says to finish signing in', async () => {
+    await withSettingsForm(
+      async (method) =>
+        method === 'chariox.oauth.status'
+          ? { flow_id: 'oauth-flow-1', status: 'failed', error_code: 'access_denied' }
+          : undefined,
+      async ({ oauthBtn, intervals, setupPanel }) => {
+        await oauthBtn.click();
+        await [...intervals.values()][0]();
+        const statusEl = walk(setupPanel, (n) => n.className === 'setup-status')[0];
+        const errEl = walk(setupPanel, (n) => n.className === 'setup-error')[0];
+        assert.doesNotMatch(statusEl.textContent, /Finish signing in/);
+        assert.match(errEl.textContent, /could not be completed/);
+      },
+    );
+  });
+
+  it('a completed sign-in still connects the account', async () => {
+    const changes = [];
+    await withSettingsForm(
+      async (method) => {
+        if (method === 'chariox.oauth.status') {
+          return { flow_id: 'oauth-flow-1', status: 'completed', binding_status: 'bound', bound_account: { account: 'alice', vault_binding_id: 'vb-1' } };
+        }
+        if (method === 'mail_account_register') return { accountId: 'alice' };
+        return undefined;
+      },
+      async ({ oauthBtn, intervals, setupPanel, calls }) => {
+        await oauthBtn.click();
+        await [...intervals.values()][0]();
+        assert.equal(intervals.size, 0);
+        assert.equal(walk(setupPanel, (n) => n.className === 'setup-status')[0].textContent, 'Connected alice@gmail.com.');
+        assert.equal(walk(setupPanel, (n) => n.className === 'setup-error')[0].textContent, '');
+        assert.equal(calls.filter((c) => c.method === 'mail_account_register').length, 1);
+      },
+      { onAccountsChanged: (change) => changes.push(change) },
+    );
+    assert.equal(changes.length, 1);
+  });
+
   it('describes the kernel callback timeout code', () => {
     assert.match(describeOAuthErrorCode('callback_timeout', 'google'), /Google timed out/);
   });
@@ -222,7 +322,7 @@ function walk(node, pred, out = []) {
 
 // Opens the Settings setup form for a Gmail address with fake DOM timers; `backend`
 // answers a call or returns undefined for the defaults below.
-async function withSettingsForm(backend, body) {
+async function withSettingsForm(backend, body, callbacks = {}) {
   const origDocument = globalThis.document;
   const origSetInterval = globalThis.setInterval;
   const origClearInterval = globalThis.clearInterval;
@@ -262,7 +362,7 @@ async function withSettingsForm(backend, body) {
         if (method === 'chariox.oauth.start') return { flow_id: 'oauth-flow-1', status: 'awaiting_callback' };
         return {};
       },
-      callbacks: {},
+      callbacks,
     });
     controller.open({ accounts: [], preferences: {}, availableActions: [] }, 'setup');
     walk(setupPanel, (n) => n.tagName === 'INPUT' && n.type === 'email')[0].value = 'alice@gmail.com';

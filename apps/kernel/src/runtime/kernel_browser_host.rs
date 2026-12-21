@@ -1392,6 +1392,12 @@ impl KernelBrowserHost {
             .clone())
     }
     /// Who holds which Tabs of `user`'s person by takeover, as the digest a state read carries.
+    /// Row 1379: whether the person's Browser was stopped on request (not lost, reaped or never started).
+    pub(crate) fn stopped_on_request(&self, user: &str) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|state| state.stopped_by_request.contains(user))
+    }
     pub(crate) fn person_control(&self, user: &str) -> Result<String, String> {
         let model = self.actor_model(user)?;
         let model = model.lock().map_err(|_| "MD-3: actor lock poisoned")?;
