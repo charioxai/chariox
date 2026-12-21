@@ -3,11 +3,13 @@
 use super::signals::{Place, Watched};
 use super::{
     error_name, log_debug, log_warn, refusal_name, timed_out, uncached, DeviceEnvironment,
+    PairingAnswer, PairingAsk, PairingAsker, PairingQuestion,
 };
 use crate::error::DaemonError;
 use crate::local::{BluetoothCommand, BluetoothDevice, BluetoothDeviceKind, BluetoothState};
 use std::collections::HashMap;
 use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
@@ -39,9 +41,20 @@ trait Adapter {
     fn set_powered(&self, powered: bool) -> zbus::Result<()>;
 }
 
+#[zbus::proxy(
+    interface = "org.bluez.AgentManager1",
+    default_service = "org.bluez",
+    default_path = "/org/bluez"
+)]
+trait AgentManager {
+    fn register_agent(&self, agent: &ObjectPath<'_>, capability: &str) -> zbus::Result<()>;
+    fn unregister_agent(&self, agent: &ObjectPath<'_>) -> zbus::Result<()>;
+}
+
 #[zbus::proxy(interface = "org.bluez.Device1", default_service = "org.bluez")]
 trait Device {
     fn pair(&self) -> zbus::Result<()>;
+    fn cancel_pairing(&self) -> zbus::Result<()>;
     fn connect(&self) -> zbus::Result<()>;
     fn disconnect(&self) -> zbus::Result<()>;
     #[zbus(property)]
@@ -321,12 +334,13 @@ impl<'a> Bluetooth<'a> {
     pub(super) async fn run(
         &self,
         command: BluetoothCommand,
+        pairing: Option<PairingAsker>,
     ) -> Result<BluetoothState, DaemonError> {
         match command {
             BluetoothCommand::Status => self.status().await,
             BluetoothCommand::SetEnabled { enabled } => self.set_enabled(enabled).await,
             BluetoothCommand::SetDiscovering { on } => self.set_discovering(on).await,
-            BluetoothCommand::Pair { address } => self.pair(&address).await,
+            BluetoothCommand::Pair { address } => self.pair(&address, pairing).await,
             BluetoothCommand::Connect { address } => self.connect(&address).await,
             BluetoothCommand::Disconnect { address } => self.disconnect(&address).await,
             BluetoothCommand::Forget { address } => self.forget(&address).await,
@@ -480,17 +494,28 @@ impl<'a> Bluetooth<'a> {
         self.status().await
     }
 
-    async fn pair(&self, address: &str) -> Result<BluetoothState, DaemonError> {
+    /// Pairs through the kernel's own agent, which asks the person whatever BlueZ asks. The
+    /// device is trusted only once BlueZ has paired it, so never before the person said yes to
+    /// every question of the pairing.
+    async fn pair(
+        &self,
+        address: &str,
+        pairing: Option<PairingAsker>,
+    ) -> Result<BluetoothState, DaemonError> {
         let objects = self.objects().await?;
         let known = objects.device(address)?;
+        let name = &known.device.name;
         let device = device(self.bus, &known.path).await?;
-        // BlueZ confirms the pairing through the phone shell's default agent; confirming through
-        // a kernel-owned interaction comes in the next step.
         if !known.device.paired {
-            device
-                .pair()
-                .await
-                .map_err(|error| pairing_refused(error, &known.device.name))?;
+            let agent = Agent::serve(self.bus, &known.path, name, pairing).await?;
+            let paired = device.pair().await;
+            match (paired, agent.end(self.bus).await) {
+                (Ok(()), _) => {}
+                // The person said no: nothing went wrong.
+                (Err(_), Ended::Declined) => return self.status().await,
+                (Err(_), Ended::Unanswered) => return Err(unconfirmed(name)),
+                (Err(error), Ended::Answered) => return Err(pairing_refused(error, name)),
+            }
         }
         device.set_trusted(true).await.map_err(refused)?;
         self.status().await
@@ -579,6 +604,261 @@ async fn device<'c>(
     .map_err(refused)
 }
 
+/// Where the kernel's agent answers BlueZ, on the connection that asks for one pairing.
+const AGENT_PATH: &str = "/ai/chariox/bluetooth/agent";
+/// The person's clients show a code and take one typed.
+const AGENT_CAPABILITY: &str = "KeyboardDisplay";
+
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.bluez.Error")]
+enum AgentRefusal {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    Rejected(String),
+    Canceled(String),
+}
+
+fn rejected() -> AgentRefusal {
+    AgentRefusal::Rejected("Rejected".into())
+}
+
+fn canceled() -> AgentRefusal {
+    AgentRefusal::Canceled("Canceled".into())
+}
+
+/// How the questions of one pairing ended.
+#[derive(Default)]
+struct Asked {
+    declined: AtomicBool,
+    unanswered: AtomicBool,
+    /// The question on screen; aborting it withdraws it from every client.
+    open: Mutex<Option<tokio::task::AbortHandle>>,
+    /// The code shown to type on the device: BlueZ shows it again for each key typed.
+    shown: Mutex<Option<String>>,
+}
+
+impl Asked {
+    fn replace_open(&self, next: Option<tokio::task::AbortHandle>) {
+        let previous = std::mem::replace(
+            &mut *self.open.lock().unwrap_or_else(PoisonError::into_inner),
+            next,
+        );
+        if let Some(previous) = previous {
+            previous.abort();
+        }
+    }
+}
+
+enum Ended {
+    Answered,
+    Declined,
+    Unanswered,
+}
+
+/// The kernel's BlueZ agent for one pairing. BlueZ hands a pairing to the agent of the bus
+/// client that asked for it, and to the default agent only when that client has none. So the
+/// kernel registers its agent on the connection that asks for the pairing and never asks to be
+/// the default: a phone shell's own agent keeps the pairings it starts and those other devices
+/// start, and no two agents answer the same pairing.
+struct Agent {
+    device: OwnedObjectPath,
+    name: String,
+    asker: Option<PairingAsker>,
+    bus: Connection,
+    asked: Arc<Asked>,
+}
+
+/// The served agent, ended once the pairing is.
+struct ServedAgent {
+    asked: Arc<Asked>,
+}
+
+impl Agent {
+    async fn serve(
+        bus: &Connection,
+        device: &OwnedObjectPath,
+        name: &str,
+        asker: Option<PairingAsker>,
+    ) -> Result<ServedAgent, DaemonError> {
+        let asked = Arc::new(Asked::default());
+        let agent = Self {
+            device: device.clone(),
+            name: name.to_owned(),
+            asker,
+            bus: bus.clone(),
+            asked: asked.clone(),
+        };
+        let path = ObjectPath::from_static_str_unchecked(AGENT_PATH);
+        bus.object_server()
+            .at(&path, agent)
+            .await
+            .map_err(refused)?;
+        let registered = async {
+            AgentManagerProxy::new(bus)
+                .await?
+                .register_agent(&path, AGENT_CAPABILITY)
+                .await
+        };
+        if let Err(error) = registered.await {
+            let _ = bus.object_server().remove::<Self, _>(&path).await;
+            return Err(refused(error));
+        }
+        Ok(ServedAgent { asked })
+    }
+
+    /// Asks the person and waits for the answer. BlueZ cancelling the question withdraws it.
+    async fn ask(
+        &self,
+        device: &OwnedObjectPath,
+        ask: PairingAsk,
+    ) -> Result<Option<String>, AgentRefusal> {
+        // Only the device this pairing is for, and only while someone can answer.
+        let Some(asker) = self.asker.clone().filter(|_| *device == self.device) else {
+            return Err(rejected());
+        };
+        let question = asker(PairingQuestion {
+            device: self.name.clone(),
+            ask,
+        });
+        let task = tokio::spawn(question);
+        self.asked.replace_open(Some(task.abort_handle()));
+        match task.await {
+            Ok(PairingAnswer::Pair(code)) => Ok(code),
+            Ok(PairingAnswer::DoNotPair) => {
+                self.asked.declined.store(true, Ordering::SeqCst);
+                Err(rejected())
+            }
+            Ok(PairingAnswer::Unanswered) => {
+                self.asked.unanswered.store(true, Ordering::SeqCst);
+                Err(canceled())
+            }
+            Err(_) => Err(canceled()),
+        }
+    }
+
+    /// Shows a code to type on the device. BlueZ waits for the device, not for this; the person
+    /// can still stop the pairing from the question.
+    fn show(&self, asked_for: &OwnedObjectPath, code: String) -> Result<(), AgentRefusal> {
+        let Some(asker) = self.asker.clone().filter(|_| *asked_for == self.device) else {
+            return Err(rejected());
+        };
+        let mut shown = self
+            .asked
+            .shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if shown.as_deref() == Some(code.as_str()) {
+            return Ok(());
+        }
+        let question = asker(PairingQuestion {
+            device: self.name.clone(),
+            ask: PairingAsk::TypeOnDevice(code.clone()),
+        });
+        let asked = self.asked.clone();
+        let bus = self.bus.clone();
+        let path = self.device.clone();
+        let task = tokio::spawn(async move {
+            if question.await == PairingAnswer::DoNotPair {
+                asked.declined.store(true, Ordering::SeqCst);
+                if let Ok(device) = device(&bus, &path).await {
+                    let _ = device.cancel_pairing().await;
+                }
+            }
+        });
+        self.asked.replace_open(Some(task.abort_handle()));
+        *shown = Some(code);
+        Ok(())
+    }
+}
+
+#[zbus::interface(name = "org.bluez.Agent1")]
+impl Agent {
+    fn release(&self) {
+        self.asked.replace_open(None);
+    }
+
+    async fn request_pin_code(&self, device: OwnedObjectPath) -> Result<String, AgentRefusal> {
+        match self.ask(&device, PairingAsk::EnterCode).await? {
+            Some(code) if (1..=16).contains(&code.trim().len()) => Ok(code.trim().to_owned()),
+            _ => Err(rejected()),
+        }
+    }
+
+    fn display_pin_code(
+        &self,
+        device: OwnedObjectPath,
+        pincode: String,
+    ) -> Result<(), AgentRefusal> {
+        self.show(&device, pincode)
+    }
+
+    async fn request_passkey(&self, device: OwnedObjectPath) -> Result<u32, AgentRefusal> {
+        let code = self.ask(&device, PairingAsk::EnterCode).await?;
+        code.as_deref()
+            .map(str::trim)
+            .filter(|code| {
+                (1..=6).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit())
+            })
+            .and_then(|code| code.parse().ok())
+            .ok_or_else(rejected)
+    }
+
+    fn display_passkey(
+        &self,
+        device: OwnedObjectPath,
+        passkey: u32,
+        _entered: u16,
+    ) -> Result<(), AgentRefusal> {
+        self.show(&device, format!("{passkey:06}"))
+    }
+
+    async fn request_confirmation(
+        &self,
+        device: OwnedObjectPath,
+        passkey: u32,
+    ) -> Result<(), AgentRefusal> {
+        self.ask(&device, PairingAsk::Compare(format!("{passkey:06}")))
+            .await
+            .map(drop)
+    }
+
+    async fn request_authorization(&self, device: OwnedObjectPath) -> Result<(), AgentRefusal> {
+        self.ask(&device, PairingAsk::Pair).await.map(drop)
+    }
+
+    /// Only the default agent is asked for services; this one never is.
+    fn authorize_service(
+        &self,
+        _device: OwnedObjectPath,
+        _uuid: String,
+    ) -> Result<(), AgentRefusal> {
+        Err(rejected())
+    }
+
+    fn cancel(&self) {
+        self.asked.replace_open(None);
+    }
+}
+
+impl ServedAgent {
+    /// Withdraws a question still on screen and leaves BlueZ.
+    async fn end(self, bus: &Connection) -> Ended {
+        self.asked.replace_open(None);
+        let path = ObjectPath::from_static_str_unchecked(AGENT_PATH);
+        if let Ok(manager) = AgentManagerProxy::new(bus).await {
+            let _ = manager.unregister_agent(&path).await;
+        }
+        let _ = bus.object_server().remove::<Agent, _>(&path).await;
+        if self.asked.declined.load(Ordering::SeqCst) {
+            Ended::Declined
+        } else if self.asked.unanswered.load(Ordering::SeqCst) {
+            Ended::Unanswered
+        } else {
+            Ended::Answered
+        }
+    }
+}
+
 fn failure(code: &str, message: String) -> DaemonError {
     DaemonError::MachineRequest {
         code: code.to_owned(),
@@ -591,15 +871,17 @@ fn bluez_error(error: &zbus::Error) -> Option<String> {
     Some(refusal_name(error)?.strip_prefix(BLUEZ_ERROR)?.to_owned())
 }
 
+fn unconfirmed(name: &str) -> DaemonError {
+    failure(
+        "bluetooth_pairing_timeout",
+        format!("Pairing with {name} was not confirmed in time. Put it in pairing mode, pair again, and confirm on the device and on the phone's screen."),
+    )
+}
+
 /// Why a pairing did not happen. The device and the phone settle a pairing between them, with
-/// the person confirming on the phone shell's prompt, so the advice follows who said no.
+/// the person answering the pairing's card, so the advice follows who said no.
 fn pairing_refused(error: zbus::Error, name: &str) -> DaemonError {
-    let unconfirmed = || {
-        failure(
-            "bluetooth_pairing_timeout",
-            format!("Pairing with {name} was not confirmed in time. Put it in pairing mode, pair again, and confirm on the device and on the phone's screen."),
-        )
-    };
+    let unconfirmed = || unconfirmed(name);
     if timed_out(&error) {
         return unconfirmed();
     }

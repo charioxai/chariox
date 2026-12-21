@@ -129,7 +129,15 @@
       "camera_access_action_read_media": "read a captured camera file",
       "camera_access_action_delete_media": "delete a captured camera file",
       "camera_access_action_set_policy": "change camera rules",
-      "camera_access_action_status": "read camera status"
+      "camera_access_action_status": "read camera status",
+      "bluetooth_pair_title": "Pair {device}?",
+      "bluetooth_pair_message": "An agent asks to pair {device} with this machine.",
+      "bluetooth_pair_compare": "Check that {device} shows {code}.",
+      "bluetooth_pair_type": "Type {code} on {device}, then press Enter.",
+      "bluetooth_pair_enter": "Enter the code {device} shows.",
+      "bluetooth_pair_code_label": "Code",
+      "bluetooth_pair_allow": "Pair",
+      "bluetooth_pair_deny": "Don't pair"
     }
   },
   {

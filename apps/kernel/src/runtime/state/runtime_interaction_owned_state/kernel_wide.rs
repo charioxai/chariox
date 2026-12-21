@@ -175,6 +175,7 @@ impl KernelRuntimeOwnedState {
 
     /// Row 1029: a ringing phone call. Every owner client and the Inbox show it; any of them answers, without
     /// a passkey (a call is answered like on any phone). It closes when the call stops ringing.
+    /// Row 1079: a Bluetooth pairing's question takes the same path; it closes when the pairing ends.
     pub(super) fn register_kernel_wide_call_interaction(
         &self,
         kind: super::InteractionSurface,

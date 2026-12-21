@@ -20,7 +20,7 @@ mod airplane;
 mod airplane_tests;
 mod bluetooth;
 #[cfg(test)]
-mod bluetooth_tests;
+pub(crate) mod bluetooth_tests;
 pub(crate) mod camera;
 mod camera_colour;
 mod camera_linux;
@@ -48,6 +48,7 @@ mod mobile_tests;
 mod network;
 #[cfg(test)]
 pub(crate) mod network_tests;
+mod pairing;
 mod panel;
 #[cfg(test)]
 mod panel_tests;
@@ -76,6 +77,9 @@ mod vcard;
 mod vcard_tests;
 
 pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
+pub(crate) use pairing::{
+    PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT,
+};
 pub(crate) use panel::{Followed, PanelWatch};
 use panel::{Panels, Tell};
 pub(crate) use shell::{Shell, ShellAlert};
@@ -412,6 +416,21 @@ impl DeviceServices {
     where
         F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
     {
+        self.handle_asking(command, password, None).await
+    }
+
+    /// Runs `command`, asking the person through `password` for a Wi-Fi join and through
+    /// `pairing` for what BlueZ asks while it pairs a device. Without `pairing` nobody answers:
+    /// a pairing that asks anything does not happen.
+    pub(crate) async fn handle_asking<F>(
+        &self,
+        command: DeviceCommand,
+        password: impl FnOnce(String, Option<String>) -> F,
+        pairing: Option<PairingAsker>,
+    ) -> Result<DeviceResult, DaemonError>
+    where
+        F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
+    {
         let changes = command.area().filter(|_| !command.is_read());
         let changes_areas = matches!(
             command,
@@ -430,7 +449,7 @@ impl DeviceServices {
             }
             _ => None,
         };
-        let result = self.run(command, password).await;
+        let result = self.run(command, password, pairing).await;
         // The message can name a network or a device. Only the reason code is public.
         if let Err(DaemonError::MachineRequest { code, .. }) = &result {
             log_warn("Device request refused", serde_json::json!({"code": code}));
@@ -480,6 +499,7 @@ impl DeviceServices {
         &self,
         command: DeviceCommand,
         password: impl FnOnce(String, Option<String>) -> F,
+        pairing: Option<PairingAsker>,
     ) -> Result<DeviceResult, DaemonError>
     where
         F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
@@ -500,15 +520,15 @@ impl DeviceServices {
             }
             DeviceCommand::Bluetooth(command) => {
                 let call = match command {
-                    BluetoothCommand::Pair { .. } | BluetoothCommand::Connect { .. } => {
-                        waits.bluetooth_link
-                    }
+                    // BlueZ answers a pairing once the person has answered its question too.
+                    BluetoothCommand::Pair { .. } => waits.bluetooth_link + PAIRING_ANSWER_WAIT,
+                    BluetoothCommand::Connect { .. } => waits.bluetooth_link,
                     _ => waits.call,
                 };
                 let system = self.system(call).await?;
                 let bluetooth =
                     bluetooth::Bluetooth::new(&system, &self.bluetooth_scan, &self.environment)
-                        .run(command)
+                        .run(command, pairing)
                         .await?;
                 Ok(DeviceResult::Bluetooth { bluetooth })
             }
