@@ -5,6 +5,7 @@ import { formatCallDuration, formatDialNumber, matchContactForNumber } from "@ch
 import { Icon } from "../../icon.js"
 import { formatRecentTimestamp } from "../../recent-timestamp.js"
 import { CallTranscript } from "./call-transcript.js"
+import { CallVoiceFallbackBanner } from "./call-voice-fallback-banner.js"
 
 export type RecentsFilter = "all" | "missed"
 
@@ -146,6 +147,7 @@ export function RecentNumberInfo({
   nowMs,
   onBack,
   onViewContact,
+  onOpenVoiceSettings,
 }: {
   readonly entry: CallSnapshot
   readonly contactName?: string | null
@@ -154,12 +156,14 @@ export function RecentNumberInfo({
   readonly nowMs?: number
   readonly onBack: () => void
   readonly onViewContact?: () => void
+  readonly onOpenVoiceSettings?: (() => void) | undefined
 }) {
   const displayName = contactName?.trim() || entry.contact_name?.trim() || null
   const handlerText = callHandlerLabel(entry)
   const summary = entry.summary?.trim() || null
+  const voiceFallback = entry.voice_fallback?.trim() || null
   const instruction = formatCallInstruction(entry.instruction?.trim() || (entry.handler.kind === "agent" ? entry.handler.instruction.trim() : ""))
-  const hasContext = Boolean(summary || instruction || lines.length > 0)
+  const hasContext = Boolean(summary || instruction || voiceFallback || lines.length > 0)
 
   return (
     <div className="phone-surface phone-recent-detail" data-recent-number-info>
@@ -175,6 +179,7 @@ export function RecentNumberInfo({
         <small className="phone-row-meta">{callLabel(entry)} · {formatRecentCallTimestamp(entry.started_at_ms, nowMs ?? Date.now())}</small>
         {handlerText ? <small className="phone-row-meta" data-call-detail-handler>{handlerText}</small> : null}
       </div>
+      <CallVoiceFallbackBanner voiceFallback={voiceFallback} onOpenVoiceSettings={onOpenVoiceSettings} />
       {summary || instruction ? (
         <div className="phone-detail-card">
           {summary ? (

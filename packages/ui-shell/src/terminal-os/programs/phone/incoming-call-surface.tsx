@@ -13,6 +13,7 @@
 //     - On every other device: floating banner with live guidance, Hang up and desktop audio takeover
 //       + one compact prompt line with dictation mic directly beneath.
 import { CallerAvatar, CallerHeading, HangUpButton, conversationMaterial, displayParty } from "./caller-heading.js"
+import { CallVoiceFallbackBanner, callVoiceFallbackStyles } from "./call-voice-fallback-banner.js"
 import { useMachinePhoneClient } from "../../data/use-phone-client.js"
 import { useCallTranscript } from "../../data/use-call-transcript.js"
 import { CallTranscript } from "./call-transcript.js"
@@ -549,10 +550,27 @@ export function IncomingCallSurface({
     bannerRemoteCalls.push(entry)
   }
 
+  const [minimizedAgentCallId, setMinimizedAgentCallId] = useState<string | null>(null)
+  const [minimizedPersonCallId, setMinimizedPersonCallId] = useState<string | null>(null)
+  const activeAgentCallIdsKey = agentCalls.map(entry => entry.call.call_id).join("\n")
+  useEffect(() => {
+    if (!minimizedAgentCallId) return
+    if (!activeAgentCallIdsKey.split("\n").includes(minimizedAgentCallId)) {
+      setMinimizedAgentCallId(null)
+    }
+  }, [minimizedAgentCallId, activeAgentCallIdsKey])
+  const allAnsweredCallIdsKey = answered.map(entry => entry.callId).join("\n")
+  useEffect(() => {
+    if (!minimizedPersonCallId) return
+    if (!allAnsweredCallIdsKey.split("\n").includes(minimizedPersonCallId)) {
+      setMinimizedPersonCallId(null)
+    }
+  }, [minimizedPersonCallId, allAnsweredCallIdsKey])
+
   const fullScreenAgentCalls: ActiveAgentCallEntry[] = []
   const bannerAgentCalls: ActiveAgentCallEntry[] = []
   for (const entry of agentCalls) {
-    if (onThisDevice(entry.kernel)) {
+    if (onThisDevice(entry.kernel) && minimizedAgentCallId !== entry.call.call_id) {
       fullScreenAgentCalls.push(entry)
     } else if (!seenBannerCallIds.has(entry.call.call_id)) {
       seenBannerCallIds.add(entry.call.call_id)
@@ -562,6 +580,7 @@ export function IncomingCallSurface({
 
   const answeredHere = answered.find(entry =>
     onThisDevice(entry.kernel)
+    && minimizedPersonCallId !== entry.callId
     && (!locked || (
       entry.callId !== lockOwnedCallId
       && !(lockPlacingEmergency && entry.call?.direction === "outbound" && entry.call.state !== "active")
@@ -569,7 +588,7 @@ export function IncomingCallSurface({
   )
   const answeredElsewhere: ActivePersonCallEntry[] = []
   for (const entry of answered) {
-    if (onThisDevice(entry.kernel)) continue
+    if (onThisDevice(entry.kernel) && minimizedPersonCallId !== entry.callId) continue
     if (seenBannerCallIds.has(entry.callId)) continue
     seenBannerCallIds.add(entry.callId)
     answeredElsewhere.push(entry)
@@ -654,10 +673,19 @@ export function IncomingCallSurface({
 
   return (
     <>
-      <style>{notificationCenterStyles + incomingCallStyles + conversationMaterial + personCallBannerStyles}</style>
+      <style>{notificationCenterStyles + incomingCallStyles + conversationMaterial + personCallBannerStyles + callVoiceFallbackStyles}</style>
       {answeredHere && dictationNavigator && !activeFullIncoming && !activeFullAgent ?
         <CallScreen aria-label="Phone call">
-          <PhoneWindow navigator={dictationNavigator} initial={answeredHere.kernel.id} kernels={[answeredHere.kernel]} liveCallId={answeredHere.callId} />
+          <PhoneWindow
+            navigator={dictationNavigator}
+            initial={answeredHere.kernel.id}
+            kernels={[answeredHere.kernel]}
+            liveCallId={answeredHere.callId}
+            onOpenVoiceSettings={onOpenDictationSettings ? kernelId => {
+              setMinimizedPersonCallId(answeredHere.callId)
+              onOpenDictationSettings(kernelId)
+            } : undefined}
+          />
         </CallScreen> : null}
       {activeFullIncoming && activeFullIncoming.card.kind === "needs_you" ? (() => {
         const { interaction } = activeFullIncoming.card
@@ -761,6 +789,13 @@ export function IncomingCallSurface({
                 <small className="incoming-call-screen-kicker" data-call-status-line>{copy.status}</small>
                 {reconnecting ? <small className="call-banner-reconnecting" data-call-reconnecting>Reconnecting</small> : null}
               </div>
+              <CallVoiceFallbackBanner
+                voiceFallback={activeFullAgent.call.voice_fallback}
+                onOpenVoiceSettings={onOpenDictationSettings ? () => {
+                  setMinimizedAgentCallId(activeFullAgent.call.call_id)
+                  onOpenDictationSettings(activeFullAgent.kernel.id)
+                } : undefined}
+              />
             </div>
             <AgentTranscript key={activeFullAgent.key} entry={activeFullAgent} openViewLink={navigator?.openViewLink} />
             <div className="incoming-call-screen-bottom">
@@ -842,7 +877,14 @@ export function IncomingCallSurface({
               nowMs={currentMs}
               now={now}
               expanded={false}
-              onExpandedChange={next => setPersonCallExpanded(callId, next)}
+              onOpenVoiceSettings={onOpenDictationSettings}
+              onExpandedChange={next => {
+                if (next && minimizedPersonCallId === callId) {
+                  setMinimizedPersonCallId(null)
+                } else {
+                  setPersonCallExpanded(callId, next)
+                }
+              }}
             />
           ))}
         </CallDock>
@@ -905,7 +947,8 @@ export function IncomingCallSurface({
           {bannerAgentCalls.map(entry => {
             const copy = agentCallHeading(entry, currentMs)
             const reconnecting = entry.reconnecting === true
-            const canTakeOver = kernelSupportsRemoteCallAudio(entry.kernel)
+            const localCall = onThisDevice(entry.kernel)
+            const canTakeOver = localCall || kernelSupportsRemoteCallAudio(entry.kernel)
             const takeOverHint = `Take over on ${entry.kernel.name}`
             const pending = pendingAgentCallKeys.has(entry.key)
             const controlsDisabled = pending || reconnecting
@@ -925,12 +968,20 @@ export function IncomingCallSurface({
                   {reconnecting ? <small className="call-banner-reconnecting" data-call-reconnecting>Reconnecting</small> : null}
                   {!reconnecting && !canTakeOver && <small className="call-banner-note" data-agent-call-takeover-hint>{takeOverHint}</small>}
                 </span>
-                {handoverCard(entry, false)}
+                <CallVoiceFallbackBanner
+                  voiceFallback={entry.call.voice_fallback}
+                  onOpenVoiceSettings={onOpenDictationSettings ? () => onOpenDictationSettings(entry.kernel.id) : undefined}
+                />
+                {handoverCard(entry, localCall)}
                 <div data-call-actions>
+                  {localCall ? (
+                    <button type="button" className="button-secondary" data-action="expand-agent-call"
+                      disabled={pending} onClick={() => setMinimizedAgentCallId(null)}>Full screen</button>
+                  ) : null}
                   {canTakeOver && <button type="button" className="button-inverted" data-choice-id="take_over"
-                    disabled={controlsDisabled} onClick={() => onAgentCallAction?.(entry, "take_over", false)}>Take over</button>}
+                    disabled={controlsDisabled} onClick={() => onAgentCallAction?.(entry, "take_over", localCall)}>Take over</button>}
                   <button type="button" className="button-danger" data-solid="true" data-choice-id="hangup"
-                    disabled={controlsDisabled} onClick={() => onAgentCallAction?.(entry, "hangup", false)}>Hang up</button>
+                    disabled={controlsDisabled} onClick={() => onAgentCallAction?.(entry, "hangup", localCall)}>Hang up</button>
                 </div>
                 {entry.actionError ? (
                   <p className="call-guidance-note" role="alert" data-call-action-error>
@@ -1022,6 +1073,7 @@ export function IncomingCallSurface({
               nowMs={currentMs}
               now={now}
               expanded={true}
+              onOpenVoiceSettings={onOpenDictationSettings}
               onExpandedChange={next => setPersonCallExpanded(callId, next)}
             />
           ))}

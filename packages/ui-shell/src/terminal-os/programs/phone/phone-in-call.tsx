@@ -6,6 +6,7 @@ import { type CallSnapshot, type CallTranscriptLine } from "@chariox/terminal-do
 import { formatCallDuration } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
 import { CallerAvatar, CallerHeading, HangUpButton, displayParty } from "./caller-heading.js"
+import { CallVoiceFallbackBanner } from "./call-voice-fallback-banner.js"
 import { PhoneKeypad } from "./phone-keypad.js"
 
 function stateLine(call: CallSnapshot, nowMs: number): string {
@@ -35,6 +36,7 @@ export function PhoneInCall({
   onTakeOver,
   canHandToAgent = false,
   onHandToAgent,
+  onOpenVoiceSettings,
 }: {
   readonly call: CallSnapshot
   readonly photo: string | null | undefined
@@ -51,6 +53,7 @@ export function PhoneInCall({
   readonly onTakeOver: () => void
   readonly canHandToAgent?: boolean | undefined
   readonly onHandToAgent?: (() => void) | undefined
+  readonly onOpenVoiceSettings?: (() => void) | undefined
 }) {
   const [keypadOpen, setKeypadOpen] = useState(false)
   const [sentTones, setSentTones] = useState("")
@@ -66,6 +69,8 @@ export function PhoneInCall({
         <CallerHeading name={displayName} number={call.number} />
         <small className="phone-incall-state" data-call-status-line>{stateLine(call, nowMs)}</small>
       </div>
+
+      <CallVoiceFallbackBanner voiceFallback={call.voice_fallback} onOpenVoiceSettings={onOpenVoiceSettings} />
 
       {!keypadOpen && <CallTranscript lines={lines} />}
 

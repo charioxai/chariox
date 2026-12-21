@@ -7,8 +7,9 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 
 import { float32ToPcm16LeBase64 } from "@chariox/terminal-domain/phone/call-audio-pcm"
-import { type CallSnapshot, type FeedWatcher, type KernelEntry, type KernelRequest, type Navigator, type OutlineKernel, type PhoneStatus } from "@chariox/terminal-domain"
+import { createDataStore, phoneStatusResource, type CallSnapshot, type FeedWatcher, type KernelEntry, type KernelRequest, type Navigator, type OutlineKernel, type PhoneStatus } from "@chariox/terminal-domain"
 import { remoteCallAudioMinimumProtocolVersion } from "@chariox/terminal-domain/phone"
+import { DataProvider } from "../../data/data-context.js"
 import { FakeKernel, id, mount } from "../../shell-test-support.js"
 import {
   IncomingCallSurface,
@@ -2552,4 +2553,253 @@ test("reconnecting call banners render a quiet Reconnecting badge and disable ca
   assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-choice-id='hangup']")?.disabled, true)
   assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-choice-id='take_over']")?.disabled, true)
   assert.equal(fullScreen.querySelector<HTMLInputElement>("[data-phone-call-prompt] input")?.disabled, true)
+})
+
+test("Row 1364: live agent call surfaces render CallAudit.voice_fallback banner with exact reason and Fix in Settings -> Voice action", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(() => {
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  const phoneId = id("oneplus-voice-fallback")
+  const phoneKernel = {
+    id: phoneId,
+    name: "mobian",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1041 },
+    availability: { listed: true },
+  } as unknown as OutlineKernel
+
+  const fallbackReason = "Live voice was unavailable: Your OpenAI account has no API credit. The phone's voice was used."
+  const fallbackCall: CallSnapshot = {
+    call_id: "call-voice-fallback",
+    direction: "inbound",
+    number: "+15550199",
+    state: "active",
+    handler: { kind: "agent", instruction: "Answer politely" },
+    voice_mode: "cascade",
+    voice_fallback: fallbackReason,
+    started_at_ms: Date.UTC(2026, 11, 21, 3, 18),
+    answered_at_ms: Date.UTC(2026, 11, 21, 3, 18, 2),
+    muted: false,
+    speaker: false,
+    missed: false,
+  }
+
+  const openedVoiceSettings: string[] = []
+  await act(async () => {
+    root.render(
+      <IncomingCallSurface
+        entries={[]}
+        agentCalls={[{ key: `${phoneId}:${fallbackCall.call_id}`, kernel: phoneKernel, call: fallbackCall, agentName: "Call agent" }]}
+        device="phone"
+        compact
+        localKernelId={phoneId}
+        pendingKeys={new Set()}
+        onOpenDictationSettings={kernelId => openedVoiceSettings.push(kernelId)}
+        onAnswer={() => {}}
+      />,
+    )
+  })
+
+  // 1. Full-screen phone call shows "Using the phone voice", exact reason, and "Fix in Settings -> Voice".
+  const fullscreen = host.querySelector(`[data-agent-call-fullscreen="${fallbackCall.call_id}"]`)!
+  assert.ok(fullscreen, "full-screen phone call mounted")
+  const banner = fullscreen.querySelector("[data-call-voice-fallback]")!
+  assert.ok(banner, "full-screen call shows voice fallback banner")
+  assert.match(banner.textContent ?? "", /Using the phone voice/)
+  assert.equal(banner.querySelector("[data-call-voice-fallback-reason]")?.textContent, fallbackReason)
+  const fixBtn = banner.querySelector<HTMLButtonElement>('[data-action="fix-call-voice-settings"]')!
+  assert.ok(fixBtn, "Fix in Settings -> Voice button rendered")
+  assert.match(fixBtn.textContent ?? "", /Fix in Settings → Voice/)
+
+  // 2. Tapping "Fix in Settings -> Voice" on phone opens Voice Settings AND minimizes the modal call screen to the live banner so Settings is visible.
+  await act(async () => { fixBtn.click() })
+  assert.deepEqual(openedVoiceSettings, [phoneId], "Fix button routes to Settings -> Voice for the phone kernel")
+  assert.ok(!host.querySelector(`[data-agent-call-fullscreen="${fallbackCall.call_id}"]`), "full-screen modal yields so Settings -> Voice is visible")
+  const minimizedBanner = document.body.querySelector(`[data-agent-call-banner="${fallbackCall.call_id}"]`)!
+  assert.ok(minimizedBanner, "active call remains accessible in floating banner while fixing Settings -> Voice")
+  assert.equal(minimizedBanner.querySelector("[data-call-voice-fallback-reason]")?.textContent, fallbackReason)
+  const expandBtn = minimizedBanner.querySelector<HTMLButtonElement>('[data-action="expand-agent-call"]')!
+  assert.ok(expandBtn, "minimized local call offers Full screen button to return")
+  await act(async () => { expandBtn.click() })
+  assert.ok(host.querySelector(`[data-agent-call-fullscreen="${fallbackCall.call_id}"]`), "Full screen button restores full-screen call")
+
+  // 3. Desktop/remote floating agent call banner also renders the voice fallback banner + Fix button.
+  openedVoiceSettings.length = 0
+  await act(async () => {
+    root.render(
+      <IncomingCallSurface
+        entries={[]}
+        agentCalls={[{ key: `${phoneId}:${fallbackCall.call_id}`, kernel: phoneKernel, call: fallbackCall, agentName: "Call agent" }]}
+        device="desktop"
+        compact={false}
+        localKernelId={null}
+        pendingKeys={new Set()}
+        onOpenDictationSettings={kernelId => openedVoiceSettings.push(kernelId)}
+        onAnswer={() => {}}
+      />,
+    )
+  })
+  const desktopBanner = document.body.querySelector(`[data-agent-call-banner="${fallbackCall.call_id}"]`)!
+  assert.ok(desktopBanner?.querySelector("[data-call-voice-fallback]"), "desktop call banner shows voice fallback notice")
+  const desktopFix = desktopBanner.querySelector<HTMLButtonElement>('[data-action="fix-call-voice-settings"]')!
+  await act(async () => { desktopFix.click() })
+  assert.deepEqual(openedVoiceSettings, [phoneId])
+
+  // 4. Normal live-voice call without voice_fallback shows no fallback banner.
+  const normalCall: CallSnapshot = { ...fallbackCall, call_id: "call-live-ok", voice_mode: "duplex", voice_fallback: undefined }
+  await act(async () => {
+    root.render(
+      <IncomingCallSurface
+        entries={[]}
+        agentCalls={[{ key: `${phoneId}:${normalCall.call_id}`, kernel: phoneKernel, call: normalCall, agentName: "Call agent" }]}
+        device="phone"
+        compact
+        localKernelId={phoneId}
+        pendingKeys={new Set()}
+        onOpenDictationSettings={kernelId => openedVoiceSettings.push(kernelId)}
+        onAnswer={() => {}}
+      />,
+    )
+  })
+  assert.ok(!host.querySelector("[data-call-voice-fallback]"), "no fallback banner when call uses live voice normally")
+})
+
+test("Row 1364: taking over a voice-fallback agent call and tapping Fix in Settings -> Voice releases the person-call modal into the docked call bar", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(() => {
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  const phoneId = id("oneplus-takeover-fallback")
+  const phoneKernel = {
+    id: phoneId,
+    name: "mobian",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1041 },
+    availability: { listed: true },
+  } as unknown as OutlineKernel
+
+  const fallbackReason = "Live voice was unavailable: Your OpenAI account has no API credit. The phone's voice was used."
+  const agentCall: CallSnapshot = {
+    call_id: "call-takeover-fallback",
+    direction: "inbound",
+    number: "+15550177",
+    state: "active",
+    handler: { kind: "agent", instruction: "Answer politely" },
+    voice_mode: "cascade",
+    voice_fallback: fallbackReason,
+    started_at_ms: Date.UTC(2026, 11, 21, 4, 10),
+    answered_at_ms: Date.UTC(2026, 11, 21, 4, 10, 2),
+    muted: false,
+    speaker: false,
+    missed: false,
+  }
+  const takenOverCall: CallSnapshot = {
+    ...agentCall,
+    handler: { kind: "person" },
+    audio_owner: { kind: "phone" },
+  }
+
+  let takenOver = false
+  const openedVoiceSettings: string[] = []
+  const store = createDataStore({ principal: "person", persistence: null })
+  const navigator = {
+    dictation: {} as Navigator["dictation"],
+    openViewLink: (() => ({
+      send: async (request: Record<string, unknown>) => {
+        if ("Call" in request) {
+          const op = (request.Call as { command: { op: string } }).command.op
+          if (op === "status") {
+            return { Call: { result: { event: "status", status: { voice_capable: true, open_calls: [{ call: takenOverCall, lines: [] }], missed_count: 0 } } } }
+          }
+          if (op === "read") {
+            return { Call: { result: { event: "call", call: takenOverCall, lines: [], next_seq: 0 } } }
+          }
+          if (op === "history") {
+            return { Call: { result: { event: "history", calls: [] } } }
+          }
+        }
+        return {}
+      },
+      subscribe: () => () => {},
+      status: () => ({ state: "ready", protocol: 1041 }),
+      onStatus: () => () => {},
+      close: () => {},
+    })) as unknown as Navigator["openViewLink"],
+  }
+
+  // 1. Start on agent-handled call with voice_fallback and tap Take over.
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <IncomingCallSurface
+          entries={[]}
+          agentCalls={[{ key: `${phoneId}:${agentCall.call_id}`, kernel: phoneKernel, call: agentCall, agentName: "Call agent" }]}
+          device="phone"
+          compact
+          localKernelId={phoneId}
+          pendingKeys={new Set()}
+          navigator={navigator}
+          onOpenDictationSettings={kernelId => openedVoiceSettings.push(kernelId)}
+          onAgentCallAction={(_entry, action) => { if (action === "take_over") takenOver = true }}
+          onAnswer={() => {}}
+        />
+      </DataProvider>,
+    )
+  })
+  const takeOverBtn = host.querySelector<HTMLButtonElement>('[data-choice-id="take_over"]')!
+  assert.ok(takeOverBtn, "agent call exposes Take over button")
+  await act(async () => { takeOverBtn.click() })
+  assert.equal(takenOver, true, "Take over action dispatched")
+
+  // 2. Kernel transitions handler to person while preserving audit.voice_fallback -> renders PhoneWindow inside CallScreen modal.
+  store.put(phoneStatusResource, phoneId, undefined, { voice_capable: true, open_calls: [takenOverCall], missed_count: 0 })
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <IncomingCallSurface
+          entries={[]}
+          agentCalls={[]}
+          answered={[{ kernel: phoneKernel, callId: takenOverCall.call_id, call: takenOverCall }]}
+          device="phone"
+          compact
+          localKernelId={phoneId}
+          pendingKeys={new Set()}
+          navigator={navigator}
+          onOpenDictationSettings={kernelId => openedVoiceSettings.push(kernelId)}
+          onAnswer={() => {}}
+        />
+      </DataProvider>,
+    )
+  })
+  for (let i = 0; i < 15 && !host.querySelector('[data-phone-incall="call-takeover-fallback"]'); i++) await settle()
+
+  const modalDialog = host.querySelector<HTMLDialogElement>('dialog.call-layer[aria-label="Phone call"]')!
+  assert.ok(modalDialog, "taken-over local person call renders inside CallScreen modal")
+  const fixBtn = modalDialog.querySelector<HTMLButtonElement>('[data-action="fix-call-voice-settings"]')!
+  assert.ok(fixBtn, "taken-over person call still shows Fix in Settings -> Voice")
+  assert.equal(modalDialog.querySelector("[data-call-voice-fallback-reason]")?.textContent, fallbackReason)
+
+  // 3. Clicking Fix opens Voice settings AND releases the CallScreen modal into the docked call bar with active controls.
+  await act(async () => { fixBtn.click() })
+  assert.deepEqual(openedVoiceSettings, [phoneId], "Fix button routes to Settings -> Voice")
+  assert.ok(!host.querySelector('dialog.call-layer[aria-label="Phone call"]'), "person-call modal closes so Settings -> Voice is interactive")
+  const dockedBar = document.body.querySelector(`[data-person-call-banner="${takenOverCall.call_id}"]`)!
+  assert.ok(dockedBar, "taken-over call stays alive in compact docked call bar with controls")
+  assert.ok(dockedBar.querySelector('[data-action="phone-mute"]'), "docked call bar retains Mute control")
+  assert.ok(dockedBar.querySelector('[data-action="phone-speaker"]'), "docked call bar retains Speaker control")
+  assert.ok(dockedBar.querySelector('[data-action="phone-hangup"]'), "docked call bar retains Hang up control")
+
+  // 4. Tapping the docked call bar restores the full-screen Phone call modal.
+  const expandHead = dockedBar.querySelector<HTMLButtonElement>('[data-action="expand-call-banner"]')!
+  await act(async () => { expandHead.click() })
+  assert.ok(host.querySelector('dialog.call-layer[aria-label="Phone call"]'), "tapping docked bar restores full-screen person call")
 })

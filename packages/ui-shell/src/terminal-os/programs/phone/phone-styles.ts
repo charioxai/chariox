@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { conversationMaterial } from "./caller-heading.js"
+import { callVoiceFallbackStyles } from "./call-voice-fallback-banner.js"
 import { communicationMaterial } from "../communication-material.js"
 
 // The Phone window shares its Contacts tab with standalone Contacts.
 export const phoneProgramStyles = `
+${callVoiceFallbackStyles}
 .terminal-os .phone-window { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--paper); color: var(--ink); }
 .terminal-os .phone-tab-badge { position: absolute; top: calc(var(--px) * -6); right: calc(var(--px) * -12); display: inline-grid; place-items: center; min-width: calc(var(--px) * 18); height: calc(var(--px) * 18); padding: 0 calc(var(--px) * 5); border-radius: calc(var(--px) * 999); background: color-mix(in srgb, var(--status-unread) 76%, var(--ink)); color: var(--paper); font-weight: 650; line-height: 1; font-variant-numeric: tabular-nums; }
 :root[data-theme="dark"] .terminal-os .phone-tab-badge { background: var(--status-unread); color: var(--paper); }

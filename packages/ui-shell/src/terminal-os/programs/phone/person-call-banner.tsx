@@ -6,6 +6,7 @@
 import { useEffect, useState } from "react"
 import {
   type CallSnapshot,
+  type KernelId,
   type KernelsState,
   type Navigator,
   type OutlineKernel,
@@ -77,6 +78,7 @@ export function CompactPersonCallBanner({
   now = Date.now,
   expanded: controlledExpanded,
   onExpandedChange,
+  onOpenVoiceSettings,
 }: {
   readonly navigator: Pick<Navigator, "openViewLink">
   readonly requestKernel?: Navigator["requestKernel"] | undefined
@@ -89,6 +91,7 @@ export function CompactPersonCallBanner({
   readonly now?: (() => number) | undefined
   readonly expanded?: boolean | undefined
   readonly onExpandedChange?: ((expanded: boolean) => void) | undefined
+  readonly onOpenVoiceSettings?: ((kernelId: KernelId) => void) | undefined
 }) {
   const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false)
   const expanded = controlledExpanded ?? uncontrolledExpanded
@@ -172,7 +175,17 @@ export function CompactPersonCallBanner({
             Collapse
           </button>
         </div>
-        <PhoneWindow navigator={navigator} initial={kernel.id} kernels={[kernel]} liveCallId={callId} now={now} />
+        <PhoneWindow
+          navigator={navigator}
+          initial={kernel.id}
+          kernels={[kernel]}
+          liveCallId={callId}
+          now={now}
+          onOpenVoiceSettings={onOpenVoiceSettings ? kernelId => {
+            setExpanded(false)
+            onOpenVoiceSettings(kernelId)
+          } : undefined}
+        />
       </div>
     )
   }

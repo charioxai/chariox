@@ -73,6 +73,7 @@ export interface CallSnapshot {
   readonly handler: CallHandler
   readonly voice_mode: CallVoiceMode
   readonly voice_provider?: string
+  readonly voice_fallback?: string
   readonly instruction?: string
   readonly muted: boolean
   readonly speaker: boolean
@@ -215,6 +216,7 @@ export const callSnapshotOf: Read<CallSnapshot> = value => {
   const endedAt = value.ended_at_ms ?? undefined
   // Wire snapshots put voice and guidance under audit. In memory these are decoded fields.
   const audit = value.audit === undefined ? value : value.audit
+  const rawVoiceFallback = isRecord(audit) ? (audit.voice_fallback ?? value.voice_fallback ?? undefined) : undefined
   if (
     !isRecord(audit) ||
     !words(value.call_id) ||
@@ -223,6 +225,7 @@ export const callSnapshotOf: Read<CallSnapshot> = value => {
     !optional(contactName, words) ||
     !parsedState ||
     !optional(value.voice_provider, words) ||
+    !optional(rawVoiceFallback, words) ||
     !optional(audit.instruction, words) ||
     !whole(value.started_at_ms) ||
     !optional(answeredAt, whole) ||
@@ -256,6 +259,7 @@ export const callSnapshotOf: Read<CallSnapshot> = value => {
     handler,
     voice_mode: voiceMode,
     ...given("voice_provider", value.voice_provider),
+    ...given("voice_fallback", rawVoiceFallback?.trim() || undefined),
     ...given("instruction", audit.instruction),
     muted,
     speaker,

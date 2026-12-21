@@ -919,3 +919,60 @@ test("row 1425: callHandToAgentRequest and KernelPhoneClient.handToAgent encode 
       && error.message === handToAgentUpdateNeededMessage,
   )
 })
+
+test("Row 1364: phoneStatusOf preserves CallAudit.voice_fallback from wire and memory-store re-sanitization", () => {
+  const reason = "Live voice was unavailable: Your OpenAI account has no API credit. The phone's voice was used."
+  const wire = phoneStatusOf({
+    result: {
+      event: "status",
+      status: {
+        modem: { state: "ready" },
+        open_calls: [{
+          call: {
+            call_id: "c-fallback",
+            direction: "incoming",
+            number: "+15550101",
+            state: "active",
+            handler: { kind: "agent", instruction: "Take a message" },
+            started_at_ms: 1_000,
+            audit: {
+              voice_mode: "cascade",
+              voice_fallback: `  ${reason}  `,
+            },
+          },
+          lines: [],
+        }],
+      },
+    },
+  })
+  assert.ok(wire)
+  assert.equal(wire.open_calls[0]?.voice_fallback, reason, "wire audit.voice_fallback is parsed and trimmed")
+
+  // Re-sanitizing an already-decoded snapshot in memory must preserve voice_fallback too.
+  const resanitized = phoneStatusOf(wire)
+  assert.ok(resanitized)
+  assert.equal(resanitized.open_calls[0]?.voice_fallback, reason, "decoded CallSnapshot keeps voice_fallback on re-sanitize")
+
+  const withoutFallback = phoneStatusOf({
+    result: {
+      event: "status",
+      status: {
+        modem: { state: "ready" },
+        open_calls: [{
+          call: {
+            call_id: "c-live",
+            direction: "incoming",
+            number: "+15550102",
+            state: "active",
+            handler: { kind: "agent", instruction: "Answer" },
+            started_at_ms: 2_000,
+            audit: { voice_mode: "duplex", voice_fallback: "   " },
+          },
+          lines: [],
+        }],
+      },
+    },
+  })
+  assert.ok(withoutFallback)
+  assert.equal(withoutFallback.open_calls[0]?.voice_fallback, undefined, "blank voice_fallback is omitted")
+})

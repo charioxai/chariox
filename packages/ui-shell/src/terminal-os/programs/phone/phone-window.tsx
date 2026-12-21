@@ -61,6 +61,7 @@ export interface PhoneWindowProps {
   readonly tabRequest?: PhoneTabRequest | null
   readonly onClaimRemoteCall?: (claim: RemoteCallClaim) => void
   readonly onReleaseRemoteCall?: (kernelId: KernelId, callId: string) => void
+  readonly onOpenVoiceSettings?: ((kernelId: KernelId) => void) | undefined
   readonly now?: () => number
 }
 
@@ -89,6 +90,7 @@ export function PhoneWindow({
   tabRequest = null,
   onClaimRemoteCall,
   onReleaseRemoteCall,
+  onOpenVoiceSettings,
   now = Date.now,
 }: PhoneWindowProps) {
   const {
@@ -452,6 +454,7 @@ export function PhoneWindow({
                 return outcome
               })
             }}
+            onOpenVoiceSettings={onOpenVoiceSettings ? () => onOpenVoiceSettings(client.kernelId) : undefined}
           />
         ) : tab === "keypad" ? (
           <PhoneDialpad
@@ -470,6 +473,7 @@ export function PhoneWindow({
             nowMs={now()}
             onBack={() => { setRecent(null); setViewingRecentContact(false) }}
             onViewContact={recentContact ? () => setViewingRecentContact(true) : undefined}
+            onOpenVoiceSettings={onOpenVoiceSettings ? () => onOpenVoiceSettings(client.kernelId) : undefined}
           />
         ) : tab === "recents" && !showRecentContact ? (
           <PhoneRecents
