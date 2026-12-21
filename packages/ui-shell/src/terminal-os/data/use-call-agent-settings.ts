@@ -3,7 +3,7 @@
 // Watches the phone kernel's `calls` resource feed (`policy.call_agent` + `call_agent` status)
 // alongside the kernel's provider catalog & accounts (`navigator.launch`), and saves updates via
 // `CallCommand::SetPolicy` while preserving all other call policy fields.
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import {
   launchOf,
   modelIdForBackend,
@@ -23,7 +23,6 @@ import {
 } from "@chariox/terminal-domain"
 import { callSetPolicyRequest, readPhoneStatusResponse } from "@chariox/terminal-domain/phone"
 import { useProviderRegistry } from "../use-provider-registry.js"
-import { useStore } from "../use-store.js"
 import { useAction } from "./use-action.js"
 
 export interface CallAgentOption {
@@ -75,7 +74,10 @@ export function useCallAgentSettings(
   kernelId: KernelId | null,
   agents: readonly CallAgentOption[] = [],
 ): CallAgentSettingsModel {
-  const launches = useStore(navigator.launch)
+  const launch = useSyncExternalStore(
+    navigator.launch.subscribe,
+    () => (kernelId ? launchOf(navigator.launch.get(), kernelId) : null),
+  )
   const providerRegistry = useProviderRegistry()
   const [status, setStatus] = useState<PhoneStatus | null>(null)
   const [loaded, setLoaded] = useState(false)
@@ -100,7 +102,6 @@ export function useCallAgentSettings(
     })
   }, [navigator, kernelId])
 
-  const launch = kernelId ? launchOf(launches, kernelId) : null
   const catalog = launch?.catalog?.catalog ?? null
   const accounts = launch?.catalog?.accounts ?? null
 

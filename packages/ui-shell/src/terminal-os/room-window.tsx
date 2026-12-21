@@ -188,13 +188,19 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
   useEffect(() => {
     if (live && needsWorkflows && preparedWorkflows) void preparedWorkflows.refresh().catch(() => {})
   }, [live, needsWorkflows, preparedWorkflows])
-  const listedAgents = useStore(navigator.agents)
-  const listedRooms = roomsOf(useStore(navigator.rooms), kernelId)
+  const roomAgentList = useSyncExternalStore(
+    navigator.agents.subscribe,
+    () => agentsOfRoom(navigator.agents.get(), kernelId, roomId),
+  )
+  const listedRooms = useSyncExternalStore(
+    navigator.rooms.subscribe,
+    () => roomsOf(navigator.rooms.get(), kernelId),
+  )
   const creating = creatingRoomOf(tab)
   // A Room still being created shows the Project the popup named, or a blank for one the kernel has yet to name.
   const listedRoom = listedRooms.rooms.find(room => room.id === roomId)
   const projectName = creating ? creating.project : listedRoom ? listedRooms.projects.find(project => project.id === listedRoom.projectId)?.name ?? "None" : null
-  const listed = useMemo(() => new Map(agentsOfRoom(listedAgents, kernelId, roomId).map(agent => [agent.id, agent])), [listedAgents, kernelId, roomId])
+  const listed = useMemo(() => new Map(roomAgentList.map(agent => [agent.id, agent])), [roomAgentList])
   const remoteKernelIds = useMemo(() => {
     const ids: KernelId[] = []
     for (const agent of listed.values()) {

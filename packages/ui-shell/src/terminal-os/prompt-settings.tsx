@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's full setting line, folding into its provider menu when it no longer fits.
 import { KernelStatus } from "./kernel-status.js"
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
 import { accessModeLabel, accessModeOf, agentMoveChoices, cancelMoveChoice, formatBackendProviderLabel, formatServiceTierLabel, retryMoveChoice, executionRouteView, launchOf, type KernelId, type AgentUsageSnapshot, type AgentRef, type Navigator, type PromptAgentConfiguration } from "@chariox/terminal-domain"
 import { accessModeIcon, AgentChoices, applicablePromptFields, hasNamedProvider, substitutesApplicable, useAgentSettings } from "./agent-settings.js"
 import { Icon } from "./icon.js"
@@ -65,7 +65,10 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
   }, [settings.config, phone, readOnly])
   const kernel = <button type="button" className="prompt-setting prompt-setting-kernel" data-prompt-config-field="kernel" data-tooltip={`Machine: ${kernelName}`} aria-label={routeView.label} aria-haspopup={assistantMode ? undefined : "menu"} aria-expanded={assistantMode ? undefined : kernelMenu !== null} disabled={readOnly || assistantMode} onClick={event => { if (assistantMode) return; settings.close(); setKernelMenu(kernelMenu ? null : event.currentTarget) }}><>{routeView.targetReachable !== null ? <KernelStatus connectivity={kernels.byId[executionRoute?.target_kernel_id ?? agent.kernelId]?.connectivity ?? null} /> : null}<span>{routeView.target}</span>{machineNote ? <><Icon name="history" /><span className="prompt-machine-note">{machineNote}</span></> : null}{routeView.via ? <><span className="prompt-route-via">via</span><KernelStatus connectivity={executionRoute?.via_kernel_id ? kernels.byId[executionRoute.via_kernel_id]?.connectivity ?? null : null} /><span>{routeView.via}</span></> : null}</></button>
   // The workspace, and in a git repository the worktree too; the kernel moves an agent only between its turns.
-  const launch = launchOf(useStore(navigator.launch), agent.kernelId)
+  const launch = useSyncExternalStore(
+    navigator.launch.subscribe,
+    () => launchOf(navigator.launch.get(), agent.kernelId),
+  )
   const workspace = settings.config?.workspaceId ?? (workspaceLocation?.kind === "directory" ? workspaceLocation.label : null)
   const trees = workspace ? launch.workspaceWorktrees?.[workspace] : undefined
   const current = trees?.list.find(tree => tree.path === settings.config?.worktree)

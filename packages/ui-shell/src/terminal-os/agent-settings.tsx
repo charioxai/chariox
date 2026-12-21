@@ -56,8 +56,10 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
   const [readFailed, setReadFailed] = useState(false)
   const [resolved, setResolved] = useState<{ readonly key: string; readonly config: PromptAgentConfiguration } | null>(null)
   const key = JSON.stringify([agent.kernelId, agent.sessionId, agent.agentId])
-  const launches = useStore(navigator.launch)
-  const launch = launchOf(launches, agent.kernelId)
+  const launch = useSyncExternalStore(
+    navigator.launch.subscribe,
+    () => launchOf(navigator.launch.get(), agent.kernelId),
+  )
   const supportsServiceTier = useSyncExternalStore(
     navigator.kernels.subscribe,
     () => kernelEntrySupportsServiceTier(navigator.kernels.get().byId[agent.kernelId]),

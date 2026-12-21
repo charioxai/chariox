@@ -678,7 +678,10 @@ function SheetBody({
 function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" }>) {
   const { navigator, agent, settings, kernelName, route, workspaceLocation, working, host, onClose } = props
   const kernels = useStore(navigator.kernels)
-  const launches = useStore(navigator.launch)
+  const launch = useSyncExternalStore(
+    navigator.launch.subscribe,
+    () => launchOf(navigator.launch.get(), agent.kernelId),
+  )
   const config = settings.config
   if (!config) return null
   const executesOn = config.workerKernelId ?? null
@@ -692,7 +695,6 @@ function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" 
     const destination = value === retryMoveChoice ? move?.destination ?? null : value === agent.kernelId ? null : value as KernelId
     void navigator.prompts.moveAgent(agent, destination).catch(error => reportUiError("agent-move", error))
   }
-  const launch = launchOf(launches, agent.kernelId)
   const workspace = config.workspaceId ?? (workspaceLocation?.kind === "directory" ? workspaceLocation.label : null)
   const trees = workspace ? launch.workspaceWorktrees?.[workspace] : undefined
   const currentTree = trees?.list.find(tree => tree.path === config.worktree)

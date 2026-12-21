@@ -7273,3 +7273,66 @@ test("1394 Wave 78: SettingRefusalNotice and MachineTerminal are memoized and sk
   })
   assert.equal(refusalRenders, 1, "SettingRefusalNotice must not re-render on unrelated kernel heartbeat")
 })
+
+test("1394 Wave 79: useCallAgentSettings and SubstitutesDialogContent ignore unrelated kernel launch updates", async t => {
+  const [callAgentMod, subsMod] = await Promise.all([
+    import("./data/use-call-agent-settings.js"),
+    import(new URL("./substitutes-dialog.js?wave79", import.meta.url).href),
+  ])
+
+  assert.ok(
+    document.getElementById("chariox-settings-accounts-styles"),
+    "substitutes-dialog must prewarm chariox-settings-accounts-styles at module load",
+  )
+  assert.equal(
+    (subsMod.SubstitutesDialogContent as unknown as { $$typeof?: symbol }).$$typeof,
+    Symbol.for("react.memo"),
+    "SubstitutesDialogContent must be wrapped in React.memo",
+  )
+
+  const launchListeners = new Set<() => void>()
+  const k1Launch = { state: "ready", catalog: null }
+  let launchState = {
+    byKernel: {
+      k1: k1Launch,
+      k2: { state: "loading", catalog: null },
+    } as Record<string, typeof k1Launch>,
+  }
+  const fakeNav = {
+    launch: {
+      get: () => launchState,
+      subscribe: (fn: () => void) => { launchListeners.add(fn); return () => { launchListeners.delete(fn) } },
+    },
+    watchKernelResource: () => () => {},
+    requestKernel: async () => ({}),
+  } as unknown as Parameters<typeof callAgentMod.useCallAgentSettings>[0]
+
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+  })
+
+  let renders = 0
+  function Probe() {
+    renders += 1
+    callAgentMod.useCallAgentSettings(fakeNav, "k1" as never)
+    return null
+  }
+  await act(async () => root.render(<Probe />))
+  assert.equal(renders, 1)
+
+  // Updating k2's launch entry must NOT re-render k1's useCallAgentSettings consumer.
+  await act(async () => {
+    launchState = {
+      byKernel: {
+        k1: k1Launch,
+        k2: { state: "ready", catalog: null },
+      },
+    }
+    for (const fn of launchListeners) fn()
+  })
+  assert.equal(renders, 1, "useCallAgentSettings must not re-render when another kernel's launch state updates")
+})
