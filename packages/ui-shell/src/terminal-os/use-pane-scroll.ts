@@ -68,9 +68,36 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     if (!pane) return
     const top = pane.getBoundingClientRect().top
     // A turn wholly above the pane holds no anchor, and reading a box inside a turn the browser skips (content-visibility) would lay it out.
-    const above = (item: HTMLElement) => (item.closest<HTMLElement>(".ap-turn")?.getBoundingClientRect().bottom ?? Infinity) <= top + 32
-    const element = [...pane.querySelectorAll<HTMLElement>("[data-entry-key], [data-turn-prompt], .ap-md > *")].find(item => !above(item) && item.getBoundingClientRect().bottom > top + 32 && item.getBoundingClientRect().top >= top)
-    anchor.current = element ? { element, top: element.getBoundingClientRect().top } : null
+    const turns = pane.getElementsByClassName("ap-turn")
+    let found: { readonly element: HTMLElement; readonly top: number } | null = null
+    if (turns.length > 0) {
+      for (let i = 0; i < turns.length && !found; i += 1) {
+        const turn = turns[i] as HTMLElement
+        if (turn.getBoundingClientRect().bottom <= top + 32) continue
+        const items = turn.querySelectorAll<HTMLElement>("[data-entry-key], [data-turn-prompt], .ap-md > *")
+        for (let j = 0; j < items.length; j += 1) {
+          const item = items[j]!
+          const rect = item.getBoundingClientRect()
+          if (rect.bottom > top + 32 && rect.top >= top) {
+            found = { element: item, top: rect.top }
+            break
+          }
+        }
+      }
+    }
+    if (!found) {
+      const items = pane.querySelectorAll<HTMLElement>("[data-entry-key], [data-turn-prompt], .ap-md > *")
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i]!
+        if (item.closest(".ap-turn")) continue
+        const rect = item.getBoundingClientRect()
+        if (rect.bottom > top + 32 && rect.top >= top) {
+          found = { element: item, top: rect.top }
+          break
+        }
+      }
+    }
+    anchor.current = found
   }
   const publish = () => {
     const pane = area.current
@@ -254,8 +281,11 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     pane.addEventListener(PANE_NAVIGATE, navigate)
     const scrolled = () => { scrollingUntil.current = -Infinity; sentPrompt.current = null; if (!state.current.following) remember(); publish() }
     pane.addEventListener("scrollend", scrolled)
-    // A page in the background draws nothing and runs no observers; coming to the front measures the pane again.
-    const shown = () => currentResize.current()
+    // A page in the background draws nothing and runs no observers; coming to the front measures only visible panes on the next frame.
+    const shown = () => {
+      if (pane.ownerDocument.hidden || pane.closest("[hidden]")) return
+      schedule()
+    }
     pane.ownerDocument.addEventListener("visibilitychange", shown)
     // ResizeObserver already measures after the first layout before paint; only schedule a rAF fallback when ResizeObserver is unavailable.
     if (!observer) schedule()

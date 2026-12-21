@@ -12039,3 +12039,94 @@ test("1394 Wave 127: CallDock ignores unrelated document.body mutations and bubb
     host.remove()
   }
 })
+
+test("1394 Wave 128: Tooltip skips touch pointerover layout/observer work and usePhoneKeyboard skips non-field focus/blur rAF churn", async () => {
+  const { Tooltip } = await import("./tooltip.js")
+  const { usePhoneKeyboard } = await import("./use-phone-keyboard.js")
+  const { defaultShortcutBindings } = await import("@chariox/terminal-os-model")
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.style.setProperty("--phone-status-height", "28px")
+  const shell = document.createElement("div")
+  shell.className = "shell"
+  const tile = document.createElement("button")
+  tile.type = "button"
+  tile.dataset.tooltip = "Settings"
+  tile.dataset.tooltipOverflow = "true"
+  const tipMount = document.createElement("div")
+  shell.append(tile, tipMount)
+  host.appendChild(shell)
+  document.body.appendChild(host)
+
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  const prevVVDesc = Object.getOwnPropertyDescriptor(window, "visualViewport")
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const vvListeners = new Map<string, Set<EventListener>>()
+  Object.defineProperty(window, "visualViewport", {
+    configurable: true,
+    value: {
+      width: 390,
+      height: 844,
+      offsetTop: 0,
+      offsetLeft: 0,
+      addEventListener(type: string, fn: EventListener) { (vvListeners.get(type) ?? vvListeners.set(type, new Set()).get(type)!).add(fn) },
+      removeEventListener(type: string, fn: EventListener) { vvListeners.get(type)?.delete(fn) },
+    },
+  })
+  let rafCount = 0
+  window.requestAnimationFrame = ((_cb: FrameRequestCallback) => { rafCount += 1; return rafCount }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  let widthReads = 0
+  Object.defineProperty(tile, "clientWidth", { configurable: true, get() { widthReads += 1; return 80 } })
+  Object.defineProperty(tile, "scrollWidth", { configurable: true, get() { widthReads += 1; return 120 } })
+
+  function HostHarness() {
+    usePhoneKeyboard(host)
+    return <Tooltip bindings={defaultShortcutBindings("linux")} platform="linux" />
+  }
+  const root = createRoot(tipMount)
+  try {
+    await act(async () => { root.render(<HostHarness />) })
+    const rafAfterMount = rafCount
+
+    // Touch pointerover must not measure overflow or arm hover timer/observer.
+    const touchOver = new window.Event("pointerover", { bubbles: true })
+    Object.defineProperty(touchOver, "pointerType", { value: "touch" })
+    tile.dispatchEvent(touchOver)
+    assert.strictEqual(widthReads, 0, "touch pointerover must skip tooltipHasVisibleOverflow layout reads")
+
+    // Focusing/blurring a button (non-field) must not schedule usePhoneKeyboard rAFs.
+    tile.focus()
+    tile.dispatchEvent(new window.FocusEvent("focusin", { bubbles: true }))
+    tile.dispatchEvent(new window.FocusEvent("focusout", { bubbles: true }))
+    for (const fn of vvListeners.get("scroll") ?? []) fn(new window.Event("scroll"))
+    assert.strictEqual(rafCount, rafAfterMount, "non-field focus/blur/viewport scroll must schedule 0 usePhoneKeyboard rAFs")
+
+    // Mouse pointerover still measures tooltip overflow normally.
+    const mouseOver = new window.Event("pointerover", { bubbles: true })
+    Object.defineProperty(mouseOver, "pointerType", { value: "mouse" })
+    tile.dispatchEvent(mouseOver)
+    assert.ok(widthReads > 0, "mouse pointerover still checks tooltip overflow")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+    if (prevVVDesc) Object.defineProperty(window, "visualViewport", prevVVDesc)
+    else delete (window as unknown as { visualViewport?: unknown }).visualViewport
+  }
+})

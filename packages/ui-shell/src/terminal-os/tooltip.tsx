@@ -76,6 +76,8 @@ export function Tooltip({ bindings, platform }: { readonly bindings: ShortcutBin
       },
     })
     const over = (event: PointerEvent) => {
+      // Touch taps emit pointerover right before pointerdown; skip hover tooltip checks, layout reads, and shell observers for touch (Row 1394).
+      if (event.pointerType === "touch") return
       const target = trigger(event.target)
       if (!target || target === trigger(event.relatedTarget)) return
       if (event.buttons || !tooltipHasVisibleOverflow(target)) { hide(); return }
@@ -83,7 +85,10 @@ export function Tooltip({ bindings, platform }: { readonly bindings: ShortcutBin
       active = target
       watch()
     }
-    const out = (event: PointerEvent) => { if (trigger(event.target) !== trigger(event.relatedTarget)) hide() }
+    const out = (event: PointerEvent) => {
+      if (event.pointerType === "touch") return
+      if (trigger(event.target) !== trigger(event.relatedTarget)) hide()
+    }
     const focus = (event: FocusEvent) => {
       const target = trigger(event.target)
       if (target?.matches(":focus-visible")) {
