@@ -24,6 +24,5 @@
  {"path":"apps/kernel/src/workflow_code/definition.rs","count":1,"why":"alias \"watchdogs\" reads workflow definitions from before watchdogs became schedules"},
  {"path":"apps/kernel/src/workflow_code/model.rs","count":3,"why":"aliases \"watchdog_ids\", \"javascript\" and \"type_script\" read workflow code written under the old names"},
  {"path":"apps/relay/src/binary_event.rs","count":1,"why":"legacy_client_envelope decodes client_event frames by the older route"},
- {"path":"packages/kernel-client/src/agent-activity.ts","count":1,"why":"LegacyAgentProcessingInput is the is_processing/state input of the legacy agent processing-state path"},
- {"path":"packages/kernel-client/src/session-prompt-identity.ts","count":2,"why":"legacySessionHasPrompt and legacyPromptForAgent are the legacy prompt lookups beside the lifecycle-record lookup"}
+ {"path":"packages/kernel-client/src/agent-activity.ts","count":1,"why":"LegacyAgentProcessingInput is the is_processing/state input of the legacy agent processing-state path"}
 ]
