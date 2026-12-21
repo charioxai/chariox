@@ -2897,12 +2897,10 @@ mod admission_substitute {
 }
 
 #[test]
-fn refused_ungated_entry_waits_and_other_failures_keep_existing_handling() {
+fn refused_ungated_entry_fails_and_other_failures_keep_existing_handling() {
     assert_eq!(
         refused_entry(&unverified_refusal(), None, 1),
-        Some(RefusedEntry::Wait(
-            crate::session::WorkflowNodeWaitingReason::ProviderProfileUnverified
-        ))
+        Some(RefusedEntry::Fail)
     );
     assert_eq!(
         refused_entry(
@@ -3112,6 +3110,162 @@ fn workflow_entry_on_exhausted_account_fails_and_unblocks_queued_runs() {
     assert!(
         waiting_notices.is_empty(),
         "exhausted workflow runs must not emit Waiting notices: {waiting_notices:?}"
+    );
+}
+
+#[test]
+fn row914_workflow_entry_on_unauthenticated_account_fails_and_frees_instance() {
+    let (runtime, session_id, workflow_id, endpoint_id, _root) = runtime_with_idle_workflow();
+    let entry_agent_id = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap()
+        .workflows()
+        .iter()
+        .find(|wf| wf.id() == workflow_id)
+        .unwrap()
+        .nodes()[0]
+        .agent_id()
+        .to_string();
+    let owner = crate::account_profile::provider_account_authority_owner_user_id(
+        &runtime.owned.config_projection.snapshot(),
+        runtime
+            .owned
+            .agent_store
+            .get_agent(&entry_agent_id)
+            .unwrap()
+            .owner_user_id(),
+    );
+    let primary = runtime
+        .owned
+        .provider_account_profiles
+        .create_managed(&owner, "codex", "Signed-out primary")
+        .unwrap();
+    runtime
+        .owned
+        .provider_account_profiles
+        .update_observation(
+            &owner,
+            "codex",
+            &primary.profile_id,
+            crate::account_profile::ProviderAccountAuthState::NotConfigured,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    runtime
+        .owned
+        .agent_store
+        .set_agent_runtime_profile_with_account_profile(
+            &entry_agent_id,
+            "codex",
+            Some("gpt-test".to_string()),
+            None,
+            Some(primary.profile_id),
+            crate::provider::ProviderResumeState::default(),
+        )
+        .unwrap();
+    if let Some(run) = runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&session_id, &entry_agent_id)
+    {
+        runtime
+            .owned
+            .provider_store
+            .terminate_run_provider_only(&session_id, run.id())
+            .unwrap();
+        runtime
+            .owned
+            .session_store
+            .set_active_provider_run(&session_id, None)
+            .unwrap();
+    }
+
+    // First invoke: entry agent cannot run and has no substitute.
+    // Must end the run with Failed + ProviderFailure and free the endpoint's single instance.
+    let first = runtime.owned.workflow_enqueue_prompt_and_maybe_start(
+        &session_id,
+        &workflow_id,
+        &endpoint_id,
+        Some("first refused invoke".to_string()),
+        None,
+        None,
+    );
+    let (outcome, _) = first.expect("refused ungated invoke should settle cleanly as Failed");
+    match outcome {
+        crate::app::workflow_runtime::WorkflowLaunchOutcome::Started { workflow_run, .. } => {
+            assert_eq!(
+                workflow_run.status(),
+                crate::session::WorkflowRunStatus::Failed,
+                "refused ungated invoke must fail instead of leaving a waiting run"
+            );
+            assert_eq!(
+                workflow_run.node_runs()[0].waiting_reason(),
+                None,
+                "failed run must not carry a waiting_reason"
+            );
+            assert!(
+                workflow_run.failure_events().iter().any(|event| {
+                    event.kind() == crate::session::WorkflowFailureKind::ProviderFailure
+                        && event.message().contains("Signed-out primary")
+                }),
+                "expected ProviderFailure citing refused account: {:?}",
+                workflow_run.failure_events()
+            );
+        }
+        other => panic!("expected Failed WorkflowRun outcome, got {other:?}"),
+    }
+
+    // No non-terminal run may remain holding the endpoint's single instance.
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    assert!(
+        session.workflow_queued_prompts().is_empty(),
+        "no workflow prompts may remain queued after refusal"
+    );
+    assert!(
+        session
+            .workflow_runs()
+            .iter()
+            .all(|run| run.status().is_terminal()),
+        "refused invoke must not leave a waiting run holding the endpoint instance: {:?}",
+        session.workflow_runs()
+    );
+
+    // Add a runnable substitute and invoke again: must start immediately, never queue behind the refused run.
+    runtime
+        .owned
+        .agent_store
+        .add_agent_substitute(
+            &entry_agent_id,
+            crate::agent::AgentSubstituteProfile::new("dev-stub", "workflow-test-idle", None),
+        )
+        .unwrap();
+    let (second, _) = runtime
+        .owned
+        .workflow_enqueue_prompt_and_maybe_start(
+            &session_id,
+            &workflow_id,
+            &endpoint_id,
+            Some("second invoke after substitute".to_string()),
+            None,
+            None,
+        )
+        .expect("second invoke should start once substitute is configured");
+    assert!(
+        matches!(
+            second,
+            crate::app::workflow_runtime::WorkflowLaunchOutcome::Started { ref workflow_run, .. }
+                if !workflow_run.status().is_terminal()
+        ),
+        "second invoke must start immediately on freed instance, not queue behind a ghost run: {second:?}"
     );
 }
 
