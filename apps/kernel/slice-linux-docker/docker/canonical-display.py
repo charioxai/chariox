@@ -75,6 +75,8 @@ def resize(width, height):
         # CVT rounds horizontal active pixels to a multiple of eight. The dummy
         # driver supports the exact even framebuffer, within the same blanking.
         fields = line.split()[2:]
+        if len(fields) < 2:
+            raise DisplayError("canonical display timing unavailable")
         fields[1] = str(width)
         run("xrandr", "--newmode", mode, *fields)
         run("xrandr", "--addmode", output, mode)
@@ -115,7 +117,12 @@ async def refresh_stream(record, width, height):
                     message = await socket.receive()
                     if message.type == aiohttp.WSMsgType.TEXT:
                         if message.data.startswith("AUTH_SUCCESS,"):
-                            authenticated = json.loads(message.data.split(",", 1)[1]).get("role") == role
+                            try:
+                                auth_payload = json.loads(message.data.split(",", 1)[1])
+                            except json.JSONDecodeError:
+                                await socket.close()
+                                raise DisplayError("canonical capture authentication payload invalid") from None
+                            authenticated = isinstance(auth_payload, dict) and auth_payload.get("role") == role
                             if not authenticated:
                                 await socket.close()
                                 raise DisplayError("canonical capture role disagrees")
@@ -139,8 +146,11 @@ async def refresh_stream(record, width, height):
                 while True:
                     message = await socket.receive()
                     if message.type == aiohttp.WSMsgType.TEXT and message.data.startswith("{"):
-                        realized = json.loads(message.data)
-                        if realized.get("type") == "stream_resolution" and (realized.get("width"), realized.get("height")) == (width, height):
+                        try:
+                            realized = json.loads(message.data)
+                        except json.JSONDecodeError:
+                            raise DisplayError("canonical capture geometry payload invalid") from None
+                        if isinstance(realized, dict) and realized.get("type") == "stream_resolution" and (realized.get("width"), realized.get("height")) == (width, height):
                             break
                     elif message.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                         raise DisplayError("canonical capture closed before geometry verification")
@@ -184,7 +194,13 @@ def apply_vnc(width, height):
     observer = None
     try:
         previous = geometry()
-        observer = VncGeometry(int(os.environ.get("CHARIOX_SLICE_VNC_PORT", "5900")), remaining)
+        try:
+            vnc_port = int(os.environ.get("CHARIOX_SLICE_VNC_PORT", "5900"))
+        except ValueError:
+            raise DisplayError("canonical VNC port invalid") from None
+        if vnc_port < 1 or vnc_port > 65535:
+            raise DisplayError("canonical VNC port invalid")
+        observer = VncGeometry(vnc_port, remaining)
         if observer.size != previous:
             raise DisplayError("canonical framebuffer and physical display disagree")
         if previous == (width, height):
