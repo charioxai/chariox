@@ -21,13 +21,19 @@ export function formatProviderLoginStart(login: ProviderLoginStart, verb: "login
   ].filter(Boolean).join(" • ")
 }
 
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
+}
+
 export function formatProviderProcesses(processes: ProviderProcessInfo[]): string {
-  if (processes.length === 0) {
+  if (!Array.isArray(processes) || processes.length === 0) {
     return "no daemon-tracked provider processes"
   }
   return processes.map((process) => {
-    const blockers = process.teardown_blockers.length > 0 ? ` blockers=${process.teardown_blockers.join(",")}` : ""
-    return `${process.process_id} ${process.provider} ${process.process_label} pid=${process.pid ?? "-"} rss=${formatBytes(process.resident_set_bytes ?? null)} status=${process.status} safe=${String(process.teardown_safe)} sessions=${process.owner_session_ids.join(",") || "-"}${blockers} next=${providerProcessNextAction(process)}`
+    const teardownBlockers = stringArray(process.teardown_blockers)
+    const ownerSessionIds = stringArray(process.owner_session_ids)
+    const blockers = teardownBlockers.length > 0 ? ` blockers=${teardownBlockers.join(",")}` : ""
+    return `${process.process_id} ${process.provider} ${process.process_label} pid=${process.pid ?? "-"} rss=${formatBytes(process.resident_set_bytes ?? null)} status=${process.status} safe=${String(process.teardown_safe)} sessions=${ownerSessionIds.join(",") || "-"}${blockers} next=${providerProcessNextAction(process)}`
   }).join("\n")
 }
 
@@ -36,14 +42,17 @@ function providerProcessNextAction(process: ProviderProcessInfo): string {
   if (process.teardown_safe) {
     return `${teardown} to stop only safe daemon-tracked processes owned by you`
   }
-  if (process.attached_session_ids.length > 0) {
-    return `detach or finish attached sessions ${process.attached_session_ids.join(",")}; then ${teardown}`
+  const attachedSessionIds = stringArray(process.attached_session_ids)
+  if (attachedSessionIds.length > 0) {
+    return `detach or finish attached sessions ${attachedSessionIds.join(",")}; then ${teardown}`
   }
-  if (process.active_workflow_run_ids.length > 0) {
-    return `stop or finish workflow runs ${process.active_workflow_run_ids.join(",")}; then ${teardown}`
+  const activeWorkflowRunIds = stringArray(process.active_workflow_run_ids)
+  if (activeWorkflowRunIds.length > 0) {
+    return `stop or finish workflow runs ${activeWorkflowRunIds.join(",")}; then ${teardown}`
   }
-  if (process.teardown_blockers.length > 0) {
-    return `resolve blockers: ${process.teardown_blockers.join("; ")}; then ${teardown}`
+  const teardownBlockers = stringArray(process.teardown_blockers)
+  if (teardownBlockers.length > 0) {
+    return `resolve blockers: ${teardownBlockers.join("; ")}; then ${teardown}`
   }
   return `inspect the owning session before teardown; then ${teardown}`
 }
