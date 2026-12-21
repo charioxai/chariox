@@ -20,10 +20,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-status-bar .phone-sim-badge { font-weight: 500; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .terminal-os .phone-status-bar .calendar-clock { appearance: none; background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: var(--cursor-pointer); min-width: calc(44 * var(--px)); height: var(--phone-status-height); }
   .terminal-os .phone-status-bar .status-time { gap: calc(4 * var(--px)); white-space: nowrap; flex: none; }
-  .terminal-os .phone-status-bar .status-time small { font-size: 0.87em; }
   /* A SIM action shares the left side of the cutout. Keep both lines visible. */
   .terminal-os .phone-status-bar .phone-status-left:has(.phone-sim-badge) { gap: calc(2 * var(--px)); }
-  .terminal-os .phone-status-bar .status-time + .phone-sim-badge, .terminal-os .phone-status-bar .calendar-clock + .phone-sim-badge { font-size: 0.87em; }
   .terminal-os .phone-status-left:has(.phone-sim-badge) .status-time { flex-direction: column; gap: 0; line-height: 1.05; }
   .terminal-os .phone-status-bar .phone-sim-action { appearance: none; background: none; border: 0; padding: 0; font: inherit; color: var(--accent); cursor: var(--cursor-pointer); }
   .terminal-os .phone-sim-notice {
@@ -159,7 +157,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-bar .bar-button .icon, .terminal-os .phone-controls .bar-button .icon { width: calc(var(--touch-target) / 2); height: calc(var(--touch-target) / 2); }
   .terminal-os .phone-bar .bar-button[data-action="desk-overview"] { flex: 1; min-width: min(28vw, calc(100 * var(--px))); justify-content: start; width: auto; }
   .terminal-os .phone-bar .bar-button.top-bar-account-button { flex: none; min-width: var(--touch-target); width: var(--touch-target); justify-content: center; padding: 0; }
-  .terminal-os .phone-bar .top-bar-account-avatar { width: calc(28 * var(--px)); height: calc(28 * var(--px)); font-size: var(--ui-text-small); }
+  .terminal-os .phone-bar .top-bar-account-avatar { width: calc(28 * var(--px)); height: calc(28 * var(--px)); }
   .terminal-os .phone-bar .bar-button > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   /* Touch Chrome can keep hover on a button or nav row after returning from a window or tapping across views. */
   @media (hover: none) {
