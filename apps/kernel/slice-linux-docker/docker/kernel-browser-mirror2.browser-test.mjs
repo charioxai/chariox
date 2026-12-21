@@ -4359,3 +4359,43 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-10: first-paint CSS pruning preserves CSSStyleRule blocks with matching nested rules (:is, :not, @media, @scope) while pruning unused nested blocks', () => {
+  const mkSheet = (prefix, r1, r2, r3, r4) => [
+    Array.from({ length: 1200 }, (_, i) => `.${prefix}-pad-unused-${i} { color: rgb(10, 20, 30); }`).join('\n'),
+    `.${prefix}-present-base { display: block; }`,
+    `.${prefix}-absent-is { color: red; :is(.present, &) { background-color: rgb(${r1}, 2, 3); } }`,
+    `.${prefix}-absent-not { color: red; .other:not(&) { border-top-width: ${r2}px; } }`,
+    `.${prefix}-absent-media { color: red; @media (min-width: 1px) { :is(.present, &) { padding-left: ${r3}px; } } }`,
+    `.${prefix}-absent-scope { color: red; @scope (.present) { :scope { margin-top: ${r4}px; } } }`,
+    `.${prefix}-absent-unused { color: red; &.child { opacity: 0.5; } @media (min-width: 1px) { color: blue; } }`,
+  ].join('\n');
+  const sameCss = mkSheet('same', 11, 17, 21, 29);
+  const crossCss = mkSheet('cross', 31, 37, 41, 49);
+  assert(sameCss.length > 36 * 1024 && crossCss.length > 36 * 1024, 'fixture sheets must exceed 32 KB FIRST_PAINT_SHEET threshold');
+  return mirrored(
+    `<link rel="stylesheet" href="/nested-same.css"><link rel="stylesheet" href="http://localhost:PORT/nested-cross.css"><div class="present same-present-base cross-present-base">p</div><div class="other">o</div>`,
+    async ({ next }) => {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const first = JSON.stringify(await next(0, true));
+      // Same-origin sheet (observer pruned())
+      assert.equal(first.includes('same-pad-unused-0'), false, 'same-origin sheet must be first-paint pruned');
+      assert.match(first, /rgb\(11,\s*2,\s*3\)/, 'same-origin must preserve nested :is(.present, &)');
+      assert.match(first, /17px/, 'same-origin must preserve nested .other:not(&)');
+      assert.match(first, /21px/, 'same-origin must preserve nested @media :is(.present, &)');
+      assert.match(first, /29px/, 'same-origin must preserve nested @scope (.present)');
+      assert.equal(first.includes('same-absent-unused'), false, 'same-origin must still prune unused nested rule');
+      // Cross-origin sheet (kernel cssRules() / prunedCss() / ruleSelectors())
+      assert.equal(first.includes('cross-pad-unused-0'), false, 'cross-origin sheet must be first-paint pruned');
+      assert.match(first, /rgb\(31,\s*2,\s*3\)/, 'cross-origin must preserve nested :is(.present, &)');
+      assert.match(first, /37px/, 'cross-origin must preserve nested .other:not(&)');
+      assert.match(first, /41px/, 'cross-origin must preserve nested @media :is(.present, &)');
+      assert.match(first, /49px/, 'cross-origin must preserve nested @scope (.present)');
+      assert.equal(first.includes('cross-absent-unused'), false, 'cross-origin must still prune unused nested rule');
+    },
+    {
+      '/nested-same.css': { type: 'text/css', body: sameCss },
+      '/nested-cross.css': { type: 'text/css', body: crossCss },
+    },
+  );
+});

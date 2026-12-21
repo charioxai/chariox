@@ -297,6 +297,32 @@ const SERIALIZER = String.raw`const lossy=/[;{]\s*(?!--)[a-z][a-z-]*:\s*;/;const
 // serialization): style rules (selector, text), grouping rules (@media, @supports, @container, @layer blocks: opening, children)
 // and anything else kept whole. Strings, escapes, comments and brackets never end a prelude or a block.
 const GROUPING_RULE = /^@(?:media|supports|container|layer)\b/i;
+const NESTED_GROUPING_RULE = /^@(?:media|supports|container|layer|starting-style)\b/i;
+const resolveNestedRuleSelector = (parent, child) => {
+  const parts = [];
+  let depth = 0, start = 0;
+  for (let i = 0; i < child.length; i++) {
+    const c = child[i];
+    if (c === '\\') { i++; continue; }
+    if (c === '"' || c === "'") { for (i++; i < child.length && child[i] !== c; i++) if (child[i] === '\\') i++; continue; }
+    if (c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']') depth--;
+    else if (!depth && c === ',') { parts.push(child.slice(start, i)); start = i + 1; }
+  }
+  parts.push(child.slice(start));
+  return parts.map(raw => {
+    const part = raw.trim();
+    if (!part) return '';
+    let out = '', segStart = 0, hit = false;
+    for (let i = 0; i < part.length; i++) {
+      const c = part[i];
+      if (c === '\\') { i++; continue; }
+      if (c === '"' || c === "'") { for (i++; i < part.length && part[i] !== c; i++) if (part[i] === '\\') i++; continue; }
+      if (c === '&') { hit = true; out += part.slice(segStart, i) + `:is(${parent})`; segStart = i + 1; }
+    }
+    return hit ? out + part.slice(segStart) : `:is(${parent}) ${part}`;
+  }).filter(Boolean).join(', ');
+};
 export function cssRules(text, from = 0, to = text.length) {
   const skip = j => {
     const c = text[j];
@@ -304,6 +330,33 @@ export function cssRules(text, from = 0, to = text.length) {
     if (c === '"' || c === "'") { for (j++; j < to && text[j] !== c; j++) if (text[j] === '\\') j++; return j + 1; }
     if (c === '/' && text[j + 1] === '*') { const end = text.indexOf('*/', j + 2); return end < 0 || end >= to ? to : end + 2; }
     return -1;
+  };
+  const nestedChecks = (bodyFrom, bodyTo, parent, selectors) => {
+    for (let i = bodyFrom; i < bodyTo;) {
+      while (i < bodyTo && /\s/.test(text[i])) i++;
+      if (i >= bodyTo) break;
+      if (text[i] === '/' && text[i + 1] === '*') { i = skip(i); continue; }
+      let j = i, depth = 0;
+      while (j < bodyTo) { const next = skip(j); if (next >= 0) { j = next; continue; } const c = text[j]; if (c === '(' || c === '[') depth++; else if (c === ')' || c === ']') depth--; else if (!depth && (c === '{' || c === ';')) break; j++; }
+      if (j >= bodyTo) break;
+      if (text[j] === ';') { i = j + 1; continue; }
+      let end = j, level = 0;
+      while (end < bodyTo) { const next = skip(end); if (next >= 0) { end = next; continue; } if (text[end] === '{') level++; else if (text[end] === '}' && --level === 0) break; end++; }
+      if (end >= bodyTo) return true;
+      const prelude = text.slice(i, j).trim();
+      if (!prelude.startsWith('@')) {
+        const resolved = resolveNestedRuleSelector(parent, prelude);
+        if (resolved) selectors.push(resolved);
+        const brace = text.indexOf('{', j + 1);
+        if (brace >= 0 && brace < end && nestedChecks(j + 1, end, resolved || parent, selectors)) return true;
+      } else if (NESTED_GROUPING_RULE.test(prelude)) {
+        if (/^@layer\b/i.test(prelude) || nestedChecks(j + 1, end, parent, selectors)) return true;
+      } else {
+        return true;
+      }
+      i = end + 1;
+    }
+    return false;
   };
   const rules = [];
   for (let i = from; i < to;) {
@@ -318,25 +371,34 @@ export function cssRules(text, from = 0, to = text.length) {
     while (end < to) { const next = skip(end); if (next >= 0) { end = next; continue; } if (text[end] === '{') level++; else if (text[end] === '}' && --level === 0) break; end++; }
     if (end >= to) { rules.push({ text: text.slice(i, to) }); break; }
     const prelude = text.slice(i, j).trim();
-    if (!prelude.startsWith('@')) rules.push({ selector: prelude, text: text.slice(i, end + 1) });
+    if (!prelude.startsWith('@')) {
+      const brace = text.indexOf('{', j + 1);
+      if (brace >= 0 && brace < end) {
+        const nestedSelectors = [];
+        const keepAlways = nestedChecks(j + 1, end, prelude, nestedSelectors);
+        rules.push({ selector: prelude, ...(nestedSelectors.length ? { nestedSelectors } : {}), ...(keepAlways ? { keepAlways: true } : {}), text: text.slice(i, end + 1) });
+      } else {
+        rules.push({ selector: prelude, text: text.slice(i, end + 1) });
+      }
+    }
     else if (GROUPING_RULE.test(prelude)) rules.push({ open: text.slice(i, j + 1), layer: /^@layer\b/i.test(prelude), children: cssRules(text, j + 1, end) });
     else rules.push({ text: text.slice(i, end + 1) });
     i = end + 1;
   }
   return rules;
 }
-// usedCss's pruned(): a style rule stays if its selector is in use, a grouping rule if any child stays (a layer block always,
+// usedCss's pruned(): a style rule stays if its selector (or any nested rule) is in use, a grouping rule if any child stays (a layer block always,
 // it keeps its place in the layer order), anything else always.
 export function prunedCss(rules, used) {
   let out = '';
   for (const rule of rules) {
-    if (rule.selector !== undefined) { if (used(rule.selector)) out += `${rule.text}\n`; }
+    if (rule.selector !== undefined) { if (rule.keepAlways || used(rule.selector) || (rule.nestedSelectors?.some(used) ?? false)) out += `${rule.text}\n`; }
     else if (rule.children) { const inner = prunedCss(rule.children, used); if (inner || rule.layer) out += `${rule.open}${inner}}\n`; }
     else out += `${rule.text}\n`;
   }
   return out;
 }
-const ruleSelectors = (rules, out = new Set()) => { for (const rule of rules) if (rule.selector !== undefined) out.add(rule.selector); else if (rule.children) ruleSelectors(rule.children, out); return out; };
+const ruleSelectors = (rules, out = new Set()) => { for (const rule of rules) if (rule.selector !== undefined) { if (!rule.keepAlways) { out.add(rule.selector); for (const s of rule.nestedSelectors ?? []) out.add(s); } } else if (rule.children) ruleSelectors(rule.children, out); return out; };
 export class ParsedSheets {
   constructor(entries = 32, chars = 32 * 1024 * 1024) { this.bodies = new Map(); this.entries = entries; this.chars = chars; this.size = 0; }
   take(key) { const body = this.bodies.get(key); if (body !== undefined) { this.bodies.delete(key); this.bodies.set(key, body); } return body; }

@@ -863,6 +863,28 @@ test('Row 342 (b): a sheet prunes from its selector list exactly as usedCss walk
   '@keyframes spin {\n  from { transform: none; }\n  to { transform: rotate(1turn); }\n}'].join('\n')+'\n');
 });
 
+test('Row 1449: cssRules and prunedCss preserve nested style rules with matching :is/:not/@media/@scope while pruning unused nested rules', () => {
+  const css = [
+    '.absent-is { color: red; :is(.present, &) { background: green; } }',
+    '.absent-not { color: red; .other:not(&) { border-top: 7px solid; } }',
+    '.absent-media { color: red; @media (min-width: 1px) { :is(.present, &) { padding: 4px; } } }',
+    '.absent-scope { color: red; @scope (.present) { :scope { margin: 2px; } } }',
+    '.absent-unused { color: red; &.child { opacity: 0.5; } @media (min-width: 1px) { color: blue; } }',
+  ].join('\n') + '\n';
+  const rules = cssRules(css);
+  const used = new Set([
+    ':is(.present, :is(.absent-is))',
+    '.other:not(:is(.absent-not))',
+    ':is(.present, :is(.absent-media))',
+  ]);
+  const out = prunedCss(rules, selector => used.has(selector));
+  assert.match(out, /\.absent-is/);
+  assert.match(out, /\.absent-not/);
+  assert.match(out, /\.absent-media/);
+  assert.match(out, /\.absent-scope/);
+  assert.equal(out.includes('.absent-unused'), false);
+});
+
 // Row 342: GitHub's first-visit sheets waited ~1.1 s behind the page's own main thread to parse (~0.2 s of actual work).
 test('Row 342 a first-visit sheet parses in the keepalive blank page; quirks pages and a lost reserve parse in the page',async()=>{
  const source='.a{color:red}',asideCalls=[];let asideReply='ok';

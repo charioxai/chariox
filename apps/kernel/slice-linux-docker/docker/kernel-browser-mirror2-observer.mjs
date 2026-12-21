@@ -457,8 +457,39 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       };
       return selector => { let used = cache.get(selector); if (used === undefined) cache.set(selector, used = matches(selector)); return used; };
     };
+    const replaceUnquotedAmp = (text, replacement) => {
+      let out = '', segStart = 0, hit = false;
+      for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (c === '\\') { i++; continue; }
+        if (c === '"' || c === "'") { for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++; continue; }
+        if (c === '&') { hit = true; out += text.slice(segStart, i) + replacement; segStart = i + 1; }
+      }
+      return hit ? out + text.slice(segStart) : null;
+    };
+    const resolveNestedSelector = (parent, child) => split(child, c => c === ',').map(raw => {
+      const part = raw.trim();
+      if (!part) return '';
+      const replaced = replaceUnquotedAmp(part, `:is(${parent})`);
+      return replaced ?? `:is(${parent}) ${part}`;
+    }).filter(Boolean).join(', ');
+    const hasMatchedNested = (rules, parent, keep) => {
+      for (const child of rules) {
+        if (child instanceof CSSStyleRule) {
+          const resolved = resolveNestedSelector(parent, child.selectorText);
+          if (keep(resolved) || (child.cssRules?.length && hasMatchedNested(child.cssRules, resolved, keep))) return true;
+        } else if (child instanceof CSSMediaRule || child instanceof CSSSupportsRule || child instanceof CSSContainerRule || child instanceof CSSLayerBlockRule || (typeof CSSStartingStyleRule !== 'undefined' && child instanceof CSSStartingStyleRule)) {
+          if (child instanceof CSSLayerBlockRule || hasMatchedNested(child.cssRules, parent, keep)) return true;
+        } else if (typeof CSSNestedDeclarations !== 'undefined' && child instanceof CSSNestedDeclarations) {
+          continue;
+        } else {
+          return true;
+        }
+      }
+      return false;
+    };
     const pruned = (rule, keep) => {
-      if (rule instanceof CSSStyleRule) return keep(rule.selectorText) ? rule.cssText + '\n' : '';
+      if (rule instanceof CSSStyleRule) return keep(rule.selectorText) || (rule.cssRules?.length && hasMatchedNested(rule.cssRules, rule.selectorText, keep)) ? rule.cssText + '\n' : '';
       if (!(rule instanceof CSSMediaRule || rule instanceof CSSSupportsRule || rule instanceof CSSContainerRule || rule instanceof CSSLayerBlockRule)) return rule.cssText + '\n';
       let inner = ''; for (const child of rule.cssRules) inner += pruned(child, keep);
       // A layer block keeps its place in the layer order.
