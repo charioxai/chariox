@@ -150,9 +150,22 @@ impl KernelRuntimeState {
         } else {
             Default::default()
         };
-        self.forward_meta_runtime_tool(remote_context, tool_name, arguments, min_response_timeout)
-            .await
-            .map(Some)
+        let forwarded_tool_name = if tool_name
+            == crate::transport::runtime_tools::META_TURN_BLOB_TOOL
+            && self.room_agent_tools_enabled()
+        {
+            "chariox.history.read"
+        } else {
+            tool_name
+        };
+        self.forward_meta_runtime_tool(
+            remote_context,
+            forwarded_tool_name,
+            arguments,
+            min_response_timeout,
+        )
+        .await
+        .map(Some)
     }
 
     /// A leased caller's `chariox.agents.run` belongs to the home room, task ledger and parent
@@ -333,7 +346,7 @@ impl KernelRuntimeState {
                 .await;
         }
         self.with_room_provider_origin(Some(&context.home_agent_id), Some(&run))
-            .dispatch_meta_runtime_tool_call_for_agent(
+            .dispatch_forwarded_meta_runtime_tool_call_for_agent(
                 &context.home_session_id,
                 &context.home_agent_id,
                 &tool_name,

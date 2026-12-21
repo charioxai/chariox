@@ -134,6 +134,28 @@ impl KernelRuntimeState {
         .await
     }
 
+    pub(super) async fn dispatch_forwarded_meta_runtime_tool_call_for_agent(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<RuntimeToolResult, DaemonError> {
+        let session = self.owned.session_store.get_session(session_id)?;
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
+        if agent.session_id() != session.id()
+            || (!agent.is_metaagent() && !self.room_agent_tools_enabled())
+        {
+            return Err(crate::runtime::room_tool_admission::denied(
+                "Meta mode runtime tools are only available to agents currently in Meta mode",
+            ));
+        }
+        self.dispatch_meta_runtime_tool_call_for_session_agent(
+            &session, &agent, tool_name, arguments, true,
+        )
+        .await
+    }
+
     async fn dispatch_meta_runtime_tool_call_for_session_agent(
         &self,
         session: &crate::session::RuntimeSession,
