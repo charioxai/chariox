@@ -4359,3 +4359,39 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('row 1449: density-2 viewer preloads @media (min-resolution: 2dppx) and image-set MIME-param backgrounds inside Shadow DOM styles', () => mirrored(
+  `<html><body>
+    <div id="h1" style="width:40px;height:40px"></div>
+    <div id="h2" style="width:40px;height:40px"></div>
+    <script>
+      const s1 = document.getElementById('h1').attachShadow({ mode: 'open' });
+      s1.innerHTML = '<style>@media (min-resolution: 2dppx) { .hero { background-image: url("/shadow-hero-2x.svg"); } :host { background-image: url("/shadow-host-2x.svg"); } } .set { background-image: image-set(url("/set-1x.svg") 1x, url("/set-2x.svg") 2x type("image/svg+xml; charset=utf-8")); }</style><div class="hero" style="width:40px;height:40px"></div><div class="set" style="width:40px;height:40px"></div>';
+      const s2 = document.getElementById('h2').attachShadow({ mode: 'open' });
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync('@media (min-resolution: 2dppx) { .adopted { background-image: url("/adopted-2x.svg"); } }');
+      s2.adoptedStyleSheets = [sheet];
+      s2.innerHTML = '<div class="adopted" style="width:40px;height:40px"></div>';
+    </script>
+  </body></html>`,
+  async ({ next, requested }) => {
+    const packets = [await next()];
+    const deadline = Date.now() + 2500;
+    const expected = ['/shadow-hero-2x.svg', '/shadow-host-2x.svg', '/adopted-2x.svg', '/set-2x.svg'];
+    while (!expected.every(u => requested.includes(u)) && Date.now() < deadline) {
+      const p = await next(300).catch(() => null);
+      if (p) packets.push(p);
+    }
+    for (const u of expected) {
+      assert.equal(requested.includes(u), true, `DPR 2 viewer must preload ${u}, requested=${JSON.stringify(requested)}`);
+    }
+  },
+  {
+    '/shadow-hero-2x.svg': SVG('0000ff'),
+    '/shadow-host-2x.svg': SVG('00ff00'),
+    '/adopted-2x.svg': SVG('ff00ff'),
+    '/set-1x.svg': SVG('ff0000'),
+    '/set-2x.svg': SVG('00ffff'),
+  },
+  { device_scale_factor: 2 },
+));

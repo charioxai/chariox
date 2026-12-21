@@ -368,8 +368,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (valueStale.length) wake();
       }
     };
-    const sheetCss = (text, base, doc) => {
-      const out = loadViewerOptions(sanitizeMirrorCss(text, base, cssResource), doc);
+    const sheetCss = (text, base, doc, scope = doc) => {
+      const out = loadViewerOptions(sanitizeMirrorCss(text, base, cssResource), doc, scope);
       valuesSelected(['href', 'src'].filter(name => new RegExp(`\\[\\s*chariox-${name}\\s*[~|^$*]?=`, 'i').test(out)));
       return out;
     };
@@ -486,15 +486,16 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       let own = 0; for (const rule of sheet.cssRules) if (rule.type !== 3 && rule.type !== 10) own++;
       const copy = new CSSStyleSheet(); copy.replaceSync(text); return copy.cssRules.length >= own;
     };
-    // The document a sheet belongs to: an imported sheet's is its importer's.
-    const sheetDocument = sheet => { while (sheet.parentStyleSheet) sheet = sheet.parentStyleSheet; return sheet.ownerNode?.ownerDocument ?? document; };
+    // The root (document or shadow root) a sheet belongs to: an imported sheet's is its importer's.
+    const sheetScope = sheet => { while (sheet.parentStyleSheet) sheet = sheet.parentStyleSheet; return sheet.ownerNode?.getRootNode?.() ?? sheet.ownerNode?.ownerDocument ?? document; };
     const css = (sheet, base) => {
-      const doc = sheetDocument(sheet), text = sheetText(sheet, base, 0, (chunk, at) => sheetCss(chunk, at, doc), null, Boolean(sheet.href));
+      const scope = sheetScope(sheet), doc = scope.nodeType === 9 ? scope : scope.ownerDocument ?? document;
+      const text = sheetText(sheet, base, 0, (chunk, at) => sheetCss(chunk, at, doc, scope), null, Boolean(sheet.href));
       if (!LOSSY.test(text) && (viewerRetains(text) || wholeCopy(sheet, text))) return text;
       if (sheet.href) throw new Error('incomplete CSSOM serialization');
       // An inline <style>: its own source text is not lossy.
       const source = sheet.ownerNode?.localName === 'style' && !sheet.ownerNode.sheet?.media?.length ? sheet.ownerNode.textContent : null;
-      return source ? sheetCss(source, base, doc) : text;
+      return source ? sheetCss(source, base, doc, scope) : text;
     };
     const inlineStyle = (element, base) => { const live = element.style.cssText; return loadViewerOptions(sanitizeMirrorCss(LOSSY.test(live) ? element.getAttribute('style') ?? live : live, base, cssResource), element.ownerDocument); };
     const box = node => { const r = node.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };
@@ -776,7 +777,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return false;
     };
-    const loadViewerOptions = (css, doc) => {
+    const loadViewerOptions = (css, doc, scope = doc) => {
       if (!viewerDensity || viewerDensity === window.devicePixelRatio) return css;
       const preload = url => {
         if (!viewerOptions.has(doc)) viewerOptions.set(doc, new Map());
@@ -789,8 +790,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         for (const [, body] of css.matchAll(/image-set\(([^()]*(?:\([^()]*\)[^()]*)*)\)/gi)) {
           const options = topLevel(body).flatMap(option => {
             const key = /url\("mr:(r\d+)"\)/.exec(option)?.[1], type = /type\(\s*["']([^"']*)["']\s*\)/i.exec(option)?.[1];
+            const mime = type?.split(';')[0].trim();
             const resolution = /(?:^|\s)(\d*\.?\d+)(x|dppx|dpi|dpcm)\s*$/i.exec(option.replace(/(?:url|type)\([^)]*\)/gi, ' '));
-            return key && (!type || IMAGE_TYPES.test(type.trim())) ? [{ key, scale: resolution ? resolution[1] * RESOLUTION[resolution[2].toLowerCase()] : 1 }] : [];
+            return key && (!mime || IMAGE_TYPES.test(mime)) ? [{ key, scale: resolution ? resolution[1] * RESOLUTION[resolution[2].toLowerCase()] : 1 }] : [];
           }).sort((a, b) => a.scale - b.scale);
           const pick = options.find(option => option.scale >= viewerDensity) ?? options.at(-1);
           if (pick) preload(urlForKey(pick.key));
@@ -798,15 +800,17 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       if (/@media\b/i.test(css) && /(?:device-pixel-ratio|resolution)/i.test(css) && /url\("mr:r\d+"\)/.test(css)) {
         let keep = null;
+        const queryRoot = scope && typeof scope.querySelectorAll === 'function' ? scope : doc;
+        const isShadow = queryRoot?.nodeType === 11;
         for (const { prelude, rules } of densityMediaBlocks(css)) {
           if (!mediaMatchesAt(prelude, viewerDensity, doc)) continue;
-          if (!keep && typeof doc.querySelectorAll === 'function') keep = usedBy(doc);
+          if (!keep && typeof queryRoot?.querySelectorAll === 'function') keep = usedBy(queryRoot);
           const outerAtHost = mediaMatchesAt(prelude, window.devicePixelRatio, doc);
           for (const { selector, decls, media } of rules) {
             const extra = media ?? [];
             if (extra.some(m => !mediaMatchesAt(m, viewerDensity, doc))) continue;
             if (outerAtHost && extra.every(m => mediaMatchesAt(m, window.devicePixelRatio, doc))) continue;
-            if (keep && !keep(selector)) continue;
+            if (keep && !(isShadow && /(?:^|[\s,>+~(]):host(?:-context)?\b|::slotted\b/i.test(selector)) && !keep(selector)) continue;
             for (const [, key] of decls.replace(/(?:-webkit-)?image-set\([^()]*(?:\([^()]*\)[^()]*)*\)/gi, '').matchAll(/url\("mr:(r\d+)"\)/g)) {
               preload(urlForKey(key));
             }
@@ -1054,7 +1058,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // drain, and their rule text when CDP reports a constructed sheet changed (replaceSync, rule edits).
     // A disabled sheet keeps its ordered slot as an empty sheet; a sheet's media list is its @media condition.
     const sheetIds = new WeakMap(), adoptedTexts = new WeakMap(); let sheetSerial = 0;
-    const adopted = root => { const sheets = []; for (const sheet of root.adoptedStyleSheets ?? []) { try { const base = root.baseURI ?? document.baseURI, text = sheetText(sheet, base), media = sheet.media.mediaText; adoptedTexts.set(sheet, text); sheets.push(sheet.disabled ? '' : sheetCss(media ? `@media ${media}{${text}}` : text, base, root.ownerDocument ?? root)); } catch { sheets.push(''); } }
+    const adopted = root => { const sheets = []; for (const sheet of root.adoptedStyleSheets ?? []) { try { const base = root.baseURI ?? document.baseURI, text = sheetText(sheet, base), media = sheet.media.mediaText; adoptedTexts.set(sheet, text); sheets.push(sheet.disabled ? '' : sheetCss(media ? `@media ${media}{${text}}` : text, base, root.ownerDocument ?? root, root)); } catch { sheets.push(''); } }
       if (root === document && scriptFonts.css) sheets.push(sheetCss(scriptFonts.css, document.baseURI, document));
       return sheets; };
     const adoptedSignature = root => (root.adoptedStyleSheets ?? []).map(sheet => { let id = sheetIds.get(sheet); if (!id) sheetIds.set(sheet, id = ++sheetSerial); return `${id}:${sheetSignature(sheet)}`; }).join(',') + (root === document && scriptFonts.css ? `,fonts:${scriptFonts.serial}` : '');
