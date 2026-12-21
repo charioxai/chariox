@@ -2688,6 +2688,7 @@ export class BrowserMirror2Renderer {
       if (srcset) element.setAttribute('srcset', srcset); else element.removeAttribute('srcset')
       if (!srcset && (url || key)) element.setAttribute('src', url ?? PENDING_IMAGE); else element.removeAttribute('src')
     }
+    else if (element.localName === 'input' && (element as HTMLInputElement).type === 'image') { if (url || key) element.setAttribute('src', url ?? PENDING_IMAGE); else element.removeAttribute('src') }
     else if (element.localName === 'use') { const file = url && key ? this.sprite(key) : null; if (file) element.setAttribute('href', `${file}${this.records.get(id)?.attrs?.href ?? ''}`); else element.removeAttribute('href') }
     else if (element.namespaceURI === NS.svg) { if (url) element.setAttribute('href', url); else element.removeAttribute('href') }
     const record = this.records.get(id); if (record) { if (key) record.res = key; else delete record.res }
