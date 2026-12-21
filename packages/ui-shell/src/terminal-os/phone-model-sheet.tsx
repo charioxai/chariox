@@ -116,7 +116,7 @@ const phoneModelSheetStyles = `
 .terminal-os .phone-model-sheet-scrim {
   position: fixed;
   inset: 0;
-  z-index: 270;
+  z-index: calc(var(--z-toast) * 2 + var(--z-modal) + var(--z-dropdown));
   display: flex;
   align-items: flex-end;
   justify-content: center;
@@ -139,13 +139,13 @@ const phoneModelSheetStyles = `
 .terminal-os .phone-model-sheet {
   position: relative;
   width: 100%;
-  max-width: 540px;
+  max-width: calc(var(--px) * 540);
   max-height: min(84dvh, 92%);
   display: flex;
   flex-direction: column;
-  padding: 10px 16px max(18px, env(safe-area-inset-bottom));
+  padding: calc(var(--px) * 10) calc(var(--px) * 16) max(calc(var(--px) * 18), env(safe-area-inset-bottom));
   border-top: var(--rule);
-  border-radius: 24px 24px 0 0;
+  border-radius: calc(var(--px) * 24) calc(var(--px) * 24) 0 0;
   background: var(--paper);
   color: var(--ink);
   box-shadow: var(--window-shadow);
@@ -154,20 +154,20 @@ const phoneModelSheetStyles = `
   contain: layout style paint;
 }
 .terminal-os .phone-model-sheet-grabber {
-  width: 36px;
-  height: 4px;
-  margin: 0 auto 12px;
-  border-radius: 999px;
+  width: calc(var(--px) * 36);
+  height: calc(var(--px) * 4);
+  margin: 0 auto calc(var(--px) * 12);
+  border-radius: calc(var(--px) * 999);
   background: color-mix(in srgb, var(--muted) 42%, transparent);
   flex: 0 0 auto;
   touch-action: none;
 }
 .terminal-os .phone-model-sheet-header {
   display: grid;
-  grid-template-columns: 36px minmax(0, 1fr) 36px;
+  grid-template-columns: calc(var(--px) * 36) minmax(0, 1fr) calc(var(--px) * 36);
   align-items: center;
-  gap: 8px;
-  margin-bottom: 14px;
+  gap: calc(var(--px) * 8);
+  margin-bottom: calc(var(--px) * 14);
   flex: 0 0 auto;
   touch-action: none;
 }
@@ -185,19 +185,19 @@ const phoneModelSheetStyles = `
 }
 .terminal-os .phone-model-sheet-close {
   display: grid;
-  width: 36px;
-  height: 36px;
+  width: calc(var(--px) * 36);
+  height: calc(var(--px) * 36);
   padding: 0;
   place-items: center;
   border: var(--rule);
   border-radius: 50%;
   background: var(--panel);
   color: var(--ink);
-  cursor: pointer;
+  cursor: var(--cursor-pointer);
 }
 .terminal-os .phone-model-sheet-close:hover,
 .terminal-os .phone-model-sheet-close:focus-visible { background: var(--surface-hover); }
-.terminal-os .phone-model-sheet-close .icon { width: 16px; height: 16px; }
+.terminal-os .phone-model-sheet-close .icon { width: calc(var(--px) * 16); height: calc(var(--px) * 16); }
 .terminal-os .phone-model-sheet-back .icon { transform: rotate(180deg); }
 .terminal-os .phone-model-sheet-title {
   margin: 0;
@@ -211,7 +211,7 @@ const phoneModelSheetStyles = `
 .terminal-os .phone-model-sheet-body {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: calc(var(--px) * 12);
   overflow-y: auto;
   min-height: 0;
 }
@@ -220,7 +220,7 @@ const phoneModelSheetStyles = `
   flex-direction: column;
   flex: 0 0 auto;
   border: var(--rule);
-  border-radius: 16px;
+  border-radius: calc(var(--px) * 16);
   background: var(--panel);
   overflow: hidden;
 }
@@ -230,15 +230,15 @@ const phoneModelSheetStyles = `
   width: 100%;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  min-height: 50px;
-  padding: 11px 16px;
+  gap: calc(var(--px) * 12);
+  min-height: calc(var(--px) * 50);
+  padding: calc(var(--px) * 11) calc(var(--px) * 16);
   border: 0;
   background: transparent;
   color: var(--ink);
   font: inherit;
   text-align: left;
-  cursor: pointer;
+  cursor: var(--cursor-pointer);
 }
 .terminal-os .phone-model-sheet-row + .phone-model-sheet-row { border-top: var(--rule); }
 .terminal-os .phone-model-sheet-group + .phone-model-sheet-group { border-top: var(--rule); }
@@ -246,21 +246,21 @@ const phoneModelSheetStyles = `
 .terminal-os .phone-model-sheet-row:hover:not(:disabled),
 .terminal-os .phone-model-sheet-row:focus-visible:not(:disabled) { background: var(--surface-hover); }
 .terminal-os .phone-model-sheet-row:is(.selected, [aria-checked="true"]) { font-weight: 600 !important; background: var(--surface-selected); color: var(--ink); }
-.terminal-os .phone-model-sheet-row:disabled { color: var(--muted); opacity: 0.5; cursor: default; }
-.terminal-os .phone-model-sheet-row-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
-.terminal-os .phone-model-sheet-model-name { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.terminal-os .phone-model-sheet-row:disabled { color: var(--muted); opacity: 0.5; cursor: var(--cursor-default); }
+.terminal-os .phone-model-sheet-row-copy { display: flex; flex-direction: column; gap: calc(var(--px) * 2); min-width: 0; flex: 1 1 auto; }
+.terminal-os .phone-model-sheet-model-name { display: flex; align-items: center; gap: calc(var(--px) * 7); min-width: 0; }
 .terminal-os .phone-model-sheet-model-name strong { font-weight: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .phone-model-sheet-model-name .provider-icon,
-.terminal-os .phone-model-sheet-model-name .icon { width: 15px; height: 15px; flex: 0 0 auto; }
+.terminal-os .phone-model-sheet-model-name .icon { width: calc(var(--px) * 15); height: calc(var(--px) * 15); flex: 0 0 auto; }
 .terminal-os .phone-model-sheet-caption { font-weight: 400; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .phone-model-sheet-setting-right { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 58%; color: var(--muted); }
+.terminal-os .phone-model-sheet-setting-right { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); min-width: 0; max-width: 58%; color: var(--muted); }
 .terminal-os .phone-model-sheet-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .phone-model-sheet-setting-right .icon { width: 14px; height: 14px; flex: 0 0 auto; }
-.terminal-os .phone-model-sheet-empty { padding: 14px 16px; color: var(--muted); }
-.terminal-os .phone-model-sheet-input-wrap { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: var(--rule); }
-.terminal-os .phone-model-sheet-input-wrap input { flex: 1 1 auto; min-width: 0; border: var(--rule); border-radius: 8px; padding: 8px 10px; background: var(--paper); color: var(--ink); font: inherit; }
-.terminal-os .phone-model-sheet-input-wrap button { flex: 0 0 auto; height: 34px; padding: 0 12px; border: 0; border-radius: 8px; background: var(--pink); color: var(--on-accent); font: inherit; font-weight: 500; cursor: pointer; }
-.terminal-os .phone-model-sheet-input-wrap button:disabled { opacity: 0.45; cursor: default; }
+.terminal-os .phone-model-sheet-setting-right .icon { width: calc(var(--px) * 14); height: calc(var(--px) * 14); flex: 0 0 auto; }
+.terminal-os .phone-model-sheet-empty { padding: calc(var(--px) * 14) calc(var(--px) * 16); color: var(--muted); }
+.terminal-os .phone-model-sheet-input-wrap { display: flex; align-items: center; gap: calc(var(--px) * 8); padding: calc(var(--px) * 10) calc(var(--px) * 14); border-bottom: var(--rule); }
+.terminal-os .phone-model-sheet-input-wrap input { flex: 1 1 auto; min-width: 0; border: var(--rule); border-radius: calc(var(--px) * 8); padding: calc(var(--px) * 8) calc(var(--px) * 10); background: var(--paper); color: var(--ink); font: inherit; }
+.terminal-os .phone-model-sheet-input-wrap button { flex: 0 0 auto; height: calc(var(--px) * 34); padding: 0 calc(var(--px) * 12); border: 0; border-radius: calc(var(--px) * 8); background: var(--pink); color: var(--on-accent); font: inherit; font-weight: 500; cursor: var(--cursor-pointer); }
+.terminal-os .phone-model-sheet-input-wrap button:disabled { opacity: 0.45; cursor: var(--cursor-default); }
 `
 
 function modelCaption(choice: ProviderModelChoice, grouped: boolean): string | null {
