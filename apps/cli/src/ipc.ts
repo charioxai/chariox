@@ -47,8 +47,17 @@ export class LocalIpcClient extends KernelClient {
       if (version === undefined && feature.feature === "Exact prompt cancellation") {
         // Unix and remote relay attachments have no local version advertisement.
         // Probe the attached kernel's existing status, never the relay issuer.
-        const response = await super.send<{ RelayStatus?: { status?: { capabilities?: string[] } } }>({ RelayStatus: null })
-        if (response.RelayStatus?.status?.capabilities?.includes(exactPromptCancellationCapability)) {
+        const response = await super.send<unknown>({ RelayStatus: null })
+        const relayStatus = response && typeof response === "object" && !Array.isArray(response) && Object.hasOwn(response, "RelayStatus")
+          ? (response as Record<string, unknown>).RelayStatus
+          : undefined
+        const status = relayStatus && typeof relayStatus === "object" && !Array.isArray(relayStatus) && Object.hasOwn(relayStatus, "status")
+          ? (relayStatus as Record<string, unknown>).status
+          : undefined
+        const capabilities = status && typeof status === "object" && !Array.isArray(status) && Object.hasOwn(status, "capabilities")
+          ? (status as Record<string, unknown>).capabilities
+          : undefined
+        if (Array.isArray(capabilities) && capabilities.includes(exactPromptCancellationCapability)) {
           version = exactPromptCancellationMinimumProtocolVersion
         }
       }
