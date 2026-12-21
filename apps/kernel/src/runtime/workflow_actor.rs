@@ -196,7 +196,6 @@ impl WorkflowRuntime {
         self.lanes.lock().await.remove(session_id);
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn queue_snapshots(&self) -> Vec<ActorQueueSnapshot> {
         let lanes = self.lanes.lock().await;
         let mut snapshots = lanes

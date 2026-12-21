@@ -20,10 +20,7 @@ pub(crate) struct InstallApprovalChallenge {
     review: serde_json::Value,
     reinstall: bool,
     /// The deployment a copy installation serves, named in its prompt.
-    #[allow(
-        dead_code,
-        reason = "Retain deployment context in the existing approval object"
-    )]
+    #[cfg(test)]
     deployment_id: Option<String>,
 }
 impl InstallApprovalChallenge {
@@ -645,6 +642,7 @@ pub(super) fn apply(connection: &mut Connection, command: PublicCommand) -> Resu
             {
                 return Err(InstallOperationError::Storage);
             }
+            #[cfg(test)]
             let deployment_id: Option<String> = sql(tx
                 .query_row(
                     "SELECT deployment_id FROM app_installation_deployments WHERE owner_id=?1 AND installation_id=?2",
@@ -665,6 +663,7 @@ pub(super) fn apply(connection: &mut Connection, command: PublicCommand) -> Resu
                     capabilities_digest: update.release.capabilities_digest,
                     review,
                     reinstall,
+                    #[cfg(test)]
                     deployment_id,
                 },
             )))

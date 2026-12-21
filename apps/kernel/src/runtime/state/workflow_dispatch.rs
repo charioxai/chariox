@@ -6,7 +6,6 @@
 use super::*;
 
 impl KernelRuntimeOwnedState {
-    #[allow(dead_code)]
     pub(super) fn workflow_prepare_dispatches(
         &self,
         session_id: &str,

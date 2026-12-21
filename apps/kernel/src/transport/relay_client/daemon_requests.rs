@@ -1037,8 +1037,8 @@ fn parse_relay_client_request(bytes: &[u8]) -> Result<ParsedRelayClientMessage, 
 fn has_request_field(bytes: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Probe {
-        #[allow(dead_code)]
-        request: serde::de::IgnoredAny,
+        #[serde(rename = "request")]
+        _request: serde::de::IgnoredAny,
     }
     serde_json::from_slice::<Probe>(bytes).is_ok()
 }
