@@ -74,7 +74,7 @@ function DesktopInstalledTile({ app, onOpen, onMenu }: {
 
 export function Desktop({ favorites, favoriteActions, apps, openApp, builtins, desk, active, compact, actions, renderTab, tabStatus, tabAudio, tabLabel }: { readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly apps: readonly MachineAppEntry[]; readonly openApp: (app: MachineAppEntry) => void; readonly builtins: DesktopBuiltins; readonly tabLabel: (tab: WindowTab) => string; readonly tabStatus: (tab: WindowTab) => "unread" | "waiting" | null; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly desk: Desk; readonly active: boolean; readonly compact: boolean; readonly actions: DesktopActions; readonly renderTab: (tab: WindowTab, windowId: string, focused: boolean, tabActive?: boolean) => ReactNode }) {
   const visible = useAppVisibility()
-  const tilesForDesktop = launcherApps.filter(app => app.id !== "store" || visible(app))
+  const tilesForDesktop = launcherApps.filter(visible)
   const area = useRef<HTMLElement | null>(null)
   const tabDrag = useTabDrag(desk, actions, active)
   const beginSwap = useWindowSwap(desk, actions, active)

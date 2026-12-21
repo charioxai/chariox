@@ -137,6 +137,7 @@ import { useNotificationBanners } from "./use-notification-banners.js"
 import { useComponentUpdates } from "./data/use-component-updates.js"
 import { StoreAvailable, useReachableStores } from "./data/use-store-availability.js"
 import { NonSmsKernels, SmsKernels, useMessagesUnread } from "./data/use-messages-unread.js"
+import { MachineServicesContext, useMachineServices } from "./data/use-machine-services.js"
 import { useActiveAgentCalls } from "./data/use-active-agent-calls.js"
 import { useInboxAnswer } from "./data/use-inbox-answer.js"
 import { PersonNoticesContext, usePersonNotices } from "./data/person-notices.js"
@@ -274,6 +275,12 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   // The Notification center tile counts what waits for the person, as its Inbox tab does; Settings counts the updates waiting on the selected machine.
   const noticePrincipal = session.status === "ready" ? session.principal : null
   const shellPrincipal = session.status === "ready" ? session.principal : session.status === "loading" ? identity.lastPrincipal() : null
+  const machineServices = useMachineServices(storage, shellPrincipal, {
+    voiceCapable: activeAgentCalls.voiceCapable,
+    nonVoice: activeAgentCalls.nonVoice,
+    smsCapable: capable,
+    nonSms,
+  })
   const kiosk = useMemo(() => {
     const view = host.ownerDocument.defaultView
     return view && kioskWindow(view, href) ? view : null
@@ -936,6 +943,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     <ActionNoticeProvider notify={announce}>
     <KeyPlatformContext.Provider value={keyPlatform}>
     <SelectedMachineContext.Provider value={selectedMachine}>
+    <MachineServicesContext.Provider value={machineServices}>
     <LinkCarriersContext.Provider value={linkCarriers ?? null}>
     <PanePlaceContext.Provider value={panePlaces}>
     <PasskeyContext.Provider value={passkeys}>
@@ -1105,6 +1113,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     </PasskeyContext.Provider>
     </PanePlaceContext.Provider>
     </LinkCarriersContext.Provider>
+    </MachineServicesContext.Provider>
     </SelectedMachineContext.Provider>
     </KeyPlatformContext.Provider>
     </ActionNoticeProvider>

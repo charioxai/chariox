@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lightweight initial-bundle hook for the Messages dock badge: watches only the memory-only
 // `messages` kernel resource feed on connected SMS-capable kernels (zero polling, zero client code).
-import { StoreAvailable } from "./use-store-availability.js"
-import { createContext, useContext, useEffect, useState } from "react"
+import { createContext, useEffect, useState } from "react"
 import {
   kernelSupportsMessages,
   messagesStatusResource,
@@ -12,14 +11,10 @@ import {
   type OutlineKernel,
 } from "@chariox/terminal-domain"
 
+export { useAppVisibility } from "./use-machine-services.js"
+
 export const SmsKernels = createContext<ReadonlySet<KernelId>>(new Set())
 export const NonSmsKernels = createContext<ReadonlySet<KernelId>>(new Set())
-
-export function useAppVisibility() {
-  const available = useContext(SmsKernels).size > 0
-  const store = useContext(StoreAvailable)
-  return (app: { readonly id: string }) => app.id === "store" ? store : app.id !== "messages" || available
-}
 
 export function useMessagesUnread(
   navigator: Pick<Navigator, "watchKernelResource"> | undefined,

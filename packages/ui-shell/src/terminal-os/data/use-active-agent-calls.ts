@@ -230,6 +230,16 @@ export function useActiveAgentCalls(
   }, [baseEntries, actionErrors, audioErrors])
   const remoteCalls = useMemo(() => activeRemoteCallEntries(kernels, byKernel), [kernels, byKernel])
   const answered = useMemo(() => activePersonCallEntries(kernels, byKernel), [kernels, byKernel])
+  const voiceCapable = useMemo(() => {
+    const ids = new Set<KernelId>()
+    for (const [kernelId, status] of byKernel) if (status.voice_capable) ids.add(kernelId)
+    return ids as ReadonlySet<KernelId>
+  }, [byKernel])
+  const nonVoice = useMemo(() => {
+    const ids = new Set<KernelId>()
+    for (const [kernelId, status] of byKernel) if (!status.voice_capable) ids.add(kernelId)
+    return ids as ReadonlySet<KernelId>
+  }, [byKernel])
 
   const applyCallSnapshot = useCallback((kernelId: KernelId, updated: CallSnapshot) => {
     const current = byKernelRef.current.get(kernelId)
@@ -352,5 +362,5 @@ export function useActiveAgentCalls(
     },
   )
 
-  return { entries, answered, remoteCalls, pending, run: actOnCall.run, setAudioRoute: setAudioRoute.run, guide: guideCall.run }
+  return { entries, answered, remoteCalls, voiceCapable, nonVoice, pending, run: actOnCall.run, setAudioRoute: setAudioRoute.run, guide: guideCall.run }
 }
