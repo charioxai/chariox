@@ -51,23 +51,27 @@ pub(crate) async fn execute_start_cloud_relay_login_request(
 /// How long a client waits before asking again after Cloud failed in a way that may pass.
 const TRANSIENT_POLL_RETRY_SECONDS: u64 = 5;
 
-/// A poll failure that may pass by itself: Cloud answered 5xx, or the request never got an answer
-/// (a timeout, a reset connection). Every other failure, a 4xx answer or a reply the kernel cannot
-/// read, would repeat until the code expires, so the client must see it.
+/// A poll failure that may pass by itself: Cloud answered 5xx, 408 or 429, or the request or
+/// response body read failed before a complete reply arrived (a timeout, a reset connection). Every
+/// other failure — a non-transient 4xx answer or a reply the kernel cannot decode — would repeat
+/// until the code expires, so the client must see it.
 fn poll_failure_may_pass(error: &DaemonError) -> bool {
-    let DaemonError::LocalTransport {
-        operation: "cloud relay request",
-        message,
-    } = error
-    else {
-        return false;
-    };
-    match message.strip_prefix("cloud relay request failed with ") {
-        Some(rest) => rest
-            .get(..3)
-            .and_then(|status| status.parse::<u16>().ok())
-            .is_some_and(|status| (500..600).contains(&status)),
-        None => true,
+    match error {
+        DaemonError::LocalTransport {
+            operation: "cloud relay request",
+            message,
+        } => match message.strip_prefix("cloud relay request failed with ") {
+            Some(rest) => rest
+                .get(..3)
+                .and_then(|status| status.parse::<u16>().ok())
+                .is_some_and(|status| (500..600).contains(&status) || matches!(status, 408 | 429)),
+            None => true,
+        },
+        DaemonError::LocalTransport {
+            operation: "read cloud relay response",
+            ..
+        } => true,
+        _ => false,
     }
 }
 
@@ -348,21 +352,26 @@ mod poll_failure_tests {
     }
 
     #[test]
-    fn only_a_5xx_answer_or_a_request_without_an_answer_is_retried() {
+    fn only_transient_poll_answers_or_transport_failures_are_retried() {
         for message in [
             "cloud relay request failed with 502",
             "cloud relay request failed with 503: cloud_api_code=dependency_unavailable",
             "cloud relay request failed with 500: cloud_api_code=internal_error",
+            "cloud relay request failed with 408",
+            "cloud relay request failed with 429: cloud_api_code=rate_limited",
             "io: connection reset by peer",
             "io: timed out reading response",
         ] {
             assert!(poll_failure_may_pass(&cloud_error(message)), "{message}");
         }
+        assert!(poll_failure_may_pass(&DaemonError::LocalTransport {
+            operation: "read cloud relay response",
+            message: "io: connection reset by peer".into(),
+        }));
         for message in [
             "cloud relay request failed with 400",
             "cloud relay request failed with 404: cloud_api_code=not_found",
             "cloud relay request failed with 410",
-            "cloud relay request failed with 429: cloud_api_code=rate_limited",
             "cloud relay request failed with 000",
         ] {
             assert!(!poll_failure_may_pass(&cloud_error(message)), "{message}");
