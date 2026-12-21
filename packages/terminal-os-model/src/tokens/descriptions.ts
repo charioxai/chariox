@@ -38,6 +38,8 @@ export const tokenDescriptions: Readonly<Record<string, string>> = {
   "page": "The page behind the shell",
   "text": "The page's text colour",
   "ui-font": "The UI's font family",
+  "serif-font": "The serif of sheet headings (Overview, Shortcuts)",
+  "mono-font": "The monospace of key bindings",
   "ui-text": "The text size of everything but sub text (UI rule 7)",
   "ui-text-small": "Sub text: secondary lines, captions, counts",
   "top-h": "Height of the top bar",

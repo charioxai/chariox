@@ -282,6 +282,22 @@
       "description": "The UI's font family"
     },
     {
+      "name": "serif-font",
+      "layer": "global",
+      "service": null,
+      "type": "font",
+      "default": "\"Newsreader\", Georgia, serif",
+      "description": "The serif of sheet headings (Overview, Shortcuts)"
+    },
+    {
+      "name": "mono-font",
+      "layer": "global",
+      "service": null,
+      "type": "font",
+      "default": "\"SFMono-Regular\", Consolas, monospace",
+      "description": "The monospace of key bindings"
+    },
+    {
       "name": "ui-text",
       "layer": "global",
       "service": null,
