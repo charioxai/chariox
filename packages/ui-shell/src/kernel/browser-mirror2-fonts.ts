@@ -21,7 +21,61 @@ export function mirror2AbsentFont(): Blob {
 // or `-webkit-mask-position-x: ;`). Writing that lossy cssText back through CSSOM drops the
 // shorthand declaration, and identical lossy cssText hides URL updates inside it.
 const LOSSY_CSSOM = /(?:^|[;{])\s*(?!--)[a-z-][a-z0-9-]*:\s*;/i
-type MutableRule = CSSRule & { style?: CSSStyleDeclaration; selectorText?: string }
+type RuleContainer = { cssRules: CSSRuleList; deleteRule?: (index: number) => void; insertRule?: (rule: string, index?: number) => number }
+type MutableRule = CSSRule & {
+  style?: CSSStyleDeclaration
+  selectorText?: string
+  keyText?: string
+  cssRules?: CSSRuleList
+  media?: MediaList
+  conditionText?: string
+  containerName?: string
+  containerQuery?: string
+  name?: string
+  start?: string | null
+  end?: string | null
+  deleteRule?: (index: number) => void
+  insertRule?: (rule: string, index?: number) => number
+}
+function sameRuleHeader(before: MutableRule, after: MutableRule): boolean {
+  return before.constructor === after.constructor
+    && before.selectorText === after.selectorText
+    && before.keyText === after.keyText
+    && before.media?.mediaText === after.media?.mediaText
+    && before.conditionText === after.conditionText
+    && before.containerName === after.containerName
+    && before.containerQuery === after.containerQuery
+    && before.name === after.name
+    && before.start === after.start
+    && before.end === after.end
+}
+function syncCssRules(container: RuleContainer, nextRules: CSSRuleList): boolean {
+  const current = container.cssRules
+  if (current.length !== nextRules.length) return false
+  for (let i = 0; i < nextRules.length; i++) {
+    const before = current[i] as MutableRule, after = nextRules[i] as MutableRule
+    if (before.cssText === after.cssText) continue
+    if (sameRuleHeader(before, after)) {
+      let ok = true
+      if (before.style && after.style && before.style.cssText !== after.style.cssText) {
+        before.style.cssText = after.style.cssText
+      }
+      if (before.cssRules && after.cssRules) {
+        ok = syncCssRules(before as RuleContainer, after.cssRules)
+      } else if (before.cssRules || after.cssRules) {
+        ok = false
+      }
+      if (ok && (before.style || before.cssRules)) continue
+    }
+    if (typeof container.deleteRule === 'function' && typeof container.insertRule === 'function') {
+      container.deleteRule(i)
+      container.insertRule(after.cssText, i)
+    } else {
+      return false
+    }
+  }
+  return true
+}
 export class Mirror2FontStyle {
   private raw = ''
   private rendered = ''
@@ -40,13 +94,7 @@ export class Mirror2FontStyle {
         const parsed = new view.CSSStyleSheet(); parsed.replaceSync(text)
         const next = [...parsed.cssRules]
         if (next.length === sheet.cssRules.length && !next.some(rule => LOSSY_CSSOM.test(rule.cssText))) {
-          for (let i = 0; i < next.length; i++) {
-            const before = sheet.cssRules[i] as MutableRule, after = next[i] as MutableRule
-            if (before.cssText === after.cssText) continue
-            if (before.type === after.type && before.style && after.style && before.selectorText === after.selectorText) before.style.cssText = after.style.cssText
-            else { sheet.deleteRule(i); sheet.insertRule(after.cssText, i) }
-          }
-          edited = true
+          edited = syncCssRules(sheet, parsed.cssRules)
         }
       } catch { /* use the original complete-sheet path if CSSOM editing is unavailable */ }
     }
