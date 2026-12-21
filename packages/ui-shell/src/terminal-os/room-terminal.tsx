@@ -67,14 +67,21 @@ type Link = { readonly client: RoomBrowserClient | null }
 /** The Room's Terminal view: the Room's terminals as tabs, the active one drawn by a terminal emulator. */
 export default function RoomTerminal({ host, kernelId, roomId, agents, selectedAgent, machineOf, visible = true, offlineLine = null }: { readonly host: RoomBrowserHost; readonly kernelId: KernelId; readonly roomId: string | null; readonly name: string; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null; readonly visible?: boolean; /** What the one shared link state says of an unreachable kernel; shown only while there is no terminal to show. */ readonly offlineLine?: string | null }) {
   const clientRef = useRef<RoomBrowserClient | null>(null)
+  const visibleRef = useRef(visible)
+  visibleRef.current = visible
   const [list, setList] = useState<RoomTerminalList | null>(null)
   useEffect(() => {
     const created = new RoomTerminalList({ client: () => clientRef.current, target: terminalTarget(roomId) })
-    const held = holdRoomBrowserLink(host, kernelId, (state: Link) => { clientRef.current = state.client; if (state.client) void created.refresh() })
+    const held = holdRoomBrowserLink(host, kernelId, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void created.refresh() })
     setList(created)
-    created.start()
+    if (visibleRef.current) created.start()
     return () => { held.close(); created.stop(); clientRef.current = null; setList(null) }
   }, [host, kernelId, roomId])
+  useEffect(() => {
+    if (!list) return
+    if (visible) list.start()
+    else list.pause()
+  }, [list, visible])
   if (!list) return null
   return <TerminalTabs offlineLine={offlineLine} visible={visible} list={list} clientRef={clientRef} roomId={roomId} agents={agents} selectedAgent={selectedAgent} machineOf={machineOf} />
 }
@@ -310,6 +317,8 @@ export function MachineTerminal({ navigator, host, selected, kernels: inventory,
   // Only the machines a person can choose hold terminals: an offline, stopped or stale kernel is not asked, defaulted to or counted.
   const kernels = useMemo(() => listedKernels(inventory).filter(kernel => kernel.availability.listed), [inventory])
   const pools = useRef(new Map<KernelId, KernelTerminalPool>())
+  const visibleRef = useRef(visible)
+  visibleRef.current = visible
   const [, bump] = useState(0)
   const [chosen, setChosen] = useState<string | null>(null)
   const [openRefusal, setOpenRefusal] = useState<string | null>(null)
@@ -350,12 +359,18 @@ export function MachineTerminal({ navigator, host, selected, kernels: inventory,
         onTerminals: terminals => { navigator.data?.put(kernelTerminalsResource, id, undefined, terminals) },
       })
       const unsub = list.subscribe(() => bump(v => v + 1))
-      const held = holdRoomBrowserLink(host, id, (state: Link) => { clientRef.current = state.client; if (state.client) void list.refresh() })
-      list.start()
+      const held = holdRoomBrowserLink(host, id, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void list.refresh() })
+      if (visibleRef.current) list.start()
       pools.current.set(id, { kernelId: id, list, clientRef, close: () => { unsub(); held.close(); list.stop(); clientRef.current = null } })
     }
     bump(v => v + 1)
   }, [host, navigator, kernelIds, outdatedKey])
+  useEffect(() => {
+    for (const pool of pools.current.values()) {
+      if (visible) pool.list.start()
+      else pool.list.pause()
+    }
+  }, [visible, kernelIds, outdatedKey])
   useEffect(() => {
     const store = navigator.data
     if (!store) return

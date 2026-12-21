@@ -23,6 +23,7 @@ import { phonePromptStyles } from "./phone-prompt-styles.js"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import { phoneFloatingStyles } from "./phone-floating-styles.js"
 import PhoneSheetControls from "./phone-sheet-controls.js"
+import { RoomTerminalList } from "./room-terminal-list.js"
 import { phoneTypeStyles } from "./phone-type-styles.js"
 import { promptBarStyles } from "./prompt-bar-styles.js"
 import { terminalOsStyles } from "./styles.js"
@@ -845,5 +846,35 @@ test("1365 Wave 16: phone overlay, status bar, and Files toolbar replace hot :ha
     assert.equal(overlay.hasAttribute("data-has-phone-sheet"), false, "unmount clears data-has-phone-sheet on .shell-overlay")
   } finally {
     overlay.remove()
+  }
+})
+
+test("1365 Wave 17: RoomTerminalList.pause stops background polling and start resumes without losing state", async () => {
+  let reads = 0
+  const list = new RoomTerminalList({
+    client: () => ({
+      send: (async () => {
+        reads += 1
+        return { RoomTerminal: { result: { result: "listed", terminals: [], unavailable: [] } } }
+      }) as never,
+    }),
+    target: { kernelTerminal: true },
+    intervalMs: 25,
+  })
+  try {
+    list.start()
+    await new Promise(resolve => setTimeout(resolve, 65))
+    assert.ok(reads >= 2, `expected active RoomTerminalList to poll, got ${reads} reads`)
+
+    list.pause()
+    const countAtPause = reads
+    await new Promise(resolve => setTimeout(resolve, 90))
+    assert.equal(reads, countAtPause, "paused RoomTerminalList sends zero background list RPCs")
+
+    list.start()
+    await new Promise(resolve => setTimeout(resolve, 65))
+    assert.ok(reads > countAtPause, "resumed RoomTerminalList immediately polls again")
+  } finally {
+    list.stop()
   }
 })

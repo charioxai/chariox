@@ -125,7 +125,16 @@ export class RoomTerminalList {
 
   // A poll answered after a stream took over is older than what the stream brought.
   // While a stream keeps the tabs, it also carries the machines the kernel could not ask: nothing is read.
-  start(): void { this.stopPolling ??= pollWhileVisible(async () => { if (this.streams === 0) await this.read(() => this.streams === 0) }, { intervalMs: this.deps.intervalMs ?? 3000 }) }
+  start(): void {
+    if (this.stopped) return
+    this.stopPolling ??= pollWhileVisible(async () => { if (this.streams === 0) await this.read(() => this.streams === 0) }, { intervalMs: this.deps.intervalMs ?? 3000 })
+  }
+
+  /** Pauses background polling while the terminal view is hidden (e.g. minimized on phone) without tearing down streams or state. */
+  pause(): void {
+    this.stopPolling?.()
+    this.stopPolling = null
+  }
 
   /** A terminal's stream keeps the list current until it ends. */
   streamedBy(): { take(terminals: readonly RoomTerminalSummary[], unavailable: readonly { readonly host_agent: string; readonly message: string }[]): void; end(): void } {
@@ -139,7 +148,7 @@ export class RoomTerminalList {
 
   stop(): void {
     this.stopped = true
-    this.stopPolling?.()
+    this.pause()
   }
 
   /** Reads the list now; away or refused, it keeps what it last showed and the polling asks again later. */

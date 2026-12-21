@@ -1297,7 +1297,7 @@ function ReadyDesktop({ directoryReady, rememberedPrincipal, environment, machin
       }}
       />} />
     : key === "vault" ? <ChunkedWindow key={`${tab.id}:${vaultUnlockRequest(tab)}`} cached="vault" render={windows => <windows.VaultWindow vaults={windows.accountRegistryFor(navigator)} directoryReady={directoryReady} kernel={tabKernel} kernels={outline} deskActive={deskActive && (!compact || focused)} requestedUnlock={vaultUnlockRequest(tab) > 0} />} />
-    : key === "terminal" ? <ChunkedWindow key={tab.id} preload={preloadRoomTerminal} render={windows => <windows.TerminalWindow navigator={navigator} host={roomBrowser} kernel={tabKernel} kernels={tabKernel ? [tabKernel] : []} title={String(tab.title)} deskActive={deskActive} />} />
+    : key === "terminal" ? <ChunkedWindow key={tab.id} preload={preloadRoomTerminal} render={windows => <windows.TerminalWindow navigator={navigator} host={roomBrowser} kernel={tabKernel} kernels={tabKernel ? [tabKernel] : []} title={String(tab.title)} deskActive={deskActive && (!compact || focused)} />} />
 
     : key === "extensions" ? <ChunkedWindow key={tab.id} cached="extensions" render={windows => <windows.ExtensionsWindow navigator={navigator} shell={state} kernelId={tab.kernel as KernelId} title={String(tab.title)} current={deskActive && focused} open={app => openAppView(tab.kernel as KernelId, app.installationId, app.name, app.windowMode)} />} />
     : key === "skills" ? <ChunkedWindow key={tab.id} cached="skills" render={windows => <windows.SkillsWindow navigator={navigator} shell={state} kernelId={tab.kernel as KernelId} title={String(tab.title)} current={deskActive && focused} />} />
