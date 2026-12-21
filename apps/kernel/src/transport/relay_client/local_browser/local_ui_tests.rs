@@ -738,6 +738,7 @@ async fn arm_launch(port: u16, extra_headers: &str) -> String {
 
 // A browser started by the launcher gets no secret on its command line (world-readable
 // /proc/<pid>/cmdline): the owner arms one launch, and the page's cookie-less session GET claims it.
+#[cfg(target_os = "linux")]
 #[test]
 fn armed_launch_signs_in_a_same_user_page_once_with_no_secret_in_the_url() {
     large_stack(async {
@@ -834,6 +835,7 @@ fn armed_launch_signs_in_a_same_user_page_once_with_no_secret_in_the_url() {
     });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn cli_launch_url_carries_no_ticket_and_signs_in_once() {
     large_stack(async {
@@ -872,6 +874,32 @@ fn cli_launch_url_carries_no_ticket_and_signs_in_once() {
         assert_eq!(parse_http_status(&claimed), 200, "{claimed}");
         let again = get_session_without_cookie(port).await;
         assert_eq!(parse_http_status(&again), 401, "{again}");
+    });
+}
+
+// Launches need loopback peer owners (/proc/net/tcp): elsewhere arming is refused and nothing is claimable.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn launch_is_refused_without_loopback_peer_owners() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        kernel.clear_cloud_pairing();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+        let secret = handle.owner_secret().to_owned();
+        let armed = arm_launch(port, &format!("{LOCAL_UI_OWNER_HEADER}: {secret}\r\n")).await;
+        assert_eq!(parse_http_status(&armed), 501, "{armed}");
+        let claimed = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&claimed), 401, "{claimed}");
     });
 }
 

@@ -494,6 +494,7 @@ fn loopback_peer_uid(_peer: std::net::SocketAddr, _local: std::net::SocketAddr) 
 }
 
 /// Finds the owner uid of the established socket `peer -> local` in a `/proc/net/tcp{,6}` table.
+#[cfg(any(target_os = "linux", test))]
 fn peer_uid_in_tcp_table(
     table: &str,
     peer: std::net::SocketAddr,
@@ -521,6 +522,7 @@ fn peer_uid_in_tcp_table(
     found
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_net_addr(field: &str) -> Option<std::net::SocketAddr> {
     let (host, port) = field.split_once(':')?;
     let port = u16::from_str_radix(port, 16).ok()?;
