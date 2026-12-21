@@ -7,6 +7,7 @@ export class KernelSocketResponsiveness {
   }
 
   isResponsive(socket: object, heartbeatHorizonMs: number): boolean {
+    if (!Number.isFinite(heartbeatHorizonMs) || heartbeatHorizonMs < 0) return false
     const at = this.pongs.get(socket)
     const age = at === undefined ? Infinity : Date.now() - at
     return age >= 0 && age <= heartbeatHorizonMs
