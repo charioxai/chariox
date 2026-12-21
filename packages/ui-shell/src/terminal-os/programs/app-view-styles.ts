@@ -115,5 +115,5 @@ export const appViewStyles = `
 .terminal-os .window-body[data-app-view-panel][hidden],
 .terminal-os .tab-subwindow-column[data-app-view-panel][hidden],
 .terminal-os .tab-subwindow[data-app-view-panel][hidden],
-.terminal-os [data-put-away-tab][data-app-view-panel][hidden] { display: flex; position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: -1; }
+.terminal-os [data-put-away-tab][data-app-view-panel][hidden] { display: flex; position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: calc(var(--z-raised) * -1); }
 `
