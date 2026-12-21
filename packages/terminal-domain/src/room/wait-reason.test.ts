@@ -126,7 +126,8 @@ test("1314-STEP liveActivityStep names running tool, background/held command, ti
   assert.equal(liveActivityStep(undefined), undefined)
   assert.equal(liveActivityStep(readLiveness({ waiting_on: { kind: "provider", since_ms: ago(MIN) } })), undefined)
   assert.equal(liveActivityStep(readLiveness({ waiting_on: { kind: "tool", detail: "Bash", since_ms: ago(30_000) } })), "Running Bash")
-  assert.equal(liveActivityStep(readLiveness({ waiting_on: { kind: "tool", detail: "", since_ms: ago(30_000) } })), "Running tool")
+  assert.equal(liveActivityStep(readLiveness({ waiting_on: { kind: "tool", detail: "", since_ms: ago(30_000) } })), "Running step")
+  assert.equal(liveActivityStep(readLiveness({ waiting_on: { kind: "tool", detail: "   ", since_ms: ago(30_000) } })), "Running step")
   assert.equal(liveActivityStep(readLiveness(wire("background_command", "command cargo test -p chariox-kernel", ago(2 * MIN)))), "Waiting on cargo test -p chariox-kernel")
   assert.equal(liveActivityStep(readLiveness({ waiting_on: { kind: "command_held", detail: "cargo build", resource: "memory", since_ms: ago(MIN) } })), "cargo build held for memory")
   assert.equal(liveActivityStep(readLiveness({ waiting_on: { kind: "command_paused", detail: "cargo build", resource: "disk", since_ms: ago(MIN) } })), "cargo build paused for disk")
@@ -146,4 +147,30 @@ test("1314-QUIET a working agent says how long it has been quiet once a minute h
   assert.equal(lastActivityText(live(90 * MIN), NOW), "last activity 1 h 30 min ago")
   assert.equal(lastActivityText(readLiveness({ waiting_on: { kind: "provider", since_ms: NOW } }), NOW), undefined)
   assert.equal(lastActivityText(undefined, NOW), undefined)
+
+  // Activity timestamp alone (without waiting_on/stalled) still preserves lastActivityAtMs for the turn clock without inventing a wait row.
+  const activityOnly = readLiveness({ last_activity_at_ms: ago(4 * MIN), stalled: false })
+  assert.equal(lastActivityText(activityOnly, NOW), "last activity 4 min ago")
+  assert.equal(waitReasonText(activityOnly, NOW), undefined)
+  assert.equal(agentStatusLine({ state: "running", liveness: activityOnly }, NOW), "running")
+
+  // Filtering out a shown card keeps lastActivityAtMs intact for the turn clock.
+  const cardWithActivity = readLiveness({
+    last_activity_at_ms: ago(3 * MIN),
+    waiting_on: { kind: "card", detail: "'Approve?'", since_ms: ago(MIN) },
+    waiting_events: [{ id: "card-1", kind: "card", label: "your answer on 'Approve?'", since_ms: ago(MIN) }],
+  })
+  const filtered = livenessWithoutShownCards(cardWithActivity, new Set(["card-1"]))
+  assert.equal(lastActivityText(filtered, NOW), "last activity 3 min ago")
+  assert.equal(waitReasonText(filtered, NOW), undefined)
+
+  // Blank or whitespace-only running step detail uses plain "step", never "tool" or double spaces.
+  assert.equal(
+    text({ last_activity_at_ms: ago(2 * MIN), waiting_on: { kind: "tool", detail: "   ", since_ms: ago(2 * MIN) } }),
+    "Running step · 2 min, no output for 2 min",
+  )
+  assert.equal(
+    text({ last_activity_at_ms: ago(5_000), waiting_on: { kind: "tool", detail: "", since_ms: Date.parse("2026-11-24T04:40:00Z") } }),
+    "running step since 04:40 (20 min)",
+  )
 })

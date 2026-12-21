@@ -133,8 +133,8 @@ const statusOf = (node: AgentTreeNode, now: number, base: Exclude<SubAgentWord, 
   if (base === "cancelled") return "cancelled"
   if (base === "idle") return "idle"
   if (base === "done") return node.state === "time_limit_ended" || node.state === "ended" ? agentStatusLine(node, now) : "done"
-  if (node.state === "starting" && node.liveness === undefined) return "running"
   const line = agentStatusLine(node, now)
+  if (node.state === "starting" && line === "starting") return "running"
   return node.needs_user === true && node.state === "waiting" && line === "waiting" ? "needs you" : line
 }
 

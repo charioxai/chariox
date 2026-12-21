@@ -72,7 +72,7 @@ export function readLiveness(raw: unknown): RoomLiveness | undefined {
   const last = instant(liveness.last_activity_at_ms)
   const stalled = liveness.stalled === true
   const stopEnds = stopTargets(liveness.stop_ends)
-  if (!waitingOn && events.length === 0 && !stalled && stopEnds.length === 0) return undefined
+  if (!waitingOn && events.length === 0 && !stalled && stopEnds.length === 0 && last === undefined) return undefined
   return { stalled, events, ...(waitingOn ? { waitingOn } : {}), ...(last !== undefined ? { lastActivityAtMs: last } : {}), ...(stopEnds.length ? { stopEnds } : {}) }
 }
 
@@ -155,7 +155,7 @@ function sentence(wait: Wait, now: number, options: WaitReasonOptions): string {
       return wait.dueAtMs === undefined ? `${label} (${age})` : `${label} (expected ${clock(wait.dueAtMs, options)})`
     }
     case "card": return `${wait.text} (${age})`
-    case "tool": return `${wait.text} since ${clock(wait.sinceMs, options)} (${age})`
+    case "tool": return `${short(wait.text) || "step"} since ${clock(wait.sinceMs, options)} (${age})`
     case "source": return wait.text.startsWith("agent ") ? `reply from ${wait.text.slice("agent ".length)} (${age})` : `${wait.text} (${age})`
     case "provider": return age
   }
@@ -185,7 +185,7 @@ export function waitReasonText(liveness: RoomLiveness | undefined, now: number, 
     if (runMs < TOOL_SILENT_AFTER_MS) return undefined
     const quietMs = toolQuietMs(liveness, wait.first.sinceMs, now)
     if (quietMs !== undefined) {
-      return `Running ${short(wait.first.text || "tool")} · ${formatWaitAge(runMs)}, no output for ${formatWaitAge(quietMs)}`
+      return `Running ${short(wait.first.text) || "step"} · ${formatWaitAge(runMs)}, no output for ${formatWaitAge(quietMs)}`
     }
     return `running ${sentence(wait.first, now, options)}`
   }
@@ -217,7 +217,7 @@ export function livenessWithoutShownCards(liveness: RoomLiveness | undefined, sh
   if (!liveness || shownInteractionIds.size === 0) return liveness
   const events = liveness.events.filter(event => event.kind !== "card" || (event.id !== undefined && !shownInteractionIds.has(event.id)))
   const waitingOn = liveness.waitingOn?.kind === "card" && !events.some(event => event.kind === "card") ? undefined : liveness.waitingOn
-  if (!liveness.stalled && events.length === 0 && !waitingOn && !liveness.stopEnds?.length) return undefined
+  if (!liveness.stalled && events.length === 0 && !waitingOn && !liveness.stopEnds?.length && liveness.lastActivityAtMs === undefined) return undefined
   return {
     stalled: liveness.stalled,
     events,
@@ -234,7 +234,10 @@ export function liveActivityStep(liveness: RoomLiveness | undefined): string | u
   const wait = waitOf(liveness)?.first
   if (!wait) return undefined
   switch (wait.kind) {
-    case "tool": return wait.text ? `Running ${short(wait.text)}` : "Running tool"
+    case "tool": {
+      const label = short(wait.text)
+      return label ? `Running ${label}` : "Running step"
+    }
     case "background_command": {
       const label = short(withoutNoun(wait.text, ["command", "terminal"]))
       return label ? `Waiting on ${label}` : "Waiting on background command"
@@ -263,7 +266,10 @@ export function liveActivityStep(liveness: RoomLiveness | undefined): string | u
       const label = short(wait.text)
       return label ? `Waiting on ${label}` : "Waiting"
     }
-    case "card": return wait.text ? short(wait.text) : "Waiting for your answer"
+    case "card": {
+      const label = short(wait.text)
+      return label || "Waiting for your answer"
+    }
     case "provider": return undefined
   }
 }
