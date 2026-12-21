@@ -78,7 +78,7 @@ import {
 import { BrowserKernelRequestError, transportLogLevel } from "./browser-kernel-errors.js"
 import { isCarrierPortableRequest, isParkedBrowserRead, isRecoverableControlRequest as isRecoverableCarrierRequest } from "./browser-kernel-control-recovery.js"
 import { BrowserKernelLocalRetry } from "./browser-kernel-local-retry.js"
-import { dataChannelMinimumProtocolVersion, type BrowserKernelLocalDirect, type LocalDirectStatus } from "./browser-kernel-local-direct.js"
+import { dataChannelMinimumProtocolVersion, type BrowserKernelLocalDirect, type LocalDirectStatus, type OpenLocalSocketInput } from "./browser-kernel-local-direct.js"
 import { BrowserKernelRelayRenewal } from "./browser-kernel-relay-renewal.js"
 import { BrowserKernelInitialRequest } from "./browser-kernel-initial-request.js"
 import { TransportWarningLimiter } from "./kernel-transport-warnings.js"
@@ -159,6 +159,7 @@ export class BrowserKernelClient {
   private relayBootstrapRequired = false
   private readonly authenticationRecoveryEventLanes = new Set<EventLane>()
   private readonly localDirect: BrowserKernelLocalDirect | null
+  private readonly localOnlyConnector: { readonly open: (input: OpenLocalSocketInput) => Promise<WebSocket> } | null
   private readonly disposeLocalConsent: () => void
   private disposed = false
   /** A kernel that stays down repeats the same warnings; only the first of each kind is logged in full. */
@@ -184,6 +185,8 @@ export class BrowserKernelClient {
       readonly authenticationGeneration?: BrowserAuthenticationGenerationFence
       readonly localDirect?: BrowserKernelLocalDirect
       readonly openSocket?: (input: OpenBrowserKernelWebSocketInput) => Promise<WebSocket>
+      /** Row 1398: strictly loopback-only connector for a phone's own kernel (never uses relay, online or offline). */
+      readonly localOnlyConnector?: { readonly open: (input: OpenLocalSocketInput) => Promise<WebSocket> }
       readonly initialPeer?: { read(): Promise<string | null>; remember(key: string): void }
       /** What the page asks the Cloud about a kernel that is not answering, shared by all its clients; a client alone paces itself. */
       readonly pacing?: KernelTargetPacing
@@ -191,7 +194,8 @@ export class BrowserKernelClient {
   ) {
     this.onMachineName = options.onMachineName
     this.resolveRelayKeypair = options.relayKeypair ?? createRelayKeypair
-    this.localDirect = options.localDirect ?? null
+    this.localOnlyConnector = options.localOnlyConnector ?? null
+    this.localDirect = this.localOnlyConnector ? null : (options.localDirect ?? null)
     this.disposeLocalConsent = this.localDirect?.onConsentChange((kernelRef, enabled) => {
       this.handleLocalConsentChanged(kernelRef, enabled)
     }) ?? (() => {})
@@ -218,7 +222,7 @@ export class BrowserKernelClient {
         >= relayCommandEnvelopeMinimumProtocolVersion
     )
     this.commandEnvelopeCapabilityKey = this.currentCommandEnvelopeCapabilityKey()
-    this.relayRenewal = options.refreshBootstrap ? new BrowserKernelRelayRenewal({
+    this.relayRenewal = !this.localOnlyConnector && options.refreshBootstrap ? new BrowserKernelRelayRenewal({
       expiresAtMs: () => this.socketLifecycle.admittedExpiryMs(),
       renew: async () => {
         const generation = this.authenticationGeneration.current()
@@ -260,8 +264,8 @@ export class BrowserKernelClient {
     }) : null
     this.socketLifecycle = new BrowserKernelSocketLifecycle({
       refreshBootstrap: (authenticationGeneration) => this.refreshBootstrapForSocket(authenticationGeneration),
-      refreshBootstrapAfterFailure: () => this.bootstrapState.refreshAfterFailure(),
-      targetPresence: options.refreshBootstrap ? new KernelTargetPresence({ probe: () => this.bootstrapState.refreshNow(), answers: pace.presence, targetRef: () => this.bootstrapState.relayTargetRef() }) : undefined,
+      refreshBootstrapAfterFailure: this.localOnlyConnector ? undefined : () => this.bootstrapState.refreshAfterFailure(),
+      targetPresence: !this.localOnlyConnector && options.refreshBootstrap ? new KernelTargetPresence({ probe: () => this.bootstrapState.refreshNow(), answers: pace.presence, targetRef: () => this.bootstrapState.relayTargetRef() }) : undefined,
       onCarrierChanged: () => {
         this.syncDirectSpeedMonitor()
         this.localDirect?.notifyCarrierChange()
@@ -269,9 +273,9 @@ export class BrowserKernelClient {
       onTargetReturned: () => this.localDirect?.resetCooldowns(this.localKernelRef() ?? undefined),
       onKernelReload: () => this.targetPace.noteKernelReload(),
       onLocalReady: () => this.localRetry.schedule(false, true),
-      onLocalCarrierLost: (message) => this.leaveLocalCarrier(message),
-      relayUrl: () => this.bootstrapState.relayUrl,
-      relayUrls: () => this.bootstrapState.relayUrls,
+      onLocalCarrierLost: this.localOnlyConnector ? undefined : (message) => this.leaveLocalCarrier(message),
+      relayUrl: () => this.localOnlyConnector ? "" : this.bootstrapState.relayUrl,
+      relayUrls: () => this.localOnlyConnector ? [] : this.bootstrapState.relayUrls,
       relayToken: () => this.bootstrapState.relayToken,
       relayTokenExpiresAtMs: () => this.bootstrapState.relayTokenExpiresAtMs,
       requireRelayTarget: () => this.requireRelayTarget(),
@@ -296,12 +300,18 @@ export class BrowserKernelClient {
         this.logTransport("info", "relay_authorization_renewed", { lane, target: this.safeRelayTarget() })
       },
       authenticationGeneration: this.authenticationGeneration,
-      ...(options.openSocket ? { openSocket: options.openSocket } : {}),
-      openLocalSocket: this.localDirect
-        ? async (input) => this.localConnectionAvailable() ? this.localDirect!.open(input) : null
-        : undefined,
-      directOnly: () => { const ref = this.localKernelRef(); return Boolean(ref && this.localDirect?.directOnly(ref)) },
-      directAllowed: () => { const ref = this.localKernelRef(); return Boolean(ref && this.localConnectionAvailable() && this.localDirect?.consented(ref)) },
+      ...(this.localOnlyConnector
+        ? { openSocket: async () => { throw new Error("local kiosk kernel never uses relay") } }
+        : options.openSocket
+          ? { openSocket: options.openSocket }
+          : {}),
+      openLocalSocket: this.localOnlyConnector
+        ? async (input) => this.localOnlyConnector!.open(input)
+        : this.localDirect
+          ? async (input) => this.localConnectionAvailable() ? this.localDirect!.open(input) : null
+          : undefined,
+      directOnly: () => Boolean(this.localOnlyConnector) || Boolean(this.localKernelRef() && this.localDirect?.directOnly(this.localKernelRef()!)),
+      directAllowed: () => Boolean(this.localOnlyConnector) || Boolean(this.localKernelRef() && this.localConnectionAvailable() && this.localDirect?.consented(this.localKernelRef()!)),
       localDaemonProtocolVersion: () => this.bootstrapState.localDaemonProtocolVersion,
       onControlAdmissionSent: socket => this.initialRequest?.admissionSent(socket),
       onControlConnected: (socket,key) => {
@@ -676,11 +686,16 @@ export class BrowserKernelClient {
   /** Cloud renews local leases only for the caller's own kernels. */
 
   localConnectionAvailable(): boolean {
-    return this.localDirect !== null && this.bootstrapState.localConnectionAvailable
+    return this.localOnlyConnector !== null || (this.localDirect !== null && this.bootstrapState.localConnectionAvailable)
   }
 
   /** Which carrier serves this kernel: the direct channel or the relay. */
   localConnectionStatus(): LocalDirectStatus | null {
+    if (this.localOnlyConnector) {
+      const carriers = (["control", "event", "inventory_event"] satisfies KernelSocketLane[])
+        .map((lane) => this.socketLifecycle.carrier(lane)).filter((carrier) => carrier !== null)
+      return carriers.length > 0 && carriers.every((carrier) => carrier === "local") ? "local" : null
+    }
     const kernelRef = this.localKernelRef()
     if (!this.localDirect || !kernelRef) return null
     const carriers = (["control", "event", "inventory_event"] satisfies KernelSocketLane[])
