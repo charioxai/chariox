@@ -4359,3 +4359,48 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('row 1449: frameStep refuses CSS rotate, flipped scale, 3D rotate, and rotated-ancestor iframes while allowing positive scale and translate3d', () => mirrored(
+  `<html><body style="margin:0">
+    <iframe id="rot" src="/btn" style="position:fixed;left:10px;top:10px;width:120px;height:60px;border:0;rotate:30deg"></iframe>
+    <iframe id="flip" src="/btn" style="position:fixed;left:160px;top:10px;width:120px;height:60px;border:0;transform:scaleX(-1)"></iframe>
+    <iframe id="flipProp" src="/btn" style="position:fixed;left:310px;top:10px;width:120px;height:60px;border:0;scale:-1 1"></iframe>
+    <div style="position:fixed;left:10px;top:110px;rotate:25deg"><iframe id="rotAnc" src="/btn" style="width:120px;height:60px;border:0"></iframe></div>
+    <iframe id="rot3d" src="/btn" style="position:fixed;left:310px;top:110px;width:120px;height:60px;border:0;transform:rotateY(45deg)"></iframe>
+    <iframe id="scaled" src="/btn" style="position:fixed;left:160px;top:110px;width:120px;height:60px;border:0;transform:scale(0.5);transform-origin:0 0"></iframe>
+    <div style="position:fixed;left:10px;top:210px;transform:translate3d(0,0,1px)"><iframe id="gpuFlat" src="/btn" style="width:120px;height:60px;border:0"></iframe></div>
+  </body></html>`,
+  async ({ host, next, subscription_id }) => {
+    await settle(250);
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const btn = fid => obs.idOfNode.call(document.getElementById(fid).contentDocument.getElementById('b'));
+      return { rot: btn('rot'), flip: btn('flip'), flipProp: btn('flipProp'), rotAnc: btn('rotAnc'), rot3d: btn('rot3d'), scaled: btn('scaled'), gpuFlat: btn('gpuFlat') };
+    })()`);
+    for (const [k, v] of Object.entries(ids)) assert.ok(v, `missing mirrored button id for ${k}`);
+
+    const tryPoint = id => host.mirror.v2.evaluate(stream.world, `(() => {
+      try { return { ok: true, pt: ${stream.world.ref}.point({ node_id: ${JSON.stringify(id)}, x: 10, y: 10 }) }; }
+      catch (e) { return { ok: false, error: String(e?.message ?? e) }; }
+    })()`);
+
+    for (const name of ['rot', 'flip', 'flipProp', 'rotAnc', 'rot3d']) {
+      const res = await tryPoint(ids[name]);
+      assert.equal(res.ok, false, `${name} iframe must refuse point mapping, got ${JSON.stringify(res)}`);
+      assert.match(res.error, /transformed frame/, `${name} iframe must report transformed frame`);
+    }
+    const okRes = await tryPoint(ids.scaled);
+    assert.equal(okRes.ok, true, `positive-scaled iframe must still map points, got ${JSON.stringify(okRes)}`);
+    assert.ok(okRes.pt.x >= 160 && okRes.pt.x <= 220 && okRes.pt.y >= 110 && okRes.pt.y <= 140, `scaled point out of bounds: ${JSON.stringify(okRes.pt)}`);
+    const flatRes = await tryPoint(ids.gpuFlat);
+    assert.equal(flatRes.ok, true, `translate3d(0,0,1px) ancestor iframe must still map points, got ${JSON.stringify(flatRes)}`);
+  },
+  {
+    '/btn': {
+      type: 'text/html',
+      body: '<!doctype html><html><body style="margin:0"><button id="b" style="position:fixed;left:10px;top:10px;width:80px;height:30px">ok</button></body></html>',
+    },
+  },
+));

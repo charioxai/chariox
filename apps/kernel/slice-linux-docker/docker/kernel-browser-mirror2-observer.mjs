@@ -2308,11 +2308,37 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!node?.isConnected || node.nodeType !== 1 && node.nodeType !== 3) throw new Error('mirror2 stale node');
       return node;
     };
+    const nonAxisAlignedTransform = style => {
+      if (style.transform && style.transform !== 'none') {
+        const m = new DOMMatrix(style.transform);
+        const planar = m.is2D || (
+          Math.abs(m.m13) <= 1e-6 && Math.abs(m.m23) <= 1e-6 &&
+          Math.abs(m.m31) <= 1e-6 && Math.abs(m.m32) <= 1e-6 &&
+          Math.abs(m.m14) <= 1e-6 && Math.abs(m.m24) <= 1e-6 &&
+          Math.abs(m.m34) <= 1e-6 && Math.abs(m.m44 - 1) <= 1e-6
+        );
+        if (!planar || Math.abs(m.b) > 1e-6 || Math.abs(m.c) > 1e-6 || m.a <= 0 || m.d <= 0) return true;
+      }
+      if (style.rotate && style.rotate !== 'none') {
+        const token = style.rotate.trim().split(/\s+/).at(-1) ?? '';
+        const deg = /deg$/i.test(token) ? parseFloat(token) : NaN;
+        const mod = Number.isFinite(deg) ? ((deg % 360) + 360) % 360 : NaN;
+        if (!Number.isFinite(mod) || (mod > 1e-6 && 360 - mod > 1e-6)) return true;
+      }
+      if (style.scale && style.scale !== 'none') {
+        const parts = style.scale.trim().split(/\s+/).map(s => Number(s.endsWith('%') ? s.slice(0, -1) : s));
+        if (!parts.length || parts.some(n => !Number.isFinite(n) || n <= 0)) return true;
+      }
+      return false;
+    };
     // One frame element's content box in its parent's viewport: origin and scale (a frame scaled by CSS maps its points
-    // by that scale). A rotated or skewed frame has no such map; its clicks are refused.
+    // by that scale). A rotated, skewed, flipped or 3D-transformed frame (or ancestor) has no such map; its clicks are refused.
     const frameStep = owner => {
-      const b = owner.getBoundingClientRect(), style = getComputedStyle(owner), m = style.transform === 'none' ? null : new DOMMatrix(style.transform);
-      if (m && (Math.abs(m.b) > 1e-6 || Math.abs(m.c) > 1e-6)) throw new Error('mirror2 transformed frame');
+      const view = owner.ownerDocument?.defaultView ?? window;
+      const b = owner.getBoundingClientRect(), style = view.getComputedStyle(owner);
+      for (let a = owner, d = 0; a && d < DEPTH; d++, a = flatAncestor(a)) {
+        if (nonAxisAlignedTransform(view.getComputedStyle(a))) throw new Error('mirror2 transformed frame');
+      }
       const sx = owner.offsetWidth > 0 ? b.width / owner.offsetWidth : 1, sy = owner.offsetHeight > 0 ? b.height / owner.offsetHeight : 1;
       return { x: b.x + (owner.clientLeft + (parseFloat(style.paddingLeft) || 0)) * sx, y: b.y + (owner.clientTop + (parseFloat(style.paddingTop) || 0)) * sy, sx, sy };
     };
@@ -2342,10 +2368,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const into = (value, low, high) => value >= low && value < high ? value : nearest ? Math.min(Math.max(value, low), high - 1) : null;
       for (let view = node.ownerDocument.defaultView; ; view = view.parent) {
         x = into(x, 0, view.innerWidth); y = into(y, 0, view.innerHeight);
-        let pos = node.nodeType === 1 ? getComputedStyle(node).position : 'static';
+        let pos = node.nodeType === 1 ? view.getComputedStyle(node).position : 'static';
         let escapedTopLayer = node.nodeType === 1 && topLayer(node);
         for (let el = flatAncestor(node), depth = 0; !escapedTopLayer && x !== null && y !== null && el && depth < DEPTH && el !== el.ownerDocument.documentElement && el !== el.ownerDocument.body; depth++, el = flatAncestor(el)) {
-          const style = getComputedStyle(el);
+          const style = view.getComputedStyle(el);
           // A display:contents wrapper (e.g. a slot) generates no box: it neither clips nor contains.
           if (style.display === 'contents') continue;
           const isTopLayer = topLayer(el);
