@@ -122,6 +122,7 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
   const fades: Record<"x" | "y", ReturnType<typeof setTimeout> | undefined> = { x: undefined, y: undefined }
   const lastPos: Record<"x" | "y", number | null> = { x: null, y: null }
   let dragging: "x" | "y" | null = null
+  let stopDrag = () => {}
   // Y5: every presented packet attaches the same frame again. Its measure (scroll position and size) forces the page's layout,
   // so it waits for the next animation frame, where layout runs anyway, and packets within one frame share it.
   let measure: number | undefined
@@ -186,7 +187,9 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
       const target = page ? scrollerFor(page, axis) : null
       const track = trackFor(axis), measured = page ? metrics(page, axis) : null, geometry = measured ? scrollThumbGeometry({ ...measured, track }) : null
       if (!target || !view || !measured || !geometry || event.button !== 0) return
-      event.preventDefault(); thumb.setPointerCapture(event.pointerId); dragging = axis
+      event.preventDefault(); stopDrag()
+      try { thumb.setPointerCapture(event.pointerId) } catch { /* synthetic/non-active pointer */ }
+      dragging = axis
       const start = axis === "x" ? event.clientX : event.clientY, from = measured.position
       const rail = track !== undefined && Number.isFinite(track) && track > 0 ? track : measured.viewport
       const reach = measured.content - measured.viewport, travel = Math.max(1, rail - 2 * EDGE - geometry.length)
@@ -199,14 +202,26 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
         else if (axis === "x") target.el.scrollLeft = to
         else target.el.scrollTop = to
       }
-      const end = () => { dragging = null; thumb.removeEventListener("pointermove", move); thumb.removeEventListener("pointerup", end); thumb.removeEventListener("pointercancel", end); show(axis) }
+      const cleanup = () => {
+        dragging = null
+        try { if (thumb.hasPointerCapture?.(event.pointerId)) thumb.releasePointerCapture(event.pointerId) } catch { /* pointer already released */ }
+        thumb.removeEventListener("pointermove", move)
+        thumb.removeEventListener("pointerup", end)
+        thumb.removeEventListener("pointercancel", end)
+        if (stopDrag === cleanup) stopDrag = () => {}
+      }
+      const end = () => { cleanup(); show(axis) }
+      stopDrag = cleanup
       thumb.addEventListener("pointermove", move); thumb.addEventListener("pointerup", end); thumb.addEventListener("pointercancel", end)
     })
     // Visible overlay thumbs sit in the host document above the mirror iframe with pointer-events: auto.
     // Forward wheel events landing on them into the mirrored document so hovering the bar never freezes scrolling.
     thumb.addEventListener("wheel", event => {
-      const page = frame?.contentDocument, view = page?.defaultView, target = page?.scrollingElement ?? page?.documentElement
-      if (!frame || !page || !view || !target || event.ctrlKey) return
+      const page = frame?.contentDocument, view = page?.defaultView
+      if (!frame || !page || !view || event.ctrlKey) return
+      const scrollerX = scrollerFor(page, "x"), scrollerY = scrollerFor(page, "y")
+      const target = (axis === "x" ? scrollerX ?? scrollerY : scrollerY ?? scrollerX)?.el ?? page.scrollingElement ?? page.documentElement
+      if (!target) return
       event.preventDefault()
       if (dragging) return
       const rect = frame.getBoundingClientRect()
@@ -221,11 +236,26 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
       })
       target.dispatchEvent(forwarded)
       if (!forwarded.defaultPrevented) {
-        const unitX = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? target.clientWidth : 1
-        const unitY = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? target.clientHeight : 1
+        const unitX = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? (scrollerX?.el ?? target).clientWidth : 1
+        const unitY = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? (scrollerY?.el ?? target).clientHeight : 1
         const dx = event.shiftKey && !event.deltaX ? event.deltaY * unitY : event.deltaX * unitX
         const dy = event.shiftKey && !event.deltaX ? 0 : event.deltaY * unitY
-        if (dx || dy) view.scrollBy({ left: dx, top: dy, behavior: "instant" })
+        const scrollAxis = (scroller: { el: Element; useWindow: boolean } | null, delta: number, dir: "x" | "y") => {
+          if (!scroller || !delta) return
+          const opts: ScrollToOptions = dir === "x" ? { left: delta, behavior: "instant" } : { top: delta, behavior: "instant" }
+          if (scroller.useWindow) view.scrollBy(opts)
+          else if (typeof scroller.el.scrollBy === "function") scroller.el.scrollBy(opts)
+          else if (dir === "x") scroller.el.scrollLeft += delta
+          else scroller.el.scrollTop += delta
+        }
+        if (dx && dy && scrollerX && scrollerY && scrollerX.useWindow === scrollerY.useWindow && scrollerX.el === scrollerY.el) {
+          if (scrollerX.useWindow) view.scrollBy({ left: dx, top: dy, behavior: "instant" })
+          else if (typeof scrollerX.el.scrollBy === "function") scrollerX.el.scrollBy({ left: dx, top: dy, behavior: "instant" })
+          else { scrollerX.el.scrollLeft += dx; scrollerX.el.scrollTop += dy }
+        } else {
+          scrollAxis(scrollerX, dx, "x")
+          scrollAxis(scrollerY, dy, "y")
+        }
       }
     }, { passive: false })
   }
@@ -233,7 +263,7 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
   return {
     attach(next) {
       if (next && next === frame && next.contentDocument === boundPage) { later(); return }
-      frameCleanup(); documentCleanup(); clearFades(); lastPos.x = lastPos.y = null; frame = next; boundPage = undefined; release(); update()
+      stopDrag(); frameCleanup(); documentCleanup(); clearFades(); lastPos.x = lastPos.y = null; frame = next; boundPage = undefined; release(); update()
       if (!next) return
       const bind = () => {
         documentCleanup()
@@ -254,6 +284,6 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
       }
       later()
     },
-    dispose() { frameCleanup(); documentCleanup(); clearFades(); if (measure !== undefined) doc.defaultView?.cancelAnimationFrame(measure); measure = undefined; layer.remove() },
+    dispose() { stopDrag(); frameCleanup(); documentCleanup(); clearFades(); if (measure !== undefined) doc.defaultView?.cancelAnimationFrame(measure); measure = undefined; layer.remove() },
   }
 }
