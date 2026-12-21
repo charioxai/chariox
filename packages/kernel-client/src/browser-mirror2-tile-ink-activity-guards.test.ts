@@ -57,8 +57,14 @@ test("tileOutsideBox and paintTileInk guard non-finite/non-positive dimensions a
   assert.equal(children.length, 1)
   assert.equal(children[0]!.styleMap.get("background-image"), 'url("blob:https://example.test/1")')
 
-  // Unsafe URL scheme removes existing ink rather than injecting CSS.
+  // Unsafe URL scheme or ASCII control characters remove existing ink rather than injecting CSS.
   paintTileInk(element, { x: -4, y: -2, width: 20, height: 10 }, 'javascript:alert(1)')
+  assert.equal(children.length, 0)
+  paintTileInk(element, { x: -4, y: -2, width: 20, height: 10 }, `blob:https://example.test/bad${String.fromCharCode(0)}1`)
+  assert.equal(children.length, 0)
+  paintTileInk(element, { x: -4, y: -2, width: 20, height: 10 }, `blob:https://example.test/bad${String.fromCharCode(0x1f)}1`)
+  assert.equal(children.length, 0)
+  paintTileInk(element, { x: -4, y: -2, width: 20, height: 10 }, `blob:https://example.test/bad${String.fromCharCode(0x7f)}1`)
   assert.equal(children.length, 0)
 
   // Non-finite tile geometry refuses to create ink.

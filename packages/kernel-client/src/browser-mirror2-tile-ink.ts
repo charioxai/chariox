@@ -10,10 +10,18 @@ const safeTileBox = (tile: TileBox): boolean =>
   && Number.isFinite(tile.width) && Number.isFinite(tile.height)
   && tile.width > 0 && tile.height > 0
 
+const hasControlChar = (value: string): boolean => {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
 const safeCssImageUrl = (url: string | null): string | null => {
   if (typeof url !== 'string') return null
   const trimmed = url.trim()
-  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null
+  if (!trimmed || hasControlChar(trimmed)) return null
   if (!/^(?:blob:|data:image\/|https?:\/\/)/i.test(trimmed)) return null
   return trimmed.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
 }
