@@ -48,15 +48,22 @@ const LATE_TARGET_ATTEMPTS = 3;
 export async function waitForPage(host, command, scope, signal) {
   const wanted = condition(command);
   const started = Date.now(), deadline = started + wanted.timeout;
-  const secrets = host.protection.values;
   let late = 0;
   for (;;) {
     assertNotCancelled(signal);
+    if (host.protection.unknown) throw new Error('MD-5: observation registry unavailable');
     let tab, matched = false;
     try {
       tab = await host.displayTarget({ generation: command.generation, tab_id: command.tab_id });
-      if (wanted.kind === 'url_contains') matched = mentions(redactObservation(await liveUrl(host, tab), secrets), wanted.value.toLowerCase());
-      else matched = snapshotMatches(redactSnapshot(await host.browser.snapshot({ target_id: tab.target_id, document_id: tab.document_id }), secrets), wanted);
+      if (wanted.kind === 'url_contains') {
+        const url = await liveUrl(host, tab);
+        if (host.protection.unknown) throw new Error('MD-5: observation registry unavailable');
+        matched = mentions(redactObservation(url, host.protection.values), wanted.value.toLowerCase());
+      } else {
+        const snapshot = await host.browser.snapshot({ target_id: tab.target_id, document_id: tab.document_id });
+        if (host.protection.unknown) throw new Error('MD-5: observation registry unavailable');
+        matched = snapshotMatches(redactSnapshot(snapshot, host.protection.values), wanted);
+      }
     } catch (error) {
       if (!replaced(error)) throw error;
       if (!tab && Date.now() >= deadline && ++late > LATE_TARGET_ATTEMPTS) throw error;
@@ -65,6 +72,11 @@ export async function waitForPage(host, command, scope, signal) {
     if (matched || (last && tab)) {
       return host.observe({ ...host.tabState(), matched, waited_ms: Date.now() - started }, tab, scope);
     }
-    await delay(Math.min(wanted.kind === 'url_contains' ? URL_GAP_MS : SNAPSHOT_GAP_MS, Math.max(1, deadline - Date.now())));
+    try {
+      await delay(Math.min(wanted.kind === 'url_contains' ? URL_GAP_MS : SNAPSHOT_GAP_MS, Math.max(1, deadline - Date.now())), undefined, { signal });
+    } catch (error) {
+      assertNotCancelled(signal);
+      throw error;
+    }
   }
 }
