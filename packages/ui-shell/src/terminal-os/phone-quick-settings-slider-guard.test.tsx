@@ -163,7 +163,8 @@ test("horizontal touch drag, mouse drag, and keyboard changes on Quick Settings 
   brightness.getBoundingClientRect = () => ({ left: 20, top: 300, right: 320, bottom: 344, width: 300, height: 44, x: 20, y: 300, toJSON: () => ({}) }) as DOMRect
   volume.getBoundingClientRect = () => ({ left: 20, top: 240, right: 320, bottom: 284, width: 300, height: 44, x: 20, y: 240, toJSON: () => ({}) }) as DOMRect
 
-  // Horizontal touch drag on Brightness from x=100 to x=230 (70% across 300px track: 1 + 0.7 * 99 = 70).
+  // Horizontal touch drag on Brightness from x=100 to x=230 across thumb-inset travel [28..312] (width 284):
+  // (230 - 28) / 284 = 0.7113 -> 1 + 0.7113 * 99 = 71%.
   await act(async () => {
     dispatchTouch(brightness, "touchstart", 100, 322)
     dispatchPointer(brightness, "pointerdown", { clientX: 100, clientY: 322, pointerType: "touch" })
@@ -176,7 +177,42 @@ test("horizontal touch drag, mouse drag, and keyboard changes on Quick Settings 
   })
   assert.equal(Boolean(panel()), true, "horizontal drag on slider must keep Quick settings open")
   assert.equal(sent.length, 1)
-  assert.deepEqual(sent[0], { op: "display", action: "set_brightness", percent: 70 })
+  assert.deepEqual(sent[0], { op: "display", action: "set_brightness", percent: 71 })
+
+  // Manual horizontal touch drag to thumb-inset endpoints reaches exact 100% (x=312) and exact min 1% (x=28).
+  await act(async () => {
+    dispatchTouch(brightness, "touchstart", 200, 322)
+    dispatchPointer(brightness, "pointerdown", { clientX: 200, clientY: 322, pointerType: "touch" })
+    dispatchPointer(brightness, "pointermove", { clientX: 312, clientY: 322, pointerType: "touch" })
+    dispatchPointer(brightness, "pointerup", { clientX: 312, clientY: 322, pointerType: "touch" })
+    dispatchTouch(brightness, "touchend", 312, 322)
+  })
+  assert.equal(sent.length, 2)
+  assert.deepEqual(sent[1], { op: "display", action: "set_brightness", percent: 100 })
+
+  await act(async () => {
+    dispatchTouch(brightness, "touchstart", 200, 322)
+    dispatchPointer(brightness, "pointerdown", { clientX: 200, clientY: 322, pointerType: "touch" })
+    dispatchPointer(brightness, "pointermove", { clientX: 28, clientY: 322, pointerType: "touch" })
+    dispatchPointer(brightness, "pointerup", { clientX: 28, clientY: 322, pointerType: "touch" })
+    dispatchTouch(brightness, "touchend", 28, 322)
+  })
+  assert.equal(sent.length, 3)
+  assert.deepEqual(sent[2], { op: "display", action: "set_brightness", percent: 1 })
+
+  // Horizontal touch drag where the browser emits native change events preserves the browser's exact native value.
+  await act(async () => {
+    dispatchTouch(volume, "touchstart", 80, 262)
+    dispatchPointer(volume, "pointerdown", { clientX: 80, clientY: 262, pointerType: "touch" })
+    dispatchPointer(volume, "pointermove", { clientX: 120, clientY: 262, pointerType: "touch" })
+    setRangeValue(volume, 44)
+    dispatchPointer(volume, "pointermove", { clientX: 150, clientY: 262, pointerType: "touch" })
+    setRangeValue(volume, 48)
+    dispatchPointer(volume, "pointerup", { clientX: 150, clientY: 262, pointerType: "touch" })
+    dispatchTouch(volume, "touchend", 150, 262)
+  })
+  assert.equal(sent.length, 4)
+  assert.deepEqual(sent[3], { op: "sound", action: "set_volume", target: "output", percent: 48 })
 
   // Mouse drag on Volume commits final dragged value.
   await act(async () => {
@@ -184,8 +220,8 @@ test("horizontal touch drag, mouse drag, and keyboard changes on Quick Settings 
     setRangeValue(volume, 60)
     dispatchPointer(volume, "pointerup", { clientX: 200, clientY: 262, pointerType: "mouse" })
   })
-  assert.equal(sent.length, 2)
-  assert.deepEqual(sent[1], { op: "sound", action: "set_volume", target: "output", percent: 60 })
+  assert.equal(sent.length, 5)
+  assert.deepEqual(sent[4], { op: "sound", action: "set_volume", target: "output", percent: 60 })
 
   // Keyboard adjustment commits immediately.
   await act(async () => {
@@ -193,6 +229,97 @@ test("horizontal touch drag, mouse drag, and keyboard changes on Quick Settings 
     volume.dispatchEvent(new win.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }))
     setRangeValue(volume, 65)
   })
-  assert.equal(sent.length, 3)
-  assert.deepEqual(sent[2], { op: "sound", action: "set_volume", target: "output", percent: 65 })
+  assert.equal(sent.length, 6)
+  assert.deepEqual(sent[5], { op: "sound", action: "set_volume", target: "output", percent: 65 })
+})
+
+test("stationary touch on existing thumb at min or 100% preserves native value without mutating", async t => {
+  const { doc, kernel } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  const push = async (area: string, result: unknown) => act(async () => {
+    kernel.emit({
+      event: "kernel_resource_changed",
+      resource: area ? "device_area" : "device_areas",
+      params: area ? { area } : {},
+      revision: JSON.stringify(result),
+      body: { snapshot: { data: { result } } },
+    } as never)
+  })
+  await push("", { op: "areas", areas: ["sound", "display"].map(area => ({ area, availability: { state: "available", service: "test" } })) })
+  // Brightness at max (100%), Volume at min (0%)
+  await push("display", { op: "display", display: { brightness_percent: 100 } })
+  await push("sound", { op: "sound", sound: { outputs: [{ id: 1, name: "Speaker", default: true, volume_percent: 0, muted: false }], inputs: [] } })
+
+  const sent: Record<string, unknown>[] = []
+  const send = kernel.send.bind(kernel)
+  kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    if (!("Device" in request)) return send<T>(request)
+    const { command } = request.Device as { command: Record<string, unknown> }
+    sent.push(command)
+    if (command.op === "display") {
+      return { Device: { result: { op: "display", display: { brightness_percent: Number(command.percent ?? 100) } } } } as T
+    }
+    return {
+      Device: {
+        result: {
+          op: "sound",
+          sound: { outputs: [{ id: 1, name: "Speaker", default: true, volume_percent: Number(command.percent ?? 0), muted: false }], inputs: [] },
+        },
+      },
+    } as T
+  }
+
+  await act(async () => {
+    const bar = doc.querySelector(".phone-status-bar")!
+    dispatchTouch(bar, "touchstart", 120, 8)
+    dispatchTouch(bar, "touchend", 120, 112)
+  })
+
+  const brightness = doc.querySelector<HTMLInputElement>("dialog[aria-label='Quick settings'] input[aria-label='Brightness']")!
+  const volume = doc.querySelector<HTMLInputElement>("dialog[aria-label='Quick settings'] input[aria-label='Volume']")!
+  brightness.setPointerCapture = () => {}
+  volume.setPointerCapture = () => {}
+  brightness.getBoundingClientRect = () => ({ left: 20, top: 300, right: 320, bottom: 344, width: 300, height: 44, x: 20, y: 300, toJSON: () => ({}) }) as DOMRect
+  volume.getBoundingClientRect = () => ({ left: 20, top: 240, right: 320, bottom: 284, width: 300, height: 44, x: 20, y: 240, toJSON: () => ({}) }) as DOMRect
+
+  // Stationary touch on Brightness thumb at 100% (thumb center inset from right edge at x=312, browser emits no change).
+  await act(async () => {
+    dispatchTouch(brightness, "touchstart", 312, 322)
+    dispatchPointer(brightness, "pointerdown", { clientX: 312, clientY: 322, pointerType: "touch" })
+    dispatchPointer(brightness, "pointerup", { clientX: 312, clientY: 322, pointerType: "touch" })
+    dispatchTouch(brightness, "touchend", 312, 322)
+  })
+  assert.deepEqual(sent, [], "stationary touch on Brightness thumb at 100% must not drop below 100%")
+  assert.equal(brightness.value, "100")
+
+  // Stationary touch on Volume thumb at min 0% (thumb center inset from left edge at x=28, browser emits no change).
+  await act(async () => {
+    dispatchTouch(volume, "touchstart", 28, 262)
+    dispatchPointer(volume, "pointerdown", { clientX: 28, clientY: 262, pointerType: "touch" })
+    dispatchPointer(volume, "pointerup", { clientX: 28, clientY: 262, pointerType: "touch" })
+    dispatchTouch(volume, "touchend", 28, 262)
+  })
+  assert.deepEqual(sent, [], "stationary touch on Volume thumb at 0% must not raise above 0%")
+  assert.equal(volume.value, "0")
+
+  // Stationary touch on Brightness at min 1% (thumb center at x=28, browser emits no change).
+  await push("display", { op: "display", display: { brightness_percent: 1 } })
+  await act(async () => {
+    dispatchTouch(brightness, "touchstart", 28, 322)
+    dispatchPointer(brightness, "pointerdown", { clientX: 28, clientY: 322, pointerType: "touch" })
+    dispatchPointer(brightness, "pointerup", { clientX: 28, clientY: 322, pointerType: "touch" })
+    dispatchTouch(brightness, "touchend", 28, 322)
+  })
+  assert.deepEqual(sent, [], "stationary touch on Brightness thumb at min 1% must preserve 1%")
+  assert.equal(brightness.value, "1")
+
+  // Stationary track tap away from thumb where browser emits a native change commits that exact native value.
+  await act(async () => {
+    dispatchTouch(volume, "touchstart", 170, 262)
+    dispatchPointer(volume, "pointerdown", { clientX: 170, clientY: 262, pointerType: "touch" })
+    setRangeValue(volume, 50)
+    dispatchPointer(volume, "pointerup", { clientX: 170, clientY: 262, pointerType: "touch" })
+    dispatchTouch(volume, "touchend", 170, 262)
+  })
+  assert.deepEqual(sent, [{ op: "sound", action: "set_volume", target: "output", percent: 50 }])
 })

@@ -48,6 +48,8 @@ function Tile({ name, subtitle, icon, enabled, change, open }: {
 }
 
 const SLIDER_LOCK_PX = 10
+// Native range controls center the thumb between half-thumb insets (16px default thumb, bounded by input height).
+const NATIVE_RANGE_THUMB_PX = 16
 
 type SliderGesture = {
   readonly pointerId: number
@@ -56,12 +58,17 @@ type SliderGesture = {
   readonly startY: number
   lock: "pending" | "horizontal" | "vertical"
   candidate: number | null
+  nativeDuringHorizontal: boolean
 }
 
 function percentFromClientX(input: HTMLInputElement, clientX: number, min: number, max: number): number | null {
   const rect = input.getBoundingClientRect()
   if (rect.width <= 0) return null
-  const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+  const thumbInset = Math.min(rect.height > 0 ? rect.height : NATIVE_RANGE_THUMB_PX, NATIVE_RANGE_THUMB_PX) / 2
+  const travel = rect.width - thumbInset * 2
+  const ratio = travel > 0
+    ? Math.min(1, Math.max(0, (clientX - (rect.left + thumbInset)) / travel))
+    : Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
   return Math.round(min + ratio * (max - min))
 }
 
@@ -114,6 +121,7 @@ function Level({ name, icon, value, min, change }: {
           startY: event.clientY,
           lock: isMouse ? "horizontal" : "pending",
           candidate: null,
+          nativeDuringHorizontal: false,
         }
       }}
       onPointerMove={event => {
@@ -125,6 +133,7 @@ function Level({ name, icon, value, min, change }: {
           if (dy >= SLIDER_LOCK_PX && dy > dx) {
             active.lock = "vertical"
             active.candidate = null
+            active.nativeDuringHorizontal = false
             suppressTrailingChange.current = true
             setDraft(null)
             return
@@ -132,13 +141,13 @@ function Level({ name, icon, value, min, change }: {
           if (dx >= SLIDER_LOCK_PX && dx >= dy) {
             active.lock = "horizontal"
             try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* synthetic or detached pointer */ }
-            const next = percentFromClientX(event.currentTarget, event.clientX, min, 100) ?? active.candidate ?? event.currentTarget.valueAsNumber
+            const next = active.candidate ?? percentFromClientX(event.currentTarget, event.clientX, min, 100) ?? event.currentTarget.valueAsNumber
             active.candidate = next
             setDraft(next)
           }
           return
         }
-        if (active.lock === "horizontal" && active.pointerType !== "mouse") {
+        if (active.lock === "horizontal" && active.pointerType !== "mouse" && !active.nativeDuringHorizontal) {
           const next = percentFromClientX(event.currentTarget, event.clientX, min, 100)
           if (next !== null) {
             active.candidate = next
@@ -158,14 +167,14 @@ function Level({ name, icon, value, min, change }: {
           return
         }
         if (active.lock === "horizontal") {
-          const finalPercent = active.pointerType === "mouse"
+          const finalPercent = active.pointerType === "mouse" || active.nativeDuringHorizontal
             ? (active.candidate ?? event.currentTarget.valueAsNumber)
             : (percentFromClientX(event.currentTarget, event.clientX, min, 100) ?? active.candidate ?? event.currentTarget.valueAsNumber)
           void commit(finalPercent)
           return
         }
-        const tapped = percentFromClientX(event.currentTarget, event.clientX, min, 100) ?? active.candidate
-        if (tapped !== null) void commit(tapped)
+        // Stationary touch: preserve the existing value unless the browser produced a native change (track tap away from thumb).
+        if (active.candidate !== null) void commit(active.candidate)
         else setDraft(null)
       }}
       onPointerCancel={event => {
@@ -184,7 +193,10 @@ function Level({ name, icon, value, min, change }: {
             return
           }
           active.candidate = percent
-          if (active.lock === "horizontal") setDraft(percent)
+          if (active.lock === "horizontal") {
+            active.nativeDuringHorizontal = true
+            setDraft(percent)
+          }
           return
         }
         if (suppressTrailingChange.current) return
