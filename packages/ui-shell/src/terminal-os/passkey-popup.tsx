@@ -48,6 +48,14 @@ export const PasskeyPopup = memo(function PasskeyPopup({ state, machineName }: {
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set())
   const [shown, setShown] = useState<string | null>(null)
   const [settled, setSettled] = useState<string | null>(null)
+  const [pending, setPending] = useState(false)
+  // The key of the prompt whose field holds a Vault value over the limit; Send waits until it is shorter.
+  const [overLimit, setOverLimit] = useState<string | null>(null)
+  const [error, setError] = useState<{ readonly key: string; readonly text: string } | null>(null)
+  // Configured kernel voice providers loaded for the current App install card, plus the owner's selected provider.
+  const [voiceProvidersByKey, setVoiceProvidersByKey] = useState<Readonly<Record<string, { readonly status: "loading" | "ready"; readonly providers: readonly VoiceCapabilityProvider[] }>>>({})
+  const [selectedVoiceByKey, setSelectedVoiceByKey] = useState<Readonly<Record<string, string>>>({})
+  const answering = useRef(false)
   const focusNonce = useRef(0)
   useEffect(() => {
     if (!state.focus || state.focus.nonce === focusNonce.current) return
@@ -83,10 +91,21 @@ export const PasskeyPopup = memo(function PasskeyPopup({ state, machineName }: {
       open={open}
       hub={hub}
       settled={settled}
+      pending={pending}
+      overLimit={overLimit}
+      error={error}
+      voiceProvidersByKey={voiceProvidersByKey}
+      selectedVoiceByKey={selectedVoiceByKey}
+      answering={answering}
       machineName={machineName}
       onHide={hide}
       onShown={setShown}
       onSettled={setSettled}
+      setPending={setPending}
+      setOverLimit={setOverLimit}
+      setError={setError}
+      setVoiceProvidersByKey={setVoiceProvidersByKey}
+      setSelectedVoiceByKey={setSelectedVoiceByKey}
     />
   )
 })
@@ -96,28 +115,42 @@ function PasskeyPopupActive({
   open,
   hub,
   settled,
+  pending,
+  overLimit,
+  error,
+  voiceProvidersByKey,
+  selectedVoiceByKey,
+  answering,
   machineName,
   onHide,
   onShown,
   onSettled,
+  setPending,
+  setOverLimit,
+  setError,
+  setVoiceProvidersByKey,
+  setSelectedVoiceByKey,
 }: {
   readonly entry: PasskeyPopupEntry
   readonly open: readonly PasskeyPopupEntry[]
   readonly hub: ReturnType<typeof usePasskeyHub>
   readonly settled: string | null
+  readonly pending: boolean
+  readonly overLimit: string | null
+  readonly error: { readonly key: string; readonly text: string } | null
+  readonly voiceProvidersByKey: Readonly<Record<string, { readonly status: "loading" | "ready"; readonly providers: readonly VoiceCapabilityProvider[] }>>
+  readonly selectedVoiceByKey: Readonly<Record<string, string>>
+  readonly answering: { current: boolean }
   readonly machineName?: (kernelId: string) => string | undefined
   readonly onHide: () => void
   readonly onShown: (key: string) => void
   readonly onSettled: (key: string) => void
+  readonly setPending: (value: boolean) => void
+  readonly setOverLimit: (value: string | null) => void
+  readonly setError: (value: { readonly key: string; readonly text: string } | null) => void
+  readonly setVoiceProvidersByKey: (update: (previous: Readonly<Record<string, { readonly status: "loading" | "ready"; readonly providers: readonly VoiceCapabilityProvider[] }>>) => Readonly<Record<string, { readonly status: "loading" | "ready"; readonly providers: readonly VoiceCapabilityProvider[] }>>) => void
+  readonly setSelectedVoiceByKey: (update: (previous: Readonly<Record<string, string>>) => Readonly<Record<string, string>>) => void
 }) {
-  const [pending, setPending] = useState(false)
-  // The key of the prompt whose field holds a Vault value over the limit; Send waits until it is shorter.
-  const [overLimit, setOverLimit] = useState<string | null>(null)
-  const [error, setError] = useState<{ readonly key: string; readonly text: string } | null>(null)
-  // Configured kernel voice providers loaded for the current App install card, plus the owner's selected provider.
-  const [voiceProvidersByKey, setVoiceProvidersByKey] = useState<Readonly<Record<string, { readonly status: "loading" | "ready"; readonly providers: readonly VoiceCapabilityProvider[] }>>>({})
-  const [selectedVoiceByKey, setSelectedVoiceByKey] = useState<Readonly<Record<string, string>>>({})
-  const answering = useRef(false)
   const key = entry.key
   const needsVoiceCapabilities = Boolean(
     entry.prompt.kind === "app_install"

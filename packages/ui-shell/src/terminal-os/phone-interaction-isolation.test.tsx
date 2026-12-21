@@ -8034,9 +8034,10 @@ test("1394 Wave 83: useFilteredStore, RoomWork, DeleteAgentConfirm, and PasskeyP
 
   let dataSubscribes = 0
   let dataViews = 0
+  const loadingView = { state: "loading" as const }
   const spyData = {
     subscribe: () => { dataSubscribes += 1; return () => {} },
-    view: () => { dataViews += 1; return { state: "loading" as const } },
+    view: () => { dataViews += 1; return loadingView },
     invalidate: () => {},
   } as unknown as Parameters<typeof DataProvider>[0]["store"]
 
@@ -8128,5 +8129,73 @@ test("1394 Wave 83: useFilteredStore, RoomWork, DeleteAgentConfirm, and PasskeyP
   })
   assert.ok(deleteConfirmCommits > baseDelete, "useRunningAgentsForDelete must commit on target room pending prompt")
   assert.equal(mountNode.querySelector("[data-running-count]")?.getAttribute("data-running-count"), "1")
+
+  // Regression (Sol P2): PasskeyPopup must preserve pending, answering, and error state when hidden via Escape and reopened before a deferred answer settles.
+  let rejectAnswer!: (err: Error) => void
+  let answerCalls = 0
+  const deferredEntry = {
+    key: "k1:i-def",
+    origin: "k1",
+    remainingMs: 60_000,
+    confirmed: true,
+    prompt: {
+      interactionId: "i-def",
+      kind: "approval",
+      sessionId: "r1",
+      title: "Approve action",
+      message: "Confirm this action",
+      approveChoiceId: "approve",
+      refuseChoiceId: "refuse",
+    },
+    answer: () => {
+      answerCalls += 1
+      return new Promise<void>((_, reject) => { rejectAnswer = reject })
+    },
+  }
+  const activePasskeyState = { entries: [deferredEntry], focus: null } as unknown as Parameters<typeof passkeyMod.PasskeyPopup>[0]["state"]
+  const passkeyHost = document.createElement("div")
+  passkeyHost.className = "terminal-os"
+  passkeyHost.innerHTML = `<div class="shell"><div class="shell-overlay"></div></div>`
+  document.body.appendChild(passkeyHost)
+  const passkeyMount = document.createElement("div")
+  passkeyHost.appendChild(passkeyMount)
+  const passkeyRoot = createRoot(passkeyMount)
+  t.after(async () => {
+    await act(async () => passkeyRoot.unmount())
+    passkeyHost.remove()
+  })
+
+  await act(async () => passkeyRoot.render(<DataProvider store={spyData}><passkeyMod.PasskeyPopup state={activePasskeyState} /></DataProvider>))
+  const approveBtn1 = passkeyHost.querySelector<HTMLButtonElement>("[data-passkey-popup-approve]")!
+  const form1 = passkeyHost.querySelector<HTMLFormElement>("form.passkey-popup-form")!
+  assert.ok(approveBtn1 && form1, "active passkey popup must render form and approve button")
+  assert.equal(approveBtn1.disabled, false)
+
+  // Submit approval while deferred promise stays pending.
+  await act(async () => { form1.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  assert.equal(answerCalls, 1)
+  assert.equal(passkeyHost.querySelector<HTMLButtonElement>("[data-passkey-popup-approve]")?.disabled, true, "approve must disable while pending")
+  assert.match(passkeyHost.querySelector("[data-passkey-popup-status]")?.textContent ?? "", /Sending approval/)
+
+  // Dismiss popup via Escape while request is still in flight (unmounts PasskeyPopupActive).
+  await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+  assert.equal(passkeyHost.querySelector("[data-passkey-prompt]"), null, "Escape must hide the active passkey popup")
+
+  // Reopen via state.focus before deferred answer settles -> pending state must still be preserved.
+  const reopenedState = { entries: [deferredEntry], focus: { key: "k1:i-def", nonce: 1 } } as unknown as Parameters<typeof passkeyMod.PasskeyPopup>[0]["state"]
+  await act(async () => passkeyRoot.render(<DataProvider store={spyData}><passkeyMod.PasskeyPopup state={reopenedState} /></DataProvider>))
+  const approveBtn2 = passkeyHost.querySelector<HTMLButtonElement>("[data-passkey-popup-approve]")!
+  const form2 = passkeyHost.querySelector<HTMLFormElement>("form.passkey-popup-form")!
+  assert.ok(approveBtn2 && form2, "reopened passkey popup must mount again")
+  assert.equal(approveBtn2.disabled, true, "reopened popup must remain disabled while initial answer is still pending")
+  assert.match(passkeyHost.querySelector("[data-passkey-popup-status]")?.textContent ?? "", /Sending approval/)
+  // Duplicate submit while still pending must be ignored by persistent answering ref.
+  await act(async () => { form2.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  assert.equal(answerCalls, 1, "reopened popup must not fire a duplicate answer while first request is still pending")
+
+  // Rejecting the original deferred answer must deliver its error to the reopened popup and re-enable it.
+  await act(async () => { rejectAnswer(new Error("PASSKEY_REJECTED")) })
+  assert.match(passkeyHost.querySelector("[data-passkey-popup-error]")?.textContent ?? "", /That passkey is not correct/)
+  assert.equal(passkeyHost.querySelector<HTMLButtonElement>("[data-passkey-popup-approve]")?.disabled, false)
   void noop
 })
