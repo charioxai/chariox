@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { memo, useEffect, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import type { AgentRef, Navigator, RoomAgent, RoomTranscript } from "@chariox/terminal-domain"
 import { AgentSettingRows, ReadOnlySettingRows } from "./agent-setting-rows.js"
@@ -9,11 +9,15 @@ import { Icon } from "./icon.js"
 import { RemoteJobPolicyOption } from "./remote-job-policy.js"
 import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
 /** Beside its trigger when there is room, else on the other side; on the shell itself because a pane clips what overflows it. */
 function OptionsMenuFrame({ name, trigger, onClose, onPointerEnter, children }: { readonly name: string; readonly trigger: HTMLElement; readonly onClose: () => void; readonly onPointerEnter?: () => void; readonly children: ReactNode }) {
   const menu = useRef<HTMLDivElement | null>(null)
+  const compact = useCompact()
   useChoiceMenu(trigger, menu, onClose)
+  useFastTouchTap(menu, compact, ".agent-option-row", ".provider-menu, .agent-option-list")
   const host = trigger.closest<HTMLElement>(".shell") ?? trigger.ownerDocument.body
   return createPortal(
     <div ref={menu} data-carried-options={trigger.closest(".carry-panel") ? true : undefined} className="provider-menu agent-options-menu agent-row-options-menu" role="menu" aria-label={`${name} options`} onPointerEnter={onPointerEnter}>{children}</div>,
@@ -21,7 +25,7 @@ function OptionsMenuFrame({ name, trigger, onClose, onPointerEnter, children }: 
   )
 }
 
-export function AgentOptionsMenuBody({ agent, transcripts, trigger, onClose, ready = true, navigator, target }: { readonly ready?: boolean; readonly navigator: Navigator; readonly target: AgentRef; readonly agent: Pick<RoomAgent, "name" | "provider"> & Partial<RoomAgent>; readonly transcripts?: Readonly<Record<string, RoomTranscript>>; readonly trigger: HTMLElement; readonly onClose: () => void }) {
+export const AgentOptionsMenuBody = memo(function AgentOptionsMenuBody({ agent, transcripts, trigger, onClose, ready = true, navigator, target }: { readonly ready?: boolean; readonly navigator: Navigator; readonly target: AgentRef; readonly agent: Pick<RoomAgent, "name" | "provider"> & Partial<RoomAgent>; readonly transcripts?: Readonly<Record<string, RoomTranscript>>; readonly trigger: HTMLElement; readonly onClose: () => void }) {
   const controls = useAgentSettings(navigator, target, ready)
   const running = useRunningAgentsForDelete(navigator, target, agent, transcripts)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
@@ -41,18 +45,18 @@ export function AgentOptionsMenuBody({ agent, transcripts, trigger, onClose, rea
       <AgentOptions menu controls={controls} navigator={navigator} target={target} onDelete={remove} onDone={close} />
     </OptionsMenuFrame>
   )
-}
+})
 
-export function SubAgentOptionsMenuBody({ name, settings, trigger, onClose }: { readonly name: string; readonly settings: ReportedSettings; readonly trigger: HTMLElement; readonly onClose: () => void }) {
+export const SubAgentOptionsMenuBody = memo(function SubAgentOptionsMenuBody({ name, settings, trigger, onClose }: { readonly name: string; readonly settings: ReportedSettings; readonly trigger: HTMLElement; readonly onClose: () => void }) {
   return (
     <OptionsMenuFrame name={name} trigger={trigger} onClose={onClose}>
       <div className="agent-option-list agent-details-option-list"><ReadOnlySettingRows settings={settings} /></div>
     </OptionsMenuFrame>
   )
-}
+})
 
 /** The prototype's agent details: the settings, what the agent runs on (`children`), then Archive and Delete. Shared by the pane's menu and the Room panel's hover flyout. */
-export function AgentOptions({ controls, navigator, target, onDelete, onDone, children, menu = false }: { readonly menu?: boolean; readonly controls: AgentSettings; readonly navigator: Navigator; readonly target: AgentRef; readonly onDelete: () => void; readonly onDone: () => void; readonly children?: ReactNode }) {
+export const AgentOptions = memo(function AgentOptions({ controls, navigator, target, onDelete, onDone, children, menu = false }: { readonly menu?: boolean; readonly controls: AgentSettings; readonly navigator: Navigator; readonly target: AgentRef; readonly onDelete: () => void; readonly onDone: () => void; readonly children?: ReactNode }) {
   const [confirm, setConfirm] = useState<"hide" | null>(null)
   useEffect(() => { if (!confirm) return; const timer = setTimeout(() => setConfirm(null), 2200); return () => clearTimeout(timer) }, [confirm])
   const manage = (action: "hide" | "delete") => {
@@ -74,4 +78,4 @@ export function AgentOptions({ controls, navigator, target, onDelete, onDone, ch
       <AgentChoices settings={controls} hover />
     </>
   )
-}
+})

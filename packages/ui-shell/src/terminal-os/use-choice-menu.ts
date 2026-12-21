@@ -5,16 +5,20 @@ import { useEffect, useLayoutEffect, type RefObject } from "react"
 /** The menus whose rows open a second level: the pane's options and the Room panel's agent details, as the prototype's `compact` choices. */
 export const submenuParents = ".agent-options-menu, .session-flyout-panel, .prompt-plus-menu"
 
+/** True when CSS owns fixed bottom-sheet geometry for this menu on a phone viewport. */
+function isPhoneSheetMenu(menu: HTMLElement, view: Window): boolean {
+  return menu.hasAttribute("data-phone-sheet") || (menu.matches(".provider-menu[role=menu]") && (view.matchMedia?.("(max-width: 700px)")?.matches ?? false))
+}
+
 /** The prototype's flyout, anchored to its control (its start edge, or its end edge with `alignEnd`) and flipped at the viewport edge; "above" always draws it over the control, and "beside" puts it at the side of the menu that holds the control. */
 export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLElement | null>, close: () => void, revision: unknown = null, placement: "auto" | "above" | "beside" | "beside-bottom" = "auto", takeFocus = true, alignEnd = false, returnFocus: HTMLElement | null = null) {
   useLayoutEffect(() => {
     const menu = panel.current, view = anchor?.ownerDocument.defaultView
     if (!anchor || !menu || !view) return
     const scrollOptions = { capture: true, passive: true } as const
-    const isPhoneSheet = () => menu.hasAttribute("data-phone-sheet") || (menu.matches(".provider-menu[role=menu]") && (view.matchMedia?.("(max-width: 700px)")?.matches ?? false))
     const position = () => {
       // On phone, [data-phone-sheet] pins fixed bottom-sheet geometry via CSS; skip desktop anchor measurements and forced layouts.
-      if (isPhoneSheet()) return
+      if (isPhoneSheetMenu(menu, view)) return
       const rect = anchor.getBoundingClientRect(), edge = 8, gap = 5
       // A kiosk shell contains fixed descendants below its status bar. Anchor rectangles are viewport-relative.
       const vw = view.innerWidth, vh = view.innerHeight
@@ -41,17 +45,42 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
       menu.style.left = `${Math.max(edge, Math.min(alignEnd ? rect.right - mw : rect.left, vw - mw - edge)) - (origin?.left ?? 0)}px`
       menu.style.top = `${(down ? rect.bottom + gap : Math.max(inset + edge, rect.top - gap - mh)) - (origin?.top ?? 0)}px`
     }
-    position()
+    let observer: ResizeObserver | null = null
+    let scrollAttached = false
+    const attachDesktop = () => {
+      if (!observer && typeof view.ResizeObserver === "function") {
+        observer = new view.ResizeObserver(position)
+        observer.observe(menu); observer.observe(anchor)
+      }
+      if (!scrollAttached) {
+        anchor.ownerDocument.addEventListener("scroll", position, scrollOptions)
+        scrollAttached = true
+      }
+    }
+    const detachDesktop = () => {
+      observer?.disconnect(); observer = null
+      if (scrollAttached) {
+        anchor.ownerDocument.removeEventListener("scroll", position, scrollOptions)
+        scrollAttached = false
+      }
+    }
+    const onResize = () => {
+      if (isPhoneSheetMenu(menu, view)) { detachDesktop(); return }
+      attachDesktop()
+      position()
+    }
+    const phoneSheet = isPhoneSheetMenu(menu, view)
+    if (!phoneSheet) {
+      position()
+      attachDesktop()
+    }
     // On phone, PhoneSheetControls owns initial focus in a passive effect so opening a sheet never forces layout inside click.
-    if (takeFocus && !isPhoneSheet() && (!menu.contains(anchor.ownerDocument.activeElement) || menu === anchor.ownerDocument.activeElement)) {
+    if (takeFocus && !phoneSheet && (!menu.contains(anchor.ownerDocument.activeElement) || menu === anchor.ownerDocument.activeElement)) {
       const current = menu.querySelector<HTMLElement>('[aria-checked="true"]:not(:disabled)') ?? menu.querySelector<HTMLElement>("button:not(:disabled)")
       ;(current ?? menu).focus()
     }
-    const observer = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(position) : null
-    observer?.observe(menu); observer?.observe(anchor)
-    view.addEventListener("resize", position)
-    anchor.ownerDocument.addEventListener("scroll", position, scrollOptions)
-    return () => { observer?.disconnect(); view.removeEventListener("resize", position); anchor.ownerDocument.removeEventListener("scroll", position, scrollOptions) }
+    view.addEventListener("resize", onResize)
+    return () => { detachDesktop(); view.removeEventListener("resize", onResize) }
   }, [anchor, panel, revision, placement, takeFocus, alignEnd])
   useMenuKeys(anchor, panel, close, true, returnFocus)
 }

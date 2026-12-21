@@ -5553,3 +5553,204 @@ test("1394 Wave 64: KernelChooser and OptionChooser are memoized, defer phone sh
   assert.equal(prevented, true, "OptionChooser option must fast-tap on clean touchend")
   assert.deepEqual(chosenOpts, ["high"])
 })
+
+test("1394 Wave 65: useChoiceMenu skips desktop observers on phone sheets, and AgentOptionsMenu/RoomAgentMenu/PromptOptionsMenu are memoized with fast touch tap", async t => {
+  const { AgentOptionsMenuBody, SubAgentOptionsMenuBody, AgentOptions } = await import("./agent-options-menu.js")
+  const { RoomAgentMenu } = await import("./room-agent-menu.js")
+  const { PromptOptionsMenu } = await import("./prompt-options-menu.js")
+  assert.equal((AgentOptionsMenuBody as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.equal((SubAgentOptionsMenuBody as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.equal((AgentOptions as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.equal((RoomAgentMenu as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  assert.equal((PromptOptionsMenu as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+
+  const prevMatchMedia = window.matchMedia
+  const prevRO = window.ResizeObserver
+  let isPhone = true
+  let roCount = 0
+  class CountingResizeObserver {
+    constructor(_cb: ResizeObserverCallback) { roCount += 1 }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  window.ResizeObserver = CountingResizeObserver as unknown as typeof ResizeObserver
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px") ? isPhone : false,
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  let docScrollAdds = 0
+  const origAdd = document.addEventListener.bind(document)
+  document.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+    if (type === "scroll") docScrollAdds += 1
+    return origAdd(type, listener, options)
+  }) as typeof document.addEventListener
+
+  const shellHost = document.createElement("div")
+  shellHost.className = "terminal-os"
+  shellHost.innerHTML = `<div class="shell"><button type="button" class="anchor-btn">Open</button></div>`
+  document.body.appendChild(shellHost)
+  const anchor = shellHost.querySelector<HTMLButtonElement>(".anchor-btn")!
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+    shellHost.remove()
+    document.addEventListener = origAdd
+    window.ResizeObserver = prevRO
+    window.matchMedia = prevMatchMedia
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  // 1) PromptOptionsMenu on phone: useChoiceMenu must NOT allocate ResizeObserver or document scroll listener,
+  //    and tapping Substitutes fires synchronously on touchend while scrolling cancels it.
+  let substitutesOpened = 0
+  const fakeSettings = {
+    config: null,
+    options: [],
+    open: null,
+    openMenu: () => {},
+    openOnHover: () => {},
+    closeOnHover: () => {},
+    cancelClose: () => {},
+    close: () => {},
+    choose: () => {},
+  } as unknown as Parameters<typeof PromptOptionsMenu>[0]["settings"]
+  await act(async () => root.render(
+    <PromptOptionsMenu
+      settings={fakeSettings}
+      trigger={anchor}
+      substitutes={2}
+      close={() => {}}
+      openSubstitutes={() => { substitutesOpened += 1 }}
+    />,
+  ))
+  assert.equal(roCount, 0, "useChoiceMenu must skip ResizeObserver on phone bottom-sheet menus")
+  assert.equal(docScrollAdds, 0, "useChoiceMenu must skip document capture scroll listener on phone bottom-sheet menus")
+
+  const promptMenu = shellHost.querySelector<HTMLElement>(".prompt-options-menu")!
+  const subsBtn = promptMenu.querySelector<HTMLButtonElement>('[data-action="open-substitutes"]')!
+  assert.ok(promptMenu && subsBtn)
+  let menuScrollTop = 0
+  Object.defineProperty(promptMenu, "scrollTop", { configurable: true, get: () => menuScrollTop, set: v => { menuScrollTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(subsBtn, "touchstart", 120, 200, 191)
+    menuScrollTop = 24
+    prevented = fireTouch(subsBtn, "touchend", 120, 200, 191)
+  })
+  assert.equal(prevented, false, "scrolling PromptOptionsMenu must cancel fast touch tap")
+  assert.equal(substitutesOpened, 0)
+
+  await act(async () => {
+    fireTouch(subsBtn, "touchstart", 120, 200, 192)
+    prevented = fireTouch(subsBtn, "touchend", 120, 200, 192)
+  })
+  assert.equal(prevented, true, "PromptOptionsMenu row must fast-tap on clean touchend")
+  assert.equal(substitutesOpened, 1)
+
+  // Resizing from phone to desktop attaches ResizeObserver + scroll listener dynamically.
+  isPhone = false
+  window.dispatchEvent(new window.Event("resize"))
+  assert.equal(roCount, 1, "resizing from phone to desktop must attach useChoiceMenu ResizeObserver")
+  assert.equal(docScrollAdds, 1, "resizing from phone to desktop must attach useChoiceMenu document scroll listener")
+
+  // 2) RoomAgentMenu & AgentOptionsMenuBody on phone: do not steal focus synchronously on mount and fast-tap rows cleanly.
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  const dataStore = createDataStore({ principal: "person-1", persistence: null })
+  isPhone = true
+  let hiddenCalls = 0
+  let closedCalls = 0
+  const emptyObj = {}
+  const emptyArr: readonly never[] = []
+  const emptyStore = { get: () => emptyObj, subscribe: () => () => {} }
+  const emptyArrStore = { get: () => emptyArr, subscribe: () => () => {} }
+  const nullStore = { get: () => null, subscribe: () => () => {} }
+  const launchSnap = { byKernel: {} }
+  const kernelsSnap = { order: [], byId: {} }
+  const agentsSnap = { byKernel: {} }
+  const roomNavigator = {
+    launch: { get: () => launchSnap, subscribe: () => () => {} },
+    kernels: { get: () => kernelsSnap, subscribe: () => () => {} },
+    agents: { get: () => agentsSnap, subscribe: () => () => {} },
+    rooms: emptyStore,
+    warmLaunch: () => {},
+    prompts: {
+      settingRefusals: emptyArrStore,
+      pending: emptyArrStore,
+      pendingSettings: emptyStore,
+      afterTurn: emptyStore,
+      configurationChanges: nullStore,
+      configurationSnapshot: () => null,
+      configuration: async () => null,
+      withPendingSettings: (_agent: unknown, c: unknown) => c,
+      deleteAgentWithUndo: () => {},
+      hideAgent: async () => {},
+    },
+    data: dataStore,
+    observeResource: () => () => {},
+  } as unknown as Parameters<typeof RoomAgentMenu>[0]["navigator"]
+  await act(async () => root.render(
+    <DataProvider store={dataStore}>
+      <RoomAgentMenu
+        navigator={roomNavigator}
+        target={{ kernelId: "k1" as never, sessionId: "r1", agentId: "a1" }}
+        agent={{ name: "Worker" }}
+        anchor={anchor}
+        hide={() => { hiddenCalls += 1 }}
+        onClose={() => { closedCalls += 1 }}
+      />
+    </DataProvider>,
+  ))
+  const roomMenu = shellHost.querySelector<HTMLElement>(".room-agent-menu")!
+  const hideBtn = roomMenu.querySelector<HTMLButtonElement>('[data-action="hide-agent"]')!
+  const configBtn = roomMenu.querySelector<HTMLButtonElement>('[data-action="agent-configuration"]')!
+  assert.ok(roomMenu && hideBtn && configBtn)
+  assert.notEqual(document.activeElement, configBtn, "RoomAgentMenu must not synchronously autoFocus Configuration on compact phone")
+  await act(async () => {
+    fireTouch(hideBtn, "touchstart", 120, 200, 193)
+    prevented = fireTouch(hideBtn, "touchend", 120, 200, 193)
+  })
+  assert.equal(prevented, true, "RoomAgentMenu Hide row must fast-tap on clean touchend")
+  assert.equal(hiddenCalls, 1)
+  assert.equal(closedCalls, 1)
+
+  // 3) AgentOptionsMenuBody on phone: tapping Hide row fires synchronously on touchend (entering confirm state).
+  await act(async () => root.render(
+    <DataProvider store={dataStore}>
+      <AgentOptionsMenuBody
+        navigator={roomNavigator}
+        target={{ kernelId: "k1" as never, sessionId: "r1", agentId: "a1" }}
+        agent={{ name: "Worker", provider: "codex" }}
+        trigger={anchor}
+        onClose={() => {}}
+      />
+    </DataProvider>,
+  ))
+  const agentMenu = shellHost.querySelector<HTMLElement>('[aria-label="Worker options"]')!
+  const agentHideBtn = agentMenu.querySelector<HTMLButtonElement>('[data-action="hide-agent"]')!
+  assert.ok(agentMenu && agentHideBtn)
+  await act(async () => {
+    fireTouch(agentHideBtn, "touchstart", 120, 200, 194)
+    prevented = fireTouch(agentHideBtn, "touchend", 120, 200, 194)
+  })
+  assert.equal(prevented, true, "AgentOptionsMenuBody Hide row must fast-tap on clean touchend")
+  assert.ok(agentMenu.querySelector('[data-action="confirm-hide-agent"]'), "AgentOptionsMenuBody Hide row must enter confirm state synchronously")
+})

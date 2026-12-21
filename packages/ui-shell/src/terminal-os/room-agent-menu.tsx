@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The menu of a Room panel row, opened by the row's dots: Configuration (a second menu with the agent's settings), Hide and Delete.
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 
 import type { AgentRef, Navigator, RoomAgent, RoomTranscript } from "@chariox/terminal-domain"
@@ -9,6 +9,8 @@ import { AgentChoices, useAgentSettings } from "./agent-settings.js"
 import { DeleteAgentConfirm, useRunningAgentsForDelete } from "./delete-agent-confirm.js"
 import { Icon } from "./icon.js"
 import { RemoteJobPolicyOption } from "./remote-job-policy.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
 const edge = 8
 const gap = 4
@@ -41,7 +43,7 @@ function usePlaced(menu: React.RefObject<HTMLElement | null>, anchor: HTMLElemen
   }, [anchor, menu, below])
 }
 
-export function RoomAgentMenu({ navigator, target, agent, transcripts, anchor, hide, onClose }: {
+export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, agent, transcripts, anchor, hide, onClose }: {
   readonly navigator: Navigator
   readonly target: AgentRef
   readonly agent: Pick<RoomAgent, "name"> & Partial<RoomAgent>
@@ -61,7 +63,9 @@ export function RoomAgentMenu({ navigator, target, agent, transcripts, anchor, h
   const openedRef = useRef(opened)
   openedRef.current = opened
   const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const compact = useCompact()
   usePlaced(menu, anchor, true)
+  useFastTouchTap(menu, compact, ".agent-option-row", ".provider-menu, .agent-option-list")
   useEffect(() => {
     if (confirmingDelete) return
     const doc = anchor.ownerDocument
@@ -100,21 +104,23 @@ export function RoomAgentMenu({ navigator, target, agent, transcripts, anchor, h
   return createPortal(<>
     <div ref={menu} className="provider-menu agent-options-menu agent-row-options-menu room-agent-menu" role="menu" aria-label={`${agent.name} options`}>
       <div className="agent-option-list">
-        <button ref={configuration} type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="agent-configuration" aria-haspopup="menu" aria-expanded={opened} autoFocus onClick={() => setOpened(true)} onPointerEnter={() => setOpened(true)}><span>Configuration</span><Icon name="chevron" /></button>
+        <button ref={configuration} type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="agent-configuration" aria-haspopup="menu" aria-expanded={opened} autoFocus={!compact} onClick={() => setOpened(true)} onPointerEnter={() => setOpened(true)}><span>Configuration</span><Icon name="chevron" /></button>
         {hide ? <button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="hide-agent" onPointerEnter={() => { setOpened(false); controls.close() }} onClick={() => { hide(); onClose() }}><span>Hide</span><Icon name="eye-closed" /></button> : null}
         <button type="button" role="menuitem" className="agent-option-row agent-management-option agent-delete-option" data-action="delete-agent" onPointerEnter={() => { setOpened(false); controls.close() }} onClick={remove}><span>Delete</span><Icon name="trash" /></button>
       </div>
     </div>
     {opened && configuration.current ? <ConfigurationMenu navigator={navigator} target={target} anchor={configuration.current} reference={submenu} name={agent.name} controls={controls} /> : null}
   </>, host)
-}
+})
 
-function ConfigurationMenu({ navigator, target, anchor, reference, name, controls }: { readonly navigator: Navigator; readonly target: AgentRef; readonly anchor: HTMLElement; readonly reference: React.RefObject<HTMLDivElement | null>; readonly name: string; readonly controls: ReturnType<typeof useAgentSettings> }) {
+const ConfigurationMenu = memo(function ConfigurationMenu({ navigator, target, anchor, reference, name, controls }: { readonly navigator: Navigator; readonly target: AgentRef; readonly anchor: HTMLElement; readonly reference: React.RefObject<HTMLDivElement | null>; readonly name: string; readonly controls: ReturnType<typeof useAgentSettings> }) {
+  const compact = useCompact()
   usePlaced(reference, anchor, false)
+  useFastTouchTap(reference, compact, ".agent-option-row", ".provider-menu, .agent-option-list")
   return (
     <div ref={reference} className="provider-menu agent-options-menu agent-row-options-menu room-agent-configuration" role="menu" aria-label={`${name} configuration`}>
       <div className="agent-option-list agent-details-option-list"><AgentSettingRows settings={controls} menu /><RemoteJobPolicyOption navigator={navigator} kernelId={target.kernelId} scope={{ sessionId: target.sessionId, agentId: target.agentId }} onOpen={controls.close} otherOpen={controls.open !== null} /></div>
       <AgentChoices settings={controls} hover />
     </div>
   )
-}
+})
