@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-kernel-errors"
+import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure } from "@chariox/kernel-transport/browser-kernel-errors"
 import { claimForeground } from "./foreground-claim.js"
 import type { KernelBrowserAgentActivity, KernelBrowserDialog } from "@chariox/kernel-client/kernel-browser"
 import { browserDialogMinimumProtocol, browserRoomOwnershipMinimumProtocol, kernelSpeaksRoomBrowserDownloads, browserHeaderMinimumProtocol, browserShowTabMinimumProtocol, browserStateWaitMinimumProtocol, multidomainMinimumProtocol } from "@chariox/kernel-transport/multidomain-protocol"
@@ -483,6 +483,21 @@ export class KernelBrowserController {
     this.viewFocused = deps.focused ?? true
   }
   get withoutBand(): boolean { return this.deps.withoutBand === true }
+  private pruneStaleDisplays(generation: number): void {
+    for (const [id, gen] of this.activeDisplays) {
+      if (gen !== generation) this.activeDisplays.delete(id)
+    }
+  }
+  private syncDisplayFocus(client: UserAppKernelClient, binding: string, subscription_id: string, generation: number, focused: boolean): void {
+    void this.guarded(client, binding).send(
+      { KernelBrowser: { command: { op: "display_focus", subscription_id, generation, focused } } },
+      { timeoutMs: 4000, retryOnTimeout: false, expectedFailure: isRetiredBrowserLifecycleFailure },
+    ).catch(error => {
+      if (error instanceof BrowserKernelRequestError && isRetiredBrowserLifecycleFailure(error.message, error.code) && this.activeDisplays.get(subscription_id) === generation) {
+        this.activeDisplays.delete(subscription_id)
+      }
+    })
+  }
   /** Row 871: tells the kernel whether this Browser view currently has focus (used only when CPU-bound). */
   setFocused(focused: boolean): void {
     const next = Boolean(focused)
@@ -491,11 +506,12 @@ export class KernelBrowserController {
     const client = this.deps.client()
     if (!client || (client.localDaemonProtocolVersion ?? 0) < browserRoomOwnershipMinimumProtocol) return
     const binding = this.deps.bindingKey()
-    for (const [subscription_id, generation] of this.activeDisplays) {
-      void this.guarded(client, binding).send(
-        { KernelBrowser: { command: { op: "display_focus", subscription_id, generation, focused: next } } },
-        { timeoutMs: 4000, retryOnTimeout: false },
-      ).catch(() => {})
+    for (const [subscription_id, generation] of [...this.activeDisplays]) {
+      if (this.generation > 0 && generation !== this.generation) {
+        this.activeDisplays.delete(subscription_id)
+        continue
+      }
+      this.syncDisplayFocus(client, binding, subscription_id, generation, next)
     }
   }
   /** the view's own display subscription observed the kernel
@@ -504,7 +520,7 @@ export class KernelBrowserController {
   follow(tabId: string, from: number, to: number): void {
     const current = this.current
     if (!current || current.tab.tab_id !== tabId || current.generation !== from || !(to > from)) return
-    ++this.revision; this.rotationSeen = null; this.generation=to;this.clearResizeCache()
+    ++this.revision; this.rotationSeen = null; this.generation=to;this.pruneStaleDisplays(to);this.clearResizeCache()
     this.current = { ...current, generation: to, attachmentRevision: this.revision }; this.publish()
   }
   subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener) }
@@ -537,7 +553,7 @@ export class KernelBrowserController {
     this.clearPageCaches()
     let timer: ReturnType<typeof setTimeout> | undefined
     const bound = new Promise<void>(resolve => { timer = setTimeout(resolve, pageCloseWaitMs) })
-    try { await Promise.race([Promise.all([...this.pages].map(close => close())), bound]) } finally { clearTimeout(timer) }
+    try { await Promise.race([Promise.all([...this.pages].map(close => close())), bound]) } finally { clearTimeout(timer); this.activeDisplays.clear() }
   }
   /** A tab list that was showing tabs goes empty: say why in the console (the view itself stays quiet), so an empty strip is explainable afterwards. */
   private tabsCleared(reason: string): void {
@@ -698,7 +714,10 @@ export class KernelBrowserController {
           : decoratedCommand !== command
             ? { KernelBrowser: { command: decoratedCommand } }
             : request
-        if (op === "unsubscribe") {
+        const sentFocused = op === "display_subscribe" && speaksOwnership
+          ? (decoratedCommand as { focused?: boolean }).focused
+          : undefined
+        if (op === "unsubscribe" || op === "display_suspend") {
           const subId = (command as { subscription_id?: string })?.subscription_id
           if (typeof subId === "string") this.activeDisplays.delete(subId)
         }
@@ -706,6 +725,10 @@ export class KernelBrowserController {
         try {
           result = await client.send<T>(scoped, { ...options, beforeSend: () => { validate(); options.beforeSend?.() }, retryOnTimeout: false })
         } catch (error) {
+          if (op === "display_resume" && error instanceof BrowserKernelRequestError && isRetiredBrowserLifecycleFailure(error.message, error.code)) {
+            const subId = (command as { subscription_id?: string })?.subscription_id
+            if (typeof subId === "string") this.activeDisplays.delete(subId)
+          }
           if (error instanceof BrowserKernelRequestError && (error.code === "target_disconnected" || error.code === "target_not_connected")
             && this.current && client === this.deps.client() && binding === this.deps.bindingKey()) {
             this.clearResizeCache()
@@ -714,10 +737,17 @@ export class KernelBrowserController {
           throw error
         }
         check()
-        if (op === "display_subscribe") {
+        if (op === "display_subscribe" || op === "display_resume") {
+          if (op === "display_resume") {
+            const oldSubId = (command as { subscription_id?: string })?.subscription_id
+            if (typeof oldSubId === "string") this.activeDisplays.delete(oldSubId)
+          }
           const res = (result as { KernelBrowser?: { result?: { subscription_id?: string; generation?: number } } })?.KernelBrowser?.result
-          if (typeof res?.subscription_id === "string" && Number.isSafeInteger(res.generation)) {
+          if (typeof res?.subscription_id === "string" && Number.isSafeInteger(res.generation) && (this.generation === 0 || res.generation! >= this.generation)) {
             this.activeDisplays.set(res.subscription_id, res.generation!)
+            if (speaksOwnership && (op === "display_resume" || (sentFocused !== undefined && this.viewFocused !== sentFocused))) {
+              this.syncDisplayFocus(client, binding, res.subscription_id, res.generation!, this.viewFocused)
+            }
           }
         }
         // an explicit band gesture can select the same native id
@@ -786,7 +816,7 @@ export class KernelBrowserController {
         this.publish(); return
       }
       const changedGeneration = this.generation !== result.generation
-      if (changedGeneration) {this.clearResizeCache();this.activeTabId=null;this.openFocusFence=null;this.actingAgents.clear()}
+      if (changedGeneration) {this.clearResizeCache();this.pruneStaleDisplays(result.generation);this.activeTabId=null;this.openFocusFence=null;this.actingAgents.clear()}
       this.generation = result.generation
       const scopedTabs = this.filterScopedTabs(result.tabs, client.localDaemonProtocolVersion)
       const listed = this.tabs
