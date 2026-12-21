@@ -4,9 +4,222 @@ export function mirror2AbsentFont(): Blob {
   return new Blob([Uint8Array.from(atob('AAEAAAAKAIAAAwAgT1MvMkTfQ5sAAAEoAAAAYGNtYXAAPQCxAAABkAAAAFBnbHlmAAAAAAAAAegAAAABaGVhZFdhoeAAAACsAAAANmhoZWEDIf86AAAA5AAAACRobXR4AAAAAAAAAYgAAAAGbG9jYQAAAAAAAAHgAAAABm1heHAAAwACAAABCAAAACBuYW1lyF5UQAAAAewAAADYcG9zdG52ed4AAALEAAAALAABAAAAAQAA+Kk0lF8PPPUAAwPoAAAAAHwlsIAAAAAAfCWwgAAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAEAAAACAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAwAAAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAPz8/PwAA/////wMg/zgAAAMgAMgAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAMAAAADAAAAHAADAAEAAAAcAAMACgAAADQABAAYAAAAAgACAAAAAP//AAD//wABAAAADAAAAAAAHAAAAAAAAAABABD//wAQ//8AAAABAAAAAAAAAAAAAAAAAAAACgB+AAEAAAAAAAEADAAAAAEAAAAAAAIABwAMAAEAAAAAAAMADAAAAAEAAAAAAAQADAAAAAEAAAAAAAYACwATAAMAAQQJAAEAGAAeAAMAAQQJAAIADgA2AAMAAQQJAAMAGAAeAAMAAQQJAAQAGAAeAAMAAQQJAAYAFgBETWlycm9yIEVtcHR5UmVndWxhck1pcnJvckVtcHR5AE0AaQByAHIAbwByACAARQBtAHAAdAB5AFIAZQBnAHUAbABhAHIATQBpAHIAcgBvAHIARQBtAHAAdAB5AAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAQIFZW1wdHk='), char => char.charCodeAt(0))], { type: 'font/ttf' })
 }
 
-// MP-08/MP-10/MP-11: preserve font-face objects when unrelated image URLs hydrate.
+// MP-08/MP-10/MP-11: preserve font-face objects when unrelated image URLs hydrate
+// or pruned first-paint stylesheets backfill their remaining rules.
 // CSSOM edits keep the source style node, cascade order and DOM selectors intact.
-type MutableRule = CSSRule & { style?: CSSStyleDeclaration; selectorText?: string }
+const LOSSY_CSSOM = /(?:^|[;{])\s*(?!--)[a-z-][a-z0-9-]*:\s*;/i
+const UNPATCHABLE_AT_RULE = /@(?:import|namespace)\b/i
+const MAX_PATCH_RULES = 8000
+const MAX_ANCHOR_LCS_CELLS = 4096
+type RuleContainer = {
+  cssRules: CSSRuleList
+  deleteRule?: (index: number) => void
+  insertRule?: (rule: string, index?: number) => number
+}
+type MutableRule = CSSRule & {
+  style?: CSSStyleDeclaration
+  selectorText?: string
+  keyText?: string
+  cssRules?: CSSRuleList
+  media?: MediaList
+  conditionText?: string
+  containerName?: string
+  containerQuery?: string
+  name?: string
+  start?: string | null
+  end?: string | null
+  deleteRule?: (index: number) => void
+  insertRule?: (rule: string, index?: number) => number
+}
+function sameRuleHeader(before: MutableRule, after: MutableRule): boolean {
+  return before.constructor === after.constructor
+    && before.selectorText === after.selectorText
+    && before.keyText === after.keyText
+    && before.media?.mediaText === after.media?.mediaText
+    && before.conditionText === after.conditionText
+    && before.containerName === after.containerName
+    && before.containerQuery === after.containerQuery
+    && before.name === after.name
+    && before.start === after.start
+    && before.end === after.end
+}
+function ruleHeaderKey(rule: MutableRule): string {
+  return JSON.stringify([
+    rule.constructor?.name ?? rule.type,
+    rule.selectorText ?? null,
+    rule.keyText ?? null,
+    rule.media?.mediaText ?? null,
+    rule.conditionText ?? null,
+    rule.containerName ?? null,
+    rule.containerQuery ?? null,
+    rule.name ?? null,
+    rule.start ?? null,
+    rule.end ?? null,
+  ])
+}
+function isPatchableGroup(rule: MutableRule): rule is MutableRule & Required<Pick<RuleContainer, 'cssRules' | 'deleteRule' | 'insertRule'>> {
+  return Boolean(rule.cssRules && typeof rule.deleteRule === 'function' && typeof rule.insertRule === 'function')
+}
+function isLayerStatement(rule: MutableRule): boolean {
+  return Array.isArray((rule as CSSRule & { nameList?: readonly string[] }).nameList)
+}
+function isLayerBlock(rule: MutableRule): boolean {
+  return isPatchableGroup(rule) && rule.type === 0 && typeof rule.name === 'string' && !isLayerStatement(rule)
+}
+function anchorKey(rule: MutableRule): string | null {
+  if (rule.type === 5) return `f:${rule.cssText}`
+  // Preserving @layer statements and blocks in place avoids rebuilding Chromium's
+  // CascadeLayerMap, which would otherwise evict every CSS-connected FontFace in the sheet.
+  if (isLayerStatement(rule)) return `ls:${rule.cssText}`
+  if (isLayerBlock(rule)) return `lb:${ruleHeaderKey(rule)}`
+  if (isPatchableGroup(rule) && /@font-face\b/i.test(rule.cssText)) return `g:${ruleHeaderKey(rule)}`
+  return null
+}
+function pairPreservesFont(a: MutableRule, b: MutableRule): boolean {
+  if (a.type === 5) return a.cssText === b.cssText
+  if (!isPatchableGroup(a) || !b.cssRules || !sameRuleHeader(a, b)) return false
+  if (a.cssText === b.cssText) return /@font-face\b/i.test(a.cssText)
+  if (!/@font-face\b/i.test(a.cssText) || !/@font-face\b/i.test(b.cssText)) return false
+  const innerOld = [...a.cssRules] as MutableRule[], innerNext = [...b.cssRules] as MutableRule[]
+  return matchAnchors(innerOld, innerNext).some(([oi, ni]) => {
+    const oldRule = innerOld[oi], nextRule = innerNext[ni]
+    return Boolean(oldRule && nextRule && pairPreservesFont(oldRule, nextRule))
+  })
+}
+function matchAnchors(oldRules: readonly MutableRule[], nextRules: readonly MutableRule[]): Array<[number, number]> {
+  const oldCands: Array<{ idx: number; key: string; rule: MutableRule }> = []
+  const nextCands: Array<{ idx: number; key: string; rule: MutableRule }> = []
+  for (let i = 0; i < oldRules.length; i++) {
+    const rule = oldRules[i]
+    if (!rule) continue
+    const key = anchorKey(rule)
+    if (key) oldCands.push({ idx: i, key, rule })
+  }
+  for (let j = 0; j < nextRules.length; j++) {
+    const rule = nextRules[j]
+    if (!rule) continue
+    const key = anchorKey(rule)
+    if (key) nextCands.push({ idx: j, key, rule })
+  }
+  if (!oldCands.length || !nextCands.length) return []
+  const compatible = (a: { key: string; rule: MutableRule }, b: { key: string; rule: MutableRule }): boolean => {
+    if (a.key !== b.key) return false
+    if (a.rule.type === 5 || isLayerStatement(a.rule)) return true
+    if (isLayerBlock(a.rule)) return sameRuleHeader(a.rule, b.rule)
+    return pairPreservesFont(a.rule, b.rule)
+  }
+  const m = oldCands.length, n = nextCands.length
+  if (m * n <= MAX_ANCHOR_LCS_CELLS) {
+    const dp = new Uint16Array((m + 1) * (n + 1))
+    const stride = n + 1
+    for (let i = m - 1; i >= 0; i--) {
+      const a = oldCands[i]!
+      for (let j = n - 1; j >= 0; j--) {
+        const b = nextCands[j]!
+        dp[i * stride + j] = compatible(a, b)
+          ? (dp[(i + 1) * stride + (j + 1)] ?? 0) + 1
+          : Math.max(dp[(i + 1) * stride + j] ?? 0, dp[i * stride + (j + 1)] ?? 0)
+      }
+    }
+    const pairs: Array<[number, number]> = []
+    let i = 0, j = 0
+    while (i < m && j < n) {
+      const a = oldCands[i]!, b = nextCands[j]!
+      if (compatible(a, b) && (dp[i * stride + j] ?? 0) === (dp[(i + 1) * stride + (j + 1)] ?? 0) + 1) {
+        pairs.push([a.idx, b.idx])
+        i++; j++
+      } else if ((dp[(i + 1) * stride + j] ?? 0) >= (dp[i * stride + (j + 1)] ?? 0)) {
+        i++
+      } else {
+        j++
+      }
+    }
+    return pairs
+  }
+  const pairs: Array<[number, number]> = []
+  let start = 0
+  for (let i = 0; i < m; i++) {
+    const a = oldCands[i]!
+    for (let j = start; j < n; j++) {
+      const b = nextCands[j]!
+      if (compatible(a, b)) {
+        pairs.push([a.idx, b.idx])
+        start = j + 1
+        break
+      }
+    }
+  }
+  return pairs
+}
+function syncSameLengthRules(container: RuleContainer, nextRules: readonly MutableRule[]): boolean {
+  const current = container.cssRules
+  if (current.length !== nextRules.length) return false
+  for (let i = 0; i < nextRules.length; i++) {
+    const before = current[i] as MutableRule | undefined, after = nextRules[i]
+    if (!before || !after) return false
+    if (before.cssText === after.cssText) continue
+    if (sameRuleHeader(before, after)) {
+      let ok = true
+      if (before.style && after.style && before.style.cssText !== after.style.cssText) {
+        before.style.cssText = after.style.cssText
+      }
+      if (before.cssRules && after.cssRules) {
+        ok = syncSameLengthRules(before as RuleContainer, [...after.cssRules] as MutableRule[])
+      } else if (before.cssRules || after.cssRules) {
+        ok = false
+      }
+      if (ok && (before.style || before.cssRules)) continue
+    }
+    if (typeof container.deleteRule !== 'function' || typeof container.insertRule !== 'function') return false
+    container.deleteRule(i)
+    container.insertRule(after.cssText, i)
+  }
+  return true
+}
+function patchWithFontAnchors(container: RuleContainer, nextRules: readonly MutableRule[], requireFont = true): boolean {
+  if (typeof container.deleteRule !== 'function' || typeof container.insertRule !== 'function') return false
+  const oldRules = [...container.cssRules] as MutableRule[]
+  const anchors = matchAnchors(oldRules, nextRules)
+  if (requireFont && !anchors.some(([oi, ni]) => {
+    const oldRule = oldRules[oi], nextRule = nextRules[ni]
+    return Boolean(oldRule && nextRule && pairPreservesFont(oldRule, nextRule))
+  })) return false
+  const bounds: Array<[number, number]> = [[-1, -1], ...anchors, [oldRules.length, nextRules.length]]
+  for (let g = bounds.length - 1; g >= 1; g--) {
+    const [oPrev, nPrev] = bounds[g - 1]!
+    const [oCurr, nCurr] = bounds[g]!
+    if (oCurr < oldRules.length) {
+      const anchorOld = oldRules[oCurr], anchorNext = nextRules[nCurr]
+      if (!anchorOld || !anchorNext) return false
+      if (anchorOld.cssText !== anchorNext.cssText) {
+        if (!isPatchableGroup(anchorOld) || !anchorNext.cssRules) return false
+        if (!patchWithFontAnchors(anchorOld, [...anchorNext.cssRules] as MutableRule[], false)) return false
+      }
+    }
+    const oldStart = oPrev + 1, oldCount = oCurr - oldStart
+    const newStart = nPrev + 1, newCount = nCurr - newStart
+    const shared = Math.min(oldCount, newCount)
+    for (let k = oldCount - 1; k >= shared; k--) container.deleteRule(oldStart + k)
+    for (let k = 0; k < shared; k++) {
+      const before = container.cssRules[oldStart + k] as MutableRule | undefined
+      const after = nextRules[newStart + k]
+      if (!before || !after) return false
+      if (before.cssText === after.cssText) continue
+      if (sameRuleHeader(before, after) && before.style && after.style && !before.cssRules && !after.cssRules) {
+        before.style.cssText = after.style.cssText
+      } else {
+        container.deleteRule(oldStart + k)
+        container.insertRule(after.cssText, oldStart + k)
+      }
+    }
+    for (let k = shared; k < newCount; k++) {
+      const after = nextRules[newStart + k]
+      if (!after) return false
+      container.insertRule(after.cssText, oldStart + k)
+    }
+  }
+  return container.cssRules.length === nextRules.length
+}
 export class Mirror2FontStyle {
   private raw = ''
   private rendered = ''
@@ -17,21 +230,21 @@ export class Mirror2FontStyle {
   private current(): CSSStyleSheet | null { return (this.node as HTMLStyleElement).sheet ?? null }
   paint(resolve: (text: string) => string): void {
     const text = resolve(this.raw), sheet = this.current()
-    if (!this.dirty && text === this.rendered && sheet === this.sheet) return
+    if (text === this.rendered && sheet === this.sheet && (!this.dirty || sheet !== null)) { this.dirty = false; return }
     const view = this.node.ownerDocument.defaultView as (Window & typeof globalThis) | null
     let edited = false
-    if (!this.dirty && sheet && sheet === this.sheet && /@font-face\b/i.test(this.raw) && view?.CSSStyleSheet) {
+    const hasFonts = this.dirty ? /@font-face\b/i.test(this.rendered) && /@font-face\b/i.test(text) : /@font-face\b/i.test(this.raw)
+    if (sheet && sheet === this.sheet && hasFonts && view?.CSSStyleSheet && !UNPATCHABLE_AT_RULE.test(text)) {
       try {
-        const parsed = new view.CSSStyleSheet(); parsed.replaceSync(text)
-        const next = [...parsed.cssRules]
-        if (next.length === sheet.cssRules.length) {
-          for (let i = 0; i < next.length; i++) {
-            const before = sheet.cssRules[i] as MutableRule, after = next[i] as MutableRule
-            if (before.cssText === after.cssText) continue
-            if (before.type === after.type && before.style && after.style && before.selectorText === after.selectorText) before.style.cssText = after.style.cssText
-            else { sheet.deleteRule(i); sheet.insertRule(after.cssText, i) }
+        const existing = [...sheet.cssRules]
+        if (!existing.some(rule => rule.type === 3 || rule.type === 10)) {
+          const parsed = new view.CSSStyleSheet(); parsed.replaceSync(text)
+          const next = [...parsed.cssRules] as MutableRule[]
+          if (next.length <= MAX_PATCH_RULES && !next.some(rule => LOSSY_CSSOM.test(rule.cssText))) {
+            edited = !this.dirty && next.length === existing.length
+              ? syncSameLengthRules(sheet, next)
+              : patchWithFontAnchors(sheet, next)
           }
-          edited = true
         }
       } catch { /* use the original complete-sheet path if CSSOM editing is unavailable */ }
     }

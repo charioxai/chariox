@@ -1476,6 +1476,143 @@ test('MP-10 image hydration keeps the existing font-face rule alive', async () =
  }finally{await page.close();}
 });
 
+test('Row 1449: pruned-to-full CSS backfill preserves loaded @font-face rules and cascade order without FOUT', async () => {
+ const page=await viewer();
+ try {
+  // Valid minimal TrueType font bytes so Chrome loads and caches real FontFace instances.
+  const ttf=Buffer.from('AAEAAAAKAIAAAwAgT1MvMkTfQ5sAAAEoAAAAYGNtYXAAPQCxAAABkAAAAFBnbHlmAAAAAAAAAegAAAABaGVhZFdhoeAAAACsAAAANmhoZWEDIf86AAAA5AAAACRobXR4AAAAAAAAAYgAAAAGbG9jYQAAAAAAAAHgAAAABm1heHAAAwACAAABCAAAACBuYW1lyF5UQAAAAewAAADYcG9zdG52ed4AAALEAAAALAABAAAAAQAA+Kk0lF8PPPUAAwPoAAAAAHwlsIAAAAAAfCWwgAAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAEAAAACAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAwAAAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAPz8/PwAA/////wMg/zgAAAMgAMgAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAMAAAADAAAAHAADAAEAAAAcAAMACgAAADQABAAYAAAAAgACAAAAAP//AAD//wABAAAADAAAAAAAHAAAAAAAAAABABD//wAQ//8AAAABAAAAAAAAAAAAAAAAAAAACgB+AAEAAAAAAAEADAAAAAEAAAAAAAIABwAMAAEAAAAAAAMADAAAAAEAAAAAAAQADAAAAAEAAAAAAAYACwATAAMAAQQJAAEAGAAeAAMAAQQJAAIADgA2AAMAAQQJAAMAGAAeAAMAAQQJAAQAGAAeAAMAAQQJAAYAFgBETWlycm9yIEVtcHR5UmVndWxhck1pcnJvckVtcHR5AE0AaQByAHIAbwByACAARQBtAHAAdAB5AFIAZQBnAHUAbABhAHIATQBpAHIAcgBvAHIARQBtAHAAdAB5AAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAQIFZW1wdHk=','base64');
+  const fontId=createHash('sha256').update(ttf).digest('hex');
+  const prunedCss=[
+   '@layer base, utils;',
+   '@font-face{font-family:BackfillA;src:url("mr:r1") format("truetype")}',
+   'p{color:rgb(10, 20, 30)}',
+   '@font-face{font-family:BackfillB;src:url("mr:r1") format("truetype")}',
+   '@layer base{@font-face{font-family:LayerFont;src:url("mr:r1") format("truetype")}.card{margin-top:4px}}',
+   '@layer utils{}',
+  ].join('');
+  const nodes=[
+   {id:'n1',parent:null,kind:'document'},
+   {id:'n2',parent:'n1',kind:'element',tag:'html'},
+   {id:'n3',parent:'n2',kind:'element',tag:'head'},
+   {id:'n4',parent:'n3',kind:'element',tag:'style',css:prunedCss},
+   {id:'n5',parent:'n2',kind:'element',tag:'body'},
+   {id:'n6',parent:'n5',kind:'element',tag:'p',attrs:{class:'lead'}},
+   {id:'n7',parent:'n6',kind:'text',text:'Headline'},
+   {id:'n8',parent:'n5',kind:'element',tag:'div',attrs:{class:'card post'}},
+   {id:'n9',parent:'n8',kind:'text',text:'Card'},
+  ];
+  await apply(page,{...snapshot(nodes),resources:[{key:'r1',resource_id:fontId,mime_type:'font/ttf',data_base64:ttf.toString('base64')}]});
+  const before=await page.evaluate(async()=>{
+   const d=window.r.frame.contentDocument;
+   await Promise.all([...d.fonts].map(f=>f.load()));
+   const sheet=d.querySelector('style').sheet;
+   const topFaces=[...sheet.cssRules].filter(r=>r.type===5);
+   const layerRule=[...sheet.cssRules].find(r=>r.constructor?.name==='CSSLayerBlockRule');
+   const layerFace=layerRule?[...layerRule.cssRules].find(r=>r.type===5):null;
+   window.__bfBefore={
+    topFaces,
+    layerFace,
+    fonts:[...d.fonts].map(f=>({family:f.family,face:f})),
+   };
+   return {loadedCount:[...d.fonts].filter(f=>f.status==='loaded').length,topFaceCount:topFaces.length,hasLayerFace:!!layerFace};
+  });
+  assert.deepEqual(before,{loadedCount:3,topFaceCount:2,hasLayerFace:true});
+
+  // Backfill full unpruned stylesheet: adds rules before, between, after top-level @font-face rules and inside @layer base.
+  const fullCss=[
+   '@layer base, utils;',
+   '.lead{color:rgb(1, 2, 3);padding-left:6px}',
+   '@font-face{font-family:BackfillA;src:url("mr:r1") format("truetype")}',
+   'p{color:rgb(40, 50, 60)}',
+   '.lead{color:rgb(70, 80, 90)}',
+   '@font-face{font-family:BackfillB;src:url("mr:r1") format("truetype")}',
+   '.post{padding-right:14px}',
+   '@layer base{.pre{border:0}@font-face{font-family:LayerFont;src:url("mr:r1") format("truetype")}.card{margin-top:12px}.post{margin-bottom:18px}}',
+   '@layer utils{.post{padding-left:20px}}',
+  ].join('');
+  await apply(page,delta(2,[{op:'css',id:'n4',css:fullCss}]));
+  const afterBackfill=await page.evaluate(()=>{
+   const d=window.r.frame.contentDocument,w=d.defaultView;
+   const sheet=d.querySelector('style').sheet;
+   const topFaces=[...sheet.cssRules].filter(r=>r.type===5);
+   const layerRule=[...sheet.cssRules].find(r=>r.constructor?.name==='CSSLayerBlockRule');
+   const layerFace=layerRule?[...layerRule.cssRules].find(r=>r.type===5):null;
+   const liveFonts=[...d.fonts];
+   const pStyle=w.getComputedStyle(d.querySelector('p'));
+   const cardStyle=w.getComputedStyle(d.querySelector('.card'));
+   return {
+    sameTopFace0:topFaces[0]===window.__bfBefore.topFaces[0],
+    sameTopFace1:topFaces[1]===window.__bfBefore.topFaces[1],
+    sameLayerFace:layerFace===window.__bfBefore.layerFace,
+    allFontsPreservedAndLoaded:window.__bfBefore.fonts.every(({face})=>liveFonts.includes(face)&&face.status==='loaded'),
+    pColor:pStyle.color,
+    pPaddingLeft:pStyle.paddingLeft,
+    cardMarginTop:cardStyle.marginTop,
+    cardMarginBottom:cardStyle.marginBottom,
+    cardPaddingRight:cardStyle.paddingRight,
+    cardPaddingLeft:cardStyle.paddingLeft,
+   };
+  });
+  assert.deepEqual(afterBackfill,{
+   sameTopFace0:true,
+   sameTopFace1:true,
+   sameLayerFace:true,
+   allFontsPreservedAndLoaded:true,
+   pColor:'rgb(70, 80, 90)',
+   pPaddingLeft:'6px',
+   cardMarginTop:'12px',
+   cardMarginBottom:'18px',
+   cardPaddingRight:'14px',
+   cardPaddingLeft:'20px',
+  });
+
+  // Shrinking style rules while keeping @font-face and layer declarations still preserves loaded FontFace instances.
+  const shrunkCss=[
+   '@layer base, utils;',
+   '@font-face{font-family:BackfillA;src:url("mr:r1") format("truetype")}',
+   'p{color:rgb(11, 22, 33)}',
+   '@font-face{font-family:BackfillB;src:url("mr:r1") format("truetype")}',
+   '@layer base{@font-face{font-family:LayerFont;src:url("mr:r1") format("truetype")}}',
+   '@layer utils{}',
+  ].join('');
+  await apply(page,delta(3,[{op:'css',id:'n4',css:shrunkCss}]));
+  const afterShrink=await page.evaluate(()=>{
+   const d=window.r.frame.contentDocument,w=d.defaultView;
+   const sheet=d.querySelector('style').sheet;
+   const topFaces=[...sheet.cssRules].filter(r=>r.type===5);
+   const liveFonts=[...d.fonts];
+   const faceA=window.__bfBefore.fonts.find(x=>x.family==='BackfillA').face;
+   return {
+    sameTopFace0:topFaces[0]===window.__bfBefore.topFaces[0],
+    faceAStillLoaded:liveFonts.includes(faceA)&&faceA.status==='loaded',
+    pColor:w.getComputedStyle(d.querySelector('p')).color,
+   };
+  });
+  assert.deepEqual(afterShrink,{sameTopFace0:true,faceAStillLoaded:true,pColor:'rgb(11, 22, 33)'});
+
+  // Moving a CSSOM-patched <style> node recovers the patched rules on re-attach.
+  await apply(page,delta(4,[{op:'children',id:'n3',children:['n10','n4'],nodes:[{id:'n10',parent:'n3',kind:'element',tag:'style',css:''}]}]));
+  const afterMove=await page.evaluate(()=>{
+   const d=window.r.frame.contentDocument,w=d.defaultView;
+   return w.getComputedStyle(d.querySelector('p')).color;
+  });
+  assert.equal(afterMove,'rgb(11, 22, 33)');
+
+  // Lossy var() shorthand override must fall back cleanly to textContent so shorthand longhands are not dropped.
+  const lossyCss=[
+   '@font-face{font-family:BackfillA;src:url("mr:r1") format("truetype")}',
+   ':root{--bw:3px}p{border:var(--bw) solid rgb(0, 0, 0);border-color:rgb(2, 4, 6)}',
+  ].join('');
+  await apply(page,delta(5,[{op:'css',id:'n4',css:lossyCss}]));
+  const afterLossy=await page.evaluate(()=>{
+   const d=window.r.frame.contentDocument,w=d.defaultView;
+   const st=w.getComputedStyle(d.querySelector('p'));
+   return {bw:st.borderTopWidth,bc:st.borderTopColor};
+  });
+  assert.deepEqual(afterLossy,{bw:'3px',bc:'rgb(2, 4, 6)'});
+ }finally{await page.close();}
+});
+
 test('MP-10 next navigation consumes one preloaded inert sandbox and closes the spare', async () => {
  const page=await viewer();
  try {
