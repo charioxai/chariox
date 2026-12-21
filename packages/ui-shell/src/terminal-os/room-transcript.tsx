@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The classic headless renderer supplies markdown, tool-display and diffs.
 // React owns the turns and paging; no classic pane controller or DOM is reused.
-import { memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
-import { useStore } from "./use-store.js"
 import { type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, mergeTerminalToolCallAndOutputSnapshots, parseToolSnapshotRecord, readNonEmptyString, turnRows, type LongMessage, parseToolDisplay, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId } from "@chariox/terminal-domain"
 import { agentMessageDisplay, renderFreeformTranscriptEntry, steeredTag } from "../terminal/freeform-transcript-renderer.js"
 import { projectTerminalHistoryEntry } from "../terminal/history-output-records.js"
@@ -389,12 +388,26 @@ const callStatus = (source: ActivitySource, working: boolean) => working && sour
 /** A wait in the transcript. One the person stopped (or a timer of it) ends at once (UI-OPTIMISTIC-01); the session brings it back on a refusal. */
 function StoppableWait({ title, hint, status, background, session }: { readonly title: string; readonly hint: ActivitySource["hint"]; readonly status: ReturnType<typeof callStatus>; readonly background: NonNullable<ActivitySource["background"]>; readonly session: RoomSession }) {
   const { waitEvents = [], goalTaskIds } = useContext(PaneWaitContext)
-  const stops = useStore(session.stops)
   const wait = background.wait
-  if (!wait || (background.taskId !== undefined && background.startedAt !== undefined && stops.waits.includes(`${background.taskId}@${background.startedAt}`))) return <ActivityRow title={title} hint={hint} status={status} />
+  const waitKey = background.taskId !== undefined && background.startedAt !== undefined ? `${background.taskId}@${background.startedAt}` : null
+  const taskEvents = wait ? waitEvents.filter(event => event.taskId === background.taskId) : []
+  const stopsSig = useSyncExternalStore(session.stops.subscribe, () => {
+    if (!wait) return ""
+    const stops = session.stops.get()
+    if (waitKey !== null && stops.waits.includes(waitKey)) return "W"
+    if (taskEvents.length === 0 || stops.wakes.length === 0) return ""
+    let sig = ""
+    for (let i = 0; i < taskEvents.length; i++) {
+      const wakeId = taskEvents[i]!.cancelWakeId
+      if (wakeId !== undefined && stops.wakes.includes(wakeId)) sig += `${wakeId}\0`
+    }
+    return sig ? `K:${sig}` : ""
+  })
+  if (!wait || stopsSig === "W") return <ActivityRow title={title} hint={hint} status={status} />
   const goalOwned = background.taskId !== undefined && goalTaskIds?.includes(background.taskId) === true
   const stop = background.taskId !== undefined && background.startedAt !== undefined ? () => { void session.cancelWait(background.taskId!, background.startedAt!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) } : undefined
-  return <WaitLine title={title} hint={hint} status={status} goalOwned={goalOwned} events={waitEvents.filter(event => event.taskId === background.taskId && !(event.cancelWakeId !== undefined && stops.wakes.includes(event.cancelWakeId)))} {...stop ? { onRemoveAll: stop } : {}} onRemoveEvent={event => { void session.cancelWake(event.cancelWakeId!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }} />
+  const stoppedWakes = stopsSig.startsWith("K:") ? new Set(stopsSig.slice(2).split("\0")) : null
+  return <WaitLine title={title} hint={hint} status={status} goalOwned={goalOwned} events={stoppedWakes ? taskEvents.filter(event => !(event.cancelWakeId !== undefined && stoppedWakes.has(event.cancelWakeId))) : taskEvents} {...stop ? { onRemoveAll: stop } : {}} onRemoveEvent={event => { void session.cancelWake(event.cancelWakeId!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }} />
 }
 
 function ToolCall({ id, item, source, time, working, agentId, session, transcript }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly time: RunTime; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {

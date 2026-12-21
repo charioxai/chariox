@@ -2,7 +2,7 @@
 // The stripes at the bottom of an agent pane: its queued prompts, goal, /waits
 // and the other work the kernel holds for it. A queued prompt can be edited or
 // cancelled; the kernel owns the rest, so those stripes only show it.
-import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { reportUiError } from "./ui-error.js"
 import { MachineContributionsContext } from "./machine-contributions.js"
 import { formatSentAt, type AgentRef, type Navigator, type RoomBanner, type RoomSession, type RoomSudoWindow, type RoomWaitEvent } from "@chariox/terminal-domain"
@@ -22,7 +22,7 @@ import { Overlay } from "./overlay.js"
 import { CancelAllConfirmation, SubAgentsStripe } from "./sub-agents-stripe.js"
 import type { AgentTree } from "./sub-agent-tree.js"
 import { useWorkRowMotion } from "./use-work-row-motion.js"
-import { useFilteredStore, useStore } from "./use-store.js"
+import { useFilteredStore } from "./use-store.js"
 import { OpenMachinesRowContext } from "./pane-turn-info.js"
 import { usePaneNow } from "./pane-tick.js"
 import { useKernelUnreachable } from "./kernel-unreachable.js"
@@ -197,7 +197,16 @@ function QueuedPromptEditor({ banner, queuedId, onSave, onDelete, onClose }: { r
 function WaitsStripe({ navigator, agent, events, session, readOnly }: { readonly navigator: Navigator; readonly agent: AgentRef; readonly events: readonly RoomWaitEvent[]; readonly session: RoomSession; readonly readOnly: boolean }) {
   // The waits the × counted when it was clicked, in their Room: a wait that replaced one while the confirmation was open is not ended.
   const [confirming, setConfirming] = useState<{ readonly session: RoomSession; readonly waits: readonly RoomWaitEvent[] } | null>(null)
-  const stops = useStore(session.stops)
+  const stopsSig = useSyncExternalStore(session.stops.subscribe, () => {
+    const stops = session.stops.get()
+    if (stops.waits.length === 0 || events.length === 0) return ""
+    let sig = ""
+    for (let i = 0; i < events.length; i++) {
+      const key = `${events[i]!.taskId}@${events[i]!.waitStartedAtMs}`
+      if (stops.waits.includes(key)) sig += `${key}\0`
+    }
+    return sig
+  })
   const unreachable = useKernelUnreachable(navigator, agent.kernelId)
   const notifyFailure = useActionFailureNotice()
   const cancel = useAction("waits.cancel", async (counted: { readonly session: RoomSession; readonly waits: readonly RoomWaitEvent[] }) => {
@@ -208,7 +217,8 @@ function WaitsStripe({ navigator, agent, events, session, readOnly }: { readonly
       notifyFailure?.(formatRollbackReason("Couldn’t cancel wait", result.reason))
     }
   })
-  const shown = events.filter(event => !stops.waits.includes(`${event.taskId}@${event.waitStartedAtMs}`))
+  const stoppedWaits = stopsSig ? new Set(stopsSig.split("\0")) : null
+  const shown = stoppedWaits ? events.filter(event => !stoppedWaits.has(`${event.taskId}@${event.waitStartedAtMs}`)) : events
   if (shown.length === 0) return null
   const text = shown.map(event => event.label).join(" · ")
   const count = `${shown.length} waiting`

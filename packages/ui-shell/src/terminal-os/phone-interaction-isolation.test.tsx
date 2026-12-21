@@ -9018,3 +9018,140 @@ test("1394 Wave 87: useAgentsSearch skips kernels/rooms/DataStore subscriptions 
   assert.equal(dataListeners.size, 0, "clearing search query must drop DataStore listener")
   assert.equal(activeWatches, 0, "returning MachinesWindow to inactive must close all watchKernelResource feeds")
 })
+
+test("1394 Wave 88: NewRoomPromptSettings ignores unrelated kernel heartbeats and RoomWork WaitsStripe ignores unrelated session.stops churn", async t => {
+  const { Profiler } = await import("react")
+  const { NewRoomPromptSettings } = await import("./new-room-prompt-settings.js")
+  const { RoomWork } = await import("./room-work.js")
+
+  const kernelListeners = new Set<() => void>()
+  const stopListeners = new Set<() => void>()
+  let kernelsState = {
+    order: ["k1", "k2"],
+    byId: {
+      k1: { id: "k1", name: "Phone", link: { state: "ready", protocol: 9999 }, connectivity: { state: "connected" }, status: "connected", serviceTierSupported: false },
+      k2: { id: "k2", name: "BuildBox", link: { state: "ready", protocol: 9999 }, connectivity: { state: "connected" }, status: "connected", serviceTierSupported: false },
+    },
+  }
+  let stopsState: { readonly waits: readonly string[]; readonly wakes: readonly string[] } = { waits: [], wakes: [] }
+  const k1Launch = {
+    catalog: null,
+    accountCatalogs: {},
+    agentConfigurations: {},
+    refreshing: false,
+  }
+  const emptyArr: readonly unknown[] = []
+  const emptySubArr = { get: () => emptyArr, subscribe: () => () => {} }
+  const fakeNav = {
+    kernels: {
+      get: () => kernelsState,
+      subscribe: (fn: () => void) => { kernelListeners.add(fn); return () => { kernelListeners.delete(fn) } },
+    },
+    directoryPhase: { get: () => ({ state: "ready" }), subscribe: () => () => {} },
+    launch: { get: () => ({ byKernel: { k1: k1Launch } }), subscribe: () => () => {} },
+    prompts: {
+      queueChanges: emptySubArr,
+      pending: emptySubArr,
+      failures: emptySubArr,
+      settingRefusals: emptySubArr,
+    },
+    stops: { turns: emptySubArr, ends: emptySubArr, stop: async () => {} },
+    warmLaunch: () => {},
+  } as unknown as Parameters<typeof NewRoomPromptSettings>[0]["navigator"]
+
+  const fakeSession = {
+    kernelId: "k1",
+    roomId: "r1",
+    stops: {
+      get: () => stopsState,
+      subscribe: (fn: () => void) => { stopListeners.add(fn); return () => { stopListeners.delete(fn) } },
+    },
+    cancelWait: async () => ({ done: true }),
+  } as unknown as NonNullable<Parameters<typeof RoomWork>[0]["waits"]>["session"]
+
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+  })
+
+  let newRoomCommits = 0
+  let workCommits = 0
+  const selection = { kernel: "k1" as never, picks: {} }
+  const change = () => {}
+  const picked = () => {}
+  const openNewRoom = () => {}
+  const workAgent = { kernelId: "k1" as never, sessionId: "r1", agentId: "a1" }
+  const emptyBanners: Parameters<typeof RoomWork>[0]["banners"] = []
+  const emptySudo: Parameters<typeof RoomWork>[0]["sudoWindows"] = []
+  const waitEvents = [{ taskId: "task-1", waitStartedAtMs: 1000, label: "Waiting on test" }] as unknown as NonNullable<Parameters<typeof RoomWork>[0]["waits"]>["events"]
+  const waits = { events: waitEvents, session: fakeSession }
+
+  await act(async () => root.render(
+    <>
+      <Profiler id="new-room-prompt-settings" onRender={() => { newRoomCommits += 1 }}>
+        <NewRoomPromptSettings
+          navigator={fakeNav}
+          preferred={"k1" as never}
+          selection={selection}
+          change={change}
+          picked={picked}
+          openNewRoom={openNewRoom}
+          phone={true}
+        />
+      </Profiler>
+      <Profiler id="room-work-waits" onRender={() => { workCommits += 1 }}>
+        <RoomWork
+          navigator={fakeNav}
+          agent={workAgent}
+          name="Primary"
+          banners={emptyBanners}
+          waits={waits}
+          sudoWindows={emptySudo}
+          readOnly={false}
+        />
+      </Profiler>
+    </>,
+  ))
+
+  const baseNewRoom = newRoomCommits
+  const baseWork = workCommits
+
+  // 1) Kernel heartbeat on k1 (same name & serviceTierSupported) + rename/status change on unrelated k2 must NOT re-render NewRoomPromptSettings.
+  //    And stopping an unrelated wait ("task-other@999") or wake ("wake-1") must NOT re-render RoomWork/WaitsStripe.
+  await act(async () => {
+    kernelsState = {
+      order: ["k1", "k2"],
+      byId: {
+        k1: { ...kernelsState.byId.k1, status: "syncing" },
+        k2: { ...kernelsState.byId.k2, name: "BuildBox-Renamed", status: "offline" },
+      },
+    }
+    for (const fn of kernelListeners) fn()
+
+    stopsState = { waits: ["task-other@999"], wakes: ["wake-1"] }
+    for (const fn of stopListeners) fn()
+  })
+  assert.equal(newRoomCommits, baseNewRoom, "NewRoomPromptSettings must not commit on unrelated kernel heartbeats")
+  assert.equal(workCommits, baseWork, "RoomWork WaitsStripe must not commit on unrelated wait/wake stops")
+
+  // 2) Renaming selected kernel k1 MUST commit NewRoomPromptSettings; stopping task-1@1000 MUST commit RoomWork/WaitsStripe and hide the row.
+  await act(async () => {
+    kernelsState = {
+      order: ["k1", "k2"],
+      byId: {
+        k1: { ...kernelsState.byId.k1, name: "Phone Renamed" },
+        k2: kernelsState.byId.k2,
+      },
+    }
+    for (const fn of kernelListeners) fn()
+
+    stopsState = { waits: ["task-other@999", "task-1@1000"], wakes: ["wake-1"] }
+    for (const fn of stopListeners) fn()
+  })
+  assert.ok(newRoomCommits > baseNewRoom, "NewRoomPromptSettings must commit when selected kernel name changes")
+  assert.ok(workCommits > baseWork, "RoomWork WaitsStripe must commit when its own wait is stopped")
+  assert.equal(mountNode.querySelector("[data-waits-stripe]"), null, "stopped wait stripe must hide immediately")
+})
