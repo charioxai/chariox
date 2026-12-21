@@ -98,7 +98,7 @@ pub(crate) use working_questions::WorkingQuestion;
 mod yield_settled_tests;
 use super::{DurableKernelStateStore, DurableWriterRequest};
 use crate::error::DaemonError;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::ops::ControlFlow;
 use std::sync::mpsc;
@@ -111,9 +111,10 @@ pub use types::{
 use types::{REQUEST_GATE_CANCELLED, REQUEST_GATE_RUNNING, REQUEST_GATE_WAITING};
 mod wake_receipts;
 pub(crate) use types::{
-    CancelInitiator, CutBatch, InboxEvent, InboxReader, Operation, Outcome, PublicationDelivery,
-    Registration, ReturnedWorkerTask, UndeliveredDelegateEnd, WakeEnd, unresolved_source_outcome,
-    work_obligation, work_one, work_payload, work_row, work_rows, work_state, work_state_wire,
+    unresolved_source_outcome, work_obligation, work_one, work_payload, work_row, work_rows,
+    work_state, work_state_wire, CancelInitiator, CutBatch, InboxEvent, InboxReader, Operation,
+    Outcome, PublicationDelivery, Registration, ReturnedWorkerTask, UndeliveredDelegateEnd,
+    WakeEnd,
 };
 pub(crate) const SWEEP_MS: u64 = 30_000;
 pub(crate) const DELIVERY_TIMEOUT_MS: u64 = 120_000;
@@ -471,8 +472,8 @@ impl DurableKernelStateStore {
         timeout: std::time::Duration,
     ) -> Result<Outcome, DaemonError> {
         use std::sync::{
-            Arc,
             atomic::{AtomicU8, Ordering},
+            Arc,
         };
         let step = transition_log::followed_step(&operation);
         let gate = Arc::new(AtomicU8::new(REQUEST_GATE_WAITING));

@@ -313,8 +313,14 @@ mod placeholder_account_id_tests {
 
     #[test]
     fn shared_default_project_is_not_an_account_identity() {
-        assert_eq!(normalize_antigravity_account_id("default-cli-project\n"), None);
-        assert_eq!(normalize_antigravity_account_id("Default-CLI-Project"), None);
+        assert_eq!(
+            normalize_antigravity_account_id("default-cli-project\n"),
+            None
+        );
+        assert_eq!(
+            normalize_antigravity_account_id("Default-CLI-Project"),
+            None
+        );
         assert_eq!(
             normalize_antigravity_account_id("my-project-123"),
             Some("my-project-123".to_owned())

@@ -705,7 +705,7 @@ impl DictationService {
                         } else {
                             // Even an explicitly selected cloud provider falls back to a ready
                             // on-device model when the network is unreachable or times out
-                            // (while still surfacing billing/key errors like dictation_quota).
+                            // (while still surfacing quota/key errors like dictation_quota).
                             error_code_of(&remote_err) == Some("dictation_network")
                         }) =>
                 {
