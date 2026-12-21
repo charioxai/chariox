@@ -43,6 +43,16 @@ function closestInteractive(element: Element): Element | null {
   return null
 }
 
+function frameGeometry(frame: HTMLIFrameElement): { box: DOMRect; padLeft: number; padTop: number; scaleX: number; scaleY: number } {
+  const box = frame.getBoundingClientRect()
+  const style = frame.ownerDocument.defaultView?.getComputedStyle(frame)
+  const padLeft = style ? parseFloat(style.paddingLeft) || 0 : 0
+  const padTop = style ? parseFloat(style.paddingTop) || 0 : 0
+  const scaleX = frame.offsetWidth && box.width ? box.width / frame.offsetWidth : 1
+  const scaleY = frame.offsetHeight && box.height ? box.height / frame.offsetHeight : 1
+  return { box, padLeft, padTop, scaleX, scaleY }
+}
+
 function scopeAndCoords(element: Element, x: number, y: number, topDoc?: Document | null): { at: readonly [number, number]; scopes: ScopeStep[] } {
   const ownerDoc = element.ownerDocument ?? null
   const targetTop = topDoc ?? ownerDoc
@@ -62,10 +72,9 @@ function scopeAndCoords(element: Element, x: number, y: number, topDoc?: Documen
       const frame = (root as Document).defaultView?.frameElement as HTMLIFrameElement | null | undefined
       if (!frame) return { at: [px, py], scopes: [DETACHED_SCOPE] }
       scopes.push({ kind: 'frame', host: print(frame) })
-      const box = frame.getBoundingClientRect()
-      const scale = frame.offsetWidth ? box.width / frame.offsetWidth : 1
-      px = box.left + (px + frame.clientLeft) * scale
-      py = box.top + (py + frame.clientTop) * scale
+      const { box, padLeft, padTop, scaleX, scaleY } = frameGeometry(frame)
+      px = box.left + (px + frame.clientLeft + padLeft) * scaleX
+      py = box.top + (py + frame.clientTop + padTop) * scaleY
       root = typeof frame.getRootNode === 'function' ? frame.getRootNode() : frame.ownerDocument
       continue
     }
@@ -121,10 +130,9 @@ function hitAtPoint(doc: Document, pointX: number, pointY: number): { hit: Eleme
       try { nested = (hit as HTMLIFrameElement).contentDocument } catch { nested = null }
       if (nested && typeof nested.elementFromPoint === 'function') {
         const frame = hit as HTMLIFrameElement
-        const box = frame.getBoundingClientRect()
-        const scale = frame.offsetWidth ? box.width / frame.offsetWidth : 1
-        x = (x - box.left) / scale - frame.clientLeft
-        y = (y - box.top) / scale - frame.clientTop
+        const { box, padLeft, padTop, scaleX, scaleY } = frameGeometry(frame)
+        x = (x - box.left) / scaleX - frame.clientLeft - padLeft
+        y = (y - box.top) / scaleY - frame.clientTop - padTop
         curDoc = nested
         hit = curDoc.elementFromPoint(x, y)
         continue
@@ -172,14 +180,13 @@ export function reaim(doc: Document, aim: Aim, pointed: boolean): Aimed | Droppe
   const { hit, x: hitX, y: hitY } = hitAtPoint(doc, pointX, pointY)
   if (!hit) return 'nohit'
   const rootOf = (el: Element): Node | null => (typeof el.getRootNode === 'function' ? el.getRootNode() : (el.ownerDocument ?? doc))
-  if (rootOf(hit) !== targetRoot) return exactCount > 1 ? 'ambiguous' : 'kin'
   // What is there now must be what was aimed at: the same interactive ancestor (or itself); and none where the old target had none.
   const kin = closestInteractive(hit)
   if (aim.anchor ? !kin || !sameAttrs(kin, aim.anchor) : kin) return exactCount > 1 ? 'ambiguous' : 'kin'
   if (aim.anchor && text(kin!).slice(0, 24) !== aim.anchor.text.slice(0, 24)) return 'text'
-  // The element itself: the aimed tag and attributes on the way up from what is under the point (else that element).
+  // The element itself: the aimed tag and attributes in targetRoot on the way up from what is under the point (else that element).
   let target: Element = hit
-  for (let up: Element | null = hit, n = 0; up && n < 12; up = flatParent(up), n++) if (sameAttrs(up, aim)) { target = up; break }
+  for (let up: Element | null = hit, n = 0; up && n < 64; up = flatParent(up), n++) if (rootOf(up) === targetRoot && sameAttrs(up, aim)) { target = up; break }
   if (rootOf(target) !== targetRoot) return exactCount > 1 ? 'ambiguous' : 'kin'
   if (!pointed) return { element: target }
   const box = target.getBoundingClientRect()
