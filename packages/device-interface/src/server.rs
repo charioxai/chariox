@@ -9,6 +9,7 @@ use crate::{codes, read_message, write_message, ErrorBody, Event, Request, Respo
 use crate::{PROTOCOL_VERSION, SUBSCRIBE};
 use serde_json::Value;
 use std::io::BufReader;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,8 +72,18 @@ impl Drop for Running {
 
 /// Binds `path` (replacing a stale socket file) and serves `handler` on it from a background thread.
 pub fn spawn(path: &Path, handler: Arc<dyn Handler>) -> std::io::Result<Running> {
-    if path.exists() {
-        std::fs::remove_file(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            std::fs::remove_file(path)?;
+        }
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("refusing to replace non-socket path {}", path.display()),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     let listener = UnixListener::bind(path)?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -172,4 +183,54 @@ fn check(request: &Request) -> Result<Service, ErrorBody> {
     }
     Service::parse(&request.service)
         .ok_or_else(|| ErrorBody::unsupported(format!("No `{}` service here.", request.service)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct NoopHandler;
+
+    impl Handler for NoopHandler {
+        fn handle(&self, _: Service, _: &str, _: &Value) -> Result<Value, ErrorBody> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "chariox-devif-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn spawn_refuses_to_remove_non_socket_file_and_dangling_symlink() {
+        let dir = temp_dir("spawn-guard");
+        let regular = dir.join("keep.txt");
+        std::fs::write(&regular, b"important").unwrap();
+        let err = spawn(&regular, Arc::new(NoopHandler))
+            .err()
+            .expect("regular file must not be overwritten");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&regular).unwrap(), b"important");
+
+        let dangling = dir.join("dangling.sock");
+        symlink(dir.join("missing.target"), &dangling).unwrap();
+        let err = spawn(&dangling, Arc::new(NoopHandler))
+            .err()
+            .expect("dangling symlink must not be unlinked");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(std::fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

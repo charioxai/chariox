@@ -187,12 +187,14 @@ pub fn read_message<R: BufRead, T: for<'de> Deserialize<'de>>(
     reader: &mut R,
 ) -> std::io::Result<Option<T>> {
     let mut line = Vec::new();
-    let mut limited = reader.take(MAX_MESSAGE_BYTES as u64 + 1);
+    let mut limited = reader.take(MAX_MESSAGE_BYTES as u64 + 2);
     let read = limited.read_until(b'\n', &mut line)?;
     if read == 0 {
         return Ok(None);
     }
-    if line.len() > MAX_MESSAGE_BYTES {
+    if line.len() > MAX_MESSAGE_BYTES + 1
+        || (line.len() == MAX_MESSAGE_BYTES + 1 && line.last() != Some(&b'\n'))
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "device service message is too long",
@@ -243,5 +245,35 @@ mod envelope_tests {
         assert_eq!(json["error"]["code"], "unsupported");
         assert_eq!(json["error"]["retryable"], false);
         assert!(json.get("result").is_none());
+    }
+
+    #[test]
+    fn max_size_message_round_trips_and_oversized_is_refused() {
+        let exact = "a".repeat(MAX_MESSAGE_BYTES - 2);
+        let mut wire = Vec::with_capacity(MAX_MESSAGE_BYTES + 1);
+        write_message(&mut wire, &exact).unwrap();
+        assert_eq!(wire.len(), MAX_MESSAGE_BYTES + 1);
+        let back: String = read_message(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(back.len(), exact.len());
+
+        let too_long = "a".repeat(MAX_MESSAGE_BYTES - 1);
+        let mut oversized_wire = Vec::new();
+        assert_eq!(
+            write_message(&mut oversized_wire, &too_long)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let mut raw_oversized = vec![b'a'; MAX_MESSAGE_BYTES + 1];
+        raw_oversized[0] = b'"';
+        raw_oversized[MAX_MESSAGE_BYTES] = b'"';
+        raw_oversized.push(b'\n');
+        assert_eq!(
+            read_message::<_, String>(&mut raw_oversized.as_slice())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 }

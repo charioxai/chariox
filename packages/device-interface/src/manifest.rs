@@ -199,7 +199,11 @@ fn parse_source(service: &str, value: &str) -> Result<ServiceSource, ManifestErr
         }
         return Ok(ServiceSource::Builtin(name.to_string()));
     }
-    if !value.starts_with('/') || value.contains('\0') || value.split('/').any(|part| part == "..")
+    if !value.starts_with('/')
+        || value.len() < 2
+        || value.ends_with('/')
+        || value.contains('\0')
+        || value.split('/').any(|part| part == "..")
     {
         return Err(ManifestError::Invalid(format!(
             "`{service}`: a socket must be an absolute path without `..`"
@@ -245,7 +249,7 @@ mod tests {
 
     #[test]
     fn refuses_what_v1_does_not_define() {
-        let cases: [(&[u8], &str); 8] = [
+        let cases: [(&[u8], &str); 10] = [
             (
                 br#"{"pack":"x","version":"1","services":{"platform":"/run/x"}}"#,
                 "reserved",
@@ -260,6 +264,14 @@ mod tests {
             ),
             (
                 br#"{"pack":"x","version":"1","services":{"audio":"/run/../x"}}"#,
+                "absolute",
+            ),
+            (
+                br#"{"pack":"x","version":"1","services":{"audio":"/"}}"#,
+                "absolute",
+            ),
+            (
+                br#"{"pack":"x","version":"1","services":{"audio":"/run/chariox/"}}"#,
                 "absolute",
             ),
             (br#"{"pack":"X","version":"1"}"#, "pack name"),
