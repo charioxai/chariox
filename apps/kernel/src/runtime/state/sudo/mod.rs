@@ -37,6 +37,8 @@ pub(crate) use window::SUDO_WINDOW_LENGTH_FOR_TEST;
 mod account_kernel_actor_tests;
 #[cfg(test)]
 mod agent_auth_tests;
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
+mod bluetooth_pairing_tests;
 #[cfg(test)]
 mod card_action_tests;
 #[cfg(test)]

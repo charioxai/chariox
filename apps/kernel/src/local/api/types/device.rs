@@ -86,6 +86,9 @@ pub const WIFI_PASSWORD_WAIT: Duration = Duration::from_secs(90);
 /// BlueZ answers a pairing or a connection only when the device has answered and, for a pairing,
 /// the person has confirmed it: BlueZ gives the person 60 seconds, and the device may answer last.
 pub const BLUETOOTH_LINK_WAIT: Duration = Duration::from_secs(75);
+/// The person answers one pairing card within this time (row 1079). An agent's pairing waits for
+/// one answer before BlueZ is asked at all.
+pub const BLUETOOTH_PAIR_ANSWER_WAIT: Duration = Duration::from_secs(30);
 
 impl DeviceCommand {
     /// A read changes nothing on the machine, so it may simply run again.
@@ -158,9 +161,10 @@ impl DeviceCommand {
     pub fn outside_wait(&self) -> Duration {
         match self {
             Self::Wifi(WifiCommand::Connect { .. }) => WIFI_JOIN_WAIT + WIFI_PASSWORD_WAIT,
-            Self::Bluetooth(BluetoothCommand::Pair { .. } | BluetoothCommand::Connect { .. }) => {
-                BLUETOOTH_LINK_WAIT
+            Self::Bluetooth(BluetoothCommand::Pair { .. }) => {
+                BLUETOOTH_LINK_WAIT + BLUETOOTH_PAIR_ANSWER_WAIT
             }
+            Self::Bluetooth(BluetoothCommand::Connect { .. }) => BLUETOOTH_LINK_WAIT,
             Self::Camera(
                 CameraCommand::CapturePhoto { .. } | CameraCommand::CaptureVideo { .. },
             ) => CAMERA_CAPTURE_WAIT,

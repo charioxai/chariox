@@ -30,10 +30,15 @@ impl DeviceEnvironment {
 pub(crate) mod connectivity_guard;
 #[path = "lock.rs"]
 pub(crate) mod lock;
+#[path = "pairing.rs"]
+mod pairing;
 #[path = "panel.rs"]
 mod panel;
 #[path = "phone_number.rs"]
 mod phone_number;
+pub(crate) use pairing::{
+    PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT,
+};
 pub(crate) use panel::{Followed, PanelWatch};
 
 pub(crate) fn same_phone_number(one: &str, other: &str) -> bool {
@@ -148,6 +153,18 @@ impl DeviceServices {
         &self,
         command: DeviceCommand,
         _password: impl FnOnce(String, Option<String>) -> F,
+    ) -> Result<DeviceResult, DaemonError>
+    where
+        F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
+    {
+        self.handle(command).await
+    }
+
+    pub(crate) async fn handle_asking<F>(
+        &self,
+        command: DeviceCommand,
+        _password: impl FnOnce(String, Option<String>) -> F,
+        _pairing: Option<PairingAsker>,
     ) -> Result<DeviceResult, DaemonError>
     where
         F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,

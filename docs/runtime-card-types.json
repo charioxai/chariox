@@ -153,7 +153,15 @@
       "connectivity_state_airplane_on": "airplane mode on",
       "connectivity_state_multiple": "connectivity off",
       "connectivity_summary_remote": "A remote session changed connectivity on this machine.",
-      "connectivity_summary_agent": "{actor} changed connectivity on this machine."
+      "connectivity_summary_agent": "{actor} changed connectivity on this machine.",
+      "bluetooth_pair_title": "Pair {device}?",
+      "bluetooth_pair_message": "An agent asks to pair {device} with this machine.",
+      "bluetooth_pair_compare": "Check that {device} shows {code}.",
+      "bluetooth_pair_type": "Type {code} on {device}, then press Enter.",
+      "bluetooth_pair_enter": "Enter the code {device} shows.",
+      "bluetooth_pair_code_label": "Code",
+      "bluetooth_pair_allow": "Pair",
+      "bluetooth_pair_deny": "Don't pair"
     }
   },
   {
