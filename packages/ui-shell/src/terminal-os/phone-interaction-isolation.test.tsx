@@ -5340,9 +5340,14 @@ test("1394 Wave 63: PhoneModelSheet is memoized, skips Frame-1 scrim inline styl
 
   const shellHost = document.createElement("div")
   shellHost.className = "terminal-os"
+  shellHost.style.setProperty("--phone-status-height", "28px")
   shellHost.innerHTML = `<div class="shell"></div>`
   document.body.appendChild(shellHost)
   const shellEl = shellHost.querySelector<HTMLElement>(".shell")!
+  const prevInnerHeight = window.innerHeight
+  const fullHeight = prevInnerHeight
+  let shellRectHeight = fullHeight - 28
+  shellEl.getBoundingClientRect = () => ({ top: 28, left: 0, right: 412, bottom: 28 + shellRectHeight, width: 412, height: shellRectHeight, x: 0, y: 28, toJSON: () => ({}) }) as DOMRect
   const mountNode = document.createElement("div")
   document.body.appendChild(mountNode)
   const root = createRoot(mountNode)
@@ -5350,6 +5355,7 @@ test("1394 Wave 63: PhoneModelSheet is memoized, skips Frame-1 scrim inline styl
     await act(async () => root.unmount())
     mountNode.remove()
     shellHost.remove()
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: prevInnerHeight })
     Object.defineProperty(window, "visualViewport", { configurable: true, value: prevVV })
   })
 
@@ -5391,31 +5397,74 @@ test("1394 Wave 63: PhoneModelSheet is memoized, skips Frame-1 scrim inline styl
   const closeBtn = shellEl.querySelector<HTMLButtonElement>('[data-action="close-phone-model-sheet"]')!
   assert.ok(scrim && body && accessRow && closeBtn)
   assert.equal(scrollPassive, true, "visualViewport scroll listener must be passive")
-  assert.equal(scrim.style.height, "", "default visualViewport must skip Frame-1 inline scrim height writes")
+  assert.equal(scrim.style.height, "", "default unheld shell matching visualViewport must skip Frame-1 inline scrim height writes")
 
-  // When OS keyboard shrinks visualViewport, inline scrim geometry applies and clears again on dismiss.
+  // 1) resizes-visual: OS keyboard shrinks only visualViewport.height -> scrim fits above keyboard and clears on dismiss.
   vvState.height = 460
   for (const fn of listeners.get("resize") ?? []) fn(new window.Event("resize"))
-  assert.equal(scrim.style.height, "460px", "shrunk visualViewport must size scrim above keyboard")
-  vvState.height = window.innerHeight
+  assert.equal(scrim.style.height, "432px", "resizes-visual shrunk visualViewport must size scrim above keyboard minus status bar")
+  vvState.height = fullHeight
   for (const fn of listeners.get("resize") ?? []) fn(new window.Event("resize"))
   assert.equal(scrim.style.height, "", "restored visualViewport must clear inline scrim height")
 
+  // 2) kiosk resizes-content: BOTH innerHeight and visualViewport.height shrink equally with offsetTop === 0 while .terminal-os/.shell stays held.
+  shellHost.style.bottom = "auto"
+  shellHost.style.height = `${fullHeight}px`
+  Object.defineProperty(window, "innerHeight", { configurable: true, value: 460 })
+  vvState.height = 460
+  vvState.offsetTop = 0
+  window.dispatchEvent(new window.Event("resize"))
+  assert.equal(scrim.style.top, "0px", "held-shell resizes-content shrink must pin scrim top inside .shell")
+  assert.equal(scrim.style.bottom, "auto", "held-shell resizes-content shrink must override bottom: 0")
+  assert.equal(scrim.style.height, "432px", "held-shell resizes-content shrink must size scrim to visible viewport height above keyboard")
+
+  // Even when a fresh PhoneModelSheet mounts while the shell is ALREADY held at pre-keyboard height, Frame 1 must fit immediately.
+  await act(async () => root.render(<></>))
+  await act(async () => root.render(
+    <PhoneModelSheet
+      mode="newRoom"
+      host={shellEl}
+      navigator={navigator}
+      kernel={"k1" as never}
+      selection={{ kernel: "k1" as never, picks: {} }}
+      change={() => {}}
+      picked={() => {}}
+      openNewRoom={() => {}}
+      onClose={() => { closed += 1 }}
+    />,
+  ))
+  const remountedScrim = shellEl.querySelector<HTMLElement>("[data-phone-model-sheet-scrim]")!
+  assert.equal(remountedScrim.style.height, "432px", "fresh PhoneModelSheet mounted inside an already-held shell must fit scrim on Frame 1")
+
+  // Even without inline host height, a held containing block rect taller than the visible viewport keeps scrim fitted on resize.
+  shellHost.style.removeProperty("bottom")
+  shellHost.style.removeProperty("height")
+  window.dispatchEvent(new window.Event("resize"))
+  assert.equal(remountedScrim.style.height, "432px", "containing block rect taller than shrunk viewport must keep scrim fitted")
+
+  // Restoring both viewport heights so the containing block matches the visible area clears inline scrim geometry cleanly.
+  Object.defineProperty(window, "innerHeight", { configurable: true, value: fullHeight })
+  vvState.height = fullHeight
+  window.dispatchEvent(new window.Event("resize"))
+  assert.equal(remountedScrim.style.height, "", "releasing held shell and restoring viewport must clear inline scrim height")
+
+  const activeBody = shellEl.querySelector<HTMLElement>(".phone-model-sheet-body")!
+  const activeAccessRow = shellEl.querySelector<HTMLButtonElement>('[data-sheet-setting="access"]')!
   // Scrolling .phone-model-sheet-body cancels fast-tap; clean tap opens sub-view and Back/Close fast-tap cleanly.
   let bodyScrollTop = 0
-  Object.defineProperty(body, "scrollTop", { configurable: true, get: () => bodyScrollTop, set: v => { bodyScrollTop = v } })
+  Object.defineProperty(activeBody, "scrollTop", { configurable: true, get: () => bodyScrollTop, set: v => { bodyScrollTop = v } })
   let prevented = false
   await act(async () => {
-    fireTouch(accessRow, "touchstart", 160, 400, 171)
+    fireTouch(activeAccessRow, "touchstart", 160, 400, 171)
     bodyScrollTop = 30
-    prevented = fireTouch(accessRow, "touchend", 160, 400, 171)
+    prevented = fireTouch(activeAccessRow, "touchend", 160, 400, 171)
   })
   assert.equal(prevented, false, "scrolling .phone-model-sheet-body must cancel row fast tap")
   assert.equal(shellEl.querySelector('[data-action="back-phone-model-sheet"]'), null)
 
   await act(async () => {
-    fireTouch(accessRow, "touchstart", 160, 400, 172)
-    prevented = fireTouch(accessRow, "touchend", 161, 401, 172)
+    fireTouch(activeAccessRow, "touchstart", 160, 400, 172)
+    prevented = fireTouch(activeAccessRow, "touchend", 161, 401, 172)
   })
   assert.equal(prevented, true, "PhoneModelSheet setting row must fast-tap on clean touchend")
   const backBtn = shellEl.querySelector<HTMLButtonElement>('[data-action="back-phone-model-sheet"]')!

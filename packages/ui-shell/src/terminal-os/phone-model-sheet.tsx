@@ -445,11 +445,17 @@ function SheetBody({
 
   // Size the fixed scrim directly to the visual viewport so the bottom-aligned sheet (and its workspace path input) stays above
   // the on-screen keyboard under both resizes-visual and kiosk resizes-content (where .shell has contain: layout and .terminal-os
-  // stays locked at its pre-keyboard height). Skip redundant Frame-1 inline writes when visualViewport matches the CSS default (Row 1394).
+  // stays locked at its pre-keyboard height). Skip redundant Frame-1 inline writes only when the actual containing block matches
+  // the visible area (Row 1394).
   useLayoutEffect(() => {
     const scrim = scrimRef.current
     const view = scrim?.ownerDocument.defaultView, viewport = view?.visualViewport
     if (!scrim || !view || !viewport) return
+    const hostEl = scrim.closest<HTMLElement>(".terminal-os")
+    const shellEl = scrim.closest<HTMLElement>(".shell")
+    const containingBlock = shellEl ?? hostEl
+    let baselineWidth = view.innerWidth
+    let baselineHeight = view.innerHeight
     let fitted = false
     const clear = () => {
       if (!fitted) return
@@ -459,15 +465,34 @@ function SheetBody({
       scrim.style.removeProperty("height")
     }
     const fit = () => {
-      if (viewport.offsetTop <= 0 && Math.abs(viewport.height - view.innerHeight) <= 1) {
+      if (view.innerWidth !== baselineWidth) {
+        baselineWidth = view.innerWidth
+        baselineHeight = view.innerHeight
+      } else if (view.innerHeight > baselineHeight) {
+        baselineHeight = view.innerHeight
+      }
+      const inlineStatus = hostEl?.style.getPropertyValue("--phone-status-height")
+      const status = parseFloat(inlineStatus || (hostEl ? "" : view.getComputedStyle(scrim).getPropertyValue("--phone-status-height"))) || 0
+      const top = shellEl ? Math.max(0, viewport.offsetTop - status) : Math.max(status, viewport.offsetTop)
+      const height = Math.max(0, viewport.height - Math.max(0, status - viewport.offsetTop))
+      const expectedBlockHeight = shellEl ? height : viewport.height
+      const heldHostHeight = parseFloat(hostEl?.style.height || "") || 0
+      const blockHeight = containingBlock ? containingBlock.getBoundingClientRect().height : 0
+      const hostHeldMismatch = heldHostHeight > 0 && Math.abs(heldHostHeight - viewport.height) > 1
+      const blockMismatch = blockHeight > 0 && Math.abs(blockHeight - expectedBlockHeight) > 1
+      const viewportShrunk = view.innerHeight < baselineHeight - 1
+      const statusCoveredByCss = status === 0 || shellEl !== null || hostEl?.getAttribute("data-phone-status-bar") === "true"
+      if (
+        viewport.offsetTop <= 0
+        && Math.abs(viewport.height - view.innerHeight) <= 1
+        && !hostHeldMismatch
+        && !blockMismatch
+        && !viewportShrunk
+        && statusCoveredByCss
+      ) {
         clear()
         return
       }
-      const hostEl = scrim.closest<HTMLElement>(".terminal-os")
-      const inlineStatus = hostEl?.style.getPropertyValue("--phone-status-height")
-      const status = parseFloat(inlineStatus || (hostEl ? "" : view.getComputedStyle(scrim).getPropertyValue("--phone-status-height"))) || 0
-      const top = scrim.closest(".shell") ? Math.max(0, viewport.offsetTop - status) : Math.max(status, viewport.offsetTop)
-      const height = Math.max(0, viewport.height - Math.max(0, status - viewport.offsetTop))
       scrim.style.top = top + "px"
       scrim.style.bottom = "auto"
       scrim.style.height = height + "px"
