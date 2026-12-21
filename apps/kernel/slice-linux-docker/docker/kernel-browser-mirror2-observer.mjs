@@ -2335,9 +2335,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       style.transform !== 'none' || style.perspective !== 'none' || style.filter !== 'none' ||
       style.backdropFilter !== 'none' || style.rotate !== 'none' || style.scale !== 'none' || style.translate !== 'none' ||
       /\b(?:paint|layout|strict|content)\b/.test(style.contain || '') ||
-      /\b(?:transform|perspective|filter|backdrop-filter|rotate|scale|translate)\b/.test(style.willChange || '') ||
+      /(?:^|[\s,])(?:transform|perspective|filter|backdrop-filter|rotate|scale|translate|contain)(?=$|[\s,])/.test(style.willChange || '') ||
       style.contentVisibility === 'auto' || style.contentVisibility === 'hidden';
-    const topLayer = el => { try { return el.matches(':modal, :popover-open'); } catch { return false; } };
+    const topLayer = el => { try { return el.matches(':modal, :popover-open, :fullscreen'); } catch { return false; } };
     const clip = (node, x, y, nearest = false) => {
       const into = (value, low, high) => value >= low && value < high ? value : nearest ? Math.min(Math.max(value, low), high - 1) : null;
       for (let view = node.ownerDocument.defaultView; ; view = view.parent) {

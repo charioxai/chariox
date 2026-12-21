@@ -4359,3 +4359,75 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: observer point/clip distinguishes will-change token boundaries, will-change:contain, and :fullscreen top-layer escape', () => mirrored(
+  `<style>
+    body { margin: 0; }
+    .wrap { margin: 20px; width: 200px; height: 60px; overflow: hidden; }
+    .fixedBtn { position: fixed; left: 320px; top: 40px; width: 100px; height: 30px; }
+    .absBtn { position: absolute; left: 320px; top: 120px; width: 100px; height: 30px; }
+  </style>
+  <div class="wrap" style="will-change: transform-origin"><button id="bOrigin" class="fixedBtn">Origin</button></div>
+  <div class="wrap" style="will-change: perspective-origin"><button id="bPersp" class="absBtn">Persp</button></div>
+  <div class="wrap" style="will-change: contain-intrinsic-size"><button id="bCis" class="fixedBtn" style="top: 80px">Cis</button></div>
+  <div class="wrap" style="will-change: opacity, contain"><button id="bContain" class="fixedBtn">Contain</button></div>
+  <div id="fsWrap" style="position: relative; overflow: hidden; transform: translateZ(0); width: 100px; height: 50px; margin-left: 20px">
+    <div id="fsBox" style="width: 100px; height: 50px; background: #222">
+      <button id="fsBtn" style="position: absolute; left: 500px; top: 300px; width: 100px; height: 40px">FS</button>
+    </div>
+  </div>`,
+  async ({ next, host, subscription_id, tab_id }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = host.tabs.get(tab_id);
+    const probePoint = (id, x, y) => host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      const el = document.getElementById(${JSON.stringify(id)});
+      const nodeId = obs.idOfNode.call(el);
+      try {
+        return { ok: true, pt: obs.point({ node_id: nodeId, x: ${x}, y: ${y} }) };
+      } catch (error) {
+        return { ok: false, message: String(error?.message || error) };
+      }
+    })()`);
+
+    // 1) Hyphenated will-change tokens must NOT trap fixed/absolute children.
+    const rOrigin = await probePoint('bOrigin', 50, 15);
+    assert.equal(rOrigin.ok, true, `will-change:transform-origin must not clip fixed child: ${rOrigin.message}`);
+    assert.deepEqual([rOrigin.pt.x, rOrigin.pt.y], [370, 55]);
+
+    const rPersp = await probePoint('bPersp', 50, 15);
+    assert.equal(rPersp.ok, true, `will-change:perspective-origin must not clip absolute child: ${rPersp.message}`);
+    assert.deepEqual([rPersp.pt.x, rPersp.pt.y], [370, 135]);
+
+    const rCis = await probePoint('bCis', 50, 15);
+    assert.equal(rCis.ok, true, `will-change:contain-intrinsic-size must not clip fixed child: ${rCis.message}`);
+    assert.deepEqual([rCis.pt.x, rCis.pt.y], [370, 95]);
+
+    // 2) will-change:contain DOES establish a fixed containing block and clips outside overflow:hidden.
+    const rContain = await probePoint('bContain', 50, 15);
+    assert.equal(rContain.ok, false, 'will-change:contain must clip fixed child outside overflow:hidden');
+    assert.match(rContain.message, /mirror2 offscreen node/);
+
+    // 3) Before fullscreen, #fsBtn is clipped by #fsWrap (100x50 overflow:hidden).
+    const rFsBefore = await probePoint('fsBtn', 50, 20);
+    assert.equal(rFsBefore.ok, false, 'before fullscreen, #fsBtn must stay clipped by #fsWrap');
+    assert.match(rFsBefore.message, /mirror2 offscreen node/);
+
+    // 4) Enter real fullscreen via CDP userGesture -> #fsBtn escapes #fsWrap clip.
+    const { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
+    const fsEnter = await connection.send('Runtime.evaluate', {
+      expression: `(async () => { const b = document.getElementById('fsBox'); await b.requestFullscreen(); return document.fullscreenElement?.id || null; })()`,
+      awaitPromise: true,
+      returnByValue: true,
+      userGesture: true,
+    }, sessionId);
+    assert.equal(fsEnter.exceptionDetails, undefined);
+    assert.equal(fsEnter.result.value, 'fsBox', 'real Fullscreen API entered #fsBox');
+
+    const rFsAfter = await probePoint('fsBtn', 50, 20);
+    assert.equal(rFsAfter.ok, true, `fullscreen descendant must escape ancestor overflow:hidden: ${rFsAfter.message}`);
+    assert.deepEqual([rFsAfter.pt.x, rFsAfter.pt.y], [550, 320]);
+  },
+  {},
+));
