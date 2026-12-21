@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { randomBytes, createHmac } from "node:crypto"
+import { randomBytes } from "node:crypto"
 import { mkdtemp, rm, stat, readdir } from "node:fs/promises"
 import { createServer } from "node:net"
 import { createServer as createHttpServer } from "node:http"
@@ -20,11 +22,10 @@ async function until(check, description) { const deadline=Date.now()+20_000; whi
 const env = Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith("CHARIOX_")))
 const kernelRoot = join(root,"kernel"), clientRoot=join(root,"client")
 const relayPort=await freePort(), kernelPort=await freePort(), mcpPort=await freePort(), operatorToken=randomBytes(32).toString("base64url")
-const scoped=process.argv.includes("--scoped"), issuerSecret=randomBytes(32).toString("base64url")
+const testIssuer=relayTestIssuer({audience:`ws://127.0.0.1:${relayPort}`,realms:"fixture-realm"})
+const scoped=process.argv.includes("--scoped")
 function scopedToken(subject,kind,actions) {
-  const head=Buffer.from(JSON.stringify({alg:"HS256",typ:"JWT"})).toString("base64url")
-  const claims=Buffer.from(JSON.stringify({iss:"fixture-operator",sub:subject,subject_kind:kind,realm_id:"fixture-realm",allowed_actions:actions,allowed_targets:null,iat:Math.floor(Date.now()/1000)-1,exp:Math.floor(Number.MAX_SAFE_INTEGER/1000),jti:randomBytes(16).toString("hex")})).toString("base64url")
-  const input=`${head}.${claims}`;return `${input}.${createHmac("sha256",issuerSecret).update(input).digest("base64url")}`
+  return testIssuer.sign({iss:"fixture-operator",sub:subject,subject_kind:kind,realm_id:"fixture-realm",allowed_actions:actions,allowed_targets:null,iat:Math.floor(Date.now()/1000)-1,exp:Math.floor(Number.MAX_SAFE_INTEGER/1000),jti:randomBytes(16).toString("hex")})
 }
 const kernelToken=scoped?scopedToken("fixture-self-host","kernel",["daemon.register","daemon.heartbeat","peer.request","peer.event"]):operatorToken
 const clientToken=scoped?scopedToken("operator-terminal","client",["client.metadata.read","client.connect","packet.route"]):operatorToken
@@ -37,7 +38,7 @@ function start(binary, options) {
 }
 const kernelEnv={CHARIOX_HOME:kernelRoot,...(scoped?{CHARIOX_DAEMON_ID:"fixture-self-host"}:{}),CHARIOX_KERNEL_PORT:String(kernelPort),CHARIOX_MCP_PORT:String(mcpPort),CHARIOX_RELAY_URL:relayUrl,CHARIOX_RELAY_TOKEN:kernelToken,CHARIOX_CLOUD_RELAY_API_URL:`http://127.0.0.1:${cloudTrap.address().port}`}
 try {
-  start("chariox-relay",{CHARIOX_HOME:join(root,"relay"),CHARIOX_RELAY_PORT:String(relayPort),...(scoped?{CHARIOX_RELAY_SCOPED_ISSUER:"fixture-operator",CHARIOX_RELAY_SCOPED_HMAC_SECRET:issuerSecret}:{CHARIOX_RELAY_TOKEN:operatorToken})})
+  start("chariox-relay",{CHARIOX_HOME:join(root,"relay"),CHARIOX_RELAY_PORT:String(relayPort),...(scoped?{CHARIOX_RELAY_SCOPED_ISSUER:"fixture-operator",...testIssuer.env}:{CHARIOX_RELAY_TOKEN:operatorToken})})
   start("chariox-kernel",kernelEnv)
   const local=new LocalIpcClient(localUrl,{localAuthEnvironment:kernelEnv,controlRequestRetryDeadlineMs:2_000,controlResponseStallMs:3_000}); clients.push(local)
   await until(async()=>{try { const status=await local.send({RelayStatus:null});return status.RelayStatus?.status?.connected } catch {return false}},"kernel live relay registration")

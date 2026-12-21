@@ -1,5 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 import { spawn } from 'node:child_process'
-import { createHmac } from 'node:crypto'
 import { mkdir, rm, symlink } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -61,16 +62,11 @@ const DEFAULT_WORKTREE = repoRoot
 const DEFAULT_TIMEOUT_MS = 180_000
 const DEFAULT_POLL_MS = 1_000
 const RELAY_ISSUER = 'chariox-relay-runtime-drill'
-const RELAY_SECRET = 'chariox-relay-runtime-drill-secret'
+const testIssuer = relayTestIssuer()
 const RELAY_REALM = 'relay-runtime-drill'
 
-function base64url(input) {
-  return Buffer.from(input).toString('base64url')
-}
-
 function signRelayToken(claims) {
-  const header = base64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))
-  const payload = base64url(JSON.stringify({
+  return testIssuer.sign({
     iss: claims.issuer,
     sub: claims.subject,
     subject_kind: claims.subject_kind,
@@ -88,10 +84,7 @@ function signRelayToken(claims) {
     client_id: claims.client_id,
     public_key_thumbprint: claims.public_key_thumbprint,
     entitlements_version: claims.entitlements_version,
-  }))
-  const signingInput = `${header}.${payload}`
-  const signature = createHmac('sha256', RELAY_SECRET).update(signingInput).digest('base64url')
-  return `${signingInput}.${signature}`
+  })
 }
 
 function relayActionName(action) {
@@ -200,7 +193,7 @@ export function makeChildrenEnv(ports, rootDir) {
       CHARIOX_RELAY_HOST: '127.0.0.1',
       CHARIOX_RELAY_PORT: String(ports.relayPort),
       CHARIOX_RELAY_SCOPED_ISSUER: RELAY_ISSUER,
-      CHARIOX_RELAY_SCOPED_HMAC_SECRET: RELAY_SECRET,
+      ...testIssuer.env,
     },
     daemonEnv: {
       ...process.env,

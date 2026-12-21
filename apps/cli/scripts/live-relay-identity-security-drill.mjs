@@ -1,7 +1,9 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 import { spawnOwned, signalOwnedProcessGroup, signalOwnedProcess } from "../../kernel/slice-linux-docker/owned-process-signals.mjs"
 
-import { createHash, createHmac, generateKeyPairSync, sign } from "node:crypto"
+import { createHash, generateKeyPairSync, sign } from "node:crypto"
 import { access, chmod, mkdir, writeFile } from "node:fs/promises"
 import { constants as fsConstants } from "node:fs"
 import net from "node:net"
@@ -16,7 +18,7 @@ import { bounded } from "./lib/local-rust-fault-drill-runtime.mjs"
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(scriptDir, "..", "..", "..")
 const issuer = "chariox-cloud-drill"
-const signingSecret = "relay-identity-drill-secret"
+const testIssuer = relayTestIssuer()
 const defaultCargoTarget = path.join(os.homedir(), ".chariox", "dev", "browser-computer-use", "cargo-target")
 const defaultRelayBinary = process.env.CHARIOX_RELAY_IDENTITY_BINARY
   ?? path.join(process.env.CARGO_TARGET_DIR ?? defaultCargoTarget, "debug", "chariox-relay")
@@ -98,13 +100,8 @@ function defaultReportPath(now = new Date()) {
   )
 }
 
-function base64url(input) {
-  return Buffer.from(input).toString("base64url")
-}
-
 function signToken(tokenClaims) {
-  const header = base64url(JSON.stringify({ alg: "HS256", typ: "JWT" }))
-  const payload = base64url(JSON.stringify({
+  return testIssuer.sign({
     iss: tokenClaims.issuer,
     sub: tokenClaims.subject,
     subject_kind: tokenClaims.subject_kind,
@@ -122,10 +119,7 @@ function signToken(tokenClaims) {
     client_id: tokenClaims.client_id,
     public_key_thumbprint: tokenClaims.public_key_thumbprint,
     entitlements_version: tokenClaims.entitlements_version,
-  }))
-  const signingInput = `${header}.${payload}`
-  const signature = createHmac("sha256", signingSecret).update(signingInput).digest("base64url")
-  return `${signingInput}.${signature}`
+  })
 }
 
 function jwtActionName(action) {
@@ -542,7 +536,7 @@ async function main() {
         CHARIOX_RELAY_HOST: "127.0.0.1",
         CHARIOX_RELAY_PORT: String(port),
         CHARIOX_RELAY_SCOPED_ISSUER: issuer,
-        CHARIOX_RELAY_SCOPED_HMAC_SECRET: signingSecret,
+        ...testIssuer.env,
       },
       stdio: ["ignore", "ignore", "pipe"],
     })

@@ -1,7 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../../../scripts/lib/relay-test-issuer.mjs"
 import {createPrivateDrillRuntime,copyPrivateCredential,requireScopedProviderPath} from "./private-drill-runtime.mjs"
 import { publicRuntimeDiagnostic, publicProviderRun } from "../../../kernel/slice-linux-docker/docker/public-runtime-diagnostics.mjs"
 import { spawn } from "node:child_process"
-import { createHmac } from "node:crypto"
 import { createWriteStream, existsSync } from "node:fs"
 import { chmod, copyFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
@@ -43,7 +44,7 @@ export const DEFAULT_TIMEOUT_MS = 420_000
 export const DEFAULT_POLL_MS = 1_000
 export const DEFAULT_SLICE_BUILD_IMAGE_POLICY = process.env.CHARIOX_PROVIDER_THREAD_SLICE_BUILD_IMAGE ?? "always"
 export const RELAY_ISSUER = "chariox-provider-thread-transfer-drill"
-export const RELAY_SECRET = "chariox-provider-thread-transfer-drill-secret"
+export const testIssuer = relayTestIssuer()
 export const RELAY_REALM = "provider-thread-transfer-drill"
 
 function resolveBinaryPath(crateName, binName) {
@@ -237,14 +238,8 @@ export function providerEffort(provider) {
   return "low"
 }
 
-function base64url(input) {
-  return Buffer.from(input).toString("base64url")
-}
-
 export function signRelayToken(claims) {
-  const payload = base64url(JSON.stringify(claims))
-  const signature = createHmac("sha256", RELAY_SECRET).update(payload).digest("base64url")
-  return `chariox-scoped-v1.${payload}.${signature}`
+  return testIssuer.issue(claims)
 }
 
 export function relayClaims({ subject, subjectKind, actions, userId = "local", targets = null }) {

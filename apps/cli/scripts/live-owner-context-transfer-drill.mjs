@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-05/MP-08/MP-10/MP-11: real kernels, scoped local relay, CLI copy and TUI review.
 // Cloud is a loopback control-plane fixture; hosted Cloud/web acceptance is separate.
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 import assert from 'node:assert/strict'
-import { createHash, createHmac, randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import net from 'node:net'
 import path from 'node:path'
@@ -21,7 +23,8 @@ for (const key of Object.keys(baseEnv)) if (key.startsWith('CHARIOX_')) delete b
 const children = []
 const samples = []
 const steps = []
-const secrets = [randomBytes(32).toString('hex')]
+const secrets = []
+const testIssuer = relayTestIssuer()
 const issuer = 'byomctx-owner-drill', realm = 'byomctx-owner-realm', user = 'byomctx-owner', account = 'byomctx-account'
 const ownerProfiles = new Map(), tickets = new Map(), bindings = new Map(), presences = new Map(), deviceEnrollments = new Map()
 const legacyLocal = mode.startsWith('legacy-local-')
@@ -103,15 +106,13 @@ async function capture(name) {
   return snapshot
 }
 function jwt(body) {
-  const encode=value=>Buffer.from(JSON.stringify(value)).toString('base64url')
   const now=Math.floor(Date.now()/1000)
   const claims={iss:issuer,sub:body.subject,subject_kind:body.subjectKind,realm_id:realm,
     allowed_actions:body.allowedActions??['daemon.register','daemon.heartbeat','packet.route','peer.request','peer.event','client.metadata.read','client.connect'],
     allowed_targets:body.allowedTargets??null,iat:now-1,exp:now+3600,jti:randomBytes(12).toString('hex'),account_id:account,
     organization_id:null,user_id:user,device_id:body.subject,machine_id:body.machineId,client_id:null,
     public_key_thumbprint:body.publicKeyThumbprint,entitlements_version:'drill'}
-  const data=encode({alg:'HS256',typ:'JWT'})+'.'+encode(claims)
-  return data+'.'+createHmac('sha256',secrets[0]).update(data).digest('base64url')
+  return testIssuer.sign(claims)
 }
 async function handleCloud(req,res) {
   try {
@@ -232,7 +233,7 @@ try {
   cloud=createServer((req,res)=>{void handleCloud(req,res)})
   await new Promise(r=>cloud.listen(0,'127.0.0.1',r));cloudUrl=`http://127.0.0.1:${cloud.address().port}`
   const rp=await port();relayUrl=`ws://127.0.0.1:${rp}`
-  const relay=start('relay',path.join(binaryDir,'chariox-relay'),[],{...baseEnv,CHARIOX_RELAY_HOST:'127.0.0.1',CHARIOX_RELAY_PORT:String(rp),CHARIOX_RELAY_SCOPED_ISSUER:issuer,CHARIOX_RELAY_SCOPED_HMAC_SECRET:secrets[0]});relay.stdin.end()
+  const relay=start('relay',path.join(binaryDir,'chariox-relay'),[],{...baseEnv,CHARIOX_RELAY_HOST:'127.0.0.1',CHARIOX_RELAY_PORT:String(rp),CHARIOX_RELAY_SCOPED_ISSUER:issuer,...testIssuer.env});relay.stdin.end()
   source=await kernel('source',!legacyLocal);target=await kernel('target')
   await until(()=>presences.get(target.identity.kernelId)?.metadata?.relay_public_key,'target public presence')
   const workspace=path.join(workRoot,'source-project');await mkdir(workspace)

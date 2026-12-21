@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import { spawn } from "node:child_process"
 import path from "node:path"
 import { waitForTcpPort } from "./drill-runtime-helpers.mjs"
@@ -168,7 +169,7 @@ export async function startRemoteHomeExtensionRemoteKernelRelay({
   sharedRelayToken,
   collab,
   issuer,
-  secret,
+  testIssuer,
   remoteRoot,
 }) {
   await assertRemoteRelayPortFree(options, relayPort)
@@ -181,7 +182,7 @@ export async function startRemoteHomeExtensionRemoteKernelRelay({
     CHARIOX_RELAY_TOKEN: sharedRelayToken,
     ...(collab ? {
       CHARIOX_RELAY_SCOPED_ISSUER: issuer,
-      CHARIOX_RELAY_SCOPED_HMAC_SECRET: secret,
+      ...testIssuer.env,
     } : {}),
   }, `echo $$ > ${shellQuote(relayPidFile)}; exec ./apps/relay/target/debug/chariox-relay`, { stdio: ["ignore", "ignore", "inherit"] })
   const tunnel = spawn("ssh", [

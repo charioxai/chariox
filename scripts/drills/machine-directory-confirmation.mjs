@@ -1,8 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Run against a built kernel and relay on a private builder. Only the Cloud directory is simulated.
 // node scripts/drills/machine-directory-confirmation.mjs <kernel> <relay> <lane-state-dir>
+import { relayTestIssuer } from "../lib/relay-test-issuer.mjs"
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { createHmac, randomBytes, randomUUID } from "node:crypto"
+import { randomUUID } from "node:crypto"
 import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync } from "node:fs"
 import { createServer } from "node:net"
 import { join, resolve } from "node:path"
@@ -18,7 +20,7 @@ const processes = []
 const clients = []
 const relayPort = await freePort()
 const realm = randomUUID()
-const secret = randomBytes(32).toString("base64url")
+const testIssuer = relayTestIssuer()
 const machineId = "dirconfirm-peer"
 const ownerMachineId = "dirconfirm-owner"
 let directoryMode = "full"
@@ -46,14 +48,11 @@ async function until(check, description) {
 
 function token(subject, kind, actions, thumbprint, targets) {
   const now = Math.floor(Date.now() / 1000)
-  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")
-  const claims = Buffer.from(JSON.stringify({
+  return testIssuer.sign({
     iss: realm, realm_id: realm, sub: subject, subject_kind: kind, user_id: "local",
     allowed_actions: actions, allowed_targets: targets ?? null, public_key_thumbprint: thumbprint,
     jti: randomUUID(), iat: now - 1, exp: now + 1800,
-  })).toString("base64url")
-  const input = `${header}.${claims}`
-  return `${input}.${createHmac("sha256", secret).update(input).digest("base64url")}`
+  })
 }
 
 function start(binary, label, env) {
@@ -150,7 +149,7 @@ function peer(rows) {
 try {
   start(relayBinary, "relay", {
     HOME: root, CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort),
-    CHARIOX_RELAY_SCOPED_ISSUER: realm, CHARIOX_RELAY_SCOPED_HMAC_SECRET: secret,
+    CHARIOX_RELAY_SCOPED_ISSUER: realm, ...testIssuer.env,
     CHARIOX_RELAY_STUN_ADDRESS: "off",
   })
   const config = await startOwnerCloud({

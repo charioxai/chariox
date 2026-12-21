@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 import { bindProviderMcpFixture, PROVIDER_MCP_FIXTURE_MODEL } from './lib/provider-mcp-fixture.mjs'
 import { publicRuntimeDiagnostic, publicProviderRun } from "../../kernel/slice-linux-docker/docker/public-runtime-diagnostics.mjs"
 import { execFile, spawn } from 'node:child_process'
@@ -31,7 +33,7 @@ const repoRoot = path.resolve(cliRoot, '..', '..')
 const realHomeDir = os.homedir()
 const execFileAsync = promisify(execFile)
 const RELAY_ISSUER = 'chariox-remote-home-extension-drill'
-const RELAY_SECRET = 'chariox-remote-home-extension-drill-secret'
+const testIssuer = relayTestIssuer()
 const RELAY_REALM = 'remote-home-extension-drill'
 
 function parseArgs(argv) {
@@ -352,7 +354,7 @@ async function main() {
   const workerDaemonId = `remote-home-extension-worker-${process.pid}`
   const { daemonToken, clientToken } = createRemoteHomeExtensionRelayTokenFactory({
     issuer: RELAY_ISSUER,
-    secret: RELAY_SECRET,
+    testIssuer,
     realm: RELAY_REALM,
   })
   const homeRelayToken = options.collab ? daemonToken(homeDaemonId, 'home-user') : sharedRelayToken
@@ -406,7 +408,7 @@ async function main() {
       CHARIOX_RELAY_TOKEN: sharedRelayToken,
       ...(options.collab ? {
         CHARIOX_RELAY_SCOPED_ISSUER: RELAY_ISSUER,
-        CHARIOX_RELAY_SCOPED_HMAC_SECRET: RELAY_SECRET,
+        ...testIssuer.env,
       } : {}),
     }
     if (options.remoteKernelWorker) {
@@ -422,7 +424,7 @@ async function main() {
         sharedRelayToken,
         collab: options.collab,
         issuer: RELAY_ISSUER,
-        secret: RELAY_SECRET,
+        testIssuer,
         remoteRoot,
       })
       relay = remoteKernelRelay.relay
@@ -623,7 +625,7 @@ async function main() {
           sharedRelayToken,
           collab: options.collab,
           issuer: RELAY_ISSUER,
-          secret: RELAY_SECRET,
+          testIssuer,
           remoteRoot,
         })
         relay = restartedRelay.relay

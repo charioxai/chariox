@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 import assert from 'node:assert/strict'
-import {createHash,createHmac} from 'node:crypto'
+import {createHash} from 'node:crypto'
 import {createServer} from 'node:http'
 import net from 'node:net'
 import {spawn} from 'node:child_process'
@@ -28,6 +30,7 @@ for (const outcome of ['reachable','unreachable','revoked']) test(`real kernel a
  const relay=new WebSocketServer({host:'127.0.0.1',port:0})
  await new Promise(r=>relay.once('listening',r))
  const relayUrl=`ws://127.0.0.1:${relay.address().port}`
+ const testIssuer=relayTestIssuer({audience:relayUrl})
  const calls=[],processes=[],locals=[],handles=[]
  let subjectExpiry,remote,bridgeError,authorizations=0,renewals=0
  const cloud=createServer(async(req,res)=>{
@@ -43,8 +46,7 @@ for (const outcome of ['reachable','unreachable','revoked']) test(`real kernel a
    if(outcome==='revoked'&&calls.length){calls.push({authority:'account',refused:true});res.writeHead(403,{'content-type':'application/json'});res.end(JSON.stringify({error:'identity_revoked',message:'synthetic client revoked'}));return}
    const exp=(Date.now()+(reachable?1500:5000))/1000
    const claims={sub:input.subject,client_id:input.clientId,subject_kind:'client',account_id:input.accountId,user_id:'fixture-owner',realm_id:input.realmId,session_id:input.sessionId,public_key_thumbprint:input.publicKeyThumbprint,allowed_actions:input.allowedActions??['client.connect','packet.route'],allowed_targets:input.allowedTargets,iat:Date.now()/1000,exp,...(input.machineId?{machine_id:input.machineId}:{})}
-   const data=`${Buffer.from('{"alg":"HS256","typ":"JWT"}').toString('base64url')}.${Buffer.from(JSON.stringify(claims)).toString('base64url')}`
-   const token=data+'.'+createHmac('sha256','synthetic-fixture-signing-secret').update(data).digest('base64url')
+   const token=testIssuer.sign({iss:"test-account",...claims})
    calls.push({authority:account?'account':'machine',claims,ttlMs:input.ttlMs})
    if(account&&!subjectExpiry)subjectExpiry=exp*1000
    res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({token,expiresAt:new Date(exp*1000).toISOString()}))

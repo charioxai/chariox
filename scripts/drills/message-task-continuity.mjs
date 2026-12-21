@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-09 / MP-10 / MP-11: messages preserve a real provider's original background job.
 // Run against an owned kernel binary and relay, with state/evidence outside the checkout:
 // node scripts/drills/message-task-continuity.mjs --kernel-binary <kernel> --relay-binary <relay>
@@ -6,8 +7,9 @@
 //   --model gpt-6-luna --mode held --seconds 1960 --age-hold yes
 // --mode active checks queued non-urgent delivery and an urgent steer during a foreground command.
 // Claude uses --provider claude --model <model> and CLAUDE_TOKEN_FILE for product enrollment.
+import { relayTestIssuer } from "../lib/relay-test-issuer.mjs"
 import { spawn, execFileSync } from "node:child_process"
-import { createHmac, createHash, randomBytes, randomUUID } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync, rmSync } from "node:fs"
 import { createServer } from "node:net"
 import { resolve, join } from "node:path"
@@ -45,12 +47,10 @@ const note = (name, data = {}) => {
 }
 const redact = text => String(text).replace(/sk-ant-[A-Za-z0-9_-]+/g, "<redacted>")
 const env = { PATH: process.env.PATH, NODE_OPTIONS: "--max-old-space-size=3072", IS_SANDBOX: "1", CHARIOX_ROOM_AGENT_TOOLS: "1", SHELL: "/bin/bash", ...(process.env.CHARIOX_CLAUDE_BIN ? {CHARIOX_CLAUDE_BIN:process.env.CHARIOX_CLAUDE_BIN} : {}) }
-const secret = randomBytes(32).toString("base64url"), issuer = `orch-${randomUUID()}`
+const testIssuer = relayTestIssuer(), issuer = `orch-${randomUUID()}`
 function token(subject, kind, actions, thumbprint, targets) {
-  const head = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")
-  const body = Buffer.from(JSON.stringify({ iss: issuer, sub: subject, subject_kind: kind, realm_id: issuer, allowed_actions: actions,
-    allowed_targets: targets ?? null, ...(thumbprint ? { public_key_thumbprint: thumbprint } : {}), iat: Math.floor(Date.now() / 1000) - 1, exp: Math.floor(Date.now() / 1000) + 7200, jti: randomUUID(), user_id: "local" })).toString("base64url")
-  return `${head}.${body}.${createHmac("sha256", secret).update(`${head}.${body}`).digest("base64url")}`
+  return testIssuer.sign({ iss: issuer, sub: subject, subject_kind: kind, realm_id: issuer, allowed_actions: actions,
+    allowed_targets: targets ?? null, ...(thumbprint ? { public_key_thumbprint: thumbprint } : {}), iat: Math.floor(Date.now() / 1000) - 1, exp: Math.floor(Date.now() / 1000) + 7200, jti: randomUUID(), user_id: "local" })
 }
 async function freePort() {
   const server = createServer()
@@ -133,7 +133,7 @@ async function main() {
   note("binaries",{kernel_sha256:createHash("sha256").update(readFileSync(binary)).digest("hex"),relay_sha256:createHash("sha256").update(readFileSync(relayBinary)).digest("hex")})
   const relayPort=await freePort()
   mkdirSync(join(root,'relay'),{recursive:true})
-  start(relayBinary,{HOME:root,CHARIOX_HOME:join(root,'relay'),CHARIOX_RELAY_HOST:'127.0.0.1',CHARIOX_RELAY_PORT:String(relayPort),CHARIOX_RELAY_SCOPED_ISSUER:issuer,CHARIOX_RELAY_SCOPED_HMAC_SECRET:secret},'relay')
+  start(relayBinary,{HOME:root,CHARIOX_HOME:join(root,'relay'),CHARIOX_RELAY_HOST:'127.0.0.1',CHARIOX_RELAY_PORT:String(relayPort),CHARIOX_RELAY_SCOPED_ISSUER:issuer,...testIssuer.env},'relay')
   a=await role('a')
   await a.rpc({ConfigureRelay:{relay_url:`ws://127.0.0.1:${relayPort}`,relay_token:token(a.status.daemon_id,'kernel',['daemon.register','daemon.heartbeat','packet.route','peer.request','peer.event'])}})
   await until(async()=>(await a.rpc({RelayStatus:null})).RelayStatus.status.connected,'relay connected')

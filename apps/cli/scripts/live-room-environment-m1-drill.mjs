@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: AGPL-3.0-only
 
+import { relayTestIssuer } from "../../../scripts/lib/relay-test-issuer.mjs"
 import { spawn } from "node:child_process"
-import { createHmac } from "node:crypto"
 import { createWriteStream } from "node:fs"
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createConnection } from "node:net"
@@ -16,7 +17,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(scriptDir, "..", "..", "..")
 const kernelClientRoot = path.join(repoRoot, "packages", "kernel-client")
 const RELAY_ISSUER = "chariox-room-environment-m1-drill"
-const RELAY_SECRET = "chariox-room-environment-m1-drill-secret"
+const testIssuer = relayTestIssuer()
 const RELAY_REALM = "room-environment-m1-drill"
 const machineMetadata = Object.freeze({
   platform: os.platform(),
@@ -79,14 +80,8 @@ function printHelp() {
   ].join("\n"))
 }
 
-function base64url(input) {
-  return Buffer.from(input).toString("base64url")
-}
-
 function signRelayToken(claims) {
-  const payload = base64url(JSON.stringify(claims))
-  const signature = createHmac("sha256", RELAY_SECRET).update(payload).digest("base64url")
-  return `chariox-scoped-v1.${payload}.${signature}`
+  return testIssuer.issue(claims)
 }
 
 function relayClaims({ subject, subjectKind, actions, userId, machineId = null }) {
@@ -488,7 +483,7 @@ async function main() {
       CHARIOX_RELAY_HOST: "127.0.0.1",
       CHARIOX_RELAY_PORT: String(ports.relay),
       CHARIOX_RELAY_SCOPED_ISSUER: RELAY_ISSUER,
-      CHARIOX_RELAY_SCOPED_HMAC_SECRET: RELAY_SECRET,
+      ...testIssuer.env,
     }, evidenceRoot)
     children.push(relay)
     relayListener = await waitForTcpListener("127.0.0.1", ports.relay, 15_000, relay)
