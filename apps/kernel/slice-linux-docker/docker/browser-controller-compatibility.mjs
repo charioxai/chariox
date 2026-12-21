@@ -57,7 +57,22 @@ export async function navigateBrowser({
 
 async function committedErrorPage(connection, sessionId, loaderId) {
   const { frameTree } = await connection.send("Page.getFrameTree", {}, sessionId);
-  return typeof loaderId === "string" && frameTree?.frame?.loaderId === loaderId && frameTree.frame.unreachableUrl !== undefined;
+  return typeof loaderId === "string" && loaderId.length > 0 && frameTree?.frame?.loaderId === loaderId && frameTree.frame.unreachableUrl !== undefined;
+}
+
+function sleepWithSignal(milliseconds, signal) {
+  assertNotCancelled(signal);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      try { assertNotCancelled(signal); } catch (error) { reject(error); }
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, milliseconds);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export async function waitForBrowserState({
@@ -68,13 +83,17 @@ export async function waitForBrowserState({
   kind,
   selector,
   timeoutMs,
+  signal,
   now = Date.now,
-  sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+  sleep = sleepWithSignal,
 }) {
+  assertNotCancelled(signal);
   const wait = normalizeWait(kind, selector, timeoutMs);
   const startedAt = now();
   while (true) {
+    assertNotCancelled(signal);
     await assertCurrentDocument(connection, sessionId, targetId, documentId);
+    assertNotCancelled(signal);
     const response = await connection.send(
       "Runtime.evaluate",
       {
@@ -84,6 +103,7 @@ export async function waitForBrowserState({
       },
       sessionId,
     );
+    assertNotCancelled(signal);
     if (response?.exceptionDetails) {
       throw new BrowserCompatibilityError(
         "browser_wait_invalid",
@@ -99,13 +119,14 @@ export async function waitForBrowserState({
         elapsed_ms: Math.max(0, now() - startedAt),
       };
     }
-    if (now() - startedAt >= wait.timeoutMs) {
+    const remaining = wait.timeoutMs - (now() - startedAt);
+    if (remaining <= 0) {
       throw new BrowserCompatibilityError(
         "browser_wait_timeout",
         `browser ${wait.kind} wait timed out after ${wait.timeoutMs}ms`,
       );
     }
-    await sleep(WAIT_POLL_INTERVAL_MS);
+    await sleep(Math.min(WAIT_POLL_INTERVAL_MS, remaining), signal);
   }
 }
 
@@ -186,7 +207,7 @@ function normalizeWait(kind, selector, timeoutMs) {
 
 async function assertCurrentDocument(connection, sessionId, targetId, documentId) {
   const frameTree = await connection.send("Page.getFrameTree", {}, sessionId);
-  if (frameTree?.frameTree?.frame?.loaderId !== documentId) {
+  if (typeof documentId !== "string" || !documentId || frameTree?.frameTree?.frame?.loaderId !== documentId) {
     throw new BrowserCompatibilityError(
       "stale_document_reference",
       `browser target ${JSON.stringify(targetId)} moved away from the requested document`,

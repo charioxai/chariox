@@ -173,3 +173,50 @@ test("row 1219: navigateBrowser accepts about:blank and rejects other about URLs
     );
   }
 });
+
+test("row 1449: browser.wait honors AbortSignal end-to-end and assertCurrentDocument rejects empty documentId", async () => {
+  const { BrowserCdpClient } = await import("./browser-controller-cdp.mjs");
+  const { handleBrowserControllerRequest } = await import("./browser-controller.mjs");
+
+  // Empty/undefined documentId must never match missing loaderId.
+  const emptyLoaderConn = {
+    send: async () => ({ frameTree: { frame: {} } }),
+  };
+  await assert.rejects(
+    waitForBrowserState({
+      connection: emptyLoaderConn,
+      sessionId: "session-a",
+      targetId: "target-a",
+      documentId: undefined,
+      kind: "idle",
+      timeoutMs: 200,
+    }),
+    (error) => error instanceof BrowserCompatibilityError && error.code === "stale_document_reference",
+  );
+
+  // Real BrowserCdpClient.wait + handleBrowserControllerRequest("browser.wait") must cancel promptly during polling sleep.
+  const connection = {
+    send: async (method) => {
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { loaderId: "loader-a" } } };
+      if (method === "Runtime.evaluate") return { result: { value: false } };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const client = new BrowserCdpClient({ cdpPort: 0 });
+  client.resolvePageTarget = async () => ({ connection, sessionId: "session-a" });
+  const abort = new AbortController();
+  setTimeout(() => abort.abort(), 30);
+  const started = Date.now();
+  const response = await handleBrowserControllerRequest(
+    {
+      id: 1,
+      method: "browser.wait",
+      params: { target_id: "target-a", document_id: "loader-a", kind: "idle", timeout_ms: 5000 },
+    },
+    { browser: client, signal: abort.signal },
+  );
+  const elapsed = Date.now() - started;
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, "browser_action_cancelled");
+  assert(elapsed < 1000, `cancelled browser.wait should settle promptly, took ${elapsed}ms`);
+});

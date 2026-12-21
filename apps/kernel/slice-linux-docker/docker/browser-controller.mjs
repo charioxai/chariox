@@ -130,7 +130,7 @@ async function handleBrowserControllerRequestInner(
     if (request.method === "browser.wait") {
       return successResponse(
         request.id,
-        await browser.wait(request.params),
+        await browser.wait(request.params, { signal }),
       );
     }
     if (request.method === "browser.dialog") {
