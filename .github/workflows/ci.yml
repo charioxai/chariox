@@ -199,14 +199,8 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Add swap for the kernel test build
+        if: github.event_name == 'pull_request'
         run: |
-          mem_total_gib=$(awk '/MemTotal:/{print int($2/1048576)}' /proc/meminfo)
-          if [ "$mem_total_gib" -ge 40 ]; then
-            echo "Runner has ${mem_total_gib} GiB RAM; skipping /mnt swap file."
-            free -h
-            df -h / /mnt
-            exit 0
-          fi
           mnt_avail_gib=$(df -Pm /mnt | awk 'NR==2 {print int($4/1024)}')
           target_reserve_gib=25
           swap_gib=24
@@ -369,18 +363,12 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Add swap for the kernel test build
+        if: github.event_name == 'pull_request'
         # MP-08/MP-10/L21: compiling chariox-kernel --lib --tests peaks near 33-36 GiB
         # resident (over 16 GiB RAM + 24 GiB swap headroom), and workspace+integration
         # writes ~17 GiB to target/ (near root / free space). Size /mnt swap up to 32 GiB
         # while reserving >= 25 GiB on /mnt for CARGO_TARGET_DIR so root / stays free.
         run: |
-          mem_total_gib=$(awk '/MemTotal:/{print int($2/1048576)}' /proc/meminfo)
-          if [ "$mem_total_gib" -ge 40 ]; then
-            echo "Runner has ${mem_total_gib} GiB RAM; skipping /mnt swap file."
-            free -h
-            df -h / /mnt
-            exit 0
-          fi
           mnt_avail_gib=$(df -Pm /mnt | awk 'NR==2 {print int($4/1024)}')
           target_reserve_gib=25
           swap_gib=24
@@ -439,10 +427,7 @@ jobs:
 
       - name: Install native display build dependencies
         # Clippy builds --all-features, which compiles the native-display C sources.
-        run: |
-          if ! command -v xvfb-run >/dev/null || ! command -v nasm >/dev/null || ! pkg-config --exists x11 xext xdamage xcomposite xtst x264 libwebp; then
-            sudo apt-get update && sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm pkg-config xz-utils
-          fi
+        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm pkg-config xz-utils
 
       - name: Build pinned LGPL FFmpeg display codec libraries
         run: |
