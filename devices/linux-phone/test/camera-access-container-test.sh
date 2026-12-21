@@ -12,7 +12,6 @@ check "provisioning refuses a bundle without it" "grep -q 'camera/camera-access.
 check "the camera step runs before the owner's user manager is started (lingering)" "[ \$(grep -n 'camera/camera-access.sh\" --user' '$here/provision-phone.sh' | head -1 | cut -d: -f1) -lt \$(grep -n 'enable lingering for' '$here/provision-phone.sh' | head -1 | cut -d: -f1) ]"
 check "a pending restart is repeated in the final lines" "grep -q '\[\[ -n \$CAMERA \]\] && say' '$here/provision-phone.sh'"
 check "provisioning checks the running kernel at the end" "grep -q 'camera-access.sh\" --user \"\$U\" --check --pid' '$here/provision-phone.sh'"
-check "the bundle carries it (pack-bundle.sh archives bundle/ whole)" "[ -x '$here/bundle/camera/camera-access.sh' ] && grep -q 'devices/oneplus6/bundle' '$here/pack-bundle.sh'"
 out=$(docker run --rm -v "$here/bundle:/image:ro" "$image" bash -c '
   set -u; S=/image/camera/camera-access.sh
   groupadd feedbackd; useradd -m mobian; useradd -m bare

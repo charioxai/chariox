@@ -4,7 +4,7 @@
 # dev lockdown back to the state before it; the keymap without Ctrl+Alt+Fn; GRUB's command line; autologin.sh
 # (greetd initial session, an existing encrypted keyring moved aside once); and shellcheck.
 # The image has a GRUB stand-in: /etc/default/grub, and an update-grub that writes /boot/grub/grub.cfg from it.
-#   devices/oneplus6/test/lockdown-container-test.sh        (needs docker; about 5 minutes the first time)
+#   devices/linux-phone/test/lockdown-container-test.sh     (needs docker; about 5 minutes the first time)
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 image=chariox-lockdown-test:trixie

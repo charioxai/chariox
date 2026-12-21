@@ -306,6 +306,9 @@ microphone and speaker.
 - On Linux phones (Mobian/OnePlus 6), the kernel integrates with ModemManager
   (`org.freedesktop.ModemManager1.Modem.Voice` / `Call`, via `mmcli` / D-Bus
   behind a `ModemBackend` trait) and bridges call audio through PipeWire.
+- Device-specific call audio comes from the device pack (`docs/DEVICE_SERVICE_V1.md`): the OnePlus 6 device pack's
+  manifest asks for the kernel's built-in q6 DSP bridge (`audio`: `builtin:qcom-q6-dsp`) and gives its card and
+  mixer names; its call-audio kernel modules come from the public SDM845 BSP. Without a pack the call audio is generic.
 - **Person's rules (`CallPolicy`)**: Inbound and outbound calls are governed by
   explicit kernel-enforced rules—allowed numbers/contacts, auto-answer vs ask
   the owner first, quiet hours, maximum call duration, and outbound call

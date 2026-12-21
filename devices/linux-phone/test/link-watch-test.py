@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Unit tests for devices/oneplus6/bundle/network/chariox-link-watch (row 1309): a fake clock and a fake NetworkManager."""
+"""Unit tests for devices/linux-phone/bundle/network/chariox-link-watch (row 1309): a fake clock and a fake NetworkManager."""
 import importlib.machinery
 import importlib.util
 import json

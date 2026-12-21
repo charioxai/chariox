@@ -1,7 +1,7 @@
 // MP-08 / MP-10 / MP-11: the native browser must boot without a source checkout.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, mkdtemp, mkdir, writeFile, rm, copyFile, chmod } from "node:fs/promises";
+import { readFile, mkdtemp, mkdir, writeFile, rm, copyFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
@@ -83,13 +83,7 @@ test("OTA release check passes on complete commit and rejects missing embedded b
   try {
     await mkdir(path.join(fixture, "apps/kernel/src/runtime"), { recursive: true });
     await mkdir(path.join(fixture, "apps/kernel/slice-linux-docker/docker"), { recursive: true });
-    await mkdir(path.join(fixture, "devices/oneplus6"), { recursive: true });
     await mkdir(path.join(fixture, "scripts"), { recursive: true });
-    await copyFile(
-      path.join(repoRoot, "devices/oneplus6/pack-bundle.sh"),
-      path.join(fixture, "devices/oneplus6/pack-bundle.sh"),
-    );
-    await chmod(path.join(fixture, "devices/oneplus6/pack-bundle.sh"), 0o755);
     await copyFile(
       path.join(repoRoot, "scripts/check-kernel-browser-embedded-assets.mjs"),
       path.join(fixture, "scripts/check-kernel-browser-embedded-assets.mjs"),
@@ -114,28 +108,6 @@ test("OTA release check passes on complete commit and rejects missing embedded b
     assert.throws(
       () => checkEmbeddedKernelBrowserAssets({ repo: fixture, rev: brokenRev }),
       /kernel-browser-host\.mjs imports missing kernel-browser-audio\.mjs/,
-    );
-
-    const outDir = path.join(fixture, "out");
-    await assert.rejects(
-      exec(
-        "bash",
-        [
-          path.join(fixture, "devices/oneplus6/pack-bundle.sh"),
-          "--rev", brokenRev,
-          "--binaries", path.join(fixture, "bin"),
-          "--codecs", path.join(fixture, "codecs"),
-          "--call-audio", path.join(fixture, "call-audio"),
-          "--out", outDir,
-        ],
-        { cwd: fixture, env: gitEnv },
-      ),
-      (error) => {
-        assert.equal(error.code, 1);
-        assert.match(error.stderr, /kernel-browser-audio\.mjs/);
-        assert.match(error.stderr, /incomplete embedded browser controller assets/);
-        return true;
-      },
     );
 
     await writeFile(

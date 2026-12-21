@@ -194,7 +194,7 @@ comes from the pack's data. The kernel's tests use fakes for every part: `device
 
 ## 7. The kiosk contract
 
-The kiosk session (phoc + squeekboard + Chromium, `devices/oneplus6/lockdown.sh` and `bundle/lockdown/`) is generic
+The kiosk session (phoc + squeekboard + Chromium, `devices/linux-phone/lockdown.sh` and `devices/linux-phone/bundle/lockdown/`) is generic
 Linux-phone code. Its interfaces with the kernel and the web app are part of this contract:
 
 - **Start URL parameters** (written by the kiosk launcher, read by `packages/ui-shell/src/terminal-os/kiosk-links.ts`):

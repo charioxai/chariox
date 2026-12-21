@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Unit tests for devices/oneplus6/bundle/network/chariox-cellular-failsafe."""
+"""Unit tests for devices/linux-phone/bundle/network/chariox-cellular-failsafe."""
 import importlib.machinery
 import importlib.util
 import json
