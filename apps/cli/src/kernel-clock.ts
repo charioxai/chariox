@@ -32,8 +32,11 @@ export function createKernelClock(read: () => Promise<number>, monotonicNow: () 
       try {
         const server = await read()
         const finished = monotonicNow()
-        if (!Number.isFinite(server) || server < 0) throw new Error("Kernel time is unavailable")
-        if (pending === request) anchor = { server: server + (finished - started) / 2, local: finished }
+        if (!Number.isFinite(server) || server < 0 || !Number.isFinite(started) || !Number.isFinite(finished)) {
+          throw new Error("Kernel time is unavailable")
+        }
+        const halfRtt = Math.max(0, finished - started) / 2
+        if (pending === request) anchor = { server: server + halfRtt, local: finished }
       } finally {
         if (pending === request) pending = null
       }
@@ -42,7 +45,7 @@ export function createKernelClock(read: () => Promise<number>, monotonicNow: () 
 }
 
 export function approvalCountdown(remainingMs: number | null | undefined): string {
-  if (remainingMs == null) return "Checking expiry…"
+  if (typeof remainingMs !== "number" || !Number.isFinite(remainingMs)) return "Checking expiry…"
   const seconds = Math.max(0, Math.ceil(remainingMs / 1_000))
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")} left`
 }
