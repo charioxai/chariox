@@ -2664,23 +2664,36 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // and placeholders of fields, and the text pseudo-elements generate (an icon font's glyphs). Bounded: past the
     // budget the rest of the text is not read.
     const textCodePoints = () => {
-      const seen = new Set(); let budget = 2_000_000;
+      const seen = new Set(), elements = []; let budget = 2_000_000;
       const take = text => { if (typeof text !== 'string') return; budget -= text.length; for (const char of text) seen.add(char.codePointAt(0)); };
       const visit = (node, depth) => {
         if (depth > DEPTH || budget <= 0) return;
         if (node.nodeType === 3) { take(node.data); return; }
         if (node.nodeType === 1) {
           if (['script', 'style', 'noscript', 'template'].includes(node.localName)) return;
-          if (node.localName === 'input' || node.localName === 'textarea') { take(node.value); take(node.placeholder); }
+          if (elements.length < 6000) elements.push(node);
+          if (node.localName === 'input' || node.localName === 'textarea') {
+            if (!secretElement(node)) {
+              if (node.localName === 'input' && node.type === 'password') { if (node.value) seen.add(0x2022); }
+              else if (node.localName !== 'input' || (node.type !== 'hidden' && node.type !== 'file')) take(node.value);
+            }
+            take(node.placeholder);
+          }
+          if (node.localName === 'iframe') {
+            try { const childDoc = node.contentDocument; if (childDoc) visit(childDoc, depth + 1); } catch { /* cross-origin iframe */ }
+          }
         }
         for (const child of node.childNodes) visit(child, depth + 1);
         if (node.shadowRoot) visit(node.shadowRoot, depth + 1);
       };
       visit(document, 0);
-      const all = document.getElementsByTagName('*'), deadline = performance.now() + 40;
-      for (let at = 0; at < all.length && at < 6000; at++) {
+      const deadline = performance.now() + 40;
+      for (let at = 0; at < elements.length && budget > 0; at++) {
         if ((at & 63) === 63 && performance.now() > deadline) break;
-        for (const pseudo of ['::before', '::after']) { const content = getComputedStyle(all[at], pseudo).content; if (content !== 'none' && content !== 'normal') take(content); }
+        const el = elements[at], view = el.ownerDocument?.defaultView;
+        if (!view) continue;
+        const pseudos = el.localName === 'li' || el.localName === 'summary' ? ['::before', '::after', '::marker'] : ['::before', '::after'];
+        for (const pseudo of pseudos) { const content = view.getComputedStyle(el, pseudo).content; if (content !== 'none' && content !== 'normal') take(content); }
       }
       return [...seen];
     };

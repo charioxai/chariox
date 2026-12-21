@@ -69,3 +69,41 @@ test('MIRROR-P2-FONTS-SUBSET: the observer reports the characters a document can
     assert.equal(has('\u2603'), false, 'a script is not text');
   } finally { await browser.close(); }
 });
+
+test('MP-08/MP-10 Row 1449: textCodePoints includes Shadow DOM pseudo-elements, ::marker, same-origin iframe text/pseudos, and masks passwords', async () => {
+  const browser = await launch();
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`
+      <style>li::marker{content:"\\2713 "}</style>
+      <ul><li>item</li></ul>
+      <div id="host"></div>
+      <input type="password" value="pw\u03a9" placeholder="\u03b2">
+      <iframe id="sub"></iframe>
+      <script>
+        const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+        sr.innerHTML = '<style>i::before{content:"\\\\f601"} span::after{content:"\\\\f602"}</style><i></i><span>\u0444</span>';
+        const d = document.getElementById('sub').contentDocument;
+        d.open();
+        d.write('<!doctype html><style>em::before{content:"\\\\f603"}</style><p>\u044f</p><em></em><input value="\u0152" placeholder="\u00de">');
+        d.close();
+      </script>
+    `);
+    await page.evaluate(mirror2ObserverExpression());
+    const codes = await page.evaluate(() => globalThis.__charioxMirror2.get('font-subset-shadow-test').textCodePoints());
+    const has = char => codes.includes(char.codePointAt(0));
+    for (const [label, char] of [
+      ['li::marker', '\u2713'],
+      ['shadow ::before icon', '\uf601'],
+      ['shadow ::after icon', '\uf602'],
+      ['shadow text', '\u0444'],
+      ['iframe text', '\u044f'],
+      ['iframe ::before icon', '\uf603'],
+      ['iframe input value', '\u0152'],
+      ['iframe input placeholder', '\u00de'],
+      ['password placeholder', '\u03b2'],
+      ['password bullet', '\u2022'],
+    ]) assert.equal(has(char), true, `missing ${label} (U+${char.codePointAt(0).toString(16)})`);
+    assert.equal(has('\u03a9'), false, 'password value characters must not leak into font subset codepoints');
+  } finally { await browser.close(); }
+});
