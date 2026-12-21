@@ -154,3 +154,18 @@ test("row 1283: a long silent tool call shows its run time and how long it has p
   }
   assert.equal(text(brief), undefined)
 })
+
+test("guards non-finite ages, out-of-range clocks, and invalid time zones", () => {
+  assert.equal(formatWaitAge(Number.NaN), "0 s")
+  assert.equal(formatWaitAge(Number.POSITIVE_INFINITY), "0 s")
+  assert.equal(formatWaitAge(Number.NEGATIVE_INFINITY), "0 s")
+  assert.equal(text({ stalled: true, last_activity_at_ms: Number.NaN }), "stalled: no provider activity")
+  assert.equal(text(events({ kind: "timer", label: "timer check", since: ago(2 * MIN), due: 9e15 })), "Waiting on: timer 'check' (2 min)")
+  assert.equal(text(events({ kind: "declared", label: "wait review", since: ago(2 * MIN), due: Number.NaN })), "Waiting on: review (2 min)")
+  assert.equal(text({ waiting_on: { kind: "tool", detail: "Bash", since_ms: Number.NaN } }), undefined)
+  const due = Date.parse("2026-11-24T05:30:00Z")
+  assert.equal(
+    waitReasonText(events({ kind: "timer", label: "timer check", since: ago(MIN), due }), NOW, { timeZone: "Invalid/Zone" }),
+    "Waiting on: timer 'check' (due 05:30)",
+  )
+})
