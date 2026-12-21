@@ -74,7 +74,7 @@ test("extractAndStripLocalUiTicket strips ticket from hash and query immediately
   assert.ok(replaced[1]!.includes("local_ui=1"))
 })
 
-test("bootstrapLocalUiSession redeems ticket via POST /local-ui/v1/session and restores reloads via GET", async () => {
+test("bootstrapLocalUiSession redeems ticket via POST /v1/local-ui/session and restores reloads via GET", async () => {
   const calls: Array<{ url: string; method: string; body?: string }> = []
   const fakeFetch: typeof fetch = async (input, init) => {
     const url = String(input)
@@ -102,12 +102,12 @@ test("bootstrapLocalUiSession redeems ticket via POST /local-ui/v1/session and r
   assert.equal(boot.wsNonce, "nonce-1")
   assert.equal(calls.length, 1)
   assert.equal(calls[0]!.method, "POST")
-  assert.equal(calls[0]!.url, "http://127.0.0.1:44123/local-ui/v1/session")
+  assert.equal(calls[0]!.url, "http://127.0.0.1:44123/v1/local-ui/session")
   assert.equal(calls[0]!.body, JSON.stringify({ ticket: "boot-123" }))
   assert.equal(replaced.length, 1)
   assert.ok(!replaced[0]!.includes("boot-123"))
 
-  // Reload without ticket uses GET /local-ui/v1/session (cookie-backed, zero Cloud calls).
+  // Reload without ticket uses GET /v1/local-ui/session (cookie-backed, zero Cloud calls).
   const reloaded = await bootstrapLocalUiSession(
     makeLocation("http://127.0.0.1:44123/terminal?local_ui=1"),
     null,
@@ -117,7 +117,7 @@ test("bootstrapLocalUiSession redeems ticket via POST /local-ui/v1/session and r
   assert.equal(reloaded.wsNonce, undefined)
   assert.equal(calls.length, 2)
   assert.equal(calls[1]!.method, "GET")
-  assert.equal(calls[1]!.url, "http://127.0.0.1:44123/local-ui/v1/session")
+  assert.equal(calls[1]!.url, "http://127.0.0.1:44123/v1/local-ui/session")
 })
 
 class FakeLocalSocket extends EventTarget {
@@ -242,7 +242,7 @@ test("createLocalUiSocketOpener completes mutual key-proof handshake over /v1/br
   assert.equal(connectedPubKey, kernelKeys.publicKeyBase64)
   assert.equal(nonceRequests.length, 0)
 
-  // Second lane mints a fresh single-use ws_nonce via POST /local-ui/v1/ws-nonce.
+  // Second lane mints a fresh single-use ws_nonce via POST /v1/local-ui/ws-nonce.
   const sock2 = await openSocket({
     lane: "event",
     relayUrl: "ws://127.0.0.1:44123/v1/browser",
@@ -258,7 +258,7 @@ test("createLocalUiSocketOpener completes mutual key-proof handshake over /v1/br
   })
   assert.ok(sock2)
   assert.equal(nonceRequests.length, 1)
-  assert.equal(nonceRequests[0], "http://127.0.0.1:44123/local-ui/v1/ws-nonce")
+  assert.equal(nonceRequests[0], "http://127.0.0.1:44123/v1/local-ui/ws-nonce")
 
   // Impostor kernel sending wrong kernel_id is refused.
   class ImpostorSocket extends FakeLocalSocket {
@@ -329,5 +329,5 @@ test("the local connection supplies one direct machine and no hosted identity", 
     { kernelId: "local-machine", displayName: "This device", issuer: "kernel", presence: "online" },
   ])
   assert.equal(connection.linkCarriers.snapshot()[0]?.carrier, "direct")
-  assert.deepEqual(requests, [location.origin + "/local-ui/v1/session"])
+  assert.deepEqual(requests, [location.origin + "/v1/local-ui/session"])
 })
