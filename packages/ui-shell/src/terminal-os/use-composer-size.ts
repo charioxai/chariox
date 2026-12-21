@@ -1,11 +1,16 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// The prototype's growing Prompt box: it follows the text up to the room the Desktop leaves, then scrolls.
+// Growing Prompt box: follows the text up to ~10 lines on desktop (~5 lines above the keyboard on phone),
+// then scrolls internally. Supports a per-window manual drag height (reset on send) and updates the
+// top-edge resize handle's ARIA value attributes directly without triggering extra React renders.
 import { useLayoutEffect, useRef, type RefObject } from "react"
 
 import { promptComposerLayout } from "@chariox/terminal-os-model"
 
 import { attachmentRowHeight } from "./prompt-attachment-tiles.js"
+
+export const DESKTOP_AUTO_MAX_ROWS = 10
+export const PHONE_AUTO_MAX_ROWS = 5
 
 function fallbackBoxChrome(box: HTMLElement, attachments: boolean): number {
   const controls = box.querySelector<HTMLElement>(".prompt-controls")
@@ -29,6 +34,51 @@ function setOverlayExtra(box: HTMLElement, next: string): void {
   shell.style.setProperty("--prompt-overlay-extra", next)
 }
 
+function syncResizeHandleAria(box: HTMLElement, visibleRows: number, maxRows: number): void {
+  const handle = box.querySelector<HTMLElement>("[data-prompt-resize-handle]")
+  if (!handle) return
+  const clampedMax = Math.max(1, maxRows)
+  const clampedNow = Math.max(1, Math.min(visibleRows, clampedMax))
+  const valueText = `${clampedNow} ${clampedNow === 1 ? "line" : "lines"}`
+  if (handle.getAttribute("aria-valuemin") !== "1") handle.setAttribute("aria-valuemin", "1")
+  const maxStr = String(clampedMax)
+  if (handle.getAttribute("aria-valuemax") !== maxStr) handle.setAttribute("aria-valuemax", maxStr)
+  const nowStr = String(clampedNow)
+  if (handle.getAttribute("aria-valuenow") !== nowStr) handle.setAttribute("aria-valuenow", nowStr)
+  if (handle.getAttribute("aria-valuetext") !== valueText) handle.setAttribute("aria-valuetext", valueText)
+}
+
+export function measureComposerDragBounds(
+  element: HTMLTextAreaElement,
+  phone: boolean,
+  attachments: boolean,
+): { readonly lineHeight: number; readonly minHeight: number; readonly maxHeight: number; readonly maxRows: number } {
+  const view = element.ownerDocument.defaultView
+  const box = element.closest<HTMLElement>(".prompt-box")
+  const lineHeight = view ? (Number.parseFloat(view.getComputedStyle(element).lineHeight) || 18) : 18
+  const minHeight = lineHeight
+  if (!view || !box) {
+    const maxRows = phone ? PHONE_AUTO_MAX_ROWS : DESKTOP_AUTO_MAX_ROWS
+    return { lineHeight, minHeight, maxHeight: maxRows * lineHeight, maxRows }
+  }
+  if (phone) {
+    const viewportHeight = view.visualViewport?.height ?? view.innerHeight
+    const chrome = fallbackBoxChrome(box, attachments)
+    const rawMax = Math.max(lineHeight, Math.min(viewportHeight * 0.65, viewportHeight - chrome - 64))
+    const maxRows = Math.max(1, Math.floor(rawMax / lineHeight))
+    return { lineHeight, minHeight, maxHeight: maxRows * lineHeight, maxRows }
+  }
+  const systemBar = element.ownerDocument.querySelector(".system-bar")
+  const boxRect = box.getBoundingClientRect()
+  const elementRect = element.getBoundingClientRect()
+  const availableBoxHeight = Math.max(40, systemBar ? boxRect.bottom - systemBar.getBoundingClientRect().bottom - 8 : view.innerHeight - 56)
+  const chromeHeight = boxRect.height > 0 && elementRect.height > 0
+    ? Math.max(0, boxRect.height - elementRect.height)
+    : fallbackBoxChrome(box, attachments)
+  const maxRows = Math.max(1, Math.floor((availableBoxHeight - chromeHeight) / lineHeight))
+  return { lineHeight, minHeight, maxHeight: maxRows * lineHeight, maxRows }
+}
+
 export function useComposerSize(
   composer: RefObject<HTMLTextAreaElement | null>,
   text: string,
@@ -37,6 +87,7 @@ export function useComposerSize(
   expanded = false,
   hasSkillChips = false,
   hasStorageNote = false,
+  manualHeight: number | null = null,
 ): void {
   const measureRef = useRef<{
     element: HTMLTextAreaElement | null
@@ -47,7 +98,8 @@ export function useComposerSize(
     phoneTextLen: number
     phoneViewportHeight: number
     observedWidth: number
-  }>({ element: null, phone: false, expanded: false, lineHeight: 0, phoneHeight: 0, phoneTextLen: 0, phoneViewportHeight: 0, observedWidth: -1 })
+    manualHeight: number | null
+  }>({ element: null, phone: false, expanded: false, lineHeight: 0, phoneHeight: 0, phoneTextLen: 0, phoneViewportHeight: 0, observedWidth: -1, manualHeight: null })
 
   const syncRef = useRef<(forceMeasure?: boolean) => void>(() => {})
   syncRef.current = (forceMeasure = false) => {
@@ -56,7 +108,7 @@ export function useComposerSize(
     const box = element?.closest<HTMLElement>(".prompt-box")
     if (!element || !view || !box) return
     const cache = measureRef.current
-    const contextChanged = forceMeasure || cache.element !== element || cache.phone !== phone || cache.expanded !== expanded
+    const contextChanged = forceMeasure || cache.element !== element || cache.phone !== phone || cache.expanded !== expanded || cache.manualHeight !== manualHeight
     // lineHeight is invariant across width resizes and phone collapsed/expanded toggles; skip forced getComputedStyle once cached for this element.
     const lineHeight = cache.element !== element || cache.phone !== phone || cache.lineHeight <= 0
       ? Number.parseFloat(view.getComputedStyle(element).lineHeight) || 18
@@ -65,34 +117,49 @@ export function useComposerSize(
     cache.phone = phone
     cache.expanded = expanded
     cache.lineHeight = lineHeight
+    cache.manualHeight = manualHeight
     const valueLen = element.value.length
     const hasValue = valueLen > 0
     const caretAtEnd = element.selectionEnd === valueLen
     if (phone) {
-      const minHeight = Math.max(44, lineHeight)
-      let height = minHeight
+      let height = Math.max(44, lineHeight)
       let scrollable = false
       let measuredScrollHeight = 0
+      let maxDragRows = PHONE_AUTO_MAX_ROWS
       if (expanded) {
-        // Keep the touch target while typing. Empty prompts need no viewport measurement.
-        if (hasValue) {
+        const minHeight = lineHeight
+        if (!hasValue && manualHeight === null) {
+          // Avoid reading visualViewport.height (forced style/layout flush) for an empty prompt bar.
+          height = minHeight
+        } else {
           const viewportHeight = view.visualViewport?.height ?? view.innerHeight
-          const maximum = Math.max(minHeight, viewportHeight * .28)
-          const viewportChanged = viewportHeight !== cache.phoneViewportHeight
-          const prevHeight = cache.phoneHeight
-          const canSkipShrink = !contextChanged && !viewportChanged && prevHeight >= minHeight && element.style.height === `${prevHeight}px` && (valueLen >= cache.phoneTextLen || prevHeight <= minHeight)
-          if (canSkipShrink) {
-            // Fast path while typing: read scrollHeight once without 0px height thrash.
+          const chrome = fallbackBoxChrome(box, attachments)
+          const dragMaximum = Math.max(minHeight, Math.min(viewportHeight * 0.65, viewportHeight - chrome - 64))
+          maxDragRows = Math.max(1, Math.floor(dragMaximum / lineHeight))
+          const autoMaximum = Math.min(PHONE_AUTO_MAX_ROWS * lineHeight, dragMaximum)
+          if (manualHeight !== null) {
+            height = Math.max(minHeight, Math.min(manualHeight, dragMaximum))
+            const styledHeight = `${height}px`
+            if (element.style.height !== styledHeight) element.style.height = styledHeight
             measuredScrollHeight = element.scrollHeight
-            height = measuredScrollHeight > prevHeight
-              ? Math.min(Math.max(minHeight, measuredScrollHeight), maximum)
-              : Math.min(prevHeight, maximum)
+            scrollable = hasValue && measuredScrollHeight > height + 1
           } else {
-            element.style.height = "0px"
-            measuredScrollHeight = element.scrollHeight
-            height = Math.min(Math.max(minHeight, measuredScrollHeight), maximum)
+            const viewportChanged = viewportHeight !== cache.phoneViewportHeight
+            const prevHeight = cache.phoneHeight
+            const canSkipShrink = !contextChanged && !viewportChanged && prevHeight >= minHeight && element.style.height === `${prevHeight}px` && (valueLen >= cache.phoneTextLen || prevHeight <= minHeight)
+            if (canSkipShrink) {
+              // Fast path while typing: read scrollHeight once without 0px height thrash.
+              measuredScrollHeight = element.scrollHeight
+              height = measuredScrollHeight > prevHeight
+                ? Math.min(Math.max(minHeight, measuredScrollHeight), autoMaximum)
+                : Math.min(prevHeight, autoMaximum)
+            } else {
+              element.style.height = "0px"
+              measuredScrollHeight = element.scrollHeight
+              height = Math.min(Math.max(minHeight, measuredScrollHeight), autoMaximum)
+            }
+            scrollable = measuredScrollHeight > height + 1
           }
-          scrollable = measuredScrollHeight > height
           cache.phoneViewportHeight = viewportHeight
         }
       } else {
@@ -109,11 +176,17 @@ export function useComposerSize(
       if (element.style.height !== nextHeight) element.style.height = nextHeight
       if (element.classList.contains("scrollable") !== scrollable) element.classList.toggle("scrollable", scrollable)
       if (box.style.height !== "") box.style.removeProperty("height")
+      if (expanded) {
+        const visibleRows = Math.max(1, Math.round(height / lineHeight))
+        const nextVisibleRows = String(visibleRows)
+        if (box.dataset.visibleRows !== nextVisibleRows) box.dataset.visibleRows = nextVisibleRows
+        syncResizeHandleAria(box, visibleRows, maxDragRows)
+      }
       if (scrollable && caretAtEnd && hasValue) element.scrollTop = measuredScrollHeight
       return
     }
     const filesHeight = attachments ? attachmentRowHeight : 0
-    if (!hasValue) {
+    if (!hasValue && manualHeight === null) {
       // An empty field is always one line (the browser counts a wrapped placeholder in scrollHeight),
       // so skip forced getBoundingClientRect reflows on mount and after send.
       const nextHeight = `${lineHeight}px`
@@ -123,11 +196,12 @@ export function useComposerSize(
       if (box.dataset.rows !== "1") box.dataset.rows = "1"
       if (box.dataset.visibleRows !== "1") box.dataset.visibleRows = "1"
       setOverlayExtra(box, `${filesHeight}px`)
+      syncResizeHandleAria(box, 1, DESKTOP_AUTO_MAX_ROWS)
       if (element.scrollTop !== 0) element.scrollTop = 0
       return
     }
     const systemBar = element.ownerDocument.querySelector(".system-bar")
-    element.style.height = `${lineHeight}px`
+    if (manualHeight === null) element.style.height = `${lineHeight}px`
     const boxRect = box.getBoundingClientRect()
     const elementRect = element.getBoundingClientRect()
     if (cache.observedWidth < 0 && elementRect.width > 0) cache.observedWidth = Math.round(elementRect.width)
@@ -137,7 +211,36 @@ export function useComposerSize(
       : fallbackBoxChrome(box, attachments)
     // promptComposerLayout already budgets (40 - lineHeight) of fixed chrome; subtract any taller inner card chrome.
     const extraChrome = Math.max(0, chromeHeight - (40 - lineHeight))
-    const layout = promptComposerLayout({ contentHeight: element.scrollHeight, lineHeight, maximumBoxHeight: maximumBoxHeight - extraChrome })
+    const availableBoxBudget = Math.max(40, maximumBoxHeight - extraChrome)
+    const maxDragRows = Math.max(1, Math.floor((availableBoxBudget - (40 - lineHeight)) / lineHeight))
+    const maxDragHeight = maxDragRows * lineHeight
+
+    if (manualHeight !== null) {
+      const clampedHeight = Math.max(lineHeight, Math.min(manualHeight, maxDragHeight))
+      const visibleRows = Math.max(1, Math.round(clampedHeight / lineHeight))
+      const nextHeight = `${clampedHeight}px`
+      if (element.style.height !== nextHeight) element.style.height = nextHeight
+      const measuredScrollHeight = element.scrollHeight
+      const scrollable = hasValue && measuredScrollHeight > clampedHeight + 1
+      const rows = hasValue ? Math.max(visibleRows, Math.ceil((measuredScrollHeight - 0.5) / lineHeight)) : visibleRows
+      element.classList.toggle("scrollable", scrollable)
+      box.classList.toggle("expanded", visibleRows > 1 || rows > 1)
+      const nextRows = String(rows)
+      if (box.dataset.rows !== nextRows) box.dataset.rows = nextRows
+      const nextVisibleRows = String(visibleRows)
+      if (box.dataset.visibleRows !== nextVisibleRows) box.dataset.visibleRows = nextVisibleRows
+      setOverlayExtra(box, `${(40 - lineHeight) + clampedHeight + filesHeight - 40}px`)
+      syncResizeHandleAria(box, visibleRows, maxDragRows)
+      if (!scrollable) {
+        if (element.scrollTop !== 0) element.scrollTop = 0
+      } else if (caretAtEnd) {
+        element.scrollTop = measuredScrollHeight
+      }
+      return
+    }
+
+    const autoMaxBoxHeight = Math.min(availableBoxBudget, (40 - lineHeight) + DESKTOP_AUTO_MAX_ROWS * lineHeight)
+    const layout = promptComposerLayout({ contentHeight: element.scrollHeight, lineHeight, maximumBoxHeight: autoMaxBoxHeight })
     const nextHeight = `${layout.textHeight}px`
     if (element.style.height !== nextHeight) element.style.height = nextHeight
     element.classList.toggle("scrollable", layout.scrollable)
@@ -147,6 +250,7 @@ export function useComposerSize(
     const nextVisibleRows = String(layout.visibleRows)
     if (box.dataset.visibleRows !== nextVisibleRows) box.dataset.visibleRows = nextVisibleRows
     setOverlayExtra(box, `${layout.boxHeight + filesHeight - 40}px`)
+    syncResizeHandleAria(box, layout.visibleRows, maxDragRows)
     if (!layout.scrollable) {
       if (element.scrollTop !== 0) element.scrollTop = 0
     } else if (caretAtEnd) {
@@ -202,5 +306,5 @@ export function useComposerSize(
         view.removeEventListener("resize", onResize)
       },
     }
-  }, [composer, text, attachments, phone, expanded, hasSkillChips, hasStorageNote])
+  }, [composer, text, attachments, phone, expanded, hasSkillChips, hasStorageNote, manualHeight])
 }
