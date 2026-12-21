@@ -47,16 +47,37 @@ type ComposedSelection = Selection & {
   getComposedRanges?: (options?: { shadowRoots?: ShadowRoot[] }) => StaticRange[]
 }
 
+function composedParent(node: Node): Element | null {
+  if (node.nodeType === 1) {
+    const el = node as Element
+    if (el.assignedSlot) return el.assignedSlot
+    if (el.parentElement) return el.parentElement
+    const root = el.getRootNode()
+    return root && root.nodeType === 11 ? (root as ShadowRoot).host ?? null : null
+  }
+  const slot = (node as Text).assignedSlot
+  if (slot) return slot
+  if (node.parentElement) return node.parentElement
+  const parent = node.parentNode
+  return parent && parent.nodeType === 11 ? (parent as ShadowRoot).host ?? null : null
+}
+
+function inComposedSubtree(ancestor: Element, descendant: Node): boolean {
+  for (let at: Node | null = descendant, depth = 0; at && depth < 512; depth++) {
+    if (at === ancestor) return true
+    at = composedParent(at)
+  }
+  return false
+}
+
 function shadowRootsOf(el: Element): ShadowRoot[] {
   const roots: ShadowRoot[] = []
-  for (let at: Element | null = el, depth = 0; at && depth < 512; depth++) {
+  if (el.shadowRoot) roots.push(el.shadowRoot)
+  for (let at: Element | null = el, depth = 0; at && depth < 512; at = composedParent(at), depth++) {
     const root = at.getRootNode()
     if (root && root.nodeType === 11) {
       const sr = root as ShadowRoot
       if (!roots.includes(sr)) roots.push(sr)
-      at = sr.host ?? null
-    } else {
-      at = at.assignedSlot ?? null
     }
   }
   return roots
@@ -71,11 +92,17 @@ export function selectionOverlaps(selection: Selection | null, el: Element): boo
   const ranges = (selection as ComposedSelection).getComposedRanges?.({ shadowRoots: roots })
   const r = ranges?.[0]
   if (!r || r.collapsed) return false
-  if (r.startContainer.getRootNode() === r.endContainer.getRootNode()) {
+  const rangeRoot = r.startContainer.getRootNode()
+  if (rangeRoot === r.endContainer.getRootNode()) {
     const live = el.ownerDocument.createRange()
     live.setStart(r.startContainer, r.startOffset)
     live.setEnd(r.endContainer, r.endOffset)
-    return live.intersectsNode(el)
+    let target: Element | null = el
+    for (let depth = 0; target && target.getRootNode() !== rangeRoot && depth < 512; depth++) {
+      target = composedParent(target)
+    }
+    if (target && target.getRootNode() === rangeRoot) return live.intersectsNode(target)
+    return inComposedSubtree(el, r.startContainer) || inComposedSubtree(el, r.endContainer)
   }
-  return el.contains(r.startContainer) || el.contains(r.endContainer)
+  return inComposedSubtree(el, r.startContainer) || inComposedSubtree(el, r.endContainer)
 }
