@@ -16,6 +16,8 @@
 
 #[cfg(unix)]
 pub mod fake;
+#[cfg(unix)]
+mod fake_clip;
 pub mod manifest;
 #[cfg(unix)]
 pub mod server;

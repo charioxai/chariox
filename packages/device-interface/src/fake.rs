@@ -21,9 +21,9 @@ pub const FAKE_PACK_VERSION: &str = "1.0.0";
 /// Every fake preview and photo: a real 640x480 baseline JPEG of one colour (2 KB, `fixtures/fake-photo.jpg`, made with
 /// `ffmpeg -f lavfi -i color=c=0x3060a0:size=640x480 -frames:v 1 -q:v 20 -flags +bitexact`).
 pub const FAKE_JPEG: &[u8] = include_bytes!("../fixtures/fake-photo.jpg");
-/// Every fake clip: a real one-second 640x480 H.264 MP4 of the same colour (2 KB, `fixtures/fake-clip.mp4`, made with
-/// `ffmpeg -f lavfi -i color=...:rate=24:duration=1 -c:v libx264 -crf 40 -movflags +faststart -flags +bitexact`).
-pub const FAKE_MP4: &[u8] = include_bytes!("../fixtures/fake-clip.mp4");
+/// Every fake clip: a real one-second 640x480 H.264 MP4 of the same colour (1.6 KB), written at compile time by
+/// `fake_clip` because the repository tracks no recordings.
+pub const FAKE_MP4: &[u8] = crate::fake_clip::CLIP;
 /// The size of both fixtures.
 pub const FAKE_MEDIA_WIDTH: u32 = 640;
 pub const FAKE_MEDIA_HEIGHT: u32 = 480;
