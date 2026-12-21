@@ -950,6 +950,7 @@ mod terminal_subscription_runtime;
 mod tool_dispatch;
 #[cfg(test)]
 pub(crate) use tool_dispatch::extra_runtime_tool_specs_for_test;
+pub(crate) use tool_dispatch::ui_command;
 mod transport_runtime_state;
 mod user_domain_access_runtime;
 #[cfg(test)]

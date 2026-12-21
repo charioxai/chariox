@@ -904,4 +904,6 @@ pub use workspace::*;
 /// Local 1041 (row 1399): `PowerState.not_charging_reason` (`NotChargingReason`) explaining why a plugged-in battery is not charging.
 /// Local 1042 (row 1439): machine-local owner UI continuity state (`ReadLocalUiState` -> `LocalUiStateSnapshot`,
 /// `SaveLocalUiState` -> `LocalUiStateSaved`) carrying Desk order/selection and unsent composer drafts across origins.
+/// Local 1042 (rows 883/908): the C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or
+/// installed App). A screen registers only declarations its kernel's catalogue has: C1 on 1042 kernels, C0 before.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1042;

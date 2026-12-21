@@ -32,6 +32,7 @@ mod ui_agent;
 pub(in crate::runtime::state) use popup::{
     blocking_popup_timeout_seconds, popup_status, CANCEL_CHOICE_ID,
 };
+pub(crate) use ui_agent::ui_command;
 // Rows 574/655: the card rules the popup tests check directly; production code reaches them inside `popup`.
 #[cfg(test)]
 pub(in crate::runtime::state) use popup::{add_person_done, hidden_region_note};
