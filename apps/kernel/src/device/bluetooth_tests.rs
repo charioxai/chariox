@@ -673,6 +673,15 @@ pub(crate) async fn comparing_phone() -> Phone {
     .await
 }
 
+/// A phone whose keyboard shows a code the person types into the card.
+pub(crate) async fn entering_phone() -> Phone {
+    phone(Setup {
+        link: Link::EnterCode,
+        ..Setup::default()
+    })
+    .await
+}
+
 /// A phone whose keyboard pairs without asking anything.
 pub(crate) async fn just_works_phone() -> Phone {
     phone(Setup::default()).await

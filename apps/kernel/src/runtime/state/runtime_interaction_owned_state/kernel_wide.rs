@@ -188,10 +188,23 @@ impl KernelRuntimeOwnedState {
         let owner = owner
             .filter(|owner| *owner == self.config_projection.local_owner_user_id())
             .ok_or_else(|| interaction_error("Only the local kernel owner receives calls"))?;
+        // A pairing code typed into the card makes it a choice card: clients take a typed
+        // reply only there.
+        let shaped = match interaction.kind() {
+            crate::session::RuntimeInteractionKind::Permission => true,
+            crate::session::RuntimeInteractionKind::Choice => {
+                interaction.custom_choice().is_some()
+                    && interaction.kernel_operation_id().is_some_and(|id| {
+                        id.starts_with(
+                            crate::runtime::state::device_runtime::BLUETOOTH_PAIR_OPERATION,
+                        )
+                    })
+            }
+        };
         if forwarding.is_some()
             || credential_owner.is_some()
             || interaction.agent_id().is_some()
-            || interaction.kind() != crate::session::RuntimeInteractionKind::Permission
+            || !shaped
             || interaction.custom_choice().is_some_and(|reply| {
                 reply.input_kind() != crate::session::RuntimeInteractionInputKind::Text
             })

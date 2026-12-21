@@ -350,14 +350,16 @@ impl KernelRuntimeState {
         )
         .with_timeout_sec(crate::device::PAIRING_ANSWER_WAIT.as_secs());
         if question.ask == PairingAsk::EnterCode {
-            interaction =
-                interaction.with_text_reply(crate::session::RuntimeInteractionCustomChoice::new(
+            // The code is the answer: clients take a typed reply on a choice card.
+            interaction = interaction.into_choice().with_text_reply(
+                crate::session::RuntimeInteractionCustomChoice::new(
                     BLUETOOTH_CODE_CHOICE,
                     copy("bluetooth_pair_code_label"),
                     None,
                     Some(1),
                     Some(16),
-                ));
+                ),
+            );
         }
         let owner = self.owned.config_projection.local_owner_user_id();
         let Ok(answer) = self

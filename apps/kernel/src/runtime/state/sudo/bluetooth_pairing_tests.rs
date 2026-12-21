@@ -1,7 +1,7 @@
 //! Row 1079: a Bluetooth pairing asks the owner on one card every client shows, and BlueZ gets
 //! the first answer. Nothing is trusted before a yes.
 use super::tests::fixture;
-use crate::device::bluetooth_tests::{comparing_phone, just_works_phone, Phone};
+use crate::device::bluetooth_tests::{comparing_phone, entering_phone, just_works_phone, Phone};
 use crate::local::{
     BluetoothCommand, DeviceCommand, DeviceRequest, KernelConnectionClass, LocalDaemonRequest,
 };
@@ -202,6 +202,41 @@ async fn an_agents_pairing_the_owner_allows_pairs_and_trusts() {
                 card.id(),
                 "pair",
                 None,
+                Some(&owner),
+            )
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        state.device_request_for_caller(&phone.services, &caller, pair()),
+        answer
+    );
+
+    result.unwrap();
+    assert!(trusted(&phone));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_code_the_owner_types_into_the_card_reaches_bluez() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let state = &f.state;
+    let phone = entering_phone().await;
+    let owner = state.owned.config_projection.local_owner_user_id();
+    let caller = caller(KernelConnectionClass::Terminal);
+
+    let answer = async {
+        let card = card(state, &owner).await;
+        assert_eq!(card.message(), "Enter the code Keyboard K380 shows.");
+        // Clients take a typed reply only on a choice card.
+        assert_eq!(card.kind(), crate::session::RuntimeInteractionKind::Choice);
+        assert_eq!(card.custom_choice().map(|reply| reply.id()), Some("code"));
+        state
+            .resolve_terminal_runtime_interaction(
+                ACCESS_INTERACTION_SCOPE,
+                card.id(),
+                "code",
+                Some("004321"),
                 Some(&owner),
             )
             .await
