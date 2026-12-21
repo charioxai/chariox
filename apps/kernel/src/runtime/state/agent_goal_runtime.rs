@@ -202,21 +202,32 @@ impl KernelRuntimeOwnedState {
     /// Starts the goal a queued `/goal` prompt carries once its turn binds its provider run.
     /// A goal that cannot start leaves the turn running as ordinary work, with a log line.
     pub(super) fn start_pending_goal(&self, room: &str, agent: &str, prompt: &str) {
-        let pending = self
+        let active = self
             .session_store
             .get_session(room)
             .ok()
             .and_then(|session| {
                 self.prompt_state_owner
                     .active_prompt_for_agent(&session, agent)
-            })
-            .filter(|active| active.id() == prompt)
-            .and_then(|active| active.pending_goal().cloned());
-        let Some(goal) = pending else {
+            });
+        let active_id = active.as_ref().map(|active| active.id().to_string());
+        let Some(active) = active.filter(|active| active.id() == prompt) else {
+            crate::logging::warn_with_fields(
+                "runtime.agent_goal",
+                "a turn bound its run while another prompt was active; a queued goal on it cannot start",
+                serde_json::json!({"room_id": room, "agent_id": agent, "prompt_id": prompt, "active_prompt_id": active_id}),
+            );
+            return;
+        };
+        let Some(goal) = active.pending_goal().cloned() else {
             return;
         };
         if let Err(error) = self.start_goal(room, prompt, goal.objective, goal.minutes) {
-            tracing::warn!(%error, room, agent, prompt, "MP-08/MP-10/MP-11: a queued goal did not start with its turn");
+            crate::logging::warn_with_fields(
+                "runtime.agent_goal",
+                "a queued goal did not start with its turn",
+                serde_json::json!({"room_id": room, "agent_id": agent, "prompt_id": prompt, "error": error.to_string()}),
+            );
         }
     }
 

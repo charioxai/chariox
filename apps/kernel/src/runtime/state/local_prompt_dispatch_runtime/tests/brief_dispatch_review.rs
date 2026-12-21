@@ -1186,6 +1186,41 @@ async fn a_queued_goal_starts_when_its_turn_binds_its_run() {
     assert!(!kinds.iter().any(|kind| kind == "Queued"), "{kinds:?}");
 }
 
+/// Row 1465: a queued goal also starts when the app path sends its turn, as it does after the
+/// running turn failed because its provider stopped.
+#[tokio::test]
+async fn a_queued_goal_starts_when_the_app_path_sends_its_turn() {
+    let fixture = QueuedGoal::new().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let promoted_at = crate::session::unix_epoch_ms();
+    let session = fixture
+        .runtime
+        .owned
+        .session_store
+        .get_session(&fixture.session_id)
+        .unwrap();
+    fixture
+        .runtime
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, &fixture.agent_id)
+        .expect("the busy turn ends");
+    let (session_id, agent_id) = (fixture.session_id.clone(), fixture.agent_id.clone());
+    let started = fixture
+        .runtime
+        .with_app_side_effect(|app| app.advance_next_queued_prompt(&session_id, &agent_id))
+        .await
+        .unwrap()
+        .expect("the queued goal prompt starts");
+    assert_eq!(started.id(), fixture.queued.id());
+    let goals = fixture.goals();
+    assert_eq!(goals.len(), 1, "{goals:?}");
+    let goal = goals[0].goal.as_ref().unwrap();
+    assert_eq!(goal.objective, "ship it");
+    assert_eq!(goal.original_prompt_id, fixture.queued.id());
+    assert!(goal.created_at_ms >= promoted_at, "{goal:?}");
+}
+
 /// Row 1465: a second `/goal` while one waits in the queue is refused, and so is steering the
 /// queued goal into the running turn (it would never start).
 #[tokio::test]
