@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The agent's `chariox.machines.acquire` tool against a stand-in connected service.
 use super::*;
 use crate::durable_state::acquire_choices::AcquireChoiceState;
@@ -72,6 +73,14 @@ pub(super) async fn service(
     offers: Vec<MachineOption>,
     sold_out: &'static [&'static str],
 ) -> Service {
+    service_at(offers, sold_out, "wss://relay.test/".into()).await
+}
+
+async fn service_at(
+    offers: Vec<MachineOption>,
+    sold_out: &'static [&'static str],
+    relay_url: String,
+) -> Service {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_url = format!("http://{}", listener.local_addr().unwrap());
     let acquires = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -141,6 +150,8 @@ pub(super) async fn service(
                 }
                 "/relay/token" => {
                     let claims = serde_json::json!({
+                        "realm_id": "realm",
+                        "aud": relay_url,
                         "public_key_thumbprint": body["publicKeyThumbprint"],
                         "exp": 4_102_444_800_u64,
                     });
@@ -415,7 +426,7 @@ pub(super) async fn relay() -> Relay {
         Message::Text(serde_json::to_string(envelope).unwrap().into())
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
     let connected = Arc::new(std::sync::Mutex::new(BTreeMap::<String, String>::new()));
     let kernels = connected.clone();
     let build_toolchain_version = Arc::new(std::sync::Mutex::new(None::<String>));
@@ -656,10 +667,11 @@ fn option(class_id: &str, region: &str, available: bool) -> MachineOption {
 
 #[tokio::test]
 async fn an_unverified_ready_machine_reports_reconnecting_and_can_be_released() {
-    let service = service(vec![option("small", "north", true)], &[]).await;
+    let relay = relay().await;
+    let service = service_at(vec![option("small", "north", true)], &[], relay.url.clone()).await;
     let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
     // The relay has no connection to the machine's kernel.
-    use_relay(&state, &relay().await);
+    use_relay(&state, &relay);
     let acquired = state
         .machine_tool(
             &token,
@@ -769,9 +781,9 @@ async fn a_release_into_deleting_reports_deleting() {
 /// the relay carries it, and only the relay's own "not connected" makes it offline.
 #[tokio::test]
 async fn a_kernel_the_list_shows_offline_is_asked_through_the_relay() {
-    let service = service(vec![option("small", "north", true)], &[]).await;
-    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
     let relay = relay().await;
+    let service = service_at(vec![option("small", "north", true)], &[], relay.url.clone()).await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
     use_relay(&state, &relay);
     let acquired = state
         .machine_tool(
@@ -851,10 +863,15 @@ async fn a_kernel_the_list_shows_offline_is_asked_through_the_relay() {
 /// reports `bootstrapping`. Before the kernel answers, it stays `bootstrapping` / `pending`.
 #[tokio::test]
 async fn bootstrapping_rental_becomes_ready_with_toolchain_once_kernel_answers() {
-    let service = service(vec![option("agent-vm-s", "auto", true)], &[]).await;
+    let relay = relay().await;
+    let service = service_at(
+        vec![option("agent-vm-s", "auto", true)],
+        &[],
+        relay.url.clone(),
+    )
+    .await;
     *service.get_state.lock().unwrap() = "bootstrapping".into();
     let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
-    let relay = relay().await;
     use_relay(&state, &relay);
     let acquired = state
         .machine_tool(
