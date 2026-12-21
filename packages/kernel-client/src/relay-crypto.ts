@@ -34,13 +34,32 @@ function requireRelayPayload(payload: EncryptedRelayPayload): EncryptedRelayPayl
   return payload
 }
 
+export function padRelayPrivateKeyScalar(scalar: Uint8Array): Buffer {
+  if (!(scalar instanceof Uint8Array) || scalar.byteLength === 0 || scalar.byteLength > RELAY_PRIVATE_KEY_LEN) {
+    throw new Error("invalid relay private key")
+  }
+  const padded = Buffer.alloc(RELAY_PRIVATE_KEY_LEN)
+  padded.set(scalar, RELAY_PRIVATE_KEY_LEN - scalar.byteLength)
+  return padded
+}
+
+function fixedWidthGeneratedPrivateKey(ecdh: ReturnType<typeof createECDH>): Buffer {
+  // OpenSSL omits leading zero bytes from generated scalars; expose fixed-width 32-byte P-256 keys.
+  const scalar = ecdh.getPrivateKey()
+  try {
+    return padRelayPrivateKeyScalar(scalar)
+  } finally {
+    scalar.fill(0)
+  }
+}
+
 export function encryptRelayPayload(
   peerPublicKeyBase64: string,
   plaintext: Buffer,
 ): { privateKey: Buffer; payload: EncryptedRelayPayload } {
   const ecdh = createECDH("prime256v1")
   const publicKey = ecdh.generateKeys()
-  const privateKey = ecdh.getPrivateKey()
+  const privateKey = fixedWidthGeneratedPrivateKey(ecdh)
   const sharedSecret = ecdh.computeSecret(Buffer.from(peerPublicKeyBase64, "base64"))
   const key = deriveRelayKey(sharedSecret)
   const nonce = randomBytes(RELAY_NONCE_LEN)
@@ -122,7 +141,7 @@ export function createRelayKeypair(): { privateKey: Buffer; publicKeyBase64: str
   const ecdh = createECDH("prime256v1")
   const publicKey = ecdh.generateKeys()
   return {
-    privateKey: ecdh.getPrivateKey(),
+    privateKey: fixedWidthGeneratedPrivateKey(ecdh),
     publicKeyBase64: publicKey.toString("base64"),
   }
 }

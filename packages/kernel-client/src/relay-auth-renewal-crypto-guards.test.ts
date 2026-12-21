@@ -4,6 +4,8 @@ import { RelayAuthRenewal, relayRenewalRetryDelayMs } from "./relay-auth-renewal
 import {
   createRelayKeypair,
   decryptRelayPayload,
+  encryptRelayPayload,
+  padRelayPrivateKeyScalar,
   RelayClientIdentity,
   relayPublicKeyFromPrivateKey,
 } from "./relay-crypto.js"
@@ -46,4 +48,15 @@ test("relay-crypto validates private key length and payload structure", () => {
   assert.throws(() => decryptRelayPayload(kp.privateKey, null as unknown as EncryptedRelayPayload), /invalid relay payload/)
   const id = new RelayClientIdentity(kp.privateKey)
   assert.throws(() => id.decrypt({ sender_public_key: "", nonce: "", ciphertext: "" }), /invalid relay payload/)
+
+  // Valid OpenSSL P-256 scalar with omitted leading zero byte (<32 bytes) zero-pads to 32 bytes and round-trips.
+  const shortScalar = Buffer.alloc(31, 0x11)
+  const paddedKey = padRelayPrivateKeyScalar(shortScalar)
+  assert.equal(paddedKey.byteLength, 32)
+  assert.equal(paddedKey[0], 0)
+  const shortIdentity = new RelayClientIdentity(paddedKey)
+  const encrypted = encryptRelayPayload(shortIdentity.publicKeyBase64, Buffer.from("short-scalar-ok", "utf8"))
+  assert.equal(encrypted.privateKey.byteLength, 32)
+  assert.equal(shortIdentity.decrypt(encrypted.payload), "short-scalar-ok")
+  assert.equal(relayPublicKeyFromPrivateKey(encrypted.privateKey), encrypted.payload.sender_public_key)
 })
