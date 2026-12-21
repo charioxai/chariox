@@ -94,3 +94,65 @@ test("the relay credential may be a signed client token longer than a deployment
     assert.throws(() => loadSelfHostedAdmissionConfig(write("")), /relay\.token/)
   } finally {rmSync(dir, {recursive: true, force: true})}
 })
+
+test("remoteAdmission rejects traversal deployment ids and prevents forwarded headers from overriding authoritative headers", async () => {
+  const publicOrigin = new URL("https://ingress.example")
+  const admission = remoteAdmission({url: "https://admit.example/deployments/{id}/admit", publicOrigin, forwardedHeaders: ["authorization"]})
+  for (const badId of ["", ".", "..", "a/b", "a?x=1", "a#frag", "a\\b"]) {
+    await assert.rejects(
+      admission.admit({deploymentId: badId, access: "operate", method: "POST", headers: {}}),
+      /deployment id/,
+    )
+  }
+
+  let capturedHeaders: Record<string, string> | undefined
+  let capturedUrl = ""
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    capturedUrl = String(url)
+    capturedHeaders = init?.headers as Record<string, string>
+    return new Response(JSON.stringify({}), {status: 200, headers: {"content-type": "application/json"}})
+  }) as typeof fetch
+  try {
+    await admission.admit({
+      deploymentId: "dep-1",
+      access: "operate",
+      method: "POST",
+      headers: {
+        authorization: "Bearer abc",
+        host: "evil.example",
+        Host: "evil2.example",
+        "X-Forwarded-Host": "evil3.example",
+        "x-forwarded-proto": "http",
+        "Content-Type": "text/plain",
+      },
+    })
+    assert.ok(capturedUrl.startsWith("https://admit.example/deployments/dep-1/admit?"))
+    assert.equal(capturedHeaders?.authorization, "Bearer abc")
+    assert.equal(capturedHeaders?.host, "ingress.example")
+    assert.equal(capturedHeaders?.["x-forwarded-host"], "ingress.example")
+    assert.equal(capturedHeaders?.["x-forwarded-proto"], "https")
+    assert.equal(capturedHeaders?.["content-type"], "application/json")
+    assert.equal("Host" in (capturedHeaders ?? {}), false)
+    assert.equal("X-Forwarded-Host" in (capturedHeaders ?? {}), false)
+    assert.equal("Content-Type" in (capturedHeaders ?? {}), false)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("loadSelfHostedAdmissionConfig rejects non-object roots, relay sections, and deployment items", () => {
+  const dir = mkdtempSync(join(tmpdir(), "trigger-admission-"))
+  try {
+    const write = (value: unknown) => {
+      const path = join(dir, `d${Math.random()}.json`)
+      writeFileSync(path, JSON.stringify(value), {mode: 0o600})
+      return path
+    }
+    assert.throws(() => loadSelfHostedAdmissionConfig(write(null)), /JSON object/)
+    assert.throws(() => loadSelfHostedAdmissionConfig(write([])), /JSON object/)
+    assert.throws(() => loadSelfHostedAdmissionConfig(write({...config, relay: []})), /relay must be an object/)
+    assert.throws(() => loadSelfHostedAdmissionConfig(write({...config, deployments: [null]})), /deployments\[0\] must be an object/)
+    assert.throws(() => loadSelfHostedAdmissionConfig(write({...config, deployments: [[]]})), /deployments\[0\] must be an object/)
+  } finally {rmSync(dir, {recursive: true, force: true})}
+})
