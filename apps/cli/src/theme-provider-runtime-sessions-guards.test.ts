@@ -1,4 +1,7 @@
 import assert from "node:assert/strict"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
 import test from "node:test"
 
 import { LocalIpcError } from "./ipc.js"
@@ -8,13 +11,25 @@ import { describeCliError, getPollRecoveryDecision } from "./runtime.js"
 import { formatSessionDisplayLabel, formatSessionList, sessionBrowserTitle } from "./sessions.js"
 import { themeDirectories, themeFiles } from "./theme-file-source.js"
 
-test("theme-file-source trims workspace, rejects NUL paths, and skips blank directories", async () => {
+test("theme-file-source preserves literal workspace paths with trailing spaces, rejects NUL paths, and skips blank directories", async () => {
   const previous = process.env.XDG_CONFIG_HOME
+  const root = await mkdtemp(path.join(os.tmpdir(), "chx-theme-ws-"))
+  const spacedWorkspace = path.join(root, "demo ")
+  const spacedThemes = path.join(spacedWorkspace, ".chariox", "themes")
   try {
+    await mkdir(spacedThemes, { recursive: true })
+    await writeFile(path.join(spacedThemes, "custom.json"), "{}")
+
     process.env.XDG_CONFIG_HOME = "  /tmp/chx-xdg-clean  "
-    assert.deepEqual(themeDirectories("  /tmp/ws-clean  "), [
+    const dirs = themeDirectories(spacedWorkspace)
+    assert.deepEqual(dirs, [
       "/tmp/chx-xdg-clean/chariox/themes",
-      "/tmp/ws-clean/.chariox/themes",
+      spacedThemes,
+    ])
+    assert.deepEqual(await themeFiles(dirs[1]!), [path.join(spacedThemes, "custom.json")])
+
+    assert.deepEqual(themeDirectories("   "), [
+      "/tmp/chx-xdg-clean/chariox/themes",
     ])
     assert.deepEqual(themeDirectories("/tmp/bad\0ws"), [
       "/tmp/chx-xdg-clean/chariox/themes",
@@ -24,6 +39,7 @@ test("theme-file-source trims workspace, rejects NUL paths, and skips blank dire
   } finally {
     if (previous === undefined) delete process.env.XDG_CONFIG_HOME
     else process.env.XDG_CONFIG_HOME = previous
+    await rm(root, { recursive: true, force: true })
   }
 
   assert.deepEqual(await themeFiles("   "), [])
