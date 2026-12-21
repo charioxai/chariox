@@ -8,7 +8,7 @@ import { retitleWindowTab, selectWindowPromptTarget } from "./prompt-context.js"
 import { openRoomView, removeRoomView, requestRoomBrowserPage, selectRoomSubAgent, selectRoomView, selectRoomWorkflow, setRoomSubAgents, setWorkflowSurface, showWorkflowRun, takeRoomBrowserPage } from "./room-view-state.js"
 import { activateWindowTab, addDesk, addWindowTab, closeWindow, focusWindow, initialShellState, openWindow, selectWindowTab, switchDesk, updatedActiveDesk } from "./shell-state.js"
 import { arrangeWindowTabs } from "./tab-arrangement.js"
-import { bringTabForward, closeWindowTab, focusAdjacentWindow, minimizeWindow, revealWindow, selectAdjacentWindowTab, swapWindows, toggleWindowMaximized } from "./window-arrangement.js"
+import { bringTabForward, closeWindowTab, floatWindow, focusAdjacentWindow, minimizeWindow, resizeSplit, revealWindow, selectAdjacentWindowTab, setFloatRect, swapWindows, tileWindow, toggleWindowMaximized } from "./window-arrangement.js"
 
 test("updatedActiveDesk preserves exact object references for inactive Desks", () => {
   let state = initialShellState()
@@ -299,6 +299,52 @@ test("1394 Wave 130: addWindowTab, closeWindowTab, selectAdjacentWindowTab, focu
     assert.equal(maxed.desks[0]!.windows[1] === filesFrameBefore, true, "toggleWindowMaximized must preserve non-maximized sibling WindowFrame")
     assert.equal(swapped.desks[0]!.windows[1] === filesFrameBefore, true, "swapWindows must preserve all WindowFrame references")
     assert.equal(closedTab.desks[0]!.windows[0]!.tabs!.length, 1)
+  } finally {
+    globalThis.structuredClone = realClone
+  }
+})
+
+test("1394 Wave 131: floatWindow, setFloatRect, tileWindow, and resizeSplit preserve sibling frames with 0 structuredClone calls", () => {
+  let state = initialShellState()
+  state = openWindow(state, { id: "t-1", kind: "room", kernel: "k-1", roomId: "room-a", title: "Room A" })
+  const winRoom = state.desks[0]!.windows[0]!.id
+  state = openWindow(state, { id: "t-2", kind: "files", kernel: "k-1", title: "Files" })
+  const winFiles = state.desks[0]!.windows[1]!.id
+  state = addDesk(state)
+  state = openWindow(state, { id: "t-3", kind: "settings", kernel: "k-1", title: "Settings" })
+  state = switchDesk(state, state.desks[0]!.id)
+
+  const desk1Before = state.desks[1]!
+  const filesFrameBefore = state.desks[0]!.windows[1]!
+  const roomFrameBefore = state.desks[0]!.windows[0]!
+
+  const realClone = globalThis.structuredClone
+  let clones = 0
+  globalThis.structuredClone = ((...args: Parameters<typeof structuredClone>) => {
+    clones += 1
+    return realClone(...args)
+  }) as typeof structuredClone
+
+  try {
+    const resized = resizeSplit(state, "", 0.6)
+    assert.equal(clones, 0, `resizeSplit must run 0 structuredClone calls, got ${clones}`)
+    assert.equal(resized.desks[1] === desk1Before, true)
+    assert.equal(resized.desks[0]!.windows[0] === roomFrameBefore, true, "resizeSplit must preserve all WindowFrame references")
+    assert.equal(resized.desks[0]!.windows[1] === filesFrameBefore, true)
+    assert.notEqual(resized.desks[0]!.tiling, state.desks[0]!.tiling, "resizeSplit must not mutate prior tiling tree")
+
+    const floated = floatWindow(resized, winRoom)
+    const moved = setFloatRect(floated, winRoom, { x: 0.2, y: 0.15, w: 0.5, h: 0.5 })
+    const tiled = tileWindow(moved, winRoom)
+
+    assert.equal(clones, 0, `expected 0 structuredClone calls across float/move/tile, got ${clones}`)
+    assert.equal(tiled.desks[1] === desk1Before, true)
+    assert.equal(floated.desks[0]!.windows[1] === filesFrameBefore, true, "floatWindow must preserve sibling WindowFrame")
+    assert.equal(moved.desks[0]!.windows[1] === filesFrameBefore, true, "setFloatRect must preserve sibling WindowFrame")
+    assert.equal(tiled.desks[0]!.windows[1] === filesFrameBefore, true, "tileWindow must preserve sibling WindowFrame")
+    assert.equal(moved.desks[0]!.windows[0]!.float?.x, 0.2)
+    assert.equal(tiled.desks[0]!.windows[0]!.float, undefined)
+    assert.equal(winFiles, tiled.desks[0]!.windows[1]!.id)
   } finally {
     globalThis.structuredClone = realClone
   }

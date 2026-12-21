@@ -12229,3 +12229,46 @@ test("1394 Wave 129: useNewRoomWarmth skips touch pointerover and PhoneStatusBar
     host.remove()
   }
 })
+
+test("1394 Wave 131: useRoomNarrow preserves narrow state when hidden phone window reports 0 inlineSize", async () => {
+  const { useRoomNarrow } = await import("./use-room-narrow.js")
+  const prevWidth = window.innerWidth
+  const prevRO = window.ResizeObserver
+  let callback: ((entries: Array<{ borderBoxSize: Array<{ inlineSize: number }> }>) => void) | null = null
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 412 })
+  window.ResizeObserver = class {
+    constructor(cb: typeof callback) { callback = cb }
+    observe() {}
+    disconnect() {}
+    unobserve() {}
+  } as unknown as typeof ResizeObserver
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const seen: boolean[] = []
+  function Harness() {
+    const ref = useRef<HTMLDivElement>(null)
+    const narrow = useRoomNarrow(ref)
+    seen.push(narrow)
+    return <div ref={ref} />
+  }
+  const root = createRoot(host)
+  try {
+    await act(async () => { root.render(<Harness />) })
+    assert.deepEqual(seen, [true])
+    // Hiding the phone window triggers a 0-width ResizeObserver entry; must not flip narrow to false.
+    await act(async () => { callback?.([{ borderBoxSize: [{ inlineSize: 0 }] }]) })
+    assert.deepEqual(seen, [true], "0 inlineSize on hidden phone window must not trigger flushSync to wide")
+    // Reopening at 412px stays narrow with 0 extra renders.
+    await act(async () => { callback?.([{ borderBoxSize: [{ inlineSize: 412 }] }]) })
+    assert.deepEqual(seen, [true], "reopening at 412px must cause 0 extra renders")
+    // Genuine wide layout still switches to wide.
+    await act(async () => { callback?.([{ borderBoxSize: [{ inlineSize: 900 }] }]) })
+    assert.deepEqual(seen, [true, false], "genuine wide resize still switches to wide")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: prevWidth })
+    window.ResizeObserver = prevRO
+  }
+})

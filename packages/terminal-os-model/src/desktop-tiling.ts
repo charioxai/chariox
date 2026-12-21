@@ -106,6 +106,14 @@ export function tileSplits(tree: TileNode | null | undefined, rect: TileRect = u
   return out
 }
 
+function replaceSplitRatio(node: TileNode, path: string, depth: number, nextRatio: number): TileNode {
+  if (isLeaf(node)) return node
+  if (depth === path.length) return { ...node, ratio: nextRatio }
+  return path[depth] === "0"
+    ? { ...node, first: replaceSplitRatio(node.first, path, depth + 1, nextRatio) }
+    : { ...node, second: replaceSplitRatio(node.second, path, depth + 1, nextRatio) }
+}
+
 export function resizeDesktopSplit(desk: TilingDesk, path: string, ratio: number): number | null {
   if (!desk.tiling || !Number.isFinite(ratio)) return null
   let node: TileNode = desk.tiling
@@ -127,8 +135,9 @@ export function resizeDesktopSplit(desk: TilingDesk, path: string, ratio: number
   if (isLeaf(node)) return null
   const min = minimumTileArea / (area * smallestRelativeArea(node.first))
   const max = 1 - minimumTileArea / (area * smallestRelativeArea(node.second))
-  node.ratio = Math.max(min, Math.min(max, ratio))
-  return node.ratio
+  const clamped = Math.max(min, Math.min(max, ratio))
+  if (clamped !== node.ratio) desk.tiling = replaceSplitRatio(desk.tiling, path, 0, clamped)
+  return clamped
 }
 
 function canSplit(leaf: TileLeaf): boolean {

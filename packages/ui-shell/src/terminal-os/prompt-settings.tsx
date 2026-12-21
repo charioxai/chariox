@@ -120,7 +120,13 @@ function DesktopPromptSettings({ navigator, agent, kernelName, route, workspaceL
   useLayoutEffect(() => {
     const row = root.current, content = full.current, view = row?.ownerDocument.defaultView
     if (!row || !content || !view) return
-    const sync = () => { const narrow = Math.ceil(content.offsetWidth) > Math.floor(row.clientWidth); setCollapsed(narrow) }
+    const sync = () => {
+      const rowWidth = row.clientWidth
+      const contentWidth = content.offsetWidth
+      if (rowWidth <= 0 || contentWidth <= 0) return
+      const narrow = Math.ceil(contentWidth) > Math.floor(rowWidth)
+      setCollapsed(narrow)
+    }
     if (typeof view.ResizeObserver !== "function") { sync(); return }
     const resize = new view.ResizeObserver(sync)
     resize.observe(row); resize.observe(content)

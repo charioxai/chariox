@@ -60,24 +60,43 @@ export function visibleWindowOrder(desk: Desk): string[] {
 }
 
 export function floatWindow(state: ShellState, windowId: string): ShellState {
-  const existing = activeDeskFrame(state, windowId)
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
+  const frameIndex = current.windows.findIndex(candidate => candidate.id === windowId)
+  const existing = frameIndex === -1 ? undefined : current.windows[frameIndex]
   if (!existing || existing.float) return state
-  return updatedActiveDesk(state, desk => {
-    const frame = desk.windows.find(candidate => candidate.id === windowId)!
-    frame.float = cascadedFloatRect(visibleDeskWindows(desk).filter(other => other.float).length)
-    reconcile(desk)
-    focusDeskWindow(desk, frame.id)
-  })
+  const floatRect = cascadedFloatRect(visibleDeskWindows(current).filter(other => other.float).length)
+  const windows = [...current.windows]
+  windows[frameIndex] = { ...existing, float: floatRect }
+  const desk: Desk = { ...current, windows }
+  reconcile(desk)
+  focusDeskWindowImmutably(desk, existing.id)
+  clearUnfocusedMaximized(desk)
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = desk
+  return { ...state, desks }
 }
 
 export function tileWindow(state: ShellState, windowId: string): ShellState {
-  if (!activeDeskFrame(state, windowId)?.float) return state
-  return updatedActiveDesk(state, desk => {
-    const frame = desk.windows.find(candidate => candidate.id === windowId)!
-    const tabId = activeTabForFrame(frame).id
-    delete frame.float
-    reconcileAndFocus(desk, frame.id, tabId)
-  })
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
+  const frameIndex = current.windows.findIndex(candidate => candidate.id === windowId)
+  const existing = frameIndex === -1 ? undefined : current.windows[frameIndex]
+  if (!existing?.float) return state
+  const tabId = activeTabForFrame(existing).id
+  const { float: _, ...tiledFrame } = existing
+  const windows = [...current.windows]
+  windows[frameIndex] = tiledFrame
+  const desk: Desk = { ...current, windows }
+  reconcile(desk)
+  const survivor = desk.windows.find(frame => frame.id === windowId) ?? desk.windows.find(frame => tabsForFrame(frame).some(tab => tab.id === tabId))
+  if (survivor) focusDeskWindowImmutably(desk, survivor.id)
+  clearUnfocusedMaximized(desk)
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = desk
+  return { ...state, desks }
 }
 
 function findWindowFrame(state: ShellState, windowId: string): WindowFrame | undefined {
@@ -118,13 +137,21 @@ export function toggleWindowMaximized(state: ShellState, windowId: string): Shel
   return { ...state, desks }
 }
 
-/** Moves or resizes a floating window; a tiled window keeps its tile. */
+/** Moves or resizes a floating window; a tiled window keeps its tile (0 Desk structuredClone calls). */
 export function setFloatRect(state: ShellState, windowId: string, rect: UnitRect): ShellState {
-  if (!activeDeskFrame(state, windowId)?.float) return state
-  return updatedActiveDesk(state, desk => {
-    const frame = desk.windows.find(candidate => candidate.id === windowId)
-    if (frame?.float) frame.float = clampFloatRect(rect)
-  })
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
+  const frameIndex = current.windows.findIndex(candidate => candidate.id === windowId)
+  const existing = frameIndex === -1 ? undefined : current.windows[frameIndex]
+  if (!existing?.float) return state
+  const windows = [...current.windows]
+  windows[frameIndex] = { ...existing, float: clampFloatRect(rect) }
+  const desk: Desk = { ...current, windows }
+  clearUnfocusedMaximized(desk)
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = desk
+  return { ...state, desks }
 }
 
 export function nudgeFloatingWindow(state: ShellState, windowId: string, change: Partial<UnitRect>): ShellState {
@@ -338,9 +365,21 @@ export function detachWindowTab(state: ShellState, windowId: string, tabId: stri
 }
 
 export function resizeSplit(state: ShellState, splitPath: string, ratio: number): ShellState {
-  return updatedActiveDesk(state, desk => {
-    resizeDesktopSplit(desk, splitPath, ratio)
-  })
+  const index = state.desks.findIndex(candidate => candidate.id === state.activeDeskId)
+  if (index === -1) throw new Error(`Shell state has no Desk ${state.activeDeskId}`)
+  const current = state.desks[index]!
+  const desk: Desk = { ...current }
+  const nextRatio = resizeDesktopSplit(desk, splitPath, ratio)
+  if (nextRatio === null && desk.tiling === current.tiling) {
+    // Still match updatedActiveDesk maximization cleanup if needed, without Desk structuredClone.
+    clearUnfocusedMaximized(desk)
+    if (desk.windows === current.windows) return state
+  } else {
+    clearUnfocusedMaximized(desk)
+  }
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[index] = desk
+  return { ...state, desks }
 }
 
 export function swapWindows(state: ShellState, firstId: string, secondId: string): ShellState {
