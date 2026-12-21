@@ -201,7 +201,11 @@ function insert(desk: TilingDesk, frameId: string, targetId: string | null | und
   const leaves = tileLeaves(desk.tiling)
   const target = (targetId ? leaves.find(leaf => leaf.id === targetId) : undefined) ?? shallowestLeaf(leaves)
   if (!canSplit(target)) {
-    const result = mergeFrames(desk.windows, frameId, target.id)
+    const idx = desk.windows.findIndex(frame => frame.id === target.id)
+    const clonedWindows = idx >= 0
+      ? desk.windows.map((frame, i) => i === idx ? { ...frame, ...(frame.tabs ? { tabs: [...frame.tabs] } : {}) } : frame)
+      : desk.windows
+    const result = mergeFrames(clonedWindows, frameId, target.id)
     if (result) desk.windows = result.windows
     return target.id
   }
@@ -233,9 +237,13 @@ export function reconcileDesktopTiles(desk: TilingDesk, excluded: ReadonlySet<st
     }
   }
   delete desk.arrangement
-  desk.windows.forEach(frame => {
-    delete frame.arranged
-  })
+  if (desk.windows.some(frame => "arranged" in frame)) {
+    desk.windows = desk.windows.map(frame => {
+      if (!("arranged" in frame)) return frame
+      const { arranged: _, ...rest } = frame
+      return rest
+    })
+  }
   return desk.tiling
 }
 

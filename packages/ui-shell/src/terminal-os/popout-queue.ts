@@ -2,7 +2,7 @@
 // The pop-out handoff's state: what the opener asks of a window open in its own browser tab lives on that window, in the opener's shell
 // state. So it is saved by the same write as the window, restored with it, and handed to a starting pop-out with it. A request leaves the
 // queue only in the change that stores the window the pop-out reports as showing it.
-import { activateWindowTab, minimizeWindow, revealWindow, showRoomAgent, switchDesk, updatedActiveDesk, type Desk, type ShellState, type WindowFrame } from "@chariox/terminal-os-model"
+import { activateWindowTab, isFrameVisibleOnDesk, minimizeWindow, revealWindow, showRoomAgent, switchDesk, type Desk, type ShellState, type WindowFrame } from "@chariox/terminal-os-model"
 import { applyWindowPopoutAction, isWindowPopoutAction, type WindowPopoutAction } from "./window-popout-actions.js"
 
 /**
@@ -39,23 +39,40 @@ export function poppedOutWindows(state: ShellState): readonly { readonly deskId:
   return state.desks.flatMap(desk => desk.windows.filter(isPoppedOutFrame).map(frame => ({ deskId: desk.id, frameId: frame.id })))
 }
 
-/** Edits one window of a Desk; the Desk the person looks at stays the same. */
-function editFrame(state: ShellState, deskId: string, frameId: string, edit: (frame: WindowFrame) => void): ShellState {
-  if (!frameOf(state, deskId, frameId)) return state
-  const edited = updatedActiveDesk(switchDesk(state, deskId), desk => { const frame = desk.windows.find(candidate => candidate.id === frameId); if (frame) edit(frame) })
-  return switchDesk(edited, state.activeDeskId)
+/** Edits one window of a Desk with structural sharing (0 Desk structuredClone calls); the Desk the person looks at stays the same. */
+function editFrame(state: ShellState, deskId: string, frameId: string, update: (frame: WindowFrame) => WindowFrame): ShellState {
+  const deskIndex = state.desks.findIndex(desk => desk.id === deskId)
+  if (deskIndex === -1) return state
+  const currentDesk = state.desks[deskIndex]!
+  const frameIndex = currentDesk.windows.findIndex(candidate => candidate.id === frameId)
+  if (frameIndex === -1) return state
+  const currentFrame = currentDesk.windows[frameIndex]!
+  const nextFrame = update(currentFrame)
+  let windows: WindowFrame[] | null = nextFrame === currentFrame ? null : [...currentDesk.windows]
+  if (windows) windows[frameIndex] = nextFrame
+  for (let i = 0; i < currentDesk.windows.length; i += 1) {
+    const candidate = (windows ?? currentDesk.windows)[i]!
+    if (candidate.maximized && !candidate.minimized && candidate.id !== currentDesk.focusedWindowId && isFrameVisibleOnDesk(currentDesk, candidate)) {
+      if (!windows) windows = [...currentDesk.windows]
+      windows[i] = { ...candidate, maximized: false }
+    }
+  }
+  if (!windows) return state
+  const desks = [...state.desks] as [Desk, ...Desk[]]
+  desks[deskIndex] = { ...currentDesk, windows }
+  return { ...state, desks }
 }
 
 /** The window goes to its own browser tab: minimized here, marked, keeping any requests it still has. */
 export function markPoppedOut(state: ShellState, deskId: string, frameId: string): ShellState {
   const requests = queuedRequests(state, deskId, frameId)
-  return editFrame(switchDesk(minimizeWindow(switchDesk(state, deskId), frameId), state.activeDeskId), deskId, frameId, frame => { frame.popout = { requests: [...requests] } })
+  return editFrame(switchDesk(minimizeWindow(switchDesk(state, deskId), frameId), state.activeDeskId), deskId, frameId, frame => ({ ...frame, popout: { requests: [...requests] } }))
 }
 
 /** Adds a request to a popped-out window's queue. */
 export function queueRequest(state: ShellState, deskId: string, frameId: string, request: PopoutRequest): ShellState {
   if (!isPoppedOutFrame(frameOf(state, deskId, frameId))) return state
-  return editFrame(state, deskId, frameId, frame => { frame.popout = { requests: [...queuedRequests(state, deskId, frameId), structuredClone(request)] } })
+  return editFrame(state, deskId, frameId, frame => ({ ...frame, popout: { requests: [...queuedRequests(state, deskId, frameId), structuredClone(request)] } }))
 }
 
 /**
@@ -67,10 +84,7 @@ export function storeReported(state: ShellState, deskId: string, reported: Windo
   if (!current) return state
   const shown = new Set(ids)
   const left = queuedRequests(state, deskId, reported.id).filter(request => !shown.has(request.id))
-  return editFrame(state, deskId, reported.id, frame => {
-    for (const key of Object.keys(frame)) delete (frame as Record<string, unknown>)[key]
-    Object.assign(frame, structuredClone(reported), { minimized: true, popout: { requests: left } })
-  })
+  return editFrame(state, deskId, reported.id, () => ({ ...structuredClone(reported), minimized: true, popout: { requests: left } }))
 }
 
 /** Carries out requests on a window here, in order; the Desk the person looks at stays the same. */
@@ -93,7 +107,11 @@ export function reclaimWindow(state: ShellState, deskId: string, frameId: string
   const shown = new Set(shownIds)
   const requests = queuedRequests(state, deskId, frameId).filter(request => !shown.has(request.id))
   const stored = reported ? storeReported(state, deskId, reported, []) : state
-  const unmarked = editFrame(stored, deskId, frameId, frame => { delete frame.popout })
+  const unmarked = editFrame(stored, deskId, frameId, frame => {
+    if (!("popout" in frame)) return frame
+    const { popout: _, ...rest } = frame
+    return rest
+  })
   return applyRequests(revealWindow(switchDesk(unmarked, deskId), frameId), deskId, frameId, requests)
 }
 
@@ -102,9 +120,12 @@ export function withoutPopoutMark(state: ShellState): ShellState {
   if (!state.desks.some(desk => desk.windows.some(isPoppedOutFrame))) return state
   const desks = state.desks.map(desk => {
     if (!desk.windows.some(isPoppedOutFrame)) return desk
-    const copy = structuredClone(desk)
-    for (const frame of copy.windows) delete frame.popout
-    return copy
+    const windows = desk.windows.map(frame => {
+      if (!("popout" in frame)) return frame
+      const { popout: _, ...rest } = frame
+      return rest
+    })
+    return { ...desk, windows }
   }) as [Desk, ...Desk[]]
   return { ...state, desks }
 }

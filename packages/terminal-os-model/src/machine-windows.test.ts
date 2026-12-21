@@ -210,3 +210,39 @@ test("legacy unowned machine tabs are adopted onto the active machine on first s
   state = switchShellMachine(state, "mac")
   assert.equal(visibleDeskWindows(activeDesk(state)).length, 1)
 })
+
+test("1394 Wave 125: switchShellMachine preserves structural sharing (0 structuredClone) without mutating previous state", () => {
+  let state = switchShellMachine(initialShellState(), "phone")
+  state = openWindow(state, featureTab("settings"))
+  state = openWindow(state, featureTab("files", "phone"))
+  state = openWindow(state, featureTab("terminal", "mac"))
+  const before = state
+  const settingsFrameBefore = activeDesk(before).windows[0]!
+  const filesFrameBefore = activeDesk(before).windows[1]!
+  const terminalFrameBefore = activeDesk(before).windows[2]!
+
+  const realClone = globalThis.structuredClone
+  let clones = 0
+  globalThis.structuredClone = ((value: unknown, options?: Parameters<typeof structuredClone>[1]) => {
+    clones += 1
+    return realClone(value, options)
+  }) as typeof structuredClone
+  try {
+    const onMac = switchShellMachine(before, "mac")
+    assert.equal(clones, 0, `expected 0 structuredClone calls in switchShellMachine, got ${clones}`)
+    assert.equal(activeDesk(before).activeMachineId, "phone", "input state must not be mutated")
+    assert.equal(activeDesk(onMac).activeMachineId, "mac")
+    assert.equal(activeDesk(onMac).windows[0], settingsFrameBefore, "shared settings frame keeps identity")
+    assert.equal(activeDesk(onMac).windows[1], filesFrameBefore, "put-away phone files frame keeps identity")
+    assert.equal(activeDesk(onMac).windows[2], terminalFrameBefore, "mac terminal frame keeps identity")
+    assert.deepEqual(visibleDeskWindows(activeDesk(onMac)).map(f => f.id), [settingsFrameBefore.id, terminalFrameBefore.id])
+
+    const backOnPhone = switchShellMachine(onMac, "phone")
+    assert.equal(clones, 0, `expected 0 structuredClone calls returning to phone, got ${clones}`)
+    assert.equal(activeDesk(backOnPhone).windows[0], settingsFrameBefore)
+    assert.equal(activeDesk(backOnPhone).windows[1], filesFrameBefore)
+    assert.deepEqual(visibleDeskWindows(activeDesk(backOnPhone)).map(f => f.id), [settingsFrameBefore.id, filesFrameBefore.id])
+  } finally {
+    globalThis.structuredClone = realClone
+  }
+})

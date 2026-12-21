@@ -11880,3 +11880,63 @@ test("1394 Wave 124: Desk/Dock touchstart preloads built-in feature chunks and C
   assert.match(chunkSource, /target === "room"/)
   assert.match(chunkSource, /cached === "notifications" && !readyNotificationCenter\(\)/)
 })
+
+test("1394 Wave 125: workflow-window-state and popout-queue preserve structural sharing with 0 Desk structuredClone calls", async () => {
+  const { openWorkflowWindow, placeNewWorkflow } = await import("./workflows/workflow-window-state.js")
+  const { markPoppedOut, withoutPopoutMark } = await import("./popout-queue.js")
+  const { addDesk, initialShellState, openWindow, switchDesk } = await import("@chariox/terminal-os-model")
+
+  let state = initialShellState()
+  state = openWindow(state, { id: "", kind: "feature", title: "Settings", feature: { id: "settings", label: "Settings" } })
+  state = openWindow(state, { id: "", kind: "workflow", title: "Draft workflow" })
+  const desk1Id = state.desks[0]!.id
+  const settingsFrame = state.desks[0]!.windows[0]!
+  const workflowFrame = state.desks[0]!.windows[1]!
+  state = addDesk(state)
+  const desk2Before = state.desks[1]!
+  state = switchDesk(state, desk1Id)
+
+  const realClone = globalThis.structuredClone
+  let clones = 0
+  globalThis.structuredClone = ((value: unknown, options?: StructuredSerializeOptions) => {
+    clones += 1
+    return realClone(value, options)
+  }) as typeof structuredClone
+  try {
+    const placed = placeNewWorkflow(state, workflowFrame.id, {
+      id: "",
+      kind: "workflow",
+      title: "Deploy",
+      kernel: "k1",
+      kernelName: "Mac",
+      roomId: "r1",
+      workflowId: "wf1",
+    })
+    assert.strictEqual(clones, 0, `expected 0 structuredClone calls in placeNewWorkflow, got ${clones}`)
+    assert.strictEqual(placed.desks[1], desk2Before, "untouched Desk keeps identity in placeNewWorkflow")
+    assert.strictEqual(placed.desks[0]!.windows[0], settingsFrame, "untouched sibling frame keeps identity in placeNewWorkflow")
+    assert.strictEqual(placed.desks[0]!.windows[1]!.workflowId, "wf1")
+
+    const focused = openWorkflowWindow(switchDesk(placed, desk2Before.id), {
+      id: "",
+      kind: "workflow",
+      title: "Deploy",
+      kernel: "k1",
+      roomId: "r1",
+      workflowId: "wf1",
+    })
+    assert.strictEqual(clones, 0, `expected 0 structuredClone calls in openWorkflowWindow, got ${clones}`)
+    assert.strictEqual(focused.activeDeskId, desk1Id)
+    assert.strictEqual(focused.desks[1], desk2Before)
+    assert.strictEqual(focused.desks[0]!.windows[0], settingsFrame)
+
+    const popped = markPoppedOut(focused, desk1Id, workflowFrame.id)
+    const poppedSettingsFrame = popped.desks[0]!.windows[0]!
+    const stripped = withoutPopoutMark(popped)
+    assert.strictEqual(stripped.desks[1], desk2Before, "untouched Desk keeps identity in withoutPopoutMark")
+    assert.strictEqual(stripped.desks[0]!.windows[0], poppedSettingsFrame, "non-popped sibling frame keeps identity in withoutPopoutMark")
+    assert.strictEqual("popout" in stripped.desks[0]!.windows[1]!, false)
+  } finally {
+    globalThis.structuredClone = realClone
+  }
+})
