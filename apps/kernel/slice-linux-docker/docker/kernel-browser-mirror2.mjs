@@ -775,7 +775,7 @@ export class Mirror2 {
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
     if (stream.document_id !== tab.document_id) {
       if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
-      stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.loadedCount = -1; stream.inputAt = 0;
+      stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.loadedCount = -1; stream.inputAt = 0;
       stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
@@ -1021,14 +1021,15 @@ export class Mirror2 {
     // Keep attrSequence tracking every attr op for region steadiness; clickSequence tracks only
     // morphs and semantic target attributes so hover/tooltip churn does not refuse clicks.
     // Row 1106: layout-affecting attribute changes (and morphs) on a region or its ancestors revalidate its lease.
-    const layoutChangedIds = [];
+    const layoutChangedIds = [], attrChangedIds = [];
     for (const op of packet.ops ?? []) {
       if (op.op !== 'attr') continue;
       stream.attrSequence.set(op.id, sequence);
+      attrChangedIds.push(op.id);
       if (op.name === 'style' || op.name === 'class' || op.name === 'hidden' || op.name === 'open' || op.name === 'width' || op.name === 'height') layoutChangedIds.push(op.id);
     }
     if (!reset) {
-      for (const id of source?.changed ?? []) { stream.attrSequence.set(id, sequence); layoutChangedIds.push(id); }
+      for (const id of source?.changed ?? []) { stream.attrSequence.set(id, sequence); attrChangedIds.push(id); layoutChangedIds.push(id); }
       if (layoutChangedIds.length) this.regions?.endDirectLeasesForNodes?.(stream, layoutChangedIds);
     }
     const clickSequence = stream.clickSequence ??= new Map();
@@ -1045,12 +1046,13 @@ export class Mirror2 {
       if (wheelOps.length) packet.ops = [...(packet.ops ?? []), ...wheelOps];
     }
     this.regions.record(stream, packet);
+    if (!reset && attrChangedIds.length) this.regions?.noteAttrNodes?.(stream, attrChangedIds, sequence);
     if (reset) stream.sheetRefs = new Set(stream.knownSheets ?? []);
     dedupeMirrorSheets(packet, stream.sheetRefs ??= new Set());
     if (packet.nodes) packet.nodes = encodeMirrorRecords(packet.nodes, null);
     if (packet.ops) packet.ops = packet.ops.map(op => op.op === 'children' ? { ...op, nodes: encodeMirrorRecords(op.nodes, op.id) } : op);
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
-    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); stream.clickSequence?.clear(); }
+    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
     // A position the viewer did not set has reached it: echoes count again.
     if (sent.scroll !== stream.ownScrolls.get(null)) stream.ownScrolls.delete(null);

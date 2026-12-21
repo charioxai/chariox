@@ -4359,3 +4359,76 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: Shadow DOM wrapper attr mutations end direct leases and break steadiness for slotted canvas in real Chrome', () => mirrored(
+  `<style>body{margin:0;position:relative}</style>
+   <div id="host" style="position:absolute;left:10px;top:10px">
+     <canvas id="slotted" width="80" height="60" style="display:block;width:80px;height:60px"></canvas>
+   </div>
+   <canvas id="external" width="80" height="60" style="position:absolute;left:240px;top:10px;display:block;width:80px;height:60px"></canvas>
+   <script>
+     const host = document.getElementById('host');
+     const sr = host.attachShadow({ mode: 'open' });
+     sr.innerHTML = '<div id="wrap" style="padding:4px"><slot></slot></div><canvas id="shadowSib" width="80" height="60" style="display:block;margin-top:12px;width:80px;height:60px"></canvas>';
+     for (const c of [document.getElementById('slotted'), document.getElementById('external'), sr.getElementById('shadowSib')]) {
+       const g = c.getContext('2d'); g.fillStyle = '#08a'; g.fillRect(0, 0, 80, 60);
+     }
+     window.__sr = sr;
+   </script>`,
+  async ({ host, subscription_id, generation, next, evaluate }) => {
+    await next();
+    await evaluate(`document.body.setAttribute('data-ready', '1'); true`);
+    const warm = await next(1000);
+    const stream = host.mirror.streams.get(subscription_id);
+    const ids = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        slotted: obs.idOfNode.call(document.getElementById('slotted')),
+        shadowSib: obs.idOfNode.call(document.getElementById('host').shadowRoot.getElementById('shadowSib')),
+        external: obs.idOfNode.call(document.getElementById('external')),
+      };
+    })()`);
+    assert.ok(ids.slotted && ids.shadowSib && ids.external);
+
+    const open = async (region_id, subId) => {
+      const lease = await host.mirror.v2.regions.resolve({
+        mirror_subscription_id: subscription_id, generation, document_id: stream.document_id, sequence: warm.sequence, region_id,
+      }, stream.scope);
+      let ended = 0;
+      const disp = { subscription_id: subId, observed_by: stream.scope, tab_id: stream.tab_id, endLease: () => { ended++; }, close() {} };
+      host.displays.set(subId, disp);
+      lease.attachDisplay(disp);
+      return { lease, disp, ended: () => ended };
+    };
+    const slotted = await open(ids.slotted, 'disp-slotted');
+    const shadowSib = await open(ids.shadowSib, 'disp-shadow');
+    const external = await open(ids.external, 'disp-external');
+    try {
+      // 1. Non-layout attribute mutation on Shadow DOM wrapper around <slot> breaks steadiness for slotted canvas only.
+      await evaluate(`window.__sr.getElementById('wrap').setAttribute('data-state', 'active'); true`);
+      await next(1000);
+      assert.equal(slotted.lease.isSteady(), false, 'slotted canvas must break steadiness on shadow wrapper data-state attr');
+      assert.equal(shadowSib.lease.isSteady(), true, 'same-shadow sibling canvas must stay steady');
+      assert.equal(external.lease.isSteady(), true, 'external sibling canvas must stay steady');
+      assert.equal(await slotted.lease.publishCurrent(), true);
+      assert.equal(slotted.lease.isSteady(), true);
+
+      // 2. Layout-affecting style mutation on Shadow DOM wrapper ends slotted direct lease and retires moved crop, sparing siblings.
+      await evaluate(`window.__sr.getElementById('wrap').style.transform = 'translateX(40px)'; true`);
+      await next(1000);
+      await stream.chain;
+      assert.ok(slotted.ended() >= 1, 'slotted canvas direct lease must end on shadow wrapper transform style mutation');
+      assert.equal(slotted.lease.isAlive(), false, 'slotted canvas lease must retire after shadow wrapper moves it');
+      assert.equal(shadowSib.ended(), 0, 'same-shadow sibling direct lease must stay active');
+      assert.equal(shadowSib.lease.isAlive(), true, 'same-shadow sibling lease must stay alive');
+      assert.equal(external.ended(), 0, 'external sibling direct lease must stay active');
+      assert.equal(external.lease.isAlive(), true, 'external sibling lease must stay alive');
+    } finally {
+      for (const item of [slotted, shadowSib, external]) {
+        await item.lease.close().catch(() => {});
+        host.displays.delete(item.disp.subscription_id);
+      }
+    }
+  },
+  {},
+));
