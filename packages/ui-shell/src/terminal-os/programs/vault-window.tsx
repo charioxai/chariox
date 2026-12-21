@@ -19,35 +19,12 @@ const vaultHeadStyles = `${inventoryTableStyles}${vaultStyles}`
 warmHeadStyle("vault-window", vaultHeadStyles)
 import { PlaceholderView } from "./program-window.js"
 import { LoadingMark } from "../loading-mark.js"
+import { useQuarterMinuteNow } from "../minute-tick.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 
 /** Counts the minutes left of a timed unlock; a change of the lease arrives from the kernel resource feed. */
 function VaultLease({ expiresAt, singleUse, unlockAtStart }: { readonly expiresAt: number | null; readonly singleUse: boolean; readonly unlockAtStart: boolean }) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (expiresAt === null) return
-    let timer: ReturnType<typeof setInterval> | undefined
-    const start = () => {
-      if (timer || (typeof document !== "undefined" && document.hidden)) return
-      timer = setInterval(() => setNow(Date.now()), 15_000)
-    }
-    const stop = () => {
-      if (!timer) return
-      clearInterval(timer)
-      timer = undefined
-    }
-    const onVisibility = () => {
-      if (typeof document !== "undefined" && document.hidden) stop()
-      else { setNow(Date.now()); start() }
-    }
-    setNow(Date.now())
-    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
-    start()
-    return () => {
-      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
-      stop()
-    }
-  }, [expiresAt])
+  const now = useQuarterMinuteNow(expiresAt !== null)
   return <span className="vault-lease">· {vaultLeaseLabel(expiresAt, now, singleUse, unlockAtStart)}</span>
 }
 

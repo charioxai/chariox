@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useSyncExternalStore } from "react"
+import { useScreenBlanked } from "./screen-lock-context.js"
 
 const still = () => () => {}
 
@@ -38,12 +39,14 @@ function createVisibleTicker(intervalMs: number) {
     const first = listeners.size === 0
     listeners.add(listener)
     if (first) {
+      const previous = now
       now = Date.now()
       if (typeof document !== "undefined" && !listeningVisibility) {
         document.addEventListener("visibilitychange", onVisibilityChange)
         listeningVisibility = true
       }
       startTimer()
+      if (now !== previous) listener()
     }
     return () => {
       listeners.delete(listener)
@@ -58,11 +61,17 @@ function createVisibleTicker(intervalMs: number) {
   }
 
   const current = () => now
-  return (ticking: boolean): number => useSyncExternalStore(ticking ? subscribe : still, current, Date.now)
+  return (ticking: boolean): number => {
+    const screenBlanked = useScreenBlanked()
+    return useSyncExternalStore(ticking && !screenBlanked ? subscribe : still, current, Date.now)
+  }
 }
 
-// One 60-second clock shared across notification rows, interaction cards, and inbox expiry; pauses while hidden.
+// One 60-second clock shared across notification rows, interaction cards, and inbox expiry; pauses while hidden or blanked.
 export const useMinuteNow = createVisibleTicker(60_000)
 
-// One 30-second clock shared across waiting-agent and provider-usage age labels; pauses while hidden.
+// One 30-second clock shared across waiting-agent, provider-usage, and account age labels; pauses while hidden or blanked.
 export const useHalfMinuteNow = createVisibleTicker(30_000)
+
+// One 15-second clock shared across sudo-window and vault-lease countdowns; pauses while hidden or blanked.
+export const useQuarterMinuteNow = createVisibleTicker(15_000)

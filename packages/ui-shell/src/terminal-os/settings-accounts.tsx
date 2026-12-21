@@ -20,6 +20,7 @@ import { ProviderAccountsModel } from "@chariox/terminal-domain/dist/provider-ac
 import { ProviderAccountCopyModel } from "@chariox/terminal-domain/dist/provider-accounts/copy-model.js"
 
 import { Icon } from "./icon.js"
+import { useHalfMinuteNow } from "./minute-tick.js"
 import { Overlay } from "./overlay.js"
 import { ProviderIcon } from "./provider-icon.js"
 import type { AccountMenuChoice } from "./settings-account-menu.js"
@@ -81,12 +82,7 @@ const providersFor = (_kernel: OutlineKernel) => providerAccountProviders()
 
 export function Accounts({ services, kernels, kernel }: { readonly services: AccountsServices; readonly kernels: readonly OutlineKernel[]; /** The selected machine (top-bar chip); null while there is none. */ readonly kernel: OutlineKernel | null }) {
   ensureSettingsAccountsStyles()
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    setNow(Date.now())
-    const tick = setInterval(() => setNow(Date.now()), 30_000)
-    return () => clearInterval(tick)
-  }, [])
+  const now = useHalfMinuteNow(Boolean(kernel))
   useEffect(() => {
     services.setUsageViewerOpen?.(true)
     return () => services.setUsageViewerOpen?.(false)

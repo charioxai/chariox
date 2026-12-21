@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useSyncExternalStore } from "react"
+import { useScreenBlanked } from "./screen-lock-context.js"
 
 // One tick for the whole pane: every running line reads the same clock, which runs only while a line shows a live time and the document is visible.
 const listeners = new Set<() => void>()
@@ -60,9 +61,10 @@ const still = () => () => {}
 const current = () => now
 const serverNow = () => Date.now()
 
-/** The pane's time now, ticking each second while `ticking`. */
+/** The pane's time now, ticking each second while `ticking` and the screen is awake. */
 export function usePaneNow(ticking: boolean): number {
-  return useSyncExternalStore(ticking ? subscribe : still, current, serverNow)
+  const screenBlanked = useScreenBlanked()
+  return useSyncExternalStore(ticking && !screenBlanked ? subscribe : still, current, serverNow)
 }
 
 /** "2s", "14s", "1m 5s", "1h 2m". */

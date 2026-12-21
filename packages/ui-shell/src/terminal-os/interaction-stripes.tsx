@@ -3,7 +3,7 @@
 // controls, and a passkey prompt that no request card answers. The kernel owns each one, so
 // every client of the Room (and the TUI) sees the same stripe. Requests themselves are cards
 // in the transcript (interaction-cards).
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { reportUiError } from "./ui-error.js"
 import type { RoomInteraction, RoomSudoWindow } from "@chariox/terminal-domain"
@@ -11,6 +11,7 @@ import type { RoomInteraction, RoomSudoWindow } from "@chariox/terminal-domain"
 import type { PasskeyPopupEntry } from "@chariox/terminal-domain"
 import type { InteractionBrowser } from "./interaction-browser-region.js"
 import { formatLocaleTime } from "./locale-format.js"
+import { useQuarterMinuteNow } from "./minute-tick.js"
 
 /** What a passkey prompt asks, as its stripe names it. A sudo approval keeps the kernel's registered title, which says what it covers. */
 const passkeyKindLabel = (prompt: PasskeyPopupEntry["prompt"]): string => {
@@ -64,9 +65,8 @@ export function InteractionStripes({ sudoWindows, passkeys, actions }: { readonl
 
 /** The deadline reads in minutes and the kernel owns it, so this only counts down what the kernel last said. */
 function SudoStripe({ window, actions }: { readonly window: RoomSudoWindow; readonly actions: InteractionActions }) {
-  const [now, setNow] = useState(() => Date.now())
+  const now = useQuarterMinuteNow(true)
   const [busy, setBusy] = useState<"extend" | "revoke" | null>(null)
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 15_000); return () => clearInterval(timer) }, [])
   const minutes = Math.max(0, Math.ceil((window.expiresAtMs - now) / 60_000))
   if (window.expiresAtMs <= now) return null
   const left = minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`

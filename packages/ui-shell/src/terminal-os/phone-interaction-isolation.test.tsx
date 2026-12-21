@@ -16,7 +16,8 @@ import { PhoneKeypad } from "./programs/phone/phone-keypad.js"
 import { CallerAvatar } from "./programs/phone/caller-heading.js"
 import { CallTranscript } from "./programs/phone/call-transcript.js"
 import { usePaneNow } from "./pane-tick.js"
-import { useMinuteNow, useHalfMinuteNow } from "./minute-tick.js"
+import { useMinuteNow, useHalfMinuteNow, useQuarterMinuteNow } from "./minute-tick.js"
+import { ScreenBlankedContext } from "./screen-lock-context.js"
 import { freeformMarkdownStyles } from "../styles/freeform/markdown.js"
 import { freeformStylesPart002 } from "../styles/freeform/part-002.js"
 import { phonePromptStyles } from "./phone-prompt-styles.js"
@@ -961,5 +962,54 @@ test("1365 Wave 20 / Row 1362: hidden WindowView passes focused=false and tabAct
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
+  }
+})
+
+test("1365 Wave 21 / Row 1484: usePaneNow and minute/half-minute/quarter-minute tickers pause while screenBlanked is true", async () => {
+  const prevSetInterval = globalThis.setInterval
+  const prevClearInterval = globalThis.clearInterval
+  const active = new Set<number>()
+  let nextId = 1
+  globalThis.setInterval = ((_fn: TimerHandler, _ms?: number) => {
+    const token = nextId++
+    active.add(token)
+    return token as unknown as ReturnType<typeof setInterval>
+  }) as unknown as typeof setInterval
+  globalThis.clearInterval = ((token?: ReturnType<typeof setInterval>) => {
+    active.delete(token as unknown as number)
+  }) as unknown as typeof clearInterval
+
+  function Harness({ blanked }: { readonly blanked: boolean }) {
+    return (
+      <ScreenBlankedContext.Provider value={blanked}>
+        <Tickers />
+      </ScreenBlankedContext.Provider>
+    )
+  }
+  function Tickers() {
+    const a = usePaneNow(true)
+    const b = useMinuteNow(true)
+    const c = useHalfMinuteNow(true)
+    const d = useQuarterMinuteNow(true)
+    return <span>{a + b + c + d}</span>
+  }
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => { root.render(<Harness blanked={false} />) })
+    assert.equal(active.size, 4, "awake screen runs all 4 shared UI clock intervals")
+
+    await act(async () => { root.render(<Harness blanked={true} />) })
+    assert.equal(active.size, 0, "blanked screen clears all 4 shared UI clock intervals")
+
+    await act(async () => { root.render(<Harness blanked={false} />) })
+    assert.equal(active.size, 4, "waking screen restores all 4 shared UI clock intervals")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    globalThis.setInterval = prevSetInterval
+    globalThis.clearInterval = prevClearInterval
   }
 })
