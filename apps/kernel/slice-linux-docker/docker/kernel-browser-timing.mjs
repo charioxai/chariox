@@ -72,7 +72,7 @@ export function displayTiming(root, options = {}) {
       }catch{}
     };
     trimIfOversized();
-    return (data)=>{
+    const write = (data)=>{
       const chunkBytes=Buffer.byteLength(data);
       if(chunkBytes===0||chunkBytes>cap)return false;
       if(written===null)written=fileSize(file);
@@ -96,8 +96,11 @@ export function displayTiming(root, options = {}) {
       written+=chunkBytes;
       return true;
     };
+    write.rotateBytes = rotateBytes;
+    return write;
   };
   const writeTiming=boundedLog('display-timing.jsonl',options.maxBytes,DEFAULT_TIMING_MAX_BYTES);
+  const maxBatchBytes=Math.min(65536,writeTiming.rotateBytes);
   const writeHardware=boundedLog('display-hardware.jsonl',options.maxHardwareBytes,DEFAULT_HARDWARE_MAX_BYTES);
   // MP-08/MP-10: bounded control diagnostics, one append per frame interval.
   // Per-stage open/write/close otherwise dominates the Node control CPU sample.
@@ -115,14 +118,14 @@ export function displayTiming(root, options = {}) {
       stage, started_ms: started, ended_ms: ended, duration_ms: ended - started,
     })+'\n';
     const lineBytes=Buffer.byteLength(line);
-    if(bytes+lineBytes>65536||pending.length>=256)flush();
+    if(bytes+lineBytes>maxBatchBytes||pending.length>=256)flush();
     pending.push(line);bytes+=lineBytes;
     if(!timer){timer=setTimeout(flush,16);timer.unref();}
   };
   // MP-08/MP-10: one append for a helper batch; diagnostics must not open a
   // file for every row/stage in the software encode critical path.
   timing.batch = spans => {
-    if(process.env.CHARIOX_BROWSER_DISPLAY_TIMING!=='1')return;
+    if(process.env.CHARIOX_BROWSER_DISPLAY_TIMING!=='1'||!spans||typeof spans[Symbol.iterator]!=='function')return;
     for(const [stage,start,end]of spans)timing(stage,start,end);
   };
   // MP-10/MP-11: private fixed-label driver diagnostics, never frame transport.
@@ -134,11 +137,11 @@ export function displayTiming(root, options = {}) {
   // numbers only) so input -> dispatch -> readback -> frame can be matched.
   timing.event = (stage, fields) => {
     if(process.env.CHARIOX_BROWSER_DISPLAY_TIMING!=='1')return;
-    const values=Object.fromEntries(Object.entries(fields).filter(([,v])=>Number.isFinite(v)));
+    const values=fields&&typeof fields==='object'?Object.fromEntries(Object.entries(fields).filter(([,v])=>Number.isFinite(v))):{};
     const ended=timestamp(),started=values.at??ended;delete values.at;
-    const line=JSON.stringify({stage,started_ms:started,ended_ms:ended,duration_ms:ended-started,...values})+'\n';
+    const line=JSON.stringify({...values,stage,started_ms:started,ended_ms:ended,duration_ms:ended-started})+'\n';
     const lineBytes=Buffer.byteLength(line);
-    if(bytes+lineBytes>65536||pending.length>=256)flush();
+    if(bytes+lineBytes>maxBatchBytes||pending.length>=256)flush();
     pending.push(line);bytes+=lineBytes;
     if(!timer){timer=setTimeout(flush,16);timer.unref();}
   };
