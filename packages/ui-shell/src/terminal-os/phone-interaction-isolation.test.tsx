@@ -11988,3 +11988,54 @@ test("1394 Wave 126: windowPreview omits hidden subtrees and closed dialogs on h
     surface.remove()
   }
 })
+
+test("1394 Wave 127: CallDock ignores unrelated document.body mutations and bubbling deep transitionend events", async () => {
+  const { CallDock } = await import("./programs/phone/call-layer.js")
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  const shell = document.createElement("div")
+  shell.className = "shell"
+  const mount = document.createElement("div")
+  const deepChild = document.createElement("div")
+  const deepButton = document.createElement("button")
+  deepChild.appendChild(deepButton)
+  shell.append(mount, deepChild)
+  host.appendChild(shell)
+  document.body.appendChild(host)
+
+  const root = createRoot(mount)
+  let rectReads = 0
+  const htmlProto = window.HTMLElement.prototype
+  const origRect = htmlProto.getBoundingClientRect
+  htmlProto.getBoundingClientRect = function patchedRect() {
+    rectReads += 1
+    return { x: 0, y: 24, top: 24, left: 0, width: 390, height: 48, right: 390, bottom: 72, toJSON() { return {} } } as DOMRect
+  }
+  try {
+    await act(async () => {
+      root.render(<CallDock><span>Active call</span></CallDock>)
+    })
+    assert.strictEqual(shell.style.getPropertyValue("--call-dock-h"), "48px")
+    const readsAfterMount = rectReads
+
+    // Unrelated DOM mutations anywhere in document.body must not trigger CallDock geometry reads.
+    const noise = document.createElement("span")
+    noise.textContent = "chat tick"
+    deepChild.appendChild(noise)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.strictEqual(rectReads, readsAfterMount, "unrelated document.body childList mutations must not re-measure CallDock")
+
+    // Bubbling transitionend from a deeply nested control must not trigger CallDock geometry reads.
+    deepButton.dispatchEvent(new window.Event("transitionend", { bubbles: true }))
+    assert.strictEqual(rectReads, readsAfterMount, "deep bubbling transitionend must not re-measure CallDock")
+
+    // A direct .shell child transitionend still re-syncs CallDock geometry.
+    deepChild.dispatchEvent(new window.Event("transitionend", { bubbles: true }))
+    assert.ok(rectReads > readsAfterMount, "direct .shell child transitionend still re-syncs CallDock")
+  } finally {
+    htmlProto.getBoundingClientRect = origRect
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})

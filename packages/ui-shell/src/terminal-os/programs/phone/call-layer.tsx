@@ -72,13 +72,23 @@ function useTopLayerPopover(
     // Opening order can differ from document order. Removing an open
     // dialog does not dispatch close, so also check for detached parents.
     const observer = new doc.defaultView!.MutationObserver(records => {
+      let changed = false
       for (const record of records) {
         if (record.type !== "attributes" || !(record.target instanceof doc.defaultView!.HTMLDialogElement)) continue
+        const had = dialogs.has(record.target)
+        const isModal = record.target.matches(":modal")
         dialogs.delete(record.target)
-        if (record.target.matches(":modal")) dialogs.add(record.target)
+        if (isModal) dialogs.add(record.target)
+        if (had !== isModal || isModal) changed = true
       }
-      for (const dialog of dialogs) if (!dialog.isConnected) dialogs.delete(dialog)
-      position()
+      for (const dialog of dialogs) {
+        if (!dialog.isConnected) {
+          dialogs.delete(dialog)
+          changed = true
+        }
+      }
+      const nextParent = [...dialogs].at(-1) ?? desktop
+      if (changed || host.parentElement !== nextParent) position()
     })
     observer.observe(doc.body, { subtree: true, childList: true, attributeFilter: ["open"] })
     return () => {
@@ -114,18 +124,25 @@ export function CallDock({ children }: { readonly children: ReactNode }) {
     const spacer = spacerRef.current
     const panel = panelRef.current
     if (!spacer || !panel) return
+    // Batch both geometry reads before mutating inline styles so CallDock never triggers read-write-read layout thrash (Row 1394).
     const rect = spacer.getBoundingClientRect()
-    if (rect.width > 0) {
-      panel.style.top = `${rect.top}px`
-      panel.style.left = `${rect.left}px`
-      panel.style.width = `${rect.width}px`
-      panel.style.right = "auto"
-    }
     const panelRect = panel.getBoundingClientRect()
+    if (rect.width > 0) {
+      const top = `${rect.top}px`
+      const left = `${rect.left}px`
+      const width = `${rect.width}px`
+      if (panel.style.top !== top) panel.style.top = top
+      if (panel.style.left !== left) panel.style.left = left
+      if (panel.style.width !== width) panel.style.width = width
+      if (panel.style.right !== "auto") panel.style.right = "auto"
+    }
     if (panelRect.height > 0) {
       const dockHeight = `${Math.ceil(panelRect.height)}px`
-      spacer.style.minHeight = dockHeight
-      spacer.closest<HTMLElement>(".shell")?.style.setProperty("--call-dock-h", dockHeight)
+      if (spacer.style.minHeight !== dockHeight) spacer.style.minHeight = dockHeight
+      const shellEl = spacer.closest<HTMLElement>(".shell")
+      if (shellEl && shellEl.style.getPropertyValue("--call-dock-h") !== dockHeight) {
+        shellEl.style.setProperty("--call-dock-h", dockHeight)
+      }
     }
   }
 
@@ -178,7 +195,11 @@ export function CallDock({ children }: { readonly children: ReactNode }) {
     if (shell && shellObserver) {
       shellObserver.observe(shell, { childList: true, attributes: true, attributeFilter: ["class", "style"] })
     }
-    shell?.addEventListener("transitionend", syncGeometry)
+    const onShellTransitionEnd = (event: Event) => {
+      const target = event.target as Element | null
+      if (target === shell || target?.parentElement === shell) syncGeometry()
+    }
+    shell?.addEventListener("transitionend", onShellTransitionEnd)
     win.addEventListener("resize", syncGeometry)
     return () => {
       if (shell) {
@@ -189,7 +210,7 @@ export function CallDock({ children }: { readonly children: ReactNode }) {
       if (rafId) win.cancelAnimationFrame?.(rafId)
       resizeObserver?.disconnect()
       shellObserver?.disconnect()
-      shell?.removeEventListener("transitionend", syncGeometry)
+      shell?.removeEventListener("transitionend", onShellTransitionEnd)
       win.removeEventListener("resize", syncGeometry)
     }
   }, [])
