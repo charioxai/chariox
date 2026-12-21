@@ -44,7 +44,7 @@ const VaultKernelView = memo(function VaultKernelView({ vaults, kernel, kernels,
     bodyRef,
     Boolean(phone && deskActive),
     "[data-vault-lock], [data-vault-unlock-at-start], [data-vault-new], [data-vault-entry], [data-vault-menu], .vault-unlock-button",
-    ".inventory-table-scroll, .vault-credentials-page",
+    ".vault-credentials-page",
   )
   const model = vaults.vaultForKernel(kernel.id)
   const entries = vaults.entriesForKernel(kernel.id)

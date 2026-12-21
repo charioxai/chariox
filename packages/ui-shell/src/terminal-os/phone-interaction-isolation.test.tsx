@@ -4453,7 +4453,7 @@ test("1394 Wave 57: PhoneFiles and VaultWindow are memoized and fast-tap phone e
   assert.equal(prevented, false, "PhoneFiles row menu button must keep native pointer coordinates")
   assert.deepEqual(menuCalls, [])
 
-  // 2) VaultWindow: scrolling .inventory-table-scroll cancels fast tap; clean tap on entry and New secret fires synchronously.
+  // 2) VaultWindow: scrolling the phone .vault-credentials-page scroller (while inner .inventory-table-scroll stays at 0) cancels fast tap; clean tap on New secret fires synchronously.
   const vaultEntriesState = {
     received: true,
     busy: false,
@@ -4507,19 +4507,19 @@ test("1394 Wave 57: PhoneFiles and VaultWindow are memoized and fast-tap phone e
   await act(async () => root.render(
     <VaultWindow vaults={vaults} kernel={kernel} kernels={[kernel]} deskActive />,
   ))
-  const vaultScroll = host.querySelector<HTMLElement>(".inventory-table-scroll")!
+  const vaultPage = host.querySelector<HTMLElement>(".vault-credentials-page")!
   const vaultEntryBtn = host.querySelector<HTMLButtonElement>('[data-vault-entry="sec-1"]')!
   const vaultNewBtn = host.querySelector<HTMLButtonElement>("[data-vault-new]")!
-  assert.ok(vaultScroll && vaultEntryBtn && vaultNewBtn)
+  assert.ok(vaultPage && vaultEntryBtn && vaultNewBtn)
 
   let vaultScrollTop = 0
-  Object.defineProperty(vaultScroll, "scrollTop", { configurable: true, get: () => vaultScrollTop, set: v => { vaultScrollTop = v } })
+  Object.defineProperty(vaultPage, "scrollTop", { configurable: true, get: () => vaultScrollTop, set: v => { vaultScrollTop = v } })
   await act(async () => {
     fireTouch(vaultEntryBtn, "touchstart", 120, 260, 114)
     vaultScrollTop = 36
     prevented = fireTouch(vaultEntryBtn, "touchend", 120, 260, 114)
   })
-  assert.equal(prevented, false, "scrolling Vault table must cancel fast tap")
+  assert.equal(prevented, false, "scrolling outer .vault-credentials-page must cancel Vault entry fast tap")
 
   await act(async () => {
     fireTouch(vaultNewBtn, "touchstart", 330, 120, 115)
