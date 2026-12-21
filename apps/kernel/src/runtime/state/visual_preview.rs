@@ -171,7 +171,7 @@ fn render_args(
     work: &std::path::Path,
     picture: &std::path::Path,
     file: &std::path::Path,
-    is_root: bool,
+    no_sandbox: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = [
         "--headless=new",
@@ -197,8 +197,9 @@ fn render_args(
         work.join("profile").display()
     ));
     args.push(format!("--screenshot={}", picture.display()));
-    // Chromium refuses to start as root with its sandbox; the page is the agent's own work on the agent's own machine.
-    if is_root {
+    // Chromium refuses to start as root with its sandbox, and macOS Seatbelt forbids nested sandbox_init()
+    // in Chromium's GPU/network helpers; the page is the agent's own work on the agent's own machine.
+    if no_sandbox {
         args.push("--no-sandbox".to_string());
     }
     args.push(format!("file://{}", file.display()));
@@ -218,6 +219,11 @@ async fn render(
     let picture = work.join("page.png");
     std::fs::write(&file, framed(page))
         .map_err(|error| refusal(format!("cannot render: {error}")))?;
+    let no_sandbox = chromium_needs_no_sandbox(
+        unsafe { libc::geteuid() } == 0,
+        cfg!(target_os = "macos"),
+        has_macos_sandbox_env(|key| std::env::var(key).ok()),
+    );
     let mut command = crate::process_spawn::async_command(browser);
     command
         // Chromium puts a socket under TMPDIR, and a long TMPDIR makes the path too long for it.
@@ -228,7 +234,7 @@ async fn render(
             work,
             &picture,
             &file,
-            unsafe { libc::geteuid() } == 0,
+            no_sandbox,
         ));
     let output = command
         .bounded_output()
@@ -237,6 +243,18 @@ async fn render(
     let png = std::fs::read(&picture)
         .map_err(|_| refusal("the browser produced no picture of the page"))?;
     Ok((png, String::from_utf8_lossy(&output.stderr).into_owned()))
+}
+
+fn chromium_needs_no_sandbox(is_root: bool, is_macos: bool, macos_sandboxed_env: bool) -> bool {
+    is_root || (is_macos && macos_sandboxed_env)
+}
+
+fn has_macos_sandbox_env(get_env: impl Fn(&str) -> Option<String>) -> bool {
+    get_env(crate::provider::state_confinement::STATE_CONFINEMENT_MARKER_ENV)
+        .is_some_and(|value| value == "1")
+        || get_env(crate::provider::WORKSPACE_WRITE_FENCE_ENV)
+            .is_some_and(|value| value == crate::provider::MACOS_SEATBELT_BACKEND)
+        || get_env("APP_SANDBOX_CONTAINER_ID").is_some_and(|value| !value.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -423,5 +441,34 @@ cp "$page" "$picture"
                 "preview {n} got another page: {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn chromium_disables_inner_sandbox_for_root_or_macos_seatbelt_confinement() {
+        assert!(chromium_needs_no_sandbox(true, false, false));
+        assert!(chromium_needs_no_sandbox(true, true, false));
+        assert!(!chromium_needs_no_sandbox(false, false, false));
+        assert!(
+            !chromium_needs_no_sandbox(false, false, true),
+            "Linux mount-namespace confinement does not require disabling Chromium's sandbox"
+        );
+        assert!(!chromium_needs_no_sandbox(false, true, false));
+        assert!(
+            chromium_needs_no_sandbox(false, true, true),
+            "macOS Seatbelt forbids nested sandbox_init() in Chromium GPU/network helpers"
+        );
+
+        assert!(!has_macos_sandbox_env(|_| None));
+        assert!(has_macos_sandbox_env(|key| {
+            (key == crate::provider::state_confinement::STATE_CONFINEMENT_MARKER_ENV)
+                .then(|| "1".to_string())
+        }));
+        assert!(has_macos_sandbox_env(|key| {
+            (key == crate::provider::WORKSPACE_WRITE_FENCE_ENV)
+                .then(|| crate::provider::MACOS_SEATBELT_BACKEND.to_string())
+        }));
+        assert!(has_macos_sandbox_env(|key| {
+            (key == "APP_SANDBOX_CONTAINER_ID").then(|| "com.chariox.agent".to_string())
+        }));
     }
 }
