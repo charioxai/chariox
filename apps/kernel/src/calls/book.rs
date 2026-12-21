@@ -3,6 +3,8 @@
 //! phone shell shows here too. The person's actions (answer, decline, hang up, place, audio route) act on the modem
 //! and return the changed call.
 
+use std::collections::BTreeSet;
+
 use crate::error::DaemonError;
 use crate::local::{
     CallActor, CallAudioOwner, CallAudioRoute, CallAudit, CallDirection, CallEndReason,
@@ -12,7 +14,7 @@ use crate::local::{
 use super::bridge::CallAudioUse;
 use super::emergency::normalize_dial_number;
 use super::modem::{ModemCall, ModemCallDirection, ModemCallState};
-use super::{refuse, CallService, InboundDecision};
+use super::{is_call_already_gone_error, refuse, CallService, InboundDecision};
 
 /// One open call: its modem identity and what clients see.
 #[derive(Debug, Clone)]
@@ -133,7 +135,11 @@ impl CallService {
             },
             None => CallModemState::NoModem,
         };
-        self.lock().modem = modem;
+        let mut service = self.lock();
+        service.modem = modem;
+        // ModemManager numbers its calls from 0 again when it restarts: a remembered id may be a new call now.
+        service.modem_ended.clear();
+        service.kernel_ended.clear();
         state
     }
 
@@ -201,7 +207,7 @@ impl CallService {
         let Some(modem_id) = self.lock().modem.as_ref().map(|modem| modem.id.clone()) else {
             return Ok((Vec::new(), Vec::new()));
         };
-        let modem_calls = self.backend.list_calls(&modem_id).await?;
+        let modem_calls = self.read_modem_calls(&modem_id).await?;
         let now_ms = crate::session::unix_epoch_ms();
         let mut changed = Vec::new();
         let mut new_incoming = Vec::new();
@@ -327,6 +333,11 @@ impl CallService {
                 }
                 open
             });
+            for (_, modem_id, modem_call_id) in &ended {
+                state
+                    .kernel_ended
+                    .insert((modem_id.clone(), modem_call_id.clone()));
+            }
         }
         for (call_id, modem_id, modem_call_id) in ended {
             self.stop_remote_audio(&call_id, "call_ended");
@@ -352,6 +363,88 @@ impl CallService {
             }
         }
         Ok((changed, approved))
+    }
+
+    /// The modem's calls, each read on its own, except those ModemManager already reported ended. ModemManager keeps
+    /// every ended call until it is deleted: reading them all again made each incoming call ring later than the last.
+    async fn read_modem_calls(&self, modem_id: &str) -> Result<Vec<ModemCall>, DaemonError> {
+        let listed = self.backend.list_call_ids(modem_id).await?;
+        let skip: BTreeSet<String> = {
+            let mut state = self.lock();
+            let state = &mut *state;
+            let still_listed =
+                |(modem, id): &(String, String)| modem != modem_id || listed.contains(id);
+            state.modem_ended.retain(still_listed);
+            state.kernel_ended.retain(still_listed);
+            let calls = &state.calls;
+            // An open call is always read, even under a remembered id.
+            state
+                .modem_ended
+                .iter()
+                .filter(|(modem, id)| {
+                    modem == modem_id
+                        && !calls.values().any(|tracked| {
+                            tracked.modem_id == *modem && tracked.modem_call_id == *id
+                        })
+                })
+                .map(|(_, id)| id.clone())
+                .collect()
+        };
+        let mut calls = Vec::with_capacity(listed.len());
+        for call_id in listed.iter().filter(|id| !skip.contains(*id)) {
+            match self.backend.read_call(modem_id, call_id).await {
+                Ok(call) => calls.push(call),
+                // A call deleted between the list and its read is gone: the others are still read.
+                Err(error) if is_call_already_gone_error(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let mut state = self.lock();
+        for call in &calls {
+            if call.state == ModemCallState::Terminated {
+                state
+                    .modem_ended
+                    .insert((call.modem_id.clone(), call.id.clone()));
+            }
+        }
+        Ok(calls)
+    }
+
+    /// Deletes from ModemManager the calls this kernel tracked and recorded as ended, once ModemManager reports them
+    /// ended too, so its call list stays short (GNOME Calls does the same). Run after the ended calls were stored.
+    /// A call still open on the modem, or one the kernel never tracked, is never deleted.
+    pub(crate) async fn delete_ended_modem_calls(&self) {
+        let due: Vec<(String, String)> = {
+            let mut state = self.lock();
+            let state = &mut *state;
+            let calls = &state.calls;
+            let due: Vec<(String, String)> = state
+                .kernel_ended
+                .intersection(&state.modem_ended)
+                .filter(|(modem, id)| {
+                    !calls
+                        .values()
+                        .any(|tracked| tracked.modem_id == *modem && tracked.modem_call_id == *id)
+                })
+                .cloned()
+                .collect();
+            for key in &due {
+                state.kernel_ended.remove(key);
+            }
+            due
+        };
+        for (modem_id, modem_call_id) in due {
+            match self.backend.delete_call(&modem_id, &modem_call_id).await {
+                Ok(()) => {}
+                Err(error) if is_call_already_gone_error(&error) => {}
+                // Still ended and remembered as such: it is not read again, and not deleted again.
+                Err(error) => crate::logging::warn_with_fields(
+                    "calls.modem",
+                    "ModemManager did not delete an ended call",
+                    serde_json::json!({ "modem_call_id": modem_call_id, "error": error.to_string() }),
+                ),
+            }
+        }
     }
 
     fn track_incoming(
@@ -463,7 +556,11 @@ impl CallService {
         }
         let snapshot = tracked.snapshot.clone();
         if matches!(snapshot.state, CallState::Ended { .. }) {
-            state.calls.remove(call_id);
+            if let Some(ended) = state.calls.remove(call_id) {
+                state
+                    .kernel_ended
+                    .insert((ended.modem_id, ended.modem_call_id));
+            }
         }
         Some(snapshot)
     }
@@ -808,6 +905,9 @@ impl CallService {
         let removed = self.lock().calls.remove(call_id);
         if adopted_existing {
             if let Some(mut tracked) = removed {
+                self.lock()
+                    .kernel_ended
+                    .insert((tracked.modem_id.clone(), tracked.modem_call_id.clone()));
                 let now_ms = crate::session::unix_epoch_ms();
                 end(&mut tracked.snapshot, CallEndReason::Dropped, None, now_ms);
                 self.unpublished

@@ -1736,6 +1736,8 @@ impl KernelRuntimeState {
                     }
                 }
                 self.publish_calls(changed).await;
+                // Only now that the ended calls are stored, and after the ringing card is up.
+                calls.delete_ended_modem_calls().await;
             }
             Err(error) => crate::logging::warn_with_fields(
                 "calls.watcher",

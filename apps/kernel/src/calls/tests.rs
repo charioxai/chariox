@@ -669,6 +669,15 @@ async fn hangup_failure_or_mismatched_modem_preserves_active_call_and_bridge() {
         fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
             self.inner.list_calls(modem_id)
         }
+        fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>> {
+            self.inner.list_call_ids(modem_id)
+        }
+        fn read_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+            self.inner.read_call(modem_id, call_id)
+        }
+        fn delete_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+            self.inner.delete_call(modem_id, call_id)
+        }
         fn create_and_start_call(
             &self,
             modem_id: &str,

@@ -43,11 +43,13 @@ mod remote_audio_tests;
 #[cfg(test)]
 mod row1037_tests;
 #[cfg(test)]
+mod row1489_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 pub(crate) mod voice_fixture;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -189,6 +191,11 @@ struct CallServiceState {
     modem: Option<ModemInfo>,
     /// Open calls by kernel call id.
     calls: BTreeMap<String, book::TrackedCall>,
+    /// Modem calls ModemManager reported ended, by modem and modem call id. An ended call never changes again, so
+    /// it is not read again; forgotten once ModemManager no longer lists it or the modem is looked up again.
+    modem_ended: BTreeSet<(String, String)>,
+    /// Modem calls this kernel tracked and ended. Their ModemManager object is deleted once it reports them ended.
+    kernel_ended: BTreeSet<(String, String)>,
 }
 
 /// Coordinates person-owned [`CallPolicy`], [`ModemBackend`], and [`CallAudioBridge`].
@@ -496,6 +503,8 @@ impl CallService {
                 active_calls: BTreeMap::new(),
                 modem: None,
                 calls: BTreeMap::new(),
+                modem_ended: BTreeSet::new(),
+                kernel_ended: BTreeSet::new(),
             }),
             changes: Default::default(),
             voice_kit: Arc::new(agent_call::NoCallVoice),
