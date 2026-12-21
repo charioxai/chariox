@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ChoiceRow } from "../../choice-row.js"
-import { useState } from "react"
+import { memo, useRef, useState } from "react"
 import type { ContactDetail, ContactDraft, ContactEmailLabel, ContactPhoneLabel } from "@chariox/terminal-domain"
 import { Icon } from "../../icon.js"
+import { useCompact } from "../../use-compact.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { ContactAvatar } from "./contact-avatar.js"
 
 const PHONE_LABELS: readonly ContactPhoneLabel[] = ["mobile", "home", "work", "other"]
@@ -18,7 +20,7 @@ interface EmailRow {
   readonly label: ContactEmailLabel
 }
 
-export function ContactEditorView({
+export const ContactEditorView = memo(function ContactEditorView({
   initial,
   defaultMyCard = false,
   busy,
@@ -31,6 +33,9 @@ export function ContactEditorView({
   readonly onCancel: () => void
   readonly onSave: (draft: ContactDraft) => void
 }) {
+  const compact = useCompact()
+  const formRef = useRef<HTMLFormElement>(null)
+  useFastTouchTap(formRef, compact, "button:not(:disabled)", ".contacts-detail-scroll")
   const [name, setName] = useState(initial?.name ?? "")
   const [organization, setOrganization] = useState(initial?.organization ?? "")
   const [phones, setPhones] = useState<readonly PhoneRow[]>(() =>
@@ -71,7 +76,7 @@ export function ContactEditorView({
   }
 
   return (
-    <form className="contacts-root" data-contacts-editor onSubmit={handleSubmit}>
+    <form ref={formRef} className="contacts-root" data-contacts-editor onSubmit={handleSubmit}>
       <header className="contacts-header">
         <div className="contacts-header-left">
           <button
@@ -260,4 +265,4 @@ export function ContactEditorView({
       </div>
     </form>
   )
-}
+})

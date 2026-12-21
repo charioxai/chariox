@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState } from "react"
-import { useHeadStyle } from "../../head-style.js"
+import { memo, useState } from "react"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
   validateCallAgentPromptAdditions,
   type CallAgentConfig,
@@ -40,6 +40,7 @@ const callAgentSettingsStyles = `
 .terminal-os .call-agent-prompt-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--density-pad-block); }
 @media (max-width: 700px) { .terminal-os .call-agent-default-prompt-summary { min-height: var(--touch-target); } }
 `
+warmHeadStyle("phone-call-agent-settings", callAgentSettingsStyles)
 
 function withCurrentOption(
   options: readonly { readonly id: string; readonly label: string }[],
@@ -50,7 +51,7 @@ function withCurrentOption(
   return [{ id: currentId, label: missingLabel ?? currentId }, ...options]
 }
 
-export function CallAgentSettingsView({
+export const CallAgentSettingsView = memo(function CallAgentSettingsView({
   model,
   machineName,
   openVault,
@@ -354,9 +355,9 @@ export function CallAgentSettingsView({
       ) : null}
     </section>
   )
-}
+})
 
-export function CallAgentSettings({
+export const CallAgentSettings = memo(function CallAgentSettings({
   navigator,
   kernelId,
   machineName,
@@ -371,4 +372,4 @@ export function CallAgentSettings({
 }) {
   const model = useCallAgentSettings(navigator, kernelId, agents)
   return <CallAgentSettingsView key={kernelId} model={model} machineName={machineName} openVault={openVault} />
-}
+})

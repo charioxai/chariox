@@ -2,15 +2,15 @@
 import { ContactAvatar } from "../contacts/contact-avatar.js"
 import { contactAvatarStyles } from "../contacts/contacts-styles.js"
 import { Icon } from "../../icon.js"
-import { useHeadStyle } from "../../head-style.js"
-import { useLayoutEffect, useRef } from "react"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
+import { memo, useLayoutEffect, useRef } from "react"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 
 export const displayParty = (contactName: string | null | undefined, number: string | null | undefined) =>
   contactName?.trim() || (number && formatDialNumber(number)) || "Unknown caller"
 
 /** Fit the name to the visible screen after zoom, resizing or a change of caller. */
-export function CallerHeading({ name, number }: { readonly name: string; readonly number?: string | null | undefined }) {
+export const CallerHeading = memo(function CallerHeading({ name, number }: { readonly name: string; readonly number?: string | null | undefined }) {
   const ref = useRef<HTMLHeadingElement>(null)
   useLayoutEffect(() => {
     const heading = ref.current!
@@ -32,7 +32,7 @@ export function CallerHeading({ name, number }: { readonly name: string; readonl
     <h2 ref={ref} className="incoming-call-screen-caller">{name}</h2>
     {formatted && formatted !== name && number !== name ? <small dir="ltr">{formatted}</small> : null}
   </>
-}
+})
 
 const shell = ".terminal-os[data-look] .shell"
 export const conversationMaterial = `
@@ -73,15 +73,16 @@ ${contactAvatarStyles}
   flex: none; width: auto; min-height: calc(68 * var(--px)); padding-inline: calc(24 * var(--px)); border-radius: calc(999 * var(--px)); corner-shape: round;
 }
 `
+warmHeadStyle("phone-conversation", conversationStyles)
 
-export function CallerAvatar({ name, photo }: { readonly name: string | null | undefined; readonly photo?: string | null | undefined }) {
+export const CallerAvatar = memo(function CallerAvatar({ name, photo }: { readonly name: string | null | undefined; readonly photo?: string | null | undefined }) {
   useHeadStyle("phone-conversation", conversationStyles)
   return (
     <ContactAvatar size="lg" contact={{ name: name ?? "", phones: [], emails: [], ...(photo && { photo_data_url: photo }) }} />
   )
-}
+})
 
-export function HangUpButton({ busy, onHangup }: { readonly busy: boolean; readonly onHangup: () => void }) {
+export const HangUpButton = memo(function HangUpButton({ busy, onHangup }: { readonly busy: boolean; readonly onHangup: () => void }) {
   return (
     <button
       type="button"
@@ -96,4 +97,4 @@ export function HangUpButton({ busy, onHangup }: { readonly busy: boolean; reado
       <Icon name="phone" />
     </button>
   )
-}
+})

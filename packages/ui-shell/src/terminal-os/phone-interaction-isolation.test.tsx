@@ -6644,3 +6644,131 @@ test("1394 Wave 72: lazy program/settings/terminal/flyout modules prewarm head s
   }
   assert.equal((ContactsView as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "ContactsView must be memoized")
 })
+
+test("1394 Wave 73: ContactDetail/Editor/ImportPreview are memoized with phone fast touch tap and phone call subviews prewarm head styles", async t => {
+  for (const specifier of [
+    "./programs/phone/call-transcript.js",
+    "./programs/phone/caller-heading.js",
+    "./programs/phone/call-agent-settings.js",
+  ] as const) {
+    await import(new URL(`${specifier}?wave73`, import.meta.url).href)
+  }
+  for (const styleId of [
+    "phone-call-transcript",
+    "phone-conversation",
+    "phone-call-agent-settings",
+  ] as const) {
+    assert.ok(
+      document.head.querySelector(`style[data-chariox-sheet="${styleId}"]`),
+      `${styleId} stylesheet must be prewarmed into document.head at module load`,
+    )
+  }
+
+  const { ContactDetailView } = await import("./programs/contacts/contact-detail.js")
+  const { ContactEditorView } = await import("./programs/contacts/contact-editor.js")
+  const { ContactImportPreviewView } = await import("./programs/contacts/contact-import-preview.js")
+  const { CallTranscript } = await import("./programs/phone/call-transcript.js")
+  const { CallerHeading, CallerAvatar, HangUpButton } = await import("./programs/phone/caller-heading.js")
+  const { CallAgentSettings, CallAgentSettingsView } = await import("./programs/phone/call-agent-settings.js")
+
+  for (const [label, comp] of [
+    ["ContactDetailView", ContactDetailView],
+    ["ContactEditorView", ContactEditorView],
+    ["ContactImportPreviewView", ContactImportPreviewView],
+    ["CallTranscript", CallTranscript],
+    ["CallerHeading", CallerHeading],
+    ["CallerAvatar", CallerAvatar],
+    ["HangUpButton", HangUpButton],
+    ["CallAgentSettingsView", CallAgentSettingsView],
+    ["CallAgentSettings", CallAgentSettings],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${label} must be memoized`)
+  }
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  // ContactDetailView: clean tap fast-taps Favourite, scrolling cancels fast tap.
+  let favClicks = 0
+  const contact = {
+    id: "c1",
+    name: "Ana",
+    organization: "Chariox",
+    phones: [{ number: "+15550100", label: "mobile" }],
+    emails: [],
+    favorite: false,
+    is_me: false,
+  } as unknown as Parameters<typeof ContactDetailView>[0]["contact"]
+  await act(async () => root.render(
+    <ContactDetailView
+      contact={contact}
+      detailReady
+      busy={false}
+      backLabel="Back"
+      onBack={() => {}}
+      onEdit={() => {}}
+      onToggleFavorite={() => { favClicks += 1 }}
+      onToggleMyCard={() => {}}
+      onExportSingle={() => {}}
+      onDelete={() => {}}
+    />,
+  ))
+  const detailScroll = mountNode.querySelector<HTMLElement>(".contacts-detail-scroll")!
+  const favBtn = mountNode.querySelector<HTMLButtonElement>('[data-action="contact-toggle-favorite-row"]')!
+  assert.ok(detailScroll && favBtn)
+  let detailTop = 0
+  Object.defineProperty(detailScroll, "scrollTop", { configurable: true, get: () => detailTop, set: v => { detailTop = v } })
+  let prevented = false
+  await act(async () => {
+    fireTouch(favBtn, "touchstart", 120, 200, 241)
+    detailTop = 28
+    prevented = fireTouch(favBtn, "touchend", 120, 200, 241)
+  })
+  assert.equal(prevented, false, "scrolling ContactDetailView must cancel fast touch tap")
+  assert.equal(favClicks, 0)
+  await act(async () => {
+    fireTouch(favBtn, "touchstart", 120, 200, 242)
+    prevented = fireTouch(favBtn, "touchend", 120, 200, 242)
+  })
+  assert.equal(prevented, true, "ContactDetailView button must fast-tap on clean touchend")
+  assert.equal(favClicks, 1)
+
+  // ContactEditorView: clean tap on "+ add email" fast-taps synchronously.
+  await act(async () => root.render(
+    <ContactEditorView initial={null} busy={false} onCancel={() => {}} onSave={() => {}} />,
+  ))
+  const addEmailBtn = mountNode.querySelector<HTMLButtonElement>('[data-action="contact-add-email"]')!
+  assert.ok(addEmailBtn)
+  await act(async () => {
+    fireTouch(addEmailBtn, "touchstart", 120, 200, 243)
+    prevented = fireTouch(addEmailBtn, "touchend", 120, 200, 243)
+  })
+  assert.equal(prevented, true, "ContactEditorView button must fast-tap on clean touchend")
+  assert.ok(mountNode.querySelector('[data-contact-field="email-0"]'), "ContactEditorView must append email row synchronously")
+})

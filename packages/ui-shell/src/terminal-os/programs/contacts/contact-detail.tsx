@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState } from "react"
+import { memo, useRef, useState } from "react"
 import { contactDisplayName, type ContactDetail } from "@chariox/terminal-domain/contacts"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
+import { useCompact } from "../../use-compact.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { ContactAvatar } from "./contact-avatar.js"
 
-export function ContactDetailView({
+export const ContactDetailView = memo(function ContactDetailView({
   contact,
   detailReady,
   busy,
@@ -32,13 +34,16 @@ export function ContactDetailView({
   readonly onExportSingle: () => void
   readonly onDelete: () => void
 }) {
+  const compact = useCompact()
+  const rootRef = useRef<HTMLDivElement>(null)
+  useFastTouchTap(rootRef, compact, "button:not(:disabled)", ".contacts-detail-scroll")
   const [confirmDelete, setConfirmDelete] = useState(false)
   const displayName = contactDisplayName(contact)
   const primaryPhone = contact.phones[0]?.number ?? null
   const primaryEmail = contact.emails[0]?.address ?? null
 
   return (
-    <div className="contacts-root" data-contacts-detail={contact.id}>
+    <div ref={rootRef} className="contacts-root" data-contacts-detail={contact.id}>
       <header className="contacts-header">
         <div className="contacts-header-left">
           <button
@@ -262,4 +267,4 @@ export function ContactDetailView({
       </div>
     </div>
   )
-}
+})
