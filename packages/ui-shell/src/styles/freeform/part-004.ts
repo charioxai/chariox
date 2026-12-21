@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 export const freeformStylesPart004 = `.freeform-icon-button,
 .freeform-send-button,
-.freeform-cycle-button {display: inline-flex;align-items: center;justify-content: center;border: var(--px) solid transparent;padding: 0;font-family: var(--ui-font);cursor: pointer;}
+.freeform-cycle-button {display: inline-flex;align-items: center;justify-content: center;border: var(--px) solid transparent;padding: 0;font-family: var(--ui-font);cursor: var(--cursor-pointer);}
 .freeform-icon-button svg,
 .freeform-send-button svg {width: calc(var(--px)*18);height: calc(var(--px)*18);}
 .freeform-send-button {width: calc(var(--px)*38);height: var(--top-h);border-color: color-mix(in srgb, var(--action-fill) 72%, var(--line));border-radius: var(--agent-pane-radius);color: var(--action-label);background: var(--action-fill);transition: background var(--desk-slide-duration), box-shadow var(--desk-slide-duration), border-color var(--desk-slide-duration);}
@@ -19,7 +19,7 @@ p {margin-top: 0;}
 h2 {margin-bottom: calc(var(--px)*18);font-family: var(--ui-font);font-size: calc(var(--px)*64);font-weight: 520;line-height: 0.96;letter-spacing: 0;overflow-wrap: anywhere;}
 h3 {margin-bottom: var(--density-gap);font-family: var(--ui-font);font-size: var(--ui-text);letter-spacing: 0;}
 p {color: var(--muted);line-height: 1.55;}
-.button {display: inline-flex;min-height: calc(var(--px)*42);align-items: center;justify-content: center;border: var(--rule);border-radius: var(--agent-pane-radius);padding: 0 calc(var(--px)*16);cursor: pointer;color: var(--text);background: transparent;font-family: var(--ui-font);font-size: var(--ui-text);font-weight: 700;transition: transform var(--desk-slide-duration), border-color var(--desk-slide-duration), background var(--desk-slide-duration);}
+.button {display: inline-flex;min-height: calc(var(--px)*42);align-items: center;justify-content: center;border: var(--rule);border-radius: var(--agent-pane-radius);padding: 0 calc(var(--px)*16);cursor: var(--cursor-pointer);color: var(--text);background: transparent;font-family: var(--ui-font);font-size: var(--ui-text);font-weight: 700;transition: transform var(--desk-slide-duration), border-color var(--desk-slide-duration), background var(--desk-slide-duration);}
 .button:hover {transform: translateY(calc(var(--px)*-1));border-color: var(--line);}
 .button.primary {border-color: var(--action-fill);color: var(--action-label);background: var(--action-fill);}
 .button.ghost {color: var(--text);}

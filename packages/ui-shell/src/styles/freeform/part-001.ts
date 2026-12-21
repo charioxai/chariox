@@ -20,7 +20,7 @@ var(--panel);}
 .freeform-agent-output {display: block;padding: 0;color: var(--text);line-height: 1.22;}
 .freeform-agent-output code,
 .freeform-user-prompt code {border-radius: var(--tooltip-radius);padding: 0 calc(var(--px)*3);color: color-mix(in srgb, var(--accent) 70%, var(--text));background: color-mix(in srgb, var(--surface-selected) 74%, transparent);font: inherit;overflow-wrap: anywhere;}
-.freeform-code-reference {display: inline;border-radius: var(--tooltip-radius);margin: 0 var(--px);padding: 0 calc(var(--px)*3);color: color-mix(in srgb, var(--accent) 70%, var(--text));background: color-mix(in srgb, var(--surface-selected) 74%, transparent);box-decoration-break: clone;-webkit-box-decoration-break: clone;font: inherit;text-decoration: underline;text-decoration-color: color-mix(in srgb, var(--accent) 48%, transparent);text-underline-offset: var(--density-pad-block);overflow-wrap: anywhere;cursor: default;}
+.freeform-code-reference {display: inline;border-radius: var(--tooltip-radius);margin: 0 var(--px);padding: 0 calc(var(--px)*3);color: color-mix(in srgb, var(--accent) 70%, var(--text));background: color-mix(in srgb, var(--surface-selected) 74%, transparent);box-decoration-break: clone;-webkit-box-decoration-break: clone;font: inherit;text-decoration: underline;text-decoration-color: color-mix(in srgb, var(--accent) 48%, transparent);text-underline-offset: var(--density-pad-block);overflow-wrap: anywhere;cursor: var(--cursor-default);}
 .freeform-code-reference:focus-visible {outline: var(--px) solid color-mix(in srgb, var(--accent) 58%, transparent);outline-offset: calc(var(--px)*2);}
 .freeform-agent-output strong,
 .freeform-user-prompt strong {color: var(--text);font-weight: 700;}
@@ -28,7 +28,7 @@ var(--panel);}
 .freeform-status-output {color: var(--muted);}
 .freeform-error-output {color: var(--danger);}
 .freeform-collapsible-output {white-space: normal;}
-.freeform-blob-header {display: grid;grid-template-columns: auto minmax(0, 1fr) calc(var(--px)*16);width: 100%;min-width: 0;align-items: baseline;gap: var(--tooltip-pad-inline);border: 0;padding: 0;color: inherit;background: transparent;font: inherit;line-height: 1.22;text-align: left;cursor: pointer;}
+.freeform-blob-header {display: grid;grid-template-columns: auto minmax(0, 1fr) calc(var(--px)*16);width: 100%;min-width: 0;align-items: baseline;gap: var(--tooltip-pad-inline);border: 0;padding: 0;color: inherit;background: transparent;font: inherit;line-height: 1.22;text-align: left;cursor: var(--cursor-pointer);}
 .freeform-blob-header:hover .freeform-blob-title,
 .freeform-blob-header:focus-visible .freeform-blob-title {color: var(--text);}
 .freeform-blob-header:focus-visible {outline: var(--px) solid color-mix(in srgb, var(--line) 84%, transparent);outline-offset: calc(var(--px)*2);}

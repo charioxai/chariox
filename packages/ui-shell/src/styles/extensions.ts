@@ -21,7 +21,7 @@ export const extensionsStyles = `.extensions-panel {min-height: 0;}
 .extensions-create-actions {display: grid;grid-template-columns: repeat(3, minmax(0, 1fr));gap: var(--density-radius);}
 .extensions-create-actions h3 {grid-column: 1 / -1;margin: 0;color: var(--text);font-size: var(--ui-text-small);font-weight: 600;letter-spacing: .02em;}
 .extensions-create-actions button,
-.extension-composer button {border: var(--px) solid color-mix(in srgb, var(--line) 78%, transparent);border-radius: var(--tooltip-radius);padding: var(--density-pad-inline) var(--tooltip-pad-inline);background: color-mix(in srgb, var(--surface-selected) 72%, transparent);color: var(--text);font-family: var(--ui-font);font-size: var(--ui-text-small);cursor: pointer;transition: border-color var(--desk-slide-duration), color var(--desk-slide-duration), background var(--desk-slide-duration);}
+.extension-composer button {border: var(--px) solid color-mix(in srgb, var(--line) 78%, transparent);border-radius: var(--tooltip-radius);padding: var(--density-pad-inline) var(--tooltip-pad-inline);background: color-mix(in srgb, var(--surface-selected) 72%, transparent);color: var(--text);font-family: var(--ui-font);font-size: var(--ui-text-small);cursor: var(--cursor-pointer);transition: border-color var(--desk-slide-duration), color var(--desk-slide-duration), background var(--desk-slide-duration);}
 .extensions-create-actions button {display: inline-flex;align-items: center;justify-content: center;gap: var(--density-pad-inline);min-width: 0;white-space: nowrap;}
 .extensions-create-actions button:hover,
 .extension-composer button:hover {border-color: color-mix(in srgb, var(--accent) 54%, var(--line));color: var(--text);background: color-mix(in srgb, var(--accent) 7%, var(--surface-selected) 60%);}
@@ -31,9 +31,9 @@ export const extensionsStyles = `.extensions-panel {min-height: 0;}
 .extension-composer label.extension-inline {grid-template-columns: max-content minmax(0, 1fr);align-items: center;}
 .extension-composer textarea,
 .extension-composer select {width: 100%;border: var(--px) solid color-mix(in srgb, var(--line) 78%, transparent);border-radius: var(--tooltip-radius);padding: var(--density-radius) var(--tooltip-pad-inline);background: color-mix(in srgb, var(--surface-selected) 72%, transparent);color: var(--text);font-family: var(--ui-font);font-size: var(--ui-text);outline: none;}
-.extension-detail-actions button {border: var(--px) solid color-mix(in srgb, var(--line) 78%, transparent);border-radius: var(--tooltip-radius);padding: var(--ap-gap-small) var(--density-radius);color: var(--text);background: color-mix(in srgb, var(--surface-selected) 72%, transparent);font-family: var(--ui-font);font-size: var(--ui-text);cursor: pointer;}
+.extension-detail-actions button {border: var(--px) solid color-mix(in srgb, var(--line) 78%, transparent);border-radius: var(--tooltip-radius);padding: var(--ap-gap-small) var(--density-radius);color: var(--text);background: color-mix(in srgb, var(--surface-selected) 72%, transparent);font-family: var(--ui-font);font-size: var(--ui-text);cursor: var(--cursor-pointer);}
 .extension-detail-actions button:hover:not(:disabled) {border-color: color-mix(in srgb, var(--text) 48%, transparent);}
-.extension-detail-actions button:disabled {cursor: default;opacity: .58;}
+.extension-detail-actions button:disabled {cursor: var(--cursor-default);opacity: .58;}
 .extensions-panel-body {display: flex;flex-direction: column;flex: 1;min-height: 0;gap: var(--density-gap);}
 .extensions-sections {display: flex;flex-direction: column;min-height: 0;gap: var(--tooltip-pad-inline);overflow: auto;scrollbar-width: thin;}
 .extension-section {display: grid;grid-template-rows: auto auto;flex: 0 0 auto;min-height: 0;min-width: 0;border-top: var(--px) solid color-mix(in srgb, var(--line) 58%, transparent);}
@@ -46,7 +46,7 @@ export const extensionsStyles = `.extensions-panel {min-height: 0;}
 .extension-row:hover,
 .extension-row.selected {background: color-mix(in srgb, var(--accent) 8%, transparent);}
 .extension-row.selected {border-left-color: color-mix(in srgb, var(--accent) 72%, transparent);}
-.extension-row-select {display: grid;grid-template-columns: var(--top-h) minmax(0, 1fr);gap: var(--tooltip-pad-inline);align-items: start;min-width: 0;border: 0;padding: 0;background: transparent;color: var(--text);font: inherit;text-align: left;cursor: pointer;}
+.extension-row-select {display: grid;grid-template-columns: var(--top-h) minmax(0, 1fr);gap: var(--tooltip-pad-inline);align-items: start;min-width: 0;border: 0;padding: 0;background: transparent;color: var(--text);font: inherit;text-align: left;cursor: var(--cursor-pointer);}
 .extension-row-kind {color: var(--muted);font-family: var(--ui-font);font-size: var(--ui-text-small);letter-spacing: .04em;line-height: 1.4;}
 .extension-row-main {display: grid;gap: var(--density-pad-block);min-width: 0;}
 .extension-row-main strong,
@@ -54,9 +54,9 @@ export const extensionsStyles = `.extensions-panel {min-height: 0;}
 .extension-row-main strong {font-size: var(--ui-text);font-weight: 600;line-height: 1.2;}
 .extension-row-main span {color: var(--muted);font-size: var(--ui-text-small);line-height: 1.3;}
 .extension-row-actions {display: flex;gap: var(--ap-gap-small);align-items: center;}
-.extension-row-actions button {display: inline-grid;place-items: center;width: calc(var(--ui-text-small) * 2);height: calc(var(--ui-text-small) * 2);border: var(--px) solid color-mix(in srgb, var(--line) 82%, transparent);border-radius: calc(var(--px)*594);padding: 0;background: color-mix(in srgb, var(--surface-selected) 72%, transparent);color: var(--text);cursor: pointer;transition: border-color var(--desk-slide-duration), color var(--desk-slide-duration), background var(--desk-slide-duration);}
+.extension-row-actions button {display: inline-grid;place-items: center;width: calc(var(--ui-text-small) * 2);height: calc(var(--ui-text-small) * 2);border: var(--px) solid color-mix(in srgb, var(--line) 82%, transparent);border-radius: calc(var(--px)*594);padding: 0;background: color-mix(in srgb, var(--surface-selected) 72%, transparent);color: var(--text);cursor: var(--cursor-pointer);transition: border-color var(--desk-slide-duration), color var(--desk-slide-duration), background var(--desk-slide-duration);}
 .extension-row-actions button:hover:not(:disabled) {border-color: color-mix(in srgb, var(--accent) 74%, var(--line));color: var(--text);}
-.extension-row-actions button:disabled {cursor: default;opacity: .34;}
+.extension-row-actions button:disabled {cursor: var(--cursor-default);opacity: .34;}
 .extensions-detail,
 .extension-detail-card {min-width: 0;}
 .extension-row > .extensions-detail {grid-column: 1 / -1;}
@@ -82,7 +82,7 @@ export const extensionsStyles = `.extensions-panel {min-height: 0;}
 .extension-audit-log div {display: grid;grid-template-columns: calc(var(--px)*86) minmax(0, 1fr);gap: var(--density-gap);}
 .extension-audit-log dt {color: var(--muted);font-size: var(--ui-text-small);}
 .extension-audit-log dd {min-width: 0;margin: 0;overflow: hidden;text-overflow: ellipsis;}
-.extension-config summary {cursor: pointer;color: var(--text);font-size: var(--ui-text-small);}
+.extension-config summary {cursor: var(--cursor-pointer);color: var(--text);font-size: var(--ui-text-small);}
 .extension-config pre {max-height: calc(var(--px)*220);overflow: auto;padding: var(--density-gap);border: var(--rule);font-size: var(--ui-text-small);}
 .extensions-message {margin: 0;color: var(--muted);font-size: var(--ui-text-small);line-height: 1.4;}
 .extensions-message[data-state="error"] {color: var(--danger);}
