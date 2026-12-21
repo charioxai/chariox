@@ -17,9 +17,12 @@ export async function mediaLayerEvidence(mirror,stream,boxes){
  }
  const evidence=[];
  for(const group of groups){
-  const {connection,sessionId,nodes}=group;let layers=null,resolve,timer;
+  const {connection,sessionId,nodes}=group;let layers=null,ended=false,resolve,timer;
   const ready=new Promise(r=>resolve=r);
   const off=connection.subscribe(m=>{
+   if(m.method==='Chariox.browserDisconnected'||(m.method==='Target.detachedFromTarget'&&m.params?.sessionId===sessionId)||(m.sessionId===sessionId&&(m.method==='Inspector.detached'||m.method==='Inspector.targetCrashed'))){
+    ended=true;resolve();return;
+   }
    if(m.sessionId===sessionId&&m.method==='LayerTree.layerTreeDidChange'&&Array.isArray(m.params?.layers)){
     layers=m.params.layers.length<=4096?m.params.layers.filter(l=>l.drawsContent===true&&Number.isSafeInteger(l.backendNodeId)&&l.backendNodeId>0&&Number.isFinite(l.width)&&l.width>0&&Number.isFinite(l.height)&&l.height>0):[];
     if(layers.length)resolve();
@@ -31,23 +34,25 @@ export async function mediaLayerEvidence(mirror,stream,boxes){
    // its own frame ticks without a screenshot's temporary surface resize.
    const tick=await connection.send('Runtime.evaluate',{contextId:nodes[0].world.contextId,awaitPromise:true,returnByValue:true,
     expression:'new Promise(resolve=>{const timer=setTimeout(()=>resolve(false),500);requestAnimationFrame(()=>requestAnimationFrame(()=>{clearTimeout(timer);resolve(true)}))})'},sessionId);
-   if(tick.exceptionDetails||tick.result?.value!==true)continue;
+   if(ended||tick.exceptionDetails||tick.result?.value!==true)continue;
    if(!layers?.length)await Promise.race([ready,new Promise(r=>timer=setTimeout(r,500))]);
-   if(!layers?.length)continue;
+   if(ended||!layers?.length)continue;
+   const layerByBackendId=new Map();
+   for(const l of layers)if(!layerByBackendId.has(l.backendNodeId))layerByBackendId.set(l.backendNodeId,l);
    for(const {box,world,loader,key} of nodes){
-    if(await mirror.frames.loaderId(world)!==loader)continue;
+    if(ended||await mirror.frames.loaderId(world)!==loader)continue;
     let objectId;
     try{
      const reply=await connection.send('Runtime.evaluate',{expression:`${world.ref}.mediaNode(${JSON.stringify(key)})`,contextId:world.contextId,returnByValue:false},sessionId);
      objectId=reply.result?.objectId;if(!objectId||reply.exceptionDetails)continue;
      const {node}=await connection.send('DOM.describeNode',{objectId,depth:0},sessionId);
-     const layer=layers.find(l=>l.backendNodeId===node?.backendNodeId);
+     const layer=layerByBackendId.get(node?.backendNodeId);
      if(!layer||node.nodeType!==1||!mediaTags.has(node.nodeName)||await mirror.frames.loaderId(world)!==loader)continue;
      evidence.push({id:box.id,box:[...(box.clip??box.box)],backend_node_id:node.backendNodeId,loader_id:loader,layer_width:layer.width,layer_height:layer.height});
     }finally{if(objectId)await connection.send('Runtime.releaseObject',{objectId},sessionId).catch(()=>{})}
    }
   }catch{ /* No trusted layer evidence: its pixels remain in the exact compare. */ }
-  finally{clearTimeout(timer);off();await connection.send('LayerTree.disable',{},sessionId).catch(()=>{})}
+  finally{clearTimeout(timer);off();if(!ended)await connection.send('LayerTree.disable',{},sessionId).catch(()=>{})}
  }
  return evidence;
 }

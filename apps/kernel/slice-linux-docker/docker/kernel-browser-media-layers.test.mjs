@@ -40,3 +40,34 @@ test('MP-11 OOPIF exclusions need the child observation and its own session',asy
  assert(f.calls.every(c=>c.sessionId==='child'));
  f.setLoader('next');assert.deepEqual(await mediaLayerEvidence(f.mirror,f.stream,f.boxes),[]);
 });
+
+test('Row 1449: mediaLayerEvidence wakes immediately on disconnect/detach/crash instead of stalling 500 ms', async () => {
+  for (const event of [
+    { method: 'Chariox.browserDisconnected' },
+    { method: 'Target.detachedFromTarget', params: { sessionId: 'own' } },
+    { method: 'Inspector.targetCrashed', sessionId: 'own' },
+    { method: 'Inspector.detached', sessionId: 'own' },
+  ]) {
+    let listener = null;
+    const connection = {
+      subscribe(fn) { listener = fn; return () => { listener = null; }; },
+      async send(method, p) {
+        if (method === 'Runtime.evaluate' && p.awaitPromise) {
+          setTimeout(() => listener?.(event), 15);
+          return { result: { value: true } };
+        }
+        return {};
+      },
+    };
+    const world = { connection, sessionId: 'own', contextId: 77, ref: 'observer', frame: { id: 'frame', loaderId: 'doc' } };
+    const stream = { document_id: 'doc', world, frames: new Map() };
+    const mirror = { frames: { loaderId: async () => 'doc' } };
+    const boxes = [{ id: 'n3', box: [20, 20, 40, 20], media: true }];
+    const t0 = performance.now();
+    const out = await mediaLayerEvidence(mirror, stream, boxes);
+    const elapsed = performance.now() - t0;
+    assert.deepEqual(out, []);
+    assert.equal(listener, null, 'listener must unsubscribe cleanly');
+    assert.ok(elapsed < 150, `expected ${event.method} to wake 500 ms layer wait promptly, took ${elapsed.toFixed(1)}ms`);
+  }
+});
