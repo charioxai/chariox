@@ -6,7 +6,7 @@ export const screenshotStyles = `
 .kernel-browser-window button:disabled { opacity: .45; cursor: default; }
 .kernel-browser-window[data-embedded] { position: relative; width: 100%; height: 100%; z-index: auto; }
 .kernel-browser-window[data-phone] { grid-template-rows: minmax(0, 1fr); }
-.kernel-browser-window[data-phone]:has(> .phone-browser-inline-header) { grid-template-rows: auto minmax(0, 1fr); }
+.kernel-browser-window[data-phone][data-inline-header="true"] { grid-template-rows: auto minmax(0, 1fr); }
 .kernel-browser-window[aria-hidden="true"] { visibility: hidden; opacity: 0; pointer-events: none; }
 .kernel-browser-tabstrip { display: flex; align-items: flex-end; gap: calc(var(--px) * 4); height: calc(var(--px) * 36); padding: calc(var(--px) * 4) var(--density-gap) 0; background: var(--paper); user-select: none; }
 .kernel-browser-tabs { display: flex; align-items: flex-end; min-width: 0; flex: 0 1 auto; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; height: 100%; }

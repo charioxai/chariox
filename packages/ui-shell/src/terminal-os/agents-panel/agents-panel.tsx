@@ -18,7 +18,7 @@ import { useAgentsSearch } from "../data/use-agents-search.js"
 import { AgentDot } from "../agent-pane.js"
 import { DataTable, sortRows, type DataTableColumn, type SortState } from "../data-table.js"
 import { Icon } from "../icon.js"
-import { ProviderIcon } from "../provider-icon.js"
+import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
 import { RoomAgentMenu } from "../room-agent-menu.js"
 import { RoomSettingsMenu } from "../room-settings.js"
 import { inventoryTableStyles } from "../table-styles.js"
@@ -561,7 +561,7 @@ function ExpandedAgentsTable({
                 <button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={key} data-status={dot} aria-pressed={active} onClick={() => onOpen(row, null)}>
                   <span className="room-agent-content agents-cell-agent">
                     <span className="room-agent-primary" data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={dot === "idle" && settled !== null && Date.now() - settled >= 60_000 ? "true" : undefined}>{dot !== "idle" || settled === null || Date.now() - settled < 60_000 ? null : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${formatElapsed(settled)} ago`}>{formatElapsed(settled)}</time>}<AgentDot status={dot} /></span></span>
-                    <span className="room-agent-secondary">
+                    <span className="room-agent-secondary" data-empty={!row.worktree && !hasProviderIcon(row.provider) ? "true" : undefined}>
                       {row.worktree ? <span className="room-agent-worktree"><Icon name={row.worktree.kind === "branch" ? "branch" : "folder"} /><span>{row.worktree.label}</span></span> : <span />}
                       <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
                     </span>

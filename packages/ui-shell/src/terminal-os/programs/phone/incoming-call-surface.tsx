@@ -99,7 +99,7 @@ export const incomingCallStyles = `
 .terminal-os .incoming-call-screen-badge > .icon { width: calc(var(--px) * 28); height: calc(var(--px) * 28); }
 .terminal-os .incoming-call-screen-head { display: grid; width: 100%; min-width: 0; gap: var(--density-gap); }
 .terminal-os .incoming-call-screen-kicker { color: var(--ink); font-weight: 500; }
-.terminal-os [data-agent-call-fullscreen]:has(.phone-transcript) .incoming-call-screen-top { flex-basis: 32%; }
+.terminal-os [data-agent-call-fullscreen][data-has-transcript="true"] .incoming-call-screen-top { flex-basis: 32%; }
 .terminal-os [data-agent-call-fullscreen] .phone-transcript { box-sizing: border-box; width: 100%; max-width: calc(var(--px) * 420); flex: 1 1 0; max-height: none; margin-block: calc(var(--density-gap) * 2); }
 .terminal-os .incoming-call-screen-bottom { flex-shrink: 0; width: 100%; max-width: calc(var(--px) * 360); display: flex; flex-direction: column; gap: calc(var(--density-gap) * 2); }
 .terminal-os .incoming-call-screen-audio { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--density-gap) * 1.5); }
@@ -428,6 +428,117 @@ function AgentTranscript({ entry, openViewLink }: {
   return <CallTranscript lines={lines} />
 }
 
+function ActiveAgentCallScreen({
+  entry,
+  currentMs,
+  pending,
+  audioDisabled,
+  handover,
+  openViewLink,
+  dictationNavigator,
+  dictationRecorder,
+  onOpenDictationSettings,
+  onAgentCallAudioRoute,
+  onAgentCallAction,
+  onGuideAgentCall,
+}: {
+  readonly entry: ActiveAgentCallEntry
+  readonly currentMs: number
+  readonly pending: boolean
+  readonly audioDisabled: boolean
+  readonly handover: ReturnType<typeof renderCenterInteractionCard> | null
+  readonly openViewLink: Navigator["openViewLink"] | undefined
+  readonly dictationNavigator: Pick<Navigator, "dictation" | "openViewLink"> | undefined
+  readonly dictationRecorder: DictationRecorder | undefined
+  readonly onOpenDictationSettings: ((kernelId: KernelId) => void) | undefined
+  readonly onAgentCallAudioRoute: ((entry: ActiveAgentCallEntry, muted: boolean, speaker: boolean) => void) | undefined
+  readonly onAgentCallAction: ((entry: ActiveAgentCallEntry, action: "hangup" | "take_over", onThisDevice: boolean) => void) | undefined
+  readonly onGuideAgentCall: ((entry: ActiveAgentCallEntry, text: string) => void | Promise<unknown>) | undefined
+}) {
+  const copy = agentCallHeading(entry, currentMs)
+  const client = useMachinePhoneClient(openViewLink, entry.kernel.id)
+  const lines = useCallTranscript(client, entry.call)
+  return (
+    <CallScreen
+      className="incoming-call-screen"
+      role="dialog"
+      aria-modal="true"
+      aria-label={copy.primary}
+      data-agent-call-fullscreen={entry.call.call_id}
+      data-has-transcript={lines.length > 0 ? "true" : undefined}
+    >
+      <div className="incoming-call-screen-top" data-incoming-call-caller>
+        <CallerAvatar name={entry.call.contact_name} />
+        <div className="incoming-call-screen-head">
+          <CallerHeading name={copy.primary} number={entry.call.number} />
+          <small className="incoming-call-screen-kicker" data-call-status-line>{copy.status}</small>
+        </div>
+      </div>
+      <CallTranscript lines={lines} />
+      <div className="incoming-call-screen-bottom">
+        {handover}
+        <div className="incoming-call-screen-audio" role="group" aria-label="In-call controls">
+          <button
+            type="button"
+            className="incoming-call-audio-btn"
+            data-action="phone-mute"
+            aria-pressed={entry.call.muted}
+            disabled={audioDisabled}
+            onClick={() => onAgentCallAudioRoute?.(entry, !entry.call.muted, entry.call.speaker)}
+          >
+            <Icon name={entry.call.muted ? "mic-off" : "mic"} />
+            <span>{entry.call.muted ? "Muted" : "Mute"}</span>
+          </button>
+          <button
+            type="button"
+            className="incoming-call-audio-btn"
+            data-action="phone-speaker"
+            aria-pressed={entry.call.speaker}
+            disabled={audioDisabled}
+            onClick={() => onAgentCallAudioRoute?.(entry, entry.call.muted, !entry.call.speaker)}
+          >
+            <Icon name="speaker" />
+            <span>Speaker</span>
+          </button>
+        </div>
+        {entry.actionError ? (
+          <p className="call-guidance-note" role="alert" data-call-action-error>
+            {entry.actionError}
+          </p>
+        ) : null}
+        {entry.audioError ? (
+          <p className="call-guidance-note" role="status" data-call-audio-error>
+            {entry.audioError}
+          </p>
+        ) : null}
+        <div className="incoming-call-screen-actions phone-conversation-actions" data-incoming-call-actions>
+          <HangUpButton busy={pending} onHangup={() => onAgentCallAction?.(entry, "hangup", true)} />
+          {!entry.handover ? <button
+            type="button"
+            className="button-inverted"
+            data-choice-id="take_over"
+            disabled={pending}
+            onClick={() => onAgentCallAction?.(entry, "take_over", true)}
+          >
+            Take over
+          </button> : null}
+        </div>
+        <CallGuidanceComposer
+          variant="phone"
+          targetKey={`agent-phone:${entry.key}`}
+          placeholder="Guide the call agent…"
+          disabled={pending}
+          kernelId={entry.kernel.id}
+          navigator={dictationNavigator}
+          dictationRecorder={dictationRecorder}
+          onOpenDictationSettings={onOpenDictationSettings}
+          onSubmit={text => onGuideAgentCall?.(entry, text)}
+        />
+      </div>
+    </CallScreen>
+  )
+}
+
 const incomingCallSurfaceStyles = notificationCenterStyles + incomingCallStyles + conversationMaterial + personCallBannerStyles
 warmHeadStyle("incoming-call-surface", incomingCallSurfaceStyles)
 
@@ -738,89 +849,27 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
       })() : null}
 
       {activeFullAgent ? (() => {
-        const copy = agentCallHeading(activeFullAgent, currentMs)
         const pending = pendingAgentCallKeys.has(activeFullAgent.key)
         const audioSupported = activeFullAgent.call.state === "dialing"
           || activeFullAgent.call.state === "ringing_out"
           || activeFullAgent.call.state === "active"
         const audioDisabled = pending || pendingAgentCallKeys.has(agentCallAudioPendingKey(activeFullAgent.key)) || !audioSupported
         return (
-          <CallScreen
-            className="incoming-call-screen"
-            role="dialog"
-            aria-modal="true"
-            aria-label={copy.primary}
-            data-agent-call-fullscreen={activeFullAgent.call.call_id}
-          >
-            <div className="incoming-call-screen-top" data-incoming-call-caller>
-              <CallerAvatar name={activeFullAgent.call.contact_name} />
-              <div className="incoming-call-screen-head">
-                <CallerHeading name={copy.primary} number={activeFullAgent.call.number} />
-                <small className="incoming-call-screen-kicker" data-call-status-line>{copy.status}</small>
-              </div>
-            </div>
-            <AgentTranscript key={activeFullAgent.key} entry={activeFullAgent} openViewLink={navigator?.openViewLink} />
-            <div className="incoming-call-screen-bottom">
-              {handoverCard(activeFullAgent, true)}
-              <div className="incoming-call-screen-audio" role="group" aria-label="In-call controls">
-                <button
-                  type="button"
-                  className="incoming-call-audio-btn"
-                  data-action="phone-mute"
-                  aria-pressed={activeFullAgent.call.muted}
-                  disabled={audioDisabled}
-                  onClick={() => onAgentCallAudioRoute?.(activeFullAgent, !activeFullAgent.call.muted, activeFullAgent.call.speaker)}
-                >
-                  <Icon name={activeFullAgent.call.muted ? "mic-off" : "mic"} />
-                  <span>{activeFullAgent.call.muted ? "Muted" : "Mute"}</span>
-                </button>
-                <button
-                  type="button"
-                  className="incoming-call-audio-btn"
-                  data-action="phone-speaker"
-                  aria-pressed={activeFullAgent.call.speaker}
-                  disabled={audioDisabled}
-                  onClick={() => onAgentCallAudioRoute?.(activeFullAgent, activeFullAgent.call.muted, !activeFullAgent.call.speaker)}
-                >
-                  <Icon name="speaker" />
-                  <span>Speaker</span>
-                </button>
-              </div>
-              {activeFullAgent.actionError ? (
-                <p className="call-guidance-note" role="alert" data-call-action-error>
-                  {activeFullAgent.actionError}
-                </p>
-              ) : null}
-              {activeFullAgent.audioError ? (
-                <p className="call-guidance-note" role="status" data-call-audio-error>
-                  {activeFullAgent.audioError}
-                </p>
-              ) : null}
-              <div className="incoming-call-screen-actions phone-conversation-actions" data-incoming-call-actions>
-                <HangUpButton busy={pending} onHangup={() => onAgentCallAction?.(activeFullAgent, "hangup", true)} />
-                {!activeFullAgent.handover ? <button
-                  type="button"
-                  className="button-inverted"
-                  data-choice-id="take_over"
-                  disabled={pending}
-                  onClick={() => onAgentCallAction?.(activeFullAgent, "take_over", true)}
-                >
-                  Take over
-                </button> : null}
-              </div>
-              <CallGuidanceComposer
-                variant="phone"
-                targetKey={`agent-phone:${activeFullAgent.key}`}
-                placeholder="Guide the call agent…"
-                disabled={pending}
-                kernelId={activeFullAgent.kernel.id}
-                navigator={dictationNavigator}
-                dictationRecorder={dictationRecorder}
-                onOpenDictationSettings={onOpenDictationSettings}
-                onSubmit={text => onGuideAgentCall?.(activeFullAgent, text)}
-              />
-            </div>
-          </CallScreen>
+          <ActiveAgentCallScreen
+            key={activeFullAgent.key}
+            entry={activeFullAgent}
+            currentMs={currentMs}
+            pending={pending}
+            audioDisabled={audioDisabled}
+            handover={handoverCard(activeFullAgent, true)}
+            openViewLink={navigator?.openViewLink}
+            dictationNavigator={dictationNavigator}
+            dictationRecorder={dictationRecorder}
+            onOpenDictationSettings={onOpenDictationSettings}
+            onAgentCallAudioRoute={onAgentCallAudioRoute}
+            onAgentCallAction={onAgentCallAction}
+            onGuideAgentCall={onGuideAgentCall}
+          />
         )
       })() : null}
 

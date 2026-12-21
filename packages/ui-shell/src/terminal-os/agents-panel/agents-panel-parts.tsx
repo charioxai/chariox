@@ -100,7 +100,7 @@ export function AgentRow({ row, where, chip, active, columns, menuOpen, onMenu, 
         <span className="room-agent-content agents-cell-agent">
           <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={elapsed !== null ? "true" : undefined}>{elapsed === null ? null : <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time>}<AgentDot status={dot} /></span></span>
           {waitText ? <small className="agents-wait-line" data-agent-wait={personAgentKey(row)} data-tooltip={waitText} data-tooltip-overflow>{waitText}</small> : null}
-          <span className="room-agent-secondary" data-no-provider={noProvider ? "true" : undefined}>
+          <span className="room-agent-secondary" data-no-provider={noProvider ? "true" : undefined} data-empty={!row.worktree && noProvider ? "true" : undefined}>
             {row.worktree ? <span className="room-agent-worktree"><Icon name={row.worktree.kind === "branch" ? "branch" : "folder"} /><span>{row.worktree.label}</span></span> : <span />}
             <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
           </span>

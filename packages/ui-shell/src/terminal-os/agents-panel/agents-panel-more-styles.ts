@@ -20,7 +20,7 @@ export const agentsPanelMoreStyles = `
 .terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-content { grid-template-rows: var(--panel-line-height) minmax(0, auto) 0; overflow: hidden; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row[data-waiting-line] .room-agent-content { grid-template-rows: none; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row[data-waiting-line] .room-agent-route { display: none; }
-.terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-secondary:not(:has(.room-agent-worktree, svg path)) { display: none; }
+.terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-secondary[data-empty="true"] { display: none; }
 .terminal-os .agents-where-room { grid-column: 1 / -1; }
 .terminal-os .agents-where-project:only-child, .terminal-os .agents-where-room + .agents-where-project:last-child, .terminal-os .agents-where-machine:only-child, .terminal-os .agents-where-room + .agents-where-machine { grid-column: 1 / -1; }
 .terminal-os .agents-cell-where > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

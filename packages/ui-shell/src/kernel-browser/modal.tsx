@@ -5,7 +5,7 @@ import type { BrowserAgentLine } from "./tab-text.js"
 import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import { multidomainEnabled } from "../platform/multidomain-feature.js"
-import { BrowserPageSurface } from "./BrowserPageSurface.js"
+import { BrowserPagePlaceholder, BrowserPageSurface } from "./BrowserPageSurface.js"
 import { paintNotice, type BrowserPaintMode } from "./page-runtime.js"
 import { KernelBrowserController, type BrowserView, type ChromeWindow } from "./controller.js"
 import { WindowRebindHold, WINDOW_REBIND_HOLD_MS, BAND_OFFER_WAIT_MS, bandLayoutSettled } from "./window-rebind-hold.js"
@@ -549,12 +549,12 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
           <ChromePopups client={controller.bandClient() ?? current.client} tabId={bandTab.current!.tabId} generation={current.generation} deviceScaleFactor={current.deviceScaleFactor}
             windowGeneration={chromeWindow.window_generation} popups={popups} scale={liveResize ? 1 : native.box.width / pageSize.width} displayReady={controller.displayReadinessFor(current.generation, undefined, { windowGeneration: chromeWindow.window_generation, tabId: bandTab.current!.tabId })} onInputError={onBandError} onReply={onBandReply} /> : null}
       </div>
-      {opening && !layers.length ? <NewestPicture>{<div className="kernel-browser-page-placeholder" role="status">Opening the home page…</div>}</NewestPicture> : null}
-      {!current && !opening && !layers.length ? <div className="kernel-browser-page-placeholder kernel-browser-empty">
+      {opening && !layers.length ? <NewestPicture>{<BrowserPagePlaceholder role="status">Opening the home page…</BrowserPagePlaceholder>}</NewestPicture> : null}
+      {!current && !opening && !layers.length ? <BrowserPagePlaceholder className="kernel-browser-empty">
         {controller.failed || gaveUp || !!controller.error
           ? <button type="button" className="kernel-browser-new-tab" aria-label="Try again" title="Try again" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); void controller.retry() }}>↻</button>
           : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy} onClick={() => { void controller.open() }}>+</button>}
-      </div> : null}
+      </BrowserPagePlaceholder> : null}
       {pageStopped ? <p className="kernel-browser-notice" role="status">The page view stopped. <button type="button" className="kernel-browser-notice-action" onClick={() => { void controller.retry() }}>Try again</button></p> : null}
       {notice ? <p className="kernel-browser-notice" role={!embedded && !pageStopped && !restarting && failure ? "alert" : "status"}>{notice}</p> : null}
 

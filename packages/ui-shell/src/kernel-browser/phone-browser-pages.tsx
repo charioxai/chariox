@@ -12,6 +12,24 @@ const TILE_SWIPE_LOCK_PX = 12
 const TILE_SWIPE_RATIO = 1.5
 const TILE_SWIPE_DISMISS_PX = 64
 
+const browserControlsUrlCounts = new WeakMap<HTMLElement, number>()
+const browserControlsEditingCounts = new WeakMap<HTMLElement, number>()
+
+function acquireDatasetFlag(counts: WeakMap<HTMLElement, number>, element: HTMLElement, key: "phoneBrowserUrl" | "phoneBrowserEditing"): () => void {
+  const next = (counts.get(element) ?? 0) + 1
+  counts.set(element, next)
+  element.dataset[key] = "true"
+  return () => {
+    const remaining = (counts.get(element) ?? 1) - 1
+    if (remaining <= 0) {
+      counts.delete(element)
+      delete element.dataset[key]
+    } else {
+      counts.set(element, remaining)
+    }
+  }
+}
+
 function hasRenderedSurface(source: HTMLElement): boolean {
   for (const frame of source.querySelectorAll<HTMLIFrameElement>("iframe")) {
     if (frame.style.visibility !== "hidden" && (frame.contentDocument?.body?.childNodes.length ?? 0) > 0) return true
@@ -42,8 +60,8 @@ export const phoneBrowserStyles = `
 @media (max-width: 700px) {
   .terminal-os .workspace-browser { padding: 0 0 env(safe-area-inset-bottom, 0); box-sizing: border-box; }
   .terminal-os .shell:not([data-phone-prompt-folded="true"]) .workspace-browser { padding: 0 0 var(--phone-prompt-reserve, calc(var(--px) * 64)); }
-  .terminal-os .phone-controls:has(.phone-browser-url-blob) > .phone-window-title { display: none; }
-  .terminal-os .phone-controls:has(.phone-browser-url-blob[data-editing]) > :not(.phone-browser-url-blob, .phone-switch-edge) { display: none; }
+  .terminal-os .phone-controls[data-phone-browser-url="true"] > .phone-window-title { display: none; }
+  .terminal-os .phone-controls[data-phone-browser-editing="true"] > :not(.phone-browser-url-blob, .phone-switch-edge) { display: none; }
   .terminal-os .phone-browser-history { flex: none; display: flex; align-items: center; padding: 0; overflow: hidden; }
   .terminal-os .phone-browser-history button {
     display: grid; place-items: center; width: var(--touch-target); height: var(--touch-target); padding: 0;
@@ -267,6 +285,26 @@ export function PhoneBrowserPages({
     }
     return () => observer.disconnect()
   }, [])
+
+  useLayoutEffect(() => {
+    const target = portal.target
+    if (!target || !portal.active) return
+    return acquireDatasetFlag(browserControlsUrlCounts, target, "phoneBrowserUrl")
+  }, [portal.target, portal.active])
+
+  useLayoutEffect(() => {
+    const target = portal.target
+    if (!target || !portal.active || !editing) return
+    return acquireDatasetFlag(browserControlsEditingCounts, target, "phoneBrowserEditing")
+  }, [portal.target, portal.active, editing])
+
+  useLayoutEffect(() => {
+    if (portal.target) return
+    const browserWin = anchorRef.current?.closest<HTMLElement>(".kernel-browser-window")
+    if (!browserWin) return
+    browserWin.dataset.inlineHeader = "true"
+    return () => { delete browserWin.dataset.inlineHeader }
+  }, [portal.target])
 
   const current = controller.current
   const tabs = controller.tabs.filter(tab => !controller.closing.has(tab.tab_id))

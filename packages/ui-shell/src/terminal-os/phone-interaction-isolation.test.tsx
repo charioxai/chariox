@@ -10204,3 +10204,154 @@ test("1394 Wave 99: useOptionalProviderUsage avoids root subscriptions while use
   assert.equal(summariesRenders, baseSum + 1, "useProviderUsageSummaries must update when accountSummaries changes")
   assert.equal(mountNode.querySelector("[data-sum]")?.getAttribute("data-sum"), "20%")
 })
+
+test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles, and incomingCallStyles drop :has() in favor of explicit host attributes", async t => {
+  const { JSDOM } = await import("jsdom")
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevNode = globalThis.Node
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevMutationObserver = globalThis.MutationObserver
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  globalThis.window = dom.window as unknown as Window & typeof globalThis
+  globalThis.document = dom.window.document
+  globalThis.Node = dom.window.Node
+  globalThis.HTMLElement = dom.window.HTMLElement
+  globalThis.MutationObserver = dom.window.MutationObserver
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+  const mountNode = dom.window.document.getElementById("root") as HTMLElement
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.Node = prevNode
+    globalThis.HTMLElement = prevHTMLElement
+    globalThis.MutationObserver = prevMutationObserver
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+    dom.window.close()
+  })
+
+  const { materialSurfaces } = await import("./material-surface-styles.js")
+  const { agentsPanelMoreStyles } = await import("./agents-panel/agents-panel-more-styles.js")
+  const { incomingCallStyles } = await import("./programs/phone/incoming-call-surface.js")
+  const { phoneBrowserStyles, PhoneBrowserPages } = await import("../kernel-browser/phone-browser-pages.js")
+  const { BrowserPagePlaceholder } = await import("../kernel-browser/BrowserPageSurface.js")
+  const { screenshotStyles } = await import("../styles/screenshot.js")
+  const { AgentRow } = await import("./agents-panel/agents-panel-parts.js")
+
+  assert.equal(materialSurfaces.includes(":has("), false, "materialSurfaces must not contain :has()")
+  assert.match(materialSurfaces, /\.kernel-browser-page\[data-has-placeholder="true"\]/)
+  assert.equal(agentsPanelMoreStyles.includes(":has("), false, "agentsPanelMoreStyles must not contain :has()")
+  assert.match(agentsPanelMoreStyles, /\.room-agent-secondary\[data-empty="true"\]/)
+  assert.equal(incomingCallStyles.includes(":has("), false, "incomingCallStyles must not contain :has()")
+  assert.match(incomingCallStyles, /\[data-agent-call-fullscreen\]\[data-has-transcript="true"\]/)
+  assert.equal(phoneBrowserStyles.includes(":has("), false, "phoneBrowserStyles must not contain :has()")
+  assert.match(phoneBrowserStyles, /\.phone-controls\[data-phone-browser-url="true"\]/)
+  assert.match(phoneBrowserStyles, /\.phone-controls\[data-phone-browser-editing="true"\]/)
+  assert.equal(screenshotStyles.includes(":has(> .phone-browser-inline-header)"), false)
+  assert.match(screenshotStyles, /\.kernel-browser-window\[data-phone\]\[data-inline-header="true"\]/)
+
+  // 1) BrowserPagePlaceholder ref-counts data-has-placeholder on enclosing .kernel-browser-page.
+  await act(async () => root.render(
+    <div className="kernel-browser-page">
+      <BrowserPagePlaceholder role="status">One</BrowserPagePlaceholder>
+      <BrowserPagePlaceholder role="status">Two</BrowserPagePlaceholder>
+    </div>,
+  ))
+  const page = mountNode.querySelector<HTMLElement>(".kernel-browser-page")!
+  assert.equal(page.dataset.hasPlaceholder, "true")
+  await act(async () => root.render(
+    <div className="kernel-browser-page">
+      <BrowserPagePlaceholder role="status">One</BrowserPagePlaceholder>
+    </div>,
+  ))
+  assert.equal(page.dataset.hasPlaceholder, "true", "removing one of two placeholders must keep data-has-placeholder")
+  await act(async () => root.render(<div className="kernel-browser-page" />))
+  assert.equal(page.dataset.hasPlaceholder, undefined, "removing last placeholder must clear data-has-placeholder")
+
+  // 2) AgentRow marks .room-agent-secondary[data-empty="true"] iff neither worktree nor known provider icon exists.
+  const baseRow = {
+    kernel: "k1",
+    room_id: "r1",
+    id: "a1",
+    name: "Worker",
+    status: "idle",
+    provider: "unknown-provider",
+    machine: "Phone",
+    room: "Main",
+    project: null,
+    worktree: null,
+    last_active_ms: null,
+    unreachable: false,
+    waiting_on: null,
+  } as unknown as Parameters<typeof AgentRow>[0]["row"]
+  const where = { machine: "Phone", project: null, room: "Main" }
+  await act(async () => root.render(
+    <>
+      <AgentRow row={baseRow} where={where} chip={false} active={false} menuOpen={false} />
+      <AgentRow row={{ ...baseRow, agent_id: "a2", provider: "claude" }} where={where} chip={false} active={false} menuOpen={false} />
+      <AgentRow row={{ ...baseRow, agent_id: "a3", worktree: { kind: "branch", label: "feat" } }} where={where} chip={false} active={false} menuOpen={false} />
+    </>,
+  ))
+  const secondaries = Array.from(mountNode.querySelectorAll<HTMLElement>(".room-agent-secondary"))
+  assert.equal(secondaries.length, 3)
+  assert.equal(secondaries[0]!.dataset.empty, "true", "unknown provider + no worktree must mark data-empty=true")
+  assert.equal(secondaries[1]!.dataset.empty, undefined, "known provider icon must not mark data-empty")
+  assert.equal(secondaries[2]!.dataset.empty, undefined, "worktree present must not mark data-empty")
+
+  // 3) PhoneBrowserPages toggles data-phone-browser-url / data-phone-browser-editing on .phone-controls and data-inline-header when standalone.
+  const fakeController = {
+    current: null,
+    tabs: [],
+    closing: new Set<string>(),
+    busy: false,
+    agentIn: () => null,
+  } as unknown as Parameters<typeof PhoneBrowserPages>[0]["controller"]
+  const addrRef = { current: null as HTMLInputElement | null }
+  const noop = () => {}
+  // Standalone (no .phone-controls): sets data-inline-header="true" on .kernel-browser-window.
+  await act(async () => root.render(
+    <section className="kernel-browser-window" data-phone="true">
+      <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={false} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} />
+    </section>,
+  ))
+  const standaloneWin = mountNode.querySelector<HTMLElement>(".kernel-browser-window")!
+  assert.equal(standaloneWin.dataset.inlineHeader, "true")
+
+  // Portaled into .phone-controls: clears data-inline-header, sets data-phone-browser-url and tracks data-phone-browser-editing.
+  await act(async () => root.render(
+    <div className="shell">
+      <div className="phone-bar-host"><div className="phone-controls" /></div>
+      <section className="kernel-browser-window" data-phone="true">
+        <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={false} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} />
+      </section>
+    </div>,
+  ))
+  const controls = mountNode.querySelector<HTMLElement>(".phone-controls")!
+  const portaledWin = mountNode.querySelector<HTMLElement>(".kernel-browser-window")!
+  assert.equal(portaledWin.dataset.inlineHeader, undefined)
+  assert.equal(controls.dataset.phoneBrowserUrl, "true")
+  assert.equal(controls.dataset.phoneBrowserEditing, undefined)
+
+  await act(async () => root.render(
+    <div className="shell">
+      <div className="phone-bar-host"><div className="phone-controls" /></div>
+      <section className="kernel-browser-window" data-phone="true">
+        <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={true} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} />
+      </section>
+    </div>,
+  ))
+  assert.equal(controls.dataset.phoneBrowserUrl, "true")
+  assert.equal(controls.dataset.phoneBrowserEditing, "true")
+
+  await act(async () => root.render(
+    <div className="shell">
+      <div className="phone-bar-host"><div className="phone-controls" /></div>
+    </div>,
+  ))
+  assert.equal(controls.dataset.phoneBrowserUrl, undefined)
+  assert.equal(controls.dataset.phoneBrowserEditing, undefined)
+})
