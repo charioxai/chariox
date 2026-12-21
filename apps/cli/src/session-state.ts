@@ -47,9 +47,13 @@ export type AttachedCliTransitionState = {
   statusLine: string
 }
 
+function nonBlankOrFallback(value: string | undefined, fallback: string): string {
+  return typeof value === "string" && value.trim().length > 0 ? value : fallback
+}
+
 export function buildDetachedSessionState(options: CliOptions): RuntimeSession {
-  const workspace = options.workspace ?? process.cwd()
-  const worktree = options.worktree ?? workspace
+  const workspace = nonBlankOrFallback(options.workspace, process.cwd())
+  const worktree = nonBlankOrFallback(options.worktree, workspace)
   return {
     id: NO_SESSION_ID,
     project_id: "",

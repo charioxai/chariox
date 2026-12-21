@@ -40,10 +40,16 @@ export function evaluateSliceViewerAvailability(
   }
 
   const configuredEndpoint = slice.display_endpoint
-  if (!configuredEndpoint) {
+  if (!configuredEndpoint || typeof configuredEndpoint !== "object" || Array.isArray(configuredEndpoint)) {
     return {
       state: "error",
       message: `kernel reports no display endpoint for headed slice ${slice.name} (id=${slice.id}); inspect /slice logs ${slice.id} and check the worker`,
+    }
+  }
+  if (typeof configuredEndpoint.kind !== "string" || configuredEndpoint.kind.trim().length === 0) {
+    return {
+      state: "error",
+      message: `kernel display metadata for slice ${slice.id} is missing a valid endpoint kind; reload the slice record before opening its display`,
     }
   }
   if (configuredEndpoint.slice_id !== slice.id) {
@@ -72,13 +78,19 @@ export function evaluateSliceViewerAvailability(
   }
 
   const endpoint = endpointResult.endpoint
+  if (!endpoint || typeof endpoint !== "object" || Array.isArray(endpoint)) {
+    return {
+      state: "error",
+      message: `kernel returned a malformed display endpoint for slice ${slice.name} (id=${slice.id}); reload the slice record and retry`,
+    }
+  }
   if (endpoint.slice_id !== slice.id) {
     return {
       state: "error",
       message: `kernel returned a display endpoint for slice ${endpoint.slice_id} while checking ${slice.name} (id=${slice.id}); refresh the Room binding before opening its display`,
     }
   }
-  if (endpoint.kind !== configuredEndpoint.kind) {
+  if (typeof endpoint.kind !== "string" || endpoint.kind.trim().length === 0 || endpoint.kind !== configuredEndpoint.kind) {
     return {
       state: "error",
       message: `kernel display endpoint kind changed for slice ${slice.name} (id=${slice.id}); reload the slice record and retry`,
@@ -97,6 +109,10 @@ export function formatSliceViewerAvailability(availability: SliceViewerAvailabil
   return `viewer=${availability.state} ${availability.message}`
 }
 
+function isNonBlankIdentity(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0
+}
+
 export function validateRoomBoundSliceIdentity(
   sessionId: string,
   binding: {
@@ -107,16 +123,16 @@ export function validateRoomBoundSliceIdentity(
   },
   slice: SliceRecord,
 ): string | null {
-  if (binding.session_id !== sessionId) {
+  if (!isNonBlankIdentity(sessionId) || !isNonBlankIdentity(binding.session_id) || binding.session_id !== sessionId) {
     return "Room Environment slice binding belongs to a different session"
   }
-  if (binding.slice_id !== slice.id) {
+  if (!isNonBlankIdentity(binding.slice_id) || !isNonBlankIdentity(slice.id) || binding.slice_id !== slice.id) {
     return `Room Environment slice identity mismatch: binding names ${binding.slice_id}, but the kernel returned ${slice.id}`
   }
-  if (binding.owner_kernel_id !== slice.owner_kernel_id) {
+  if (!isNonBlankIdentity(binding.owner_kernel_id) || !isNonBlankIdentity(slice.owner_kernel_id) || binding.owner_kernel_id !== slice.owner_kernel_id) {
     return `Room Environment slice ${slice.id} belongs to a different owner kernel; refresh the Room binding`
   }
-  if (binding.worker_kernel_ref !== slice.worker_kernel_ref) {
+  if (!isNonBlankIdentity(binding.worker_kernel_ref) || !isNonBlankIdentity(slice.worker_kernel_ref) || binding.worker_kernel_ref !== slice.worker_kernel_ref) {
     return `Room Environment slice ${slice.id} has a different worker identity; refresh the Room binding`
   }
   return null
@@ -131,11 +147,24 @@ function isSliceViewerAdmissionDenied(message: string): boolean {
   return /viewer key does not match the authenticated relay client|remote viewer admission requires a key-bound relay identity/i.test(message)
 }
 
+function stripControlChars(input: string): string {
+  let out = ""
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i)
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      out += " "
+    } else if (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f)) {
+      out += input[i]
+    }
+  }
+  return out
+}
+
 export function safeSliceViewerDiagnostic(error: unknown): string {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : ""
-  return message
+  return stripControlChars(message)
     .replace(/\b(?:https?|wss?):\/\/\S+/gi, "[endpoint]")
-    .replace(/\b(token|secret|password|access_token|refresh_token|authorization)=\S+/gi, "$1=[redacted]")
+    .replace(/\b(token|secret|password|access_token|refresh_token|authorization|api_key|client_secret|cookie)=\S+/gi, "$1=[redacted]")
     .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
     .replace(/\s+/g, " ")
     .trim()

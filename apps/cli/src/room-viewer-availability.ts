@@ -35,12 +35,30 @@ export type RoomViewerAvailabilityDeps = {
   send: <TResponse>(request: unknown) => Promise<TResponse>
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function readOwnRecord(value: unknown, key: string): Record<string, unknown> | null {
+  if (!isPlainRecord(value) || !Object.prototype.hasOwnProperty.call(value, key)) {
+    return null
+  }
+  const nested = value[key]
+  return isPlainRecord(nested) ? nested : null
+}
+
 export async function readRoomViewerAvailability(
   deps: RoomViewerAvailabilityDeps,
   sessionId: string,
   retryCommand: "/room status" | "/room view",
   checkEndpoint: boolean,
 ): Promise<RoomViewerAvailabilityResult> {
+  if (typeof sessionId !== "string" || sessionId.trim().length === 0) {
+    return {
+      binding: null,
+      availability: { state: "error", message: "Room viewer check requires a non-empty session id" },
+    }
+  }
   let bindingResponse: RoomEnvironmentSliceResponse
   try {
     bindingResponse = await sendWithProtocolMinimum<RoomEnvironmentSliceResponse>(
@@ -64,20 +82,34 @@ export async function readRoomViewerAvailability(
       },
     }
   }
-  if (!bindingResponse || typeof bindingResponse !== "object" || !("RoomEnvironmentSlice" in bindingResponse)) {
+  const bindingEnvelope = readOwnRecord(bindingResponse, "RoomEnvironmentSlice")
+  if (!bindingEnvelope || !Object.prototype.hasOwnProperty.call(bindingEnvelope, "binding")) {
     return {
       binding: null,
       availability: { state: "error", message: "Room slice binding response is malformed" },
     }
   }
-  const binding = bindingResponse.RoomEnvironmentSlice.binding
-  if (!binding) {
+  const rawBinding = bindingEnvelope.binding
+  if (rawBinding === null || rawBinding === undefined) {
     return {
       binding: null,
       availability: {
         state: "unavailable",
         message: "Room Environment has no bound slice; bind a headed slice with /room bind <slice-ref>",
       },
+    }
+  }
+  if (!isPlainRecord(rawBinding)) {
+    return {
+      binding: null,
+      availability: { state: "error", message: "Room slice binding response is malformed" },
+    }
+  }
+  const binding = rawBinding as NonNullable<RoomEnvironmentSliceResponse["RoomEnvironmentSlice"]["binding"]>
+  if (typeof binding.slice_id !== "string" || binding.slice_id.trim().length === 0) {
+    return {
+      binding,
+      availability: { state: "error", message: "Room slice binding is missing a valid slice id" },
     }
   }
   if (binding.session_id !== sessionId) {
@@ -99,13 +131,15 @@ export async function readRoomViewerAvailability(
       },
     }
   }
-  if (!sliceResponse || typeof sliceResponse !== "object" || !("Slice" in sliceResponse)) {
+  const sliceEnvelope = readOwnRecord(sliceResponse, "Slice")
+  const rawSlice = sliceEnvelope ? readOwnRecord(sliceEnvelope, "slice") : null
+  if (!rawSlice) {
     return {
       binding,
       availability: { state: "error", message: `kernel returned a malformed record for Room slice ${binding.slice_id}` },
     }
   }
-  const slice = sliceResponse.Slice.slice
+  const slice = rawSlice as unknown as SliceRecord
   const identityError = validateRoomBoundSliceIdentity(sessionId, binding, slice)
   if (identityError) {
     return { binding, availability: { state: "error", message: identityError } }
@@ -115,7 +149,8 @@ export async function readRoomViewerAvailability(
   if (preflight.state !== "check_required" || !checkEndpoint) {
     return { binding, availability: preflight }
   }
-  const attachmentId = deps.attachmentId?.()
+  const rawAttachmentId = deps.attachmentId?.()
+  const attachmentId = typeof rawAttachmentId === "string" && rawAttachmentId.trim().length > 0 ? rawAttachmentId : null
   if (!attachmentId) {
     return {
       binding,
@@ -126,7 +161,10 @@ export async function readRoomViewerAvailability(
     }
   }
   try {
-    const pairedPublicKey = await deps.createViewerPublicKey?.()
+    const rawPairedPublicKey = await deps.createViewerPublicKey?.()
+    const pairedPublicKey = typeof rawPairedPublicKey === "string" && rawPairedPublicKey.trim().length > 0
+      ? rawPairedPublicKey
+      : null
     if (deps.isRelayConnection?.() && !pairedPublicKey) {
       return {
         binding,
@@ -144,7 +182,9 @@ export async function readRoomViewerAvailability(
         viewerPublicKey,
       }),
     )
-    if (!endpointResponse || typeof endpointResponse !== "object" || !("SliceDisplayEndpoint" in endpointResponse)) {
+    const endpointEnvelope = readOwnRecord(endpointResponse, "SliceDisplayEndpoint")
+    const rawEndpoint = endpointEnvelope ? readOwnRecord(endpointEnvelope, "endpoint") : null
+    if (!rawEndpoint) {
       return {
         binding,
         availability: {
@@ -156,7 +196,7 @@ export async function readRoomViewerAvailability(
     return {
       binding,
       availability: evaluateSliceViewerAvailability(slice, {
-        endpoint: endpointResponse.SliceDisplayEndpoint.endpoint,
+        endpoint: rawEndpoint as unknown as SliceDisplayEndpoint,
       }),
     }
   } catch (error) {
