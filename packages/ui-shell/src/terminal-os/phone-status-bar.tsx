@@ -80,6 +80,7 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
       home: activeDesktop?.querySelector<HTMLElement>(":scope > .desktop-home") ?? null,
       frame: activeDesktop?.querySelector<HTMLElement>(":scope > .window-layer > .window-frame:not([hidden])") ?? null,
       controls: shell.querySelector<HTMLElement>(".phone-controls"),
+      dock: shell.querySelector<HTMLElement>(":scope > .dock"),
     }
   })
   useEffect(() => {

@@ -3757,3 +3757,77 @@ test("1394 Wave 52: phone SettingsWindow sections/back and PhoneWindow bottom do
   assert.equal(prevented, true, "PhoneWindow bottom search button must suppress delayed compatibility click on clean touchend")
   assert.equal(searchBtn.getAttribute("aria-pressed"), "true", "PhoneWindow Search must activate synchronously on fast touch tap")
 })
+
+test("1394 Wave 53: useEdgeSwipe pre-warms hidden phone Dock only on committed exit and clears on settle", async t => {
+  const { phoneShellStyles } = await import("./phone-shell-styles.js")
+  assert.match(phoneShellStyles, /\.shell\[data-phone-window="true"\]\s*>\s*\.dock:not\(\[data-home-dragging="true"\]\)\s*\{\s*content-visibility:\s*hidden;\s*\}/)
+  assert.match(phoneShellStyles, /\.shell\[data-phone-window="true"\]\s*>\s*\.dock\s*\{[^}]*pointer-events:\s*none;/)
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("prefers-reduced-motion: no-preference"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  const home = document.createElement("div")
+  const frame = document.createElement("div")
+  const dock = document.createElement("aside")
+  let deskCalls = 0
+  Object.defineProperty(frame, "offsetHeight", { configurable: true, get: () => 800 })
+
+  function Harness() {
+    const edgeRef = useRef<HTMLDivElement>(null)
+    useEdgeSwipe(edgeRef, "bottom", () => { deskCalls += 1 }, () => ({ home, frame, dock }))
+    return <div ref={edgeRef} className="edge-bottom" />
+  }
+
+  await act(async () => root.render(<Harness />))
+  const edge = host.querySelector<HTMLDivElement>(".edge-bottom")!
+  edge.getBoundingClientRect = () => ({ top: 880, bottom: 912, left: 0, right: 432, width: 432, height: 32, x: 0, y: 880, toJSON() {} })
+
+  const fireTouch = (type: string, y: number, idNum: number) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const listTouches = [{ clientX: 200, clientY: y, identifier: idNum }]
+    Object.assign(ev, { touches: type === "touchend" || type === "touchcancel" ? [] : listTouches, changedTouches: listTouches })
+    edge.dispatchEvent(ev)
+  }
+
+  // Spring-back drag must never thaw hidden dock.
+  fireTouch("touchstart", 900, 81)
+  assert.equal(dock.dataset.homeDragging, undefined, "touchstart must not thaw hidden dock")
+  fireTouch("touchmove", 884, 81)
+  assert.equal(dock.dataset.homeDragging, undefined, "touchmove must not thaw hidden dock")
+  fireTouch("touchend", 884, 81)
+  assert.equal(dock.dataset.homeDragging, undefined, "spring-back touchend must keep hidden dock untouched")
+  const springEnd = new window.Event("transitionend", { bubbles: true })
+  Object.defineProperty(springEnd, "propertyName", { value: "transform" })
+  frame.dispatchEvent(springEnd)
+
+  // Committed upward swipe pre-warms dock during the exit animation and clears once settled.
+  fireTouch("touchstart", 900, 82)
+  fireTouch("touchmove", 820, 82)
+  assert.equal(dock.dataset.homeDragging, undefined, "dock stays hidden until swipe commits")
+  fireTouch("touchend", 820, 82)
+  assert.equal(dock.dataset.homeDragging, "true", "committed exit must pre-warm hidden dock out of content-visibility:hidden")
+  assert.equal(deskCalls, 0)
+  const exitEnd = new window.Event("transitionend", { bubbles: true })
+  Object.defineProperty(exitEnd, "propertyName", { value: "transform" })
+  frame.dispatchEvent(exitEnd)
+  assert.equal(dock.dataset.homeDragging, undefined, "settle must clear dock pre-warm attribute")
+  assert.equal(deskCalls, 1, "committed exit settle must invoke return-to-desk")
+})
