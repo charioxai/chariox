@@ -34,6 +34,9 @@ export class HostDownloads {
     this.pending = new Set();
   }
   async start(connection, browser) {
+    this.off?.(); this.off = null;
+    await this.settle();
+    this.records.clear(); this.bindings.clear(); this.endedSessions.clear(); this.rejection = null;
     // Use the OS account's data directory, never cwd, TMPDIR or protected CHARIOX_HOME.
     this.root = this.directory;
     // A replacement controller retires the stopped browser's transient artifacts too.
@@ -101,6 +104,7 @@ export class HostDownloads {
     catch { record.reason = 'cancellation_failed'; this.notify(); }
   }
   async removeBytes(record) {
+    if (!this.spool) return;
     await Promise.all(['','.crdownload'].map(suffix => rm(path.join(this.spool,record.download_id + suffix),{force:true})));
   }
   async finish(record, state) {
@@ -150,13 +154,18 @@ export class HostDownloads {
   async cleanupSession(session) {
     this.endedSessions.add(session);
     if (this.rejection?.session === session) this.rejection = null;
+    const root = this.root;
     const records = [...this.records.values()].filter(record => record.session === session);
     for (const record of records) {
-      if (record.state === 'in_progress' && !record.finishing) await this.connection.send('Browser.cancelDownload',{guid:record.download_id});
+      if (record.state === 'in_progress' && !record.finishing) {
+        record.reason ??= 'session_ended';
+        try { await this.connection?.send('Browser.cancelDownload',{guid:record.download_id}); }
+        catch { /* best-effort cancel when Chromium already finished or disconnected */ }
+      }
     }
     await this.settle();
     for (const record of records) { await this.removeBytes(record); this.records.delete(record.download_id); }
-    await rm(path.join(this.root,sessionKey(session)),{recursive:true,force:true});
+    if (root) await rm(path.join(root,sessionKey(session)),{recursive:true,force:true});
     this.completed();
     this.notify();
   }
@@ -165,7 +174,7 @@ export class HostDownloads {
     await this.settle();
     if (this.spool && this.spool !== path.join(this.root ?? '', 'incoming')) await rm(this.spool,{recursive:true,force:true});
     if (this.root) await rm(this.root,{recursive:true,force:true});
-    this.root = null; this.records.clear(); this.bindings.clear(); this.endedSessions.clear(); this.rejection = null;
+    this.root = null; this.spool = null; this.connection = null; this.records.clear(); this.bindings.clear(); this.endedSessions.clear(); this.rejection = null;
     this.completed();
   }
 }
