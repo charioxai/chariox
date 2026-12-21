@@ -156,3 +156,78 @@ test('MP-08 / MP-11 host and Room scaled snapshot centers reach the physical poi
   assert.deepEqual(clicked,{kind:'click',x:220,y:110});
  }
 });
+
+test('Row 1449: NativeAccessibility.action prevents concurrent double-dispatch, retired-mid-read dispatch, and post-abort dispatch', async () => {
+  // 1) Concurrent action calls on the same snapshot revision must dispatch at most once.
+  {
+    let releaseRead, readCount = 0, effects = 0;
+    const readGate = new Promise(resolve => { releaseRead = resolve; });
+    const native = new NativeAccessibility({
+      binding: () => binding,
+      execute: async request => {
+        if (request.op === 'accessibility_action') { effects++; return { applied: true }; }
+        if (++readCount >= 2) await readGate;
+        return structuredClone(tree);
+      },
+    });
+    const seen = await native.snapshot('agent:a', {});
+    const cmd = { target_id: seen.nodes[0].target_id, tree_revision: seen.tree_revision, action: 'click' };
+    const p1 = native.action('agent:a', cmd, {});
+    const p2 = native.action('agent:a', cmd, {});
+    await new Promise(resolve => setTimeout(resolve, 10));
+    releaseRead();
+    const results = await Promise.allSettled([p1, p2]);
+    const fulfilled = results.filter(r => r.status === 'fulfilled');
+    const rejected = results.filter(r => r.status === 'rejected');
+    assert.equal(effects, 1, 'same one-shot revision must never dispatch twice concurrently');
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.equal(rejected[0].reason?.code, 'user_domain_stale_reference');
+  }
+
+  // 2) retire() during read() must prevent action dispatch.
+  {
+    let releaseRead, readCount = 0, effects = 0;
+    const readGate = new Promise(resolve => { releaseRead = resolve; });
+    const native = new NativeAccessibility({
+      binding: () => binding,
+      execute: async request => {
+        if (request.op === 'accessibility_action') { effects++; return { applied: true }; }
+        if (++readCount >= 2) await readGate;
+        return structuredClone(tree);
+      },
+    });
+    const seen = await native.snapshot('agent:a', {});
+    const cmd = { target_id: seen.nodes[0].target_id, tree_revision: seen.tree_revision, action: 'click' };
+    const pending = native.action('agent:a', cmd, {});
+    await new Promise(resolve => setTimeout(resolve, 10));
+    native.retire('agent:a');
+    releaseRead();
+    await assert.rejects(pending, error => error.code === 'user_domain_stale_reference');
+    assert.equal(effects, 0, 'retired observer must never dispatch');
+  }
+
+  // 3) Abort during browserProcesses() before execute() must cancel without dispatching.
+  {
+    let bpCalls = 0, effects = 0;
+    const ac = new AbortController();
+    const scopedBinding = {
+      ...binding,
+      browserProcesses: async () => {
+        if (++bpCalls >= 3) ac.abort();
+        return [{ pid: 200, started: '1' }];
+      },
+    };
+    const native = new NativeAccessibility({
+      binding: () => scopedBinding,
+      execute: async request => {
+        if (request.op === 'accessibility_action') { effects++; return { applied: true }; }
+        return structuredClone(tree);
+      },
+    });
+    const seen = await native.snapshot('agent:a', {});
+    const cmd = { target_id: seen.nodes[0].target_id, tree_revision: seen.tree_revision, action: 'click' };
+    await assert.rejects(native.action('agent:a', cmd, {}, { signal: ac.signal }), /accessibility action cancelled/);
+    assert.equal(effects, 0, 'aborted action must not dispatch after browserProcesses');
+  }
+});
