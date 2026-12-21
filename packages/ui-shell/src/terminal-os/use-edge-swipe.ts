@@ -73,7 +73,7 @@ export function useEdgeSwipe(
       const active = drag
       start = null
       drag = null
-      if (active?.engaged) {
+      if (active) {
         clearInline(active.home, active.frame, active.controls)
       }
     }
@@ -93,6 +93,9 @@ export function useEdgeSwipe(
       if (zone === "bottom") {
         const targets = resolveDrag()
         if (targets?.frame && allowsMotion(targets.frame)) {
+          // Pre-warm Desk and promote the active window on touchstart so the first upward touchmove paints immediately (Row 1394).
+          if (targets.home) targets.home.dataset.homeDragging = "true"
+          targets.frame.dataset.homeDragging = "true"
           drag = {
             home: targets.home,
             frame: targets.frame,
@@ -156,7 +159,7 @@ export function useEdgeSwipe(
       drag = null
       const touch = event.changedTouches[0]
       if (!origin || !touch || touch.identifier !== origin.id || event.touches.length) {
-        if (active?.engaged) clearInline(active.home, active.frame, active.controls)
+        if (active) clearInline(active.home, active.frame, active.controls)
         return
       }
       const dx = Math.abs(touch.clientX - origin.x)
@@ -199,6 +202,7 @@ export function useEdgeSwipe(
         }
         return
       }
+      if (active) clearInline(active.home, active.frame, active.controls)
       if (distance < COMMIT_PX || distance <= dx * 1.5) return
       run()
     }

@@ -69,6 +69,8 @@ export function useTileLongPress(onTrigger: (trigger: TileMenuTrigger) => void) 
       onTrigger({ x: event.clientX, y: event.clientY, anchor: event.currentTarget })
     },
     consumeClick(): boolean {
+      touchActive.current = false
+      cancel()
       if (!held.current) return false
       held.current = false
       return true

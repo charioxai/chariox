@@ -143,6 +143,7 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
         if (cancelled) return
         buildFrame = 0
         const layer = root.closest<HTMLElement>(".phone-switcher-layer")
+        const cards = root.matches(".phone-cards") ? root : layer?.querySelector<HTMLElement>(".phone-cards") ?? null
         const reducedMotion = view.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false
         if (!reducedMotion && layer) {
           let started = false
@@ -151,13 +152,16 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
             started = true
             transitionCleanup?.()
             transitionCleanup = null
-            beginHydration()
+            // Wait one frame after transitionend so the settled switcher frame presents before DOM cloning runs.
+            buildFrame = view.requestAnimationFrame(beginHydration)
           }
-          const onTransEnd = (event: TransitionEvent) => { if (event.target === layer && event.propertyName === "opacity") trigger() }
-          layer.addEventListener("transitionend", onTransEnd)
-          transitionTimer = setTimeout(trigger, 160)
+          const target = cards ?? layer
+          const prop = cards ? "transform" : "opacity"
+          const onTransEnd = (event: TransitionEvent) => { if (event.target === target && event.propertyName === prop) trigger() }
+          target.addEventListener("transitionend", onTransEnd)
+          transitionTimer = setTimeout(trigger, 220)
           transitionCleanup = () => {
-            layer.removeEventListener("transitionend", onTransEnd)
+            target.removeEventListener("transitionend", onTransEnd)
             if (transitionTimer !== null) { clearTimeout(transitionTimer); transitionTimer = null }
           }
         } else {

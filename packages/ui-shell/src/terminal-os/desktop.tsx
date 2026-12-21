@@ -97,7 +97,7 @@ const DesktopHomeGrid = memo(function DesktopHomeGrid({ showStore, kept, badges,
   const scheduleWarm = (warm?: () => void) => { cancelWarm(); if (!warm) return; warmTimer.current = setTimeout(() => { warmTimer.current = null; warm() }, 120) }
   useEffect(() => () => cancelWarm(), [])
   const gridRef = useRef<HTMLDivElement>(null)
-  useFastTouchTap(gridRef, phone, ".desktop-builtin-tile", ".desktop-home")
+  useFastTouchTap(gridRef, phone, ".desktop-app-tile, .desktop-tile-open", ".desktop-home")
   const tileCount = tilesForDesktop.length + apps.length + favorites.projects.length + favorites.rooms.length
   return (
     <div ref={gridRef} className="desktop-icon-grid" data-dense={tileCount >= 16 ? "true" : undefined} aria-label="Quick access">

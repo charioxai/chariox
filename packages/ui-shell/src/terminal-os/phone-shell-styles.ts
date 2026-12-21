@@ -101,12 +101,12 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
     padding-bottom: var(--density-gap);
     scroll-padding-bottom: var(--density-gap);
   }
-  .terminal-os .shell[data-phone-window="true"] :is(.room-shell[data-room-window],[data-window-id] .agent-terminal,.project-view,.settings-view,.skills-page,.files-list,.files-icons,.files-column,.vault-credentials-page,.vault-table-scroll,.room-section-items,.extensions-window,.workspace-extensions) {
+  .terminal-os .shell .window-frame :is(.room-shell[data-room-window],[data-window-id] .agent-terminal,.project-view,.settings-view,.skills-page,.files-list,.files-icons,.files-column,.vault-credentials-page,.vault-table-scroll,.room-section-items,.extensions-window,.workspace-extensions) {
     padding-bottom: var(--phone-prompt-reserve, 4rem); scroll-padding-bottom: var(--phone-prompt-reserve, 4rem);
   }
-  .terminal-os .shell[data-phone-window="true"] .window-body > .extensions-window { flex: 1; min-height: 0; overflow: auto; box-sizing: border-box; }
-  .terminal-os .shell[data-phone-window="true"] .window-body { box-sizing: border-box; padding-top: calc(calc(60 * var(--px)) + env(safe-area-inset-top)); scroll-padding-block: calc(calc(60 * var(--px)) + env(safe-area-inset-top)) var(--phone-prompt-reserve, calc(64 * var(--px))); }
-  .terminal-os .shell[data-phone-window="true"] .window-body::after { content: ""; position: absolute; inset: auto 0 0; height: calc(var(--density-gap) * 5); background: linear-gradient(transparent, var(--panel) 85%); pointer-events: none; }
+  .terminal-os .shell .window-body > .extensions-window { flex: 1; min-height: 0; overflow: auto; box-sizing: border-box; }
+  .terminal-os .shell .window-body { box-sizing: border-box; padding-top: calc(calc(60 * var(--px)) + env(safe-area-inset-top)); scroll-padding-block: calc(calc(60 * var(--px)) + env(safe-area-inset-top)) var(--phone-prompt-reserve, calc(64 * var(--px))); }
+  .terminal-os .shell .window-body::after { content: ""; position: absolute; inset: auto 0 0; height: calc(var(--density-gap) * 5); background: linear-gradient(transparent, var(--panel) 85%); pointer-events: none; }
   .terminal-os .phone-controls [data-action="window-switcher"] { touch-action: none; }
   /* Opaque fixed .phone-switcher-layer covers the viewport; only hide floating chrome so .desktop never invalidates on open/close. */
   .terminal-os .shell > :is(.prompt-bar, .dock)[data-phone-switcher="true"] { opacity: 0; }

@@ -29,6 +29,7 @@ import { phoneQuickStyles } from "./phone-quick-styles.js"
 import PhoneSheetControls from "./phone-sheet-controls.js"
 import { useEdgeSwipe } from "./use-edge-swipe.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import { useTileLongPress } from "./use-tile-long-press.js"
 import { PhoneWindowSwitcher } from "./phone-window-switcher.js"
 import { RoomTerminalList } from "./room-terminal-list.js"
 import { phoneTypeStyles } from "./phone-type-styles.js"
@@ -1276,6 +1277,9 @@ test("1394 Wave 24: useWindowPreviews avoids frame-1 getComputedStyle and defers
     layer.dispatchEvent(ev)
   })
   assert.equal(preview.dataset.hasPreview, undefined, "origin preview must not clone synchronously inside transitionend")
+  assert.equal(idles.length, 0, "origin preview waits one post-transitionend frame before scheduling idle clone")
+  assert.equal(rafs.length, 1, "post-transitionend rAF is scheduled before hydration")
+  await act(async () => rafs.shift()!(32))
   assert.equal(idles.length, 1, "origin preview is queued for post-settle idle callback")
 
   await act(async () => { idles.shift()!() })
@@ -1508,4 +1512,121 @@ test("1365 Wave 26: root lock-screen, prompt-bar, and shell-overlay styles repla
   const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")
   assert.ok(bar, "mounted shell should render PromptBar")
   assert.equal(bar.getAttribute("data-has-prompt-settings"), "true")
+})
+
+test("1394 Wave 27: useEdgeSwipe pre-warms Desk on touchstart with clean cancel, useWindowPreviews waits for .phone-cards transform settle, and useTileLongPress cancels timer on fast tap", async t => {
+  const prevMatchMedia = window.matchMedia
+  const prevRaf = window.requestAnimationFrame
+  const prevCancelRaf = window.cancelAnimationFrame
+  const prevRic = (window as { requestIdleCallback?: unknown }).requestIdleCallback
+  const prevCic = (window as { cancelIdleCallback?: unknown }).cancelIdleCallback
+  const rafs: FrameRequestCallback[] = []
+  const idles: Array<() => void> = []
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("no-preference"),
+    media: query,
+    onchange: null,
+    addListener() {},
+    removeListener() {},
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent: () => false,
+  })) as unknown as typeof window.matchMedia
+  window.requestAnimationFrame = (cb => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+  ;(window as { requestIdleCallback?: unknown }).requestIdleCallback = (cb: () => void) => { idles.push(cb); return idles.length }
+  ;(window as { cancelIdleCallback?: unknown }).cancelIdleCallback = () => {}
+
+  const host = document.createElement("div")
+  host.innerHTML = `<div class="desktop"><div class="desktop-home" inert></div><div class="window-frame" data-window-id="w27"><div class="window-body"><p>Settings</p></div></div></div>`
+  document.body.appendChild(host)
+  const home = host.querySelector<HTMLElement>(".desktop-home")!
+  const frame = host.querySelector<HTMLElement>(".window-frame")!
+  Object.defineProperty(frame, "offsetHeight", { configurable: true, value: 840 })
+
+  const mountNode = document.createElement("div")
+  host.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCancelRaf
+    ;(window as { requestIdleCallback?: unknown }).requestIdleCallback = prevRic
+    ;(window as { cancelIdleCallback?: unknown }).cancelIdleCallback = prevCic
+  })
+
+  let longPressTriggered = 0
+  const pressRef: { current: ReturnType<typeof useTileLongPress> | null } = { current: null }
+  function Harness() {
+    const edgeRef = useRef<HTMLDivElement>(null)
+    const cardsRef = useRef<HTMLDivElement>(null)
+    useEdgeSwipe(edgeRef, "bottom", () => {}, () => ({ home, frame }))
+    useWindowPreviews(cardsRef, "w27", { defer: true })
+    pressRef.current = useTileLongPress(() => { longPressTriggered += 1 })
+    return (
+      <>
+        <div ref={edgeRef} className="phone-home-edge" />
+        <div className="phone-switcher-layer">
+          <div ref={cardsRef} className="phone-cards">
+            <article data-phone-card="w27" data-origin><div className="phone-card-preview"><div data-preview-window="w27" /></div></article>
+          </div>
+        </div>
+      </>
+    )
+  }
+
+  await act(async () => root.render(<Harness />))
+  const edge = mountNode.querySelector<HTMLElement>(".phone-home-edge")!
+  edge.getBoundingClientRect = () => ({ top: 896, left: 0, right: 432, bottom: 912, width: 432, height: 16, x: 0, y: 896, toJSON() {} })
+
+  const touchEv = (type: string, y: number) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const list = [{ clientX: 216, clientY: y, identifier: 1 }]
+    Object.assign(ev, { touches: type === "touchend" || type === "touchcancel" ? [] : list, changedTouches: list })
+    edge.dispatchEvent(ev)
+  }
+
+  // touchstart pre-warms both Desk and active frame immediately; zero-move touchend clears both cleanly.
+  await act(async () => { touchEv("touchstart", 904) })
+  assert.equal(home.dataset.homeDragging, "true", "touchstart must pre-warm Desk home")
+  assert.equal(frame.dataset.homeDragging, "true", "touchstart must pre-promote active window frame")
+  await act(async () => { touchEv("touchend", 904) })
+  assert.equal(home.dataset.homeDragging, undefined, "zero-move touchend must clear Desk pre-warm")
+  assert.equal(frame.dataset.homeDragging, undefined, "zero-move touchend must clear frame pre-warm")
+
+  // touchcancel also clears pre-warm cleanly.
+  await act(async () => { touchEv("touchstart", 904) })
+  assert.equal(home.dataset.homeDragging, "true")
+  await act(async () => { touchEv("touchcancel", 904) })
+  assert.equal(home.dataset.homeDragging, undefined, "touchcancel must clear Desk pre-warm")
+  assert.equal(frame.dataset.homeDragging, undefined, "touchcancel must clear frame pre-warm")
+
+  // useWindowPreviews watches .phone-cards transform transitionend + 1 rAF before scheduling idle clone.
+  await act(async () => rafs.shift()!(16))
+  const cards = mountNode.querySelector<HTMLElement>(".phone-cards")!
+  const preview = mountNode.querySelector<HTMLElement>(".phone-card-preview")!
+  await act(async () => {
+    const ev = new window.Event("transitionend", { bubbles: true })
+    Object.assign(ev, { propertyName: "transform" })
+    cards.dispatchEvent(ev)
+  })
+  assert.equal(idles.length, 0)
+  assert.equal(rafs.length, 1)
+  await act(async () => rafs.shift()!(32))
+  assert.equal(idles.length, 1)
+  await act(async () => idles.shift()!())
+  assert.equal(preview.dataset.hasPreview, "true")
+
+  // useTileLongPress.consumeClick() cancels a pending touch long-press timer when fast-tapped.
+  assert.ok(pressRef.current)
+  pressRef.current.onPointerDown({ pointerType: "touch", clientX: 10, clientY: 10, pointerId: 1, currentTarget: edge } as unknown as React.PointerEvent<HTMLElement>)
+  assert.equal(pressRef.current.consumeClick(), false)
+  await new Promise(resolve => setTimeout(resolve, 500))
+  assert.equal(longPressTriggered, 0, "fast-tap consumeClick must cancel pending long-press timer")
+
+  // Narrow-container settings tabs stay desktop-only and phone window-body rules do not flip on [data-phone-window].
+  assert.equal(terminalOsStyles.includes(".shell:not([data-phone-window=\"true\"]) .settings-shell"), false)
+  assert.equal(phoneShellStyles.includes("[data-phone-window=\"true\"] .window-body"), false)
 })
