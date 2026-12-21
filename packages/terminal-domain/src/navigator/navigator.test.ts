@@ -15,6 +15,7 @@ import { launchFreshMs, startNavigator, type Navigator } from "./navigator.js"
 import { roomsOf } from "./rooms-store.js"
 import { turnOnlyStop } from "../prompt/prompt-service.js"
 import { entry, FakeDirectory, FakeLink, kernelId, kernelRefusal, manualTimers, reply, settle, snapshot } from "./test-support.js"
+import { recordedKernelReply, recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 
 function setup(entries = [entry("k1"), entry("k2")], extra: { now?: () => number; data?: DataStore } = {}) {
   const directory = new FakeDirectory()
@@ -679,8 +680,8 @@ test("UX-REQUEST-STORM the Prompt bar reads an agent's configuration from the op
   await settle()
   const agent = { id: "a", provider: "codex", model: "gpt-0-demo", effort: "low", execution_mode_override: "plan", permission_level_override: "yolo" }
   latest("k1")!.answer = request => "AttachSessionView" in request
-    ? { SessionViewAttached: { attachment: { id: "att-1", session_id: "r1" }, state: { SessionState: { session: { id: "r1", agents: [agent] }, agent_activity: {} } }, history: { SessionHistoryOutline: { agents: [] } } } }
-    : "GetSessionState" in request ? { SessionState: { session: { id: "r1", agents: [{ ...agent, model: "asked" }] } } }
+    ? { SessionViewAttached: { attachment: { id: "att-1", session_id: "r1" }, state: recordedSessionStateReply({ session: { id: "r1", agents: [agent] }, agent_activity: {} }), history: { SessionHistoryOutline: { agents: [] } } } }
+    : "GetSessionState" in request ? recordedSessionStateReply({ session: { id: "r1", agents: [{ ...agent, model: "asked" }] } })
     : "GetRoomListSnapshot" in request ? reply(snapshot([])) : {}
   ready(latest("k1"))
   await settle()
@@ -767,7 +768,7 @@ test("UX-RELAY-PER-VIEW an event a view's subscription carries reaches only that
   await settle()
   let attachments = 0
   latest("k1")!.answer = request => "AttachSessionView" in request
-    ? { SessionViewAttached: { attachment: { id: `att-${++attachments}`, session_id: "r1" }, state: { SessionState: { session: { id: "r1", agents: [] }, agent_activity: {} } }, history: { SessionHistoryOutline: { agents: [] } } } }
+    ? { SessionViewAttached: { attachment: { id: `att-${++attachments}`, session_id: "r1" }, state: recordedSessionStateReply({ session: { id: "r1", agents: [] }, agent_activity: {} }), history: { SessionHistoryOutline: { agents: [] } } } }
     : "GetRoomListSnapshot" in request ? reply(snapshot([])) : {}
   ready(latest("k1"))
   await settle()
@@ -873,7 +874,7 @@ test("UX-COLD-OPEN a Room restored before the Room list arrives shows the list's
   await settle()
   assert.equal(room.state.get().title, "Release")
   assert.deepEqual(room.state.get().agents.map(agent => agent.name), ["reviewer"])
-  attach({ SessionViewAttached: { attachment: { id: "att-1", session_id: "r1" }, state: { SessionState: { session: { id: "r1", alias: "Release", agents: [{ id: "a1", alias: "reviewer", provider: "codex", model: "gpt-0-demo" }, { id: "a2", alias: "helper", provider: "claude", model: "claude-haiku-5-5" }] }, agent_activity: {} } } } })
+  attach({ SessionViewAttached: { attachment: { id: "att-1", session_id: "r1" }, state: recordedSessionStateReply({ session: { id: "r1", alias: "Release", agents: [{ id: "a1", alias: "reviewer", provider: "codex", model: "gpt-0-demo" }, { id: "a2", alias: "helper", provider: "claude", model: "claude-haiku-5-5" }] }, agent_activity: {} }) } })
   await settle()
   latest("k1")!.emit({ event: "room_list_changed" })
   await settle()
@@ -1296,7 +1297,7 @@ test("UX-STOP-TURN once the kernel has taken a Stop the Room list is read again,
   let working = true
   const answer = (request: Parameters<FakeLink["answer"]>[0]) => {
     if ("AttachSessionView" in request) return { SessionViewAttached: { attachment: { id: "v", session_id: "r1" } } }
-    if ("GetSessionState" in request) return { SessionState: { session: { id: "r1", agents: [{ id: "a1" }], prompt_states: { a1: { active_prompt: { id: "p", status: "Running" } } } } } }
+    if ("GetSessionState" in request) return recordedSessionStateReply({ session: { id: "r1", agents: [{ id: "a1" }], prompt_states: { a1: { active_prompt: { id: "p", status: "Running" } } } } })
     if ("CancelActivePrompt" in request) { working = false; return { PromptCancelled: { cancellation: { prompt: { id: "p", target_agent_id: "a1" }, started_next: null } } } }
     return reply(snapshot([{ id: "r1", agents: [{ id: "a1", working }] }]))
   }
@@ -1321,7 +1322,7 @@ test("UX-STOP-TURN a Stop nobody answered is not reported as a failure, a Stop t
   let cancel: () => never = () => { throw new Error("websocket closed") }
   const answer = (request: Parameters<FakeLink["answer"]>[0]) => {
     if ("AttachSessionView" in request) return { SessionViewAttached: { attachment: { id: "v", session_id: "r1" } } }
-    if ("GetSessionState" in request) return { SessionState: { session: { id: "r1", agents: [{ id: "a1" }], prompt_states: { a1: { active_prompt: { id: "p", status: "Running" } } } } } }
+    if ("GetSessionState" in request) return recordedSessionStateReply({ session: { id: "r1", agents: [{ id: "a1" }], prompt_states: { a1: { active_prompt: { id: "p", status: "Running" } } } } })
     if ("CancelActivePrompt" in request) return cancel()
     return reply(snapshot([{ id: "r1", agents: [{ id: "a1", working: true }] }]))
   }
@@ -1376,7 +1377,15 @@ test("UX-NEW-ROOM-READY the catalog and worktrees are read once with the default
   const { navigator, latest } = setup([entry("k1")])
   await settle()
   const link = latest("k1")!
-  const catalogReply = (revision: string) => ({ ClientCatalogSnapshot: { snapshot: { revisions: { provider_accounts: revision, provider_catalog: revision, provider_commands: revision, terminal_commands: revision }, provider_catalog: { all: [], default: {}, connected: [] }, provider_accounts: [], provider_commands: {}, terminal_commands: { nodes: [] } } } })
+  const catalogReply = (revision: string) => {
+    const value = recordedKernelReply("client-catalog-snapshot")
+    value.ClientCatalogSnapshot.snapshot.revisions = { provider_accounts: revision, provider_catalog: revision, provider_commands: revision, terminal_commands: revision }
+    value.ClientCatalogSnapshot.snapshot.provider_catalog = { all: [], default: {}, connected: [] }
+    value.ClientCatalogSnapshot.snapshot.provider_accounts = []
+    value.ClientCatalogSnapshot.snapshot.provider_commands = {}
+    value.ClientCatalogSnapshot.snapshot.terminal_commands = { nodes: [] }
+    return value
+  }
   let revision = "r1"
   link.answer = request => "GetRoomListSnapshot" in request ? reply({ ...snapshot([]), launch_target: { workspace_id: "w1", worktree_id: "t1" } })
     : "GetClientCatalogSnapshot" in request ? catalogReply(revision) : "ListWorkspaceWorktrees" in request ? {} : "GetUserConfig" in request ? { UserConfig: { config: {} } } : {}
@@ -1805,7 +1814,7 @@ const lingerSetup = async () => {
   await settle()
   let attachments = 0
   harness.latest("k1")!.answer = request => "AttachSessionView" in request
-    ? { SessionViewAttached: { attachment: { id: `att-${++attachments}`, session_id: "r1" }, state: { SessionState: { session: { id: "r1", agents: [] }, agent_activity: {} } }, history: { SessionHistoryOutline: { agents: [] } } } }
+    ? { SessionViewAttached: { attachment: { id: `att-${++attachments}`, session_id: "r1" }, state: recordedSessionStateReply({ session: { id: "r1", agents: [] }, agent_activity: {} }), history: { SessionHistoryOutline: { agents: [] } } } }
     : "EndSession" in request ? { SessionEnded: { session: { id: "r1", alias: "One", status: "Ended" } } }
     : "GetRoomListSnapshot" in request ? reply(snapshot([{ id: "r1", alias: "One" }])) : {}
   harness.latest("k1")!.setStatus({ state: "ready", protocol: 1030 })

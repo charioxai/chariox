@@ -10,11 +10,12 @@ import { FakeLink, kernelId, entry } from "../navigator/test-support.js"
 import { shareKernelLinks } from "../platform/shared-kernel-links.js"
 import { startRoomSession } from "./room-session.js"
 import { sudoDecision } from "./test-support.js"
+import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 
 const turn = (id: string, sequence: number, text: string) => ({ turn_id: id, started_at_ms: sequence, lifecycle: "completed", user_prompt: { entry_index: sequence, entry: { kind: "user_prompt", text: `prompt ${id}` } }, summary: { entry_index: sequence + 1, entry: { kind: "provider_output", text } } })
 const outline = (older = false) => ({ SessionHistoryOutline: { agents: [{ agent_id: "a1", turns: [turn(older ? "first" : "last", older ? 1 : 10, older ? "first answer" : "last answer")], next_cursor: older ? null : { before_sequence: 10 } }] } })
 let activeInteractions: unknown[] = []
-const state = (workspace = false) => ({ SessionState: { session: { id: "r1", active_interactions: activeInteractions, ...(workspace ? { directory: "/repo", worktree_id: "/worktree" } : {}), agents: [{ id: "a1", alias: "Agent", provider: "codex", model: "gpt-0-demo" }], prompt_states: { a1: { queued_prompts: [{ id: "q", prompt: "queued text" }] } }, agent_work: [{ work_id: "t", agent_id: "a1", state: "waiting", reason: "waiting for reply", goal: { id: "g", objective: "ship change", paused: true }, wait: { deadline_ms: 9999 } }], agent_prompt_schedules: [{ id: "s", agent_id: "a1", kind: "once", prompt: "scheduled text", next_run_at_ms: 8888 }] }, agent_activity: { a1: { unread_idle_output: true } } } })
+const state = (workspace = false) => recordedSessionStateReply({ session: { id: "r1", active_interactions: activeInteractions, ...(workspace ? { directory: "/repo", worktree_id: "/worktree" } : { directory: undefined, worktree_id: undefined }), agents: [{ id: "a1", alias: "Agent", provider: "codex", model: "gpt-0-demo" }], prompt_states: { a1: { queued_prompts: [{ id: "q", prompt: "queued text" }] } }, agent_work: [{ work_id: "t", agent_id: "a1", state: "waiting", reason: "waiting for reply", goal: { id: "g", objective: "ship change", paused: true }, wait: { deadline_ms: 9999 } }], agent_prompt_schedules: [{ id: "s", agent_id: "a1", kind: "once", prompt: "scheduled text", next_run_at_ms: 8888 }] }, agent_activity: { a1: { unread_idle_output: true } } })
 function harness(workspace = false, wrap?: (link: FakeLink) => KernelLink) {
   const link = new FakeLink(kernelId("k1"))
   link.statusValue = { state: "ready", protocol: 572 }
@@ -540,7 +541,7 @@ test("Room loss clears interrupted paging and blob requests before recovery", as
 test("a workflow delta refreshes its data without generating an agent-pane row", async () => {
   const h = harness(); await settle()
   let status = "running"
-  const withWorkflow = () => ({ SessionState: { session: { id: "r1", agents: [{ id: "a1", alias: "Agent", provider: "codex", model: "gpt-0-demo" }], workflows: [{ id: "w1", alias: "Ship", nodes: [{ id: "n", agent_id: "a1" }] }], workflow_runs: [{ id: "run1", workflow_id: "w1", status, invocation_prompt: "ship it" }] }, agent_activity: {} } })
+  const withWorkflow = () => recordedSessionStateReply({ session: { id: "r1", agents: [{ id: "a1", alias: "Agent", provider: "codex", model: "gpt-0-demo" }], workflows: [{ id: "w1", alias: "Ship", nodes: [{ id: "n", agent_id: "a1" }] }], workflow_runs: [{ id: "run1", workflow_id: "w1", status, invocation_prompt: "ship it" }] }, agent_activity: {} })
   h.link.answer = request => {
     if ("GetSessionState" in request) return withWorkflow()
     if ("GetSessionHistoryOutline" in request) return outline()
@@ -608,8 +609,8 @@ test("a Room agent carries the effort, mode and permission the kernel keeps for 
   const h = harness()
   h.link.answer = request => {
     const session = { id: "r1", agents: [{ id: "a1", alias: "Agent", provider: "codex", model: "gpt-0-demo", effort: "low", execution_mode_override: "plan", permission_level_override: null }, { id: "a2", alias: "Other", provider: "codex", model: "gpt-0-demo", variant: "high" }], agent_defaults: { execution_mode: "build", permission_level: "required" }, prompt_states: {} }
-    if ("AttachSessionView" in request) return { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: { SessionState: { session, agent_activity: {} } }, history: outline() } }
-    if ("GetSessionState" in request) return { SessionState: { session, agent_activity: {} } }
+    if ("AttachSessionView" in request) return { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: recordedSessionStateReply({ session, agent_activity: {} }), history: outline() } }
+    if ("GetSessionState" in request) return recordedSessionStateReply({ session, agent_activity: {} })
     if ("GetSessionHistoryOutline" in request) return outline()
     return {}
   }
@@ -871,7 +872,7 @@ test("PANE-09 a Room workspace image is read through the kernel for its agent", 
   let content: Record<string, unknown> = { path: "artifacts/screen.png", content_base64: png, size_bytes: 70, truncated: false }
   const previous = h.link.answer
   h.link.answer = request => {
-    if ("GetSessionState" in request) { const reply = state(); return { SessionState: { ...reply.SessionState, session: { ...reply.SessionState.session, directory: "/repo", worktree_id: "/worktree" } } } }
+    if ("GetSessionState" in request) return state(true)
     if ("GetWorkspaceFileContent" in request) return { WorkspaceFileContent: { content } }
     return previous(request)
   }
@@ -897,7 +898,7 @@ test("PANE-09 an image the agent drew into a temp directory is read with the ker
   let file = Buffer.concat([png, Buffer.alloc(300 * 1024)])
   const previous = h.link.answer
   h.link.answer = request => {
-    if ("GetSessionState" in request) { const reply = state(); return { SessionState: { ...reply.SessionState, session: { ...reply.SessionState.session, directory: "/repo", worktree_id: "/worktree" } } } }
+    if ("GetSessionState" in request) return state(true)
     if ("ReadKernelFile" in request) {
       const { path, offset, length } = request.ReadKernelFile as { path: string; offset: number; length: number }
       const data = file.subarray(offset, offset + length)
@@ -927,7 +928,7 @@ test("MP-08 a visual page the agent wrote is read as text, from its worktree or 
   let kernelFile = Buffer.from(page)
   const previous = h.link.answer
   h.link.answer = request => {
-    if ("GetSessionState" in request) { const reply = state(); return { SessionState: { ...reply.SessionState, session: { ...reply.SessionState.session, directory: "/repo", worktree_id: "/worktree" } } } }
+    if ("GetSessionState" in request) return state(true)
     if ("GetWorkspaceFileContent" in request) return { WorkspaceFileContent: { content: { path: "tmp/chart.html", content_text: page, size_bytes: page.length, truncated: false } } }
     if ("ReadKernelFile" in request) {
       const { path, offset, length } = request.ReadKernelFile as { path: string; offset: number; length: number }
@@ -1151,7 +1152,9 @@ function embedded(protocol: number) {
   link.statusValue = { state: "ready", protocol }
   const stateAt = (revision: number, status = "idle"): { SessionState: Record<string, unknown> } => {
     const reply = state() as { SessionState: Record<string, unknown> }
-    return { SessionState: { ...reply.SessionState, agent_activity: { a1: { status, prompt_status: status === "idle" ? "none" : "running", active_prompt_count: status === "idle" ? 0 : 1, queued_prompt_count: 0, unread_idle_output: false } }, agent_activity_revision: revision } }
+    reply.SessionState.agent_activity = { a1: { status, prompt_status: status === "idle" ? "none" : "running", active_prompt_count: status === "idle" ? 0 : 1, queued_prompt_count: 0, unread_idle_output: false } }
+    reply.SessionState.agent_activity_revision = revision
+    return reply
   }
   let held = stateAt(10)
   link.answer = request => {
@@ -1234,11 +1237,13 @@ test("UX-REQUEST-STORM a task update is applied by its own revision without aski
 // The kernel sends `agent_activity_changed` alone when only the prompt runtime changed beside the activity, so the queue is read again.
 const controls = (ids: string[]) => Object.fromEntries(ids.map(id => [id, { prompt_id: id, status: "queued", can_steer: true, can_cancel: true }]))
 const queueAt = (h: ReturnType<typeof embedded>, revision: number, ids: string[]) => {
-  const next = h.stateAt(revision).SessionState
+  const reply = h.stateAt(revision)
+  const next = reply.SessionState
   const session = next.session as Record<string, unknown>
-  const reply = { SessionState: { ...next, session: { ...session, prompt_states: { a1: { queued_prompts: ids.map(id => ({ id, prompt: `prompt ${id}` })) } } }, agent_activity: { a1: { status: "idle", prompt_status: "none", active_prompt_count: 0, queued_prompt_count: ids.length, queued_prompt_controls: controls(ids), unread_idle_output: false } } } }
+  next.session = { ...session, prompt_states: { a1: { queued_prompts: ids.map(id => ({ id, prompt: `prompt ${id}` })) } } }
+  next.agent_activity = { a1: { status: "idle", prompt_status: "none", active_prompt_count: 0, queued_prompt_count: ids.length, queued_prompt_controls: controls(ids), unread_idle_output: false } }
   h.answer(reply)
-  return reply.SessionState.agent_activity
+  return next.agent_activity
 }
 const queuedIds = (h: ReturnType<typeof embedded>) => h.room.state.get().agents[0]?.banners.flatMap(banner => banner.queuedPromptId ? [banner.queuedPromptId] : []) ?? []
 
@@ -1388,7 +1393,7 @@ test("UX-REQUEST-STORM a state reply that crossed a newer task event does not br
   const h = embedded(596); await settle()
   const at = { attachmentId: "attachment" }
   const task = (id: string, revision: number, objective: string) => ({ work_id: id, revision, agent_id: "a1", state: "waiting", goal: { id: `g-${id}`, objective } })
-  const reply = (tasks: unknown[]) => { const next = h.stateAt(10).SessionState; return { SessionState: { ...next, session: { ...(next.session as object), agent_work: tasks } } } }
+  const reply = (tasks: unknown[]) => { const value = h.stateAt(10); value.SessionState.session = { ...(value.SessionState.session as object), agent_work: tasks }; return value }
   const banners = () => h.room.state.get().agents[0]?.banners.map(banner => banner.text) ?? []
   const emitTask = (value: unknown) => h.link.emit({ event: "agent_work_updated", session_id: "r1", work: value } as unknown as KernelEventRecord, at)
   emitTask(task("t", 1, "old objective")); await settle()
@@ -1469,11 +1474,11 @@ test("UX-REQUEST-STORM other views of the Room take its state from the session; 
   assert.equal(h.reads("GetSessionState"), 0)
   assert.ok(first && "SessionState" in first)
   h.snapshot(12, "working"); await settle()
-  assert.equal((await h.room.sessionState() as { SessionState: { agent_activity_revision: number } }).SessionState.agent_activity_revision, 12)
+  assert.equal(((await h.room.sessionState()) as Record<string, { agent_activity_revision: number }>).SessionState.agent_activity_revision, 12)
   h.answer(h.stateAt(13, "working"))
   await h.room.sessionState(true)
   assert.equal(h.reads("GetSessionState"), 1)
-  assert.equal((await h.room.sessionState() as { SessionState: { agent_activity_revision: number } }).SessionState.agent_activity_revision, 13)
+  assert.equal(((await h.room.sessionState()) as Record<string, { agent_activity_revision: number }>).SessionState.agent_activity_revision, 13)
   await h.room.close()
 })
 
@@ -2193,7 +2198,7 @@ test("LOAF-ONE-ATTACH a Room's collaborators come with its own state and its sna
   link.statusValue = { state: "ready", protocol: 1030 }
   const members = [{ user_id: "owner", display_name: "Owner" }, { user_id: "u2", display_name: "Ada" }]
   const session = (people: readonly object[]) => ({ id: "r1", owner_user_id: "owner", members: people, agents: [{ id: "a1", alias: "A" }] })
-  link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: { SessionState: { session: session(members), agent_activity: { a1: { status: "idle" } }, agent_activity_revision: 1 } }, history: outline() } }
+  link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: recordedSessionStateReply({ session: session(members), agent_activity: { a1: { status: "idle" } }, agent_activity_revision: 1 }), history: outline() } }
     : "ListKernelAccessGrants" in request ? link.accessReply : {}
   const room = startRoomSession({ kernelId: link.kernelId, roomId: "r1", openKernelLink: () => link, acknowledge: async () => ({ acknowledged: true }) })
   assert.equal(room.state.get().collaborators, null, "unknown until the kernel answers")
@@ -2209,7 +2214,7 @@ test("LOAF-ONE-ATTACH a Room's collaborators come with its own state and its sna
 test("LOAF-ONE-ATTACH a Room opened while its link still connects attaches for its latest turns, so its pane needs no older page to fill", async () => {
   const link = new FakeLink(kernelId("k1"))
   link.statusValue = { state: "connecting" }
-  link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: { SessionState: { session: { id: "r1", agents: [{ id: "a1", alias: "A" }] }, agent_activity: { a1: { status: "idle" } }, agent_activity_revision: 1 } }, history: outline() } }
+  link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: recordedSessionStateReply({ session: { id: "r1", agents: [{ id: "a1", alias: "A" }] }, agent_activity: { a1: { status: "idle" } }, agent_activity_revision: 1 }), history: outline() } }
     : "ListKernelAccessGrants" in request ? link.accessReply : {}
   const room = startRoomSession({ kernelId: link.kernelId, roomId: "r1", openKernelLink: () => link, acknowledge: async () => ({ acknowledged: true }) })
   link.setStatus({ state: "ready", protocol: 1030 })
@@ -2233,7 +2238,7 @@ test("LOAF-ONE-ATTACH a Room snapshot that arrives while the Room attaches is ap
     // Another view's attachment joining makes the kernel announce the Room before this view's own attach answers.
     link.emit({ event: "session_snapshot", session, agent_activity: activity(status), agent_activity_revision: revision } as unknown as KernelEventRecord)
     await settle()
-    attached({ SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: { SessionState: { session, agent_activity: activity("idle"), agent_activity_revision: 10 } }, history: outline() } })
+    attached({ SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: recordedSessionStateReply({ session, agent_activity: activity("idle"), agent_activity_revision: 10 }), history: outline() } })
     await settle()
     assert.equal(room.state.get().phase, "ready")
     assert.equal(link.requests.filter(request => "GetSessionState" in request).length, 0, `revision ${revision}: no state read`)
@@ -2250,7 +2255,7 @@ test("LOAF-ONE-ATTACH a Room snapshot that arrives after the attach answered but
   link.statusValue = { state: "ready", protocol: 1030 }
   const activity = (state: string) => ({ a1: { status: state, prompt_status: state === "idle" ? "none" : "running", active_prompt_count: state === "idle" ? 0 : 1, queued_prompt_count: 0, unread_idle_output: false } })
   const session = { id: "r1", agents: [{ id: "a1", alias: "A" }] }
-  link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: { SessionState: { session, agent_activity: activity("idle"), agent_activity_revision: 10 } }, history: outline() } }
+  link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: recordedSessionStateReply({ session, agent_activity: activity("idle"), agent_activity_revision: 10 }), history: outline() } }
     : "GetSessionHistoryOutline" in request ? outline() : "ListKernelAccessGrants" in request ? link.accessReply : {}
   const room = startRoomSession({ kernelId: link.kernelId, roomId: "r1", openKernelLink: () => link, acknowledge: async () => ({ acknowledged: true }) })
   await settle()
@@ -2269,7 +2274,7 @@ test("LOAF-ONE-ATTACH a link that becomes ready while the Room attaches asks for
     const link = new FakeLink(kernelId("k1"))
     link.statusValue = { state: "connecting" }
     const session = { id: "r1", agents: [{ id: "a1", alias: "A" }] }
-    const state = { SessionState: { session, agent_activity: { a1: { status: "idle" } }, agent_activity_revision: 10 } }
+    const state = recordedSessionStateReply({ session, agent_activity: { a1: { status: "idle" } }, agent_activity_revision: 10 })
     let attached = (_reply: unknown) => {}, attaches = 0
     link.answer = request => "AttachSessionView" in request ? (++attaches === 1 ? new Promise(resolve => { attached = resolve }) : { SessionViewAttached: { attachment: { id: "attachment-2", session_id: "r1" }, state, history: outline() } })
       : "GetSessionState" in request ? state : "GetSessionHistoryOutline" in request ? outline() : "ListKernelAccessGrants" in request ? link.accessReply : {}
@@ -2292,7 +2297,7 @@ test("LOAF-ONE-ATTACH a snapshot that names the last turn's outcome with its fie
   link.statusValue = { state: "ready", protocol: 1030 }
   const session = { id: "r1", agents: [{ id: "a1", alias: "A" }] }
   const activity = (outcome: Record<string, unknown>) => ({ a1: { status: "idle", prompt_status: "none", active_prompt_count: 0, queued_prompt_count: 0, last_completed_turn: { turn_id: "t1", outcome } } })
-  link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: { SessionState: { session, agent_activity: activity({ kind: "completed", reason: "", retryable: false }), agent_activity_revision: 10 } }, history: outline() } }
+  link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: recordedSessionStateReply({ session, agent_activity: activity({ kind: "completed", reason: "", retryable: false }), agent_activity_revision: 10 }), history: outline() } }
     : "GetSessionHistoryOutline" in request ? outline() : "ListKernelAccessGrants" in request ? link.accessReply : {}
   const room = startRoomSession({ kernelId: link.kernelId, roomId: "r1", openKernelLink: () => link, acknowledge: async () => ({ acknowledged: true }) })
   await settle()
@@ -2711,8 +2716,8 @@ test("W-R1 a Room is ready once its attach reply is applied, without waiting for
     const link = new SlowWatch(kernelId("k1"))
     link.statusValue = { state: "ready", protocol: 1030 }
     const session = { id: "r1", agents: [{ id: "a1", alias: "A" }] }
-    link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: { SessionState: { session, agent_activity: { a1: { status: "idle" } }, agent_activity_revision: 1 } }, history: outline() } }
-      : "GetSessionState" in request ? { SessionState: { session, agent_activity: { a1: { status: "idle" } }, agent_activity_revision: 1 } }
+    link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: recordedSessionStateReply({ session, agent_activity: { a1: { status: "idle" } }, agent_activity_revision: 1 }), history: outline() } }
+      : "GetSessionState" in request ? recordedSessionStateReply({ session, agent_activity: { a1: { status: "idle" } }, agent_activity_revision: 1 })
       : "GetSessionHistoryOutline" in request ? outline() : "ListKernelAccessGrants" in request ? link.accessReply : {}
     const room = startRoomSession({ kernelId: link.kernelId, roomId: "r1", openKernelLink: () => link, acknowledge: async () => ({ acknowledged: true }) })
     await settle()
@@ -3036,7 +3041,7 @@ test("A6 a done agent's output is acknowledged while another agent of the Room s
   const link = new FakeLink(kernelId("k1"))
   link.statusValue = { state: "ready", protocol: 1030 }
   const session = { id: "r1", agents: [{ id: "a1", alias: "Done" }, { id: "a2", alias: "Busy" }] }
-  const roomState = { SessionState: { session, agent_activity: { a1: { unread_idle_output: true }, a2: { status: "working" } } } }
+  const roomState = recordedSessionStateReply({ session, agent_activity: { a1: { unread_idle_output: true }, a2: { status: "working" } } })
   let hold = false, release = () => {}
   link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: roomState, history: outline() } }
     : "GetSessionState" in request ? roomState : "ListKernelAccessGrants" in request ? link.accessReply
@@ -3059,7 +3064,7 @@ test("a done agent's acknowledgement waits while its own output read is held for
   const link = new FakeLink(kernelId("k1"))
   link.statusValue = { state: "ready", protocol: 1030 }
   const session = { id: "r1", agents: [{ id: "a1", alias: "Done" }, { id: "a2", alias: "Busy" }] }
-  const roomState = { SessionState: { session, agent_activity: { a1: { unread_idle_output: true }, a2: { status: "working" } } } }
+  const roomState = recordedSessionStateReply({ session, agent_activity: { a1: { unread_idle_output: true }, a2: { status: "working" } } })
   let hold = false, release = () => {}
   link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: roomState, history: outline() } }
     : "GetSessionState" in request ? roomState : "ListKernelAccessGrants" in request ? link.accessReply
@@ -3104,7 +3109,7 @@ function largeRoom(preferred?: string) {
   link.statusValue = { state: "ready", protocol: 1030 }
   const ids = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]
   const agentOutline = (id: string) => ({ agent_id: id, turns: [turn(`${id}-t`, 10, `answer of ${id}`)], next_cursor: null })
-  const roomState = { SessionState: { session: { id: "r1", agents: ids.map(id => ({ id, alias: id })) }, agent_activity: { a8: { unread_idle_output: true } } } }
+  const roomState = recordedSessionStateReply({ session: { id: "r1", agents: ids.map(id => ({ id, alias: id })) }, agent_activity: { a8: { unread_idle_output: true } } })
   let attachAsked: unknown = undefined
   link.answer = request => {
     if ("AttachSessionView" in request) {
@@ -3150,7 +3155,7 @@ test("a Room of eight agents opened on agent 8 opens while its event subscriptio
   link.statusValue = { state: "ready", protocol: 1030 }
   const ids = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]
   const agentOutline = (id: string) => ({ agent_id: id, turns: [turn(`${id}-t`, 10, `answer of ${id}`)], next_cursor: null })
-  const roomState = { SessionState: { session: { id: "r1", agents: ids.map(id => ({ id, alias: id })) }, agent_activity: { a8: { unread_idle_output: true } } } }
+  const roomState = recordedSessionStateReply({ session: { id: "r1", agents: ids.map(id => ({ id, alias: id })) }, agent_activity: { a8: { unread_idle_output: true } } })
   link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: roomState, history: { SessionHistoryOutline: { agents: ids.slice(6).map(agentOutline) } } } }
     : "GetSessionHistoryOutline" in request ? { SessionHistoryOutline: { agents: (request.GetSessionHistoryOutline as { agent_ids: string[] }).agent_ids.map(agentOutline) } }
     : "GetSessionState" in request ? roomState : "ListKernelAccessGrants" in request ? link.accessReply : {}
@@ -3169,7 +3174,7 @@ test("a parked Room on a busy kernel opens only after a read of the selected age
   link.statusValue = { state: "ready", protocol: 1030 }
   const turns: Record<string, string[]> = { a1: ["t1"], a2: ["b1"] }
   const outlineOf = (ids: readonly string[]) => ({ SessionHistoryOutline: { agents: ids.map(id => ({ agent_id: id, turns: turns[id]!.map((t, i) => turn(t, (i + 1) * 10, `answer ${t}`)), next_cursor: null })) } })
-  const roomState = { SessionState: { session: { id: "r1", agents: [{ id: "a1", alias: "A1" }, { id: "a2", alias: "A2" }] }, agent_activity: { a1: { unread_idle_output: true } } } }
+  const roomState = recordedSessionStateReply({ session: { id: "r1", agents: [{ id: "a1", alias: "A1" }, { id: "a2", alias: "A2" }] }, agent_activity: { a1: { unread_idle_output: true } } })
   let busy = 0
   link.answer = request => {
     if ("AttachSessionView" in request) return { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: roomState, history: outlineOf(["a1", "a2"]) } }
@@ -3199,7 +3204,7 @@ test("a parked Room reopens on an agent that keeps streaming: a read that starte
   link.statusValue = { state: "ready", protocol: 1030 }
   const turns: string[] = ["t1"]
   const outlineOf = (ids: readonly string[]) => ({ SessionHistoryOutline: { agents: ids.map(id => ({ agent_id: id, turns: (id === "a1" ? turns : ["b1"]).map((t, i) => turn(t, (i + 1) * 10, `answer ${t}`)), next_cursor: null })) } })
-  const roomState = { SessionState: { session: { id: "r1", agents: [{ id: "a1", alias: "A1" }, { id: "a2", alias: "A2" }] }, agent_activity: {} } }
+  const roomState = recordedSessionStateReply({ session: { id: "r1", agents: [{ id: "a1", alias: "A1" }, { id: "a2", alias: "A2" }] }, agent_activity: {} })
   let streaming = false, reads = 0
   link.answer = request => {
     if ("AttachSessionView" in request) return { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: roomState, history: outlineOf(["a1", "a2"]) } }
@@ -3230,7 +3235,7 @@ test("a Room stops waiting to open on an agent that leaves it: the agent's read 
   const link = new FakeLink(kernelId("k1"))
   link.statusValue = { state: "ready", protocol: 1030 }
   const outlineOf = (ids: readonly string[]) => ({ SessionHistoryOutline: { agents: ids.map(id => ({ agent_id: id, turns: [turn(`${id}-t`, 10, `answer of ${id}`)], next_cursor: null })) } })
-  const roomState = { SessionState: { session: { id: "r1", agents: [{ id: "a1", alias: "A1" }, { id: "a2", alias: "A2" }] }, agent_activity: {} } }
+  const roomState = recordedSessionStateReply({ session: { id: "r1", agents: [{ id: "a1", alias: "A1" }, { id: "a2", alias: "A2" }] }, agent_activity: {} })
   let release = () => {}
   const held = new Promise<void>(resolve => { release = resolve })
   let holding = false

@@ -9,6 +9,20 @@ import { startLaunchReader } from "./launch-reader.js"
 import { profileChoices } from "../prompt/profile-choices.js"
 import { createWorktreeValue } from "../launch/new-room-form.js"
 
+const catalogSnapshotReply = (revision: string) => {
+  const reply = recordedKernelReply("client-catalog-snapshot")
+  reply.ClientCatalogSnapshot.snapshot.revisions = { provider_accounts: revision, provider_catalog: revision, provider_commands: revision, terminal_commands: revision }
+  reply.ClientCatalogSnapshot.snapshot.provider_catalog = { all: [], connected: [], default: {} }
+  reply.ClientCatalogSnapshot.snapshot.provider_accounts = []
+  return reply
+}
+
+const emptyProviderCatalogReply = () => {
+  const reply = recordedKernelReply("provider-catalog")
+  reply.ProviderCatalog.catalog = { all: [], connected: [], default: {} }
+  return reply
+}
+
 const settle = () => new Promise<void>(resolve => setImmediate(resolve))
 
 for (const launchWorkspace of [false, true]) test(`stale worktrees reconcile ${launchWorkspace ? "the launch workspace without shadowing it" : "another agent workspace on background warms"}`, async () => {
@@ -58,7 +72,7 @@ test("the shared catalog warms account and workspace scopes once, then reconcile
     if (fail) throw new Error("offline")
     if ("ListWorkspaceWorktrees" in request) { const workspace = (request.ListWorkspaceWorktrees as { workspace_id: string }).workspace_id; return { WorkspaceWorktreesListed: { workspace_empty: false, workspace_id: workspace, worktrees: [{ path: "/" + workspace }] } } }
     if ("GetUserConfig" in request) return { UserConfig: { config: {} } }
-    return { ClientCatalogSnapshot: { snapshot: { revisions: { provider_accounts: revision, provider_catalog: revision, provider_commands: revision, terminal_commands: revision }, provider_catalog: { all: [], connected: [], default: {} }, provider_accounts: [] } } }
+    return catalogSnapshotReply(revision)
   } } as unknown as KernelLink
   const reader = startLaunchReader({ link, now: () => 1, schedule: () => () => {}, freshMs: 30_000, current: () => current, update: patch => { current = { ...current, ...patch } }, live: () => true })
   const scope = { provider: "codex", account: "work", workerKernelId: "worker" }
@@ -86,7 +100,7 @@ function failingKernel() {
     if (!answering) throw new Error("unsupported provider `dev-stub`")
     if ("ListWorkspaceWorktrees" in request) return { WorkspaceWorktreesListed: { workspace_empty: false, workspace_id: "workspace", worktrees: [{ path: "/main" }] } }
     if ("GetUserConfig" in request) return { UserConfig: { config: {} } }
-    return { ClientCatalogSnapshot: { snapshot: { revisions: { provider_accounts: "a", provider_catalog: "a", provider_commands: "a", terminal_commands: "a" }, provider_catalog: { all: [], connected: [], default: {} }, provider_accounts: [] } } }
+    return catalogSnapshotReply("a")
   } } as unknown as KernelLink
   let now = 0
   /** The clock runs only when a test moves it; timers fire in order as it passes them. */
@@ -208,7 +222,7 @@ test("a part the kernel failed to answer is read again by itself on its growing 
     if ("GetProviderCatalog" in request) {
       catalogReads++
       if (failing > 0) { failing--; throw new Error("The machine did not answer in time.") }
-      return { ProviderCatalog: { catalog: { all: [], connected: [], default: {} } } }
+      return emptyProviderCatalogReply()
     }
     return {}
   } } as unknown as KernelLink
@@ -241,7 +255,7 @@ test("a read the kernel never answers is given up after a bound and read again o
     if ("GetUserConfig" in request) return Promise.resolve({ UserConfig: { config: { providers: { default: "codex" } } } })
     if ("GetProviderCatalog" in request) {
       catalogReads++
-      return silent ? new Promise<never>(() => {}) : Promise.resolve({ ProviderCatalog: { catalog: { all: [], connected: [], default: {} } } })
+      return silent ? new Promise<never>(() => {}) : Promise.resolve(emptyProviderCatalogReply())
     }
     return Promise.resolve({})
   } } as unknown as KernelLink
@@ -331,7 +345,7 @@ test("a carrier switch resumed from its cursor does not re-read the catalog or w
     requests.push(request)
     if ("ListWorkspaceWorktrees" in request) { const workspace = (request.ListWorkspaceWorktrees as { workspace_id: string }).workspace_id; return { WorkspaceWorktreesListed: { workspace_empty: false, workspace_id: workspace, worktrees: [{ path: "/" + workspace }] } } }
     if ("GetUserConfig" in request) return { UserConfig: { config: {} } }
-    return { ClientCatalogSnapshot: { snapshot: { revisions: { provider_accounts: "one", provider_catalog: "one", provider_commands: "one", terminal_commands: "one" }, provider_catalog: { all: [], connected: [], default: {} }, provider_accounts: [] } } }
+    return catalogSnapshotReply("one")
   } } as unknown as KernelLink
   const reader = startLaunchReader({ link, now: () => 1, schedule: () => () => {}, freshMs: 30_000, current: () => current, update: patch => { current = { ...current, ...patch } }, live: () => true })
   reader.warm({ provider: "codex", account: "work" }, "workspace"); await settle()
@@ -363,7 +377,7 @@ test("failed worktree reads record workspaceWorktreeProblems and clear them on r
       return { WorkspaceWorktreesListed: { workspace_empty: false, workspace_id: workspace, worktrees: [{ path: workspace }] } }
     }
     if ("GetUserConfig" in request) return { UserConfig: { config: {} } }
-    return { ClientCatalogSnapshot: { snapshot: { revisions: { provider_accounts: "one", provider_catalog: "one", provider_commands: "one", terminal_commands: "one" }, provider_catalog: { all: [], connected: [], default: {} }, provider_accounts: [] } } }
+    return catalogSnapshotReply("one")
   } } as unknown as KernelLink
   const reader = startLaunchReader({ link, now: () => 1, schedule: () => () => {}, freshMs: 30_000, current: () => current, update: patch => { current = { ...current, ...patch } }, live: () => true })
   reader.warm(undefined, "/other"); await settle()
