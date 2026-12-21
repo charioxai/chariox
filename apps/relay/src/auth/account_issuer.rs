@@ -113,7 +113,21 @@ mod tests {
             serde_json::from_str(include_str!("account-grant-vector.json")).unwrap();
         let key = vector["publicKey"].as_str().unwrap();
         let issuer = AccountIssuer::parse(ISSUER, key, URL, "realm-1").unwrap();
-        let claims = issuer.verify(vector["token"].as_str().unwrap()).unwrap();
+        let token = vector["token"].as_str().unwrap();
+        let claims = issuer.verify(token).unwrap();
+        let identity = RelayAuthVerifier::account(issuer, Some(1_000_000_100_000))
+            .verify(RelayAuthRequest {
+                token,
+                action: RelayAction::ClientConnect,
+                target: Some("daemon-1"),
+            })
+            .unwrap();
+        assert_eq!(identity.realm_id, claims.realm_id);
+        assert_eq!(identity.subject, claims.subject);
+        assert_eq!(identity.subject_kind, claims.subject_kind);
+        assert_eq!(identity.token_id.as_deref(), Some(claims.token_id.as_str()));
+        assert_eq!(identity.user_id, claims.user_id);
+        assert_eq!(identity.public_key_thumbprint, claims.public_key_thumbprint);
         assert_eq!(
             claims,
             RelayTokenClaims {
