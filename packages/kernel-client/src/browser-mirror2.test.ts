@@ -6,6 +6,7 @@ import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import { validateMirror2Packet, validateMirror2Record, validateMirror2Css, mirror2SandboxCsp, decodeMirror2Records, resolveMirror2Sheets } from './browser-mirror2-security.js'
 import { Mirror2Inflater, browserMirror2MinimumProtocolVersion, attachBrowserMirror2, BrowserMirror2Renderer, kernelScriptingCss, kernelScriptingMedia } from './browser-mirror2.js'
+import { restoreMirror2Range } from './browser-mirror2-selection.js'
 import { RelayFrameReceiver } from './relay-frame-transport.js'
 import type { Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
 
@@ -838,4 +839,38 @@ test('MP-08/MP-10/MP-11 native font requirements are bounded and target a known 
  assert.throws(()=>validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],family:'unexpected'}]}as any),new Map()),/unsafe mirror fonts/)
  validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],absent:['-apple-system','segoe ui']}]}),new Map())
  for(const absent of ['x',[1],['a"b'],['a\\b'],['a{b'],[''],['x'.repeat(129)],['a','a'],Array.from({length:65},(_,i)=>`f${i}`)])assert.throws(()=>validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],absent}]}as any),new Map()),/unsafe mirror fonts/)
+})
+
+test('MP-11 restoreMirror2Range refuses protected ancestors, missing documentElement, and negative offsets', () => {
+ let restoredCalls = 0
+ const textNode: any = { nodeType: 3, textContent: 'secret', childNodes: [] }
+ const maskedSpan: any = { nodeType: 1, childNodes: [textNode], parentNode: null }
+ const root: any = { nodeType: 1, childNodes: [maskedSpan], parentNode: null }
+ textNode.parentNode = maskedSpan
+ maskedSpan.parentNode = root
+ const doc: any = {
+  documentElement: root,
+  createRange() {
+   return {
+    commonAncestorContainer: textNode,
+    setStart() {},
+    setEnd() {},
+    toString() { return 'sec' },
+    intersectsNode() { return true },
+   }
+  },
+  createTreeWalker(start: any) { return { currentNode: start, nextNode: () => null } },
+  getSelection() { return { setBaseAndExtent() { restoredCalls++ } } },
+ }
+ const saved = { anchor: { path: [0, 0], text: 'secret', offset: 0 }, focus: { path: [0, 0], text: 'secret', offset: 3 }, text: 'sec' }
+ // Common ancestor is the text node inside a protected ancestor: must refuse restoration
+ assert.equal(restoreMirror2Range(doc, saved, () => true, node => node === maskedSpan), false)
+ assert.equal(restoredCalls, 0)
+ // Same text node when no ancestor or descendant is protected: restores cleanly
+ assert.equal(restoreMirror2Range(doc, saved, () => true, () => false), true)
+ assert.equal(restoredCalls, 1)
+ // Negative offset must return false cleanly without throwing
+ assert.equal(restoreMirror2Range(doc, { ...saved, anchor: { ...saved.anchor, offset: -1 } }, () => true, () => false), false)
+ // Missing documentElement must return false cleanly
+ assert.equal(restoreMirror2Range({ ...doc, documentElement: null }, saved, () => true, () => false), false)
 })
