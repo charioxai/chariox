@@ -69,12 +69,21 @@ function nonEmpty(value: string | undefined, label: string): string {
   return trimmed
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function readOwnProperty(record: unknown, key: string): unknown {
+  return isPlainRecord(record) && Object.hasOwn(record, key) ? record[key] : undefined
+}
+
 function readAllOffers(response: unknown): readonly ProviderAccountCopyOffer[] {
-  const listed = (response as { ProviderAccountCopyOffers?: { offers?: unknown } } | null)?.ProviderAccountCopyOffers?.offers
+  const payload = readOwnProperty(response, "ProviderAccountCopyOffers")
+  const listed = readOwnProperty(payload, "offers")
   if (!Array.isArray(listed)) {
     throw new CommandFailure("kernel_error", "kernel returned an unexpected account offers response")
   }
-  return (listed as ProviderAccountCopyOffer[]).filter(offer => Boolean(offer && typeof offer === "object"))
+  return (listed as ProviderAccountCopyOffer[]).filter(offer => isPlainRecord(offer))
 }
 
 function readOffers(response: unknown): readonly ProviderAccountCopyOffer[] {
@@ -138,21 +147,18 @@ function validateCopyReceipt(
   operationId: string,
   receipt: unknown,
 ): ProviderAccountCopyReceipt {
-  const candidate = receipt as Partial<ProviderAccountCopyReceipt> | null
   if (
-    !candidate
-    || typeof candidate !== "object"
-    || Array.isArray(candidate)
-    || candidate.operation_id !== operationId
-    || candidate.provider !== offer.provider
-    || candidate.target_kernel_id !== offer.target_kernel_id
-    || candidate.source_profile_id !== offer.account_profile
-    || typeof candidate.account_profile !== "string"
-    || candidate.account_profile.length === 0
+    !isPlainRecord(receipt)
+    || readOwnProperty(receipt, "operation_id") !== operationId
+    || readOwnProperty(receipt, "provider") !== offer.provider
+    || readOwnProperty(receipt, "target_kernel_id") !== offer.target_kernel_id
+    || readOwnProperty(receipt, "source_profile_id") !== offer.account_profile
+    || typeof readOwnProperty(receipt, "account_profile") !== "string"
+    || (readOwnProperty(receipt, "account_profile") as string).length === 0
   ) {
     throw new CommandFailure("kernel_error", "kernel did not confirm this login copy")
   }
-  return candidate as ProviderAccountCopyReceipt
+  return receipt as unknown as ProviderAccountCopyReceipt
 }
 
 function validateCopyWait(
@@ -160,25 +166,24 @@ function validateCopyWait(
   operationId: string,
   wait: unknown,
 ): ProviderAccountCopyWait {
-  const candidate = wait as Partial<ProviderAccountCopyWait> | null
+  const expiresAtMs = readOwnProperty(wait, "expires_at_ms")
   if (
-    !candidate
-    || typeof candidate !== "object"
-    || Array.isArray(candidate)
-    || candidate.operation_id !== operationId
-    || candidate.source_kernel_id !== offer.source_kernel_id
-    || candidate.target_kernel_id !== offer.target_kernel_id
-    || typeof candidate.target_label !== "string"
-    || typeof candidate.expires_at_ms !== "number"
-    || !Number.isFinite(candidate.expires_at_ms)
+    !isPlainRecord(wait)
+    || readOwnProperty(wait, "operation_id") !== operationId
+    || readOwnProperty(wait, "source_kernel_id") !== offer.source_kernel_id
+    || readOwnProperty(wait, "target_kernel_id") !== offer.target_kernel_id
+    || typeof readOwnProperty(wait, "target_label") !== "string"
+    || typeof expiresAtMs !== "number"
+    || !Number.isFinite(expiresAtMs)
   ) {
     throw new CommandFailure("kernel_error", "kernel did not confirm this login copy")
   }
-  return candidate as ProviderAccountCopyWait
+  return wait as unknown as ProviderAccountCopyWait
 }
 
 function readDaemonId(response: unknown): string | null {
-  const id = (response as { RelayStatus?: { status?: { daemon_id?: unknown } } } | null)?.RelayStatus?.status?.daemon_id
+  const status = readOwnProperty(readOwnProperty(response, "RelayStatus"), "status")
+  const id = readOwnProperty(status, "daemon_id")
   return typeof id === "string" && id.trim().length > 0 ? id : null
 }
 
@@ -372,10 +377,10 @@ export async function runAccountsCopyRequest(
       operation_id: operationId,
       replace,
     },
-  }) as { ProviderAccountCopied?: { receipt?: unknown }; ProviderAccountCopyWaiting?: { wait?: unknown } } | null
+  })
 
-  if (response && typeof response === "object" && "ProviderAccountCopyWaiting" in response) {
-    const wait = validateCopyWait(offer, operationId, response.ProviderAccountCopyWaiting?.wait)
+  if (isPlainRecord(response) && Object.hasOwn(response, "ProviderAccountCopyWaiting")) {
+    const wait = validateCopyWait(offer, operationId, readOwnProperty(response.ProviderAccountCopyWaiting, "wait"))
     return {
       status: "waiting_for_unlock" as const,
       wait,
@@ -390,8 +395,8 @@ export async function runAccountsCopyRequest(
     }
   }
 
-  if (response && typeof response === "object" && "ProviderAccountCopied" in response) {
-    const receipt = validateCopyReceipt(offer, operationId, response.ProviderAccountCopied?.receipt)
+  if (isPlainRecord(response) && Object.hasOwn(response, "ProviderAccountCopied")) {
+    const receipt = validateCopyReceipt(offer, operationId, readOwnProperty(response.ProviderAccountCopied, "receipt"))
     return {
       status: "copied" as const,
       receipt,
