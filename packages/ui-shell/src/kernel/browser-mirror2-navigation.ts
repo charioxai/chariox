@@ -127,7 +127,7 @@ export class Mirror2Navigation {
   private held: HTMLIFrameElement | undefined
   private history = new Map<string, HistoryEntry>()
   private historyFrames = new WeakSet<HTMLIFrameElement>()
-  private preservedBlobs: string[] = []
+  private detachedBlobs = new Map<HTMLIFrameElement, Set<string>>()
   private historyShown = false
   private cancelLoad: (() => void) | undefined
   private spare: Frame | undefined
@@ -137,6 +137,22 @@ export class Mirror2Navigation {
   private cancelEmpty(): void { clearTimeout(this.emptyTimer); this.emptyTimer = undefined }
   private cancelSparse(): void { clearTimeout(this.sparseTimer); this.sparseTimer = undefined }
   constructor(private container: HTMLElement, private onEmptyPaint?: () => void) { [this.frame, this.loaded, this.mode] = this.create('no-quirks') }
+  private revokeUrls(urls: Iterable<string>): void {
+    for (const url of urls) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
+  }
+  private deferBlobs(frame: HTMLIFrameElement, urls: Iterable<string>): void {
+    let set = this.detachedBlobs.get(frame)
+    for (const url of urls) {
+      if (!url.startsWith('blob:')) continue
+      if (!set) { set = new Set(); this.detachedBlobs.set(frame, set) }
+      set.add(url)
+    }
+  }
+  private releaseFrame(frame: HTMLIFrameElement): void {
+    frame.remove()
+    const blobs = this.detachedBlobs.get(frame)
+    if (blobs) { this.detachedBlobs.delete(frame); this.revokeUrls(blobs) }
+  }
   private parkHistoryFrame(frame: HTMLIFrameElement): void {
     frame.inert = true
     frame.setAttribute('data-mirror-history-parked', '1')
@@ -166,12 +182,12 @@ export class Mirror2Navigation {
   private retireFrame(frame: HTMLIFrameElement | undefined): void {
     if (!frame) return
     if (this.historyFrames.has(frame)) this.parkHistoryFrame(frame)
-    else frame.remove()
+    else this.releaseFrame(frame)
   }
   private evictEntry(entry: HistoryEntry): void {
     this.historyFrames.delete(entry.frame)
-    if (this.held !== entry.frame && this.frame !== entry.frame) entry.frame.remove()
-    for (const url of entry.blobs) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
+    if (this.held === entry.frame || this.frame === entry.frame) this.deferBlobs(entry.frame, entry.blobs)
+    else { this.releaseFrame(entry.frame); this.revokeUrls(entry.blobs) }
   }
   private trimHistory(): void {
     while (this.history.size > HISTORY_LIMIT) {
@@ -185,17 +201,27 @@ export class Mirror2Navigation {
     }
   }
   private saveToHistory(frame: HTMLIFrameElement, save: Mirror2HistorySave): void {
-    const existing = this.history.get(save.url)
+    const carried = this.detachedBlobs.get(frame)
+    if (carried) this.detachedBlobs.delete(frame)
+    let existing = this.history.get(save.url)
     if (existing && existing.frame !== frame) {
       this.history.delete(save.url)
       this.evictEntry(existing)
-    } else if (existing) {
-      this.history.delete(save.url)
-      this.history.set(save.url, existing)
-      return
+      existing = undefined
     }
+    const merged = new Set<string>()
+    if (carried) for (const url of carried) merged.add(url)
+    if (existing) for (const url of existing.blobs) merged.add(url)
+    for (const [oldUrl, oldEntry] of [...this.history.entries()]) {
+      if (oldEntry.frame === frame && oldUrl !== save.url) {
+        for (const url of oldEntry.blobs) merged.add(url)
+        this.history.delete(oldUrl)
+      }
+    }
+    for (const url of save.blobs) merged.add(url)
     this.historyFrames.add(frame)
-    this.history.set(save.url, { url: save.url, frame, width: save.width, height: save.height, blobs: save.blobs })
+    this.history.delete(save.url)
+    this.history.set(save.url, { url: save.url, frame, width: save.width, height: save.height, blobs: [...merged] })
     this.trimHistory()
   }
   hasHistory(url: string, width: number, height: number): boolean {
@@ -257,13 +283,13 @@ export class Mirror2Navigation {
   clearHistory(keepFrame?: HTMLIFrameElement): void {
     for (const entry of this.history.values()) {
       this.historyFrames.delete(entry.frame)
-      if (entry.frame === keepFrame) {
-        // Transfer blob URL ownership so preserved recovery frames revoke their URLs on close().
-        for (const url of entry.blobs) if (url.startsWith('blob:')) this.preservedBlobs.push(url)
+      if (entry.frame === keepFrame || entry.frame === this.held || entry.frame === this.frame) {
+        // Defer blob URL revocation while a recovery/active/held frame remains attached so its images stay intact until retirement or close().
+        this.deferBlobs(entry.frame, entry.blobs)
         continue
       }
-      if (this.held !== entry.frame && this.frame !== entry.frame) entry.frame.remove()
-      for (const url of entry.blobs) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
+      this.releaseFrame(entry.frame)
+      this.revokeUrls(entry.blobs)
     }
     this.history.clear()
   }
@@ -394,7 +420,14 @@ export class Mirror2Navigation {
     this.clearHistory(this.frame)
     this.frame.inert = true; this.frame.style.pointerEvents = 'none'
   }
-  close(): void { this.dropSpare(); this.cancelEmpty(); this.cancelSparse(); this.cancelLoad?.(); this.clearHistory(); for (const url of this.preservedBlobs.splice(0)) URL.revokeObjectURL(url); this.frame.remove(); this.held?.remove(); this.held = undefined }
+  close(): void {
+    this.dropSpare(); this.cancelEmpty(); this.cancelSparse(); this.cancelLoad?.(); this.clearHistory()
+    this.releaseFrame(this.frame)
+    if (this.held) this.releaseFrame(this.held)
+    this.held = undefined
+    for (const blobs of this.detachedBlobs.values()) this.revokeUrls(blobs)
+    this.detachedBlobs.clear()
+  }
 }
 
 /** Whether a click on this node presses a link. The mirror keeps an anchor's href only as '#' (its :link style; it never
